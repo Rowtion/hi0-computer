@@ -60,6 +60,7 @@ class GuestLauncherTests(unittest.TestCase):
         for p in self.patches:
             p.start()
         guest_launcher.invalidate_app_discovery_caches()
+        guest_launcher.invalidate_env_cache()
 
     def tearDown(self) -> None:
         for p in reversed(self.patches):
@@ -5197,6 +5198,447 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             # Default reap_retired_procs() (used by background reaper thread) still scans orphans
             guest_launcher.reap_retired_procs()
             orphan_mock.assert_called_once()
+
+    def test_set_clipboard_and_launch_app_skip_orphan_proc_scan_and_dedupe_gpu_env(
+        self,
+    ) -> None:
+        exited_proc = mock.MagicMock()
+        exited_proc.poll.return_value = 0
+        guest_launcher.RETIRED_PROCS.append(exited_proc)
+
+        fake_wl_copy = mock.MagicMock()
+        fake_wl_copy.stdin = mock.MagicMock()
+        fake_wl_copy.poll.return_value = None
+
+        with (
+            mock.patch.object(
+                guest_launcher, "_reap_confirmed_orphan_zombies"
+            ) as orphan_mock,
+            mock.patch.object(
+                subprocess, "Popen", return_value=fake_wl_copy
+            ) as popen_mock,
+        ):
+            res = guest_launcher.set_clipboard("hello")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["bytes"], 5)
+            orphan_mock.assert_not_called()
+            self.assertNotIn(exited_proc, guest_launcher.RETIRED_PROCS)
+            self.assertIn(fake_wl_copy, guest_launcher.RETIRED_PROCS)
+            popen_mock.assert_called_once()
+
+        # launch_app() initial launch & relaunch with args must skip orphan scan
+        # and must not invoke _apply_gpu_env() redundantly outside _gui_env().
+        fake_app_proc = mock.MagicMock()
+        fake_app_proc.pid = 4242
+        fake_app_proc.poll.return_value = None
+        fake_helper_proc = mock.MagicMock()
+        fake_helper_proc.pid = 4243
+        fake_helper_proc.poll.return_value = None
+
+        entry = {
+            "id": "demo-editor",
+            "title": "Demo Editor",
+            "kind": "desktop",
+            "execCmd": ["/bin/true"],
+            "bin": "true",
+        }
+        with (
+            mock.patch.object(
+                guest_launcher,
+                "_resolve_all_apps",
+                return_value=([entry], {"demo-editor": entry}),
+            ),
+            mock.patch.object(guest_launcher, "is_entry_installed", return_value=True),
+            mock.patch.object(
+                guest_launcher, "_reap_confirmed_orphan_zombies"
+            ) as orphan_mock,
+            mock.patch.object(
+                guest_launcher, "_probe_or_watch_launch", return_value=None
+            ),
+            mock.patch.object(
+                guest_launcher, "_apply_gpu_env", wraps=guest_launcher._apply_gpu_env
+            ) as gpu_spy,
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_VALUE", None),
+            mock.patch.object(
+                subprocess,
+                "Popen",
+                side_effect=[fake_app_proc, fake_helper_proc],
+            ),
+        ):
+            r1 = guest_launcher.launch_app("demo-editor")
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(r1["pid"], 4242)
+            orphan_mock.assert_not_called()
+            # _apply_gpu_env called once (inside _gui_env), not a second time in launch_app
+            self.assertEqual(gpu_spy.call_count, 1)
+
+            # Relaunch with args hits _gui_env cache -> 0 additional _apply_gpu_env calls
+            r2 = guest_launcher.launch_app("demo-editor", ["file.txt"])
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["pid"], 4243)
+            orphan_mock.assert_not_called()
+            self.assertEqual(gpu_spy.call_count, 1)
+
+    def test_gui_env_cache_reuse_invalidation_and_token_scrubbing(self) -> None:
+        proxy_env = os.path.join(self.tmp.name, "hi0-proxy.env")
+        gpu_json = os.path.join(self.tmp.name, "gpu.json")
+        empty_glob = os.path.join(self.tmp.name, "no-dri-*", "dri")
+        dri_dir = os.path.join(self.tmp.name, "with-dri", "x86_64", "dri")
+        os.makedirs(dri_dir, exist_ok=True)
+        with open(os.path.join(dri_dir, "driver_dri.so"), "wb") as f:
+            f.write(b"\x7fELF")
+        dri_glob = os.path.join(self.tmp.name, "with-dri", "*", "dri")
+
+        with open(proxy_env, "w", encoding="utf-8") as f:
+            f.write("export HTTP_PROXY=http://127.0.0.1:8080\n")
+
+        with (
+            mock.patch.object(guest_launcher, "PROXY_ENV_PATH", proxy_env),
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_json),
+            mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", empty_glob),
+            mock.patch.object(guest_launcher, "CURRENT_THEME", "dark"),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_KEY", None),
+            mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_VALUE", None),
+            mock.patch.object(
+                guest_launcher, "_has_system_dri", wraps=guest_launcher._has_system_dri
+            ) as dri_spy,
+            mock.patch.dict(
+                os.environ,
+                {"HI0_LAUNCHER_TOKEN": "super-secret-token", "HI0_GPU": "auto"},
+                clear=False,
+            ),
+        ):
+            env1 = guest_launcher._gui_env()
+            self.assertEqual(dri_spy.call_count, 1)
+            self.assertEqual(env1["HTTP_PROXY"], "http://127.0.0.1:8080")
+            self.assertEqual(env1["GTK_THEME"], "Adwaita:dark")
+            self.assertEqual(env1.get("GSK_RENDERER"), "cairo")
+            self.assertNotIn("HI0_LAUNCHER_TOKEN", env1)
+
+            # Mutating returned copy must not pollute cache; second call hits cache
+            env1["HTTP_PROXY"] = "mutated"
+            env1["HI0_LAUNCHER_TOKEN"] = "injected"
+            env2 = guest_launcher._gui_env()
+            self.assertEqual(dri_spy.call_count, 1)
+            self.assertEqual(env2["HTTP_PROXY"], "http://127.0.0.1:8080")
+            self.assertNotIn("HI0_LAUNCHER_TOKEN", env2)
+
+            # Updating proxy env file invalidates cache
+            with open(proxy_env, "w", encoding="utf-8") as f:
+                f.write("export HTTP_PROXY=http://127.0.0.1:9090\n")
+            st = os.stat(proxy_env)
+            os.utime(proxy_env, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+            env3 = guest_launcher._gui_env()
+            self.assertEqual(dri_spy.call_count, 2)
+            self.assertEqual(env3["HTTP_PROXY"], "http://127.0.0.1:9090")
+
+            # Changing CURRENT_THEME invalidates cache
+            with mock.patch.object(guest_launcher, "CURRENT_THEME", "light"):
+                env4 = guest_launcher._gui_env()
+                self.assertEqual(env4["GTK_THEME"], "Adwaita:light")
+                self.assertEqual(dri_spy.call_count, 3)
+
+            # Changing DRI_GLOB_PATTERN invalidates cache
+            with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob):
+                env5 = guest_launcher._gui_env()
+                self.assertNotIn("GSK_RENDERER", env5)
+                self.assertEqual(dri_spy.call_count, 4)
+
+            # Creating GPU_STATUS_PATH invalidates cache and applies d3d12 env
+            with open(gpu_json, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "mode": "auto",
+                        "available": True,
+                        "active": True,
+                        "backend": "d3d12",
+                        "wslLibDir": "/usr/lib/wsl/lib",
+                    },
+                    f,
+                )
+            env6 = guest_launcher._gui_env()
+            self.assertEqual(env6.get("GALLIUM_DRIVER"), "d3d12")
+            self.assertNotIn("HI0_LAUNCHER_TOKEN", env6)
+
+    def test_system_status_reads_proc_in_process_without_ps_subprocess(self) -> None:
+        import http.client
+
+        fake_proc = os.path.join(self.tmp.name, "fake-proc-status")
+        os.makedirs(fake_proc, exist_ok=True)
+        with open(os.path.join(fake_proc, "uptime"), "w", encoding="utf-8") as f:
+            f.write("1000.0 2000.0\n")
+        with open(os.path.join(fake_proc, "meminfo"), "w", encoding="utf-8") as f:
+            f.write("MemTotal:       1048576 kB\nMemAvailable:    524288 kB\n")
+
+        my_uid = os.getuid()
+        # Create 25 fake processes with varying CPU times, including spaces/parens in comm
+        for idx in range(1, 26):
+            pid = 100 + idx
+            pdir = os.path.join(fake_proc, str(pid))
+            os.makedirs(pdir, exist_ok=True)
+            comm = f"app (w {idx})" if idx == 25 else f"proc-{idx}"
+            # Fields after (comm): state ppid pgrp session tty tpgid flags minflt cminflt
+            # majflt cmajflt utime stime cutime cstime priority nice num_threads itrealvalue
+            # starttime vsize rss
+            utime = idx * 100
+            stime = idx * 10
+            starttime = 0
+            rss_pages = idx * 100
+            fields = [
+                "S",
+                "1",
+                "1",
+                "1",
+                "0",
+                "-1",
+                "0",
+                "0",
+                "0",
+                "0",
+                "0",
+                str(utime),
+                str(stime),
+                "0",
+                "0",
+                "20",
+                "0",
+                "1",
+                "0",
+                str(starttime),
+                "102400",
+                str(rss_pages),
+            ]
+            with open(os.path.join(pdir, "stat"), "w", encoding="utf-8") as f:
+                f.write(f"{pid} ({comm}) {' '.join(fields)}\n")
+            uid_val = 999999 if idx == 24 else my_uid
+            with open(os.path.join(pdir, "status"), "w", encoding="utf-8") as f:
+                f.write(
+                    f"Name:\t{comm}\nUid:\t{uid_val}\t{uid_val}\t{uid_val}\t{uid_val}\nVmRSS:\t{idx * 1024} kB\n"
+                )
+
+        # Vanished/incomplete PID (missing status file) must be skipped silently
+        os.makedirs(os.path.join(fake_proc, "999"), exist_ok=True)
+        with open(os.path.join(fake_proc, "999", "stat"), "w", encoding="utf-8") as f:
+            f.write("999 (ghost) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 0 0 0\n")
+
+        server = guest_launcher.ThreadingHTTPServer(
+            ("127.0.0.1", 0), guest_launcher.Handler
+        )
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        test_token = "test-system-status-token"
+        guest_launcher.reset_launcher_token_cache()
+        try:
+            with (
+                mock.patch.object(guest_launcher, "PROC_ROOT", fake_proc),
+                mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}),
+                mock.patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=AssertionError(
+                        "GET /system/status must not spawn subprocess.run"
+                    ),
+                ),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request(
+                    "GET",
+                    "/system/status",
+                    headers={"X-Hi0-Launcher-Token": test_token},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+        finally:
+            guest_launcher.reset_launcher_token_cache()
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2.0)
+
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["uptimeSec"], 1000.0)
+        self.assertEqual(body["memory"]["totalMb"], 1024)
+        self.assertEqual(body["memory"]["availableMb"], 512)
+        self.assertEqual(body["memory"]["usedMb"], 512)
+        procs = body["processes"]
+        self.assertEqual(len(procs), 20)
+        # Highest CPU process (idx=25, pid=125) must be first and preserve parens/spaces in command
+        self.assertEqual(procs[0]["pid"], 125)
+        self.assertEqual(procs[0]["command"], "app (w 25)")
+        self.assertEqual(set(procs[0].keys()), {"pid", "user", "cpu", "mem", "command"})
+        # Unknown UID falls back to numeric UID string
+        self.assertEqual(procs[1]["pid"], 124)
+        self.assertEqual(procs[1]["user"], "999999")
+        # Descending CPU order
+        cpus = [float(p["cpu"]) for p in procs]
+        self.assertEqual(cpus, sorted(cpus, reverse=True))
+
+    def test_map_inodes_to_processes_exits_early_and_skips_unreadable_pids(
+        self,
+    ) -> None:
+        fake_proc = os.path.join(self.tmp.name, "fake-proc-inodes")
+        for pid_str in ("10", "20", "30", "40"):
+            os.makedirs(os.path.join(fake_proc, pid_str, "fd"), exist_ok=True)
+            with open(
+                os.path.join(fake_proc, pid_str, "comm"), "w", encoding="utf-8"
+            ) as f:
+                f.write(f"srv-{pid_str}\n")
+            with open(os.path.join(fake_proc, pid_str, "cmdline"), "wb") as bf:
+                bf.write(f"node server-{pid_str}.js\x00".encode())
+
+        # Put target inode 55555 on PID 20 fd 0, and extra fds after it
+        os.symlink("socket:[55555]", os.path.join(fake_proc, "20", "fd", "0"))
+        os.symlink("socket:[99999]", os.path.join(fake_proc, "20", "fd", "1"))
+        os.symlink("socket:[88888]", os.path.join(fake_proc, "30", "fd", "0"))
+        os.symlink("socket:[77777]", os.path.join(fake_proc, "40", "fd", "0"))
+
+        listed_dirs: list[str] = []
+        read_links: list[str] = []
+        real_listdir = os.listdir
+        real_readlink = os.readlink
+
+        def spy_listdir(path: str):
+            listed_dirs.append(path)
+            if path == fake_proc:
+                return ["10", "20", "30", "40"]
+            if path == os.path.join(fake_proc, "10", "fd"):
+                raise PermissionError("EACCES")
+            if path == os.path.join(fake_proc, "20", "fd"):
+                return ["0", "1"]
+            return real_listdir(path)
+
+        def spy_readlink(path: str):
+            read_links.append(path)
+            return real_readlink(path)
+
+        target = {55555}
+        with (
+            mock.patch.object(guest_launcher, "PROC_ROOT", fake_proc),
+            mock.patch.object(dev_ports.os, "listdir", side_effect=spy_listdir),
+            mock.patch.object(dev_ports.os, "readlink", side_effect=spy_readlink),
+        ):
+            mapping = dev_ports._map_inodes_to_processes(target)
+
+        # Caller's target set must not be mutated
+        self.assertEqual(target, {55555})
+        self.assertIn(55555, mapping)
+        self.assertEqual(mapping[55555]["pid"], 20)
+        self.assertEqual(mapping[55555]["process"], "srv-20")
+        # Must stop before reading fd 1 of PID 20 and before listing PIDs 30 and 40
+        self.assertNotIn(os.path.join(fake_proc, "20", "fd", "1"), read_links)
+        self.assertNotIn(os.path.join(fake_proc, "30", "fd"), listed_dirs)
+        self.assertNotIn(os.path.join(fake_proc, "40", "fd"), listed_dirs)
+
+    def test_inspect_environment_python_packages_ttl_cache_and_invalidation(
+        self,
+    ) -> None:
+        import importlib.metadata
+
+        dpkg_path = os.path.join(self.tmp.name, "dpkg-status-pycache")
+        with open(dpkg_path, "w", encoding="utf-8") as f:
+            f.write("Package: bash\nStatus: install ok installed\n\n")
+
+        venv_sp = os.path.join(
+            self.workspace, ".venv", "lib", "python3.13", "site-packages"
+        )
+        os.makedirs(venv_sp, exist_ok=True)
+        dist_a = os.path.join(venv_sp, "alpha_pkg-1.0.0.dist-info")
+        os.makedirs(dist_a, exist_ok=True)
+        with open(os.path.join(dist_a, "METADATA"), "w", encoding="utf-8") as f:
+            f.write("Name: alpha-pkg\nVersion: 1.0.0\nSummary: Alpha\n")
+
+        fake_now = [2000.0]
+        dist_calls = [0]
+
+        class _FakeDist:
+            def __init__(self, name: str, version: str) -> None:
+                self.name = name
+                self.version = version
+                self.metadata = {"Name": name, "Summary": "Sys"}
+
+        def fake_distributions():
+            dist_calls[0] += 1
+            return [_FakeDist("sys-pkg", "0.1.0")]
+
+        with (
+            mock.patch.object(guest_launcher, "DPKG_STATUS_PATH", dpkg_path),
+            mock.patch.object(guest_launcher, "CURATED_CLI_TOOLS", []),
+            mock.patch.object(
+                importlib.metadata, "distributions", side_effect=fake_distributions
+            ),
+            mock.patch.object(
+                guest_launcher.time, "monotonic", side_effect=lambda: fake_now[0]
+            ),
+        ):
+            env1 = guest_launcher.inspect_environment()
+            self.assertEqual(dist_calls[0], 1)
+            names1 = {p["name"] for p in env1["python"]["packages"]}
+            self.assertEqual(names1, {"sys-pkg", "alpha-pkg"})
+
+            # Mutating returned list/dicts must not corrupt cache; second call hits cache
+            env1["python"]["packages"][0]["version"] = "corrupted"
+            fake_now[0] += 10.0
+            env2 = guest_launcher.inspect_environment()
+            self.assertEqual(dist_calls[0], 1)
+            self.assertNotEqual(env2["python"]["packages"][0]["version"], "corrupted")
+
+            # Adding a package to venv site-packages (updating dir mtime) invalidates cache
+            dist_b = os.path.join(venv_sp, "beta_pkg-2.0.0.dist-info")
+            os.makedirs(dist_b, exist_ok=True)
+            with open(os.path.join(dist_b, "METADATA"), "w", encoding="utf-8") as f:
+                f.write("Name: beta-pkg\nVersion: 2.0.0\nSummary: Beta\n")
+            st_sp = os.stat(venv_sp)
+            os.utime(venv_sp, ns=(st_sp.st_atime_ns, st_sp.st_mtime_ns + 2_000_000))
+            env3 = guest_launcher.inspect_environment()
+            self.assertEqual(dist_calls[0], 2)
+            names3 = {p["name"] for p in env3["python"]["packages"]}
+            self.assertEqual(names3, {"sys-pkg", "alpha-pkg", "beta-pkg"})
+
+            # Explicit invalidate_env_cache() forces refresh
+            guest_launcher.invalidate_env_cache()
+            guest_launcher.inspect_environment()
+            self.assertEqual(dist_calls[0], 3)
+
+            # Advancing past 30s TTL forces refresh
+            fake_now[0] += 35.0
+            guest_launcher.inspect_environment()
+            self.assertEqual(dist_calls[0], 4)
+
+            # Changing WORKSPACE_DIR invalidates cache immediately
+            other_ws = os.path.join(self.tmp.name, "other-workspace")
+            os.makedirs(other_ws, exist_ok=True)
+            with mock.patch.object(guest_launcher, "WORKSPACE_DIR", other_ws):
+                env5 = guest_launcher.inspect_environment()
+                self.assertEqual(dist_calls[0], 5)
+                self.assertEqual(
+                    {p["name"] for p in env5["python"]["packages"]}, {"sys-pkg"}
+                )
+
+            # uninstall_app() invokes invalidate_env_cache()
+            import hi0_app
+
+            user_root = os.path.join(self.tmp.name, "hi0-user-apps-env-cache")
+            script = os.path.join(self.tmp.name, "env_cached_app.py")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nprint('ok')\n")
+            reg = hi0_app.register_native_app(
+                name="Env Cached App", exec_spec=script, root=user_root
+            )
+            self.assertTrue(reg["ok"], reg)
+            with (
+                mock.patch.object(guest_launcher, "USER_APPS_DIR", user_root),
+                mock.patch.object(
+                    guest_launcher,
+                    "invalidate_env_cache",
+                    wraps=guest_launcher.invalidate_env_cache,
+                ) as inv_spy,
+            ):
+                rm = guest_launcher.uninstall_app("env-cached-app")
+                self.assertTrue(rm["ok"], rm)
+                inv_spy.assert_called_once()
 
 
 if __name__ == "__main__":
