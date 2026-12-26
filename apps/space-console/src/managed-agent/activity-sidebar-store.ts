@@ -753,25 +753,276 @@ function cleanOutputTitle(item: LiveWorkspaceOutput): string {
   return item.name.replace(/^\d{4}-\d{2}-\d{2}-/, '').replace(/\.[^.]+$/, '') || item.name;
 }
 
+const SCRATCH_OUTPUT_BASENAME_RE = /^(?:test(?:_bridge)?\.txt|_probe_api\.txt|tmp[_-].*)$/i;
+
+function isNonScratchOutput(item: LiveWorkspaceOutput): boolean {
+  const base = (item.name || item.path.split('/').pop() || '').trim();
+  return Boolean(base) && !SCRATCH_OUTPUT_BASENAME_RE.test(base);
+}
+
+interface ExtractedTraceDeliverable {
+  path: string;
+  title?: string;
+}
+
+function extractPresentedDeliverablesFromTrace(
+  trace: ManagedToolTrace,
+): ExtractedTraceDeliverable[] {
+  const low = trace.toolName.trim().toLowerCase();
+  if (
+    low !== 'hi0_present' &&
+    low !== 'hi0_artifact_publish' &&
+    low !== 'declare_output' &&
+    low !== 'present_output'
+  ) {
+    return [];
+  }
+  const results: ExtractedTraceDeliverable[] = [];
+  const seen = new Set<string>();
+  const pushItem = (rawPath?: string, rawTitle?: string) => {
+    const cleanPath = rawPath?.trim() ? normalizeWorkspaceRel(rawPath.trim()) : '';
+    const cleanTitle = rawTitle?.trim() || undefined;
+    if (!cleanPath && !cleanTitle) return;
+    const key = cleanPath || `title:${cleanTitle}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({ path: cleanPath, ...(cleanTitle ? { title: cleanTitle } : {}) });
+  };
+
+  for (const rawJson of [trace.inputPreview, trace.outputPreview]) {
+    const trimmed = rawJson?.trim() ?? '';
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const list = Array.isArray(parsed.outputs)
+        ? parsed.outputs
+        : Array.isArray(parsed.presented)
+          ? parsed.presented
+          : [];
+      for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        pushItem(
+          typeof rec.path === 'string' ? rec.path : undefined,
+          typeof rec.title === 'string' ? rec.title : undefined,
+        );
+      }
+      if (typeof parsed.path === 'string' || typeof parsed.title === 'string') {
+        pushItem(
+          typeof parsed.path === 'string' ? parsed.path : undefined,
+          typeof parsed.title === 'string' ? parsed.title : undefined,
+        );
+      }
+    } catch {
+      // Handle truncated JSON previews by extracting ordered path/title pairs
+      const pairRe =
+        /"path"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"title"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+      let m: RegExpExecArray | null;
+      while ((m = pairRe.exec(trimmed)) !== null) {
+        pushItem(
+          m[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+          m[2]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+        );
+      }
+      if (results.length === 0) {
+        const titleM = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
+        const pathM = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(trimmed);
+        if (titleM?.[1] || pathM?.[1]) {
+          pushItem(
+            pathM?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+            titleM?.[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\'),
+          );
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function extractDocumentHeadingFromWriteTrace(trace: ManagedToolTrace): string {
+  const low = trace.toolName.trim().toLowerCase();
+  if (low !== 'write_file') return '';
+  const pathHit = extractWrittenWorkspaceFileFromEntryOrTrace(
+    trace.toolName,
+    trace.inputPreview,
+    undefined,
+    trace.outputPreview,
+  );
+  if (pathHit && SCRATCH_OUTPUT_BASENAME_RE.test(pathHit.split('/').pop() || '')) {
+    return '';
+  }
+  const raw = trace.inputPreview?.trim() ?? '';
+  if (!raw.startsWith('{')) return '';
+
+  let content = '';
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.content === 'string') content = parsed.content;
+  } catch {
+    const m = /"content"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(raw);
+    if (m?.[1]) {
+      content = m[1]
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '\t')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+    }
+  }
+  if (!content) return '';
+
+  const mdHeading = content.match(/^\s*#\s+([^\n#]{2,64})/m);
+  if (mdHeading?.[1]?.trim()) {
+    return mdHeading[1].trim().replace(/[*_`]+/g, '').trim();
+  }
+  const htmlTitle = content.match(/<title>\s*([^<\n]{2,64})\s*<\/title>/i);
+  if (htmlTitle?.[1]?.trim()) {
+    return htmlTitle[1].trim();
+  }
+  return '';
+}
+
+function extractSemanticTitleFromTraces(
+  traces: readonly ManagedToolTrace[],
+  outputs: readonly LiveWorkspaceOutput[],
+): string {
+  // 1. Explicit human deliverable title from hi0_present / hi0_artifact_publish (prefer latest)
+  for (let i = traces.length - 1; i >= 0; i -= 1) {
+    const presented = extractPresentedDeliverablesFromTrace(traces[i]!);
+    const withTitle = presented.find((p) => p.title && !isTrivialVoiceGreetingTitle(p.title));
+    if (withTitle?.title) return withTitle.title;
+  }
+
+  // 2. Explicit schedule/timer title when a turn created or updated a scheduled task
+  for (let i = traces.length - 1; i >= 0; i -= 1) {
+    const tr = traces[i]!;
+    if (!/timer|reminder|schedule/i.test(tr.toolName)) continue;
+    const raw = tr.inputPreview?.trim() ?? '';
+    if (!raw.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.title === 'string' && parsed.title.trim()) {
+        return parsed.title.trim();
+      }
+    } catch {
+      const m = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
+      if (m?.[1]?.trim()) return m[1].replace(/\\"/g, '"').trim();
+    }
+  }
+
+  // 3. Explicit non-filename deliverable title on outputs
+  const titledOutput = outputs.find(
+    (o) => isNonScratchOutput(o) && o.title?.trim() && o.title.trim() !== o.name,
+  );
+  if (titledOutput?.title?.trim()) {
+    return titledOutput.title.trim();
+  }
+
+  // 4. Document `# Heading` or HTML `<title>` from substantive `write_file` traces
+  for (let i = traces.length - 1; i >= 0; i -= 1) {
+    const heading = extractDocumentHeadingFromWriteTrace(traces[i]!);
+    if (heading && !isTrivialVoiceGreetingTitle(heading)) {
+      return heading;
+    }
+  }
+
+  return '';
+}
+
+function cleanPromptFallbackTitle(rawText: string): string {
+  const trimmed = rawText.replace(/\s+/g, ' ').trim();
+  if (!trimmed || isTrivialVoiceGreetingTitle(trimmed)) return '';
+  const cleaned = trimmed
+    .replace(/^(?:请帮我|麻烦帮我|帮我|请给我|给我|请你|请|麻烦)\s*/u, '')
+    .replace(/^(?:please\s+)?(?:help me\s+)?(?:can you\s+)?/i, '')
+    .replace(/\/workspace\/(?:out|downloads)\/([^\s，,。]+)/g, '$1')
+    .replace(/https?:\/\/(?:www\.)?/gi, '')
+    .replace(/[，,。；;：:\s]+$/, '')
+    .trim();
+  const base = cleaned || trimmed;
+  return base.length > 48 ? `${base.slice(0, 48).trim()}…` : base;
+}
+
+function buildConcisePhaseTitle(
+  toolName: string,
+  parsed: ReturnType<typeof parseManagedToolTrace>,
+  locale: 'zh-Hans' | 'en',
+): string {
+  const isZh = locale === 'zh-Hans';
+  const low = toolName.trim().toLowerCase();
+  const summary = parsed.summary.trim();
+
+  if (!summary) {
+    return parsed.actionLabel || toolName;
+  }
+
+  // Command & Code Mode steps already carry a terminal icon; render the semantic summary directly
+  if (
+    low === 'shell' ||
+    low === 'shell_exec' ||
+    low === 'bash' ||
+    low === 'run_command' ||
+    low === 'hi0_execute' ||
+    low === 'execute_code'
+  ) {
+    return summary;
+  }
+
+  if (low === 'read_file') {
+    const isImage = /\.(?:png|jpe?g|webp|gif|svg|bmp)$/i.test(summary);
+    if (isImage) return isZh ? `查看 ${summary}` : `Inspect ${summary}`;
+    return isZh ? `读取 ${summary}` : `Read ${summary}`;
+  }
+  if (low === 'write_file') {
+    return isZh ? `写入 ${summary}` : `Write ${summary}`;
+  }
+  if (low === 'edit_file' || low === 'patch_file') {
+    return isZh ? `编辑 ${summary}` : `Edit ${summary}`;
+  }
+  if (low === 'glob_files' || low === 'grep_files') {
+    return isZh ? `查找 ${summary}` : `Find ${summary}`;
+  }
+  if (low === 'search_web') {
+    return isZh ? `搜索 ${summary}` : `Search ${summary}`;
+  }
+  if (low === 'web_fetch') {
+    return isZh ? `读取 ${summary}` : `Fetch ${summary}`;
+  }
+  if (low === 'hi0_present' || low === 'declare_output') {
+    return isZh ? `展示 ${summary}` : `Present ${summary}`;
+  }
+  if (low === 'hi0_artifact_publish') {
+    return isZh ? `发布 ${summary}` : `Publish ${summary}`;
+  }
+  if (low.includes('timer') || low.includes('reminder') || low.includes('schedule')) {
+    return isZh ? `创建计划任务 · ${summary}` : `Schedule · ${summary}`;
+  }
+
+  return summary;
+}
+
 function resolveLatestTurnTaskTitle(
   detail: ManagedSessionSummary | ManagedSessionDetail,
   linkedOutputs: readonly LiveWorkspaceOutput[],
   fallbackUntitled: string,
 ): string {
   if ('messages' in detail && Array.isArray(detail.messages)) {
+    const allTraces = detail.messages.flatMap((m) => m.toolTraces ?? []);
+    const traceTitle = extractSemanticTitleFromTraces(allTraces, linkedOutputs);
+    if (traceTitle) return traceTitle;
+
     const userTurns = detail.messages.filter(
       (m) => m.role === 'user' && m.text.trim() && !isTrivialVoiceGreetingTitle(m.text),
     );
     if (userTurns.length >= 2) {
       const latestUser = userTurns[userTurns.length - 1]!;
       const newerDeliverable = linkedOutputs.find(
-        (o) => (o.mtimeMs ?? 0) >= latestUser.createdAt - 1_000,
+        (o) => isNonScratchOutput(o) && (o.mtimeMs ?? 0) >= latestUser.createdAt - 1_000,
       );
       if (newerDeliverable) {
         return cleanOutputTitle(newerDeliverable);
       }
-      const oneLine = latestUser.text.trim().replace(/\s+/g, ' ');
-      return oneLine.length > 56 ? `${oneLine.slice(0, 56)}…` : oneLine;
+      const cleaned = cleanPromptFallbackTitle(latestUser.text);
+      if (cleaned) return cleaned;
     }
   }
   return resolveTaskDisplayTitle(detail, linkedOutputs, fallbackUntitled);
@@ -1206,9 +1457,7 @@ function synthesizeManagedHierarchyAndEntries(opts: {
       const stepStart = tr.startedAt || detail.createdAt || nowMs;
       const stepEnd = stepRunning ? nowMs : (tr.endedAt ?? tr.startedAt ?? stepStart);
       const stepElapsed = Math.max(0, stepEnd - stepStart);
-      const phaseTitle = parsed.summary
-        ? `${parsed.actionLabel} · ${parsed.summary}`
-        : parsed.actionLabel || tr.toolName;
+      const phaseTitle = buildConcisePhaseTitle(tr.toolName, parsed, locale);
       const producedPaths = parsed.producedOutputs.map((o) => normalizeWorkspaceRel(o.path));
       const explicitPath =
         stepStatus !== 'error'
@@ -1601,15 +1850,26 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
   const claimedOutputRels = new Set<string>();
   for (const bucket of buckets) {
     const bucketRels = new Set<string>();
-    const pushRel = (rawPath: string | undefined) => {
+    const pushRel = (rawPath: string | undefined, explicitTitle?: string) => {
       if (!rawPath) return;
       const rel = normalizeWorkspaceRel(rawPath.replace(/^[+-~?]\s+/, '').trim());
-      if (!rel || bucketRels.has(rel)) return;
+      if (!rel) return;
+      if (bucketRels.has(rel)) {
+        if (explicitTitle) {
+          const existing = bucket.outputs.find((o) => normalizeWorkspaceRel(o.path) === rel);
+          if (existing && !existing.title) {
+            existing.title = explicitTitle;
+          }
+        }
+        return;
+      }
       bucketRels.add(rel);
       claimedOutputRels.add(rel);
       const hit = outputsByRel.get(rel);
       if (hit) {
-        bucket.outputs.push(hit);
+        bucket.outputs.push(
+          explicitTitle && !hit.title ? { ...hit, title: explicitTitle } : hit,
+        );
       } else {
         const area: LiveWorkspaceOutput['area'] = rel.startsWith('out/')
           ? 'out'
@@ -1619,6 +1879,7 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
         bucket.outputs.push({
           name: rel.split('/').pop() || rel,
           path: rel,
+          ...(explicitTitle ? { title: explicitTitle } : {}),
           area,
           size: 0,
           mtimeMs: bucket.endedAt || bucket.startedAt,
@@ -1629,9 +1890,26 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
     };
 
     for (const tr of bucket.traces) {
+      const lowTool = tr.toolName.trim().toLowerCase();
+      const isReadOnlyInspection =
+        lowTool === 'read_file' || lowTool === 'glob_files' || lowTool === 'grep_files';
       const parsed = parseManagedToolTrace(tr, outputsByRel, locale);
-      for (const prod of parsed.producedOutputs) {
-        pushRel(prod.path);
+      for (const presented of extractPresentedDeliverablesFromTrace(tr)) {
+        if (presented.path) pushRel(presented.path, presented.title);
+      }
+      if (!isReadOnlyInspection) {
+        for (const prod of parsed.producedOutputs) {
+          // Heuristic path mentions inside shell/hi0_execute inputs (e.g. `csv_path = "/workspace/out/old.csv"`)
+          // are inputs unless the file was actually written/modified during this turn's time window.
+          if (
+            prod.mtimeMs &&
+            bucket.startedAt > 0 &&
+            prod.mtimeMs < bucket.startedAt - 2_000
+          ) {
+            continue;
+          }
+          pushRel(prod.path);
+        }
       }
       if (tr.status !== 'failed' && !tr.isError) {
         const explicit = extractWrittenWorkspaceFileFromEntryOrTrace(
@@ -1640,7 +1918,10 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
           parsed.summary,
           tr.outputPreview,
         );
-        if (explicit) pushRel(explicit);
+        if (explicit) {
+          const heading = extractDocumentHeadingFromWriteTrace(tr);
+          pushRel(explicit, heading || undefined);
+        }
       }
     }
   }
@@ -1659,7 +1940,8 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
         break;
       }
     }
-    const resolvedTarget = target ?? latest;
+    const resolvedTarget = target ?? (outMtime <= 0 ? latest : null);
+    if (!resolvedTarget) continue;
     resolvedTarget.outputs.push(out);
     claimedOutputRels.add(rel);
   }
@@ -1812,16 +2094,14 @@ export function selectActivityTaskCards(
             cardRunning ? (streaming?.startedAt || heartbeat?.timestamp || nowMs) : 0,
           );
 
-          const cleanUserTitle =
-            bucket.userText && !isTrivialVoiceGreetingTitle(bucket.userText)
-              ? (() => {
-                  const oneLine = bucket.userText.replace(/\s+/g, ' ').trim();
-                  return oneLine.length > 56 ? `${oneLine.slice(0, 56)}…` : oneLine;
-                })()
-              : '';
+          const semanticTitle = extractSemanticTitleFromTraces(bucket.traces, bucket.outputs);
+          const cleanUserTitle = cleanPromptFallbackTitle(bucket.userText);
+          const primaryBucketOutput =
+            bucket.outputs.find((o) => isNonScratchOutput(o)) ?? bucket.outputs[0];
           const cardTitle =
+            semanticTitle ||
             cleanUserTitle ||
-            (bucket.outputs[0] ? cleanOutputTitle(bucket.outputs[0]) : '') ||
+            (primaryBucketOutput ? cleanOutputTitle(primaryBucketOutput) : '') ||
             fallbackUntitled;
 
           const cardStatus: ActivityTaskCardItem['status'] = cardRunning
@@ -1870,8 +2150,15 @@ export function selectActivityTaskCards(
           });
 
           const lowCardTitle = cardTitle.trim().toLowerCase();
+          const lowUserText = bucket.userText.trim().toLowerCase();
+          const createdScheduleInTurn = bucket.traces.some((tr) =>
+            /timer|reminder|schedule/i.test(tr.toolName),
+          );
           const isScheduledRun =
-            scheduledTitleSet.has(lowCardTitle) || scheduledPromptSet.has(lowCardTitle);
+            !createdScheduleInTurn &&
+            (scheduledTitleSet.has(lowCardTitle) ||
+              scheduledPromptSet.has(lowCardTitle) ||
+              scheduledPromptSet.has(lowUserText));
 
           cards.push({
             key: cardKey,

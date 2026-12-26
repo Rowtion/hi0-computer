@@ -3,6 +3,7 @@ import type { ControlState } from '@hi0/protocol';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -24,9 +25,10 @@ import {
 import { ActivityTimeline } from '../agent-island/ActivityTimeline';
 import { NeedsYouTray } from '../agent-island/NeedsYouTray';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
-import { useI18n } from '../i18n';
+import { formatDuration, useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
+import { deliverableMicroBadge } from '../lib/task-history-model';
 import type { BlockedAgentNotice, LiveWorkspaceOutput } from '../types/activity';
 import {
   Button,
@@ -621,7 +623,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   onModifyScheduleInChat,
   onOpenOutputItem,
 }: ActivitySidebarProps) {
-  const { formatDate, t } = useI18n();
+  const { formatDate, locale, t, tp } = useI18n();
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const hydratedSessionsRef = useRef<Set<string>>(new Set());
   const lastFocusSeqRef = useRef<number | null>(requestedFocus?.seq ?? null);
@@ -1182,15 +1184,49 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     const isExpanded = expandedTaskKey === card.key;
     const isCollapsing = !isExpanded && Boolean(collapsingTaskKeys[card.key]);
     const showDetailDrawer = isExpanded || isCollapsing;
-    const subtitle = formatActivityRelativeTime(
+    const relativeTime = formatActivityRelativeTime(
       card.latestActivityAt,
       nowMs,
       t as (key: never, params?: Record<string, string | number>) => string,
       card.isScheduledRun,
     );
+    const phaseCount = card.hierarchy.phases.length;
+    const totalPhaseMs = card.hierarchy.phases.reduce(
+      (sum, phase) => sum + Math.max(0, phase.elapsedMs || 0),
+      0,
+    );
+    const subtitle =
+      isExpanded && phaseCount > 0
+        ? [
+            relativeTime,
+            tp('activity.run.phases', phaseCount),
+            totalPhaseMs > 0
+              ? formatDuration(totalPhaseMs, { running: card.status === 'running' }, locale)
+              : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : relativeTime;
     const cardNeedsYou =
       Boolean(card.pendingQuestion) ||
       (card.status === 'running' && (isAwaitingHuman || Boolean(activeBlockedNotice)));
+    const featuredDeliverables = (() => {
+      if (!showDetailDrawer || card.outputs.length === 0) return [];
+      const scratchRe = /^(?:test(?:_bridge)?\.txt|_probe_api\.txt|tmp[_-].*)$/i;
+      const nonScratch = card.outputs.filter(
+        (o) => !o.isDirectory && !scratchRe.test(o.name || o.path.split('/').pop() || ''),
+      );
+      const pool = nonScratch.length > 0 ? nonScratch : card.outputs.filter((o) => !o.isDirectory);
+      const seen = new Set<string>();
+      const deduped: LiveWorkspaceOutput[] = [];
+      for (const item of pool) {
+        const rel = normalizeWorkspaceRel(item.path);
+        if (!rel || seen.has(rel)) continue;
+        seen.add(rel);
+        deduped.push(item);
+      }
+      return deduped.slice(0, 3);
+    })();
 
     return (
       <div
@@ -1312,6 +1348,41 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                     onOpenOutputItem?.(rel, card.outputs);
                   }}
                 />
+
+                {featuredDeliverables.length > 0 && onOpenOutputItem ? (
+                  <div className="hi0-m3-deliverables" data-role="card-deliverables">
+                    {featuredDeliverables.map((item) => {
+                      const rel = normalizeWorkspaceRel(item.path);
+                      const badge = deliverableMicroBadge(item.name || rel);
+                      const label = item.title?.trim() || item.name || rel.split('/').pop() || rel;
+                      return (
+                        <ChromeButton
+                          key={rel}
+                          className="hi0-m3-deliverable-chip"
+                          data-action="open-card-deliverable"
+                          data-path={rel}
+                          title={label}
+                          onClick={() => onOpenOutputItem(rel, card.outputs)}
+                        >
+                          <span
+                            className="hi0-m3-deliverable-badge"
+                            data-kind={badge.kind}
+                            aria-hidden="true"
+                          >
+                            {badge.ext}
+                          </span>
+                          <span className="hi0-m3-deliverable-title">{label}</span>
+                          <ArrowUpRight
+                            size={13}
+                            strokeWidth={2}
+                            className="hi0-m3-deliverable-arrow"
+                            aria-hidden="true"
+                          />
+                        </ChromeButton>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>

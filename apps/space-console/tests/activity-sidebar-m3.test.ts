@@ -2240,21 +2240,245 @@ test('selectActivityTaskCards splits multiple substantive task turns inside a si
   // 2 substantive turns -> 2 independent task cards (trivial chat turn excluded!)
   assert.equal(cards.length, 2);
 
-  // Newest card retains `managed:${sessionId}` for deep links & carries its own title/output
+  // Newest card retains `managed:${sessionId}` for deep links & promotes explicit deliverable title over raw prompt
   assert.equal(cards[0]!.key, `managed:${mainSession.id}`);
   assert.equal(cards[0]!.sessionId, mainSession.id);
-  assert.match(cards[0]!.title, /肺腺癌公共数据集/);
+  assert.equal(cards[0]!.title, 'LUAD DEG Report');
   assert.deepEqual(
     cards[0]!.outputs.map((o) => o.path),
     ['out/luad-deg-report.html'],
   );
 
-  // Earlier substantive turn gets its own card with its own title & output
+  // Earlier substantive turn gets its own card with cleaned prompt fallback (strips raw scheme/filler) & its own output
   assert.equal(cards[1]!.key, `managed:${mainSession.id}:turn:m_u1`);
   assert.equal(cards[1]!.sessionId, mainSession.id);
   assert.match(cards[1]!.title, /news\.ycombinator\.com/);
+  assert.doesNotMatch(cards[1]!.title, /^帮我/);
   assert.deepEqual(
     cards[1]!.outputs.map((o) => o.path),
     ['hn-top3.md'],
   );
+});
+
+test('ActivitySidebar semantic turn titles, concise icon-backed phase titles, and Tier-3 deliverable footer strip', async () => {
+  const { setLocale } = await import('../src/i18n');
+  const { selectActivityTaskCards } = await import('../src/managed-agent/activity-sidebar-store');
+  const { ActivitySidebar } = await import('../src/managed-agent/ActivitySidebar');
+
+  await setLocale('zh-Hans', { persist: false, syncStorage: false });
+  const now = 1_766_300_000_000;
+  const session: ManagedSessionSummary = {
+    id: 'sess_hierarchy_polish',
+    agentId: 'default-operator',
+    title: '基于 /workspace/out/GSE40419_significant_DEGs.csv...',
+    status: 'idle',
+    provider: 'gemini',
+    model: 'gemini-4-neon',
+    createdAt: now - 3600_000,
+    updatedAt: now - 10_000,
+  };
+  const detail: ManagedSessionDetail = {
+    ...session,
+    messages: [
+      {
+        id: 'u_sched',
+        sessionId: session.id,
+        role: 'user',
+        text: '请帮我创建一个定时任务：标题为「每日工作区健康巡检」，每天早上 9:00 执行',
+        mode: 'prompt',
+        createdAt: now - 1800_000,
+      },
+      {
+        id: 'a_sched',
+        sessionId: session.id,
+        role: 'assistant',
+        text: '已创建并启用定时任务。',
+        toolTraces: [
+          {
+            callId: 'c_sched',
+            toolName: 'timer_and_reminder',
+            status: 'completed',
+            startedAt: now - 1799_000,
+            endedAt: now - 1798_500,
+            inputPreview: JSON.stringify({
+              action: 'schedule_task',
+              title: '每日工作区健康巡检',
+              cadence: 'daily',
+              timeOfDay: '09:00',
+            }),
+            outputPreview: '{"ok":true}',
+          },
+        ],
+        createdAt: now - 1798_000,
+      },
+      {
+        id: 'u_deg',
+        sessionId: session.id,
+        role: 'user',
+        text: '基于 /workspace/out/GSE40419_significant_DEGs.csv，绘制 Top 15 对比柱状图并保存汇总',
+        mode: 'prompt',
+        createdAt: now - 30_000,
+      },
+      {
+        id: 'a_deg',
+        sessionId: session.id,
+        role: 'assistant',
+        text: '已完成统计与绘图。',
+        toolTraces: [
+          {
+            callId: 'c_read_csv',
+            toolName: 'read_file',
+            status: 'completed',
+            startedAt: now - 25_000,
+            endedAt: now - 24_990,
+            inputPreview: JSON.stringify({ path: '/workspace/out/GSE40419_significant_DEGs.csv' }),
+            outputPreview: '1| gene,log2FC',
+          },
+          {
+            callId: 'c_shell_env',
+            toolName: 'shell',
+            status: 'completed',
+            startedAt: now - 24_000,
+            endedAt: now - 21_800,
+            inputPreview: JSON.stringify({
+              command: 'uv pip install matplotlib pandas',
+              description: '安装绘图库并检查中文字体',
+            }),
+            outputPreview: 'ok',
+          },
+          {
+            callId: 'c_code_mode',
+            toolName: 'hi0_execute',
+            status: 'completed',
+            startedAt: now - 21_500,
+            endedAt: now - 20_200,
+            inputPreview: JSON.stringify({
+              code: 'hi0.phase("读取并统计 GSE40419 显著差异基因")\ncsv_path = "/workspace/out/GSE40419_significant_DEGs.csv"\n',
+            }),
+            outputPreview: '{"ok":true}',
+          },
+          {
+            callId: 'c_read_png',
+            toolName: 'read_file',
+            status: 'completed',
+            startedAt: now - 20_000,
+            endedAt: now - 19_967,
+            inputPreview: JSON.stringify({ path: '/workspace/out/luad_top15_bar.png' }),
+            outputPreview: 'Read image',
+          },
+          {
+            callId: 'c_present',
+            toolName: 'hi0_present',
+            status: 'completed',
+            startedAt: now - 19_000,
+            endedAt: now - 18_986,
+            inputPreview: JSON.stringify({
+              openOnStage: true,
+              outputs: [
+                {
+                  path: '/workspace/out/luad_top15_bar.png',
+                  title: '肺腺癌 GSE40419 Top 15 上调与下调基因对比柱状图',
+                },
+                {
+                  path: '/workspace/out/luad_top15_summary.md',
+                  title: '肺腺癌 GSE40419 显著差异基因 Top 15 汇总报告',
+                },
+              ],
+            }),
+            outputPreview: '{"ok":true}',
+          },
+        ],
+        createdAt: now - 10_000,
+      },
+    ],
+  };
+
+  const cards = selectActivityTaskCards({
+    sessions: [session],
+    sessionDetails: { [session.id]: detail },
+    liveHierarchies: [],
+    activityEntries: [],
+    outputs: [
+      {
+        name: 'GSE40419_significant_DEGs.csv',
+        path: 'out/GSE40419_significant_DEGs.csv',
+        title: 'GSE40419 显著差异基因总表',
+        area: 'out',
+        size: 284_098,
+        mtimeMs: now - 3_600_000,
+        isDirectory: false,
+        sessionId: session.id,
+      },
+      {
+        name: 'luad_top15_bar.png',
+        path: 'out/luad_top15_bar.png',
+        area: 'out',
+        size: 415_332,
+        mtimeMs: now - 19_500,
+        isDirectory: false,
+        sessionId: session.id,
+      },
+      {
+        name: 'luad_top15_summary.md',
+        path: 'out/luad_top15_summary.md',
+        area: 'out',
+        size: 3_200,
+        mtimeMs: now - 19_400,
+        isDirectory: false,
+        sessionId: session.id,
+      },
+    ],
+    scheduledTasks: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  assert.equal(cards.length, 2);
+  // Top card gets crisp deliverable title instead of raw `/workspace/out/...` prompt
+  assert.equal(cards[0]!.title, '肺腺癌 GSE40419 Top 15 上调与下调基因对比柱状图');
+  // Read-only input CSV must NOT be misclassified as an output deliverable of this turn
+  assert.deepEqual(
+    cards[0]!.outputs.map((o) => o.path),
+    ['out/luad_top15_bar.png', 'out/luad_top15_summary.md'],
+  );
+  // Schedule-creation turn gets schedule title and is NOT mislabeled as a scheduled run
+  assert.equal(cards[1]!.title, '每日工作区健康巡检');
+  assert.equal(cards[1]!.isScheduledRun, false);
+
+  // Phase titles omit redundant `运行命令 · ` / `读写文件 · ` prefixes and differentiate read vs image inspect
+  const phaseTitles = cards[0]!.hierarchy.phases.map((p) => p.title);
+  assert.deepEqual(phaseTitles, [
+    '读取 GSE40419_significant_DEGs.csv',
+    '安装绘图库并检查中文字体',
+    '读取并统计 GSE40419 显著差异基因',
+    '查看 luad_top15_bar.png',
+    '展示 肺腺癌 GSE40419 Top 15 上调与下调基因对比柱状图',
+  ]);
+  for (const pt of phaseTitles) {
+    assert.doesNotMatch(pt, /^(?:运行命令|读写文件|发布产出)\s*·/);
+  }
+
+  // Expanded SSR renders Tier-1 meta subtitle + Tier-3 clickable deliverable footer chips
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(ActivitySidebar, {
+      visible: true,
+      open: true,
+      initialView: { kind: 'task-detail', taskKey: cards[0]!.key },
+      cards,
+      scheduledTasks: [],
+      controlState: 'HUMAN_TAKEOVER',
+      onAskAboutTask: () => undefined,
+      onOpenOutputItem: () => undefined,
+    }),
+  );
+  assert.match(expandedHtml, /5 阶段/);
+  assert.match(expandedHtml, /data-role="card-deliverables"/);
+  assert.match(expandedHtml, /data-action="open-card-deliverable"/);
+  assert.match(expandedHtml, />PNG</);
+  assert.match(expandedHtml, />MD</);
+  assert.match(expandedHtml, /肺腺癌 GSE40419 显著差异基因 Top 15 汇总报告/);
 });

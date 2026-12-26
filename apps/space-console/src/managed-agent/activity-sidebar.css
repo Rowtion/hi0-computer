@@ -466,11 +466,23 @@
 }
 
 .hi0-m3-task-card__head {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
   gap: var(--space-1);
   padding-right: var(--space-2);
+}
+
+.hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__head::after {
+  content: '';
+  position: absolute;
+  left: var(--space-4);
+  right: var(--space-4);
+  bottom: 0;
+  height: 1px;
+  background: color-mix(in oklab, var(--md-sys-color-outline-variant) 68%, transparent);
+  pointer-events: none;
 }
 
 .hi0-m3-task-card--expandable[data-expanded='false'] .hi0-m3-task-card__head {
@@ -493,7 +505,17 @@
   cursor: pointer;
 }
 
+.hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__main {
+  min-height: 64px;
+  padding: var(--space-3) var(--space-2) var(--space-3) var(--space-4);
+}
+
 .hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__title {
+  font-size: var(--text-control);
+  font-weight: 600;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+  color: var(--md-sys-color-on-surface);
   white-space: normal;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -663,7 +685,7 @@
 }
 
 .hi0-m3-detail-stream {
-  padding: 0 var(--space-4) var(--space-3);
+  padding: var(--space-2) var(--space-3) var(--space-3);
   border: 0;
   background: transparent;
   color: var(--hi0-ink);
@@ -688,7 +710,215 @@
 
 .hi0-m3-detail-stream .hi0-hier {
   padding: 0;
+  gap: var(--space-1);
+}
+
+/* Tier 2 — Scannable Single-Line Vertical Timeline Rail inside Embedded Task Cards */
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phases {
+  position: relative;
+  gap: 1px;
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phases::before {
+  content: '';
+  position: absolute;
+  top: 15px;
+  bottom: 15px;
+  left: 15px;
+  width: 1px;
+  background: color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
+  pointer-events: none;
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phases:has(> :only-child)::before {
+  display: none;
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-item {
+  position: relative;
+  border-radius: var(--md-sys-shape-corner-md);
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-btn {
+  align-items: center;
+  min-height: 30px;
+  padding: 5px var(--space-2);
   gap: var(--space-2);
+  border-radius: var(--md-sys-shape-corner-md);
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-icon {
+  position: relative;
+  z-index: 1;
+  width: 18px;
+  height: 18px;
+  margin-top: 0;
+  margin-left: -1px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.92;
+}
+
+.hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-item[data-expanded='true']
+  .hi0-hier__phase-icon {
+  background: var(--md-sys-color-surface-container);
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-title {
+  font-size: var(--text-caption);
+  font-weight: 430;
+  line-height: 1.35;
+  color: color-mix(in oklab, var(--md-sys-color-on-surface) 86%, transparent);
+  display: block;
+  -webkit-line-clamp: unset;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-item[data-expanded='true']
+  .hi0-hier__phase-title {
+  white-space: normal;
+  overflow: visible;
+  color: var(--md-sys-color-on-surface);
+  font-weight: 500;
+}
+
+/* Soften recovered intermediate errors inside a completed card so they don't overpower final outcomes */
+.hi0-m3-task-card[data-status='ok']
+  .hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-item[data-status='error']:not([data-expanded='true'])
+  .hi0-hier__phase-title {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-m3-task-card[data-status='ok']
+  .hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-btn[data-status='error']
+  .hi0-hier__phase-icon {
+  color: color-mix(in oklab, var(--md-sys-color-error) 76%, var(--md-sys-color-on-surface-variant));
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-elapsed {
+  min-width: auto;
+  height: auto;
+  line-height: 1.2;
+  font-size: var(--text-eyebrow);
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.68;
+}
+
+.hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-chev {
+  margin-top: 0;
+  opacity: 0.34;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform 160ms var(--ease-standard);
+}
+
+.hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-btn:hover
+  .hi0-hier__phase-chev,
+.hi0-m3-detail-stream
+  .hi0-hier[data-embedded='true']
+  .hi0-hier__phase-item[data-expanded='true']
+  .hi0-hier__phase-chev {
+  opacity: 0.88;
+}
+
+/* Tier 3 — Highlighted Clickable Deliverable Footer Strip */
+.hi0-m3-deliverables {
+  margin-top: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 62%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.hi0-m3-deliverable-chip {
+  width: 100%;
+  min-height: 36px;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--md-sys-shape-corner-md);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-m3-deliverable-chip:hover {
+  background: var(--md-sys-color-surface-container-high);
+  border-color: color-mix(in oklab, var(--md-sys-color-primary) 42%, var(--md-sys-color-outline-variant));
+}
+
+.hi0-m3-deliverable-badge {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--md-sys-shape-corner-xs);
+  background: color-mix(in oklab, var(--md-sys-color-primary) 16%, transparent);
+  color: var(--md-sys-color-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-m3-deliverable-badge[data-kind='image'] {
+  background: color-mix(in oklab, var(--md-sys-color-tertiary) 18%, transparent);
+  color: var(--md-sys-color-tertiary);
+}
+
+.hi0-m3-deliverable-badge[data-kind='data'] {
+  background: color-mix(in oklab, var(--md-sys-color-secondary) 18%, transparent);
+  color: var(--md-sys-color-secondary);
+}
+
+.hi0-m3-deliverable-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: 520;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-m3-deliverable-arrow {
+  flex-shrink: 0;
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.7;
+  transition:
+    transform var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-m3-deliverable-chip:hover .hi0-m3-deliverable-arrow {
+  color: var(--md-sys-color-primary);
+  opacity: 1;
+  transform: translate(1px, -1px);
 }
 
 /* ── Dark-Locked Overflow Menus (`⋯` Task Menu & `⋮` Schedule Menu) ── */
