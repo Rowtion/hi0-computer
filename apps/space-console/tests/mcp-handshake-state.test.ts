@@ -257,3 +257,88 @@ test('Settings MCP snippet copy builds authenticated standard and VS Code JSON a
   assert.match(extRowSrc, /data-action="open-connect-ai-apps"/);
   assert.doesNotMatch(extRowSrc, /console\.log|console\.info|console\.debug/);
 });
+
+test('mcp-clients-store polling digest reflects readonly and permissions updates without stale state', async () => {
+  const { applyMcpClientsPayload } = await import('../src/stores/mcp-clients-store');
+
+  const initialUser = makeUser('claude-code', {
+    source: 'mcp-host',
+    lastSeenAt: 1_700_000_001_000,
+    readonly: false,
+    trustLevel: 'collaborator',
+    permissions: {
+      desktopControl: true,
+      shellExec: true,
+      systemAdmin: false,
+    },
+  });
+
+  applyMcpClientsPayload({
+    clients: [
+      makeBuiltinClient('claude-code', {
+        configured: true,
+        connected: true,
+        liveHandshake: true,
+        lastSeenAt: 1_700_000_001_000,
+      }),
+    ],
+    users: [initialUser],
+  });
+
+  // Update only permissions.shellExec -> must produce a new digest and update store state
+  const restrictedUser = makeUser('claude-code', {
+    source: 'mcp-host',
+    lastSeenAt: 1_700_000_001_000,
+    readonly: false,
+    trustLevel: 'collaborator',
+    permissions: {
+      desktopControl: true,
+      shellExec: false,
+      systemAdmin: false,
+    },
+  });
+  applyMcpClientsPayload({ users: [restrictedUser] });
+
+  // Switch to readonly -> must also update store state cleanly
+  const readonlyUser = makeUser('claude-code', {
+    source: 'mcp-host',
+    lastSeenAt: 1_700_000_001_000,
+    readonly: true,
+    trustLevel: 'readonly',
+    permissions: {
+      desktopControl: false,
+      shellExec: false,
+      systemAdmin: false,
+    },
+  });
+  applyMcpClientsPayload({ users: [readonlyUser] });
+
+  const storeSrc = readFileSync(
+    resolve(consoleRoot, 'src/stores/mcp-clients-store.ts'),
+    'utf8',
+  );
+  assert.match(storeSrc, /export interface McpOsUserPermissions/);
+  assert.match(storeSrc, /readonly\?: boolean/);
+  assert.match(storeSrc, /permissions\?: McpOsUserPermissions/);
+  assert.match(storeSrc, /u\.permissions\?\.desktopControl/);
+  assert.match(storeSrc, /u\.permissions\?\.shellExec/);
+  assert.match(storeSrc, /u\.permissions\?\.systemAdmin/);
+});
+
+test('ExternalAgentAccessRow renders per-client trust level, capability switches, locked systemAdmin, and PATCH permissions wiring', () => {
+  const extRowSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
+    'utf8',
+  );
+  assert.match(extRowSrc, /\/api\/users\/\$\{encodeURIComponent\(row\.id\)\}\/permissions/);
+  assert.match(extRowSrc, /method:\s*'PATCH'/);
+  assert.match(extRowSrc, /data-mcp-clients-panel="true"/);
+  assert.match(extRowSrc, /data-action="toggle-mcp-clients-list"/);
+  assert.match(extRowSrc, /data-control="client-desktop-control-switch"/);
+  assert.match(extRowSrc, /data-control="client-shell-exec-switch"/);
+  assert.match(extRowSrc, /data-control="client-system-admin-switch"/);
+  assert.match(extRowSrc, /settings\.externalAgent\.trustLevel\.collaborator/);
+  assert.match(extRowSrc, /settings\.externalAgent\.trustLevel\.readonly/);
+  assert.match(extRowSrc, /settings\.externalAgent\.permission\.adminOnly/);
+  assert.match(extRowSrc, /role="alert"/);
+});

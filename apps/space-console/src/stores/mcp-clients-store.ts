@@ -9,14 +9,22 @@ import {
   type HostMcpClientStatus,
 } from '../onboarding/ai-agents';
 
+export interface McpOsUserPermissions {
+  desktopControl: boolean;
+  shellExec: boolean;
+  systemAdmin: boolean;
+}
+
 export interface McpOsUser {
   id: string;
   displayName: string;
   role: 'admin' | 'agent';
   source: 'builtin' | 'mcp-host' | 'manual';
   enabled: boolean;
+  readonly?: boolean;
   color: string;
   trustLevel: 'collaborator' | 'sandbox' | 'readonly';
+  permissions?: McpOsUserPermissions;
   homeDir: string;
   tokenPreview: string;
   autoNamePending?: boolean;
@@ -203,7 +211,10 @@ function computeDigest(clients: HostMcpClientStatus[], users: McpOsUser[]): stri
     )
     .join('|');
   const uPart = users
-    .map((u) => `${u.id}:${u.displayName}:${u.enabled ? 1 : 0}:${u.lastSeenAt ?? 0}:${u.actionCount}:${u.tokenPreview}`)
+    .map(
+      (u) =>
+        `${u.id}:${u.displayName}:${u.enabled ? 1 : 0}:${u.trustLevel}:${u.readonly ? 1 : 0}:${u.permissions?.desktopControl ? 1 : 0}:${u.permissions?.shellExec ? 1 : 0}:${u.permissions?.systemAdmin ? 1 : 0}:${u.lastSeenAt ?? 0}:${u.actionCount}:${u.tokenPreview}`,
+    )
     .join('|');
   return `${cPart}||${uPart}`;
 }

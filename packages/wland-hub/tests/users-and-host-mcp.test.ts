@@ -1470,3 +1470,232 @@ test('Settings-provisioned per-client Bearer token passes POST /mcp initialize w
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('PATCH /api/users/:id/permissions validates payloads, enforces privilege boundaries, persists changes, and takes immediate effect on /mcp', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-user-perms-endpoint-'));
+  try {
+    const hubHome = join(tmp, 'home');
+    mkdirSync(hubHome, { recursive: true });
+    const usersStorePath = join(tmp, 'users.json');
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      usersStorePath,
+      baseDataDir: tmp,
+      hostBrowser: null,
+    });
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+    try {
+      // Create an external MCP agent user
+      const createRes = await fetch(`${hub.url}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ id: 'claude-code', displayName: 'Claude Code' }),
+      });
+      assert.equal(createRes.status, 200);
+      const created = (await createRes.json()) as {
+        ok: boolean;
+        token: string;
+        user: {
+          id: string;
+          readonly: boolean;
+          trustLevel: string;
+          permissions: { desktopControl: boolean; shellExec: boolean; systemAdmin: boolean };
+        };
+      };
+      assert.equal(created.ok, true);
+      assert.equal(created.user.trustLevel, 'collaborator');
+      assert.equal(created.user.readonly, false);
+      assert.deepEqual(created.user.permissions, {
+        desktopControl: true,
+        shellExec: true,
+        systemAdmin: false,
+      });
+
+      // 1. Validation: invalid trustLevel, non-boolean permissions, empty body, missing user
+      const badTrustRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ trustLevel: 'superadmin' }),
+      });
+      assert.equal(badTrustRes.status, 400);
+
+      const badPermTypeRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ permissions: { shellExec: 'yes' } }),
+      });
+      assert.equal(badPermTypeRes.status, 400);
+
+      const emptyBodyRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({}),
+      });
+      assert.equal(emptyBodyRes.status, 400);
+
+      const missingUserRes = await fetch(`${hub.url}/api/users/nonexistent-client/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ trustLevel: 'readonly' }),
+      });
+      assert.equal(missingUserRes.status, 404);
+
+      // 2. Privilege boundaries: built-in admin cannot be modified; agent cannot escalate to systemAdmin
+      const adminPatchRes = await fetch(`${hub.url}/api/users/admin/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ trustLevel: 'readonly' }),
+      });
+      assert.equal(adminPatchRes.status, 403);
+
+      const escalateRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ permissions: { systemAdmin: true } }),
+      });
+      assert.equal(escalateRes.status, 403);
+
+      // 3. Switch to readonly: persists readonly=true, desktopControl=false, shellExec=false, no token leaked
+      const readonlyRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ trustLevel: 'readonly' }),
+      });
+      assert.equal(readonlyRes.status, 200);
+      const readonlyJson = (await readonlyRes.json()) as {
+        ok: boolean;
+        user: Record<string, unknown> & {
+          id: string;
+          readonly: boolean;
+          trustLevel: string;
+          permissions: { desktopControl: boolean; shellExec: boolean; systemAdmin: boolean };
+        };
+        users: Array<Record<string, unknown> & { id: string; readonly: boolean; trustLevel: string }>;
+      };
+      assert.equal(readonlyJson.ok, true);
+      assert.equal(readonlyJson.user.readonly, true);
+      assert.equal(readonlyJson.user.trustLevel, 'readonly');
+      assert.deepEqual(readonlyJson.user.permissions, {
+        desktopControl: false,
+        shellExec: false,
+        systemAdmin: false,
+      });
+      assert.equal('token' in readonlyJson.user, false);
+      assert.equal(readonlyJson.users.some((u) => 'token' in u), false);
+      assert.equal(readonlyJson.users.find((u) => u.id === 'claude-code')?.readonly, true);
+
+      // Verify immediate backend enforcement on /mcp without token rotation:
+      const initRes = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${created.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'claude-code', version: '1.0' },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+      const sessionId = initRes.headers.get('mcp-session-id');
+      assert.ok(sessionId);
+
+      // Non-empty hi0_execute must be denied with permission error in readonly mode
+      const execDeniedRes = await fetch(`${hub.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${created.token}`,
+          'Mcp-Session-Id': sessionId,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'hi0_execute', arguments: { code: 'print(1)' } },
+        }),
+      });
+      assert.equal(execDeniedRes.status, 200);
+      const execDeniedJson = (await execDeniedRes.json()) as {
+        result?: { isError?: boolean; content?: Array<{ text?: string }> };
+      };
+      assert.equal(execDeniedJson.result?.isError, true);
+
+      // 4. Switch to collaborator with desktopControl=true, shellExec=false
+      const desktopOnlyRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({
+          trustLevel: 'collaborator',
+          permissions: { desktopControl: true, shellExec: false, systemAdmin: false },
+        }),
+      });
+      assert.equal(desktopOnlyRes.status, 200);
+      const desktopOnlyJson = (await desktopOnlyRes.json()) as {
+        ok: boolean;
+        user: {
+          readonly: boolean;
+          trustLevel: string;
+          permissions: { desktopControl: boolean; shellExec: boolean; systemAdmin: boolean };
+        };
+      };
+      assert.equal(desktopOnlyJson.ok, true);
+      assert.equal(desktopOnlyJson.user.readonly, false);
+      assert.equal(desktopOnlyJson.user.trustLevel, 'collaborator');
+      assert.deepEqual(desktopOnlyJson.user.permissions, {
+        desktopControl: true,
+        shellExec: false,
+        systemAdmin: false,
+      });
+
+      // 5. Turning off both desktopControl and shellExec automatically flips trustLevel to readonly
+      const bothOffRes = await fetch(`${hub.url}/api/users/claude-code/permissions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({
+          permissions: { desktopControl: false, shellExec: false },
+        }),
+      });
+      assert.equal(bothOffRes.status, 200);
+      const bothOffJson = (await bothOffRes.json()) as {
+        ok: boolean;
+        user: {
+          readonly: boolean;
+          trustLevel: string;
+          permissions: { desktopControl: boolean; shellExec: boolean; systemAdmin: boolean };
+        };
+      };
+      assert.equal(bothOffJson.ok, true);
+      assert.equal(bothOffJson.user.readonly, true);
+      assert.equal(bothOffJson.user.trustLevel, 'readonly');
+
+      // 6. Verify persisted state survives OsUserManager reload & enforces tool access
+      const reloaded = new OsUserManager({ storePath: usersStorePath });
+      const reloadedUser = reloaded.get('claude-code')!;
+      assert.equal(reloadedUser.readonly, true);
+      assert.equal(reloadedUser.trustLevel, 'readonly');
+      assert.deepEqual(reloadedUser.permissions, {
+        desktopControl: false,
+        shellExec: false,
+        systemAdmin: false,
+      });
+      assert.equal(reloaded.checkToolAccess(reloadedUser, 'shell_exec').allowed, false);
+      assert.equal(reloaded.checkToolAccess(reloadedUser, 'ui_act').allowed, false);
+      assert.equal(reloaded.checkToolAccess(reloadedUser, 'ui_screenshot').allowed, true);
+      assert.equal(reloaded.checkToolAccess(reloadedUser, 'hi0_screenshot').allowed, true);
+      reloaded.close();
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
