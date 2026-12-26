@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '17 7 * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,6 +17,57 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Path Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Detect macOS-relevant changes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            CHANGED_FILES="$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)"
+          else
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "$BASE_SHA" HEAD)"
+          fi
+
+          MACOS_CHANGED="false"
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              apps/mac-shell/*|package.json|scripts/build-dmg.sh|scripts/build-preview-mac-app.sh|.github/workflows/ci.yml)
+                MACOS_CHANGED="true"
+                echo "Matched macOS-relevant path: $file"
+                break
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          echo "macos=$MACOS_CHANGED" >> "$GITHUB_OUTPUT"
+
   lint-infra:
     name: Lint Infrastructure (Shell, Containerfile & Workflows)
     runs-on: ubuntu-latest
@@ -79,6 +132,8 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '10.29.3'
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -125,20 +180,18 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
 
-  verify:
-    name: Build, Typecheck & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  verify-linux:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '10.29.3'
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -152,19 +205,47 @@ jobs:
       - name: Build workspace
         run: pnpm build
 
+      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Run unit tests
+        env:
+          HI0_WLAND_TEST_CONCURRENCY: '2'
+        run: pnpm -r test
+
+  verify-macos-native:
+    name: Native Shell Tests & Bundle (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    needs: [changes]
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.macos == 'true')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/mac-shell/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apps/mac-shell/Package.swift', 'apps/mac-shell/Sources/**/*.swift', 'apps/mac-shell/Tests/**/*.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
       - name: Run macOS native shell Swift unit tests
-        if: runner.os == 'macOS'
         run: swift test --package-path apps/mac-shell
 
       - name: Build macOS native shell (Hi0.app)
-        if: runner.os == 'macOS'
         env:
           HI0_BUNDLE_RUNTIME: '0'
-        run: pnpm mac:build
+        run: bash apps/mac-shell/build.sh
 
       - name: Verify macOS app bundle signature & version
-        if: runner.os == 'macOS'
+        shell: bash
         run: |
+          set -euo pipefail
           codesign --verify --deep --strict dist/Hi0.app
           expected_version="$(node -p "require('./package.json').version")"
           plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Hi0.app/Contents/Info.plist)"
@@ -173,11 +254,77 @@ jobs:
             exit 1
           fi
 
-      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
-        if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+  verify-macos-workspace:
+    name: Workspace Tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '10.29.3'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
 
       - name: Run unit tests
         env:
-          HI0_WLAND_TEST_CONCURRENCY: ${{ runner.os == 'Linux' && '2' || '' }}
+          HI0_WLAND_TEST_CONCURRENCY: '2'
         run: pnpm -r test
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, lint-infra, static-checks, verify-linux, verify-macos-native]
+    if: always()
+    steps:
+      - name: Verify required CI jobs succeeded
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINT_INFRA_RESULT: ${{ needs.lint-infra.result }}
+          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
+          VERIFY_LINUX_RESULT: ${{ needs.verify-linux.result }}
+          VERIFY_MACOS_NATIVE_RESULT: ${{ needs.verify-macos-native.result }}
+        run: |
+          set -euo pipefail
+          echo "changes: $CHANGES_RESULT"
+          echo "lint-infra: $LINT_INFRA_RESULT"
+          echo "static-checks: $STATIC_CHECKS_RESULT"
+          echo "verify-linux: $VERIFY_LINUX_RESULT"
+          echo "verify-macos-native: $VERIFY_MACOS_NATIVE_RESULT"
+
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            echo "Required job changes did not succeed ($CHANGES_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$LINT_INFRA_RESULT" != "success" ]]; then
+            echo "Required job lint-infra did not succeed ($LINT_INFRA_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$STATIC_CHECKS_RESULT" != "success" ]]; then
+            echo "Required job static-checks did not succeed ($STATIC_CHECKS_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$VERIFY_LINUX_RESULT" != "success" ]]; then
+            echo "Required job verify-linux did not succeed ($VERIFY_LINUX_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$VERIFY_MACOS_NATIVE_RESULT" != "success" && "$VERIFY_MACOS_NATIVE_RESULT" != "skipped" ]]; then
+            echo "Conditional job verify-macos-native did not succeed ($VERIFY_MACOS_NATIVE_RESULT)" >&2
+            exit 1
+          fi
