@@ -118,6 +118,11 @@ import {
 import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
+import {
+  createDeferredHostAgentTools,
+  DeferredHostToolRegistry,
+  isDeferredHostToolName,
+} from './deferred-host-tools.js';
 import type { McpToolCallMeta } from './mcp-action-runner.js';
 import { formatToolCallJsonRpcResult } from './mcp-protocol-core.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
@@ -597,6 +602,8 @@ export interface ManagedAgentHostDeps {
     | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
   defaultBackendHooks?: DefaultManagedBackendHooks;
   extraTools?: readonly FxAgentHostTool[];
+  /** Niche host tools exposed on demand via `host_search_tools` and `host_call_tool`. */
+  deferredTools?: readonly FxAgentHostTool[];
   /** Unified SharedCapabilityRegistry shared with Live Voice (single source of truth). */
   sharedCapabilities?: SharedCapabilityRegistry;
   getUiLanguage?: () => string | null | undefined;
@@ -3268,6 +3275,29 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     return context.sessionId;
   };
 
+  const stripDeclareFromInputSchema = (
+    schema: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const rawProps = schema.properties;
+    if (
+      !rawProps ||
+      typeof rawProps !== 'object' ||
+      Array.isArray(rawProps) ||
+      !Object.prototype.hasOwnProperty.call(rawProps, 'declare')
+    ) {
+      return schema;
+    }
+    const { declare: _omitted, ...restProps } = rawProps as Record<string, unknown>;
+    const next: Record<string, unknown> = {
+      ...schema,
+      properties: restProps,
+    };
+    if (Array.isArray(schema.required)) {
+      next.required = schema.required.filter((item) => item !== 'declare');
+    }
+    return next;
+  };
+
   const makeWholeComputerTool = (
     name: 'hi0_search' | 'hi0_execute' | 'hi0_screenshot' | 'human_takeover',
     flags: { idempotent: boolean; writes: boolean },
@@ -3281,7 +3311,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           : name === 'hi0_execute'
             ? `${def.description}${BUILTIN_HI0_EXECUTE_SDK_HINT}`
             : def.description,
-      inputSchema: def.inputSchema,
+      inputSchema: stripDeclareFromInputSchema(def.inputSchema),
       idempotent: flags.idempotent,
       writes: flags.writes,
       execute: async (rawInput, context) => {
@@ -3636,6 +3666,38 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     };
   };
 
+  const deferredHostToolRegistry = new DeferredHostToolRegistry();
+  const directSharedTools: FxAgentHostTool[] = [];
+  for (const tool of sharedRegistry.toFxHostTools()) {
+    if (isDeferredHostToolName(tool.name)) {
+      deferredHostToolRegistry.registerTool(tool);
+    } else {
+      directSharedTools.push(guardMutatingHostTool(tool));
+    }
+  }
+  const directDesktopTools: FxAgentHostTool[] = [];
+  for (const tool of desktopCustomizationTools) {
+    if (isDeferredHostToolName(tool.name)) {
+      deferredHostToolRegistry.registerTool(tool);
+    } else {
+      directDesktopTools.push(guardMutatingHostTool(tool));
+    }
+  }
+  const directExtraTools: FxAgentHostTool[] = [];
+  for (const tool of deps.extraTools ?? []) {
+    if (isDeferredHostToolName(tool.name)) {
+      deferredHostToolRegistry.registerTool(tool);
+    } else {
+      directExtraTools.push(tool);
+    }
+  }
+  if (deps.deferredTools) {
+    deferredHostToolRegistry.registerTools(deps.deferredTools);
+  }
+  const deferredHostAgentTools = createDeferredHostAgentTools(deferredHostToolRegistry, {
+    checkControlGate: checkSandboxControlGate,
+  });
+
   const hybridTools: FxAgentHostTool[] = [
     ...sandboxKernelTools,
     makeWholeComputerTool('hi0_search', { idempotent: true, writes: false }),
@@ -3643,9 +3705,10 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     makeWholeComputerTool('hi0_screenshot', { idempotent: true, writes: false }),
     makeWholeComputerTool('human_takeover', { idempotent: false, writes: true }),
     hi0PresentTool,
-    ...sharedRegistry.toFxHostTools().map(guardMutatingHostTool),
-    ...desktopCustomizationTools.map(guardMutatingHostTool),
-    ...(deps.extraTools ?? []),
+    ...directSharedTools,
+    ...directDesktopTools,
+    ...deferredHostAgentTools,
+    ...directExtraTools,
   ];
 
   /**

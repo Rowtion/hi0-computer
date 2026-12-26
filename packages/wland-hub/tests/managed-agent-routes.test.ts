@@ -823,7 +823,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     });
     closers.push(() => hub.close());
 
-    // Verify all hybrid tools (6 kernel + 5 whole-computer + shared capabilities + desktop/connectors/settings) are registered on ManagedAgentHost
+    // Verify all hybrid tools (6 kernel + 5 whole-computer + direct shared capabilities + deferred host meta-tools + connectors) are registered on ManagedAgentHost
     assert.deepEqual(
       hub.managedAgentHost.tools.map((t) => t.name),
       [
@@ -844,15 +844,10 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         'timer_and_reminder',
         'stage_control',
         'clipboard',
-        'notes_and_todos',
-        'recall_history',
-        'remember_preference',
-        'synthesize_intelligent_ui',
-        'orb_appearance',
-        'desktop_customize',
+        'host_search_tools',
+        'host_call_tool',
         'connector_search_tools',
         'connector_call',
-        'hi0_system_settings',
       ],
     );
 
