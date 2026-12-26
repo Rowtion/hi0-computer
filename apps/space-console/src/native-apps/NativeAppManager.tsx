@@ -5,7 +5,7 @@ import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
 import { useWindowDrag } from '../components/OverlayDragStrip';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
-import { useI18n } from '../i18n';
+import { loadI18nNamespace, useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
 import { lazyWithReload } from '../lib/lazy-with-reload';
@@ -22,7 +22,10 @@ import type {
 import { OverlayDialog } from '../ui';
 
 const Hi0ActivityApp = lazyWithReload(() =>
-  import('./Hi0ActivityApp').then((m) => ({ default: m.Hi0ActivityApp })),
+  Promise.all([
+    import('./Hi0ActivityApp'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.Hi0ActivityApp })),
 );
 
 export type NativeAppId = 'activity';

@@ -113,7 +113,7 @@ export function WallpaperSettingsSection({
   onUploadWallpaper,
   onRemoveCustomWallpaper,
 }: WallpaperSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const prefs = useWallpaper((s) => s.prefs);
   const shown = useWallpaper((s) => s.shown);
   const pending = useWallpaper((s) => s.pending);

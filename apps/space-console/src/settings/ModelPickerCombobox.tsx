@@ -33,7 +33,7 @@ interface PortalPosition {
 }
 
 export function ModelCapabilityBadges({ info }: { info: ManagedModelInfo }) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const ctxTag = formatContextWindowTag(info.contextWindow);
 
   if (!ctxTag && !info.reasoning && !info.vision) return null;
@@ -72,7 +72,7 @@ export function ModelPickerCombobox({
   compactTrigger = false,
   hideLabel = false,
 }: ModelPickerComboboxProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const triggerId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);

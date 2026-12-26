@@ -44,7 +44,7 @@ import {
   useInAppUpdater,
   type Hi0UpdateInfo,
 } from '../lib/use-in-app-updater';
-import { useI18n, useI18nNamespace, type LocaleId, type MessageKey } from '../i18n';
+import { useI18n, type LocaleId, type SettingsMessageKey } from '../i18n';
 import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
@@ -125,7 +125,7 @@ export interface RuntimeGpuInfo {
   reason?: string;
 }
 
-const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
+const ROUTE_TITLE_KEYS: Record<SettingsRouteId, SettingsMessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.route.generalAbout',
   'general/diagnostics': 'settings.route.generalDiagnostics',
@@ -229,8 +229,7 @@ export function SettingsModal({
   onUpdateInfoChange,
   onUninstalled,
 }: SettingsModalProps) {
-  const { t, locale, setLocale, locales, formatDate } = useI18n();
-  useI18nNamespace('settings');
+  const { t, locale, setLocale, locales, formatDate } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const preferredVoice = usePreferredLiveVoice();

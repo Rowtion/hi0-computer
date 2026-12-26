@@ -18,7 +18,7 @@ import {
   SegmentedControl,
   Select,
 } from '../ui';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n, type SettingsMessageKey } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
@@ -47,7 +47,7 @@ import {
 } from '../managed-agent/useManagedAgent';
 import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 
-const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
+const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, SettingsMessageKey>> = {
   anthropic: 'settings.agent.provider.anthropic',
   openai: 'settings.agent.provider.openai',
   gemini: 'settings.agent.provider.gemini',
@@ -162,7 +162,7 @@ export function OnboardingByokBrainForm({
   onSavedBrain,
   renderGeminiPanel,
 }: OnboardingByokBrainFormProps) {
-  const { t } = useI18n();
+  const { t } = useI18n('settings');
   const managed = useManagedAgent(active);
 
   const presets = useMemo(

@@ -40,7 +40,7 @@ export function DiagnosticsSettingsSection({
   active,
   onOpenMcpSettings,
 }: DiagnosticsSettingsSectionProps) {
-  const { t, locale } = useI18n();
+  const { t, locale } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);

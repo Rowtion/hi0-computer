@@ -1,5 +1,5 @@
 import type { TechnicalDetailEntry } from '../components/TechnicalDetailsDisclosure';
-import { t, type LocaleId, type MessageKey, type MessageVars } from '../i18n';
+import { tSettings as t, type LocaleId, type MessageVars, type SettingsScopedMessageKey } from '../i18n';
 import {
   extractAdviceCommands,
   localizeDoctorCheck,
@@ -153,7 +153,7 @@ export function presentDoctorCheck(
   const lowerDetail = detail.toLowerCase();
   const code = item.code?.trim();
   const params = item.params ?? {};
-  const translate = (key: MessageKey, vars?: MessageVars) =>
+  const translate = (key: SettingsScopedMessageKey, vars?: MessageVars) =>
     t(key, vars, locale);
 
   switch (item.id) {

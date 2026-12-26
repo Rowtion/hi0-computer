@@ -45,7 +45,7 @@ export function ExternalAgentAccessRow({
   onChanged,
   onOpenConnectApps,
 }: ExternalAgentAccessRowProps) {
-  const { t, locale } = useI18n();
+  const { t, locale } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
   const [enabled, setEnabled] = useState(true);
   const [endpoint, setEndpoint] = useState(DEFAULT_LOCAL_MCP_ENDPOINT);

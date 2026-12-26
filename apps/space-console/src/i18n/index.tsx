@@ -28,7 +28,10 @@ export {
   type MessageVars,
 };
 
-export type MessageKey = keyof typeof zhHans | keyof typeof zhHansSettings;
+export type EagerMessageKey = keyof typeof zhHans;
+export type SettingsMessageKey = keyof typeof zhHansSettings;
+export type MessageKey = EagerMessageKey;
+export type SettingsScopedMessageKey = EagerMessageKey | SettingsMessageKey;
 export type I18nNamespace = 'settings';
 
 const STORAGE_KEY = 'hi0.locale';
@@ -59,6 +62,13 @@ const NAMESPACE_LOADERS: Record<
   },
 };
 
+type NamespaceLoaderOverride = (
+  namespace: I18nNamespace,
+  locale: LocaleId,
+) => Promise<{ default: Record<string, string> }>;
+
+let namespaceLoaderOverride: NamespaceLoaderOverride | null = null;
+
 const pluralRulesCache = new Map<LocaleId, Intl.PluralRules>();
 
 interface I18nSnapshot {
@@ -83,6 +93,8 @@ function resolveInitialLocale(): LocaleId {
 }
 
 let hubPersistedLocale: LocaleId | null = null;
+let localeTransitionSeq = 0;
+let pendingLocale: LocaleId | null = null;
 
 let currentSnapshot: I18nSnapshot = {
   locale: resolveInitialLocale(),
@@ -150,6 +162,60 @@ export function shouldApplyHostSuggestedLocale(opts: {
   return normalized;
 }
 
+function collectMissingNamespaces(locale: LocaleId): I18nNamespace[] {
+  const missing: I18nNamespace[] = [];
+  for (const ns of requestedNamespaces) {
+    if (!loadedNamespaces[locale].has(ns)) {
+      missing.push(ns);
+    }
+  }
+  return missing;
+}
+
+function commitLocaleTransition(
+  target: LocaleId,
+  options: { writeStorage: boolean },
+): void {
+  updateSnapshot({ locale: target, loading: false });
+  syncEnvironmentLocale(target, options.writeStorage);
+}
+
+/**
+ * Shared locale-transition helper used by setLocale(), cross-tab storage sync, and
+ * host-suggested locale hints. Loads all requested lazy namespaces for `target` before
+ * committing `currentSnapshot.locale`, and uses a monotonic request token so an older
+ * async namespace load can never overwrite a newer locale selection.
+ */
+function transitionLocale(
+  target: LocaleId,
+  options: { writeStorage: boolean },
+): Promise<{ locale: LocaleId; committed: boolean }> {
+  const token = ++localeTransitionSeq;
+  const missing = collectMissingNamespaces(target);
+  if (missing.length === 0) {
+    pendingLocale = null;
+    commitLocaleTransition(target, options);
+    return Promise.resolve({ locale: target, committed: true });
+  }
+
+  pendingLocale = target;
+  return Promise.all(missing.map((ns) => loadI18nNamespace(ns, target)))
+    .then(() => {
+      if (token !== localeTransitionSeq) {
+        return { locale: currentSnapshot.locale, committed: false };
+      }
+      pendingLocale = null;
+      commitLocaleTransition(target, options);
+      return { locale: target, committed: true };
+    })
+    .catch((err) => {
+      if (token === localeTransitionSeq) {
+        pendingLocale = null;
+      }
+      throw err;
+    });
+}
+
 /**
  * Apply a host-supplied locale hint in MCP embed mode without writing to `localStorage` or
  * overriding explicit Hi0 user/Hub language preferences.
@@ -162,9 +228,10 @@ export function applyHostSuggestedLocale(rawLocale: string | null | undefined): 
     browserLocale: detectBrowserLocale(),
   });
   if (!target) return null;
-  if (target !== currentSnapshot.locale) {
-    updateSnapshot({ locale: target, loading: false });
-    syncEnvironmentLocale(target, false);
+  if (target !== (pendingLocale ?? currentSnapshot.locale)) {
+    void transitionLocale(target, { writeStorage: false }).catch(() => {
+      // Non-fatal if lazy namespace chunk fails during host hint sync
+    });
   }
   return target;
 }
@@ -189,7 +256,9 @@ export async function loadI18nNamespace(
   const existing = inflightNamespaceLoads.get(cacheKey);
   if (existing) return existing;
 
-  const loader = NAMESPACE_LOADERS[namespace]?.[target];
+  const loader = namespaceLoaderOverride
+    ? () => namespaceLoaderOverride!(namespace, target)
+    : NAMESPACE_LOADERS[namespace]?.[target];
   if (!loader) return;
 
   const promise = loader()
@@ -237,22 +306,9 @@ export async function setLocale(
   const normalized = normalizeLocale(next) ?? DEFAULT_LOCALE;
   const writeStorage = options?.syncStorage ?? true;
 
-  if (requestedNamespaces.size > 0) {
-    const pendingLoads: Promise<void>[] = [];
-    for (const ns of requestedNamespaces) {
-      if (!loadedNamespaces[normalized].has(ns)) {
-        pendingLoads.push(loadI18nNamespace(ns, normalized));
-      }
-    }
-    if (pendingLoads.length > 0) {
-      await Promise.all(pendingLoads);
-    }
-  }
+  const { locale: activeLocale, committed } = await transitionLocale(normalized, { writeStorage });
 
-  updateSnapshot({ locale: normalized, loading: false });
-  syncEnvironmentLocale(normalized, writeStorage);
-
-  if (options?.persist) {
+  if (committed && options?.persist) {
     hubPersistedLocale = normalized;
     if (typeof fetch === 'function') {
       void hubFetch('/api/system/preferences', {
@@ -265,7 +321,7 @@ export async function setLocale(
     }
   }
 
-  return normalized;
+  return activeLocale;
 }
 
 const WIN_EXPLORER_LABEL: Record<LocaleId, string> = {
@@ -340,10 +396,25 @@ function lookupRaw(key: string, locale: LocaleId): string | undefined {
 }
 
 /**
- * Translate a strongly typed message key using the active locale.
+ * Translate a strongly typed eager message key using the active locale.
  * Fallback order: active locale -> English -> zh-Hans -> key.
  */
-export function t(key: MessageKey, vars?: MessageVars, localeOverride?: LocaleId): string {
+export function t(key: EagerMessageKey, vars?: MessageVars, localeOverride?: LocaleId): string {
+  const locale = localeOverride ?? currentSnapshot.locale;
+  const raw = lookupRaw(key, locale) ?? key;
+  return interpolate(raw, vars, locale);
+}
+
+/**
+ * Translate a key from the lazy `settings` namespace (or an eager key).
+ * Callers must ensure the `settings` namespace is loaded via `loadI18nNamespace('settings')`,
+ * `useI18nNamespace('settings')`, or `useI18n('settings')`.
+ */
+export function tSettings(
+  key: SettingsScopedMessageKey,
+  vars?: MessageVars,
+  localeOverride?: LocaleId,
+): string {
   const locale = localeOverride ?? currentSnapshot.locale;
   const raw = lookupRaw(key, locale) ?? key;
   return interpolate(raw, vars, locale);
@@ -494,12 +565,12 @@ function getSnapshot(): I18nSnapshot {
   return currentSnapshot;
 }
 
-export interface I18nContextValue {
+export interface I18nContextValue<K extends string = EagerMessageKey> {
   locale: LocaleId;
   loading: boolean;
   locales: readonly LocaleOption[];
   setLocale: (next: LocaleId | string, options?: { persist?: boolean }) => Promise<LocaleId>;
-  t: (key: MessageKey, vars?: MessageVars) => string;
+  t: (key: K, vars?: MessageVars) => string;
   tDynamic: (key: string, fallback: string, vars?: MessageVars) => string;
   tp: (baseKey: string, count: number, vars?: MessageVars) => string;
   formatDate: (value: Date | number, options?: Intl.DateTimeFormatOptions) => string;
@@ -513,21 +584,31 @@ export interface I18nContextValue {
   ) => string;
 }
 
-export function useI18n(): I18nContextValue {
+export function useI18n(): I18nContextValue<EagerMessageKey>;
+export function useI18n(namespace: 'settings'): I18nContextValue<SettingsScopedMessageKey>;
+export function useI18n(
+  namespace?: I18nNamespace,
+): I18nContextValue<EagerMessageKey> | I18nContextValue<SettingsScopedMessageKey> {
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  useEffect(() => {
+    if (namespace && !loadedNamespaces[snap.locale].has(namespace)) {
+      void loadI18nNamespace(namespace, snap.locale);
+    }
+  }, [namespace, snap.locale]);
 
   const boundSetLocale = useCallback(
     (next: LocaleId | string, options?: { persist?: boolean }) => setLocale(next, options),
     [],
   );
 
-  return useMemo<I18nContextValue>(
+  return useMemo<I18nContextValue<SettingsScopedMessageKey>>(
     () => ({
       locale: snap.locale,
       loading: snap.loading,
       locales: SUPPORTED_LOCALES,
       setLocale: boundSetLocale,
-      t: (key, vars) => t(key, vars, snap.locale),
+      t: (key, vars) => tSettings(key, vars, snap.locale),
       tDynamic: (key, fallback, vars) => tDynamic(key, fallback, vars, snap.locale),
       tp: (baseKey, count, vars) => tp(baseKey, count, vars, snap.locale),
       formatDate: (value, options) => formatDate(value, options, snap.locale),
@@ -538,6 +619,38 @@ export function useI18n(): I18nContextValue {
     }),
     [snap.locale, snap.loading, snap.version, boundSetLocale],
   );
+}
+
+export function handleLocaleStorageEvent(
+  ev: Pick<StorageEvent, 'key' | 'newValue'>,
+): Promise<LocaleId | null> {
+  if (ev.key !== STORAGE_KEY) return Promise.resolve(null);
+  const synced = normalizeLocale(ev.newValue);
+  if (!synced || synced === (pendingLocale ?? getLocale())) {
+    return Promise.resolve(null);
+  }
+  return transitionLocale(synced, { writeStorage: false }).then((res) => res.locale);
+}
+
+export function __i18nTestHooks(): {
+  resetLazyNamespaces: () => void;
+  setNamespaceLoader: (override: NamespaceLoaderOverride | null) => void;
+} {
+  return {
+    resetLazyNamespaces: () => {
+      requestedNamespaces.clear();
+      inflightNamespaceLoads.clear();
+      loadedNamespaces.en.clear();
+      loadedNamespaces['zh-Hans'].clear();
+      DICTIONARIES.en = { ...en };
+      DICTIONARIES['zh-Hans'] = { ...zhHans };
+      pendingLocale = null;
+      localeTransitionSeq += 1;
+    },
+    setNamespaceLoader: (override) => {
+      namespaceLoaderOverride = override;
+    },
+  };
 }
 
 export function I18nProvider({ children }: { children: ReactNode }) {
@@ -565,12 +678,9 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       });
 
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== STORAGE_KEY) return;
-      const synced = normalizeLocale(ev.newValue);
-      if (synced && synced !== getLocale()) {
-        updateSnapshot({ locale: synced, loading: false });
-        syncEnvironmentLocale(synced, false);
-      }
+      void handleLocaleStorageEvent(ev).catch(() => {
+        // Non-fatal if lazy namespace chunk fails during storage sync
+      });
     };
     window.addEventListener('storage', onStorage);
 

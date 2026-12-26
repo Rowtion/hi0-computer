@@ -16,7 +16,7 @@ import {
   OverlayDialog,
   SegmentedControl,
 } from '../ui';
-import { useI18n, useI18nNamespace, type MessageKey } from '../i18n';
+import { useI18n, type SettingsMessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import { registerStageModelPopover } from './stage-model-popover-registry';
@@ -39,7 +39,7 @@ import {
   type ConnectedManagedProviderCard,
 } from './useManagedAgent';
 
-const STAGE_PROVIDER_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
+const STAGE_PROVIDER_KEYS: Partial<Record<ManagedBuiltinProviderId, SettingsMessageKey>> = {
   anthropic: 'settings.agent.provider.anthropic',
   openai: 'settings.agent.provider.openai',
   gemini: 'settings.agent.provider.gemini',
@@ -158,8 +158,7 @@ export function StageModelPopover({
   onManageProviders,
   onChanged,
 }: StageModelPopoverProps) {
-  const { t } = useI18n();
-  useI18nNamespace('settings');
+  const { t } = useI18n('settings');
   const managed = useManagedAgent(false);
 
   const config = configOverride ?? managed.config;

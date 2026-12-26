@@ -50,7 +50,7 @@ export function NetworkSettingsSection({
   restarting = false,
   onRestartVm,
 }: NetworkSettingsSectionProps) {
-  const { t, locale } = useI18n();
+  const { t, locale } = useI18n('settings');
   const { announce } = useLiveAnnouncer();
   const { notifyWarning } = useActionFeedback();
   const [egressMode, setEgressMode] = useState<NetworkEgressMode>('all');

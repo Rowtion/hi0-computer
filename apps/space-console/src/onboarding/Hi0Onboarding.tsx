@@ -763,7 +763,7 @@ export function Hi0Onboarding({
   onStartVoiceSession,
   onClose,
 }: Hi0OnboardingProps) {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale, setLocale } = useI18n('settings');
   const reducedMotion = useReducedMotion() ?? false;
 
   const [isDark, setIsDark] = useState<boolean>(() => {

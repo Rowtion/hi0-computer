@@ -12,7 +12,7 @@ import {
   resetManagedAgentStoreForTest,
   sendManagedPrompt,
 } from '../src/managed-agent/useManagedAgent';
-import { t } from '../src/i18n';
+import { t, tSettings } from '../src/i18n';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -339,8 +339,8 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
 
   // Verify localized fallback strings resolve in both locales
   for (const locale of ['en', 'zh-Hans'] as const) {
-    assert.ok(t('settings.connectors.disconnectError', undefined, locale).trim().length > 0);
-    assert.ok(t('settings.connectors.approvals.decideError', undefined, locale).trim().length > 0);
+    assert.ok(tSettings('settings.connectors.disconnectError', undefined, locale).trim().length > 0);
+    assert.ok(tSettings('settings.connectors.approvals.decideError', undefined, locale).trim().length > 0);
     assert.ok(t('managed.question.submitError', undefined, locale).trim().length > 0);
     assert.ok(t('drawer.needsYou.approvalError', undefined, locale).trim().length > 0);
   }

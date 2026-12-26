@@ -215,7 +215,7 @@ export function Hi0ActivityApp({
   const storeHierarchies = useLiveHierarchies();
   const entries = entriesProp ?? storeEntries;
   const liveHierarchies = liveHierarchiesProp ?? storeHierarchies;
-  const { t, tp, locale } = useI18n();
+  const { t, tp, locale } = useI18n('settings');
   const reducedMotion = useReducedMotion() ?? false;
 
   const shellRef = useRef<HTMLDivElement | null>(null);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { t } from '../i18n';
+import { tSettings, useI18nNamespace } from '../i18n';
 import { hubFetch } from './hub-auth';
 import {
   normalizeHubNetworkError,
@@ -48,6 +48,7 @@ export function formatUpdateSpeed(bps: number): string {
 }
 
 export function useInAppUpdater(active: boolean) {
+  useI18nNamespace('settings');
   const [updater, setUpdater] = useState<Hi0AppUpdateSnapshot | null>(null);
   const [canSelfUpdate, setCanSelfUpdate] = useState(false);
 
@@ -135,7 +136,7 @@ export function useInAppUpdater(active: boolean) {
         percent: 0,
         speedBps: 0,
         stagedAppPath: null,
-        error: t('settings.update.errorNetworkDownload'),
+        error: tSettings('settings.update.errorNetworkDownload'),
         errorCode: netErr.errorCode,
         errorDetail: netErr.detail ?? null,
         retryable: true,
@@ -187,7 +188,7 @@ export function useInAppUpdater(active: boolean) {
         percent: prev?.percent ?? 0,
         speedBps: 0,
         stagedAppPath: prev?.stagedAppPath ?? null,
-        error: t('settings.update.errorNetworkApply'),
+        error: tSettings('settings.update.errorNetworkApply'),
         errorCode: netErr.errorCode,
         errorDetail: netErr.detail ?? null,
         retryable: true,
