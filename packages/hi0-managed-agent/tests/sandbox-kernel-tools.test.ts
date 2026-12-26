@@ -972,4 +972,186 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
   });
+
+  it('grep_files exits early deterministically with truncated footers while keeping count mode exact and preserving case', async () => {
+    const ws = makeTempDir('grep-early-exit');
+    const totalFiles = 60;
+    const filler = '// padding line for realistic file size\n'.repeat(40);
+    for (let i = 0; i < totalFiles; i += 1) {
+      const idxStr = String(i).padStart(3, '0');
+      const dir = join(ws, `dir_${String(Math.floor(i / 10)).padStart(2, '0')}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, `file_${idxStr}.ts`),
+        `${filler}export const Token_${idxStr} = "EarlyExit_Target_${idxStr}";\n`,
+        'utf8',
+      );
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    // 1. matches mode with small head_limit + offset: deterministic order, original case preserved, '+' footer
+    const matchRuns = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        tools.grep_files!.execute(
+          {
+            pattern: 'earlyexit_target_',
+            case_insensitive: true,
+            mode: 'matches',
+            offset: 2,
+            head_limit: 5,
+          },
+          makeToolContext(),
+        ),
+      ),
+    );
+    const expectedMatchLines = [2, 3, 4, 5, 6].map((i) => {
+      const idxStr = String(i).padStart(3, '0');
+      const dirName = `dir_${String(Math.floor(i / 10)).padStart(2, '0')}`;
+      return `/workspace/${dirName}/file_${idxStr}.ts:41: export const Token_${idxStr} = "EarlyExit_Target_${idxStr}";`;
+    });
+    for (const res of matchRuns) {
+      assert.equal(isErrorResult(res), false);
+      const text = asText(res);
+      const lines = text.split('\n');
+      assert.deepEqual(lines.slice(0, 5), expectedMatchLines);
+      assert.match(
+        lines[5] ?? '',
+        /^\[Showing 5 of \d+\+ matching lines \(\d+\+ occurrences across \d+\+ files\)\]$/,
+      );
+    }
+
+    // 2. files_with_matches mode with small head_limit: deterministic order and '+' footer
+    const filesRes = asText(
+      await tools.grep_files!.execute(
+        {
+          pattern: 'earlyexit_target_',
+          case_insensitive: true,
+          mode: 'files_with_matches',
+          offset: 1,
+          head_limit: 4,
+        },
+        makeToolContext(),
+      ),
+    );
+    const expectedFiles = [1, 2, 3, 4].map((i) => {
+      const idxStr = String(i).padStart(3, '0');
+      const dirName = `dir_${String(Math.floor(i / 10)).padStart(2, '0')}`;
+      return `/workspace/${dirName}/file_${idxStr}.ts`;
+    });
+    const fileLines = filesRes.split('\n');
+    assert.deepEqual(fileLines.slice(0, 4), expectedFiles);
+    assert.match(
+      fileLines[4] ?? '',
+      /^\[Showing 4 of \d+\+ matching files \(\d+\+ total matches\)\]$/,
+    );
+
+    // 3. count mode must scan the full corpus and report exact totals without '+'
+    const countRes = asText(
+      await tools.grep_files!.execute(
+        {
+          pattern: 'earlyexit_target_',
+          case_insensitive: true,
+          mode: 'count',
+          head_limit: 5,
+        },
+        makeToolContext(),
+      ),
+    );
+    assert.match(countRes, /\[Total: 60 matches across 60 files\]$/);
+  });
+
+  it('read_file streams 64 KiB chunks cleanly across multi-MiB files, split CRLF, split UTF-8, and ultra-long lines', async () => {
+    const ws = makeTempDir('read-chunked');
+    const CHUNK = 64 * 1024;
+
+    // 1. Multi-megabyte file (~4 MiB)
+    const lineTemplate = `entry-${'a'.repeat(90)}\n`;
+    const multiMbContent = lineTemplate.repeat(42_000); // ~4.1 MiB
+    writeFileSync(join(ws, 'large.log'), multiMbContent, 'utf8');
+
+    // 2. CRLF split right across the 64 KiB chunk boundary (\r at byte 65535, \n at byte 65536)
+    const crlfPrefix = 'A'.repeat(CHUNK - 1);
+    const crlfBuf = Buffer.from(`${crlfPrefix}\r\nsecond-line\r\nthird-line`, 'utf8');
+    assert.equal(crlfBuf[CHUNK - 1], 0x0d);
+    assert.equal(crlfBuf[CHUNK], 0x0a);
+    writeFileSync(join(ws, 'split-crlf.txt'), crlfBuf);
+
+    // 3. Multi-byte UTF-8 characters (3-byte CJK + 4-byte emoji) split across 64 KiB boundary
+    // Line 1 ends before 64 KiB, line 2 starts with padding so '漢' (E6 BC A2) spans bytes 65535..65537
+    const utf8Line1 = 'header-line\n';
+    const padLen = CHUNK - 1 - Buffer.byteLength(utf8Line1, 'utf8');
+    const utf8Line2 = `${'b'.repeat(padLen)}漢🚀tail`;
+    const utf8Buf = Buffer.from(`${utf8Line1}${utf8Line2}\nline-3`, 'utf8');
+    assert.equal(utf8Buf[CHUNK - 1], 0xe6);
+    assert.equal(utf8Buf[CHUNK], 0xbc);
+    writeFileSync(join(ws, 'split-utf8.txt'), utf8Buf);
+
+    // 4. Single ultra-long line (> 256 KiB, no newlines)
+    writeFileSync(join(ws, 'minified.js'), `const x="${'z'.repeat(260 * 1024)}";`, 'utf8');
+
+    // 5. Short file for start_line past EOF
+    writeFileSync(join(ws, 'three.txt'), 'one\ntwo\nthree', 'utf8');
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // Multi-MiB slice from start: stops early and marks '+' in footer
+    const largeFirst = asText(
+      await tools.read_file!.execute({ path: 'large.log', start_line: 1, line_count: 5 }, ctx),
+    );
+    assert.match(largeFirst, /^1\| entry-a+/);
+    assert.match(largeFirst, /5\| entry-a+/);
+    assert.match(largeFirst, /\[\/workspace\/large\.log: lines 1-5 of 5\+\] \[Pass start_line=6 to read further\]$/);
+
+    // Multi-MiB slice from deeper offset
+    const largeMid = asText(
+      await tools.read_file!.execute({ path: 'large.log', start_line: 2000, line_count: 3 }, ctx),
+    );
+    assert.match(largeMid, /^2000\| entry-a+/);
+    assert.match(largeMid, /2002\| entry-a+/);
+    assert.match(largeMid, /lines 2000-2002 of 2002\+/);
+
+    // Split CRLF across 64 KiB boundary: no stray \r, exact line 2 and line 3
+    const crlfRes = asText(
+      await tools.read_file!.execute({ path: 'split-crlf.txt', start_line: 2, line_count: 5 }, ctx),
+    );
+    assert.ok(!crlfRes.includes('\r'), 'Expected CRLF split across chunks to strip \\r cleanly');
+    assert.match(crlfRes, /^2\| second-line\n3\| third-line\n\[\/workspace\/split-crlf\.txt: lines 2-3 of 3\]$/);
+
+    // Split multi-byte UTF-8 across 64 KiB boundary: no U+FFFD replacement character
+    const utf8Res = asText(
+      await tools.read_file!.execute({ path: 'split-utf8.txt', start_line: 2, line_count: 2 }, ctx),
+    );
+    assert.ok(!utf8Res.includes('\uFFFD'), 'Expected split UTF-8 sequence to decode without replacement char');
+    assert.ok(utf8Res.includes('漢🚀tail'), 'Expected split CJK and emoji characters to decode intact');
+    assert.match(utf8Res, /3\| line-3\n\[\/workspace\/split-utf8\.txt: lines 2-3 of 3\]$/);
+
+    // Single ultra-long line clipping within 128 KiB cap
+    const minifiedRes = asText(
+      await tools.read_file!.execute({ path: 'minified.js', start_line: 1, line_count: 10 }, ctx),
+    );
+    assert.ok(
+      Buffer.byteLength(minifiedRes, 'utf8') <= MAX_READ_FILE_BYTES,
+      `Expected <= ${MAX_READ_FILE_BYTES} bytes, got ${Buffer.byteLength(minifiedRes, 'utf8')}`,
+    );
+    assert.match(minifiedRes, /\[line truncated at 128 KiB cap\]/);
+    assert.match(minifiedRes, /\[Output capped at 128 KiB; pass start_line=2 to continue\]$/);
+
+    // start_line past EOF
+    const pastEof = asText(
+      await tools.read_file!.execute({ path: 'three.txt', start_line: 10, line_count: 5 }, ctx),
+    );
+    assert.match(pastEof, /start_line 10 is past end of file \(3 total lines\)/);
+  });
 });
