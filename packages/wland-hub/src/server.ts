@@ -3036,9 +3036,19 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    const isAgentConfigured = (): boolean =>
+      Boolean(
+        managedAgentHostRef?.isConfigured() ||
+          osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
+          recentMcpClients.size > 0,
+      );
+
     // Public unauthenticated readiness/health probes (zero secrets, zero subprocess/network I/O)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const degradedSubsystems = getDegradedSubsystems();
+      const cachedVm = options.vm?.peekCachedStatus
+        ? options.vm.peekCachedStatus()
+        : options.vm?.getCachedStatus?.();
       sendJson(res, 200, {
         ok: true,
         degraded: degradedSubsystems.length > 0,
@@ -3046,11 +3056,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
+        agentConfigured: isAgentConfigured(),
+        onboardingCompleted: Boolean(currentSpaceState.voiceBootstrapCompletedAt),
         control: arbiter.getSnapshot(),
-        vmWaylandReady:
-          (options.vm?.peekCachedStatus
-            ? options.vm.peekCachedStatus()
-            : options.vm?.getCachedStatus?.())?.waylandReady ?? false,
+        vmRunning: cachedVm?.vmRunning ?? false,
+        vmWaylandReady: cachedVm?.waylandReady ?? false,
         ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
@@ -3123,11 +3133,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return vm;
       })();
       const degradedSubsystems = getDegradedSubsystems();
-      const agentConfigured = Boolean(
-        managedAgentHostRef?.isConfigured() ||
-          osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
-          recentMcpClients.size > 0,
-      );
+      const agentConfigured = isAgentConfigured();
       sendJson(res, 200, {
         ok: true,
         degraded: degradedSubsystems.length > 0,

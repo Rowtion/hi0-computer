@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ONBOARDING_BOOTSTRAP_FALLBACK_POLL_MS,
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  mergeBootstrapReadinessSnapshot,
   parseBootstrapStartResponse,
   requestBootstrapStart,
   runOnboardingPrewarm,
   shouldClearBootstrapStartError,
+  startOnboardingBootstrapSync,
   type RuntimeBootstrapSnapshot,
 } from '../src/onboarding/bootstrap-start';
 
@@ -488,4 +491,138 @@ test('runOnboardingPrewarm does not prematurely jump to ready when slow GET /api
   });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(vmAlreadyLiveCalls, 0, 'mid-boot vmRunning=true with waylandReady=false must not mark bootstrap ready');
+});
+
+test('mergeBootstrapReadinessSnapshot preserves static metadata while applying pushed progress', () => {
+  const prev = makeSnapshot({
+    phase: 'downloading',
+    runtimeEngine: 'wsl2',
+    hostPlatform: 'win32',
+    imagePresent: false,
+    speedBps: 12_000_000,
+    percent: 25,
+  });
+  const merged = mergeBootstrapReadinessSnapshot(prev, {
+    phase: 'importing',
+    ready: false,
+    percent: 82,
+    needsReboot: false,
+    error: null,
+    errorCode: null,
+  });
+  assert.equal(merged.phase, 'importing');
+  assert.equal(merged.percent, 82);
+  assert.equal(merged.runtimeEngine, 'wsl2');
+  assert.equal(merged.hostPlatform, 'win32');
+  assert.equal(merged.speedBps, 12_000_000);
+});
+
+test('startOnboardingBootstrapSync uses pushed /ws/control events without interval polling when connected, and falls back only when disconnected', async () => {
+  // Case 1: /ws/control is open with an initial pushed readiness snapshot -> 0 HTTP polls, 0 intervals
+  {
+    let fetchCalls = 0;
+    let intervalCalls = 0;
+    let pushListener: ((b: {
+      phase: string;
+      ready: boolean;
+      percent: number;
+      needsReboot: boolean;
+      error: string | null;
+      errorCode: string | null;
+    }) => void) | null = null;
+    const receivedPhases: string[] = [];
+
+    const stop = startOnboardingBootstrapSync({
+      controlWsOpen: true,
+      initialPushed: {
+        phase: 'downloading',
+        ready: false,
+        percent: 30,
+        needsReboot: false,
+        error: null,
+        errorCode: null,
+      },
+      subscribePush: (listener) => {
+        pushListener = listener;
+        return () => {
+          pushListener = null;
+        };
+      },
+      fetchBootstrap: async () => {
+        fetchCalls += 1;
+        return makeSnapshot({ phase: 'downloading', percent: 30 });
+      },
+      onSnapshot: () => {},
+      onPushed: (pushed) => {
+        receivedPhases.push(`${pushed.phase}:${pushed.percent}`);
+      },
+      setIntervalFn: () => {
+        intervalCalls += 1;
+        return 1;
+      },
+      clearIntervalFn: () => {},
+    });
+
+    assert.equal(fetchCalls, 0, 'should not poll /api/system/bootstrap when WS is open and has pushed state');
+    assert.equal(intervalCalls, 0, 'should not start interval polling while /ws/control is open');
+    assert.deepEqual(receivedPhases, ['downloading:30']);
+
+    pushListener!({
+      phase: 'ready',
+      ready: true,
+      percent: 100,
+      needsReboot: false,
+      error: null,
+      errorCode: null,
+    });
+    assert.deepEqual(receivedPhases, ['downloading:30', 'ready:100']);
+    stop();
+    assert.equal(pushListener, null);
+  }
+
+  // Case 2: /ws/control is disconnected -> runs slower fallback polling (>= 1000ms) and stops on ready
+  {
+    let fetchCalls = 0;
+    let scheduledMs: number | null = null;
+    let intervalTick: (() => void) | null = null;
+    let clearedTimerId: number | null = null;
+    const snapshots: string[] = [];
+
+    const stop = startOnboardingBootstrapSync({
+      controlWsOpen: false,
+      initialPushed: null,
+      subscribePush: () => () => {},
+      fetchBootstrap: async () => {
+        fetchCalls += 1;
+        return fetchCalls === 1
+          ? makeSnapshot({ phase: 'starting_vm', percent: 60, ready: false })
+          : makeSnapshot({ phase: 'ready', percent: 100, ready: true });
+      },
+      onSnapshot: (snap) => {
+        snapshots.push(`${snap.phase}:${snap.percent}`);
+      },
+      onPushed: () => {},
+      setIntervalFn: (fn, ms) => {
+        scheduledMs = ms;
+        intervalTick = fn;
+        return 42;
+      },
+      clearIntervalFn: (id) => {
+        clearedTimerId = id;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(fetchCalls, 1);
+    assert.equal(scheduledMs, ONBOARDING_BOOTSTRAP_FALLBACK_POLL_MS);
+    assert.ok((scheduledMs ?? 0) >= 1_000, 'fallback poll interval must be slower than 450ms');
+    assert.deepEqual(snapshots, ['starting_vm:60']);
+
+    intervalTick!();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(fetchCalls, 2);
+    assert.deepEqual(snapshots, ['starting_vm:60', 'ready:100']);
+    assert.equal(clearedTimerId, 42, 'fallback interval should clear immediately once ready');
+    stop();
+  }
 });

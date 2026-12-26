@@ -5,6 +5,8 @@ export interface OnboardingStatusProbe {
   spaceInitialized?: boolean;
   agentConfigured?: boolean;
   onboardingCompleted?: boolean;
+  vmRunning?: boolean;
+  vmWaylandReady?: boolean;
   vm?: { waylandReady?: boolean; vmRunning?: boolean };
   bootstrap?: {
     phase?: string;
@@ -39,8 +41,10 @@ export function getOnboardingProbeRetryDelayMs(attempt: number, isError = false)
  * or from an external browser) belongs to an already-configured user who should skip
  * first-run onboarding without any visual flash.
  *
- * Uses unauthenticated `GET /api/status` (`spaceInitialized`, `vm`, `bootstrap`) as the
- * primary input so Hub session auth delays on `/api/space` never block or bypass the gate.
+ * Uses unauthenticated `GET /api/health` (or legacy `GET /api/status`) fields
+ * (`spaceInitialized`, `agentConfigured`, `onboardingCompleted`, `vmRunning`,
+ * `vmWaylandReady`, `vm`, `bootstrap`) as the primary input so Hub session auth delays
+ * on `/api/space` and slow VM subprocess probes never block or bypass the gate.
  */
 export function resolveOnboardingFromServer(probe: OnboardingServerProbe): OnboardingServerDecision {
   const { space, status } = probe;
@@ -62,7 +66,12 @@ export function resolveOnboardingFromServer(probe: OnboardingServerProbe): Onboa
   if (status.agentConfigured === false && !status.onboardingCompleted) {
     return 'open';
   }
-  const vmReady = Boolean(status.vm?.waylandReady || status.vm?.vmRunning);
+  const vmReady = Boolean(
+    status.vm?.waylandReady ||
+      status.vm?.vmRunning ||
+      status.vmWaylandReady ||
+      status.vmRunning,
+  );
   const bs = status.bootstrap;
   const phase = bs?.phase;
   if (
@@ -94,14 +103,46 @@ export function resolveOnboardingFromServer(probe: OnboardingServerProbe): Onboa
 
 export interface RunOnboardingProbeOptions {
   fetchStatus: () => Promise<OnboardingStatusProbe | null>;
+  subscribeReadiness?: (
+    onReadiness: (patch: {
+      vm?: { waylandReady?: boolean; vmRunning?: boolean };
+      bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+    }) => void,
+  ) => () => void;
   budgetMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   isCancelled?: () => boolean;
 }
 
+function mergeProbeWithReadiness(
+  base: OnboardingStatusProbe,
+  patch: {
+    vm?: { waylandReady?: boolean; vmRunning?: boolean };
+    bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+  } | null,
+): OnboardingStatusProbe {
+  if (!patch) return base;
+  return {
+    ...base,
+    ...(patch.vm
+      ? {
+          vmRunning: patch.vm.vmRunning ?? base.vmRunning,
+          vmWaylandReady: patch.vm.waylandReady ?? base.vmWaylandReady,
+          vm: { ...base.vm, ...patch.vm },
+        }
+      : {}),
+    ...(patch.bootstrap
+      ? {
+          bootstrap: { ...base.bootstrap, ...patch.bootstrap },
+        }
+      : {}),
+  };
+}
+
 /**
- * Poll `/api/status` with exponential backoff up to `budgetMs` until the onboarding gate
+ * Poll `/api/health` (or `/api/status`) with exponential backoff up to `budgetMs` while
+ * also accepting pushed `/ws/control` `runtime.readiness` updates until the onboarding gate
  * resolves to `'skip'` (confirmed ready) or `'open'` (uninitialized, needs engine, error,
  * or budget exhausted without confirmed readiness). Never falls back to `'skip'` on timeout
  * or network/JSON errors.
@@ -121,31 +162,83 @@ export async function runOnboardingProbe(
   const startedAt = now();
   let attempts = 0;
 
-  while (!isCancelled()) {
-    attempts += 1;
-    let isError = false;
-    try {
-      const status = await options.fetchStatus();
-      if (isCancelled()) return 'cancelled';
-      const decision = resolveOnboardingFromServer({ status });
-      if (decision === 'skip' || decision === 'open') {
-        return decision;
+  let latestProbe: OnboardingStatusProbe | null = null;
+  let latestPush: {
+    vm?: { waylandReady?: boolean; vmRunning?: boolean };
+    bootstrap?: { phase?: string; ready?: boolean; imagePresent?: boolean | null };
+  } | null = null;
+  let pushSeq = 0;
+  let wakeSleep: (() => void) | null = null;
+
+  const unsubscribe = options.subscribeReadiness?.((patch) => {
+    if (!patch.vm && !patch.bootstrap) return;
+    pushSeq += 1;
+    latestPush = {
+      vm: patch.vm ? { ...latestPush?.vm, ...patch.vm } : latestPush?.vm,
+      bootstrap: patch.bootstrap ? { ...latestPush?.bootstrap, ...patch.bootstrap } : latestPush?.bootstrap,
+    };
+    if (wakeSleep) {
+      const wake = wakeSleep;
+      wakeSleep = null;
+      wake();
+    }
+  });
+
+  try {
+    while (!isCancelled()) {
+      attempts += 1;
+      let isError = false;
+      const fetchStartPushSeq = pushSeq;
+      try {
+        const status = await options.fetchStatus();
+        if (isCancelled()) return 'cancelled';
+        if (status?.ok) {
+          latestProbe = status;
+        }
+        const effectiveStatus =
+          status?.ok && latestPush && pushSeq > fetchStartPushSeq
+            ? mergeProbeWithReadiness(status, latestPush)
+            : status;
+        const decision = resolveOnboardingFromServer({ status: effectiveStatus });
+        if (decision === 'skip' || decision === 'open') {
+          return decision;
+        }
+      } catch {
+        if (isCancelled()) return 'cancelled';
+        isError = true;
       }
-    } catch {
+
+      const elapsedMs = now() - startedAt;
+      const remainingMs = budgetMs - elapsedMs;
+      if (remainingMs <= 0) {
+        return 'open';
+      }
+      const delayMs = Math.min(getOnboardingProbeRetryDelayMs(attempts, isError), remainingMs);
+      const pushSeqBeforeSleep = pushSeq;
+      await Promise.race([
+        sleep(delayMs),
+        new Promise<void>((resolve) => {
+          wakeSleep = resolve;
+        }),
+      ]);
+      wakeSleep = null;
+
       if (isCancelled()) return 'cancelled';
-      isError = true;
+
+      if (pushSeq > pushSeqBeforeSleep && latestProbe?.ok && latestPush) {
+        const pushedDecision = resolveOnboardingFromServer({
+          status: mergeProbeWithReadiness(latestProbe, latestPush),
+        });
+        if (pushedDecision === 'skip' || pushedDecision === 'open') {
+          return pushedDecision;
+        }
+      }
     }
 
-    const elapsedMs = now() - startedAt;
-    const remainingMs = budgetMs - elapsedMs;
-    if (remainingMs <= 0) {
-      return 'open';
-    }
-    const delayMs = Math.min(getOnboardingProbeRetryDelayMs(attempts, isError), remainingMs);
-    await sleep(delayMs);
+    return 'cancelled';
+  } finally {
+    unsubscribe?.();
   }
-
-  return 'cancelled';
 }
 
 export function shouldRetrySpaceCheckStatus(status: number): boolean {

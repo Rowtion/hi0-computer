@@ -673,7 +673,10 @@ test('GET /api/health returns non-blocking readiness metadata without calling op
       appVersion: string;
       authRequired: boolean;
       spaceInitialized: boolean;
+      agentConfigured: boolean;
+      onboardingCompleted: boolean;
       control: { state: string };
+      vmRunning: boolean;
       vmWaylandReady: boolean;
       bootstrap: { phase: string; ready: boolean };
     };
@@ -682,16 +685,20 @@ test('GET /api/health returns non-blocking readiness metadata without calling op
     assert.ok(body1.appVersion.length > 0);
     assert.equal(body1.authRequired, true);
     assert.equal(typeof body1.spaceInitialized, 'boolean');
+    assert.equal(typeof body1.agentConfigured, 'boolean');
+    assert.equal(typeof body1.onboardingCompleted, 'boolean');
     assert.equal(typeof body1.control?.state, 'string');
+    assert.equal(body1.vmRunning, false);
     assert.equal(body1.vmWaylandReady, false);
     assert.equal(body1.bootstrap?.phase, 'starting_vm');
     assert.equal(body1.bootstrap?.ready, false);
 
-    // Flip cached status waylandReady to true and verify /api/health reflects it without calling vm.status()
+    // Flip cached status waylandReady/vmRunning to true and verify /api/health reflects them without calling vm.status()
     cachedWaylandReady = true;
     const res2 = await fetch(`${hub.url}/api/health`);
     assert.equal(res2.status, 200);
-    const body2 = (await res2.json()) as { vmWaylandReady: boolean };
+    const body2 = (await res2.json()) as { vmRunning: boolean; vmWaylandReady: boolean };
+    assert.equal(body2.vmRunning, true);
     assert.equal(body2.vmWaylandReady, true);
     assert.equal(statusCalls, 0, 'GET /api/health must still never call options.vm.status()');
   } finally {

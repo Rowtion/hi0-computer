@@ -43,6 +43,11 @@ import {
   refreshManagedStatus,
 } from '../managed-agent/useManagedAgent';
 import {
+  getHubBootstrapReadiness,
+  subscribeHubBootstrapReadiness,
+  useHubControlWsOpen,
+} from '../stores/hub-status-store';
+import {
   applyMcpClientsPayload,
   refreshMcpClients,
   useMcpClientsLease,
@@ -70,9 +75,11 @@ import {
 import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  mergeBootstrapReadinessSnapshot,
   requestBootstrapStart,
   runOnboardingPrewarm,
   shouldClearBootstrapStartError,
+  startOnboardingBootstrapSync,
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
@@ -1141,47 +1148,48 @@ export function Hi0Onboarding({
     };
   }, [open, reconfigureMode, spaceInitialized, chosenDir, defaultSpaceDir, onSpaceInitialized]);
 
-  // Poll bootstrap status while setup is running, stopping immediately once ready
+  const controlWsOpen = useHubControlWsOpen();
+
+  // Drive bootstrap progress from pushed /ws/control runtime.readiness snapshots while connected,
+  // keeping a slower fallback poll only when /ws/control is disconnected.
   useEffect(() => {
     if (!open || !confirmed || isReady) return;
-    let cancelled = false;
-    let timer: number | null = null;
-    const stopTimer = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
+    const applyBootstrapState = (next: RuntimeBootstrapSnapshot) => {
+      setBootstrap(next);
+      if (next.phase !== 'idle') {
+        setWsError(null);
+      }
+      if (shouldClearBootstrapStartError(next)) {
+        setBootstrapStartError(null);
       }
     };
-    const poll = async () => {
-      try {
+    return startOnboardingBootstrapSync({
+      controlWsOpen,
+      initialPushed: getHubBootstrapReadiness(),
+      subscribePush: subscribeHubBootstrapReadiness,
+      fetchBootstrap: async () => {
         const res = await hubFetch('/api/system/bootstrap');
-        if (!res.ok || cancelled) return;
+        if (!res.ok) return null;
         const data = (await res.json()) as { ok?: boolean; bootstrap?: RuntimeBootstrapSnapshot };
-        if (!cancelled && data.ok && data.bootstrap) {
-          setBootstrap(data.bootstrap);
-          if (data.bootstrap.phase !== 'idle') {
-            setWsError(null);
-          }
-          if (shouldClearBootstrapStartError(data.bootstrap)) {
-            setBootstrapStartError(null);
-          }
-          if (data.bootstrap.ready || data.bootstrap.phase === 'ready') {
-            stopTimer();
-          }
+        return data.ok && data.bootstrap ? data.bootstrap : null;
+      },
+      onSnapshot: applyBootstrapState,
+      onPushed: (pushed) => {
+        setBootstrap((prev) => mergeBootstrapReadinessSnapshot(prev, pushed));
+        if (pushed.phase !== 'idle') {
+          setWsError(null);
         }
-      } catch {
-        // Retry next tick
-      }
-    };
-    void poll();
-    timer = window.setInterval(() => {
-      void poll();
-    }, 450);
-    return () => {
-      cancelled = true;
-      stopTimer();
-    };
-  }, [open, confirmed, isReady]);
+        if (
+          shouldClearBootstrapStartError({
+            phase: pushed.phase as RuntimeBootstrapSnapshot['phase'],
+            ready: pushed.ready,
+          })
+        ) {
+          setBootstrapStartError(null);
+        }
+      },
+    });
+  }, [open, confirmed, isReady, controlWsOpen]);
 
   // Refresh shared MCP client store when onboarding reaches ready state
   useEffect(() => {

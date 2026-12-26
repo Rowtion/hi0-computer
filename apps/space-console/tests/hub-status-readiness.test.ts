@@ -4,8 +4,51 @@ import {
   applyHubReadinessPatch,
   applyHubStatusPayload,
   getHubStatusSnapshot,
+  isWaylandSystemWaking,
   refreshHubStatus,
 } from '../src/stores/hub-status-store';
+
+test('cold-boot pushed runtime.readiness sets readinessLoaded and enables isWaylandSystemWaking before /api/status arrives', () => {
+  const initial = getHubStatusSnapshot();
+  assert.equal(initial.loaded, false);
+  assert.equal(initial.readinessLoaded, false);
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: initial.loaded,
+      readinessLoaded: initial.readinessLoaded,
+      vmRunning: initial.vmRunning,
+      waylandReady: initial.waylandReady,
+      bootstrapPhase: initial.bootstrapPhase,
+    }),
+    false,
+  );
+
+  applyHubReadinessPatch({
+    vm: { vmRunning: true, waylandReady: false, lifecycleState: 'running' },
+    bootstrap: {
+      phase: 'starting_vm',
+      ready: false,
+      percent: 45,
+      needsReboot: false,
+      error: null,
+      errorCode: null,
+    },
+  });
+
+  const afterColdPush = getHubStatusSnapshot();
+  assert.equal(afterColdPush.loaded, false, 'full /api/status has not arrived yet');
+  assert.equal(afterColdPush.readinessLoaded, true, 'pushed runtime.readiness marks readinessLoaded');
+  assert.equal(
+    isWaylandSystemWaking({
+      statusLoaded: afterColdPush.loaded,
+      readinessLoaded: afterColdPush.readinessLoaded,
+      vmRunning: afterColdPush.vmRunning,
+      waylandReady: afterColdPush.waylandReady,
+      bootstrapPhase: afterColdPush.bootstrapPhase,
+    }),
+    true,
+  );
+});
 
 function resetStoreBaseline(): void {
   applyHubStatusPayload({
@@ -257,6 +300,103 @@ test('fresh HTTP /api/status started after push reconciles waylandReady back to 
     assert.equal(getHubStatusSnapshot().vmRunning, false);
     assert.equal(getHubStatusSnapshot().waylandReady, false);
     assert.equal(getHubStatusSnapshot().vmLifecycleState, 'stopped');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  }
+});
+
+test('waylandReady flip to true aborts pending slow /api/status and hydrates metadata immediately without waiting', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    location: { origin: 'http://127.0.0.1:4190' },
+  };
+
+  let fetchCallCount = 0;
+  let firstRequestAborted = false;
+  let markFirstStarted!: () => void;
+  const firstFetchStarted = new Promise<void>((resolve) => {
+    markFirstStarted = resolve;
+  });
+  let markSecondStarted!: () => void;
+  const secondFetchStarted = new Promise<void>((resolve) => {
+    markSecondStarted = resolve;
+  });
+
+  globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+    fetchCallCount += 1;
+    if (fetchCallCount === 1) {
+      markFirstStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          firstRequestAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    markSecondStarted();
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          vm: {
+            vmRunning: true,
+            waylandReady: true,
+            lifecycleState: 'running',
+            workspaceDir: '/Users/test/cold-ready',
+            resources: {
+              cpuCores: 8,
+              memoryTotalMb: 8192,
+              memoryAvailableMb: 4096,
+              diskTotalGb: 128,
+              diskFreeGb: 90,
+            },
+          },
+          bootstrap: { phase: 'ready', ready: true },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+  }) as typeof fetch;
+
+  try {
+    resetStoreBaseline();
+
+    // Start slow pre-ready /api/status that never resolves unless aborted
+    const slowPoll = refreshHubStatus();
+    await firstFetchStarted;
+    assert.equal(fetchCallCount, 1);
+
+    // Push waylandReady: true while slowPoll is still pending
+    applyHubReadinessPatch({
+      vm: { vmRunning: true, waylandReady: true, lifecycleState: 'running' },
+      bootstrap: {
+        phase: 'ready',
+        ready: true,
+        percent: 100,
+        needsReboot: false,
+        error: null,
+        errorCode: null,
+      },
+    });
+
+    // Fresh metadata fetch starts immediately without waiting for slowPoll
+    await secondFetchStarted;
+    assert.equal(fetchCallCount, 2);
+    assert.equal(firstRequestAborted, true, 'stale pre-ready /api/status request should be aborted');
+
+    await slowPoll;
+    await new Promise((r) => setTimeout(r, 15));
+
+    const snap = getHubStatusSnapshot();
+    assert.equal(snap.waylandReady, true);
+    assert.equal(snap.workspaceDir, '/Users/test/cold-ready');
+    assert.equal(snap.resources?.cpuCores, 8);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalWindow === undefined) {
