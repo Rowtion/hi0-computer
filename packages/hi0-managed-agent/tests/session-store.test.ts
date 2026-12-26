@@ -2419,3 +2419,230 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQLITE_IOERR timer flushes and discards on permanent errors', async () => {
+  const uncaught: unknown[] = [];
+  const unhandled: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  const warnings: unknown[][] = [];
+  const errors: unknown[][] = [];
+  const origWarn = console.warn;
+  const origError = console.error;
+  console.warn = (...args: unknown[]) => warnings.push(args);
+  console.error = (...args: unknown[]) => errors.push(args);
+
+  const store = new ManagedSessionStore({
+    deltaCoalesceWindowMs: 15,
+    liveDeltaCoalesceWindowMs: 15,
+  });
+
+  try {
+    const session = store.createSession({ title: 'Delta Retry Session' });
+    const received: Array<{ seq: number; type: string; delta?: string }> = [];
+    store.subscribe((ev) => {
+      received.push({
+        seq: ev.seq,
+        type: ev.type,
+        delta: 'delta' in ev ? (ev.delta as string) : undefined,
+      });
+    }, { sessionId: session.id });
+
+    // Leading-edge flush consumes cooldown so subsequent deltas buffer into pendingDeltasBySession
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'lead-',
+    });
+    assert.equal(received.length, 1);
+    assert.equal(received[0]!.delta, 'lead-');
+
+    const internal = store as unknown as {
+      stmtInsertEvent: { run: (...args: unknown[]) => unknown };
+      pendingDeltasBySession: Map<string, { entries: unknown[]; bytes: number }>;
+    };
+    const origRun = internal.stmtInsertEvent.run.bind(internal.stmtInsertEvent);
+    let busyFailuresLeft = 1;
+    let ioerrFailuresLeft = 1;
+    let permFailureLeft = 0;
+
+    internal.stmtInsertEvent.run = (...args: unknown[]) => {
+      if (busyFailuresLeft > 0) {
+        busyFailuresLeft -= 1;
+        const err = new Error('SQLITE_BUSY: database is locked') as Error & { errcode: number };
+        err.errcode = 5;
+        throw err;
+      }
+      if (ioerrFailuresLeft > 0) {
+        ioerrFailuresLeft -= 1;
+        const err = new Error('SQLITE_IOERR: disk I/O error') as Error & { errcode: number };
+        err.errcode = 10;
+        throw err;
+      }
+      if (permFailureLeft > 0) {
+        permFailureLeft -= 1;
+        const err = new Error('SQLITE_FULL: database or disk is full') as Error & { errcode: number };
+        err.errcode = 13;
+        throw err;
+      }
+      return origRun(...args);
+    };
+
+    // Enqueue two distinct delta types so flushPendingDeltas uses runInSavepoint
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'part1-',
+    });
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'think1',
+    });
+
+    // Wait for first timer fire (fails with SQLITE_BUSY), then append another delta while retained
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(busyFailuresLeft, 0);
+    assert.ok(
+      internal.pendingDeltasBySession.has(session.id),
+      'Pending deltas must remain buffered after transient flush error',
+    );
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: '-think2',
+    });
+
+    // Wait for backoff retries (50ms + 100ms) to clear SQLITE_IOERR and commit
+    const deadline = Date.now() + 2000;
+    while (internal.pendingDeltasBySession.has(session.id) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.equal(ioerrFailuresLeft, 0);
+    assert.equal(internal.pendingDeltasBySession.has(session.id), false);
+    assert.ok(warnings.length >= 2, `Expected >= 2 transient warnings, got ${warnings.length}`);
+
+    const replayed = store.listEventsAfter(0, session.id);
+    const replayedDeltas = replayed.filter(
+      (ev) => ev.type === 'text.delta' || ev.type === 'thought.delta',
+    );
+    assert.deepEqual(
+      replayedDeltas.map((ev) => ({
+        type: ev.type,
+        delta: 'delta' in ev ? ev.delta : undefined,
+      })),
+      [
+        { type: 'text.delta', delta: 'lead-' },
+        { type: 'text.delta', delta: 'part1-' },
+        { type: 'thought.delta', delta: 'think1-think2' },
+      ],
+    );
+    // Monotonic seq preserved
+    for (let i = 1; i < replayed.length; i += 1) {
+      assert.ok(replayed[i]!.seq > replayed[i - 1]!.seq);
+    }
+    assert.equal(received.length, 3);
+
+    // Non-transient error (SQLITE_FULL) logs error and drops unflushable buffer without crashing
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't2',
+      delta: 'drop-me',
+    });
+    permFailureLeft = 1;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(permFailureLeft, 0);
+    assert.equal(internal.pendingDeltasBySession.has(session.id), false);
+    assert.ok(errors.length >= 1, 'Expected permanent flush failure to be logged');
+  } finally {
+    store.close();
+    console.warn = origWarn;
+    console.error = origError;
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
+  assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
+});
+
+test('ManagedSessionStore isolates throwing event subscribers on global and session channels during flush timers', async () => {
+  const uncaught: unknown[] = [];
+  const unhandled: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  const errors: unknown[][] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args);
+
+  const store = new ManagedSessionStore({
+    deltaCoalesceWindowMs: 15,
+    liveDeltaCoalesceWindowMs: 15,
+  });
+
+  try {
+    const session = store.createSession({ title: 'Subscriber Isolation' });
+    const globalReceived: string[] = [];
+    const sessionReceived: string[] = [];
+
+    // Register throwing listeners BEFORE healthy listeners on both channels
+    store.subscribe(() => {
+      throw new Error('global subscriber boom');
+    });
+    store.subscribe((ev) => {
+      if ('delta' in ev && typeof ev.delta === 'string') {
+        globalReceived.push(ev.delta);
+      }
+    });
+    store.subscribe(() => {
+      throw new Error('session subscriber boom');
+    }, { sessionId: session.id });
+    store.subscribe((ev) => {
+      if ('delta' in ev && typeof ev.delta === 'string') {
+        sessionReceived.push(ev.delta);
+      }
+    }, { sessionId: session.id });
+
+    // Leading-edge synchronous emit
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'first',
+    });
+    // Coalesced timer-driven emit
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'second',
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.deepEqual(globalReceived, ['first', 'second']);
+    assert.deepEqual(sessionReceived, ['first', 'second']);
+    assert.ok(errors.length >= 4, `Expected subscriber errors to be logged, got ${errors.length}`);
+  } finally {
+    store.close();
+    console.error = origError;
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
+  assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
+});
+
