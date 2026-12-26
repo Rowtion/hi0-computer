@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
@@ -15,13 +16,26 @@ export const DEFAULT_RELEASES_PAGE_URL =
   'https://github.com/Rowtion/hi0-computer/releases/latest';
 
 /**
- * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Statically pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
  * Supports multiple keys so clients can verify manifests across signing key rotations.
- * Populate with the production public key matching `secrets.HI0_UPDATE_PUBLIC_KEY`.
- * When populated (or when `HI0_UPDATE_PUBLIC_KEY` / `publicKey` is configured),
- * update checks and `forAutoApply` downloads strictly fail closed on missing or invalid signatures.
  */
-export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+const STATIC_DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+
+function loadBuildPinnedUpdatePublicKeys(): string[] {
+  try {
+    const raw = readFileSync(new URL('./pinned-update-keys.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { keys?: unknown } | unknown;
+    const list =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as { keys?: unknown }).keys)
+        ? ((parsed as { keys: unknown[] }).keys.filter((k): k is string => typeof k === 'string'))
+        : Array.isArray(parsed)
+          ? parsed.filter((k): k is string => typeof k === 'string')
+          : [];
+    return normalizePublicKeyList(list);
+  } catch {
+    return [];
+  }
+}
 
 function normalizePublicKeyList(
   input: string | readonly string[] | null | undefined,
@@ -33,21 +47,38 @@ function normalizePublicKeyList(
     if (typeof entry !== 'string') continue;
     const trimmed = entry.trim();
     if (!trimmed) continue;
+    const normalized =
+      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
+        ? trimmed.replace(/\\n/g, '\n')
+        : trimmed;
     const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
     let matchedPem = false;
     let m: RegExpExecArray | null;
-    while ((m = pemRe.exec(trimmed)) !== null) {
+    while ((m = pemRe.exec(normalized)) !== null) {
       matchedPem = true;
       out.push(m[0].trim());
     }
-    const remainder = matchedPem ? trimmed.replace(pemRe, '') : trimmed;
+    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
     for (const part of remainder.split(',')) {
       const key = part.trim();
       if (key) out.push(key);
     }
   }
-  return out;
+  return Array.from(new Set(out));
 }
+
+/**
+ * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Combines statically pinned keys with keys injected at release build time via
+ * `HI0_UPDATE_PUBLIC_KEY` into `dist/pinned-update-keys.json`.
+ * Supports multiple keys so clients can verify manifests across signing key rotations.
+ */
+export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = Object.freeze(
+  normalizePublicKeyList([
+    ...STATIC_DEFAULT_UPDATE_PUBLIC_KEYS,
+    ...loadBuildPinnedUpdatePublicKeys(),
+  ]),
+);
 
 export function hasConfiguredUpdatePublicKeys(
   explicitKeys?: string | readonly string[] | null,
@@ -381,8 +412,9 @@ export async function checkForHi0Update(options: {
           return envKeys.length > 0 ? envKeys : normalizePublicKeyList(DEFAULT_UPDATE_PUBLIC_KEYS);
         })();
   const forAutoApply = Boolean(options.forAutoApply);
-  const requireSignature =
-    options.requireSignature !== undefined
+  const requireSignature = forAutoApply
+    ? true
+    : options.requireSignature !== undefined
       ? Boolean(options.requireSignature)
       : configuredPublicKeys.length > 0;
   const allowUnsignedFallback = forAutoApply
@@ -539,7 +571,7 @@ export async function checkForHi0Update(options: {
               error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
             };
           }
-          if (forAutoApply && configuredPublicKeys.length > 0 && !signatureVerified) {
+          if (forAutoApply && !signatureVerified) {
             return {
               ok: false,
               currentVersion,
