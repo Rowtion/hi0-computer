@@ -905,7 +905,7 @@ export function SettingsModal({
                         </div>
                       </div>
 
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         data-route-link="network"
@@ -938,7 +938,7 @@ export function SettingsModal({
                           </Badge>
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
 
                       <ChromeButton
                         className="hi0-macset__row hi0-macset__row--drill"
@@ -1073,7 +1073,7 @@ export function SettingsModal({
                                   </Button>
                                 ) : hasAvail && updateInfo ? (
                                   canSelf ? (
-                                    <button
+                                    <ChromeButton
                                       type="button"
                                       className="hi0-update-progress-btn"
                                       data-busy={upBusy}
@@ -1131,7 +1131,7 @@ export function SettingsModal({
                                           t('settings.update.updateNow')
                                         )}
                                       </span>
-                                    </button>
+                                    </ChromeButton>
                                   ) : (
                                     <Button
                                       size="sm"
@@ -1209,7 +1209,7 @@ export function SettingsModal({
                         );
                       })()}
 
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => navigate('general/diagnostics')}
@@ -1225,9 +1225,9 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
 
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => navigate('general/licenses')}
@@ -1243,9 +1243,9 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
 
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         data-route-link="general/maintenance"
@@ -1262,7 +1262,7 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
                           </div>
                         </SurfaceErrorBoundary>
                       </section>
@@ -1950,7 +1950,7 @@ export function SettingsModal({
                       </div>
                     </div>
                     <div className="hi0-macset__group">
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => navigate('general/licenses')}
@@ -1961,8 +1961,8 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ChevronRight size={14} aria-hidden="true" />
                         </span>
-                      </button>
-                      <button
+                      </ChromeButton>
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
@@ -1973,8 +1973,8 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ExternalLink size={14} aria-hidden="true" />
                         </span>
-                      </button>
-                      <button
+                      </ChromeButton>
+                      <ChromeButton
                         type="button"
                         className="hi0-macset__row hi0-macset__row--drill"
                         onClick={() => void openUpdateExternalUrl(HI0_ISSUES_URL)}
@@ -1985,7 +1985,7 @@ export function SettingsModal({
                         <span className="hi0-macset__row-right">
                           <ExternalLink size={14} aria-hidden="true" />
                         </span>
-                      </button>
+                      </ChromeButton>
                     </div>
                   </>
                 ) : null}

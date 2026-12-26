@@ -20,7 +20,7 @@ export function StepReplayModal({
   frames,
   initialIndex = 0,
 }: StepReplayModalProps) {
-  const { t } = useI18n();
+  const { t, formatDuration } = useI18n();
   const [activeIndex, setActiveIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const filmstripRef = useRef<HTMLDivElement | null>(null);
@@ -177,11 +177,7 @@ export function StepReplayModal({
             <span className="hi0-msess-replay__summary">{current.parsed.summary}</span>
           ) : null}
           <span className="hi0-msess-replay__timing tabular-nums">
-            {durationMs !== null
-              ? durationMs < 1000
-                ? `${durationMs} ms`
-                : `${(durationMs / 1000).toFixed(1)} s`
-              : null}
+            {durationMs !== null ? formatDuration(durationMs) : null}
             {capturedClock ? ` · ${capturedClock}` : ''}
           </span>
         </div>

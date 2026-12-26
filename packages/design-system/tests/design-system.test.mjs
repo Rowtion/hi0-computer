@@ -508,3 +508,76 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
     `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
   );
 });
+
+test('check-design-system.mjs fails on hardcoded duration, compact token, and currency strings outside i18n/index.tsx', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { findHardcodedIntlFormatViolations, runDesignSystemChecks } = await import(
+    '../scripts/check-design-system.mjs'
+  );
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-intl-format-gate-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    mkdirSync(join(srcDir, 'i18n'), { recursive: true });
+    mkdirSync(join(srcDir, 'feature'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, Select, Textarea, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    // Allowed inside apps/space-console/src/i18n/index.tsx
+    writeFileSync(
+      join(srcDir, 'i18n/index.tsx'),
+      'export const fallbackDur = (ms: number) => `${ms} ms`;\n',
+      'utf8',
+    );
+
+    // Forbidden outside i18n/index.tsx
+    const badFixture = [
+      'export const a = (ms: number) => `${ms} ms`;',
+      'export const b = (n: number) => `${n}k`;',
+      'export const c = (usd: number) => `$${usd.toFixed(2)}`;',
+    ].join('\n');
+    writeFileSync(join(srcDir, 'feature/BadFormatters.tsx'), `${badFixture}\n`, 'utf8');
+
+    const directViolations = findHardcodedIntlFormatViolations(badFixture);
+    assert.equal(directViolations.length, 3);
+
+    const { failures } = runDesignSystemChecks({
+      repoRoot: tmpRepo,
+      pkgRoot,
+      ratchetBaseline: {},
+    });
+    const formatFailures = failures.filter((f) => f.includes('[I18N FORMAT]'));
+    assert.equal(
+      formatFailures.length,
+      3,
+      `Expected 3 [I18N FORMAT] failures, got ${formatFailures.length}: ${formatFailures.join('\n')}`,
+    );
+    assert.ok(formatFailures.some((f) => f.includes('BadFormatters.tsx:1') && f.includes('duration unit')));
+    assert.ok(formatFailures.some((f) => f.includes('BadFormatters.tsx:2') && f.includes('compact number suffix')));
+    assert.ok(formatFailures.some((f) => f.includes('BadFormatters.tsx:3') && f.includes('currency string')));
+    assert.ok(!formatFailures.some((f) => f.includes('[I18N FORMAT] apps/space-console/src/i18n/index.tsx:')));
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});

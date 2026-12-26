@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { LazyMotion, MotionConfig } from 'motion/react';
 import './styles/global.css';
 import './console.css';
+import './components/error-boundary.css';
 import './security/handoff.css';
 import { App } from './App';
 import { AppErrorBoundary } from './components/AppErrorBoundary';

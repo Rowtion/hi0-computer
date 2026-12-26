@@ -1,0 +1,154 @@
+/* Hi0 Error Boundary Fallback Surfaces — Cloud & Abyss v2.2 Matte Tokens */
+
+.hi0-err-root {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: var(--space-6, 24px);
+  background: var(--hi0-canvas, Canvas);
+  color: var(--hi0-ink, CanvasText);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  outline: none;
+}
+
+.hi0-err-root--reloading {
+  color: var(--hi0-ink-secondary, GrayText);
+  font-size: var(--text-control, 13px);
+}
+
+.hi0-err-reloading-title {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.hi0-err-card {
+  width: min(440px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-card, Canvas);
+  border: 1px solid var(--hi0-border-strong, currentColor);
+  box-shadow: var(--hi0-shadow-resting);
+  color: var(--hi0-ink, CanvasText);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  font-size: var(--text-control, 13px);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.hi0-err-card--surface-inline {
+  width: 100%;
+  max-width: 460px;
+  padding: 14px 16px;
+  font-size: 12.5px;
+  gap: 10px;
+}
+
+.hi0-err-card--surface-overlay {
+  width: min(420px, calc(100vw - 32px));
+  max-width: 420px;
+  padding: 14px 16px;
+  font-size: 12.5px;
+  gap: 10px;
+  box-shadow: var(--hi0-shadow-float, var(--hi0-shadow-resting));
+}
+
+.hi0-err-card--reloading {
+  width: auto;
+  padding: 14px 18px;
+  color: var(--hi0-ink-secondary, GrayText);
+}
+
+.hi0-err-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1, 4px);
+}
+
+.hi0-err-title {
+  margin: 0;
+  font-size: var(--text-small, 14px);
+  font-weight: 600;
+  color: var(--hi0-ink-strong, CanvasText);
+}
+
+.hi0-err-title--surface {
+  font-size: var(--text-control, 13px);
+}
+
+.hi0-err-hint {
+  font-size: 12.5px;
+  color: var(--hi0-ink-secondary, GrayText);
+  line-height: 1.45;
+}
+
+.hi0-err-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2, 8px);
+}
+
+.hi0-err-actions__push {
+  margin-left: auto;
+}
+
+.hi0-err-details {
+  border-top: 1px solid var(--hi0-border, currentColor);
+  padding-top: 10px;
+}
+
+.hi0-err-details--surface {
+  padding-top: 8px;
+}
+
+.hi0-err-summary {
+  font-size: var(--text-caption, 12px);
+  color: var(--hi0-ink-secondary, GrayText);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hi0-err-pre {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--hi0-canvas, Canvas);
+  border: 1px solid var(--hi0-border, currentColor);
+  color: var(--hi0-ink-secondary, GrayText);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-eyebrow, 11px);
+  line-height: 1.45;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hi0-err-pre--surface {
+  max-height: 140px;
+}
+
+.hi0-err-surface-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay-error-recovery, 6050);
+  display: grid;
+  place-items: center;
+  padding: var(--space-6, 24px);
+  background: color-mix(in srgb, var(--hi0-ink-strong, CanvasText) 32%, transparent);
+}
+
+.hi0-err-surface-inline {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: var(--space-3, 12px);
+  box-sizing: border-box;
+}

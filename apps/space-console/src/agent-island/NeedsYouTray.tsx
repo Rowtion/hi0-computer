@@ -13,7 +13,7 @@ import {
 } from '../lib/human-copy';
 import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-agent/types';
 import type { BlockedAgentNotice } from '../types/activity';
-import { Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
+import { ChromeButton, Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
 
 export interface NeedsYouApprovalItem {
@@ -344,7 +344,7 @@ export function NeedsYouTray({
           </span>
         </div>
         {onCollapse ? (
-          <button
+          <ChromeButton
             type="button"
             className="hi0-di-micro-btn"
             aria-label={t('drawer.needsYou.collapseAria')}
@@ -355,7 +355,7 @@ export function NeedsYouTray({
             }}
           >
             <ChevronUp size={13} aria-hidden="true" />
-          </button>
+          </ChromeButton>
         ) : null}
       </div>
 
@@ -487,7 +487,7 @@ export function NeedsYouTray({
                 ) : null}
               </div>
               {onHandback ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-pill-cta hi0-di-pill-cta--handback"
                   data-action="hand-back"
@@ -498,7 +498,7 @@ export function NeedsYouTray({
                 >
                   <Hand size={10.5} aria-hidden="true" />
                   <span>{t('drawer.action.handBack')}</span>
-                </button>
+                </ChromeButton>
               ) : null}
             </div>
           </section>
@@ -519,7 +519,7 @@ export function NeedsYouTray({
                 </strong>
               </div>
               {onResolveBlockedNotice ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-alert__cta"
                   data-action={controlLocked ? 'unlock-human' : 'hand-back'}
@@ -529,10 +529,10 @@ export function NeedsYouTray({
                   }}
                 >
                   {controlLocked ? t('drawer.action.unlock') : t('drawer.action.handBack')}
-                </button>
+                </ChromeButton>
               ) : null}
               {onDismissBlocked ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-micro-btn"
                   aria-label={t('drawer.action.dismissRequestAria')}
@@ -542,7 +542,7 @@ export function NeedsYouTray({
                   }}
                 >
                   <X size={13} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               ) : null}
             </div>
           </section>
@@ -561,7 +561,7 @@ export function NeedsYouTray({
                 </strong>
               </div>
               {onOpenNetworkSettings ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-alert__link"
                   data-action="manage-firewall"
@@ -572,10 +572,10 @@ export function NeedsYouTray({
                   }}
                 >
                   {t('drawer.action.manageFirewall')}
-                </button>
+                </ChromeButton>
               ) : null}
               {onAllowDomain ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-alert__cta"
                   data-action="allow-domain"
@@ -586,10 +586,10 @@ export function NeedsYouTray({
                   }}
                 >
                   {t('drawer.action.allowDomain')}
-                </button>
+                </ChromeButton>
               ) : null}
               {onDismissDomain ? (
-                <button
+                <ChromeButton
                   type="button"
                   className="hi0-di-micro-btn"
                   aria-label={t('drawer.action.dismissRequestAria')}
@@ -599,7 +599,7 @@ export function NeedsYouTray({
                   }}
                 >
                   <X size={13} aria-hidden="true" />
-                </button>
+                </ChromeButton>
               ) : null}
             </div>
           </section>

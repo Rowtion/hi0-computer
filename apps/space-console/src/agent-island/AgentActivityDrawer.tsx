@@ -50,7 +50,7 @@ import type {
   LiveActivityHierarchy,
   LiveWorkspaceOutput,
 } from '../types/activity';
-import { Button, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
+import { Button, ChromeButton, OverlayDialog, Tabs, ToggleButton, Tooltip, useLiveAnnouncer } from '../ui';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { loadI18nNamespace } from '../i18n';
 import { ActivityTimeline } from './ActivityTimeline';
@@ -177,7 +177,7 @@ function resolveUserMeta(
 ): { id: string; label: string; color: string } {
   const id = entry.userId || entry.client || 'admin';
   const label = entry.userDisplayName || entry.client || defaultAdminLabel;
-  const color = entry.userColor || '#64748b';
+  const color = entry.userColor || 'var(--hi0-ink-tertiary)';
   return { id, label, color };
 }
 
@@ -208,7 +208,7 @@ function AgentPillIcon({
   return (
     <span
       className="hi0-user-pill__dot"
-      style={{ backgroundColor: color || '#64748b' }}
+      style={{ backgroundColor: color || 'var(--hi0-ink-tertiary)' }}
       aria-hidden="true"
     />
   );
@@ -518,7 +518,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
         map.set(file.ownerUserId, {
           id: file.ownerUserId,
           label: file.ownerDisplayName || file.ownerUserId,
-          color: file.ownerColor || '#64748b',
+          color: file.ownerColor || 'var(--hi0-ink-tertiary)',
         });
       }
     }
@@ -545,7 +545,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     ? resolveUserMeta(runningEntry, t('activity.adminName'))
     : entries[0]
       ? resolveUserMeta(entries[0], t('activity.adminName'))
-      : { id: 'admin', label: recentClientCount > 0 ? t('activity.defaultAgentName') : 'Hi0', color: '#14b8a6' };
+      : { id: 'admin', label: recentClientCount > 0 ? t('activity.defaultAgentName') : 'Hi0', color: 'var(--hi0-success)' };
 
   const reducedMotion = useReducedMotion() ?? false;
   const diSpring = reducedMotion
@@ -901,7 +901,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
-                  <button
+                  <ChromeButton
                     ref={pillTriggerRef}
                     type="button"
                     className="hi0-di-pill-main"
@@ -912,9 +912,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       <span className="hi0-di-status-dot" data-tone="amber" aria-hidden="true" />
                       <MorphingLabel text={t('drawer.state.paused')} className="hi0-di-lock-pill__label" />
                     </span>
-                  </button>
+                  </ChromeButton>
                   {onResumeAgent ? (
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-di-pill-cta hi0-di-pill-cta--handback"
                       data-action="resume-agent"
@@ -923,7 +923,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     >
                       <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
                       <span>{t('drawer.action.resume')}</span>
-                    </button>
+                    </ChromeButton>
                   ) : null}
                 </m.div>
               ) : collapsedMode === 'locked' ? (
@@ -1026,7 +1026,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   }}
                   exit={{ opacity: 0, transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] } }}
                 >
-                  <button
+                  <ChromeButton
                     ref={pillTriggerRef}
                     type="button"
                     className="hi0-di-pill-main"
@@ -1047,7 +1047,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                       {isVisuallyWorking ? (
                         <PixelStatusMatrix
                           variant={resolvePixelVariantForPhase(activePhaseKind)}
-                          color="var(--hi0-accent, #58a0f8)"
+                          color="var(--hi0-accent-text)"
                           size={14}
                         />
                       ) : compactBadge ? (
@@ -1056,9 +1056,9 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         </span>
                       ) : null}
                     </span>
-                  </button>
+                  </ChromeButton>
                   {isVisuallyWorking && stopActionHandler ? (
-                    <button
+                    <ChromeButton
                       type="button"
                       className="hi0-di-pill-cta hi0-di-pill-cta--stop"
                       data-action="stop-agent"
@@ -1067,7 +1067,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     >
                       <Square size={9} fill="currentColor" aria-hidden="true" />
                       <span>{t('drawer.action.stop')}</span>
-                    </button>
+                    </ChromeButton>
                   ) : null}
                 </m.div>
               )}
@@ -1213,7 +1213,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
                     <div className="hi0-di-expanded__tools">
                       {expandedView === 'activity' && isPaused && onResumeAgent ? (
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-di-pill-cta hi0-di-pill-cta--handback"
                           data-action="resume-agent"
@@ -1222,10 +1222,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         >
                           <LockOpen size={10.5} strokeWidth={2.2} aria-hidden="true" />
                           <span>{t('drawer.action.resume')}</span>
-                        </button>
+                        </ChromeButton>
                       ) : null}
                       {expandedView === 'activity' && isVisuallyWorking && !isPaused && stopActionHandler ? (
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-di-pill-cta hi0-di-pill-cta--stop"
                           data-action="stop-agent"
@@ -1234,10 +1234,10 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         >
                           <Square size={9} fill="currentColor" aria-hidden="true" />
                           <span>{t('drawer.action.stop')}</span>
-                        </button>
+                        </ChromeButton>
                       ) : null}
                       {expandedView === 'activity' && isAwaitingHuman ? (
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-di-pill-cta hi0-di-pill-cta--handback"
                           data-action="hand-back"
@@ -1246,7 +1246,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         >
                           <Hand size={10.5} aria-hidden="true" />
                           <span>{t('drawer.action.handBack')}</span>
-                        </button>
+                        </ChromeButton>
                       ) : expandedView === 'activity' && isHumanLocked ? (
                         <m.button
                           key="lock-active"
@@ -1270,7 +1270,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                         </m.button>
                       ) : expandedView === 'activity' && !isVisuallyWorking && !isPaused && onLockHuman ? (
                         <Tooltip content={t('drawer.action.lockTitle')}>
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-di-lock-toggle"
                             data-locked="false"
@@ -1281,12 +1281,12 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                           >
                             <Lock size={10.5} aria-hidden="true" />
                             <span>{t('drawer.action.lock')}</span>
-                          </button>
+                          </ChromeButton>
                         </Tooltip>
                       ) : null}
                       {onExpandWindow ? (
                         <Tooltip content={t('drawer.action.expandTitle')}>
-                          <button
+                          <ChromeButton
                             type="button"
                             className="hi0-di-micro-btn"
                             data-action="expand-activity"
@@ -1294,18 +1294,18 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                             onClick={() => onExpandWindow('stream')}
                           >
                             <Maximize2 size={11.5} aria-hidden="true" />
-                          </button>
+                          </ChromeButton>
                         </Tooltip>
                       ) : null}
                       <Tooltip content={t('common.close')}>
-                        <button
+                        <ChromeButton
                           type="button"
                           className="hi0-di-micro-btn"
                           aria-label={t('common.close')}
                           onClick={() => onOpenChange(false)}
                         >
                           <X size={12.5} aria-hidden="true" />
-                        </button>
+                        </ChromeButton>
                       </Tooltip>
                     </div>
                   </div>
@@ -1416,13 +1416,13 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                   {isUnconnectedSystem && hasHistoryOrOutputs ? (
                     <div className="hi0-di-history-connect-banner" role="status">
                       <span>{t('drawer.connect.historyBanner')}</span>
-                      <button
+                      <ChromeButton
                         type="button"
                         className="hi0-di-history-connect-banner__btn"
                         onClick={() => setExpandedView('connect')}
                       >
                         {t('drawer.connect.historyAction')}
-                      </button>
+                      </ChromeButton>
                     </div>
                   ) : null}
                   </Tabs.Content>

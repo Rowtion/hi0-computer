@@ -2,30 +2,11 @@
   "version": 1,
   "description": "Per-file design-system bypass ratchet baseline for apps/space-console/src. Never increase counts; burn down as legacy files adopt src/ui primitives and generated tokens.",
   "files": {
-    "apps/space-console/src/App.tsx": {
-      "rawButtons": 10,
-      "rawInputs": 1,
-      "tsxColors": 4
-    },
     "apps/space-console/src/WlandStage.tsx": {
       "rawButtons": 6
     },
-    "apps/space-console/src/agent-island/ActivityTimeline.tsx": {
-      "rawButtons": 8,
-      "tsxColors": 17
-    },
-    "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
-      "rawButtons": 11,
-      "tsxColors": 5
-    },
-    "apps/space-console/src/agent-island/DynamicIslandConnectView.tsx": {
-      "rawButtons": 11
-    },
     "apps/space-console/src/agent-island/MotionPrimitives.tsx": {
       "tsxColors": 3
-    },
-    "apps/space-console/src/agent-island/NeedsYouTray.tsx": {
-      "rawButtons": 7
     },
     "apps/space-console/src/agent-island/PhaseGlyphs.tsx": {
       "tsxColors": 1
@@ -35,22 +16,13 @@
       "pixelRadii": 19
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 264,
-      "pixelRadii": 5
+      "hardcodedColors": 13
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
     },
     "apps/space-console/src/components/AgentPointerOverlay.tsx": {
       "tsxColors": 2
-    },
-    "apps/space-console/src/components/AppErrorBoundary.tsx": {
-      "rawButtons": 4,
-      "tsxColors": 22
-    },
-    "apps/space-console/src/components/DockOutputsStack.tsx": {
-      "rawButtons": 1,
-      "tsxColors": 17
     },
     "apps/space-console/src/components/Hi0BrowserWindow.tsx": {
       "rawInputs": 3
@@ -62,7 +34,6 @@
       "rawButtons": 4
     },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
-      "rawButtons": 8,
       "tsxColors": 1
     },
     "apps/space-console/src/components/SpatialTaskWindowCard.tsx": {
@@ -70,10 +41,6 @@
     },
     "apps/space-console/src/components/StageLiveStreamStrip.tsx": {
       "rawButtons": 1
-    },
-    "apps/space-console/src/components/SurfaceErrorBoundary.tsx": {
-      "rawButtons": 4,
-      "tsxColors": 22
     },
     "apps/space-console/src/components/TechnicalDetailsDisclosure.tsx": {
       "rawButtons": 1
@@ -98,19 +65,13 @@
       "hardcodedColors": 4,
       "pixelRadii": 2
     },
-    "apps/space-console/src/console.css": {
-      "hardcodedColors": 219,
-      "pixelRadii": 48
-    },
     "apps/space-console/src/managed-agent/AgentAvatar.tsx": {
       "tsxColors": 9
     },
     "apps/space-console/src/managed-agent/DesktopEntryLayer.tsx": {
-      "rawButtons": 7,
       "tsxColors": 9
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
-      "rawButtons": 5,
       "tsxColors": 4
     },
     "apps/space-console/src/managed-agent/IntelligentUiRenderer.tsx": {
@@ -119,9 +80,6 @@
     },
     "apps/space-console/src/managed-agent/ManagedMarkdown.tsx": {
       "rawButtons": 1
-    },
-    "apps/space-console/src/managed-agent/ManagedSessionDetailView.tsx": {
-      "rawButtons": 2
     },
     "apps/space-console/src/managed-agent/SpiritOrbDock.tsx": {
       "rawInputs": 2
@@ -148,7 +106,6 @@
       "pixelRadii": 49
     },
     "apps/space-console/src/native-apps/Hi0ActivityApp.tsx": {
-      "rawButtons": 10,
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/NativeAppManager.tsx": {
@@ -159,10 +116,6 @@
       "rawButtons": 6,
       "rawInputs": 1,
       "tsxColors": 1
-    },
-    "apps/space-console/src/native-apps/hi0-activity.css": {
-      "hardcodedColors": 118,
-      "pixelRadii": 16
     },
     "apps/space-console/src/native-apps/outputs-gallery.css": {
       "hardcodedColors": 53,
@@ -178,10 +131,6 @@
     "apps/space-console/src/onboarding/OnboardingModelSystemStep.tsx": {
       "rawButtons": 4
     },
-    "apps/space-console/src/onboarding/onboarding.css": {
-      "hardcodedColors": 149,
-      "pixelRadii": 51
-    },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {
       "rawButtons": 3
     },
@@ -194,9 +143,6 @@
     "apps/space-console/src/settings/NetworkSettingsSection.tsx": {
       "rawButtons": 1
     },
-    "apps/space-console/src/settings/SettingsModal.tsx": {
-      "rawButtons": 8
-    },
     "apps/space-console/src/settings/VoiceAndOrbSettingsSection.tsx": {
       "tsxColors": 12
     },
@@ -206,10 +152,6 @@
     },
     "apps/space-console/src/settings/agent-models.css": {
       "pixelRadii": 28
-    },
-    "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 112,
-      "pixelRadii": 45
     },
     "apps/space-console/src/styles/global.css": {
       "pixelRadii": 1
