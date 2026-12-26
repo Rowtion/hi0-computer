@@ -136,9 +136,10 @@ jobs:
         shell: bash
         run: swift test --package-path apps/mac-shell
 
-      - name: Configure optional macOS Developer ID signing & notarization
+      - name: Configure macOS Developer ID signing & notarization
         shell: bash
         env:
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
@@ -147,17 +148,32 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            missing_secrets=()
+            [[ -n "${MACOS_CERTIFICATE_P12:-}" ]] || missing_secrets+=(MACOS_CERTIFICATE_P12)
+            [[ -n "${MACOS_CODESIGN_IDENTITY:-}" ]] || missing_secrets+=(MACOS_CODESIGN_IDENTITY)
+            [[ -n "${APPLE_ID:-}" ]] || missing_secrets+=(APPLE_ID)
+            [[ -n "${APPLE_APP_PASSWORD:-}" ]] || missing_secrets+=(APPLE_APP_PASSWORD)
+            [[ -n "${APPLE_TEAM_ID:-}" ]] || missing_secrets+=(APPLE_TEAM_ID)
+            if [[ ${#missing_secrets[@]} -gt 0 ]]; then
+              echo "Error: Missing required macOS signing/notarization secret(s) for publish release (should_publish=true): ${missing_secrets[*]}" >&2
+              exit 1
+            fi
+          fi
+
           if [[ -z "${MACOS_CERTIFICATE_P12:-}" || -z "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
-            echo "Developer ID signing secrets not configured; proceeding with ad-hoc signing."
+            echo "Dry-run unsigned build (should_publish=${SHOULD_PUBLISH:-false}): Developer ID signing secrets not configured; proceeding with ad-hoc signing."
             exit 0
           fi
 
           KEYCHAIN_PATH="${RUNNER_TEMP}/hi0-release.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           CERT_PATH="${RUNNER_TEMP}/hi0-dev-id.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
 
           printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "HI0_TEMP_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
@@ -166,7 +182,6 @@ jobs:
           rm -f "$CERT_PATH"
 
           echo "HI0_CODESIGN_IDENTITY=$MACOS_CODESIGN_IDENTITY" >> "$GITHUB_ENV"
-          echo "HI0_TEMP_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
           if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
             NOTARY_PROFILE="hi0-release-notary"
@@ -176,6 +191,8 @@ jobs:
               --team-id "$APPLE_TEAM_ID" \
               --keychain "$KEYCHAIN_PATH"
             echo "HI0_NOTARY_PROFILE=$NOTARY_PROFILE" >> "$GITHUB_ENV"
+          else
+            echo "Dry-run build (should_publish=${SHOULD_PUBLISH:-false}): Apple notarization secrets not configured; skipping notarization."
           fi
 
       - name: Build self-contained Hi0.app and macOS DMG (headless)
@@ -192,6 +209,33 @@ jobs:
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
         run: node scripts/verify-release.mjs --require-dmg --offline
+
+      - name: Verify macOS code signature, Gatekeeper assessment & notarization staple
+        shell: bash
+        env:
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
+          HI0_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP_PATH="dist/Hi0.app"
+          DMG_PATH="dist/Hi0-${HI0_VERSION}.dmg"
+
+          if [[ "$SHOULD_PUBLISH" == "true" || -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
+            echo "Verifying Developer ID code signature on $APP_PATH and $DMG_PATH..."
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+            codesign --verify --verbose=2 "$DMG_PATH"
+
+            if [[ "$SHOULD_PUBLISH" == "true" || -n "${HI0_NOTARY_PROFILE:-}" ]]; then
+              echo "Verifying Gatekeeper assessment and notarization staple on $APP_PATH and $DMG_PATH..."
+              spctl --assess --type execute --verbose=4 "$APP_PATH"
+              xcrun stapler validate "$APP_PATH"
+              xcrun stapler validate "$DMG_PATH"
+            else
+              echo "Dry-run build (should_publish=${SHOULD_PUBLISH:-false}): HI0_NOTARY_PROFILE not configured; skipping Gatekeeper and notarization staple verification."
+            fi
+          else
+            echo "Dry-run unsigned build (should_publish=${SHOULD_PUBLISH:-false}): skipping Developer ID signature, Gatekeeper, and notarization staple verification."
+          fi
 
       - name: E2E smoke-test macOS Hi0.app, Hub, SingleInstanceLock & MCP stdio
         shell: bash
@@ -319,9 +363,10 @@ jobs:
             Write-Host "Using Inno Setup compiler on PATH: $($iscc.Source)"
           }
 
-      - name: Configure optional Windows Authenticode signing
+      - name: Configure Windows Authenticode signing
         shell: pwsh
         env:
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
@@ -330,7 +375,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
-            Write-Host 'Windows Authenticode PFX signing secret not configured; proceeding with unsigned Windows build.'
+            if ($env:SHOULD_PUBLISH -eq 'true') {
+              throw 'Error: WINDOWS_SIGN_PFX_BASE64 is required for publish release (should_publish=true); refusing to produce an unsigned Windows installer.'
+            }
+            Write-Host "Dry-run unsigned build (should_publish=$($env:SHOULD_PUBLISH)): Windows Authenticode PFX signing secret not configured; proceeding with unsigned Windows build."
             exit 0
           }
 
@@ -403,7 +451,16 @@ jobs:
       - name: E2E smoke-test Windows installer, Hi0.exe, Hub, MCP stdio & uninstaller
         if: matrix.arch == 'x64'
         shell: pwsh
-        run: pwsh -File scripts/e2e-win-smoke.ps1
+        env:
+          SHOULD_PUBLISH: ${{ needs.validate.outputs.should_publish }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SHOULD_PUBLISH -eq 'true') {
+            pwsh -File scripts/e2e-win-smoke.ps1 -RequireSigned
+          } else {
+            pwsh -File scripts/e2e-win-smoke.ps1
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clean up temporary Windows signing PFX
         if: always()
