@@ -680,6 +680,8 @@ export interface SpiritOrbDockProps {
   wallpaperTone?: 'light' | 'dark';
   /** True when open windows, browser tabs, or panels sit behind the subtitle area. */
   backdropOccluded?: boolean;
+  /** Unique key for the currently open Artifact Workbench (`<id>:<previewUrl>`) so new Artifacts fold an empty capsule cleanly. */
+  artifactStageKey?: string | null;
   /** When true, suppresses the overhead thinking pill because the full Task Window is open on canvas. */
   suppressOverheadThinkingPill?: boolean;
   orbStyle?: AgentOrbStyle | null;
@@ -754,6 +756,7 @@ export function SpiritOrbDock({
   topBannerVisible = false,
   wallpaperTone,
   backdropOccluded = false,
+  artifactStageKey = null,
   suppressOverheadThinkingPill = false,
   orbStyle,
   session,
@@ -2161,14 +2164,19 @@ export function SpiritOrbDock({
   }, [composerFocused, docVisible, effectiveBackdropOccluded, ephemeralReply, replyHovered]);
 
   // Smoothly fold an empty open capsule back into the resting Spirit Orb when a Browser or Artifact
-  // opens on stage so the composer never covers the newly revealed window or Artifact cards.
+  // opens on stage (even if another window was already open behind it) so the composer never covers
+  // the newly revealed window or Artifact cards.
   const prevBackdropOccludedRef = useRef(effectiveBackdropOccluded);
+  const prevArtifactStageKeyRef = useRef(artifactStageKey);
   useEffect(() => {
     const wasOccluded = prevBackdropOccludedRef.current;
     prevBackdropOccludedRef.current = effectiveBackdropOccluded;
+    const prevArtifactKey = prevArtifactStageKeyRef.current;
+    prevArtifactStageKeyRef.current = artifactStageKey;
+    const newlyOccluded = !wasOccluded && effectiveBackdropOccluded;
+    const artifactOpenedOrChanged = Boolean(artifactStageKey && artifactStageKey !== prevArtifactKey);
     if (
-      !wasOccluded &&
-      effectiveBackdropOccluded &&
+      (newlyOccluded || artifactOpenedOrChanged) &&
       stage === 'capsule' &&
       !draft.trim() &&
       pendingImages.length === 0 &&
@@ -2179,6 +2187,7 @@ export function SpiritOrbDock({
       setStage('orb');
     }
   }, [
+    artifactStageKey,
     draft,
     effectiveBackdropOccluded,
     pendingFiles.length,
@@ -3113,8 +3122,8 @@ export function SpiritOrbDock({
       onSubmit={handleSubmit}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.16 }}
+      exit={{ opacity: 0, transition: { duration: 0.1 } }}
+      transition={{ duration: 0.14 }}
     >
       {configured && isRunning ? (
         <div className="hi0-spirit-capsule__status-row">
@@ -3256,7 +3265,7 @@ export function SpiritOrbDock({
 
   const textReceiptDockBottom = effectiveBackdropOccluded && safePoint.verticalZone === 'bottom';
   const textReceiptStyle: React.CSSProperties = textReceiptDockBottom
-    ? { bottom: stage === 'capsule' ? '132px' : '92px' }
+    ? { bottom: stage === 'capsule' ? '128px' : '82px' }
     : {
         top: `${
           safePoint.anchor === 'top-center'

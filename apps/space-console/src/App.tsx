@@ -5659,6 +5659,11 @@ export function App() {
           launcherOpen ||
           nativeApps.activity.open
         }
+        artifactStageKey={
+          activeArtifactWorkbench
+            ? `${activeArtifactWorkbench.artifactId}:${activeArtifactWorkbench.previewUrl ?? ''}`
+            : null
+        }
         suppressOverheadThinkingPill={Boolean(spatialTaskWindowData)}
         orbStyle={desktopCustom.orbStyle}
         session={managedAgent.stageSession}

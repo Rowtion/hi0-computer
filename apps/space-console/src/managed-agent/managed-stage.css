@@ -343,8 +343,14 @@
   overflow-wrap: anywhere;
 }
 
+.hi0-spirit-text-receipt[data-occluded='true'] .hi0-spirit-text-receipt__pill {
+  padding: 5px 10px 5px 14px;
+  max-width: min(680px, calc(100vw - 136px));
+}
+
 .hi0-spirit-text-receipt[data-occluded='true'] .hi0-spirit-text-receipt__text {
-  font-size: 14.5px;
+  font-size: 13.5px;
+  line-height: 1.38;
 }
 
 .hi0-spirit-text-receipt__more {
@@ -1288,6 +1294,16 @@
   overflow: visible;
   display: flex;
   align-items: stretch;
+}
+
+/* Keep exiting capsule at full width while outer shell transitions to 56px orb so text never slices vertically */
+.hi0-spirit-shell--orb > .hi0-spirit-capsule {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: min(520px, calc(100vw - 32px));
+  pointer-events: none;
 }
 
 .hi0-spirit-capsule {

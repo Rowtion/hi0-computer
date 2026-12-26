@@ -245,7 +245,26 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
     if (action === 'source' && method === 'GET') {
       try {
         const vParam = Number(url.searchParams.get('version') ?? 0);
-        const files = service.store.listVersionSources(id, vParam > 0 ? vParam : undefined);
+        const vNum = vParam > 0 ? vParam : undefined;
+        const rawFiles = service.store.listVersionSources(id, vNum);
+        const resolvedRef = service.getAgentReference(id, vNum);
+        let files = rawFiles;
+        if (resolvedRef) {
+          const refEntry = {
+            path: 'agent.md',
+            size: Buffer.byteLength(resolvedRef.markdown, 'utf8'),
+            isText: true,
+            content: resolvedRef.markdown,
+          };
+          const withoutRef = rawFiles.filter((f) => f.path !== 'agent.md');
+          const htmlIdx = withoutRef.findIndex((f) => f.path === 'index.html');
+          const insertAt = htmlIdx >= 0 ? htmlIdx + 1 : 0;
+          files = [
+            ...withoutRef.slice(0, insertAt),
+            refEntry,
+            ...withoutRef.slice(insertAt),
+          ];
+        }
         sendJson(res, 200, { ok: true, files });
       } catch (err) {
         sendJson(res, 404, { ok: false, error: (err as Error).message });

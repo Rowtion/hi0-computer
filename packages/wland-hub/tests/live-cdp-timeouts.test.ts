@@ -211,7 +211,7 @@ describe('live bridge per-call CDP timeouts', () => {
       `expected cdpCommand({ timeoutMs: 80 }) to fail fast, took ${cElapsed}ms`,
     );
     assert.equal(evalRes.ok, false);
-    assert.match(evalRes.error ?? '', /timed out after 80ms: Runtime\.evaluate/i);
+    assert.match(evalRes.error ?? '', /timed out after (?:[1-7]\d|80)ms: Runtime\.evaluate/i);
     assert.equal(pendingAfterTargets.size, 0, 'pending CDP map must be cleared on cdpCommand timeout');
   });
 

@@ -257,6 +257,14 @@ test('Dual-Surface Artifacts e2e: explicit agent.md, fallback synthesis, Accept:
     assert.match(fallbackRes.body, /\[Dataset Source\]\(https:\/\/example\.org\/dataset\)/);
     assert.match(fallbackRes.body, /"r2": 0\.94/);
 
+    // 2b. Source Inspector endpoint (`/api/artifacts/<id>/source`) surfaces canonical `agent.md` even for synthesized artifacts
+    const srcBRes = await fetch(`${hub.url}/api/artifacts/${dataB.id}/source`, { headers: sessionHeaders });
+    assert.equal(srcBRes.status, 200);
+    const srcBBody = (await srcBRes.json()) as { ok: boolean; files: Array<{ path: string; content?: string }> };
+    assert.equal(srcBBody.ok, true);
+    const agentMdEntry = srcBBody.files.find((f) => f.path === 'agent.md');
+    assert.ok(agentMdEntry && agentMdEntry.content === fallbackRes.body);
+
     // 3. LAN Share Dual-Surface negotiation (`Accept: text/markdown` + `/<token>/agent.md` + Copy button)
     const lanOn = await fetch(`${hub.url}/api/artifacts/${dataA.id}/lan`, {
       method: 'POST',

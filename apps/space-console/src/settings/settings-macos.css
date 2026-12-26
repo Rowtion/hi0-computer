@@ -25,9 +25,11 @@
 .hi0-macset-shell {
   --dialog-z-content: calc(var(--z-overlay-settings, 4450) + 1);
   z-index: var(--dialog-z-content);
+  inset: 16px 0 92px 0;
   width: min(640px, calc(100vw - 28px));
   height: auto;
-  max-height: min(760px, calc(100vh - 56px));
+  max-height: min(720px, calc(100vh - 112px));
+  max-height: min(720px, calc(100dvh - 112px));
   padding: 0;
   border-radius: var(--md-sys-shape-corner-xl-increased);
   overflow: hidden;
@@ -983,6 +985,7 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 54%, transparent);
   font-size: 11px;
   font-weight: 600;
 }

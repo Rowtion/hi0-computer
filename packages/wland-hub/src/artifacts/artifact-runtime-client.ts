@@ -33,8 +33,10 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
 ;(function () {
   var CFG = ${safeCfg};
   if (typeof document !== "undefined" && document.documentElement) {
-    if (!document.documentElement.dataset.theme) {
-      document.documentElement.dataset.theme = CFG.theme || "dark";
+    var initTheme = document.documentElement.dataset.theme || CFG.theme || "dark";
+    document.documentElement.dataset.theme = initTheme;
+    if (!document.documentElement.style.colorScheme) {
+      document.documentElement.style.colorScheme = initTheme;
     }
   }
 
@@ -655,6 +657,7 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "hi0-theme" && (msg.theme === "light" || msg.theme === "dark")) {
       document.documentElement.dataset.theme = msg.theme;
+      document.documentElement.style.colorScheme = msg.theme;
     } else if (msg.type === "hi0-annotate-mode") {
       setAnnotateMode(Boolean(msg.active));
     }

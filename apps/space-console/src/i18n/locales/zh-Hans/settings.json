@@ -562,6 +562,8 @@
   "settings.voice.orbModeText": "文字",
   "settings.voice.sectionSubtitles": "实时字幕",
   "settings.voice.subtitlesVisibleDesc": "在桌面上实时显示语音对话字幕",
+  "settings.voice.experimentalDuplexTitle": "实验性全双工语音",
+  "settings.voice.experimentalDuplexDesc": "开启后切换至 gemini-live-duplex-1（默认使用 gemini-live-1）",
   "settings.voice.subtitlesColor": "字幕颜色",
   "settings.voice.subtitlesColorAuto": "自动",
   "settings.voice.subtitlesReset": "恢复默认",
