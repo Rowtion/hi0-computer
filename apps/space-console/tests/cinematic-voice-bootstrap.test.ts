@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
+  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
   DAWN_REVEAL_DURATION_MS,
   canStartDirectWake,
   evaluateAbyssBootstrapPoll,
@@ -619,4 +620,124 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
     /await activateWebSocketFallback\(\s*'bootstrap_mic_denied',\s*transportModeRef\.current === 'webrtc',?\s*\)/,
   );
   assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
+});
+
+test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-error, and startup-timeout fallback', () => {
+  // Never unveil before runtimeReady even when voiceFallbackReady is true
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: false,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    false,
+  );
+
+  // Unveil as soon as runtimeReady becomes true when voiceFallbackReady is true (without speech/turn signals)
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    true,
+  );
+
+  // Still waits for greeting beat / turn / tool signals when voiceFallbackReady is false
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: false,
+    }),
+    false,
+  );
+
+  // Never re-triggers outside abyss phase
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'revealing',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    false,
+  );
+
+  assert.ok(DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS > DAWN_ABYSS_GREETING_BEAT_MS);
+});
+
+test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gated error toast exit are wired', () => {
+  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+
+  // Hi0Onboarding passes skipLiveVoice from handleAct0BrainSaved (!summary.includesLiveVoice) and handleSkipAct0 (true)
+  const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  const skipAct0Idx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(');
+  assert.ok(brainSavedIdx >= 0 && skipAct0Idx > brainSavedIdx);
+  const brainSavedSlice = onboardingSrc.slice(brainSavedIdx, skipAct0Idx);
+  assert.ok(brainSavedSlice.includes('skipLiveVoice: !summary.includesLiveVoice'));
+  const skipAct0Slice = onboardingSrc.slice(skipAct0Idx, skipAct0Idx + 500);
+  assert.ok(skipAct0Slice.includes('skipLiveVoice: true'));
+
+  // App.tsx forwards skipLiveVoice to SpiritOrbDock.startBootstrapVoice
+  const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  assert.ok(startIdx >= 0);
+  const startSlice = appSrc.slice(startIdx, startIdx + 700);
+  assert.ok(startSlice.includes('skipLiveVoice: Boolean(opts.skipLiveVoice)'));
+
+  // SpiritOrbDock.startBootstrapVoice returns before liveStartVoice when skipLiveVoice is true
+  const imperativeIdx = dockSrc.indexOf('useImperativeHandle(');
+  assert.ok(imperativeIdx >= 0);
+  const dockStartIdx = dockSrc.indexOf('startBootstrapVoice:', imperativeIdx);
+  const dockLaunchIdx = dockSrc.indexOf('launchBootstrapMission:', dockStartIdx);
+  assert.ok(dockStartIdx >= 0 && dockLaunchIdx > dockStartIdx);
+  const dockStartSlice = dockSrc.slice(dockStartIdx, dockLaunchIdx);
+  const skipReturnIdx = dockStartSlice.indexOf('if (skipLiveVoice)');
+  const liveStartIdx = dockStartSlice.indexOf('void liveStartVoice(');
+  assert.ok(skipReturnIdx >= 0 && liveStartIdx > skipReturnIdx);
+  assert.ok(dockStartSlice.includes('setBootstrapVoiceFallbackReady(skipLiveVoice)'));
+
+  // SpiritOrbDock arms voiceFallbackReady on skipLiveVoice, voice error, or bounded timeout and passes it to shouldTriggerDawnReveal
+  assert.ok(dockSrc.includes('DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS'));
+  assert.ok(dockSrc.includes('voiceFallbackReady: bootstrapVoiceFallbackReady'));
+
+  // Runtime progress ring shows during unready abyss in no-voice mode or on voice error / fallback
+  const progressIdx = dockSrc.indexOf('const showBootstrapProgressRing =');
+  assert.ok(progressIdx >= 0);
+  const progressSlice = dockSrc.slice(progressIdx, progressIdx + 260);
+  assert.ok(progressSlice.includes('bootstrapSkipLiveVoice'));
+  assert.ok(progressSlice.includes('visibleVoiceError'));
+  assert.ok(progressSlice.includes('bootstrapVoiceFallbackReady'));
+
+  // Voice error toast Continue to desktop button routes through handleBootstrapExitAction (resolveBootstrapEscapeAction),
+  // never calling onCompleteVoiceBootstrap directly before runtime readiness
+  const exitActionIdx = dockSrc.indexOf('const handleBootstrapExitAction = useCallback(');
+  assert.ok(exitActionIdx >= 0);
+  const exitActionSlice = dockSrc.slice(exitActionIdx, exitActionIdx + 420);
+  assert.ok(exitActionSlice.includes('resolveBootstrapEscapeAction'));
+  assert.ok(exitActionSlice.includes("action === 'return_to_onboarding'"));
+  assert.ok(exitActionSlice.includes('onAbortVoiceBootstrapToOnboarding?.()'));
+
+  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
+  assert.ok(alertIdx >= 0);
+  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
+  assert.ok(alertSlice.includes('onClick={handleBootstrapExitAction}'));
+  assert.equal(alertSlice.includes('onClick={onCompleteVoiceBootstrap}'), false);
 });

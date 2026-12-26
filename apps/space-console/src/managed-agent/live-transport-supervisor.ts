@@ -321,6 +321,11 @@ export class LiveTransportSupervisor {
     if (this.fatalErrorCode && isFatalLiveErrorCode(this.fatalErrorCode)) {
       return 'fatal';
     }
+    if (!params.isTimeout && params.code === 4400) {
+      this.fatalErrorCode = 'gemini_api_key_required';
+      this.clearRetryTimer();
+      return 'fatal';
+    }
     if (!params.isTimeout && isNormalWebSocketCloseCode(params.code)) {
       return 'normal_close';
     }
