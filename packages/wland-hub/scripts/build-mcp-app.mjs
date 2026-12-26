@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -10,6 +10,7 @@ const liveEntryFile = join(pkgRoot, 'mcp-app-ui', 'live-desktop.ts');
 const distDir = join(pkgRoot, 'dist');
 const liveOutHtmlFile = join(distDir, 'mcp-app-live.html');
 const firewallSrcFile = resolve(pkgRoot, '..', '..', 'container', 'firewall.sh');
+const firewallPyFile = resolve(pkgRoot, '..', '..', 'container', 'hi0_guest', 'firewall.py');
 const firewallOutFile = join(distDir, 'firewall.sh');
 
 async function bundleEntry(entry) {
@@ -165,6 +166,23 @@ console.log(
 
 if (!existsSync(firewallSrcFile)) {
   throw new Error(`[build-mcp-app] missing single-source firewall script: ${firewallSrcFile}`);
+}
+if (!existsSync(firewallPyFile)) {
+  throw new Error(`[build-mcp-app] missing precompiled firewall module: ${firewallPyFile}`);
+}
+const firewallShText = readFileSync(firewallSrcFile, 'utf8');
+const pyMarker = "<<'PY'\n";
+const pyStart = firewallShText.indexOf(pyMarker);
+const pyEnd = firewallShText.lastIndexOf('\nPY');
+if (pyStart < 0 || pyEnd < pyStart) {
+  throw new Error(`[build-mcp-app] unable to locate embedded Python block in ${firewallSrcFile}`);
+}
+const embeddedFirewallPy = `${firewallShText.slice(pyStart + pyMarker.length, pyEnd)}\n`;
+const moduleFirewallPy = readFileSync(firewallPyFile, 'utf8');
+if (embeddedFirewallPy !== moduleFirewallPy) {
+  throw new Error(
+    `[build-mcp-app] ${firewallSrcFile} embedded Python is out of sync with ${firewallPyFile}`,
+  );
 }
 copyFileSync(firewallSrcFile, firewallOutFile);
 try {

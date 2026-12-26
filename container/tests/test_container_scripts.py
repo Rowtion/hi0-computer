@@ -351,11 +351,14 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 dead, text, f"Dead reference still in entrypoint.sh: {dead}"
             )
 
-        # Thin entrypoint wrapper: one python3 -I boot_setup call, --refresh-if-changed firewall call,
-        # zero su calls, zero per-path shell fork helpers, and no duplicate proxy env Python block
+        # Thin entrypoint wrapper: one python3 -I boot_setup call (which runs firewall in-process),
+        # zero hi0-firewall.sh/sed/grep forks, zero su calls, zero per-path shell fork helpers,
+        # and no duplicate proxy env Python block
         self.assertEqual(text.count("python3 -I"), 1)
         self.assertIn("import boot_setup; boot_setup.main()", text)
-        self.assertIn("/usr/local/bin/hi0-firewall.sh --refresh-if-changed", text)
+        self.assertNotIn("/usr/local/bin/hi0-firewall.sh", text)
+        self.assertNotRegex(text, r"\bsed\b")
+        self.assertNotRegex(text, r"\bgrep\b")
         self.assertNotIn("su -s /bin/sh", text)
         self.assertNotIn("safe_mkdir()", text)
         self.assertNotIn("safe_chown()", text)
@@ -399,15 +402,15 @@ class TestContainerScriptsHardening(unittest.TestCase):
         ):
             self.assertIn(pvar, fw_text)
 
-        # WSL2 cgroupv2 confinement BEFORE exec setpriv
+        # WSL2 cgroupv2 confinement BEFORE exec setpriv (boot_setup runs firewall before cgroup.procs write)
         self.assertIn("/sys/fs/cgroup/cgroup.controllers", text)
         self.assertIn(
             'HI0_WSL_CGROUP_PATH="${HI0_WSL_CGROUP_PATH:-/hi0-computer}"', text
         )
         cg_write_idx = text.index("cgroup.procs")
-        fw_idx = text.index("/usr/local/bin/hi0-firewall.sh --refresh-if-changed")
+        boot_idx = text.index("import boot_setup; boot_setup.main()")
         setpriv_idx = text.index("exec setpriv --reuid=1000")
-        self.assertLess(fw_idx, cg_write_idx)
+        self.assertLess(boot_idx, cg_write_idx)
         self.assertLess(cg_write_idx, setpriv_idx)
 
         # Plan A: `exec setpriv` drops CAP_NET_ADMIN, CAP_NET_RAW & CAP_SYS_ADMIN ON PID 1 ITSELF
@@ -529,6 +532,87 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 self.assertEqual(vf.read(), "UNTOUCHED")
             mock_fchown.assert_called_once()
             self.assertEqual(mock_fchown.call_args[0][1:], (1001, 1001))
+
+    def test_boot_setup_main_scrubs_tokens_before_in_process_firewall_and_prepares_wsl_cgroup(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_root = os.path.join(tmp, "cgroup")
+            os.makedirs(cg_root)
+            with open(
+                os.path.join(cg_root, "cgroup.controllers"), "w", encoding="utf-8"
+            ) as f:
+                f.write("cpu memory pids\n")
+
+            call_order: list[str] = []
+            observed_env: dict[str, object] = {}
+
+            def _fake_stage() -> bool:
+                call_order.append("stage_launcher_token")
+                # Token must still be visible while staging
+                observed_env["during_stage_launcher"] = os.environ.get(
+                    "HI0_LAUNCHER_TOKEN"
+                )
+                observed_env["during_stage_stdin"] = os.environ.get(
+                    "_HI0_TOKEN_STDIN_VAL"
+                )
+                return True
+
+            def _fake_firewall_main(argv: list[str] | None = None) -> None:
+                call_order.append("firewall.main")
+                observed_env["firewall_argv"] = argv
+                observed_env["during_fw_has_launcher"] = (
+                    "HI0_LAUNCHER_TOKEN" in os.environ
+                )
+                observed_env["during_fw_has_stdin"] = (
+                    "_HI0_TOKEN_STDIN_VAL" in os.environ
+                )
+                observed_env["cgroup_dir_exists"] = os.path.isdir(
+                    os.path.join(cg_root, "hi0-computer")
+                )
+
+            env_patch = {
+                "HI0_LAUNCHER_TOKEN": "secret-env-token",
+                "_HI0_TOKEN_STDIN_VAL": "secret-stdin-token",
+                "HI0_WSL_MODE": "1",
+                "HI0_CGROUP_ROOT": cg_root,
+                "HI0_WSL_CGROUP_PATH": "/hi0-computer///",
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(boot_setup, "setup_wsl_mounts"),
+                mock.patch.object(boot_setup, "setup_filesystem"),
+                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+                mock.patch.object(boot_setup, "ensure_wsl_ldconfig"),
+                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+                mock.patch.object(
+                    boot_setup, "stage_launcher_token", side_effect=_fake_stage
+                ),
+                mock.patch.object(
+                    boot_setup.firewall, "main", side_effect=_fake_firewall_main
+                ),
+            ):
+                boot_setup.main()
+
+            self.assertEqual(call_order, ["stage_launcher_token", "firewall.main"])
+            self.assertEqual(observed_env["during_stage_launcher"], "secret-env-token")
+            self.assertEqual(observed_env["during_stage_stdin"], "secret-stdin-token")
+            self.assertEqual(observed_env["firewall_argv"], ["--refresh-if-changed"])
+            self.assertFalse(observed_env["during_fw_has_launcher"])
+            self.assertFalse(observed_env["during_fw_has_stdin"])
+            self.assertTrue(observed_env["cgroup_dir_exists"])
+
+            # Invalid cgroup paths must be rejected by prepare_wsl_cgroup_dir
+            self.assertIsNone(
+                boot_setup.prepare_wsl_cgroup_dir(
+                    wsl_mode=True, cgroup_path="/../escape", cgroup_root=cg_root
+                )
+            )
+            self.assertIsNone(
+                boot_setup.prepare_wsl_cgroup_dir(
+                    wsl_mode=True, cgroup_path="/", cgroup_root=cg_root
+                )
+            )
 
     def test_entrypoint_symlink_helpers_refuse_leaf_and_parent_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

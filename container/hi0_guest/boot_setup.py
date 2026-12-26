@@ -18,8 +18,14 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Iterable
 from typing import Any
+
+try:
+    from . import firewall
+except ImportError:
+    import firewall  # type: ignore[no-redef]
 
 GUI_UID = 1000
 GUI_GID = 1000
@@ -1432,6 +1438,55 @@ def stage_launcher_token(
     return True
 
 
+_WSL_CGROUP_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+
+
+def scrub_launcher_token_env() -> None:
+    """Remove launcher token variables from process environment before firewall/subprocesses."""
+    os.environ.pop("HI0_LAUNCHER_TOKEN", None)
+    os.environ.pop("_HI0_TOKEN_STDIN_VAL", None)
+
+
+def prepare_wsl_cgroup_dir(
+    *,
+    wsl_mode: bool | None = None,
+    cgroup_path: str | None = None,
+    cgroup_root: str | None = None,
+) -> str | None:
+    """Create the validated WSL2 cgroupv2 directory before firewall rules reference it."""
+    is_wsl_mode = (
+        wsl_mode if wsl_mode is not None else os.environ.get("HI0_WSL_MODE", "0") == "1"
+    )
+    if not is_wsl_mode:
+        return None
+    root = (
+        cgroup_root
+        if cgroup_root is not None
+        else os.environ.get("HI0_CGROUP_ROOT", "/sys/fs/cgroup")
+    )
+    if not os.path.isfile(os.path.join(root, "cgroup.controllers")):
+        return None
+    raw = (
+        cgroup_path
+        if cgroup_path is not None
+        else os.environ.get("HI0_WSL_CGROUP_PATH", "/hi0-computer")
+    )
+    cg_norm = re.sub(r"/+$", "", (raw or "").strip())
+    if (
+        not cg_norm
+        or cg_norm == "/"
+        or ".." in cg_norm
+        or not _WSL_CGROUP_PATH_RE.match(cg_norm)
+    ):
+        return None
+    cg_dir = os.path.join(root, cg_norm.lstrip("/"))
+    try:
+        os.makedirs(cg_dir, exist_ok=True)
+    except OSError:
+        return None
+    return cg_dir
+
+
 def main() -> None:
     setup_wsl_mounts()
     setup_filesystem()
@@ -1442,6 +1497,12 @@ def main() -> None:
     except OSError:
         pass
     stage_launcher_token()
+    scrub_launcher_token_env()
+    prepare_wsl_cgroup_dir()
+    try:
+        firewall.main(["--refresh-if-changed"])
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"hi0-firewall boot setup error: {exc}\n")
 
 
 if __name__ == "__main__":
