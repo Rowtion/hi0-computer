@@ -1,12 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import {
   accessSync,
+  close,
   closeSync,
   constants,
   existsSync,
+  fstat,
   fstatSync,
   lstatSync,
   mkdirSync,
+  open,
   openSync,
   readdirSync,
   readFileSync,
@@ -17,8 +20,10 @@ import {
   unlinkSync,
   writeFileSync,
   writeSync,
+  type BigIntStats,
   type Stats,
 } from 'node:fs';
+import { lstat as lstatAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -739,6 +744,93 @@ export function safeOpenRegularFileNoFollow(
   }
 }
 
+function openFdAsync(filePath: string, flags: number): Promise<number> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    open(filePath, flags, (err, fd) => {
+      if (err) {
+        rejectPromise(err);
+      } else {
+        resolvePromise(fd);
+      }
+    });
+  });
+}
+
+function fstatAsync(fd: number): Promise<Stats> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    fstat(fd, (err, stats) => {
+      if (err) {
+        rejectPromise(err);
+      } else {
+        resolvePromise(stats);
+      }
+    });
+  });
+}
+
+function fstatBigIntAsync(fd: number): Promise<BigIntStats> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    fstat(fd, { bigint: true }, (err, stats) => {
+      if (err) {
+        rejectPromise(err);
+      } else {
+        resolvePromise(stats);
+      }
+    });
+  });
+}
+
+function closeFdAsync(fd: number): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    close(fd, (err) => {
+      if (err) {
+        rejectPromise(err);
+      } else {
+        resolvePromise();
+      }
+    });
+  });
+}
+
+/**
+ * Asynchronously open a regular file using `O_NOFOLLOW` + `lstat`/`fstat` inode identity verification
+ * to prevent container-to-host symlink TOCTOU races without blocking the event loop.
+ * Caller is responsible for closing the returned `fd` (or handing it to a stream with `autoClose: true`).
+ */
+export async function safeOpenRegularFileNoFollowAsync(
+  filePath: string,
+  options?: { flags?: number },
+): Promise<{ fd: number; stats: Stats }> {
+  const lst = await lstatAsync(filePath, { bigint: true });
+  if (lst.isSymbolicLink()) {
+    throw Object.assign(new Error('Refusing to open symbolic link'), { code: 'ELOOP' });
+  }
+  if (!lst.isFile()) {
+    throw Object.assign(new Error('Target path is not a regular file'), { code: 'EISDIR' });
+  }
+  const openFlags = (options?.flags ?? constants.O_RDONLY) | (constants.O_NOFOLLOW ?? 0);
+  const fd = await openFdAsync(filePath, openFlags);
+  try {
+    const fstBig = await fstatBigIntAsync(fd);
+    const sameIdentity =
+      process.platform === 'win32'
+        ? (lst.ino === 0n || fstBig.ino === 0n || fstBig.ino === lst.ino) &&
+          !(await lstatAsync(filePath)).isSymbolicLink()
+        : fstBig.ino === lst.ino && fstBig.dev === lst.dev;
+    if (!fstBig.isFile() || !sameIdentity) {
+      throw Object.assign(new Error('File changed type or inode during open'), { code: 'EACCES' });
+    }
+    return { fd, stats: await fstatAsync(fd) };
+  } catch (err) {
+    try {
+      await closeFdAsync(fd);
+    } catch {
+      // Ignore close error
+    }
+    throw err;
+  }
+}
+
 /**
  * Safely read up to `maxBytes` (or full file) from a regular file using `O_NOFOLLOW` + `fstatSync`.
  */
@@ -1343,6 +1435,122 @@ export function resolveSafeSpacePath(
   linkedFolders: readonly LinkedHostFolder[] = [],
 ): string {
   return resolveSafeSpacePathWithRoot(spaceDir, relPath, linkedFolders).target;
+}
+
+async function resolveInsideRootAsync(root: string, rel: string, originalRef: string): Promise<string> {
+  const resolvedRoot = resolve(root);
+  const full = resolve(resolvedRoot, rel);
+  if (!isPathEqualOrInside(full, resolvedRoot)) {
+    throw new Error(`Path escapes Space directory: ${originalRef}`);
+  }
+  let realRoot: string;
+  try {
+    realRoot = await realpathCanonicalAsync(resolvedRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return full;
+    }
+    throw err;
+  }
+  try {
+    const realFull = await realpathCanonicalAsync(full);
+    if (!isPathEqualOrInside(realFull, realRoot)) {
+      throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+    }
+    return realFull;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+  }
+  // Reject dangling symlinks at the target itself
+  try {
+    const lst = await lstatAsync(full);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+  }
+  // Walk up to nearest existing ancestor via lstat (so dangling intermediate symlinks
+  // are caught) and ensure it stays inside realRoot.
+  let ancestor = dirname(full);
+  const tailSegments: string[] = [basename(full)];
+  let ancestorFound = false;
+  while (ancestor && ancestor !== dirname(ancestor)) {
+    let ancestorLst: Stats | null = null;
+    try {
+      ancestorLst = await lstatAsync(ancestor);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+    if (ancestorLst) {
+      if (ancestorLst.isSymbolicLink()) {
+        let realLinkAncestor: string;
+        try {
+          realLinkAncestor = await realpathCanonicalAsync(ancestor);
+        } catch {
+          // Dangling intermediate symlink: fail closed!
+          throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+        }
+        if (!isPathEqualOrInside(realLinkAncestor, realRoot)) {
+          throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+        }
+      }
+      ancestorFound = true;
+      break;
+    }
+    tailSegments.unshift(basename(ancestor));
+    ancestor = dirname(ancestor);
+  }
+  if (ancestorFound) {
+    const realAncestor = await realpathCanonicalAsync(ancestor);
+    if (!isPathEqualOrInside(realAncestor, realRoot)) {
+      throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+    }
+    const reconstructed = resolve(realAncestor, ...tailSegments);
+    if (!isPathEqualOrInside(reconstructed, realRoot)) {
+      throw new Error(`Path escapes Space directory: ${originalRef}`);
+    }
+    return reconstructed;
+  }
+  try {
+    const realAncestor = await realpathCanonicalAsync(ancestor);
+    if (!isPathEqualOrInside(realAncestor, realRoot)) {
+      throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+    }
+    const reconstructed = resolve(realAncestor, ...tailSegments);
+    if (!isPathEqualOrInside(reconstructed, realRoot)) {
+      throw new Error(`Path escapes Space directory: ${originalRef}`);
+    }
+    return reconstructed;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw err;
+    }
+  }
+  return full;
+}
+
+export async function resolveSafeSpacePathAsync(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+): Promise<string> {
+  const parsed = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
+  if (parsed.missingMountName) {
+    throw new Error(`Host folder not found: ${parsed.missingMountName}`);
+  }
+  return resolveInsideRootAsync(parsed.root, parsed.rel, relPath);
 }
 
 function getCanonicalRootSync(

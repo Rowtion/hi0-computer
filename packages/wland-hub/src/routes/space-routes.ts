@@ -1,22 +1,26 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync,
+  close,
   closeSync,
   constants,
   createReadStream,
-  existsSync,
   lstatSync,
-  mkdirSync,
-  openSync,
   read,
   readdirSync,
-  renameSync,
   unlinkSync,
-  utimesSync,
-  write,
   type Stats,
 } from 'node:fs';
+import {
+  chmod as fsChmod,
+  lstat as fsLstat,
+  mkdir as fsMkdir,
+  open as fsOpen,
+  readdir as fsReaddir,
+  rename as fsRename,
+  unlink as fsUnlink,
+  utimes as fsUtimes,
+} from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir as osTmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
@@ -32,7 +36,9 @@ import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import {
   DEFAULT_MAX_SPACE_UPLOAD_BYTES,
   resolveSafeSpacePath,
+  resolveSafeSpacePathAsync,
   safeOpenRegularFileNoFollow,
+  safeOpenRegularFileNoFollowAsync,
   safeStreamWriteSpaceUpload,
   validateAndPrepareSpaceDir,
   type LinkedHostFolder,
@@ -45,17 +51,18 @@ import type { VmStatus } from '../vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 const readAsync = promisify(read);
-const writeAsync = promisify(write);
+const closeFdAsync = promisify(close);
 
 export const THUMB_CACHE_MAX_FILES = 200;
 export const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const THUMB_CACHE_PRUNE_DEBOUNCE_MS = 250;
 const MAX_THUMB_SOURCE_BYTES = 64 * 1024 * 1024;
 const THUMB_STAGING_DIR_NAME = '.staging';
 const THUMB_COPY_CHUNK_BYTES = 64 * 1024;
 
-function ensurePrivateThumbDir(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dirPath);
+async function ensurePrivateThumbDir(dirPath: string): Promise<void> {
+  await fsMkdir(dirPath, { recursive: true, mode: 0o700 });
+  const st = await fsLstat(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error('Thumbnail directory is not a regular directory');
   }
@@ -63,7 +70,7 @@ function ensurePrivateThumbDir(dirPath: string): void {
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
       throw new Error('Thumbnail directory is not owned by current user');
     }
-    chmodSync(dirPath, 0o700);
+    await fsChmod(dirPath, 0o700);
   }
 }
 
@@ -77,7 +84,7 @@ async function copyFdToPrivateTempFile(
     constants.O_EXCL |
     constants.O_WRONLY |
     (constants.O_NOFOLLOW ?? 0);
-  const destFd = openSync(destPath, openFlags, 0o600);
+  const destHandle = await fsOpen(destPath, openFlags, 0o600);
   try {
     const chunk = Buffer.allocUnsafe(Math.min(THUMB_COPY_CHUNK_BYTES, Math.max(1, maxBytes)));
     let bytesCopied = 0;
@@ -87,7 +94,7 @@ async function copyFdToPrivateTempFile(
       if (bytesRead <= 0) break;
       let offset = 0;
       while (offset < bytesRead) {
-        const { bytesWritten } = await writeAsync(destFd, chunk, offset, bytesRead - offset);
+        const { bytesWritten } = await destHandle.write(chunk, offset, bytesRead - offset);
         if (bytesWritten <= 0) {
           throw new Error('Short write while staging thumbnail source');
         }
@@ -97,7 +104,7 @@ async function copyFdToPrivateTempFile(
     }
   } finally {
     try {
-      closeSync(destFd);
+      await destHandle.close();
     } catch {
       // Ignore close error
     }
@@ -197,6 +204,138 @@ export function pruneThumbCacheDir(
     }
   }
   return { removed, remainingFiles, remainingBytes: totalBytes };
+}
+
+/**
+ * Asynchronously enforce an LRU cap (max file count & total byte budget) on `thumb-cache/`
+ * by evicting the oldest-mtime files first. Never follows symbolic links.
+ */
+export async function pruneThumbCacheDirAsync(
+  thumbDir: string,
+  maxFiles = THUMB_CACHE_MAX_FILES,
+  maxBytes = THUMB_CACHE_MAX_BYTES,
+): Promise<{ removed: number; remainingFiles: number; remainingBytes: number }> {
+  let names: string[];
+  try {
+    names = await fsReaddir(thumbDir);
+  } catch {
+    return { removed: 0, remainingFiles: 0, remainingBytes: 0 };
+  }
+  const items: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
+  let totalBytes = 0;
+  for (const name of names) {
+    if (name === THUMB_STAGING_DIR_NAME || name.startsWith('.') || name.endsWith('.tmp')) {
+      continue;
+    }
+    const fullPath = join(thumbDir, name);
+    try {
+      const st = await fsLstat(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      items.push({ fullPath, mtimeMs: st.mtimeMs, size: st.size });
+      totalBytes += st.size;
+    } catch {
+      // Ignore concurrently removed entries
+    }
+  }
+  if (items.length <= maxFiles && totalBytes <= maxBytes) {
+    return { removed: 0, remainingFiles: items.length, remainingBytes: totalBytes };
+  }
+  // Oldest first (LRU via mtime bumped on cache hits)
+  items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let removed = 0;
+  let remainingFiles = items.length;
+  for (const item of items) {
+    if (remainingFiles <= maxFiles && totalBytes <= maxBytes) break;
+    try {
+      await fsUnlink(item.fullPath);
+      removed += 1;
+      remainingFiles -= 1;
+      totalBytes = Math.max(0, totalBytes - item.size);
+    } catch {
+      // Ignore unlink race
+    }
+  }
+  return { removed, remainingFiles, remainingBytes: totalBytes };
+}
+
+interface ThumbPruneDirState {
+  timer: ReturnType<typeof setTimeout> | null;
+  running: boolean;
+  dirty: boolean;
+}
+
+export function createThumbCachePruneScheduler(options?: {
+  debounceMs?: number;
+  pruneFn?: (
+    thumbDir: string,
+  ) => Promise<{ removed: number; remainingFiles: number; remainingBytes: number }>;
+}): { schedule(thumbDir: string): void; dispose(): void } {
+  const debounceMs = Math.max(0, options?.debounceMs ?? THUMB_CACHE_PRUNE_DEBOUNCE_MS);
+  const pruneFn = options?.pruneFn ?? ((dir: string) => pruneThumbCacheDirAsync(dir));
+  const states = new Map<string, ThumbPruneDirState>();
+  let disposed = false;
+
+  const runLoop = async (key: string, state: ThumbPruneDirState): Promise<void> => {
+    state.running = true;
+    try {
+      do {
+        state.dirty = false;
+        try {
+          await pruneFn(key);
+        } catch {
+          // Best-effort background cache pruning
+        }
+      } while (!disposed && state.dirty);
+    } finally {
+      state.running = false;
+      if (!state.timer && !state.dirty) {
+        states.delete(key);
+      }
+    }
+  };
+
+  const schedule = (thumbDir: string): void => {
+    if (disposed) return;
+    const key = resolve(thumbDir);
+    let state = states.get(key);
+    if (!state) {
+      state = { timer: null, running: false, dirty: false };
+      states.set(key, state);
+    }
+    if (state.running) {
+      state.dirty = true;
+      return;
+    }
+    if (state.timer) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      state.timer = null;
+      if (disposed) {
+        states.delete(key);
+        return;
+      }
+      void runLoop(key, state);
+    }, debounceMs);
+    timer.unref?.();
+    state.timer = timer;
+  };
+
+  const dispose = (): void => {
+    disposed = true;
+    for (const [key, state] of states) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.dirty = false;
+      if (!state.running) {
+        states.delete(key);
+      }
+    }
+  };
+
+  return { schedule, dispose };
 }
 
 export const SPACE_MIME_BY_EXT: Record<string, string> = {
@@ -399,7 +538,8 @@ export function createSpaceRouteHandler(deps: {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   maxUploadBytes?: number;
 }) {
-  return async function handleSpaceRoute(
+  const thumbPruneScheduler = createThumbCachePruneScheduler();
+  const handler = async function handleSpaceRoute(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
@@ -803,14 +943,14 @@ export function createSpaceRouteHandler(deps: {
       const rawW = Number(url.searchParams.get('w') ?? 360);
       const maxDim = Number.isFinite(rawW) ? Math.max(120, Math.min(720, Math.round(rawW))) : 360;
       try {
-        const target = resolveSafeSpacePath(
+        const target = await resolveSafeSpacePathAsync(
           currentSpaceState.spaceDir,
           rel,
           deps.getEffectiveSpaceRoots(),
         );
         let opened: { fd: number; stats: Stats };
         try {
-          opened = safeOpenRegularFileNoFollow(target);
+          opened = await safeOpenRegularFileNoFollowAsync(target);
         } catch (openErr) {
           const code = (openErr as NodeJS.ErrnoException)?.code;
           if (code === 'ENOENT' || code === 'EISDIR') {
@@ -860,15 +1000,30 @@ export function createSpaceRouteHandler(deps: {
               const thumbDir = deps.baseDataDir
                 ? join(resolve(deps.baseDataDir), 'thumb-cache')
                 : join(osTmpdir(), 'hi0-thumb-cache');
-              ensurePrivateThumbDir(thumbDir);
+              await ensurePrivateThumbDir(thumbDir);
               const hash = createHash('sha1')
                 .update(`${target}:${Math.round(st.mtimeMs)}:${st.size}:${maxDim}`)
                 .digest('hex');
               const outExt = ext === '.jpg' || ext === '.jpeg' ? 'jpg' : 'png';
               const cachedPath = join(thumbDir, `${hash}.${outExt}`);
-              if (!existsSync(cachedPath)) {
+              let cachedOpen: { fd: number; stats: Stats } | null = null;
+              let cacheMissing = false;
+              try {
+                cachedOpen = await safeOpenRegularFileNoFollowAsync(cachedPath);
+                const now = new Date();
+                void fsUtimes(cachedPath, now, now).catch(() => {
+                  // Non-fatal LRU mtime touch
+                });
+              } catch (cacheErr) {
+                const code = (cacheErr as NodeJS.ErrnoException)?.code;
+                if (code === 'ENOENT') {
+                  cacheMissing = true;
+                }
+                // Non-ENOENT (e.g. ELOOP/EISDIR/EACCES): keep original safely opened fd
+              }
+              if (cacheMissing) {
                 const stagingDir = join(thumbDir, THUMB_STAGING_DIR_NAME);
-                ensurePrivateThumbDir(stagingDir);
+                await ensurePrivateThumbDir(stagingDir);
                 const nonce = randomBytes(12).toString('hex');
                 const stagingInputPath = join(stagingDir, `in-${nonce}${ext}`);
                 const stagingOutputPath = join(stagingDir, `out-${nonce}.${outExt}`);
@@ -884,52 +1039,44 @@ export function createSpaceRouteHandler(deps: {
                   } else {
                     await execFileAsync('sips', sipsArgs, { timeout: 4_000 });
                   }
-                  const outStat = lstatSync(stagingOutputPath);
+                  const outStat = await fsLstat(stagingOutputPath);
                   if (!outStat.isSymbolicLink() && outStat.isFile() && outStat.size > 0) {
                     if (process.platform !== 'win32') {
                       try {
-                        chmodSync(stagingOutputPath, 0o600);
+                        await fsChmod(stagingOutputPath, 0o600);
                       } catch {
                         // Non-fatal
                       }
                     }
-                    renameSync(stagingOutputPath, cachedPath);
-                    pruneThumbCacheDir(thumbDir);
+                    await fsRename(stagingOutputPath, cachedPath);
+                    thumbPruneScheduler.schedule(thumbDir);
                   }
                 } catch {
                   // Fall back to original safely opened fd
                 } finally {
-                  try {
-                    unlinkSync(stagingInputPath);
-                  } catch {
+                  await fsUnlink(stagingInputPath).catch(() => {
                     // Ignore cleanup race
-                  }
-                  try {
-                    unlinkSync(stagingOutputPath);
-                  } catch {
+                  });
+                  await fsUnlink(stagingOutputPath).catch(() => {
                     // Already renamed or never created
-                  }
+                  });
                 }
-              } else {
                 try {
-                  const now = new Date();
-                  utimesSync(cachedPath, now, now);
-                } catch {
-                  // Non-fatal LRU mtime touch
-                }
-              }
-              if (existsSync(cachedPath)) {
-                try {
-                  const cachedOpen = safeOpenRegularFileNoFollow(cachedPath);
-                  closeSync(targetFd);
-                  targetFd = cachedOpen.fd;
-                  serveFd = cachedOpen.fd;
-                  serveStats = cachedOpen.stats;
-                  servePath = cachedPath;
-                  serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+                  cachedOpen = await safeOpenRegularFileNoFollowAsync(cachedPath);
                 } catch {
                   // Keep original safely opened fd
                 }
+              }
+              if (cachedOpen) {
+                const oldFd = targetFd;
+                targetFd = cachedOpen.fd;
+                serveFd = cachedOpen.fd;
+                serveStats = cachedOpen.stats;
+                servePath = cachedPath;
+                serveMime = outExt === 'jpg' ? 'image/jpeg' : 'image/png';
+                await closeFdAsync(oldFd).catch(() => {
+                  // Ignore
+                });
               }
             } catch {
               // Fall back to original safely opened fd if thumbDir setup fails
@@ -954,11 +1101,9 @@ export function createSpaceRouteHandler(deps: {
           );
         } finally {
           if (targetFd !== null) {
-            try {
-              closeSync(targetFd);
-            } catch {
+            await closeFdAsync(targetFd).catch(() => {
               // Ignore
-            }
+            });
           }
         }
       } catch (err) {
@@ -1344,4 +1489,9 @@ export function createSpaceRouteHandler(deps: {
     // All retired legacy /api/space/* routes fall through to 404
     return false;
   };
+  return Object.assign(handler, {
+    close() {
+      thumbPruneScheduler.dispose();
+    },
+  });
 }
