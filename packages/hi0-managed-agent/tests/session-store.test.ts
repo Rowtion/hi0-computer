@@ -2419,3 +2419,198 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     store.close();
   }
 });
+
+test('ManagedSessionStore buffers appendEvent deltas with monotonic seq across interleaved enqueueDeltaEvent, synchronous delivery, and read-your-own-writes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-delta-buf-'));
+  const dbPath = join(dir, 'delta-buf.sqlite');
+  const store = new ManagedSessionStore({
+    dbPath,
+    deltaBufferFlushWindowMs: 5_000,
+    deltaBufferMaxRows: 100,
+    deltaCoalesceWindowMs: 5_000,
+    liveDeltaCoalesceWindowMs: 5_000,
+  });
+
+  try {
+    store.updateProviderConfig({
+      provider: 'openai',
+      apiKey: 'customProviderSecret_424242',
+    });
+    const session = store.createSession({ title: 'Delta Buffer Ordering' });
+    const startSeq = store.getLatestEventSeq(session.id);
+
+    const observed: ManagedSessionEvent[] = [];
+    const unsub = store.subscribe((ev) => observed.push(ev), { sessionId: session.id });
+
+    // 1. Buffered appendEvent deltas emit synchronously with pre-allocated monotonic seq and scrubbed payload
+    const d1 = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'm1',
+      delta: 'first ',
+    });
+    const d2 = store.appendEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'm1',
+      delta: 'secret=customProviderSecret_424242',
+    });
+    const d3 = store.appendEvent({
+      type: 'sidecar.delta',
+      sessionId: session.id,
+      queryId: 'q1',
+      delta: 'sidecar ',
+    });
+
+    assert.equal(observed.length, 3, 'subscribers must receive buffered deltas synchronously');
+    assert.deepEqual(
+      observed.map((e) => e.seq),
+      [d1.seq, d2.seq, d3.seq],
+    );
+    assert.ok(d1.seq < d2.seq && d2.seq < d3.seq);
+    assert.equal(
+      (d2 as Extract<ManagedSessionEvent, { type: 'thought.delta' }>).delta,
+      'secret=[REDACTED]',
+    );
+
+    // 2. Interleaved enqueueDeltaEvent (leading-edge + coalesced) must preserve strict seq monotonicity
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'm1',
+      delta: 'enqueued-leading ',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'm1',
+      delta: 'enqueued-coalesced',
+    });
+    const dAfterEnqueue = store.appendEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 'turn_1',
+      messageId: 'm1',
+      delta: 'after-enqueue',
+    });
+
+    // 3. Read-your-own-writes on getLatestEventSeq and listEventsAfter flushes buffered rows automatically
+    assert.equal(store.getLatestEventSeq(session.id), dAfterEnqueue.seq);
+    const replayed = store.listEventsAfter(startSeq, session.id);
+    unsub();
+
+    assert.deepEqual(replayed, observed);
+    for (let i = 1; i < replayed.length; i += 1) {
+      assert.ok(replayed[i - 1]!.seq < replayed[i]!.seq, 'replayed seq must be strictly monotonic');
+    }
+    assert.equal(
+      replayed.map((e) => e.type).join(','),
+      'text.delta,thought.delta,sidecar.delta,text.delta,text.delta,text.delta',
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore flushes delta buffer on close, cleans up on deleteSession, re-syncs seq on shared DB writes, and preserves batch on savepoint failure', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-delta-edge-'));
+  const dbPath = join(dir, 'delta-edge.sqlite');
+
+  try {
+    // 1. Flush on close() persists buffered deltas across reopen
+    const store1 = new ManagedSessionStore({
+      dbPath,
+      deltaBufferFlushWindowMs: 60_000,
+      deltaBufferMaxRows: 100,
+    });
+    const s1 = store1.createSession({ title: 'Close Flush' });
+    const s2 = store1.createSession({ title: 'Delete Cleanup' });
+
+    const bufferedS1 = store1.appendEvent({
+      type: 'text.delta',
+      sessionId: s1.id,
+      delta: 'persisted-on-close',
+    });
+    store1.appendEvent({
+      type: 'text.delta',
+      sessionId: s2.id,
+      delta: 'deleted-before-close',
+    });
+
+    // 2. deleteSession flushes and deletes s2's buffered rows without leaving orphans
+    assert.equal(store1.deleteSession(s2.id), true);
+    store1.close();
+
+    const store2 = new ManagedSessionStore({
+      dbPath,
+      deltaBufferFlushWindowMs: 60_000,
+      deltaBufferMaxRows: 100,
+    });
+    try {
+      const s1Events = store2.listEventsAfter(0, s1.id);
+      assert.ok(
+        s1Events.some((ev) => ev.seq === bufferedS1.seq && ev.type === 'text.delta'),
+        'buffered delta must be persisted on close()',
+      );
+      assert.equal(store2.listEventsAfter(0, s2.id).length, 0, 'deleted session must leave no orphaned rows');
+
+      // 3. External insert on shared DB while buffer is empty must not collide on seq
+      store2.db
+        .prepare(
+          'INSERT INTO managed_events (session_id, type, payload_json, timestamp) VALUES (?, ?, ?, ?)',
+        )
+        .run(s1.id, 'text.delta', JSON.stringify({ delta: 'external-write' }), Date.now());
+      const externalSeq = (
+        store2.db.prepare('SELECT MAX(seq) AS max_seq FROM managed_events').get() as {
+          max_seq: number;
+        }
+      ).max_seq;
+
+      const afterExternal = store2.appendEvent({
+        type: 'text.delta',
+        sessionId: s1.id,
+        delta: 'after-external',
+      });
+      assert.ok(
+        afterExternal.seq > externalSeq,
+        `expected seq > ${externalSeq}, got ${afterExternal.seq}`,
+      );
+      assert.equal(store2.flushDeltaBuffer(), 1);
+
+      // 4. If runInSavepoint throws during flushDeltaBuffer, batch is restored and error is propagated
+      store2.db.exec(`
+        CREATE TRIGGER fail_delta_insert
+        BEFORE INSERT ON managed_events
+        BEGIN
+          SELECT RAISE(ABORT, 'injected flush failure');
+        END;
+      `);
+      const failingDelta = store2.appendEvent({
+        type: 'text.delta',
+        sessionId: s1.id,
+        delta: 'survives-transient-failure',
+      });
+      assert.throws(() => store2.flushDeltaBuffer(), /injected flush failure/);
+
+      // Remove failure trigger and verify the restored batch flushes cleanly
+      store2.db.exec('DROP TRIGGER fail_delta_insert;');
+      assert.equal(store2.flushDeltaBuffer(), 1);
+      const finalEvents = store2.listEventsAfter(afterExternal.seq, s1.id);
+      assert.equal(finalEvents.length, 1);
+      assert.equal(finalEvents[0]!.seq, failingDelta.seq);
+      assert.equal(
+        (finalEvents[0] as Extract<ManagedSessionEvent, { type: 'text.delta' }>).delta,
+        'survives-transient-failure',
+      );
+    } finally {
+      store2.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

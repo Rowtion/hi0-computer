@@ -199,3 +199,164 @@ test('maskSecretToken and maskApiKey handle empty, short, boundary, and custom m
   assert.equal(maskSecretToken('hi0_u_12345', maskTokenOpts), 'hi0_u_••••');
   assert.equal(maskSecretToken('hi0_u_1234567890abcdef', maskTokenOpts), 'hi0_u_1234…cdef');
 });
+
+test('redactSecretText pre-filter preserves full 20-rule coverage, 12-char boundaries, and plain-text passthrough', () => {
+  // All 20 secret shapes must pass the pre-filter and redact cleanly
+  const cases: Array<{ label: string; input: string; mustNotContain: string }> = [
+    {
+      label: '1. PEM private key',
+      input: '-----BEGIN PRIVATE KEY-----\nABC123secretBody\n-----END PRIVATE KEY-----',
+      mustNotContain: 'ABC123secretBody',
+    },
+    {
+      label: '2a. Authorization header (space separator, Basic)',
+      input: 'authorization Basic dXNlcjpwYXNz',
+      mustNotContain: 'dXNlcjpwYXNz',
+    },
+    {
+      label: '2b. Authorization header (colon separator, Token)',
+      input: 'Authorization: Token mySecretAuthTok99',
+      mustNotContain: 'mySecretAuthTok99',
+    },
+    {
+      label: '3. Standalone Bearer token (mixed case)',
+      input: 'bearer abcdef1234567890',
+      mustNotContain: 'abcdef1234567890',
+    },
+    {
+      label: '4. Raw 3-part JWT',
+      input: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y',
+      mustNotContain: 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6y',
+    },
+    {
+      label: '5. sk- secret key',
+      input: 'sk-1234567890abcdef',
+      mustNotContain: 'sk-1234567890abcdef',
+    },
+    {
+      label: '6. Vercel vck_ token',
+      input: 'vck_1234567890abcdef',
+      mustNotContain: 'vck_1234567890abcdef',
+    },
+    {
+      label: '7a. GitHub classic token',
+      input: 'gho_1234567890abcdefghij',
+      mustNotContain: 'gho_1234567890abcdefghij',
+    },
+    {
+      label: '7b. GitHub fine-grained PAT',
+      input: 'github_pat_1234567890abcdefghij',
+      mustNotContain: 'github_pat_1234567890abcdefghij',
+    },
+    {
+      label: '8. Google API key',
+      input: 'AIza1234567890abcdefghij',
+      mustNotContain: 'AIza1234567890abcdefghij',
+    },
+    {
+      label: '9a. Slack bot token',
+      input: 'xoxp-1234567890',
+      mustNotContain: 'xoxp-1234567890',
+    },
+    {
+      label: '9b. Slack app token',
+      input: 'xapp-1234567890',
+      mustNotContain: 'xapp-1234567890',
+    },
+    {
+      label: '10. Telegram URL token',
+      input: 'https://api.telegram.org/bot12345:abcdefghijklmnopqrst/getMe',
+      mustNotContain: 'abcdefghijklmnopqrst',
+    },
+    {
+      label: '11. Telegram standalone AA token',
+      input: '12345:AAabcdefghijklmnopqrstuv',
+      mustNotContain: 'AAabcdefghijklmnopqrstuv',
+    },
+    {
+      label: '12. Telegram standalone 7-digit:32-char token',
+      input: '1234567:abcdefghijklmnopqrstuvwxyz123456',
+      mustNotContain: 'abcdefghijklmnopqrstuvwxyz123456',
+    },
+    {
+      label: '13a. AWS AKIA key',
+      input: 'AKIA1234567890ABCDEF',
+      mustNotContain: 'AKIA1234567890ABCDEF',
+    },
+    {
+      label: '13b. AWS ASIA key',
+      input: 'ASIA1234567890ABCDEF',
+      mustNotContain: 'ASIA1234567890ABCDEF',
+    },
+    {
+      label: '14. URL basic auth',
+      input: 'http://a:1234@example.com/path',
+      mustNotContain: '1234@',
+    },
+    {
+      label: '15. CLI flag (--token)',
+      input: '--token 1234',
+      mustNotContain: '1234',
+    },
+    {
+      label: '16. High-confidence env assignment',
+      input: 'MYSQL_PWD=123456',
+      mustNotContain: '123456',
+    },
+    {
+      label: '17. Generic secret assignment',
+      input: 'passwd:123456',
+      mustNotContain: '123456',
+    },
+    {
+      label: '18. Uppercase/generic TOKEN assignment',
+      input: 'token=123456',
+      mustNotContain: '123456',
+    },
+    {
+      label: '19. Hub session cookie',
+      input: 'Cookie: hi0_session=12345678',
+      mustNotContain: '12345678',
+    },
+    {
+      label: '20a. Google OAuth ya29 token',
+      input: 'ya29.1234567890abcdef',
+      mustNotContain: 'ya29.1234567890abcdef',
+    },
+    {
+      label: '20b. Google OAuth 1// refresh token',
+      input: '1//1234567890abcdefghijklmn',
+      mustNotContain: '1//1234567890abcdefghijklmn',
+    },
+  ];
+
+  for (const c of cases) {
+    const out = redactSecretText(c.input);
+    assert.equal(
+      out.includes(c.mustNotContain),
+      false,
+      `${c.label}: expected "${c.mustNotContain}" to be redacted in "${out}"`,
+    );
+    assert.equal(redactSecretText(out), out, `${c.label}: must remain idempotent`);
+  }
+
+  // Exact 11-char vs 12-char boundary cases
+  assert.equal(redactSecretText('--token 123'), '--token 123');
+  assert.equal(redactSecretText('--token 1234'), '--token [redacted]');
+  assert.equal(redactSecretText('token=12345'), 'token=12345');
+  assert.equal(redactSecretText('token=123456'), 'token=[redacted]');
+  assert.equal(redactSecretText('token:123456'), 'token:[redacted]');
+
+  // Plain tokens without secret triggers pass through unchanged
+  const plainTokens = [
+    '',
+    'Hello ',
+    'world',
+    'This is a completely normal streamed assistant response with no credentials.',
+    'The quick brown fox jumps over the lazy dog 1234567890 times.',
+  ];
+  for (const plain of plainTokens) {
+    assert.equal(redactSecretText(plain), plain);
+    assert.equal(redactSecrets(plain), plain);
+  }
+});

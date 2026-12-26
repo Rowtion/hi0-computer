@@ -225,13 +225,24 @@ function getSecretPatterns(
   return patterns;
 }
 
+const MIN_SECRET_MATCH_LENGTH = 12;
+
+/**
+ * Stateless pre-filter covering every required trigger token across all 20 rules
+ * in `buildSecretPatterns`. Plain strings that fail this check cannot match any rule.
+ */
+const SECRET_PREFILTER_RE =
+  /[:=]|--|bearer\s|authorization\b|eyJ|sk-|vck_|gh[pousr]_|github_pat_|AIza|xox[baprs]-|xapp-|AKIA|ASIA|ya29\.|1\/\//i;
+
 /**
  * Redacts high-confidence secrets (PEM private keys, API keys, OAuth/JWT/Slack/Telegram/AWS
  * tokens, URL credentials, CLI flags, and env/config secret assignments) from free-form text.
  * Preserves idempotency across repeated calls.
  */
 export function redactSecretText(text: string, options?: RedactSecretTextOptions): string {
-  if (!text) return text;
+  if (!text || text.length < MIN_SECRET_MATCH_LENGTH || !SECRET_PREFILTER_RE.test(text)) {
+    return text;
+  }
   const placeholder = options?.placeholder ?? REDACTED_VALUE;
   const privateKeyPlaceholder = options?.privateKeyPlaceholder ?? DEFAULT_PRIVATE_KEY_PLACEHOLDER;
   const patterns = getSecretPatterns(placeholder, privateKeyPlaceholder);
