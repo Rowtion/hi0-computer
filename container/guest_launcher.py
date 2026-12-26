@@ -81,7 +81,6 @@ _LAUNCHER_TOKEN_ENV_KEYS: tuple[str, ...] = (
 )
 _LAUNCHER_TOKEN: str | None = None
 _LAUNCHER_TOKEN_LOCK = threading.Lock()
-DRI_GLOB_PATTERN = "/usr/lib/*/dri"
 DESKTOP_APP_DIRS = [
     "/usr/share/applications",
     "/home/guiuser/.local/share/applications",
@@ -158,7 +157,7 @@ def read_gpu_status() -> dict:
     mode = (os.environ.get("HI0_GPU", "") or "").strip().lower()
     raw: dict = {}
     gpu_path = GPU_STATUS_PATH
-    if os.path.isfile(gpu_path):
+    if os.path.isfile(gpu_path) and not os.path.islink(gpu_path):
         try:
             with open(gpu_path, encoding="utf-8") as f:
                 loaded = json.load(f)
@@ -168,9 +167,9 @@ def read_gpu_status() -> dict:
             raw = {}
 
     effective_mode = mode or str(raw.get("mode") or "auto").strip().lower()
-    available = bool(raw.get("available", False))
+    available = raw.get("available") is True
     backend = str(raw.get("backend") or "software")
-    active = bool(raw.get("active", False))
+    active = raw.get("active") is True
     reason = raw.get("reason")
 
     if effective_mode in ("software", "off", "0", "false"):
@@ -213,20 +212,6 @@ def _apply_gpu_env(env: dict[str, str], gpu: dict | None = None) -> dict[str, st
             if wsl_lib not in path_parts:
                 env["PATH"] = f"{cur_path}:{wsl_lib}" if cur_path else wsl_lib
     return env
-
-
-def _has_system_dri() -> bool:
-    """Return True when at least one non-empty /usr/lib/*/dri directory exists."""
-    import glob
-
-    for dri_dir in glob.glob(DRI_GLOB_PATTERN):
-        if os.path.isdir(dri_dir):
-            try:
-                if os.listdir(dri_dir):
-                    return True
-            except OSError:
-                continue
-    return False
 
 
 _LIVE_PROXY_ENV_KEYS = frozenset(
@@ -324,9 +309,10 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
             "SAL_USE_VCLPLUGIN": "gtk3",
         }
     )
-    if not _has_system_dri():
+    gpu = read_gpu_status()
+    if gpu.get("active") is not True:
         env["GSK_RENDERER"] = "cairo"
-    return _apply_gpu_env(env)
+    return _apply_gpu_env(env, gpu)
 
 
 INSTALL_LOCK = threading.Lock()
