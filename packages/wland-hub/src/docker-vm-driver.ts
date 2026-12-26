@@ -6,7 +6,7 @@ import {
   isContainerNotFoundError,
   VmLifecycleError,
   type OciContainerProbeResult,
-  type RuntimeSnapshotRestoreTransaction,
+  type PreparedRuntimeSnapshotRestore,
   type VmDriverOptions,
   type VmSnapshotArtifactType,
   type VmSnapshotInfo,
@@ -173,10 +173,10 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     };
   }
 
-  protected async restoreRuntimeSnapshotUnlocked(
+  protected async prepareRuntimeSnapshotRestoreUnlocked(
     manifest: VmSnapshotInfo,
     _snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction> {
+  ): Promise<PreparedRuntimeSnapshotRestore> {
     const imagePresent = await this.hasImage(manifest.artifactRef);
     if (!imagePresent) {
       throw new VmLifecycleError(
@@ -209,17 +209,15 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     }
 
     this.invalidateContainerStateCache();
-    this.rotateLauncherToken();
-    this.writeLauncherSecretFile();
-    const createdFingerprint = this.computeContainerConfigFingerprint();
 
     const prevOverride = this.activeImageOverride;
-    this.activeImageOverride = manifest.artifactRef;
-
+    let started = false;
+    let stoppedFailed = false;
     let finalized = false;
-    const performRollback = async (): Promise<void> => {
-      if (finalized) return;
-      finalized = true;
+
+    const stopFailedRestored = async (): Promise<void> => {
+      if (finalized || stoppedFailed) return;
+      stoppedFailed = true;
       this.activeImageOverride = prevOverride;
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
@@ -229,6 +227,12 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       } catch {
         // Ignore cleanup of partial/failed restored container
       }
+    };
+
+    const restorePrevious = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      this.activeImageOverride = prevOverride;
       if (renamedForRollback) {
         try {
           await this.execCliFn(['rename', rollbackName, this.vmName], 15_000);
@@ -249,16 +253,27 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       }
     };
 
-    try {
-      await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
-      this.writePersistedContainerConfigFingerprint(createdFingerprint);
-      this.invalidateContainerStateCache();
-    } catch (err) {
-      await performRollback();
-      throw err;
-    }
-
     return {
+      startRestored: async () => {
+        if (finalized || started) return;
+        started = true;
+        this.rotateLauncherToken();
+        this.writeLauncherSecretFile();
+        const createdFingerprint = this.computeContainerConfigFingerprint();
+        this.activeImageOverride = manifest.artifactRef;
+        await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
+        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+        this.invalidateContainerStateCache();
+      },
+      stopFailedRestored,
+      restorePrevious,
+      abortBeforeStart: async () => {
+        if (finalized) return;
+        this.activeImageOverride = prevOverride;
+        this.cleanupLauncherSecretFile();
+        this.clearPersistedContainerConfigFingerprint();
+        await restorePrevious();
+      },
       commit: async () => {
         if (finalized) return;
         finalized = true;
@@ -269,9 +284,6 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
             // Best-effort cleanup of retired rollback container
           }
         }
-      },
-      rollback: async () => {
-        await performRollback();
       },
     };
   }

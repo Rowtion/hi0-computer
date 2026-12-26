@@ -636,9 +636,12 @@ interface StagedDirectoryRestore {
   rollback: () => Promise<void>;
 }
 
-export interface RuntimeSnapshotRestoreTransaction {
+export interface PreparedRuntimeSnapshotRestore {
+  startRestored: () => Promise<void>;
+  stopFailedRestored: () => Promise<void>;
+  restorePrevious: () => Promise<void>;
   commit: () => Promise<void>;
-  rollback: () => Promise<void>;
+  abortBeforeStart: () => Promise<void>;
 }
 
 export async function restoreDirectoryTreeStaged(
@@ -1267,10 +1270,10 @@ export abstract class BaseHttpGuestVmDriver {
     snapshotId: string,
     snapshotDir: string,
   ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }>;
-  protected abstract restoreRuntimeSnapshotUnlocked(
+  protected abstract prepareRuntimeSnapshotRestoreUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction>;
+  ): Promise<PreparedRuntimeSnapshotRestore>;
   protected abstract deleteRuntimeSnapshotUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
@@ -3223,9 +3226,14 @@ export abstract class BaseHttpGuestVmDriver {
 
     const prevPaused = this.paused;
     const rollbacks: StagedDirectoryRestore[] = [];
-    let runtimeTx: RuntimeSnapshotRestoreTransaction | null = null;
+    let prepared: PreparedRuntimeSnapshotRestore | null = null;
+    let restoredStarted = false;
     try {
-      // Stage host state and optional workspace directories with rollback backups first
+      // Phase 1: Validate/load checkpoint artifact, capture rollback state, and stop active VM
+      // before mutating any host-mounted directories.
+      prepared = await this.prepareRuntimeSnapshotRestoreUnlocked(manifest, snapshotDir);
+
+      // Phase 2: Swap host state and optional workspace directories while the VM is stopped.
       if (manifest.stateDir) {
         const srcState = join(snapshotDir, manifest.stateDir);
         if (existsSync(srcState)) {
@@ -3240,7 +3248,10 @@ export abstract class BaseHttpGuestVmDriver {
       }
 
       this.ensureHostDirs();
-      runtimeTx = await this.restoreRuntimeSnapshotUnlocked(manifest, snapshotDir);
+
+      // Phase 3: Start restored VM against the swapped host directories and verify readiness.
+      restoredStarted = true;
+      await prepared.startRestored();
 
       this.setPausedState(false);
       this.shellPromptApplied = false;
@@ -3257,7 +3268,7 @@ export abstract class BaseHttpGuestVmDriver {
 
       // Commit two-phase runtime and host directory transactions only after guest readiness succeeds.
       try {
-        await runtimeTx.commit();
+        await prepared.commit();
       } catch {
         // Best-effort runtime commit cleanup
       }
@@ -3270,18 +3281,33 @@ export abstract class BaseHttpGuestVmDriver {
       }
       return status;
     } catch (err) {
-      if (runtimeTx) {
+      // Strict reverse mount order rollback:
+      // 1. Stop and remove any partially started restored guest so host mounts are released.
+      if (prepared && restoredStarted) {
         try {
-          await runtimeTx.rollback();
+          await prepared.stopFailedRestored();
         } catch {
-          // Best-effort runtime rollback; never mask primary error
+          // Best-effort stop/cleanup of failed restored guest; never mask primary error
         }
       }
+      // 2. Roll back host directories while no guest is running.
       for (const tx of [...rollbacks].reverse()) {
         try {
           await tx.rollback();
         } catch {
           // Best-effort directory rollback; never mask primary error
+        }
+      }
+      // 3. Restart the previous VM (only if previously running) and clean up rollback artifacts.
+      if (prepared) {
+        try {
+          if (restoredStarted) {
+            await prepared.restorePrevious();
+          } else {
+            await prepared.abortBeforeStart();
+          }
+        } catch {
+          // Best-effort restore of previous runtime; never mask primary error
         }
       }
       this.setPausedState(prevPaused);
@@ -4302,10 +4328,10 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     };
   }
 
-  protected async restoreRuntimeSnapshotUnlocked(
+  protected async prepareRuntimeSnapshotRestoreUnlocked(
     manifest: VmSnapshotInfo,
     snapshotDir: string,
-  ): Promise<RuntimeSnapshotRestoreTransaction> {
+  ): Promise<PreparedRuntimeSnapshotRestore> {
     const isLocalImageRef =
       manifest.artifactType === 'oci-image' && manifest.artifactRef.startsWith('hi0-snapshot:');
     const imageRef = isLocalImageRef
@@ -4355,11 +4381,21 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
     };
 
+    try {
+      await this.stopAndRemoveGuestUnlocked();
+    } catch (err) {
+      await removeRollbackImage();
+      throw err;
+    }
+
     const prevOverride = this.activeImageOverride;
+    let started = false;
+    let stoppedFailed = false;
     let finalized = false;
-    const performRollback = async (): Promise<void> => {
-      if (finalized) return;
-      finalized = true;
+
+    const stopFailedRestored = async (): Promise<void> => {
+      if (finalized || stoppedFailed) return;
+      stoppedFailed = true;
       this.activeImageOverride = prevOverride;
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
@@ -4369,6 +4405,13 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       } catch {
         // Best-effort removal of partial restored container
       }
+    };
+
+    const restorePrevious = async (): Promise<void> => {
+      if (finalized) return;
+      finalized = true;
+      this.activeImageOverride = prevOverride;
+      this.invalidateContainerStateCache();
       if (rollbackImageRef) {
         if (wasRunning) {
           this.rotateLauncherToken();
@@ -4391,28 +4434,31 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       }
     };
 
-    try {
-      await this.stopAndRemoveGuestUnlocked();
-      this.rotateLauncherToken();
-      this.writeLauncherSecretFile();
-      this.activeImageOverride = imageRef;
-      const createdFingerprint = this.computeContainerConfigFingerprint();
-      await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
-      this.writePersistedContainerConfigFingerprint(createdFingerprint);
-      this.invalidateContainerStateCache();
-    } catch (err) {
-      await performRollback();
-      throw err;
-    }
-
     return {
+      startRestored: async () => {
+        if (finalized || started) return;
+        started = true;
+        this.rotateLauncherToken();
+        this.writeLauncherSecretFile();
+        this.activeImageOverride = imageRef;
+        const createdFingerprint = this.computeContainerConfigFingerprint();
+        await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
+        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+        this.invalidateContainerStateCache();
+      },
+      stopFailedRestored,
+      restorePrevious,
+      abortBeforeStart: async () => {
+        if (finalized) return;
+        this.activeImageOverride = prevOverride;
+        this.cleanupLauncherSecretFile();
+        this.clearPersistedContainerConfigFingerprint();
+        await restorePrevious();
+      },
       commit: async () => {
         if (finalized) return;
         finalized = true;
         await removeRollbackImage();
-      },
-      rollback: async () => {
-        await performRollback();
       },
     };
   }
