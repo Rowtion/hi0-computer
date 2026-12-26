@@ -288,11 +288,20 @@ export interface ManagedSessionStoreOptions {
   liveDeltaCoalesceWindowMs?: number;
   /** Max accumulated UTF-8 bytes per session before flushing coalesced deltas immediately. Default `2048`. */
   deltaCoalesceMaxBytes?: number;
+  /** Flush window in ms for batching `appendEvent` delta writes in a single SQLite savepoint. Default `16`. */
+  deltaBufferFlushWindowMs?: number;
+  /** Max buffered `appendEvent` delta rows before flushing immediately. Default `128`. */
+  deltaBufferMaxRows?: number;
+  /** Max buffered `appendEvent` delta payload bytes before flushing immediately. Default `65536`. */
+  deltaBufferMaxBytes?: number;
 }
 
 const DEFAULT_DELTA_COALESCE_WINDOW_MS = 40;
 const DEFAULT_LIVE_DELTA_COALESCE_WINDOW_MS = 16;
 const DEFAULT_DELTA_COALESCE_MAX_BYTES = 2048;
+const DEFAULT_DELTA_BUFFER_FLUSH_WINDOW_MS = 16;
+const DEFAULT_DELTA_BUFFER_MAX_ROWS = 128;
+const DEFAULT_DELTA_BUFFER_MAX_BYTES = 64 * 1024;
 const TRAILING_PARTIAL_SECRET_FORMAT_RE =
   /(?:-----BEGIN[A-Z0-9 -]*|\bAuthorization\s*[: ]*(?:(?:Bearer|Basic|Token)\s*[A-Za-z0-9._~+/=-]*)?|\bBearer\s+[A-Za-z0-9._~+/=-]*|\b(?:sk-[A-Za-z0-9_-]*|AIza[0-9A-Za-z_-]*|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|xai-[A-Za-z0-9_-]*|vck_[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_.-]*))$/;
 
@@ -300,6 +309,18 @@ type CoalesceableDeltaEventInput = Extract<
   ManagedSessionEventInput,
   { type: 'text.delta' | 'thought.delta' | 'sidecar.delta' }
 >;
+
+interface BufferedDeltaRow {
+  seq: number;
+  sessionId: string;
+  type: string;
+  payloadJson: string;
+  timestamp: number;
+}
+
+function isDeltaEventType(type: ManagedSessionEventInput['type']): boolean {
+  return type === 'text.delta' || type === 'thought.delta' || type === 'sidecar.delta';
+}
 
 interface PendingDeltaEntry {
   event: CoalesceableDeltaEventInput & { timestamp: number };
@@ -423,9 +444,19 @@ export class ManagedSessionStore {
   private readonly deltaCoalesceWindowMs: number;
   private readonly liveDeltaCoalesceWindowMs: number;
   private readonly deltaCoalesceMaxBytes: number;
+  private readonly deltaBufferFlushWindowMs: number;
+  private readonly deltaBufferMaxRows: number;
+  private readonly deltaBufferMaxBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
+  private readonly stmtInsertEventWithSeq: StatementSync;
+  private readonly stmtMaxEventSeq: StatementSync;
+  private readonly stmtSqliteEventSeq: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
+  private bufferedDeltaRows: BufferedDeltaRow[] = [];
+  private bufferedDeltaBytes = 0;
+  private deltaBufferTimer: ReturnType<typeof setTimeout> | null = null;
+  private nextEventSeq = 1;
   private rawSecretsCache: string[] | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
@@ -445,6 +476,18 @@ export class ManagedSessionStore {
     this.deltaCoalesceMaxBytes = Math.max(
       1,
       options.deltaCoalesceMaxBytes ?? DEFAULT_DELTA_COALESCE_MAX_BYTES,
+    );
+    this.deltaBufferFlushWindowMs = Math.max(
+      0,
+      options.deltaBufferFlushWindowMs ?? DEFAULT_DELTA_BUFFER_FLUSH_WINDOW_MS,
+    );
+    this.deltaBufferMaxRows = Math.max(
+      1,
+      options.deltaBufferMaxRows ?? DEFAULT_DELTA_BUFFER_MAX_ROWS,
+    );
+    this.deltaBufferMaxBytes = Math.max(
+      1,
+      options.deltaBufferMaxBytes ?? DEFAULT_DELTA_BUFFER_MAX_BYTES,
     );
     if (!options.db && !options.dbPath) {
       this.db = openManagedSqliteDb(':memory:');
@@ -476,6 +519,15 @@ export class ManagedSessionStore {
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
        VALUES (?, ?, ?, ?)`,
     );
+    this.stmtInsertEventWithSeq = this.db.prepare(
+      `INSERT INTO managed_events (seq, session_id, type, payload_json, timestamp)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    this.stmtMaxEventSeq = this.db.prepare('SELECT MAX(seq) AS max_seq FROM managed_events');
+    this.stmtSqliteEventSeq = this.db.prepare(
+      "SELECT seq FROM sqlite_sequence WHERE name = 'managed_events'",
+    );
+    this.nextEventSeq = this.readCurrentMaxEventSeq() + 1;
     this.stmtListRecentMessages = this.db.prepare(
       `SELECT ${MESSAGE_SELECT_COLUMNS}
        FROM managed_messages
@@ -2549,6 +2601,7 @@ export class ManagedSessionStore {
 
   deleteSession(sessionId: string): boolean {
     this.discardPendingDeltas(sessionId);
+    this.flushDeltaBuffer();
     const pendingDeletedTaskIds: string[] = [];
     const cancelledSchedules: ManagedTaskSchedule[] = [];
     const now = Date.now();
@@ -2924,11 +2977,124 @@ export class ManagedSessionStore {
     return rows.map((row) => this.hydrateMessageRow(row));
   }
 
+  private readCurrentMaxEventSeq(): number {
+    const tableRow = this.stmtMaxEventSeq.get() as { max_seq: number | null } | undefined;
+    const tableMax = typeof tableRow?.max_seq === 'number' ? tableRow.max_seq : 0;
+    let seqMax = 0;
+    try {
+      const seqRow = this.stmtSqliteEventSeq.get() as { seq: number | null } | undefined;
+      seqMax = typeof seqRow?.seq === 'number' ? seqRow.seq : 0;
+    } catch {
+      seqMax = 0;
+    }
+    return Math.max(tableMax, seqMax);
+  }
+
+  /**
+   * Synchronously commits all write-behind buffered `appendEvent` delta rows inside a single
+   * SQLite savepoint transaction. Restores the unflushed batch and rethrows if the savepoint fails.
+   */
+  flushDeltaBuffer(): number {
+    if (this.deltaBufferTimer !== null) {
+      clearTimeout(this.deltaBufferTimer);
+      this.deltaBufferTimer = null;
+    }
+    if (this.closed || this.bufferedDeltaRows.length === 0) {
+      return 0;
+    }
+
+    const batch = this.bufferedDeltaRows;
+    const batchBytes = this.bufferedDeltaBytes;
+    this.bufferedDeltaRows = [];
+    this.bufferedDeltaBytes = 0;
+
+    try {
+      this.runInSavepoint(() => {
+        for (const row of batch) {
+          this.stmtInsertEventWithSeq.run(
+            row.seq,
+            row.sessionId,
+            row.type,
+            row.payloadJson,
+            row.timestamp,
+          );
+        }
+      });
+      return batch.length;
+    } catch (err) {
+      this.bufferedDeltaRows =
+        this.bufferedDeltaRows.length > 0 ? [...batch, ...this.bufferedDeltaRows] : batch;
+      this.bufferedDeltaBytes += batchBytes;
+      throw err;
+    }
+  }
+
+  private bufferDeltaEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
+    const timestamp = eventInput.timestamp ?? Date.now();
+    const sanitized = this.sanitizeEventPayload(eventInput);
+    const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
+      string,
+      unknown
+    > & {
+      type: string;
+      sessionId: string;
+      timestamp?: number;
+    };
+
+    if (this.bufferedDeltaRows.length === 0) {
+      this.nextEventSeq = Math.max(this.nextEventSeq, this.readCurrentMaxEventSeq() + 1);
+    }
+    const seq = this.nextEventSeq;
+    this.nextEventSeq += 1;
+
+    const payloadJson = JSON.stringify(restPayload);
+    const rowBytes = Buffer.byteLength(payloadJson, 'utf8');
+    this.bufferedDeltaRows.push({
+      seq,
+      sessionId,
+      type,
+      payloadJson,
+      timestamp,
+    });
+    this.bufferedDeltaBytes += rowBytes;
+
+    if (
+      this.bufferedDeltaRows.length >= this.deltaBufferMaxRows ||
+      this.bufferedDeltaBytes >= this.deltaBufferMaxBytes
+    ) {
+      this.flushDeltaBuffer();
+    } else if (this.deltaBufferTimer === null) {
+      this.deltaBufferTimer = setTimeout(() => {
+        this.deltaBufferTimer = null;
+        if (this.closed) return;
+        try {
+          this.flushDeltaBuffer();
+        } catch {
+          // Batch remains buffered for the next explicit flush or close attempt
+        }
+      }, this.deltaBufferFlushWindowMs);
+      this.deltaBufferTimer.unref?.();
+    }
+
+    const fullEvent = {
+      ...restPayload,
+      type,
+      seq,
+      sessionId,
+      timestamp,
+    } as ManagedSessionEvent;
+    this.emitPersistedEvent(fullEvent);
+    return fullEvent;
+  }
+
   private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {
     return this.scrubStructured(input);
   }
 
   private persistEventRow(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
+    if (this.bufferedDeltaRows.length > 0) {
+      this.flushDeltaBuffer();
+    }
     const timestamp = eventInput.timestamp ?? Date.now();
     const sanitized = this.sanitizeEventPayload(eventInput);
     const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
@@ -3070,6 +3236,7 @@ export class ManagedSessionStore {
         (isOutsideCooldown && !this.endsWithPartialSecretPrefix(deltaEvent.delta));
 
       if (canLeadingEdgeFlush) {
+        this.flushDeltaBuffer();
         this.lastDeltaFlushAtBySession.set(sessionId, now);
         const persisted = this.persistEventRow({
           ...deltaEvent,
@@ -3150,6 +3317,7 @@ export class ManagedSessionStore {
       if (toFlush.length === 0) return [];
     }
 
+    this.flushDeltaBuffer();
     const persisted: ManagedSessionEvent[] =
       toFlush.length === 1
         ? [this.persistEventRow(toFlush[0]!.event)]
@@ -3168,6 +3336,10 @@ export class ManagedSessionStore {
    */
   appendEvent(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     this.flushPendingDeltas(eventInput.sessionId);
+    if (isDeltaEventType(eventInput.type) && !this.closed && this.deltaBufferFlushWindowMs > 0) {
+      return this.bufferDeltaEvent(eventInput);
+    }
+    this.flushDeltaBuffer();
     if (eventInput.type === 'turn.completed' || eventInput.type === 'turn.failed') {
       this.lastDeltaFlushAtBySession.delete(eventInput.sessionId);
     }
@@ -3185,6 +3357,7 @@ export class ManagedSessionStore {
     sessionId?: string,
     limit = 500,
   ): ManagedSessionEvent[] {
+    this.flushDeltaBuffer();
     this.flushPendingDeltas(sessionId);
     const safeAfter = Number.isFinite(afterSeq) && afterSeq >= 0 ? Math.floor(afterSeq) : 0;
     const safeLimit = Math.max(1, Math.min(5000, limit));
@@ -3227,6 +3400,7 @@ export class ManagedSessionStore {
   }
 
   getLatestEventSeq(sessionId?: string): number {
+    this.flushDeltaBuffer();
     this.flushPendingDeltas(sessionId);
     const row = sessionId
       ? (this.db
@@ -4137,10 +4311,21 @@ export class ManagedSessionStore {
   close(): void {
     if (this.closed) return;
     try {
+      this.flushDeltaBuffer();
+    } catch {
+      // Ignore flush failures during shutdown
+    }
+    try {
       this.flushPendingDeltas();
     } catch {
       // Ignore flush failures during shutdown
     }
+    if (this.deltaBufferTimer !== null) {
+      clearTimeout(this.deltaBufferTimer);
+      this.deltaBufferTimer = null;
+    }
+    this.bufferedDeltaRows = [];
+    this.bufferedDeltaBytes = 0;
     for (const bucket of this.pendingDeltasBySession.values()) {
       if (bucket.timer !== null) {
         clearTimeout(bucket.timer);
