@@ -22,6 +22,7 @@ import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
+import type { RuntimeImageFormat } from '@hi0/protocol';
 import {
   buildHostToolEnv,
   execHostCommand,
@@ -924,7 +925,7 @@ export function resolveAllowedShellCwd(requestedCwd?: string): string {
 
 const DEFAULT_STATUS_CACHE_TTL_MS = 15_000;
 
-export type RuntimeImageFormat = 'oci' | 'wsl-rootfs' | 'wsl-vhdx';
+export type { RuntimeImageFormat };
 
 export abstract class BaseHttpGuestVmDriver {
   abstract readonly runtime: VmRuntimeKind;

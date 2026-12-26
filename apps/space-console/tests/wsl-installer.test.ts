@@ -12,6 +12,23 @@ import {
   getHubStatusSnapshot,
 } from '../src/stores/hub-status-store';
 
+function makeWslSnapshot(overrides: Partial<WslInstallSnapshot> = {}): WslInstallSnapshot {
+  return {
+    phase: 'idle',
+    version: '2.7.14.0',
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBps: 0,
+    sourceUrl: null,
+    msiPath: null,
+    needsReboot: false,
+    error: null,
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
 test('hub-status-store preserves bootstrap.needsReboot and detects needsReboot transitions', () => {
   applyHubStatusPayload({
     ok: true,
@@ -82,13 +99,13 @@ test('deriveWslInstallerState tracks downloading, verifying, installing, needs_r
   const preInstallError = '未检测到已启用的 WSL2，请点击“一键启用 WSL2”完成安装。';
 
   const downloading = deriveWslInstallerState({
-    installer: {
+    installer: makeWslSnapshot({
       phase: 'downloading',
       percent: 42.6,
       speedBps: 5_000_000,
       needsReboot: false,
       error: null,
-    },
+    }),
     bootstrap: { needsReboot: false, error: preInstallError },
   });
   assert.equal(downloading.phase, 'downloading');
@@ -97,13 +114,13 @@ test('deriveWslInstallerState tracks downloading, verifying, installing, needs_r
   assert.equal(downloading.needsReboot, false);
 
   const installing = deriveWslInstallerState({
-    installer: {
+    installer: makeWslSnapshot({
       phase: 'installing',
       percent: 100,
       speedBps: 0,
       needsReboot: false,
       error: null,
-    },
+    }),
     bootstrap: { needsReboot: false, error: preInstallError },
   });
   assert.equal(installing.phase, 'installing');
@@ -111,13 +128,13 @@ test('deriveWslInstallerState tracks downloading, verifying, installing, needs_r
 
   // Local needs_reboot supersedes stale pre-install bootstrap.error so reboot prompt is shown
   const rebooting = deriveWslInstallerState({
-    installer: {
+    installer: makeWslSnapshot({
       phase: 'needs_reboot',
       percent: 100,
       speedBps: 0,
       needsReboot: true,
       error: null,
-    },
+    }),
     bootstrap: { needsReboot: false, error: preInstallError },
   });
   assert.equal(rebooting.needsReboot, true);
@@ -126,13 +143,13 @@ test('deriveWslInstallerState tracks downloading, verifying, installing, needs_r
 
   // Installer error overrides bootstrap.error and never triggers reboot even if needsReboot is set
   const failed = deriveWslInstallerState({
-    installer: {
+    installer: makeWslSnapshot({
       phase: 'error',
       percent: 0,
       speedBps: 0,
       needsReboot: true,
       error: 'UAC elevation cancelled',
-    },
+    }),
     bootstrap: { needsReboot: false, error: preInstallError },
   });
   assert.equal(failed.busy, false);
@@ -175,13 +192,13 @@ test('requestWslInstall posts to /api/system/bootstrap/install-wsl and normalize
     calledUrl = String(input);
     calledMethod = init?.method ?? '';
     calledBody = String(init?.body ?? '');
-    const installer: WslInstallSnapshot = {
+    const installer: WslInstallSnapshot = makeWslSnapshot({
       phase: 'downloading',
       percent: 12,
       speedBps: 1024,
       needsReboot: false,
       error: null,
-    };
+    });
     return new Response(JSON.stringify({ ok: true, installer }), { status: 200 });
   }) as typeof fetch);
 

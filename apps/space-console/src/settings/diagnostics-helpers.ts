@@ -1,17 +1,7 @@
+import type { DoctorCheckItem, DoctorCheckStatus, DoctorReport } from '@hi0/protocol';
 import type { MessageKey, MessageVars } from '../i18n';
 
-export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
-
-export interface DoctorCheckItem {
-  id: string;
-  label: string;
-  status: DoctorCheckStatus;
-  detail: string;
-  advice?: string;
-  code?: string;
-  params?: Record<string, string | number | boolean>;
-  meta?: Record<string, unknown>;
-}
+export type { DoctorCheckItem, DoctorCheckStatus, DoctorReport };
 
 interface DoctorCodeKeys {
   detail: MessageKey;
@@ -143,20 +133,6 @@ export function localizeDoctorCheck(
     label,
     detail,
     ...(advice ? { advice } : {}),
-  };
-}
-
-export interface DoctorReport {
-  ok: boolean;
-  version: string;
-  platform: string;
-  arch: string;
-  runtimeKind: string;
-  hubUrl: string;
-  checks: DoctorCheckItem[];
-  clients?: {
-    detected: number;
-    connected: number;
   };
 }
 

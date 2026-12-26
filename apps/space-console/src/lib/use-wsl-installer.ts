@@ -1,23 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { WslInstallPhase, WslInstallSnapshot } from '@hi0/protocol';
 import { t } from '../i18n';
 import { hubFetch } from './hub-auth';
 
-export type WslInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'installing'
-  | 'done'
-  | 'needs_reboot'
-  | 'error';
-
-export interface WslInstallSnapshot {
-  phase: WslInstallPhase;
-  percent: number;
-  speedBps: number;
-  needsReboot: boolean;
-  error: string | null;
-}
+export type { WslInstallPhase, WslInstallSnapshot };
 
 export interface WslBootstrapContext {
   needsReboot?: boolean | null;

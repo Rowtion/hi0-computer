@@ -66,6 +66,7 @@ test('formatDoctorReportText produces readable plain-text summary with advice', 
         advice: 'Install Apple container (brew install --cask container)',
       },
     ],
+    clients: { detected: 0, connected: 0, items: [] },
   };
 
   const text = formatDoctorReportText(report);
@@ -222,6 +223,7 @@ test('buildPrefilledIssueUrl encodes title/body with environment details and cap
         advice: 'Run `container system start`',
       },
     ],
+    clients: { detected: 0, connected: 0, items: [] },
   };
 
   const urlStr = buildPrefilledIssueUrl(report, {
@@ -277,6 +279,7 @@ test('formatSetupErrorDiagnostics combines doctor report when available and fall
         detail: 'docker daemon not reachable',
       },
     ],
+    clients: { detected: 0, connected: 0, items: [] },
   };
 
   const withReport = formatSetupErrorDiagnostics({

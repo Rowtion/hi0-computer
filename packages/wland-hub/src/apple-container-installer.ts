@@ -1,6 +1,10 @@
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type {
+  AppleContainerInstallPhase,
+  AppleContainerInstallSnapshot,
+} from '@hi0/protocol';
 import {
   computeFileSha256,
   downloadSingleStream,
@@ -47,25 +51,7 @@ function isAllowedAppleContainerDownloadUrl(rawUrl: string): boolean {
   return false;
 }
 
-export type AppleContainerInstallPhase =
-  | 'idle'
-  | 'downloading'
-  | 'verifying'
-  | 'opened'
-  | 'error';
-
-export interface AppleContainerInstallSnapshot {
-  phase: AppleContainerInstallPhase;
-  version: string;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBps: number;
-  sourceUrl: string | null;
-  pkgPath: string | null;
-  error: string | null;
-  updatedAt: number;
-}
+export type { AppleContainerInstallPhase, AppleContainerInstallSnapshot };
 
 export interface AppleContainerInstallerOptions {
   cacheDir: string;

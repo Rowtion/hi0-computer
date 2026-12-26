@@ -525,3 +525,7 @@ export * from './managed-agent-presets.js';
 export * from './desktop-customization.js';
 export * from './settings-routes.js';
 export * from './subtitle-style.js';
+export * from './connectors.js';
+export * from './runtime-bootstrap.js';
+export * from './host-mcp.js';
+export * from './diagnostics.js';

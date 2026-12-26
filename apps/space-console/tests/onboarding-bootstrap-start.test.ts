@@ -15,12 +15,27 @@ const FALLBACK_ERROR = 'Failed to start runtime';
 function makeSnapshot(overrides: Partial<RuntimeBootstrapSnapshot> = {}): RuntimeBootstrapSnapshot {
   return {
     phase: 'idle',
+    image: 'hi0-computer:latest',
     ready: false,
+    hostPlatform: 'darwin',
+    hostArch: 'arm64',
+    runtimeEngine: 'apple-container',
+    runtimeImageFormat: 'oci',
+    guestArch: 'arm64',
+    needsReboot: false,
+    containerCliInstalled: true,
+    imagePresent: false,
     downloadedBytes: 0,
     totalBytes: 0,
     percent: 0,
     speedBps: 0,
+    etaSec: null,
+    sourceUrl: null,
+    containerDownloadUrl: 'https://github.com/apple/container/releases',
     error: null,
+    errorCode: null,
+    canRetry: true,
+    updatedAt: 0,
     ...overrides,
   };
 }
