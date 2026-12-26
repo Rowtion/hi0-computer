@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Badge, Button, Dialog, DialogContent, Input, Select } from '../ui';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import {
   createSpaceProfile,
   deleteSpaceProfile,
@@ -51,6 +52,7 @@ export function SpacesSettingsSection({
   onSpacesMutated,
 }: SpacesSettingsSectionProps) {
   const { t } = useI18n();
+  const { notifyWarning } = useActionFeedback();
   const [localSpaces, setLocalSpaces] = useState<SpaceProfile[]>([...spaces]);
   const [localActiveId, setLocalActiveId] = useState<string>(activeSpaceId);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
@@ -284,6 +286,13 @@ export function SpacesSettingsSection({
     }
   }
 
+  async function handleOpenSpaceFolder(space: SpaceProfile) {
+    const ok = await openInFinder(undefined, 'open', space.id);
+    if (!ok) {
+      notifyWarning(t('feedback.finderOpenFailed'), space.spaceDir || undefined);
+    }
+  }
+
   function renderEgressLabel(mode: SpaceNetworkEgressMode): string {
     if (mode === 'none') return t('settings.network.modeNone');
     if (mode === 'allowlist') return t('settings.network.modeAllowlist');
@@ -373,7 +382,7 @@ export function SpacesSettingsSection({
                       size="sm"
                       variant="secondary"
                       disabled={Boolean(busyMessage)}
-                      onClick={() => void openInFinder(undefined, 'open', space.id)}
+                      onClick={() => void handleOpenSpaceFolder(space)}
                     >
                       {t('settings.spaces.open')}
                     </Button>
