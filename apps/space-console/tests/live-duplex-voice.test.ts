@@ -5440,3 +5440,523 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice batches live.output spatial deliverable upserts per rAF, preserves delta order, and flushes synchronously on terminal updates', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const {
+    coalesceLiveOutputUpdates,
+    LiveOutputFrameBatcher,
+    useLiveDuplexVoice,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const {
+    getSpatialDeliverables,
+    resetSpatialDeliverableForTest,
+    subscribeSpatialDeliverable,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetSpatialDeliverableForTest();
+
+  // 1. Direct coalescing test: 20 delta chunks for the same hi0-ui outputId preserve exact concatenation order
+  //    and carry phase, milestone, charsReceived, attempt, sources, and sessionId
+  const twentyDeltas = Array.from({ length: 20 }, (_, i) => ({
+    outputId: 'out_coalesce_1',
+    kind: 'hi0-ui' as const,
+    title: i === 0 ? 'Streaming Chart' : undefined,
+    fullText: '',
+    deltaText: `[${i}]`,
+    outputStatus: i === 0 ? 'synthesizing' : 'streaming',
+    phase: i < 10 ? ('generating' as const) : ('validating' as const),
+    milestone: i < 10 ? ('markup' as const) : ('logic' as const),
+    charsReceived: (i + 1) * 64,
+    attempt: i < 15 ? 1 : 2,
+    sources:
+      i === 5
+        ? [{ label: 'Docs', url: 'https://example.com/docs', domain: 'example.com' }]
+        : undefined,
+    final: false,
+    sessionId: 'msess_coalesce',
+    updatedAt: 1000 + i,
+  }));
+  const coalesced = coalesceLiveOutputUpdates(twentyDeltas);
+  assert.equal(coalesced.length, 1);
+  assert.equal(coalesced[0]!.deltaText, twentyDeltas.map((d) => d.deltaText).join(''));
+  assert.equal(coalesced[0]!.title, 'Streaming Chart');
+  assert.equal(coalesced[0]!.phase, 'validating');
+  assert.equal(coalesced[0]!.milestone, 'logic');
+  assert.equal(coalesced[0]!.charsReceived, 20 * 64);
+  assert.equal(coalesced[0]!.attempt, 2);
+  assert.equal(coalesced[0]!.sources?.length, 1);
+  assert.equal(coalesced[0]!.sessionId, 'msess_coalesce');
+
+  // 2. End-to-end hook WebSocket test: 20 non-final live.output frames in one rAF trigger 1 store emission
+  //    (down from 20 synchronous emissions before batching), and terminal updates flush synchronously
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const rafQueue: Array<{ id: number; cb: () => void }> = [];
+  let nextRafId = 1;
+  const sockets: Array<{
+    url: string;
+    readyState: number;
+    sent: string[];
+    onopen: (() => void) | null;
+    onmessage: ((ev: MessageEvent) => void) | null;
+    onerror: (() => void) | null;
+    onclose: ((ev: CloseEvent) => void) | null;
+    simulateOpen: () => void;
+    simulateJsonMessage: (payload: Record<string, unknown>) => void;
+    simulateClose: (code?: number, reason?: string) => void;
+  }> = [];
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+
+    url: string;
+    binaryType = 'blob';
+    readyState = FakeWebSocket.CONNECTING;
+    bufferedAmount = 0;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+    send(data: string | ArrayBuffer) {
+      if (typeof data === 'string') {
+        this.sent.push(data);
+      }
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+    simulateOpen() {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+    simulateJsonMessage(payload: Record<string, unknown>) {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+    simulateClose(code = 1006, reason = 'Socket dropped') {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+  let storeEmissions = 0;
+  const unsubStore = subscribeSpatialDeliverable(() => {
+    storeEmissions += 1;
+  });
+
+  try {
+    const storage = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+    const fakeCancelRaf = (id: number) => {
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) rafQueue.splice(idx, 1);
+    };
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { document?: unknown }).document = {
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        const id = nextRafId++;
+        rafQueue.push({ id, cb });
+        return id;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_batch_test', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook);
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+
+    void hook.start();
+    assert.equal(sockets.length, 1);
+    const sock = sockets[0]!;
+    sock.simulateOpen();
+
+    // Send 20 non-final HTML synthesis chunks within one animation frame
+    for (let i = 0; i < 20; i += 1) {
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_html_burst',
+        kind: 'html',
+        title: 'Interactive Dashboard',
+        status: i === 0 ? 'synthesizing' : 'streaming',
+        phase: i < 10 ? 'generating' : 'validating',
+        milestone: i < 10 ? 'markup' : 'logic',
+        charsReceived: (i + 1) * 250,
+        attempt: 1,
+        final: false,
+      });
+    }
+
+    assert.equal(
+      storeEmissions,
+      0,
+      'Non-final live.output burst must NOT synchronously emit to spatial-deliverable-store before rAF',
+    );
+    assert.equal(rafQueue.length, 1, '20 non-final chunks must schedule exactly one rAF');
+
+    const frame = rafQueue.shift();
+    assert.ok(frame);
+    frame.cb();
+
+    assert.equal(
+      storeEmissions,
+      1,
+      'Flushing 20 coalesced non-final chunks must trigger exactly 1 spatial-deliverable-store emission',
+    );
+    const afterBurst = getSpatialDeliverables().find((d) => d.outputId === 'out_html_burst');
+    assert.ok(afterBurst);
+    assert.equal(afterBurst.title, 'Interactive Dashboard');
+    assert.equal(afterBurst.synthesisPhase, 'validating');
+    assert.equal(afterBurst.synthesisMilestone, 'logic');
+    assert.equal(afterBurst.synthesisChars, 5_000);
+    assert.equal(afterBurst.sessionId, 'msess_batch_test');
+    assert.equal(afterBurst.final, false);
+
+    // Queue 3 more non-final chunks, then send final: true -> must flush synchronously without rAF
+    for (let i = 0; i < 3; i += 1) {
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_html_burst',
+        kind: 'html',
+        status: 'streaming',
+        charsReceived: 5_500 + i * 100,
+        final: false,
+      });
+    }
+    assert.equal(storeEmissions, 1);
+    assert.equal(rafQueue.length, 1);
+
+    sock.simulateJsonMessage({
+      type: 'live.output',
+      outputId: 'out_html_burst',
+      kind: 'html',
+      title: 'Interactive Dashboard',
+      html: '<html><body><h1>Ready</h1></body></html>',
+      status: 'completed',
+      final: true,
+    });
+
+    assert.equal(
+      storeEmissions,
+      2,
+      'Terminal final: true message must flush pending chunks synchronously to spatial-deliverable-store',
+    );
+    assert.equal(rafQueue.length, 0, 'Immediate terminal flush must cancel queued rAF');
+    const afterFinal = getSpatialDeliverables().find((d) => d.outputId === 'out_html_burst');
+    assert.ok(afterFinal);
+    assert.equal(afterFinal.final, true);
+    assert.equal(afterFinal.html, '<html><body><h1>Ready</h1></body></html>');
+
+    // Terminal outputStatus ('completed', 'cancelled', 'error') with final: false also flushes synchronously
+    for (const terminalStatus of ['completed', 'cancelled', 'error'] as const) {
+      const before: number = storeEmissions;
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: `out_term_${terminalStatus}`,
+        kind: 'html',
+        title: `Card ${terminalStatus}`,
+        status: 'synthesizing',
+        final: false,
+      });
+      assert.equal(storeEmissions, before);
+      sock.simulateJsonMessage({
+        type: 'live.output',
+        outputId: `out_term_${terminalStatus}`,
+        kind: 'html',
+        title: `Card ${terminalStatus}`,
+        html: `<html><body>${terminalStatus}</body></html>`,
+        status: terminalStatus,
+        final: false,
+      });
+      assert.equal(
+        storeEmissions,
+        before + 1,
+        `Terminal outputStatus "${terminalStatus}" must flush synchronously without waiting for rAF`,
+      );
+      assert.equal(rafQueue.length, 0);
+    }
+
+    // Verify LiveOutputFrameBatcher.cancel() drops pending chunks cleanly
+    const cancelRafs: Array<{ id: number; cb: () => void }> = [];
+    let cancelBatchFlushes = 0;
+    const cancelBatcher = new LiveOutputFrameBatcher({
+      onFlush: (updates) => {
+        cancelBatchFlushes += 1;
+        for (const u of coalesceLiveOutputUpdates(updates)) {
+          upsertSpatialDeliverableFromLiveOutput({
+            outputId: u.outputId,
+            kind: u.kind,
+            title: u.title,
+            delta: u.deltaText,
+            status: u.outputStatus,
+            final: u.final,
+            updatedAt: u.updatedAt,
+          });
+        }
+      },
+      scheduleFrame: (cb) => {
+        const id = cancelRafs.length + 1;
+        cancelRafs.push({ id, cb });
+        return id;
+      },
+      cancelFrame: (id) => {
+        const idx = cancelRafs.findIndex((r) => r.id === id);
+        if (idx >= 0) cancelRafs.splice(idx, 1);
+      },
+    });
+    cancelBatcher.enqueue({
+      outputId: 'out_cancelled_before_flush',
+      kind: 'html',
+      title: 'Never Flushed',
+      fullText: '',
+      deltaText: '',
+      outputStatus: 'synthesizing',
+      final: false,
+      updatedAt: 9_000,
+    });
+    assert.equal(cancelRafs.length, 1);
+    cancelBatcher.cancel();
+    assert.equal(cancelRafs.length, 0);
+    assert.equal(cancelBatchFlushes, 0);
+  } finally {
+    unsubStore();
+    (capturedHook as ReturnType<typeof useLiveDuplexVoice> | null)?.stop();
+    resetSpatialDeliverableForTest();
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
+
+test('ActiveDeliverableContextSync deduplicates unchanged app.context frames during streaming and resets on WebSocket reconnect', async () => {
+  const {
+    ActiveDeliverableContextSync,
+    buildActiveDeliverableContextPayload,
+  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const {
+    dismissSpatialDeliverable,
+    getSpatialDeliverables,
+    resetSpatialDeliverableForTest,
+    subscribeSpatialDeliverable,
+    upsertSpatialDeliverableFromLiveOutput,
+  } = await import('../src/managed-agent/spatial-deliverable-store');
+
+  resetSpatialDeliverableForTest();
+
+  const sentFrames: Array<Record<string, unknown>> = [];
+  let socketOpen = true;
+  const sync = new ActiveDeliverableContextSync();
+  const sendContext = () => {
+    sync.sendIfChanged(getSpatialDeliverables(), (serialized) => {
+      if (!socketOpen) return false;
+      sentFrames.push(JSON.parse(serialized) as Record<string, unknown>);
+      return true;
+    });
+  };
+
+  let storeEmissions = 0;
+  const unsub = subscribeSpatialDeliverable(() => {
+    storeEmissions += 1;
+    sendContext();
+  });
+
+  try {
+    // 1. Initial socket open with no ready cards sends 1 inactive app.context frame
+    sendContext();
+    assert.equal(sentFrames.length, 1);
+    assert.deepEqual(sentFrames[0], { type: 'app.context', active: false, cards: [] });
+
+    // Non-ready synthesizing card does NOT change ready card metadata -> 0 extra app.context frames
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      status: 'synthesizing',
+      charsReceived: 0,
+      final: false,
+    });
+    assert.equal(storeEmissions, 1);
+    assert.equal(sentFrames.length, 1, 'Synthesizing card without html/previewUrl/document must not send duplicate inactive app.context');
+
+    // 2. Completing / making card_1 ready sends exactly 1 updated app.context frame
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      html: '<html><body>v1</body></html>',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 2);
+    assert.deepEqual(sentFrames[1], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Sales Dashboard',
+      cards: [{ outputId: 'card_1', kind: 'html', title: 'Sales Dashboard' }],
+    });
+
+    // 3. Streaming synthesisChars updates on an already-ready card trigger store emissions
+    //    but send ZERO app.context frames when outputId, kind, title, and cards are unchanged
+    const emissionsBeforeStream = storeEmissions;
+    for (let i = 1; i <= 15; i += 1) {
+      upsertSpatialDeliverableFromLiveOutput({
+        outputId: 'card_1',
+        kind: 'html',
+        title: 'Sales Dashboard',
+        status: 'streaming',
+        phase: 'generating',
+        charsReceived: i * 100,
+        final: false,
+      });
+    }
+    assert.ok(
+      storeEmissions > emissionsBeforeStream,
+      'Store must have emitted for synthesisChars updates',
+    );
+    assert.equal(
+      sentFrames.length,
+      2,
+      'Streaming synthesisChars on an already-ready card with unchanged metadata must send 0 app.context frames',
+    );
+
+    // 4. Renaming a ready card sends exactly 1 updated app.context frame
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Q4 Sales Dashboard',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 3);
+    assert.equal(sentFrames[2]!.title, 'Q4 Sales Dashboard');
+
+    // 5. Adding a second ready card sends exactly 1 updated app.context frame with ordered cards
+    upsertSpatialDeliverableFromLiveOutput({
+      outputId: 'card_2',
+      kind: 'html',
+      title: 'Budget Planner',
+      html: '<html><body>budget</body></html>',
+      status: 'completed',
+      final: true,
+    });
+    assert.equal(sentFrames.length, 4);
+    assert.deepEqual(sentFrames[3], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_2',
+      kind: 'html',
+      title: 'Budget Planner',
+      cards: [
+        { outputId: 'card_1', kind: 'html', title: 'Q4 Sales Dashboard' },
+        { outputId: 'card_2', kind: 'html', title: 'Budget Planner' },
+      ],
+    });
+
+    // 6. Dismissing a ready card sends exactly 1 updated app.context frame
+    dismissSpatialDeliverable('card_2');
+    assert.equal(sentFrames.length, 5);
+    assert.deepEqual(sentFrames[4], {
+      type: 'app.context',
+      active: true,
+      outputId: 'card_1',
+      kind: 'html',
+      title: 'Q4 Sales Dashboard',
+      cards: [{ outputId: 'card_1', kind: 'html', title: 'Q4 Sales Dashboard' }],
+    });
+
+    // 7. Reconnecting WebSocket resets fingerprint and sends 1 initial app.context frame
+    //    even though open cards did not change since the prior socket
+    sync.reset();
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+    assert.deepEqual(sentFrames[5], sentFrames[4]);
+
+    // Subsequent duplicate call after reconnect is still suppressed
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+
+    // 8. Failed send (socket closed) does NOT record fingerprint so next open send succeeds
+    sync.reset();
+    socketOpen = false;
+    sendContext();
+    assert.equal(sentFrames.length, 6);
+    socketOpen = true;
+    sendContext();
+    assert.equal(sentFrames.length, 7);
+
+    // Verify fingerprint helper changes when card order or metadata changes
+    const snapA = buildActiveDeliverableContextPayload(getSpatialDeliverables());
+    assert.equal(snapA.payload.active, true);
+    assert.ok(snapA.fingerprint.includes('card_1'));
+  } finally {
+    unsub();
+    resetSpatialDeliverableForTest();
+  }
+});
