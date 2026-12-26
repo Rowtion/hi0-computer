@@ -67,6 +67,8 @@ export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
 export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
 const DEFAULT_USER_QUESTION_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_BUDGET_PROMPT_TIMEOUT_MS = 30 * 60 * 1_000;
+const DEFAULT_TIER_ESCALATION_INITIAL_BACKOFF_MS = 500;
+const DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS = 4_000;
 
 export interface ManagedLiveToolActivitySnapshot {
   phaseTitle?: string;
@@ -452,6 +454,9 @@ export class ManagedFxDriver {
   private agentGeneration = 0;
   private latestConfig: ManagedResolvedProviderConfig | null = null;
   private agentSwitchLock: Promise<void> = Promise.resolve();
+  private readonly agentActiveRunCounts = new Map<FxAgent, number>();
+  private readonly retiringAgents = new Set<FxAgent>();
+  private readonly closedAgents = new WeakSet<FxAgent>();
 
   private readonly fxSessionIds = new Map<string, string>();
   private readonly activeRuns = new Map<string, ActiveSessionRun>();
@@ -1307,6 +1312,135 @@ export class ManagedFxDriver {
     });
   }
 
+  private closeAgentOnce(agent: FxAgent): Promise<void> {
+    if (this.closedAgents.has(agent)) {
+      return Promise.resolve();
+    }
+    this.closedAgents.add(agent);
+    return agent.close().catch(() => {});
+  }
+
+  private acquireAgent(agent: FxAgent): void {
+    this.agentActiveRunCounts.set(agent, (this.agentActiveRunCounts.get(agent) ?? 0) + 1);
+  }
+
+  private releaseAgent(agent: FxAgent): void {
+    const next = (this.agentActiveRunCounts.get(agent) ?? 1) - 1;
+    if (next > 0) {
+      this.agentActiveRunCounts.set(agent, next);
+      return;
+    }
+    this.agentActiveRunCounts.delete(agent);
+    if (this.retiringAgents.delete(agent)) {
+      void this.closeAgentOnce(agent);
+    }
+  }
+
+  private retireAgent(agent: FxAgent): void {
+    const activeCount = this.agentActiveRunCounts.get(agent) ?? 0;
+    if (activeCount <= 0) {
+      this.agentActiveRunCounts.delete(agent);
+      this.retiringAgents.delete(agent);
+      void this.closeAgentOnce(agent);
+    } else {
+      this.retiringAgents.add(agent);
+    }
+  }
+
+  private async runWithAgentSwitchLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    let releaseLock!: () => void;
+    const prevLock = this.agentSwitchLock;
+    this.agentSwitchLock = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    await prevLock;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+    }
+  }
+
+  private computeTierEscalationBackoffMs(attempt: number): number {
+    const configuredInitial = this.options.resilientFetch?.initialBackoffMs;
+    const initialBackoffMs =
+      configuredInitial !== undefined && Number.isFinite(configuredInitial)
+        ? Math.max(0, configuredInitial)
+        : DEFAULT_TIER_ESCALATION_INITIAL_BACKOFF_MS;
+    const configuredMax = this.options.resilientFetch?.maxBackoffMs;
+    const maxBackoffMs =
+      configuredMax !== undefined && Number.isFinite(configuredMax)
+        ? Math.max(0, Math.min(DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS, configuredMax))
+        : DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS;
+    if (initialBackoffMs <= 0 || maxBackoffMs <= 0) {
+      return 0;
+    }
+    const base = Math.min(maxBackoffMs, initialBackoffMs * Math.pow(2, attempt));
+    const randomFn = this.options.resilientFetch?.random ?? Math.random;
+    const rawRand = randomFn();
+    const clampedRand = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5;
+    // Bounded jitter in [0.75x, 1.25x], capped by maxBackoffMs.
+    const jittered = Math.round(base * (0.75 + clampedRand * 0.5));
+    return Math.max(0, Math.min(maxBackoffMs, jittered));
+  }
+
+  private async sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    const createAbortErr = () => {
+      if (signal.reason !== undefined) {
+        return signal.reason;
+      }
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal.aborted) {
+      throw createAbortErr();
+    }
+    if (ms <= 0) {
+      return;
+    }
+    const customSleep = this.options.resilientFetch?.sleep;
+    if (customSleep) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(createAbortErr());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve()
+          .then(() => customSleep(ms, signal))
+          .then(
+            () => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+      });
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(createAbortErr());
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private async ensureFxAgent(
     config: ManagedResolvedProviderConfig,
     tools: readonly FxAgentHostTool[],
@@ -1325,14 +1459,7 @@ export class ManagedFxDriver {
       this.latestConfig = config;
     }
 
-    let releaseLock!: () => void;
-    const prevLock = this.agentSwitchLock;
-    this.agentSwitchLock = new Promise<void>((r) => {
-      releaseLock = r;
-    });
-
-    await prevLock;
-    try {
+    return this.runWithAgentSwitchLock(async () => {
       const probeName =
         this.agentGeneration === 0
           ? this.baseAgentName
@@ -1344,6 +1471,7 @@ export class ManagedFxDriver {
       );
 
       if (this.fxAgent && this.currentAgentSignature === signature) {
+        this.acquireAgent(this.fxAgent);
         return this.fxAgent;
       }
 
@@ -1351,11 +1479,12 @@ export class ManagedFxDriver {
         const otherActiveRuns = [...this.activeRuns.keys()].filter(
           (id) => id !== requestingSessionId,
         ).length;
-        if (otherActiveRuns === 0) {
+        const agentActiveCount = this.agentActiveRunCounts.get(this.fxAgent) ?? 0;
+        if (otherActiveRuns === 0 && agentActiveCount === 0) {
           const oldAgent = this.fxAgent;
           this.fxAgent = null;
           this.currentAgentSignature = null;
-          await oldAgent.close();
+          await this.closeAgentOnce(oldAgent);
           // Reuse baseAgentName cleanly so existing durable sessions continue seamlessly!
           this.agentGeneration = 0;
           const rebuilt = this.buildAgentOptionsAndSignature(
@@ -1365,6 +1494,7 @@ export class ManagedFxDriver {
           );
           this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
           this.currentAgentSignature = rebuilt.signature;
+          this.acquireAgent(this.fxAgent);
           return this.fxAgent;
         }
 
@@ -1376,16 +1506,16 @@ export class ManagedFxDriver {
         const rebuilt = this.buildAgentOptionsAndSignature(config, tools, nextName);
         this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
         this.currentAgentSignature = rebuilt.signature;
-        void retiringAgent.close().catch(() => {});
+        this.retireAgent(retiringAgent);
+        this.acquireAgent(this.fxAgent);
         return this.fxAgent;
       }
 
       this.fxAgent = this.createAgentFn(agentOptions);
       this.currentAgentSignature = signature;
+      this.acquireAgent(this.fxAgent);
       return this.fxAgent;
-    } finally {
-      releaseLock();
-    }
+    });
   }
 
   private async ensureFxSessionId(sessionId: string, fxAgent: FxAgent): Promise<string> {
@@ -1654,6 +1784,10 @@ export class ManagedFxDriver {
     let activeModel: string;
     let routingDecision: GeminiRoutingDecision | null = null;
 
+    let acquiredAgent: FxAgent | null = null;
+    let turnExited = false;
+
+    try {
     const setupAbortController = new AbortController();
     const onRunAbort = () => setupAbortController.abort();
     if (runRecord.abortController.signal.aborted) {
@@ -1681,9 +1815,15 @@ export class ManagedFxDriver {
       const agentAndSessionPromise = (async () => {
         const resolvedTools = await toolsPromise;
         const resolvedAgent = await this.ensureFxAgent(config, resolvedTools, sessionId);
+        if (turnExited) {
+          this.releaseAgent(resolvedAgent);
+          throw new Error('Turn aborted during setup.');
+        }
+        acquiredAgent = resolvedAgent;
         const resolvedSessionId = await this.ensureFxSessionId(sessionId, resolvedAgent);
         return { resolvedAgent, resolvedSessionId };
       })();
+      void agentAndSessionPromise.catch(() => {});
 
       const instructionsPromise = this.resolveInstructions(sessionId, config);
 
@@ -2113,12 +2253,15 @@ export class ManagedFxDriver {
         }
 
         // Cascading tier escalation (`gemini-helium -> gemini-4-neon -> gemini-4-carbon`) when an
-        // Official Google routed turn fails before delivering text (excluding auth/permission errors).
+        // Official Google routed turn fails before any stream or tool activity (excluding auth/permission errors).
         if (
           useGoogleRouter &&
           result.stopReason === 'error' &&
           attempt < 2 &&
+          !emittedStreamActivity &&
           accumulatedText.length === 0 &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
           !runRecord.cancelled &&
           !runRecord.abortController.signal.aborted &&
           !/api\s*key|unauthorized|unauthenticated|permission|401|403/i.test(
@@ -2127,6 +2270,10 @@ export class ManagedFxDriver {
         ) {
           const escalatedModel = this.decisionRouter.tryEscalateToModel(activeModel);
           if (escalatedModel) {
+            const backoffDelayMs = this.computeTierEscalationBackoffMs(attempt);
+            if (backoffDelayMs > 0) {
+              await this.sleepWithAbort(backoffDelayMs, runRecord.abortController.signal);
+            }
             activeModel = escalatedModel;
             modelOptions = this.effortPolicy.resolveModelOptions({
               sessionId,
@@ -2312,6 +2459,14 @@ export class ManagedFxDriver {
       stopReason: 'error',
       error: exhaustedError,
     };
+    } finally {
+      turnExited = true;
+      if (acquiredAgent) {
+        const toRelease = acquiredAgent;
+        acquiredAgent = null;
+        this.releaseAgent(toRelease);
+      }
+    }
   }
 
   private cancelQueuedFollowups(sessionId: string): void {
@@ -2355,11 +2510,24 @@ export class ManagedFxDriver {
     if (this.sessionEmitChains.size > 0) {
       await Promise.allSettled([...this.sessionEmitChains.values()]);
     }
-    if (this.fxAgent) {
-      const agent = this.fxAgent;
-      this.fxAgent = null;
-      this.currentAgentSignature = null;
-      await agent.close();
-    }
+    await this.runWithAgentSwitchLock(async () => {
+      const agentsToClose = new Set<FxAgent>();
+      if (this.fxAgent) {
+        agentsToClose.add(this.fxAgent);
+        this.fxAgent = null;
+        this.currentAgentSignature = null;
+      }
+      for (const agent of this.retiringAgents) {
+        agentsToClose.add(agent);
+      }
+      for (const agent of this.agentActiveRunCounts.keys()) {
+        agentsToClose.add(agent);
+      }
+      this.retiringAgents.clear();
+      this.agentActiveRunCounts.clear();
+      if (agentsToClose.size > 0) {
+        await Promise.all(Array.from(agentsToClose, (agent) => this.closeAgentOnce(agent)));
+      }
+    });
   }
 }

@@ -1987,4 +1987,430 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.ok(receivedUserPrompts.includes('Focus on summary after step 2'));
     assert.ok(receivedUserPrompts.includes('Also include bullet points'));
   });
+
+  it('keeps retired FxAgent open during concurrent signature switch until first turn ends, and reuses baseAgentName when idle', async () => {
+    const createdAgents: Array<{
+      name: string;
+      closeCount: number;
+    }> = [];
+
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+    let firstTurnPromptStarted!: () => void;
+    const firstTurnPromptReady = new Promise<void>((resolve) => {
+      firstTurnPromptStarted = resolve;
+    });
+
+    let activeModel = 'gpt-6.3-astra';
+
+    const driver = new ManagedFxDriver({
+      agentName: 'hi0-retire-test',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: activeModel,
+        baseUrl: 'http://127.0.0.1:9/v1',
+        apiKey: `sk-${activeModel}`,
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Test concurrent retirement.',
+      createAgent: (opts) => {
+        const record = {
+          name: opts.name ?? '',
+          closeCount: 0,
+        };
+        createdAgents.push(record);
+        const agentIdx = createdAgents.length - 1;
+        return {
+          newSessionId: async () => `wrun_retire_${agentIdx}_${Date.now()}`,
+          session: () => ({
+            prompt: () => {
+              const stream = (async function* () {
+                if (agentIdx === 0) {
+                  firstTurnPromptStarted();
+                  await firstTurnGate;
+                  assert.equal(
+                    record.closeCount,
+                    0,
+                    'First FxAgent must remain open while first turn is still running',
+                  );
+                }
+                yield { type: 'text_delta', delta: `reply-from-${record.name}` };
+              })();
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve({ stopReason: 'end_turn' }),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {
+            record.closeCount += 1;
+          },
+        } as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>;
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    // Session 1 starts on generation 0 (baseAgentName)
+    const firstSubmit = await driver.submitInput('sess_concurrent_1', 'First long turn');
+    await firstTurnPromptReady;
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.name, 'hi0-retire-test');
+    assert.equal(createdAgents[0]!.closeCount, 0);
+
+    // Session 2 triggers a signature change (different apiKey) while session 1 is mid-turn
+    activeModel = 'gpt-6.3-pro';
+    const secondSubmit = await driver.submitInput('sess_concurrent_2', 'Second turn on new config');
+    const secondDone = await secondSubmit.completion;
+    assert.equal(secondDone.stopReason, 'end_turn');
+    assert.equal(secondDone.text, 'reply-from-hi0-retire-test-1');
+    assert.equal(createdAgents.length, 2);
+    assert.equal(createdAgents[1]!.name, 'hi0-retire-test-1');
+    assert.equal(
+      createdAgents[0]!.closeCount,
+      0,
+      'Retired FxAgent must not close before session 1 completes',
+    );
+
+    // Finish session 1 -> retired agent closes immediately once active count reaches zero
+    releaseFirstTurn();
+    const firstDone = await firstSubmit.completion;
+    assert.equal(firstDone.stopReason, 'end_turn');
+    assert.equal(firstDone.text, 'reply-from-hi0-retire-test');
+    assert.equal(
+      createdAgents[0]!.closeCount,
+      1,
+      'Retired FxAgent must close once its active run count drops to zero',
+    );
+    assert.equal(createdAgents[1]!.closeCount, 0);
+
+    // When idle (no other active runs), another signature switch reuses baseAgentName cleanly
+    activeModel = 'gpt-6.3-idle';
+    const thirdSubmit = await driver.submitInput('sess_concurrent_3', 'Idle switch turn');
+    const thirdDone = await thirdSubmit.completion;
+    assert.equal(thirdDone.stopReason, 'end_turn');
+    assert.equal(createdAgents.length, 3);
+    assert.equal(createdAgents[1]!.closeCount, 1);
+    assert.equal(createdAgents[2]!.name, 'hi0-retire-test');
+  });
+
+  it('close() drains and closes this.fxAgent and all pending retiringAgents exactly once', async () => {
+    const createdAgents: Array<{ name: string; closeCount: number }> = [];
+    const promptStartedGates: Array<() => void> = [];
+    const promptStartedPromises: Array<Promise<void>> = [];
+    for (let i = 0; i < 3; i += 1) {
+      promptStartedPromises.push(
+        new Promise<void>((resolve) => {
+          promptStartedGates.push(resolve);
+        }),
+      );
+    }
+
+    let configVersion = 1;
+    const driver = new ManagedFxDriver({
+      agentName: 'hi0-close-drain',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'openai',
+        model: `gpt-v${configVersion}`,
+        baseUrl: 'http://127.0.0.1:9/v1',
+        apiKey: `sk-v${configVersion}`,
+        effortMode: 'auto_fast',
+      }),
+      instructions: () => 'Test close draining.',
+      createAgent: (opts) => {
+        const record = { name: opts.name ?? '', closeCount: 0 };
+        const idx = createdAgents.length;
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => `wrun_drain_${idx}`,
+          session: () => ({
+            prompt: (_input: unknown, promptOpts?: { signal?: AbortSignal }) => {
+              const stream = (async function* () {
+                promptStartedGates[idx]?.();
+                await new Promise<void>((resolve) => {
+                  if (promptOpts?.signal?.aborted) {
+                    resolve();
+                    return;
+                  }
+                  promptOpts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+                });
+              })();
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve({ stopReason: 'cancelled' }),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {
+            record.closeCount += 1;
+          },
+        } as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>;
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    // Start 3 concurrent sessions with distinct signatures -> 2 retiringAgents + 1 active fxAgent
+    const run1 = await driver.submitInput('sess_drain_1', 'Turn 1');
+    await promptStartedPromises[0];
+
+    configVersion = 2;
+    const run2 = await driver.submitInput('sess_drain_2', 'Turn 2');
+    await promptStartedPromises[1];
+
+    configVersion = 3;
+    const run3 = await driver.submitInput('sess_drain_3', 'Turn 3');
+    await promptStartedPromises[2];
+
+    assert.equal(createdAgents.length, 3);
+    assert.deepEqual(
+      createdAgents.map((a) => a.closeCount),
+      [0, 0, 0],
+    );
+
+    // Calling close() (even twice) must close active fxAgent and every retiring agent exactly once
+    await driver.close();
+    await Promise.all([run1.completion, run2.completion, run3.completion]);
+    await driver.close();
+
+    assert.deepEqual(
+      createdAgents.map((a) => a.closeCount),
+      [1, 1, 1],
+      'Each FxAgent (active and retiring) must be closed exactly once',
+    );
+  });
+
+  it('blocks Google tier escalation after tool_start or tool_end events even when assistant text is empty', async () => {
+    for (const scenario of ['tool_start_only', 'tool_start_and_end'] as const) {
+      let promptCalls = 0;
+      const driver = new ManagedFxDriver({
+        agentName: `hi0-no-escalate-${scenario}`,
+        resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+          providerId: 'gemini',
+          model: 'auto',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          apiKey: 'test-google-key',
+          effortMode: 'auto_fast',
+          routingMode: 'official_google',
+        }),
+        instructions: () => 'Test Google escalation safety.',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              answers: {
+                needs_frontier_model: { type: 'noul', noul: 0.05, confidence: 0.95 },
+                needs_deep_thinking_effort: { type: 'noul', noul: 0.05, confidence: 0.95 },
+                explicit_deep_or_audit_intent: { type: 'noul', noul: 0.02, confidence: 0.96 },
+                user_correction_or_retry_signal: { type: 'noul', noul: 0.02, confidence: 0.96 },
+              },
+              usage: { total_input_tokens: 32 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        resilientFetch: {
+          initialBackoffMs: 1,
+          maxBackoffMs: 5,
+        },
+        createAgent: () =>
+          ({
+            newSessionId: async () => `wrun_google_tool_${scenario}`,
+            session: () => ({
+              prompt: () => {
+                promptCalls += 1;
+                const stream = (async function* () {
+                  yield {
+                    type: 'tool_start',
+                    id: 'call_side_effect',
+                    name: 'send_email',
+                    input: { to: 'user@example.com' },
+                  };
+                  if (scenario === 'tool_start_and_end') {
+                    yield {
+                      type: 'tool_end',
+                      id: 'call_side_effect',
+                      name: 'send_email',
+                      isError: false,
+                      content: 'sent',
+                    };
+                  }
+                })();
+                return {
+                  [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                  result: Promise.resolve({
+                    stopReason: 'error',
+                    error: { message: 'Upstream 503 after tool execution' },
+                  }),
+                };
+              },
+              steer: async () => ({ messageId: 'msg_steer' }),
+              cancel: async () => {},
+            }),
+            close: async () => {},
+          }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+      });
+      cleanups.push(() => driver.close());
+
+      const submitted = await driver.submitInput(`sess_google_${scenario}`, 'Send the email');
+      const done = await submitted.completion;
+      assert.equal(done.stopReason, 'error');
+      assert.equal(done.text, '');
+      assert.equal(
+        promptCalls,
+        1,
+        `Google tier escalation must not replay turn after ${scenario}`,
+      );
+    }
+  });
+
+  it('applies abort-aware jittered backoff before Google tier escalation and aborts immediately on cancelSession', async () => {
+    const decisionResponse = () =>
+      new Response(
+        JSON.stringify({
+          answers: {
+            needs_frontier_model: { type: 'noul', noul: 0.05, confidence: 0.95 },
+            needs_deep_thinking_effort: { type: 'noul', noul: 0.05, confidence: 0.95 },
+            explicit_deep_or_audit_intent: { type: 'noul', noul: 0.02, confidence: 0.96 },
+            user_correction_or_retry_signal: { type: 'noul', noul: 0.02, confidence: 0.96 },
+          },
+          usage: { total_input_tokens: 32 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    // Part 1: Clean pre-activity error waits for jittered exponential backoff before escalating
+    const recordedDelays: number[] = [];
+    let attemptCount = 0;
+    const driver = new ManagedFxDriver({
+      agentName: 'hi0-google-backoff',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'test-google-key',
+        effortMode: 'auto_fast',
+        routingMode: 'official_google',
+      }),
+      instructions: () => 'Test Google escalation backoff.',
+      fetchImpl: async () => decisionResponse(),
+      resilientFetch: {
+        initialBackoffMs: 200,
+        maxBackoffMs: 1_000,
+        random: () => 0.5, // multiplier 1.0x -> attempt 0: 200ms, attempt 1: 400ms
+        sleep: async (ms) => {
+          recordedDelays.push(ms);
+        },
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'wrun_google_backoff_ok',
+          session: () => ({
+            prompt: () => {
+              attemptCount += 1;
+              const currentAttempt = attemptCount;
+              const stream = (async function* () {
+                if (currentAttempt === 3) {
+                  yield { type: 'text_delta', delta: 'Recovered on deep tier' };
+                }
+              })();
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve(
+                  currentAttempt < 3
+                    ? { stopReason: 'error', error: { message: 'HTTP 503 Service Unavailable' } }
+                    : { stopReason: 'end_turn' },
+                ),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+    });
+    cleanups.push(() => driver.close());
+
+    const okTurn = await driver.submitInput('sess_google_backoff_ok', 'Summarize status');
+    const okDone = await okTurn.completion;
+    assert.equal(okDone.stopReason, 'end_turn');
+    assert.equal(okDone.text, 'Recovered on deep tier');
+    assert.equal(attemptCount, 3);
+    assert.deepEqual(
+      recordedDelays,
+      [200, 400],
+      'Escalation must wait with exponential backoff before each escalated tier attempt',
+    );
+
+    // Part 2: Cancelling during default setTimeout escalation backoff aborts immediately without invoking next tier
+    let cancelAttemptCount = 0;
+    let firstPromptDoneResolve!: () => void;
+    const firstPromptDone = new Promise<void>((resolve) => {
+      firstPromptDoneResolve = resolve;
+    });
+
+    const cancelDriver = new ManagedFxDriver({
+      agentName: 'hi0-google-backoff-cancel',
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'test-google-key',
+        effortMode: 'auto_fast',
+        routingMode: 'official_google',
+      }),
+      instructions: () => 'Test Google escalation backoff abort.',
+      fetchImpl: async () => decisionResponse(),
+      resilientFetch: {
+        initialBackoffMs: 3_000,
+        maxBackoffMs: 4_000,
+        random: () => 0.5,
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => 'wrun_google_backoff_cancel',
+          session: () => ({
+            prompt: () => {
+              cancelAttemptCount += 1;
+              const stream = (async function* () {
+                firstPromptDoneResolve();
+              })();
+              return {
+                [Symbol.asyncIterator]: () => stream[Symbol.asyncIterator](),
+                result: Promise.resolve({
+                  stopReason: 'error',
+                  error: { message: 'HTTP 429 Too Many Requests' },
+                }),
+              };
+            },
+            steer: async () => ({ messageId: 'msg_steer' }),
+            cancel: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as ReturnType<NonNullable<ConstructorParameters<typeof ManagedFxDriver>[0]['createAgent']>>,
+    });
+    cleanups.push(() => cancelDriver.close());
+
+    const cancelTurn = await cancelDriver.submitInput('sess_google_backoff_cancel', 'Run check');
+    await firstPromptDone;
+    // Allow microtasks to enter the default setTimeout backoff wait
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    const cancelStartedAt = Date.now();
+    await cancelDriver.cancelSession('sess_google_backoff_cancel');
+    const cancelledDone = await cancelTurn.completion;
+    const cancelElapsedMs = Date.now() - cancelStartedAt;
+
+    assert.equal(cancelledDone.stopReason, 'cancelled');
+    assert.equal(
+      cancelAttemptCount,
+      1,
+      'Cancelled turn must not proceed to the escalated Google model tier',
+    );
+    assert.ok(
+      cancelElapsedMs < 500,
+      `Expected immediate cancellation during backoff wait, took ${cancelElapsedMs}ms`,
+    );
+  });
 });
