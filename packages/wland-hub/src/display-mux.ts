@@ -122,6 +122,9 @@ const MAX_SURFACE_BUFFER_FRAMES = 32;
 const MAX_SURFACE_BUFFER_PATCHES = MAX_SURFACE_BUFFER_FRAMES - 1;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PIXEL_SHED_HIGH_WATER_BYTES = MAX_VIEWER_ACK_BUFFERED_BYTES;
+const DEFAULT_PIXEL_SHED_LOW_WATER_BYTES = 1 * 1024 * 1024;
+const DEFAULT_PIXEL_SHED_DRAIN_CHECK_MS = 50;
 const MAX_BACKPRESSURE_ACK_RETRIES = 10;
 const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_PENDING_UPSTREAM_FRAMES = 256;
@@ -349,6 +352,8 @@ interface ViewerRecord {
   syncedSent: boolean;
   /** True when the viewer sent wland set_suspended(1) (e.g. hidden tab or backgrounded Hi0.app). */
   suspended: boolean;
+  /** True when pixel frames are being shed due to outbound WebSocket backpressure. */
+  sheddingPixels: boolean;
   /** True only if this viewer was attached before any upstream frames were ingested. */
   receivesInitialStream: boolean;
   lastDprFrame?: Buffer;
@@ -378,6 +383,18 @@ export interface DisplayMuxOptions {
    * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 32ms).
    */
   deferredShadowAckDeadlineMs?: number;
+  /**
+   * Outbound WebSocket bufferedAmount threshold (bytes) above which a viewer enters pixel-shedding mode (default 4 MiB).
+   */
+  pixelShedHighWaterBytes?: number;
+  /**
+   * Outbound WebSocket bufferedAmount threshold (bytes) at or below which a shedding viewer exits shedding mode and resyncs (default 1 MiB).
+   */
+  pixelShedLowWaterBytes?: number;
+  /**
+   * Periodic drain check interval (ms) for viewers in pixel-shedding mode so they resync even when upstream is idle (default 50ms).
+   */
+  pixelShedDrainCheckMs?: number;
 }
 
 export class DisplayMux {
@@ -389,6 +406,9 @@ export class DisplayMux {
   private readonly maxPendingUpstreamFrames: number;
   private readonly maxPendingUpstreamBytes: number;
   private readonly deferredShadowAckDeadlineMs: number;
+  private readonly pixelShedHighWaterBytes: number;
+  private readonly pixelShedLowWaterBytes: number;
+  private readonly pixelShedDrainCheckMs: number;
 
   private upstream: WebSocket | null = null;
   private upstreamInitSent = false;
@@ -403,6 +423,7 @@ export class DisplayMux {
   private deferredShadowAcks = new Map<string, Buffer>();
   private deferredShadowAckTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pendingBackpressureAcks: Array<{ timer: ReturnType<typeof setTimeout>; viewerId: number }> = [];
+  private sheddingDrainTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private nextViewerId = 1;
   private closing = false;
 
@@ -440,6 +461,25 @@ export class DisplayMux {
       Number.isFinite(options.deferredShadowAckDeadlineMs)
         ? Math.max(0, Math.round(options.deferredShadowAckDeadlineMs))
         : 32;
+    this.pixelShedHighWaterBytes =
+      typeof options.pixelShedHighWaterBytes === 'number' &&
+      Number.isFinite(options.pixelShedHighWaterBytes) &&
+      options.pixelShedHighWaterBytes > 0
+        ? Math.floor(options.pixelShedHighWaterBytes)
+        : DEFAULT_PIXEL_SHED_HIGH_WATER_BYTES;
+    const rawLowWater =
+      typeof options.pixelShedLowWaterBytes === 'number' &&
+      Number.isFinite(options.pixelShedLowWaterBytes) &&
+      options.pixelShedLowWaterBytes >= 0
+        ? Math.floor(options.pixelShedLowWaterBytes)
+        : Math.min(DEFAULT_PIXEL_SHED_LOW_WATER_BYTES, Math.floor(this.pixelShedHighWaterBytes / 4));
+    this.pixelShedLowWaterBytes = Math.min(rawLowWater, this.pixelShedHighWaterBytes);
+    this.pixelShedDrainCheckMs =
+      typeof options.pixelShedDrainCheckMs === 'number' &&
+      Number.isFinite(options.pixelShedDrainCheckMs) &&
+      options.pixelShedDrainCheckMs > 0
+        ? Math.max(1, Math.round(options.pixelShedDrainCheckMs))
+        : DEFAULT_PIXEL_SHED_DRAIN_CHECK_MS;
   }
 
   viewerCount(): number {
@@ -462,6 +502,7 @@ export class DisplayMux {
       ws,
       syncedSent: false,
       suspended: false,
+      sheddingPixels: false,
       receivesInitialStream: !this.upstreamFramesReceived && !this.ledger.isSynced(),
     };
     this.viewers.set(viewer.id, viewer);
@@ -500,6 +541,7 @@ export class DisplayMux {
     if (!this.viewers.delete(viewerId)) return;
     this.log(`[hi0-mux] viewer[${viewerId}] ${reason} remaining=${this.viewers.size}`);
     this.clearBackpressureTimersForViewer(viewerId);
+    this.clearSheddingDrainTimers(viewerId);
     if (this.viewers.size === 0) {
       this.activeViewportViewerId = null;
       this.closeUpstream();
@@ -631,6 +673,53 @@ export class DisplayMux {
     this.pendingBackpressureAcks = keep;
   }
 
+  private clearSheddingDrainTimers(viewerId?: number): void {
+    if (viewerId !== undefined) {
+      const timer = this.sheddingDrainTimers.get(viewerId);
+      if (timer) {
+        clearTimeout(timer);
+        this.sheddingDrainTimers.delete(viewerId);
+      }
+      return;
+    }
+    for (const timer of this.sheddingDrainTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.sheddingDrainTimers.clear();
+    for (const viewer of this.viewers.values()) {
+      viewer.sheddingPixels = false;
+    }
+  }
+
+  private scheduleSheddingDrainCheck(viewer: ViewerRecord): void {
+    if (this.closing || !this.upstream || !viewer.sheddingPixels) return;
+    if (this.sheddingDrainTimers.has(viewer.id)) return;
+    const timer = setTimeout(() => {
+      this.sheddingDrainTimers.delete(viewer.id);
+      if (this.closing || !this.upstream) return;
+      const current = this.viewers.get(viewer.id);
+      if (!current || !current.sheddingPixels) return;
+      if (current.ws.readyState !== WebSocket.OPEN) {
+        current.sheddingPixels = false;
+        return;
+      }
+      if (!this.checkViewerBufferLimit(current)) return;
+      if (current.ws.bufferedAmount <= this.pixelShedLowWaterBytes) {
+        current.sheddingPixels = false;
+        this.log(
+          `[hi0-mux] viewer[${current.id}] pixel shedding exited (drain check, buffered=${current.ws.bufferedAmount}B)`,
+        );
+        if (!current.suspended && current.syncedSent) {
+          this.replaySurfaceBuffersTo(current);
+        }
+        return;
+      }
+      this.scheduleSheddingDrainCheck(current);
+    }, this.pixelShedDrainCheckMs);
+    timer.unref?.();
+    this.sheddingDrainTimers.set(viewer.id, timer);
+  }
+
   private scheduleBackpressuredAck(viewer: ViewerRecord, key: string, frame: Buffer, attempt = 0): void {
     const entry: { timer: ReturnType<typeof setTimeout>; viewerId: number } = {
       viewerId: viewer.id,
@@ -731,6 +820,7 @@ export class DisplayMux {
     this.deferredShadowAcks.clear();
     this.clearDeferredShadowAckTimers();
     this.clearBackpressureTimersForViewer();
+    this.clearSheddingDrainTimers();
     this.ledger.reset();
   }
 
@@ -786,9 +876,46 @@ export class DisplayMux {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
         if (viewer.syncedSent) {
-          const payload = viewer.suspended ? getSuspendedPayload() : buf;
-          if (payload !== null) {
-            viewer.ws.send(payload, { binary: true });
+          if (viewer.sheddingPixels) {
+            if (viewer.ws.bufferedAmount <= this.pixelShedLowWaterBytes) {
+              viewer.sheddingPixels = false;
+              this.clearSheddingDrainTimers(viewer.id);
+              this.log(
+                `[hi0-mux] viewer[${viewer.id}] pixel shedding exited (buffered=${viewer.ws.bufferedAmount}B)`,
+              );
+              const metaPayload = getSuspendedPayload();
+              if (metaPayload !== null) {
+                viewer.ws.send(metaPayload, { binary: true });
+              }
+              if (!viewer.suspended && this.viewers.has(viewer.id)) {
+                this.replaySurfaceBuffersTo(viewer);
+              }
+            } else {
+              this.scheduleSheddingDrainCheck(viewer);
+              const payload = getSuspendedPayload();
+              if (payload !== null) {
+                viewer.ws.send(payload, { binary: true });
+              }
+            }
+          } else if (
+            !viewer.suspended &&
+            !this.isShadowViewer(viewer.clientId) &&
+            viewer.ws.bufferedAmount > this.pixelShedHighWaterBytes
+          ) {
+            viewer.sheddingPixels = true;
+            this.log(
+              `[hi0-mux] viewer[${viewer.id}] pixel shedding entered (buffered=${viewer.ws.bufferedAmount}B)`,
+            );
+            this.scheduleSheddingDrainCheck(viewer);
+            const payload = getSuspendedPayload();
+            if (payload !== null) {
+              viewer.ws.send(payload, { binary: true });
+            }
+          } else {
+            const payload = viewer.suspended ? getSuspendedPayload() : buf;
+            if (payload !== null) {
+              viewer.ws.send(payload, { binary: true });
+            }
           }
         } else if (viewer.receivesInitialStream) {
           const payload = viewer.suspended ? getSuspendedPayload() : buf;
@@ -962,9 +1089,31 @@ export class DisplayMux {
             this.upstreamSuspended = true;
           } else {
             if (wasSuspended && viewer.syncedSent) {
-              this.replaySurfaceBuffersTo(viewer);
-              if (!this.viewers.has(viewer.id)) {
-                continue;
+              if (viewer.sheddingPixels) {
+                if (viewer.ws.bufferedAmount <= this.pixelShedLowWaterBytes) {
+                  viewer.sheddingPixels = false;
+                  this.clearSheddingDrainTimers(viewer.id);
+                  this.replaySurfaceBuffersTo(viewer);
+                  if (!this.viewers.has(viewer.id)) {
+                    continue;
+                  }
+                } else {
+                  this.scheduleSheddingDrainCheck(viewer);
+                }
+              } else if (
+                !this.isShadowViewer(viewer.clientId) &&
+                viewer.ws.bufferedAmount > this.pixelShedHighWaterBytes
+              ) {
+                viewer.sheddingPixels = true;
+                this.log(
+                  `[hi0-mux] viewer[${viewer.id}] pixel shedding entered on resume (buffered=${viewer.ws.bufferedAmount}B)`,
+                );
+                this.scheduleSheddingDrainCheck(viewer);
+              } else {
+                this.replaySurfaceBuffersTo(viewer);
+                if (!this.viewers.has(viewer.id)) {
+                  continue;
+                }
               }
             }
             this.upstreamSuspended = false;
