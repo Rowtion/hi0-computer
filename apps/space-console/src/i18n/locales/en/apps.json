@@ -322,5 +322,15 @@
   "activity.queue.runCount_other": "{{count}} runs",
   "activity.queue.validationPrompt": "Please enter a task prompt.",
   "activity.queue.validationRunAt": "Please pick a valid date and time.",
-  "activity.queue.validationCron": "Please enter a valid 5-field cron expression."
+  "activity.queue.validationCron": "Please enter a valid 5-field cron expression.",
+  "managed.budget.validationInvalid": "Enter a positive number for step or spend caps, or leave a field blank.",
+  "managed.budget.updateError": "Couldn’t update session budget",
+  "managed.session.deleteError": "Couldn’t delete session",
+  "activity.queue.refreshError": "Couldn’t refresh queue and schedules",
+  "activity.queue.enqueueError": "Couldn’t add task to queue",
+  "activity.queue.updateTaskError": "Couldn’t update queued task",
+  "activity.queue.deleteTaskError": "Couldn’t delete queued task",
+  "activity.queue.createScheduleError": "Couldn’t create schedule",
+  "activity.queue.updateScheduleError": "Couldn’t update schedule",
+  "activity.queue.deleteScheduleError": "Couldn’t delete schedule"
 }

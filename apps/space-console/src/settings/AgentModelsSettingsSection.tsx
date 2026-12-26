@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
-import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
+import { Alert, Badge, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
 import { StageModelPopover } from '../managed-agent/StageModelPopover';
@@ -55,7 +56,8 @@ export function AgentModelsSettingsSection({
   onChanged,
   onOpenOnboarding,
 }: AgentModelsSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const managed = useManagedAgent(active);
 
   const presets = useMemo(
@@ -115,6 +117,7 @@ export function AgentModelsSettingsSection({
   const [removingVoiceKey, setRemovingVoiceKey] = useState(false);
   const [confirmRemoveVoice, setConfirmRemoveVoice] = useState(false);
   const [voiceFeedbackError, setVoiceFeedbackError] = useState<string | null>(null);
+  const [effortError, setEffortError] = useState<FormattedUserError | null>(null);
 
   const effortValue: 'auto_fast' | 'medium' | 'high' =
     managed.config.effortMode === 'medium' || managed.config.effortMode === 'high'
@@ -397,13 +400,27 @@ export function AgentModelsSettingsSection({
                 label={t('settings.agent.effortLabel')}
                 options={effortOptions}
                 value={effortValue}
-                onValueChange={(val) =>
+                onValueChange={(val) => {
+                  const fallbackError = t('settings.agent.effortSwitchError');
+                  setEffortError(null);
                   void quickSwitchManagedModel({
                     effortMode: val as 'auto_fast' | 'medium' | 'high',
                   }).then((res) => {
-                    if (res.ok) onChanged?.();
-                  })
-                }
+                    if (res.ok) {
+                      onChanged?.();
+                      return;
+                    }
+                    const formatted = formatUserError(res.error || fallbackError, {
+                      fallbackMessage: fallbackError,
+                      locale,
+                    });
+                    setEffortError(formatted);
+                    announce(formatted.message, {
+                      politeness: 'assertive',
+                      dedupeKey: 'agent-models:effort-switch-error',
+                    });
+                  });
+                }}
               />
               <Button
                 size="sm"
@@ -415,6 +432,16 @@ export function AgentModelsSettingsSection({
               </Button>
             </div>
           </div>
+          {effortError ? (
+            <Alert
+              tone="danger"
+              open
+              title={effortError.summary}
+              onDismiss={() => setEffortError(null)}
+            >
+              {effortError.hint}
+            </Alert>
+          ) : null}
         </div>
 
         {/* Row 2: Live Duplex Voice */}

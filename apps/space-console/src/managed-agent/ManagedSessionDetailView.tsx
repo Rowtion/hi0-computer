@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
@@ -39,6 +39,7 @@ import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
+import { normalizeMutationOutcome } from '../lib/hub-mutation';
 import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
 import {
   deliverableMicroBadge,
@@ -86,6 +87,7 @@ export interface ManagedSessionDetailViewProps {
   outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
+  onDismissError?: () => void;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
   onRerunSession?: (promptText: string) => void | Promise<unknown>;
@@ -113,6 +115,34 @@ export interface ManagedSessionDetailViewProps {
     budget: ManagedSessionBudget | null,
   ) => void | Promise<unknown>;
   onOpenAgentSettings?: () => void;
+}
+
+export function parseBudgetDrafts(
+  maxStepsDraft: string,
+  maxSpendDraft: string,
+): { ok: true; budget: ManagedSessionBudget } | { ok: false } {
+  const stepsText = maxStepsDraft.trim();
+  const spendText = maxSpendDraft.trim();
+
+  let maxSteps: number | null = null;
+  if (stepsText.length > 0) {
+    if (!/^\d+$/.test(stepsText)) return { ok: false };
+    const parsed = Number.parseInt(stepsText, 10);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) return { ok: false };
+    maxSteps = parsed;
+  }
+
+  let maxSpendUsd: number | null = null;
+  if (spendText.length > 0) {
+    const parsed = Number(spendText);
+    if (!Number.isFinite(parsed) || parsed <= 0) return { ok: false };
+    maxSpendUsd = parsed;
+  }
+
+  return {
+    ok: true,
+    budget: { maxSteps, maxSpendUsd },
+  };
 }
 
 function formatTraceDuration(trace: ManagedToolTrace): string {
@@ -594,6 +624,7 @@ export function ManagedSessionDetailView({
   outputsByRel,
   sending = false,
   lastError = null,
+  onDismissError,
   onCreateSession,
   onDeleteSession,
   onRerunSession,
@@ -626,6 +657,16 @@ export function ManagedSessionDetailView({
   const [maxStepsDraft, setMaxStepsDraft] = useState('');
   const [maxSpendDraft, setMaxSpendDraft] = useState('');
   const [savingBudget, setSavingBudget] = useState(false);
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lastError) {
+      setDismissedError(null);
+    }
+  }, [lastError]);
+
+  const visibleLastError = lastError && lastError !== dismissedError ? lastError : null;
 
   const modeOptions = useMemo(
     () => [
@@ -820,22 +861,25 @@ export function ManagedSessionDetailView({
       setMaxStepsDraft(session.budget?.maxSteps ? String(session.budget.maxSteps) : '');
       setMaxSpendDraft(session.budget?.maxSpendUsd ? String(session.budget.maxSpendUsd) : '');
     }
+    setBudgetError(null);
     setBudgetOpen((prev) => !prev);
   };
 
   const handleSaveBudget = async () => {
     if (!onUpdateBudget) return;
-    const parsedSteps = maxStepsDraft.trim() ? Number.parseInt(maxStepsDraft.trim(), 10) : null;
-    const parsedSpend = maxSpendDraft.trim() ? Number.parseFloat(maxSpendDraft.trim()) : null;
-    const nextBudget: ManagedSessionBudget = {
-      maxSteps: parsedSteps && Number.isFinite(parsedSteps) && parsedSteps > 0 ? parsedSteps : null,
-      maxSpendUsd:
-        parsedSpend && Number.isFinite(parsedSpend) && parsedSpend > 0 ? parsedSpend : null,
-    };
+    const parsed = parseBudgetDrafts(maxStepsDraft, maxSpendDraft);
+    if (!parsed.ok) {
+      setBudgetError(t('managed.budget.validationInvalid'));
+      return;
+    }
+    setBudgetError(null);
     setSavingBudget(true);
     try {
-      await onUpdateBudget(session.id, nextBudget);
-      setBudgetOpen(false);
+      const res = await onUpdateBudget(session.id, parsed.budget);
+      const outcome = normalizeMutationOutcome(res, t('managed.budget.updateError'));
+      if (res !== null && outcome.ok) {
+        setBudgetOpen(false);
+      }
     } finally {
       setSavingBudget(false);
     }
@@ -843,12 +887,16 @@ export function ManagedSessionDetailView({
 
   const handleClearBudget = async () => {
     if (!onUpdateBudget) return;
+    setBudgetError(null);
     setSavingBudget(true);
     try {
-      await onUpdateBudget(session.id, null);
-      setMaxStepsDraft('');
-      setMaxSpendDraft('');
-      setBudgetOpen(false);
+      const res = await onUpdateBudget(session.id, null);
+      const outcome = normalizeMutationOutcome(res, t('managed.budget.updateError'));
+      if (res !== null && outcome.ok) {
+        setMaxStepsDraft('');
+        setMaxSpendDraft('');
+        setBudgetOpen(false);
+      }
     } finally {
       setSavingBudget(false);
     }
@@ -991,7 +1039,10 @@ export function ManagedSessionDetailView({
                 step={1}
                 value={maxStepsDraft}
                 placeholder={t('managed.budget.maxStepsPlaceholder')}
-                onChange={(ev) => setMaxStepsDraft(ev.target.value)}
+                onChange={(ev) => {
+                  setMaxStepsDraft(ev.target.value);
+                  if (budgetError) setBudgetError(null);
+                }}
               />
             </div>
             <div className="hi0-msess__budget-field">
@@ -1002,7 +1053,10 @@ export function ManagedSessionDetailView({
                 step={0.1}
                 value={maxSpendDraft}
                 placeholder={t('managed.budget.maxSpendPlaceholder')}
-                onChange={(ev) => setMaxSpendDraft(ev.target.value)}
+                onChange={(ev) => {
+                  setMaxSpendDraft(ev.target.value);
+                  if (budgetError) setBudgetError(null);
+                }}
               />
             </div>
             <div className="hi0-msess__budget-btns">
@@ -1026,6 +1080,14 @@ export function ManagedSessionDetailView({
               ) : null}
             </div>
           </div>
+          {budgetError ? (
+            <Alert
+              tone="danger"
+              open
+              title={budgetError}
+              onDismiss={() => setBudgetError(null)}
+            />
+          ) : null}
           <p className="hi0-msess__budget-hint">{t('managed.budget.estimateHint')}</p>
         </section>
       ) : null}
@@ -1128,8 +1190,16 @@ export function ManagedSessionDetailView({
           />
         ) : null}
 
-        {session.status === 'error' && lastError ? (
-          <Alert tone="danger" title={lastError} />
+        {visibleLastError ? (
+          <Alert
+            tone="danger"
+            open
+            title={visibleLastError}
+            onDismiss={() => {
+              setDismissedError(lastError);
+              onDismissError?.();
+            }}
+          />
         ) : null}
       </div>
 

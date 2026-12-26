@@ -1,7 +1,9 @@
+import { useCallback, useRef, useState } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
-import { Button, RadioGroup, SegmentedControl, Switch } from '../ui';
+import { Alert, Button, RadioGroup, SegmentedControl, Switch, useLiveAnnouncer } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
+import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
 import { perceivedLuma } from '../managed-agent/orb-style';
 import {
   CLIENT_LIVE_VOICE_IDS,
@@ -15,14 +17,23 @@ import {
   useOrbDefaultInteraction,
   usePreferredLiveVoice,
   type Hi0ClientVoiceId,
+  type LiveSubtitleStylePatch,
 } from '../managed-agent/live-subtitle-style';
 
-function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
-  void hubFetch('/api/system/preferences', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ liveVoice }),
-  }).catch(() => null);
+export function persistLiveVoicePreferences(
+  liveVoice: Record<string, unknown>,
+  fallbackError: string,
+  fetchImpl?: typeof fetch,
+): Promise<HubMutationResult<Record<string, unknown>>> {
+  return hubMutate<Record<string, unknown>>('/api/system/preferences', {
+    init: {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ liveVoice }),
+    },
+    fallbackError,
+    fetchImpl,
+  });
 }
 
 const VOICE_LABEL_KEYS: Record<Hi0ClientVoiceId, MessageKey> = {
@@ -71,10 +82,106 @@ interface VoiceAndOrbSettingsSectionProps {
 }
 
 export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSectionProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const preferredVoice = usePreferredLiveVoice();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const subtitleStyle = useLiveSubtitleStyle();
+  const [saveError, setSaveError] = useState<FormattedUserError | null>(null);
+  const voiceSeqRef = useRef(0);
+  const orbSeqRef = useRef(0);
+  const subtitleSeqRef = useRef(0);
+
+  const reportSaveError = useCallback(
+    (result: { error: string; status: number }, fallbackError: string) => {
+      const rawInput =
+        result.status >= 400 && result.error === fallbackError
+          ? `HTTP ${result.status}`
+          : result.error;
+      const formatted = formatUserError(rawInput, {
+        fallbackMessage: fallbackError,
+        locale,
+      });
+      setSaveError(formatted);
+      announce(formatted.message, {
+        politeness: 'assertive',
+        dedupeKey: 'voice-orb:save-error',
+      });
+    },
+    [announce, locale],
+  );
+
+  const handleVoiceChange = useCallback(
+    async (next: string) => {
+      const previousVoice = preferredVoice;
+      const seq = ++voiceSeqRef.current;
+      const fallbackError = t('settings.voice.saveError');
+      setSaveError(null);
+      const applied = setPreferredLiveVoice(next);
+      const result = await persistLiveVoicePreferences({ voice: applied }, fallbackError);
+      if (!result.ok) {
+        if (seq === voiceSeqRef.current) {
+          setPreferredLiveVoice(previousVoice);
+        }
+        reportSaveError(result, fallbackError);
+      }
+    },
+    [preferredVoice, reportSaveError, t],
+  );
+
+  const handleOrbInteractionChange = useCallback(
+    async (next: string) => {
+      const previousOrb = orbDefaultInteraction;
+      const seq = ++orbSeqRef.current;
+      const fallbackError = t('settings.voice.saveError');
+      setSaveError(null);
+      const applied = setOrbDefaultInteraction(next);
+      const result = await persistLiveVoicePreferences(
+        { orbDefaultInteraction: applied },
+        fallbackError,
+      );
+      if (!result.ok) {
+        if (seq === orbSeqRef.current) {
+          setOrbDefaultInteraction(previousOrb);
+        }
+        reportSaveError(result, fallbackError);
+      }
+    },
+    [orbDefaultInteraction, reportSaveError, t],
+  );
+
+  const handleSubtitleStylePatch = useCallback(
+    async (patch: LiveSubtitleStylePatch) => {
+      const previousStyle = { ...subtitleStyle };
+      const seq = ++subtitleSeqRef.current;
+      const fallbackError = t('settings.voice.saveError');
+      setSaveError(null);
+      const applied = patchLiveSubtitleStyle(patch);
+      const result = await persistLiveVoicePreferences({ subtitles: applied }, fallbackError);
+      if (!result.ok) {
+        if (seq === subtitleSeqRef.current) {
+          patchLiveSubtitleStyle(previousStyle);
+        }
+        reportSaveError(result, fallbackError);
+      }
+    },
+    [reportSaveError, subtitleStyle, t],
+  );
+
+  const handleSubtitleStyleReset = useCallback(async () => {
+    const previousStyle = { ...subtitleStyle };
+    const seq = ++subtitleSeqRef.current;
+    const fallbackError = t('settings.voice.saveError');
+    setSaveError(null);
+    const applied = resetLiveSubtitleStyle();
+    const result = await persistLiveVoicePreferences({ subtitles: applied }, fallbackError);
+    if (!result.ok) {
+      if (seq === subtitleSeqRef.current) {
+        patchLiveSubtitleStyle(previousStyle);
+      }
+      reportSaveError(result, fallbackError);
+    }
+  }, [reportSaveError, subtitleStyle, t]);
 
   const previewPalette = resolveSubtitleDisplayPalette(subtitleStyle, theme, {
     backdropOccluded: true,
@@ -88,6 +195,16 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
 
   return (
     <div className="hi0-macset__stack" data-section="voice-orb">
+      {saveError ? (
+        <Alert
+          tone="danger"
+          open
+          title={saveError.summary}
+          onDismiss={() => setSaveError(null)}
+        >
+          {saveError.hint}
+        </Alert>
+      ) : null}
       {/* 1. Voice Persona */}
       <section className="hi0-macset__section">
         <h3 className="hi0-macset__section-label">{t('settings.voice.sectionVoice')}</h3>
@@ -96,10 +213,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
             className="hi0-macset__voice-grid"
             aria-label={t('settings.appearance.voiceLabel')}
             value={preferredVoice}
-            onValueChange={(next) => {
-              const applied = setPreferredLiveVoice(next);
-              persistLiveVoicePreferences({ voice: applied });
-            }}
+            onValueChange={(next) => void handleVoiceChange(next)}
           >
             {CLIENT_LIVE_VOICE_IDS.map((voiceId) => {
               const selected = preferredVoice === voiceId;
@@ -150,10 +264,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   { value: 'voice', label: t('settings.voice.orbModeVoice') },
                   { value: 'text', label: t('settings.voice.orbModeText') },
                 ]}
-                onValueChange={(next) => {
-                  const applied = setOrbDefaultInteraction(next);
-                  persistLiveVoicePreferences({ orbDefaultInteraction: applied });
-                }}
+                onValueChange={(next) => void handleOrbInteractionChange(next)}
               />
             </div>
           </div>
@@ -168,10 +279,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => {
-                const applied = resetLiveSubtitleStyle();
-                persistLiveVoicePreferences({ subtitles: applied });
-              }}
+              onClick={() => void handleSubtitleStyleReset()}
               data-action="reset-subtitles"
             >
               <RotateCcw size={12} aria-hidden="true" />
@@ -193,10 +301,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
               <Switch
                 aria-label={t('settings.appearance.subtitlesVisible')}
                 checked={subtitleStyle.visible}
-                onCheckedChange={(visible) => {
-                  const applied = patchLiveSubtitleStyle({ visible });
-                  persistLiveVoicePreferences({ subtitles: applied });
-                }}
+                onCheckedChange={(visible) => void handleSubtitleStylePatch({ visible })}
               />
             </div>
           </div>
@@ -215,10 +320,9 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   value: opt.value,
                   label: t(opt.labelKey),
                 }))}
-                onValueChange={(next) => {
-                  const applied = patchLiveSubtitleStyle({ fontSizePx: Number(next) });
-                  persistLiveVoicePreferences({ subtitles: applied });
-                }}
+                onValueChange={(next) =>
+                  void handleSubtitleStylePatch({ fontSizePx: Number(next) })
+                }
               />
             </div>
           </div>
@@ -237,12 +341,11 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                   { value: 'top', label: t('settings.appearance.subtitlesTop') },
                   { value: 'bottom', label: t('settings.appearance.subtitlesBottom') },
                 ]}
-                onValueChange={(next) => {
-                  const applied = patchLiveSubtitleStyle({
+                onValueChange={(next) =>
+                  void handleSubtitleStylePatch({
                     placement: next === 'bottom' ? 'bottom' : 'top',
-                  });
-                  persistLiveVoicePreferences({ subtitles: applied });
-                }}
+                  })
+                }
               />
             </div>
           </div>
@@ -258,10 +361,7 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
                 className="hi0-macset__color-swatches"
                 aria-label={t('settings.voice.subtitlesColor')}
                 value={subtitleStyle.color}
-                onValueChange={(color) => {
-                  const applied = patchLiveSubtitleStyle({ color });
-                  persistLiveVoicePreferences({ subtitles: applied });
-                }}
+                onValueChange={(color) => void handleSubtitleStylePatch({ color })}
                 orientation="horizontal"
               >
                 {SUBTITLE_COLOR_PRESETS.map((preset) => {

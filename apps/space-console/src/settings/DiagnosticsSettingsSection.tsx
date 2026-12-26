@@ -13,9 +13,11 @@ import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclo
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/diagnostics-copy';
+import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { Badge, Button, useLiveAnnouncer } from '../ui';
+import { Alert, Badge, Button, useLiveAnnouncer } from '../ui';
 import {
   buildPrefilledIssueUrl,
   formatDoctorReportText,
@@ -45,6 +47,7 @@ export function DiagnosticsSettingsSection({
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [exportingBundle, setExportingBundle] = useState(false);
+  const [exportError, setExportError] = useState<FormattedUserError | null>(null);
   const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
@@ -112,17 +115,40 @@ export function DiagnosticsSettingsSection({
   );
 
   const handleExportSupportBundle = useCallback(async () => {
+    const fallbackError = t('settings.diagnostics.exportSupportBundleError');
     setExportingBundle(true);
+    setExportError(null);
+    let contentDisposition = '';
     try {
-      const res = await hubFetch('/api/system/support-bundle');
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
-        throw new Error(errBody?.error || t('settings.diagnostics.exportSupportBundleError'));
+      const result = await hubMutate<Record<string, unknown>>('/api/system/support-bundle', {
+        fallbackError,
+        onResponse: (res) => {
+          contentDisposition = res.headers.get('content-disposition') ?? '';
+        },
+        validate: (data) => Boolean(data && typeof data === 'object' && !Array.isArray(data)),
+      });
+      if (!result.ok) {
+        const rawInput =
+          result.status >= 400 && result.error === fallbackError
+            ? `HTTP ${result.status}`
+            : result.error;
+        const formatted = formatUserError(rawInput, {
+          fallbackMessage: fallbackError,
+          locale,
+        });
+        setExportError(formatted);
+        announce(formatted.message, {
+          politeness: 'assertive',
+          dedupeKey: 'diagnostics:support-bundle-error',
+        });
+        return;
       }
-      const blob = await res.blob();
-      const disposition = res.headers.get('content-disposition') ?? '';
-      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(contentDisposition);
       const filename = filenameMatch?.[1]?.trim() || 'hi0-support-bundle.json';
+      const blob = new Blob([`${JSON.stringify(result.data, null, 2)}\n`], {
+        type: 'application/json;charset=utf-8',
+      });
 
       if (typeof document !== 'undefined' && typeof URL.createObjectURL === 'function') {
         const objectUrl = URL.createObjectURL(blob);
@@ -137,19 +163,10 @@ export function DiagnosticsSettingsSection({
           URL.revokeObjectURL(objectUrl);
         }, 1000);
       }
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message.trim()
-          ? err.message.trim()
-          : t('settings.diagnostics.exportSupportBundleError');
-      announce(message, {
-        politeness: 'assertive',
-        dedupeKey: 'diagnostics:support-bundle-error',
-      });
     } finally {
       setExportingBundle(false);
     }
-  }, [announce, t]);
+  }, [announce, locale, t]);
 
   const canOpenNativeLogs =
     typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function';
@@ -217,6 +234,17 @@ export function DiagnosticsSettingsSection({
             </Button>
           </div>
         </div>
+
+        {exportError ? (
+          <Alert
+            tone="danger"
+            open
+            title={exportError.summary}
+            onDismiss={() => setExportError(null)}
+          >
+            {exportError.hint}
+          </Alert>
+        ) : null}
 
         <div className="hi0-macset__group">
           {report ? (
