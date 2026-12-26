@@ -260,6 +260,10 @@
   gap: 8px;
 }
 
+.hi0-spirit-dock__overhead:empty {
+  display: none;
+}
+
 .hi0-spirit-dock__overhead > * {
   pointer-events: auto;
 }

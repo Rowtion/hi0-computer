@@ -50,12 +50,234 @@ export interface SpatialDeliverableItem {
 }
 
 const HI0_UI_FENCE_RE = /```(?:hi0-ui|hi0ui)[ \t]*\r?\n([\s\S]*?)(?:```|$)/i;
+const HI0_UI_FENCE_OPEN_RE = /```(?:hi0-ui|hi0ui)[ \t]*\r?\n/iy;
+const HI0_UI_FENCE_LOOKBACK_CHARS = 32;
+const MAX_INCREMENTAL_FENCE_TURNS = 32;
 
-export function extractHi0UiCodeFromDeliverableText(rawText: string): {
+interface ExtractedHi0UiCode {
   foundFence: boolean;
   rawCode: string;
   fenceClosed: boolean;
-} {
+}
+
+const EMPTY_EXTRACTED_HI0_UI: ExtractedHi0UiCode = Object.freeze({
+  foundFence: false,
+  rawCode: '',
+  fenceClosed: false,
+});
+
+interface IncrementalFenceScanState {
+  lastRawText: string;
+  lastLength: number;
+  lastFirstCode: number;
+  lastMidCode: number;
+  lastEndCode: number;
+  lastResult: ExtractedHi0UiCode;
+  scannedOffset: number;
+  leadingWsOffset: number;
+  leadingNonWsChar: string | null;
+  fenceOpenIndex: number;
+  fenceContentStart: number;
+  fenceCloseIndex: number;
+}
+
+function createIncrementalFenceScanState(): IncrementalFenceScanState {
+  return {
+    lastRawText: '',
+    lastLength: 0,
+    lastFirstCode: -1,
+    lastMidCode: -1,
+    lastEndCode: -1,
+    lastResult: EMPTY_EXTRACTED_HI0_UI,
+    scannedOffset: 0,
+    leadingWsOffset: 0,
+    leadingNonWsChar: null,
+    fenceOpenIndex: -1,
+    fenceContentStart: -1,
+    fenceCloseIndex: -1,
+  };
+}
+
+function isMonotonicAppend(state: IncrementalFenceScanState, rawText: string): boolean {
+  const prevLen = state.lastLength;
+  if (prevLen === 0) return true;
+  if (rawText.length < prevLen) return false;
+  if (rawText.charCodeAt(0) !== state.lastFirstCode) return false;
+  if (rawText.charCodeAt(prevLen - 1) !== state.lastEndCode) return false;
+  if (prevLen > 2 && rawText.charCodeAt(prevLen >> 1) !== state.lastMidCode) return false;
+  return true;
+}
+
+function scanIncrementalFenceState(
+  state: IncrementalFenceScanState,
+  rawText: string,
+  metrics?: { scannedChars: number },
+): ExtractedHi0UiCode {
+  if (rawText === state.lastRawText) {
+    return state.lastResult;
+  }
+
+  const len = rawText.length;
+  if (len === 0) {
+    state.lastRawText = '';
+    state.lastLength = 0;
+    state.lastFirstCode = -1;
+    state.lastMidCode = -1;
+    state.lastEndCode = -1;
+    state.lastResult = EMPTY_EXTRACTED_HI0_UI;
+    state.scannedOffset = 0;
+    state.leadingWsOffset = 0;
+    state.leadingNonWsChar = null;
+    state.fenceOpenIndex = -1;
+    state.fenceContentStart = -1;
+    state.fenceCloseIndex = -1;
+    return EMPTY_EXTRACTED_HI0_UI;
+  }
+
+  if (!isMonotonicAppend(state, rawText)) {
+    state.scannedOffset = 0;
+    state.leadingWsOffset = 0;
+    state.leadingNonWsChar = null;
+    state.fenceOpenIndex = -1;
+    state.fenceContentStart = -1;
+    state.fenceCloseIndex = -1;
+  }
+
+  // 1. Incrementally scan only newly appended text (plus a small lookback window for split fences)
+  //    until an opening ```hi0-ui / ```hi0ui fence is detected.
+  if (state.fenceOpenIndex === -1) {
+    let scanStart = Math.max(0, state.scannedOffset - HI0_UI_FENCE_LOOKBACK_CHARS);
+    // If scanStart lands inside horizontal whitespace before a newline, step back past it
+    // so a fence header with unusually long trailing spaces/tabs still matches.
+    if (scanStart > 0 && (rawText.charCodeAt(scanStart) === 32 || rawText.charCodeAt(scanStart) === 9)) {
+      let wsBack = scanStart;
+      while (wsBack > 0 && (rawText.charCodeAt(wsBack - 1) === 32 || rawText.charCodeAt(wsBack - 1) === 9)) {
+        wsBack -= 1;
+      }
+      scanStart = Math.max(0, wsBack - 12);
+    }
+
+    if (metrics) {
+      metrics.scannedChars += len - scanStart;
+    }
+
+    let searchPos = rawText.indexOf('```', scanStart);
+    while (searchPos !== -1) {
+      HI0_UI_FENCE_OPEN_RE.lastIndex = searchPos;
+      const openMatch = HI0_UI_FENCE_OPEN_RE.exec(rawText);
+      if (openMatch) {
+        state.fenceOpenIndex = searchPos;
+        state.fenceContentStart = searchPos + openMatch[0].length;
+        state.scannedOffset = state.fenceContentStart;
+        break;
+      }
+      searchPos = rawText.indexOf('```', searchPos + 3);
+    }
+    if (state.fenceOpenIndex === -1) {
+      state.scannedOffset = len;
+    }
+  }
+
+  let result: ExtractedHi0UiCode | null = null;
+
+  // 2. If an opening fence was found, incrementally look for its closing ``` marker.
+  if (state.fenceOpenIndex !== -1) {
+    if (state.fenceCloseIndex === -1) {
+      const closeSearchStart = Math.max(state.fenceContentStart, state.scannedOffset - 2);
+      if (metrics) {
+        metrics.scannedChars += Math.max(0, len - closeSearchStart);
+      }
+      const closeIdx = rawText.indexOf('```', closeSearchStart);
+      if (closeIdx !== -1) {
+        state.fenceCloseIndex = closeIdx;
+      }
+      state.scannedOffset = len;
+    }
+
+    if (state.fenceCloseIndex !== -1) {
+      const inner = rawText.slice(state.fenceContentStart, state.fenceCloseIndex).trim();
+      const fenceClosed = state.fenceCloseIndex + 3 - state.fenceOpenIndex > 12;
+      result = {
+        foundFence: true,
+        rawCode: inner,
+        fenceClosed,
+      };
+    } else {
+      const inner = rawText.slice(state.fenceContentStart).trim();
+      // Match `extractHi0UiCodeFromDeliverableText` which trims trailing whitespace/newlines first:
+      // an unclosed fence header with only trailing whitespace after `\n` does not match yet.
+      if (inner.length > 0) {
+        result = {
+          foundFence: true,
+          rawCode: inner,
+          fenceClosed: false,
+        };
+      }
+    }
+  }
+
+  // 3. Fallback: leading JSON object syntax (`{...}`) without a markdown fence.
+  if (!result) {
+    if (state.leadingNonWsChar === null) {
+      let i = state.leadingWsOffset;
+      while (i < len) {
+        const ch = rawText[i]!;
+        if (ch.charCodeAt(0) > 32 && !/\s/.test(ch)) {
+          state.leadingNonWsChar = ch;
+          break;
+        }
+        i += 1;
+      }
+      state.leadingWsOffset = i;
+    }
+
+    if (state.leadingNonWsChar === '{') {
+      const trimmed = rawText.trim();
+      result = {
+        foundFence: true,
+        rawCode: trimmed,
+        fenceClosed: trimmed.endsWith('}'),
+      };
+    } else {
+      result = EMPTY_EXTRACTED_HI0_UI;
+    }
+  }
+
+  state.lastRawText = rawText;
+  state.lastLength = len;
+  state.lastFirstCode = rawText.charCodeAt(0);
+  state.lastMidCode = len > 2 ? rawText.charCodeAt(len >> 1) : -1;
+  state.lastEndCode = rawText.charCodeAt(len - 1);
+  state.lastResult = result;
+  return result;
+}
+
+const incrementalFenceStatesByTurnKey = new Map<string, IncrementalFenceScanState>();
+
+/**
+ * Incrementally detects ` ```hi0-ui ` / ` ```hi0ui ` fences or leading `{...}` JSON deliverables
+ * for a streaming turn key in O(delta) per flush (O(L) total across a turn of length L).
+ */
+export function detectHi0UiFenceIncremental(
+  turnKey: string,
+  rawText: string,
+  metrics?: { scannedChars: number },
+): ExtractedHi0UiCode {
+  let state = incrementalFenceStatesByTurnKey.get(turnKey);
+  if (!state) {
+    if (incrementalFenceStatesByTurnKey.size >= MAX_INCREMENTAL_FENCE_TURNS) {
+      const oldestKey = incrementalFenceStatesByTurnKey.keys().next().value;
+      if (oldestKey !== undefined) {
+        incrementalFenceStatesByTurnKey.delete(oldestKey);
+      }
+    }
+    state = createIncrementalFenceScanState();
+    incrementalFenceStatesByTurnKey.set(turnKey, state);
+  }
+  return scanIncrementalFenceState(state, rawText, metrics);
+}
+
+export function extractHi0UiCodeFromDeliverableText(rawText: string): ExtractedHi0UiCode {
   const trimmed = rawText.trim();
   if (!trimmed) {
     return { foundFence: false, rawCode: '', fenceClosed: false };
@@ -790,7 +1012,7 @@ export function upsertSpatialDeliverableFromTurnText(input: {
   markdown: string;
   final: boolean;
 }): SpatialDeliverableItem | null {
-  const extracted = extractHi0UiCodeFromDeliverableText(input.markdown);
+  const extracted = detectHi0UiFenceIncremental(input.turnKey, input.markdown);
   if (!extracted.foundFence) {
     return getSpatialDeliverable();
   }
@@ -902,6 +1124,7 @@ export function dismissSpatialDeliverable(outputId?: string): void {
 
 export function resetSpatialDeliverableForTest(): void {
   clearAllPendingCompileTimers();
+  incrementalFenceStatesByTurnKey.clear();
   activeDeliverables = [];
   cachedStageSources = [];
   liveCanvasActivity = IDLE_LIVE_ACTIVITY;

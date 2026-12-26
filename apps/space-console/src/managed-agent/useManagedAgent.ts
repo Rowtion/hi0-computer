@@ -3895,6 +3895,12 @@ export function useManagedSessionSidecar(
   );
 }
 
+/**
+ * @deprecated Subscribes to the unfiltered store snapshot, causing re-renders on every 60fps
+ * streaming flush. Prefer `useManagedAgentShell`, `useManagedAgentActions`, or per-session
+ * streaming hooks (`useManagedSessionStreaming`, `useManagedSessionTools`,
+ * `useManagedSessionSidecar`, `useManagedSessionThought`).
+ */
 export function useManagedAgent(enabled = true) {
   const snap = useSyncExternalStore(subscribe, getManagedAgentSnapshot, getManagedAgentSnapshot);
 
