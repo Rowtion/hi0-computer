@@ -24,6 +24,10 @@ const TRANSIENT_NETWORK_ERROR_CODES = new Set<string>([
 ]);
 
 const RESILIENT_FETCH_BRAND = Symbol.for('hi0.managedAgent.resilientFetch');
+const IDLE_WATCHDOG_STREAM_BRAND = Symbol.for('hi0.managedAgent.idleWatchdogStream');
+const REQUEST_STREAM_IDLE_TIMEOUT_OVERRIDE = Symbol.for(
+  'hi0.managedAgent.requestStreamIdleTimeoutMs',
+);
 
 export type LlmFetchTimeoutKind = 'header' | 'stream_idle';
 
@@ -114,9 +118,45 @@ export interface ResilientFetchOptions {
 }
 
 type BrandedFxFetch = FxFetch & { [RESILIENT_FETCH_BRAND]?: true };
+type BrandedIdleWatchdogStream = ReadableStream<Uint8Array> & {
+  [IDLE_WATCHDOG_STREAM_BRAND]?: number;
+};
+type InternalResilientRequestInit = RequestInit & {
+  [REQUEST_STREAM_IDLE_TIMEOUT_OVERRIDE]?: number;
+};
 
 export function isResilientFetch(fn: unknown): fn is FxFetch {
   return typeof fn === 'function' && Boolean((fn as BrandedFxFetch)[RESILIENT_FETCH_BRAND]);
+}
+
+/**
+ * Returns the configured per-chunk idle watchdog timeout (in ms) when `stream` was wrapped by
+ * `wrapStreamWithIdleWatchdog`, or `null` if the stream is not branded as watched.
+ */
+export function getStreamIdleWatchdogTimeoutMs(stream: unknown): number | null {
+  if (!stream || typeof stream !== 'object') return null;
+  const timeoutMs = (stream as BrandedIdleWatchdogStream)[IDLE_WATCHDOG_STREAM_BRAND];
+  return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : null;
+}
+
+/**
+ * Returns `true` when `stream` was returned by `wrapStreamWithIdleWatchdog`.
+ */
+export function isStreamWatchedWithIdleWatchdog(stream: unknown): boolean {
+  return getStreamIdleWatchdogTimeoutMs(stream) !== null;
+}
+
+/**
+ * Attaches an internal per-request `streamIdleTimeoutMs` override consumed by
+ * `createResilientFetch` and stripped before forwarding to the underlying transport.
+ */
+export function attachStreamIdleTimeoutOverride(
+  init: RequestInit,
+  streamIdleTimeoutMs: number,
+): RequestInit {
+  const next: InternalResilientRequestInit = { ...init };
+  next[REQUEST_STREAM_IDLE_TIMEOUT_OVERRIDE] = Math.max(0, streamIdleTimeoutMs);
+  return next;
 }
 
 /**
@@ -418,7 +458,7 @@ export function wrapStreamWithIdleWatchdog(
     options.onComplete?.();
   };
 
-  return new ReadableStream<Uint8Array>({
+  const watched: BrandedIdleWatchdogStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await readWithIdleTimeout(reader, options.idleTimeoutMs, {
@@ -443,6 +483,8 @@ export function wrapStreamWithIdleWatchdog(
       await reader.cancel(reason).catch(() => {});
     },
   });
+  watched[IDLE_WATCHDOG_STREAM_BRAND] = options.idleTimeoutMs;
+  return watched;
 }
 
 /**
@@ -493,13 +535,27 @@ export function createResilientFetch(
     input: string,
     init: RequestInit = {},
   ): Promise<Response> => {
-    const callerSignal = init?.signal ?? undefined;
+    const internalInit = init as InternalResilientRequestInit;
+    const overrideStreamIdleTimeoutMs = internalInit[REQUEST_STREAM_IDLE_TIMEOUT_OVERRIDE];
+    const effectiveStreamIdleTimeoutMs =
+      overrideStreamIdleTimeoutMs !== undefined
+        ? Math.max(0, overrideStreamIdleTimeoutMs)
+        : streamIdleTimeoutMs;
+    const forwardedInit: RequestInit =
+      overrideStreamIdleTimeoutMs !== undefined ? { ...init } : init;
+    if (overrideStreamIdleTimeoutMs !== undefined) {
+      delete (forwardedInit as InternalResilientRequestInit)[
+        REQUEST_STREAM_IDLE_TIMEOUT_OVERRIDE
+      ];
+    }
+
+    const callerSignal = forwardedInit?.signal ?? undefined;
     if (callerSignal?.aborted) {
       throw callerSignal.reason ?? createAbortError();
     }
 
     const safeUrl = sanitizeUrlForLog(extractUrlString(input));
-    const maxRetries = isReplayableBody(init?.body) ? configuredMaxRetries : 0;
+    const maxRetries = isReplayableBody(forwardedInit?.body) ? configuredMaxRetries : 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       if (callerSignal?.aborted) {
@@ -571,7 +627,7 @@ export function createResilientFetch(
 
         const fetchPromise = Promise.resolve().then(() =>
           underlying(input, {
-            ...init,
+            ...forwardedInit,
             signal: attemptController.signal,
           }),
         );
@@ -662,18 +718,18 @@ export function createResilientFetch(
       // per-chunk idle watchdog and keep caller abort forwarding active until stream ends.
       if (
         res.body &&
-        streamIdleTimeoutMs > 0 &&
-        Number.isFinite(streamIdleTimeoutMs)
+        effectiveStreamIdleTimeoutMs > 0 &&
+        Number.isFinite(effectiveStreamIdleTimeoutMs)
       ) {
         const watchedBody = wrapStreamWithIdleWatchdog(res.body, {
-          idleTimeoutMs: streamIdleTimeoutMs,
+          idleTimeoutMs: effectiveStreamIdleTimeoutMs,
           signal: callerSignal,
           label: safeUrl,
           onTimeout: () => {
             emitDiagnostic({
               type: 'stream_idle_timeout',
               url: safeUrl,
-              timeoutMs: streamIdleTimeoutMs,
+              timeoutMs: effectiveStreamIdleTimeoutMs,
             });
           },
           onComplete: detachCallerAbort,
