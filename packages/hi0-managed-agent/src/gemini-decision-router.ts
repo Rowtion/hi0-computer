@@ -485,14 +485,6 @@ export class GeminiDecisionRouter {
     }
   }
 
-  clearSession(sessionId: string): void {
-    this.sessionLedgers.delete(sessionId.trim());
-  }
-
-  getSessionLastModel(sessionId: string): GoogleRoutedWorkerModel | undefined {
-    return this.sessionLedgers.get(sessionId.trim())?.lastModel;
-  }
-
   private pruneAndCountCarbonUsage(bucket: string, now: number): number[] {
     const existing = this.carbonTurnTimestamps.get(bucket);
     if (!existing || existing.length === 0) {

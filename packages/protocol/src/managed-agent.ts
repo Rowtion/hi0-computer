@@ -410,8 +410,6 @@ export type ManagedSessionEvent =
       deletedScheduleId?: string;
     });
 
-export type ManagedSessionEventType = ManagedSessionEvent['type'];
-
 export type ManagedSessionEventInput = ManagedSessionEvent extends infer E
   ? E extends ManagedSessionEvent
     ? Omit<E, 'seq' | 'timestamp'> & { timestamp?: number }
@@ -427,26 +425,6 @@ export interface ManagedAgentStatusResponse {
   recentSessions: ManagedSessionSummary[];
 }
 
-export interface ManagedImageInput {
-  mediaType: string;
-  data: string;
-}
-
-export interface ManagedPromptRequest {
-  text: string;
-  mode?: ManagedInputMode;
-  images?: ManagedImageInput[];
-  autoRouteAsk?: boolean;
-}
-
-export interface ManagedAskRequest {
-  text?: string;
-  question?: string;
-  images?: ManagedImageInput[];
-  stream?: boolean;
-  includeStageFrame?: boolean;
-}
-
 export interface ManagedAskResponse {
   ok: true;
   accepted: true;
@@ -457,20 +435,6 @@ export interface ManagedAskResponse {
   durationMs: number;
   activeTurnId?: string;
   session: ManagedSessionSummary;
-}
-
-export interface ManagedSessionRenameRequest {
-  title: string;
-}
-
-export interface ManagedSteerRequest {
-  text: string;
-}
-
-export interface ManagedQuestionAnswerRequest {
-  requestId: string;
-  action?: 'answered' | 'declined';
-  answers?: ManagedQuestionAnswers;
 }
 
 export interface ManagedProviderConfigUpdate {

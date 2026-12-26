@@ -485,10 +485,6 @@ export class ManagedFxDriver {
     });
   }
 
-  getDecisionRouter(): GeminiDecisionRouter {
-    return this.decisionRouter;
-  }
-
   private resolveActiveGoogleWireModel(fallbackModel: string): string {
     const fromContext = this.googleWireModelStorage.getStore();
     if (fromContext) {
@@ -512,10 +508,6 @@ export class ManagedFxDriver {
     return resolveEffectiveGoogleFallbackModel(rawConfigured, GOOGLE_ROUTED_FAST_MODEL);
   }
 
-  getEffortPolicy(): AdaptiveEffortPolicy {
-    return this.effortPolicy;
-  }
-
   subscribe(listener: (event: ManagedDriverEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -525,10 +517,6 @@ export class ManagedFxDriver {
 
   isSessionRunning(sessionId: string): boolean {
     return this.activeRuns.has(sessionId);
-  }
-
-  getActiveTurnId(sessionId: string): string | null {
-    return this.activeTurnIds.get(sessionId) ?? this.activeRuns.get(sessionId)?.turnId ?? null;
   }
 
   async getActiveTurnTelemetry(sessionId: string): Promise<ManagedActiveTurnTelemetry | null> {
