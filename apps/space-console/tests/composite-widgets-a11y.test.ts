@@ -360,10 +360,10 @@ test('useRovingList and Combobox primitives are exported from src/ui and backed 
   const { useRovingList, Combobox } = await import('../src/ui');
   assert.equal(typeof useRovingList, 'function');
   assert.equal(typeof Combobox.Root, 'function');
-  assert.equal(typeof Combobox.Trigger, 'object');
-  assert.equal(typeof Combobox.Input, 'object');
-  assert.equal(typeof Combobox.List, 'object');
-  assert.equal(typeof Combobox.Option, 'object');
+  assert.equal(typeof Combobox.Trigger, 'function');
+  assert.equal(typeof Combobox.Input, 'function');
+  assert.equal(typeof Combobox.List, 'function');
+  assert.equal(typeof Combobox.Option, 'function');
 });
 
 test('OutputsGalleryView uses Arc Tabs and wraps selectable cards in role="listitem" with ToggleButton', async () => {

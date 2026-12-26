@@ -190,7 +190,7 @@ function createFakeDom() {
 
 test('InertLayer exports from src/ui and reflects inert and aria-hidden attributes accurately in SSR', async () => {
   const ui = await import('../src/ui');
-  assert.equal(typeof ui.InertLayer, 'object');
+  assert.equal(typeof ui.InertLayer, 'function');
   assert.equal(typeof ui.useInertSubtree, 'function');
 
   const activeHtml = renderToStaticMarkup(

@@ -1,5 +1,5 @@
 import './live-voice-overlays.css';
-import { useEffect, useRef, type MutableRefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { LiveSubtitleOverlay, type LiveSubtitleOverlayProps } from './LiveSubtitleOverlay';
 import {
   LiveVoiceAmbientOverlay,
@@ -59,7 +59,7 @@ export interface LiveVoiceRuntimeBridgeProps {
   sessionId: string | null;
   configured: boolean;
   onOpenAgentSettings?: () => void;
-  controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
+  controllerRef: RefObject<LiveVoiceRuntimeController | null>;
   onStateChange: (next: LiveVoiceRuntimeState) => void;
   onReady: (controller: LiveVoiceRuntimeController) => void;
   visible: boolean;

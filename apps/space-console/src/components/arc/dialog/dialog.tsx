@@ -17,7 +17,7 @@ export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...p
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = openProp ?? uncontrolled;
   const setOpen = useCallback((next: boolean) => { if (openProp === undefined) setUncontrolled(next); onOpenChange?.(next); }, [openProp, onOpenChange]);
-  return <OpenContext.Provider value={open}><DialogPrimitive.Root {...props} open={open} onOpenChange={setOpen}/></OpenContext.Provider>;
+  return <OpenContext value={open}><DialogPrimitive.Root {...props} open={open} onOpenChange={setOpen}/></OpenContext>;
 }
 
 export type DialogLayout = "modal" | "sheet" | "fullscreen";
