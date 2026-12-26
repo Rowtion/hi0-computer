@@ -2416,13 +2416,24 @@ Exec={plain_bin} --foo %U
         self.assertIn("timeout", obs_timeout["truncatedReasons"])
         self.assertLess(len(obs_timeout["nodes"]), 15)
 
-        # Lock held by a hung D-Bus thread fails cleanly with TimeoutError instead of deadlocking forever
+        # State lock held past deadline fails cleanly with TimeoutError instead of deadlocking forever
         bridge._lock.acquire()
         try:
             with self.assertRaises(TimeoutError):
                 bridge.list_apps(timeout_sec=0.06)
         finally:
             bridge._lock.release()
+
+        # Per-app lock held past deadline fails cleanly with TimeoutError without blocking state lock
+        hung_app_lock = bridge._get_app_lock("name:hung-app")
+        hung_app_lock.acquire()
+        try:
+            self.assertTrue(bridge._lock.acquire(blocking=False))
+            bridge._lock.release()
+            with self.assertRaises(TimeoutError):
+                bridge.observe(app_filter="hung-app", timeout_sec=0.06)
+        finally:
+            hung_app_lock.release()
 
     def test_inspect_environment_parallel_cli_probes_order_fault_isolation_and_cache(
         self,
@@ -4860,9 +4871,12 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             bridge.act([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "click", timeout_sec=0.09)
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.35)
-        # _lock must be released immediately on TimeoutError
+        # Both state _lock and per-app lock must be released immediately on TimeoutError
         self.assertTrue(bridge._lock.acquire(blocking=False))
         bridge._lock.release()
+        for app_lock in bridge._app_locks.values():
+            self.assertTrue(app_lock.acquire(blocking=False))
+            app_lock.release()
 
         # 2. Slow set_text child probe loop aborts once deadline elapses
         slow_children = [
@@ -4893,8 +4907,11 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
         self.assertLess(parent_entry.child_lookups, 6)
         self.assertTrue(bridge2._lock.acquire(blocking=False))
         bridge2._lock.release()
+        for app_lock in bridge2._app_locks.values():
+            self.assertTrue(app_lock.acquire(blocking=False))
+            app_lock.release()
 
-        # 3. Lock wait time is subtracted from act() execution budget
+        # 3. Per-app lock wait time is subtracted from act() execution budget
         bridge3 = guest_launcher.AtspiBridge()
         fast_btn = FakeAcc("push button", "Fast", actions=["click"])
         bridge3._atspi = make_atspi(
@@ -4910,11 +4927,12 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
                 ],
             )
         )
-        bridge3._lock.acquire()
+        app_lock3 = bridge3._get_app_lock("idx:0")
+        app_lock3.acquire()
 
         def _release_soon() -> None:
             time.sleep(0.08)
-            bridge3._lock.release()
+            app_lock3.release()
 
         holder = threading.Thread(target=_release_soon, daemon=True)
         holder.start()
@@ -4925,6 +4943,8 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             holder.join(timeout=2.0)
         self.assertTrue(bridge3._lock.acquire(blocking=False))
         bridge3._lock.release()
+        self.assertTrue(app_lock3.acquire(blocking=False))
+        app_lock3.release()
 
     def test_atspi_per_app_cooldown_isolates_hung_app_from_healthy_apps(self) -> None:
         """A hung app placed in cooldown is skipped so healthy apps complete quickly."""
@@ -5023,6 +5043,330 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
         apps_after = bridge.list_apps(timeout_sec=1.0)
         self.assertIn("hung-app", [a["name"] for a in apps_after])
         self.assertGreater(hung_window_probes, probes_before_cooldown)
+
+    def test_atspi_cross_app_concurrency_no_head_of_line_blocking(self) -> None:
+        """Slow observe() or list_apps() on App A does not block concurrent observe()/act()/list_apps() on App B."""
+        import time
+
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        app_a_entered = threading.Event()
+        release_app_a = threading.Event()
+        invoked_b: list[str] = []
+
+        def _stall_app_a(_node: Any) -> None:
+            app_a_entered.set()
+            release_app_a.wait(timeout=3.0)
+
+        slow_btn_a = FakeAcc(
+            "push button",
+            "Slow Button A",
+            bounds=(10, 10, 80, 24),
+            actions=["click"],
+            on_text_read=_stall_app_a,
+        )
+        app_a = FakeAcc(
+            "application",
+            "slow-app",
+            pid=111,
+            children=[
+                FakeAcc(
+                    "frame",
+                    "Slow Window A",
+                    bounds=(0, 0, 500, 400),
+                    children=[slow_btn_a],
+                )
+            ],
+        )
+
+        healthy_btn_b = FakeAcc(
+            "push button",
+            "Healthy Button B",
+            bounds=(20, 20, 100, 30),
+            actions=["click"],
+        )
+        app_b = FakeAcc(
+            "application",
+            "healthy-app",
+            pid=222,
+            children=[
+                FakeAcc(
+                    "frame",
+                    "Healthy Window B",
+                    bounds=(0, 0, 500, 400),
+                    children=[healthy_btn_b],
+                )
+            ],
+        )
+
+        desktop = FakeAcc("desktop frame", "main", children=[app_a, app_b])
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = make_atspi(desktop, invoked=invoked_b)
+
+        # Warm index->name mapping for both apps
+        warm_apps = bridge.list_apps(timeout_sec=1.0)
+        self.assertEqual([a["name"] for a in warm_apps], ["slow-app", "healthy-app"])
+
+        obs_a_result: dict[str, Any] = {}
+        obs_a_errors: list[Exception] = []
+
+        def _run_slow_observe_a() -> None:
+            try:
+                obs_a_result.update(
+                    bridge.observe(app_filter="slow-app", timeout_sec=3.0)
+                )
+            except (RuntimeError, TimeoutError, ValueError, OSError) as err:
+                obs_a_errors.append(err)
+
+        worker_a = threading.Thread(target=_run_slow_observe_a, daemon=True)
+        worker_a.start()
+        self.assertTrue(
+            app_a_entered.wait(timeout=1.0),
+            "Slow observe() on App A should enter D-Bus walk",
+        )
+
+        try:
+            # State lock must NOT be held during App A's D-Bus traversal
+            self.assertTrue(bridge._lock.acquire(blocking=False))
+            bridge._lock.release()
+
+            # Concurrent observe() on App B completes immediately without waiting for App A
+            t0 = time.monotonic()
+            obs_b = bridge.observe(app_filter="healthy-app", timeout_sec=0.5)
+            self.assertLess(time.monotonic() - t0, 0.35)
+            self.assertEqual(obs_b["appName"], "healthy-app")
+            self.assertIn("Healthy Button B", [n["name"] for n in obs_b["nodes"]])
+
+            # Concurrent act() on App B completes immediately without waiting for App A
+            t1 = time.monotonic()
+            act_b = bridge.act([1, 0, 0], "click", timeout_sec=0.5)
+            self.assertLess(time.monotonic() - t1, 0.35)
+            self.assertTrue(act_b["ok"])
+            self.assertEqual(invoked_b, ["click"])
+
+            # Concurrent list_apps() completes immediately without waiting for App A's observe()
+            t2 = time.monotonic()
+            listed = bridge.list_apps(timeout_sec=0.5)
+            self.assertLess(time.monotonic() - t2, 0.35)
+            self.assertEqual([a["name"] for a in listed], ["slow-app", "healthy-app"])
+        finally:
+            release_app_a.set()
+            worker_a.join(timeout=3.0)
+
+        self.assertEqual(obs_a_errors, [])
+        self.assertEqual(obs_a_result.get("appName"), "slow-app")
+        self.assertTrue(bridge._lock.acquire(blocking=False))
+        bridge._lock.release()
+        for app_lock in bridge._app_locks.values():
+            self.assertTrue(app_lock.acquire(blocking=False))
+            app_lock.release()
+
+    def test_atspi_same_app_act_serializes_and_obeys_monotonic_budget(self) -> None:
+        """Concurrent act() calls targeting the same app serialize cleanly and enforce monotonic timeout_sec."""
+        import time
+
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        active_count = 0
+        max_active = 0
+        active_guard = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        events: list[str] = []
+
+        def _on_first_action() -> None:
+            nonlocal active_count, max_active
+            with active_guard:
+                active_count += 1
+                max_active = max(max_active, active_count)
+                events.append("first_start")
+            first_entered.set()
+            try:
+                release_first.wait(timeout=2.0)
+            finally:
+                with active_guard:
+                    events.append("first_end")
+                    active_count -= 1
+
+        def _on_second_action() -> None:
+            nonlocal active_count, max_active
+            with active_guard:
+                active_count += 1
+                max_active = max(max_active, active_count)
+                events.append("second_start")
+            try:
+                time.sleep(0.01)
+            finally:
+                with active_guard:
+                    events.append("second_end")
+                    active_count -= 1
+
+        btn0 = FakeAcc(
+            "push button",
+            "Btn0",
+            bounds=(10, 10, 80, 24),
+            actions=["click_first"],
+        )
+        btn1 = FakeAcc(
+            "push button",
+            "Btn1",
+            bounds=(10, 40, 80, 24),
+            actions=["click_second"],
+        )
+        app = FakeAcc(
+            "application",
+            "same-app",
+            pid=333,
+            children=[FakeAcc("frame", "Main", children=[btn0, btn1])],
+        )
+        desktop = FakeAcc("desktop frame", "main", children=[app])
+        atspi_stub = make_atspi(desktop)
+        orig_do_action = atspi_stub.Action.do_action
+
+        def _tracked_do_action(ai: Any, i: int) -> bool:
+            if ai[i] == "click_first":
+                _on_first_action()
+            elif ai[i] == "click_second":
+                _on_second_action()
+            return orig_do_action(ai, i)
+
+        atspi_stub.Action.do_action = staticmethod(_tracked_do_action)
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = atspi_stub
+
+        # 1. Second act() on same app waits for first act() and never overlaps
+        res1: dict[str, Any] = {}
+        res2: dict[str, Any] = {}
+
+        t_first = threading.Thread(
+            target=lambda: res1.update(bridge.act([0, 0, 0], "click", timeout_sec=1.0)),
+            daemon=True,
+        )
+        t_first.start()
+        self.assertTrue(first_entered.wait(timeout=1.0))
+
+        t_second = threading.Thread(
+            target=lambda: res2.update(bridge.act([0, 0, 1], "click", timeout_sec=1.0)),
+            daemon=True,
+        )
+        t_second.start()
+        time.sleep(0.04)
+        self.assertEqual(events, ["first_start"])
+        release_first.set()
+        t_first.join(timeout=2.0)
+        t_second.join(timeout=2.0)
+
+        self.assertTrue(res1.get("ok"))
+        self.assertTrue(res2.get("ok"))
+        self.assertEqual(max_active, 1)
+        self.assertEqual(
+            events, ["first_start", "first_end", "second_start", "second_end"]
+        )
+
+        # 2. Second act() with short timeout_sec aborts with TimeoutError within budget while first holds app lock
+        first_entered.clear()
+        release_first.clear()
+        t_blocker = threading.Thread(
+            target=lambda: bridge.act([0, 0, 0], "click", timeout_sec=1.0),
+            daemon=True,
+        )
+        t_blocker.start()
+        self.assertTrue(first_entered.wait(timeout=1.0))
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                bridge.act([0, 0, 1], "click", timeout_sec=0.07)
+            self.assertLess(time.monotonic() - t0, 0.25)
+        finally:
+            release_first.set()
+            t_blocker.join(timeout=2.0)
+
+        self.assertTrue(bridge._lock.acquire(blocking=False))
+        bridge._lock.release()
+        for app_lock in bridge._app_locks.values():
+            self.assertTrue(app_lock.acquire(blocking=False))
+            app_lock.release()
+
+    def test_atspi_reconcile_evicts_unused_app_locks_and_disables_client_cache(
+        self,
+    ) -> None:
+        """_reconcile_desktop_app_count evicts unused per-app locks while preserving held locks, and client cache is disabled."""
+        FakeAcc: Any
+        FakeAcc, make_atspi = self._make_atspi_stubs()
+
+        cache_masks_set: list[tuple[str, Any]] = []
+
+        class CacheAwareAcc(FakeAcc):
+            def set_cache_mask(self, mask: Any) -> None:
+                cache_masks_set.append((self._name, mask))
+
+        app_a = CacheAwareAcc(
+            "application",
+            "app-a",
+            children=[
+                FakeAcc(
+                    "frame",
+                    "Win A",
+                    children=[
+                        FakeAcc(
+                            "push button",
+                            "A",
+                            bounds=(10, 10, 50, 20),
+                            actions=["click"],
+                        )
+                    ],
+                )
+            ],
+        )
+        app_b = CacheAwareAcc(
+            "application",
+            "app-b",
+            children=[
+                FakeAcc(
+                    "frame",
+                    "Win B",
+                    children=[
+                        FakeAcc(
+                            "push button",
+                            "B",
+                            bounds=(10, 10, 50, 20),
+                            actions=["click"],
+                        )
+                    ],
+                )
+            ],
+        )
+        desktop_two = CacheAwareAcc("desktop frame", "main", children=[app_a, app_b])
+        atspi_stub = make_atspi(desktop_two)
+
+        class _CacheEnum:
+            NONE = 0
+
+        atspi_stub.Cache = _CacheEnum
+
+        bridge = guest_launcher.AtspiBridge()
+        bridge._atspi = atspi_stub
+
+        bridge.observe(app_filter="app-a", timeout_sec=1.0)
+        bridge.observe(app_filter="app-b", timeout_sec=1.0)
+        self.assertIn("name:app-a", bridge._app_locks)
+        self.assertIn("name:app-b", bridge._app_locks)
+        self.assertIn(("main", 0), cache_masks_set)
+        self.assertIn(("app-a", 0), cache_masks_set)
+        self.assertIn(("app-b", 0), cache_masks_set)
+
+        # Hold app-b lock while desktop app count changes (2 -> 1); unused app-a lock is evicted, held app-b lock is kept
+        held_b = bridge._app_locks["name:app-b"]
+        held_b.acquire()
+        try:
+            with bridge._lock:
+                bridge._reconcile_desktop_app_count(1)
+            self.assertNotIn("name:app-a", bridge._app_locks)
+            self.assertIn("name:app-b", bridge._app_locks)
+        finally:
+            held_b.release()
 
     def test_binary_availability_ttl_cache_and_invalidation(self) -> None:
         now = [100.0]
