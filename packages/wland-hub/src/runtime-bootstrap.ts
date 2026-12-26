@@ -158,8 +158,10 @@ export interface RuntimeBootstrapDriver {
   readonly runtime?: VmRuntimeKind;
   readonly guestArch?: GuestArch;
   readonly imageFormat?: RuntimeImageFormat;
-  /** Optional runtime check for whether direct VHDX in-place import is supported (false on legacy Win10 WSL kernels). */
+  /** Optional runtime check for whether direct VHDX in-place import is supported (false on legacy Win10 WSL kernels or WSL < 0.67.6). */
   supportsVhdxImport?(): boolean;
+  /** Optional hook to disable VHDX import for the remainder of the session after an import failure. */
+  disableVhdxImportForSession?(): void;
   /** When true, `loadImageArchive` accepts `.tar.gz` and `.vhdx.gz` directly without pre-extracting in cacheDir. */
   readonly supportsGzipArchive?: boolean;
   /** When true, `loadImageArchive` accepts `.tar.zst` directly without pre-extracting to `.tar`. */
@@ -707,6 +709,7 @@ export class RuntimeBootstrapManager {
   private activeAbortController: AbortController | null = null;
   private runGeneration = 0;
   private vmReconfiguring = false;
+  private vhdxDisabledForSession = false;
   private backgroundUpdateAbortController: AbortController | null = null;
   private backgroundUpdatePromise: Promise<void> | null = null;
   private backgroundUpdateGeneration = 0;
@@ -1275,13 +1278,18 @@ export class RuntimeBootstrapManager {
       }
       const hasCli = diag.available;
       if (isStale()) return this.getSnapshot();
-      const syncedFormat: RuntimeImageFormat =
+      const rawSyncedFormat: RuntimeImageFormat =
         this.driver.imageFormat ??
         (this.state.runtimeEngine === 'wsl2'
           ? this.driver.supportsVhdxImport?.() === false
             ? 'wsl-rootfs'
             : this.state.runtimeImageFormat
           : this.state.runtimeImageFormat);
+      const syncedFormat: RuntimeImageFormat =
+        rawSyncedFormat === 'wsl-vhdx' &&
+        (this.vhdxDisabledForSession || this.driver.supportsVhdxImport?.() === false)
+          ? 'wsl-rootfs'
+          : rawSyncedFormat;
       this.patch({
         containerCliInstalled: hasCli,
         needsReboot: Boolean(diag.needsReboot),
@@ -1634,25 +1642,33 @@ export class RuntimeBootstrapManager {
         }
       }
     } else if (needsImageImport) {
-      this.patch({ sourceKind: 'remote' });
-      // 4. Resolve manifest & download runtime archive with HTTP Range resume
-      let manifest: RuntimeImageManifest;
-      try {
-        manifest = await this.resolveManifest(opts, signal);
-      } catch (err) {
-        if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
-          errorCode: 'MANIFEST_FETCH_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
-      }
-      if (isStale()) return this.getSnapshot();
+      let attemptedVhdxRootfsFallback = false;
+      let preResolvedManifest: RuntimeImageManifest | null = null;
+      for (;;) {
+        this.patch({ sourceKind: 'remote' });
+        // 4. Resolve manifest & download runtime archive with HTTP Range resume
+        let manifest: RuntimeImageManifest;
+        if (preResolvedManifest) {
+          manifest = preResolvedManifest;
+          preResolvedManifest = null;
+        } else {
+          try {
+            manifest = await this.resolveManifest(opts, signal);
+          } catch (err) {
+            if (isStale()) return this.getSnapshot();
+            this.patch({
+              phase: 'error',
+              ready: false,
+              error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
+              errorCode: 'MANIFEST_FETCH_FAILED',
+              canRetry: true,
+              speedBps: 0,
+              etaSec: null,
+            });
+            return this.getSnapshot();
+          }
+          if (isStale()) return this.getSnapshot();
+        }
 
       const mirrors = (manifest.mirrors ?? [])
         .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
@@ -1906,6 +1922,7 @@ export class RuntimeBootstrapManager {
       let importInputPath = partPath;
       let createdDecompressedFile = false;
       let importSucceeded = false;
+      let shouldRetryWithRootfs = false;
       try {
         if (
           (compression === 'gzip' && !supportsGzipArchive) ||
@@ -1930,16 +1947,57 @@ export class RuntimeBootstrapManager {
         });
       } catch (err) {
         if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
-          errorCode: 'IMPORT_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
+        if (
+          !attemptedVhdxRootfsFallback &&
+          !signal.aborted &&
+          this.state.runtimeEngine === 'wsl2' &&
+          isVhdx &&
+          !this.directTarballUrl
+        ) {
+          try {
+            rmSync(partPath, { force: true });
+            rmSync(chunksMetaPath, { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+          this.vhdxDisabledForSession = true;
+          this.driver.disableVhdxImportForSession?.();
+          let fallbackManifest: RuntimeImageManifest | null = null;
+          try {
+            fallbackManifest = await this.resolveManifest(opts, signal, 15_000, {
+              strictFormat: 'wsl-rootfs',
+            });
+          } catch {
+            fallbackManifest = null;
+          }
+          if (isStale()) return this.getSnapshot();
+          if (fallbackManifest) {
+            attemptedVhdxRootfsFallback = true;
+            preResolvedManifest = fallbackManifest;
+            shouldRetryWithRootfs = true;
+            this.patch({
+              runtimeImageFormat: 'wsl-rootfs',
+              sourceUrl: null,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 0,
+              speedBps: 0,
+              etaSec: null,
+            });
+          }
+        }
+        if (!shouldRetryWithRootfs) {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+            errorCode: 'IMPORT_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
       } finally {
         if (createdDecompressedFile) {
           try {
@@ -1956,6 +2014,11 @@ export class RuntimeBootstrapManager {
             // Ignore
           }
         }
+      }
+      if (shouldRetryWithRootfs) {
+        continue;
+      }
+      break;
       }
     }
 
@@ -2052,11 +2115,13 @@ export class RuntimeBootstrapManager {
     opts: RuntimeBootstrapStartOptions,
     signal: AbortSignal,
     timeoutMs = 15_000,
+    options?: { strictFormat?: RuntimeImageFormat },
   ): Promise<RuntimeImageManifest> {
     const targetArch = this.state.guestArch;
-    const rawTargetFormat = this.state.runtimeImageFormat;
+    const rawTargetFormat = options?.strictFormat ?? this.state.runtimeImageFormat;
     const targetFormat: RuntimeImageFormat =
-      rawTargetFormat === 'wsl-vhdx' && this.driver.supportsVhdxImport?.() === false
+      rawTargetFormat === 'wsl-vhdx' &&
+      (this.vhdxDisabledForSession || this.driver.supportsVhdxImport?.() === false)
         ? 'wsl-rootfs'
         : rawTargetFormat;
     if (this.directTarballUrl) {
@@ -2089,19 +2154,24 @@ export class RuntimeBootstrapManager {
       throw new Error(`HTTP ${res.status} (${manifestUrl})`);
     }
     const parsed = (await res.json()) as Partial<RuntimeImageManifest>;
-    let chosen: Partial<RuntimeImageManifest> = parsed;
+    let chosen: Partial<RuntimeImageManifest> | undefined = parsed;
     if (parsed?.platforms && typeof parsed.platforms === 'object') {
       const candidates: string[] = [];
       for (const fmt of getPreferredFormats(targetFormat)) {
         candidates.push(`linux/${targetArch}:${fmt}`, `${targetArch}:${fmt}`);
       }
       candidates.push(`linux/${targetArch}`, targetArch);
+      let matchedPlatform = false;
       for (const key of candidates) {
         const entry = parsed.platforms[key];
         if (entry && typeof entry.url === 'string' && entry.url.trim().length > 0) {
           chosen = { ...parsed, ...entry };
+          matchedPlatform = true;
           break;
         }
+      }
+      if (options?.strictFormat && !matchedPlatform) {
+        chosen = undefined;
       }
     }
     if (!chosen || typeof chosen.url !== 'string' || chosen.url.trim().length === 0) {
@@ -2125,6 +2195,9 @@ export class RuntimeBootstrapManager {
             /\.(?:tar(?:\.(?:gz|zst))?|tgz|tzst)($|\?)/i.test(resolvedPrimaryUrl)
           ? 'wsl-rootfs'
           : targetFormat;
+    if (options?.strictFormat && resolvedFormat !== options.strictFormat) {
+      throw new Error(`清单中缺少 ${targetArch} (${options.strictFormat}) 对应镜像条目`);
+    }
     return {
       image: chosen.image || this.driver.image,
       arch: chosen.arch || targetArch,

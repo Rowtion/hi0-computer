@@ -241,6 +241,75 @@ function parseWslDistroList(raw: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+/** Minimum WSL2 release that supports `wsl.exe --import-in-place` for VHDX images. */
+const MIN_WSL_VHDX_VERSION: readonly [number, number, number] = [0, 67, 6];
+
+const WSL_VERSION_LABEL_RE = /(?:^|[^A-Za-z0-9_])WSL(?![A-Za-z0-9_])/i;
+const WSL_COLON_VERSION_RE = /[:：]\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\b|$)/i;
+const WSL_STRICT_LINE_VERSION_RE = /[:：]\s*v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?\s*$/i;
+const NON_WSL_VERSION_COMPONENT_RE = /\b(?:WSLg|Kernel|MSRDC|Direct3D|DXCore|Windows)\b/i;
+const WSL_VERSION_ERROR_LINE_RE =
+  /\b(?:error|invalid|unknown|usage|failed|unrecognized|not recognized)\b|0x[0-9a-f]+/i;
+
+interface WslVersionTuple {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+function parseWslVersionOutput(raw: string): WslVersionTuple | null {
+  const lines = raw
+    .replace(/[\uFEFF\0]/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) return null;
+
+  // Pass 1: match any line carrying the standalone "WSL" token (not "WSLg") across Windows locales
+  // (e.g. "WSL version: 2.3.26.0", "WSL 版本： 0.67.6.0", "WSL-Version: 0.67.6.0", "Version WSL : 2.1.5.0").
+  for (const line of lines) {
+    if (!WSL_VERSION_LABEL_RE.test(line)) continue;
+    const match = line.match(WSL_COLON_VERSION_RE);
+    if (!match) continue;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const patch = match[3] !== undefined ? Number(match[3]) : 0;
+    if (Number.isInteger(major) && Number.isInteger(minor) && Number.isInteger(patch)) {
+      return { major, minor, patch };
+    }
+  }
+
+  // Pass 2: fallback for any hypothetical locale that translates "WSL" on the first line,
+  // while rejecting other component lines (Windows/Kernel/WSLg/etc.) and error messages.
+  const firstLine = lines[0]!;
+  if (
+    !NON_WSL_VERSION_COMPONENT_RE.test(firstLine) &&
+    !WSL_VERSION_ERROR_LINE_RE.test(firstLine)
+  ) {
+    const match = firstLine.match(WSL_STRICT_LINE_VERSION_RE);
+    if (match) {
+      const major = Number(match[1]);
+      const minor = Number(match[2]);
+      const patch = Number(match[3]);
+      if (Number.isInteger(major) && Number.isInteger(minor) && Number.isInteger(patch)) {
+        return { major, minor, patch };
+      }
+    }
+  }
+
+  return null;
+}
+
+function isWslVersionAtLeast(
+  version: WslVersionTuple,
+  min: readonly [number, number, number],
+): boolean {
+  if (version.major !== min[0]) return version.major > min[0];
+  if (version.minor !== min[1]) return version.minor > min[1];
+  return version.patch >= min[2];
+}
+
 /**
  * Windows native WSL2 dedicated-distro VM driver (`wsl --import Hi0Computer ... --version 2`).
  *
@@ -746,6 +815,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private _activeDistroName: string;
   private _activeInstallDir: string;
   private legacyWin10KernelOnly = false;
+  private vhdxVersionSupported = true;
+  private vhdxDisabledForSession = false;
 
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
@@ -802,11 +873,19 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   override get imageFormat(): 'wsl-vhdx' | 'wsl-rootfs' {
-    return this.legacyWin10KernelOnly ? 'wsl-rootfs' : 'wsl-vhdx';
+    return this.supportsVhdxImport() ? 'wsl-vhdx' : 'wsl-rootfs';
   }
 
   supportsVhdxImport(): boolean {
-    return !this.legacyWin10KernelOnly;
+    return (
+      !this.legacyWin10KernelOnly &&
+      this.vhdxVersionSupported &&
+      !this.vhdxDisabledForSession
+    );
+  }
+
+  disableVhdxImportForSession(): void {
+    this.vhdxDisabledForSession = true;
   }
 
   get distroName(): string {
@@ -983,9 +1062,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (this.localMode) return { available: true };
 
     // Zero-popup pre-check on real Windows (or when a precheck mock is injected):
-    // NEVER invoke `wsl.exe --status` on Windows 11 24H2/25H2 before modern WslService
-    // is installed, because the inbox `C:\Windows\System32\wsl.exe` stub pops up an
-    // elevated Windows Terminal window asking "Press any key to install Windows Subsystem for Linux".
+    // NEVER invoke `wsl.exe --status` or `wsl.exe --version` on Windows 11 24H2/25H2 before
+    // modern WslService is installed, because the inbox `C:\Windows\System32\wsl.exe` stub pops
+    // up an elevated Windows Terminal window asking "Press any key to install Windows Subsystem
+    // for Linux".
+    let hasModernWsl = true;
     if (this.precheckWslRuntimeFn || (process.platform === 'win32' && !this.usesCustomExecWsl)) {
       const precheck = await (this.precheckWslRuntimeFn
         ? this.precheckWslRuntimeFn()
@@ -993,7 +1074,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (precheck.modernWslExePath && this.wslBin === 'wsl.exe') {
         this.resolvedRuntimeWslBin = precheck.modernWslExePath;
       }
+      hasModernWsl = precheck.hasModernWsl;
       this.legacyWin10KernelOnly = !precheck.hasModernWsl && precheck.hasLegacyWin10Kernel;
+      if (!precheck.hasModernWsl) {
+        this.vhdxVersionSupported = false;
+      }
       if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
         return {
           available: false,
@@ -1042,21 +1127,46 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       return null;
     };
 
+    const updateVhdxSupportFromVersionOutput = (output: string): void => {
+      const parsed = parseWslVersionOutput(output);
+      this.vhdxVersionSupported =
+        parsed !== null && isWslVersionAtLeast(parsed, MIN_WSL_VHDX_VERSION);
+    };
+
     try {
       const { stdout, stderr } = await this.execWslFn(['--status'], 10_000);
       const combined = `${stdout}\n${stderr}`;
       const issue = classify(combined);
       if (issue) return issue;
+      if (hasModernWsl) {
+        try {
+          const ver = await this.execWslFn(['--version'], 8_000);
+          updateVhdxSupportFromVersionOutput(`${ver.stdout}\n${ver.stderr}`);
+        } catch {
+          this.vhdxVersionSupported = false;
+        }
+      } else {
+        this.vhdxVersionSupported = false;
+      }
       return { available: true };
     } catch (err) {
       const msg = (err as Error)?.message ?? '';
       const issue = classify(msg);
       if (issue) return issue;
+      if (!hasModernWsl) {
+        this.vhdxVersionSupported = false;
+        return {
+          available: false,
+          message: msg || '未检测到 WSL2，请先启用 Windows 子系统 Linux (WSL2)。',
+        };
+      }
       // Fallback: check `--version` in case `--status` returns non-zero when no default distro exists yet
       try {
         const ver = await this.execWslFn(['--version'], 8_000);
-        const verIssue = classify(`${ver.stdout}\n${ver.stderr}`);
+        const verCombined = `${ver.stdout}\n${ver.stderr}`;
+        const verIssue = classify(verCombined);
         if (verIssue) return verIssue;
+        updateVhdxSupportFromVersionOutput(verCombined);
         return { available: true };
       } catch (verErr) {
         const verMsg = (verErr as Error)?.message || msg;
