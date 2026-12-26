@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -59,7 +59,7 @@ import {
   hardenSqliteFilePermissions,
   openManagedSqliteDb,
 } from './sqlite-world.js';
-import { redactSecrets } from './secret-redaction.js';
+import { SECRET_REDACTION_RULES_VERSION, redactSecrets } from './secret-redaction.js';
 import { deleteSessionScreenshotsDir } from './step-screenshots.js';
 import {
   buildCjkFtsQueryTerms,
@@ -97,6 +97,7 @@ const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
 const VALID_TASK_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
 const FTS5_ROWID_MIGRATION_KEY = 'fts5_rowid_seq_version';
 const FTS5_ROWID_MIGRATION_VERSION = '1';
+const SCRUB_MARKER_KEY_SETTING = 'scrub_marker_hmac_key_v1';
 
 const PRIORITY_ORDER_SQL =
   "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END";
@@ -373,6 +374,7 @@ interface MessageRow {
   usage_json: string | null;
   estimated_cost_usd: number | null;
   stop_reason: string | null;
+  scrub_version: string | null;
   created_at: number;
 }
 
@@ -383,7 +385,7 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, scrub_version, created_at`;
 
 interface EventRow {
   seq: number;
@@ -391,6 +393,7 @@ interface EventRow {
   type: string;
   payload_json: string;
   timestamp: number;
+  scrub_version: string | null;
 }
 
 function summarizePreview(text: string, maxLen = 140): string {
@@ -426,7 +429,9 @@ export class ManagedSessionStore {
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
+  private readonly scrubMarkerKey: string;
   private rawSecretsCache: string[] | null = null;
+  private currentScrubVersion: string | null = null;
   private txCounter = 0;
   private fts5Enabled = false;
   private closed = false;
@@ -467,14 +472,15 @@ export class ManagedSessionStore {
 
     this.emitter.setMaxListeners(0);
     this.initSchema();
+    this.scrubMarkerKey = this.ensureScrubMarkerKey();
     this.stmtGetSession = this.db.prepare(
       `SELECT ${SESSION_SELECT_COLUMNS}
        FROM managed_sessions
        WHERE id = ?`,
     );
     this.stmtInsertEvent = this.db.prepare(
-      `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO managed_events (session_id, type, payload_json, timestamp, scrub_version)
+       VALUES (?, ?, ?, ?, ?)`,
     );
     this.stmtListRecentMessages = this.db.prepare(
       `SELECT ${MESSAGE_SELECT_COLUMNS}
@@ -487,6 +493,7 @@ export class ManagedSessionStore {
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
     this.migrateLegacyPlaintextSecrets();
+    this.refreshScrubVersion();
 
     if (options.recoverRunningOnOpen !== false) {
       this.recoverInterruptedSessions();
@@ -578,6 +585,7 @@ export class ManagedSessionStore {
         usage_json TEXT,
         estimated_cost_usd REAL,
         stop_reason TEXT,
+        scrub_version TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -589,7 +597,8 @@ export class ManagedSessionStore {
         session_id TEXT NOT NULL,
         type TEXT NOT NULL,
         payload_json TEXT NOT NULL,
-        timestamp INTEGER NOT NULL
+        timestamp INTEGER NOT NULL,
+        scrub_version TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
@@ -725,11 +734,25 @@ export class ManagedSessionStore {
       ['query_id', 'TEXT'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
+      ['scrub_version', 'TEXT'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
+    }
+
+    const existingEventCols = new Set(
+      (
+        this.db.prepare('PRAGMA table_info(managed_events)').all() as Array<{
+          name?: string;
+        }>
+      )
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === 'string'),
+    );
+    if (!existingEventCols.has('scrub_version')) {
+      this.db.exec('ALTER TABLE managed_events ADD COLUMN scrub_version TEXT');
     }
   }
 
@@ -982,8 +1005,54 @@ export class ManagedSessionStore {
       .get(providerId) as ProviderCredentialRow | undefined;
   }
 
+  private ensureScrubMarkerKey(): string {
+    const existing = this.getSetting(SCRUB_MARKER_KEY_SETTING);
+    if (existing && existing.length >= 32) {
+      return existing;
+    }
+    const generated = randomBytes(32).toString('hex');
+    this.setSetting(SCRUB_MARKER_KEY_SETTING, generated);
+    return generated;
+  }
+
+  private computeScrubVersion(secrets: readonly string[]): string {
+    const hmac = createHmac('sha256', this.scrubMarkerKey);
+    hmac.update(SECRET_REDACTION_RULES_VERSION);
+    hmac.update('\0');
+    const canonical = [...secrets].sort();
+    for (const secret of canonical) {
+      hmac.update(`${secret.length}:`);
+      hmac.update(secret);
+      hmac.update('\0');
+    }
+    return `${SECRET_REDACTION_RULES_VERSION}:${hmac.digest('hex').slice(0, 24)}`;
+  }
+
+  private refreshScrubVersion(): string | null {
+    if (this.secretStore?.isReady?.() === false) {
+      this.currentScrubVersion = null;
+      return null;
+    }
+    const secrets = this.collectRawSecrets();
+    const marker = this.computeScrubVersion(secrets);
+    this.currentScrubVersion = marker;
+    return marker;
+  }
+
+  private getCurrentScrubVersion(): string | null {
+    if (this.secretStore?.isReady?.() === false) {
+      this.currentScrubVersion = null;
+      return null;
+    }
+    if (this.currentScrubVersion === null) {
+      return this.refreshScrubVersion();
+    }
+    return this.currentScrubVersion;
+  }
+
   private invalidateRawSecretsCache(): void {
     this.rawSecretsCache = null;
+    this.refreshScrubVersion();
   }
 
   private handlesOAuthSecret(providerId: ManagedProviderId): boolean {
@@ -1273,14 +1342,33 @@ export class ManagedSessionStore {
       return this.scrubString(value) as unknown as T;
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.scrubStructured(item)) as unknown as T;
+      let out: unknown[] | null = null;
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        const next = this.scrubStructured(item);
+        if (out !== null) {
+          out[i] = next;
+        } else if (next !== item) {
+          out = value.slice();
+          out[i] = next;
+        }
+      }
+      return (out ?? value) as unknown as T;
     }
     if (typeof value === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = this.scrubStructured(v, k);
+      const obj = value as Record<string, unknown>;
+      let out: Record<string, unknown> | null = null;
+      for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        const next = this.scrubStructured(v, k);
+        if (out !== null) {
+          out[k] = next;
+        } else if (next !== v) {
+          out = { ...obj };
+          out[k] = next;
+        }
       }
-      return out as T;
+      return (out ?? value) as T;
     }
     return value;
   }
@@ -2142,12 +2230,18 @@ export class ManagedSessionStore {
   }
 
   private hydrateMessageRow(row: MessageRow): ManagedMessage {
+    const currentScrubVersion = this.getCurrentScrubVersion();
+    const isScrubCurrent =
+      currentScrubVersion !== null && row.scrub_version === currentScrubVersion;
+
     let toolTraces: ManagedToolTrace[] | undefined;
     if (row.tool_traces_json) {
       try {
         const parsed = JSON.parse(row.tool_traces_json);
         if (Array.isArray(parsed)) {
-          toolTraces = this.scrubStructured(parsed as ManagedToolTrace[]);
+          toolTraces = isScrubCurrent
+            ? (parsed as ManagedToolTrace[])
+            : this.scrubStructured(parsed as ManagedToolTrace[]);
         }
       } catch {
         toolTraces = undefined;
@@ -2177,8 +2271,10 @@ export class ManagedSessionStore {
         row.role === 'user' || row.role === 'assistant' || row.role === 'system'
           ? row.role
           : 'assistant',
-      text: this.scrubString(row.text),
-      ...(row.thought ? { thought: this.scrubString(row.thought) } : {}),
+      text: isScrubCurrent ? row.text : this.scrubString(row.text),
+      ...(row.thought
+        ? { thought: isScrubCurrent ? row.thought : this.scrubString(row.thought) }
+        : {}),
       ...(row.mode === 'prompt' ||
       row.mode === 'steer' ||
       row.mode === 'followup' ||
@@ -2681,13 +2777,13 @@ export class ManagedSessionStore {
   }): ManagedMessage {
     const id = input.id ?? `mmsg_${randomUUID().replaceAll('-', '')}`;
     const now = input.createdAt ?? Date.now();
+    const scrubVersion = this.getCurrentScrubVersion();
     const safeText = this.scrubString(input.text);
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
     const isSidecar = input.sidecar === true || input.mode === 'ask';
     const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
-    const toolTracesJson = input.toolTraces
-      ? JSON.stringify(this.scrubStructured(input.toolTraces))
-      : null;
+    const safeToolTraces = input.toolTraces ? this.scrubStructured(input.toolTraces) : undefined;
+    const toolTracesJson = safeToolTraces ? JSON.stringify(safeToolTraces) : null;
     const normalizedUsage = normalizeTurnUsage(input.usage);
     const usageJson = normalizedUsage ? JSON.stringify(normalizedUsage) : null;
     const estimatedCostUsd =
@@ -2710,8 +2806,8 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_messages (
             id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json,
-            usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            usage_json, estimated_cost_usd, stop_reason, scrub_version, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2726,6 +2822,7 @@ export class ManagedSessionStore {
           usageJson,
           estimatedCostUsd,
           input.stopReason ?? null,
+          scrubVersion,
           now,
         );
 
@@ -2765,15 +2862,30 @@ export class ManagedSessionStore {
       }
     });
 
-    const row = this.db
-      .prepare(
-        `SELECT ${MESSAGE_SELECT_COLUMNS}
-         FROM managed_messages
-         WHERE id = ?`,
-      )
-      .get(id) as unknown as MessageRow;
-
-    return this.hydrateMessageRow(row);
+    const returnedIsSidecar = isSidecar || input.stopReason === 'sidecar';
+    return {
+      id,
+      sessionId: input.sessionId,
+      role:
+        input.role === 'user' || input.role === 'assistant' || input.role === 'system'
+          ? input.role
+          : 'assistant',
+      text: safeText,
+      ...(safeThought ? { thought: safeThought } : {}),
+      ...(input.mode === 'prompt' ||
+      input.mode === 'steer' ||
+      input.mode === 'followup' ||
+      input.mode === 'ask'
+        ? { mode: input.mode }
+        : {}),
+      ...(returnedIsSidecar ? { sidecar: true } : {}),
+      ...(queryId ? { queryId } : {}),
+      ...(Array.isArray(safeToolTraces) ? { toolTraces: safeToolTraces } : {}),
+      ...(normalizedUsage ? { usage: normalizedUsage } : {}),
+      ...(estimatedCostUsd !== null ? { estimatedCostUsd } : {}),
+      createdAt: now,
+      ...(input.stopReason ? { stopReason: input.stopReason } : {}),
+    };
   }
 
   appendMessages(
@@ -2804,28 +2916,78 @@ export class ManagedSessionStore {
 
     if (!existing) return null;
 
-    const nextText = patch.text !== undefined ? this.scrubString(patch.text) : existing.text;
+    const scrubVersion = this.getCurrentScrubVersion();
+    const existingIsCurrent =
+      scrubVersion !== null && existing.scrub_version === scrubVersion;
+
+    const nextText =
+      patch.text !== undefined
+        ? this.scrubString(patch.text)
+        : existingIsCurrent
+          ? existing.text
+          : this.scrubString(existing.text);
     const nextThought =
       patch.thought === undefined
-        ? existing.thought
+        ? existing.thought === null || existingIsCurrent
+          ? existing.thought
+          : this.scrubString(existing.thought)
         : patch.thought === null
           ? null
           : this.scrubString(patch.thought);
-    const nextToolTracesJson =
-      patch.toolTraces === undefined
-        ? existing.tool_traces_json
-        : patch.toolTraces === null
-          ? null
-          : JSON.stringify(this.scrubStructured(patch.toolTraces));
-    const nextUsageJson =
-      patch.usage === undefined
-        ? existing.usage_json
-        : patch.usage === null
-          ? null
-          : (() => {
-              const norm = normalizeTurnUsage(patch.usage);
-              return norm ? JSON.stringify(norm) : null;
-            })();
+
+    let nextToolTraces: ManagedToolTrace[] | undefined;
+    let nextToolTracesJson: string | null;
+    if (patch.toolTraces === undefined) {
+      if (existing.tool_traces_json) {
+        try {
+          const parsed = JSON.parse(existing.tool_traces_json);
+          if (Array.isArray(parsed)) {
+            if (existingIsCurrent) {
+              nextToolTraces = parsed as ManagedToolTrace[];
+              nextToolTracesJson = existing.tool_traces_json;
+            } else {
+              nextToolTraces = this.scrubStructured(parsed as ManagedToolTrace[]);
+              nextToolTracesJson = JSON.stringify(nextToolTraces);
+            }
+          } else {
+            nextToolTraces = undefined;
+            nextToolTracesJson = existing.tool_traces_json;
+          }
+        } catch {
+          nextToolTraces = undefined;
+          nextToolTracesJson = existing.tool_traces_json;
+        }
+      } else {
+        nextToolTraces = undefined;
+        nextToolTracesJson = null;
+      }
+    } else if (patch.toolTraces === null) {
+      nextToolTraces = undefined;
+      nextToolTracesJson = null;
+    } else {
+      nextToolTraces = this.scrubStructured(patch.toolTraces);
+      nextToolTracesJson = JSON.stringify(nextToolTraces);
+    }
+
+    let nextUsage: ManagedTurnUsage | undefined;
+    let nextUsageJson: string | null;
+    if (patch.usage === undefined) {
+      nextUsageJson = existing.usage_json;
+      if (existing.usage_json) {
+        try {
+          nextUsage = normalizeTurnUsage(JSON.parse(existing.usage_json) as ManagedTurnUsage);
+        } catch {
+          nextUsage = undefined;
+        }
+      }
+    } else if (patch.usage === null) {
+      nextUsage = undefined;
+      nextUsageJson = null;
+    } else {
+      nextUsage = normalizeTurnUsage(patch.usage);
+      nextUsageJson = nextUsage ? JSON.stringify(nextUsage) : null;
+    }
+
     const nextEstimatedCostUsd =
       patch.estimatedCostUsd === undefined
         ? existing.estimated_cost_usd
@@ -2842,7 +3004,7 @@ export class ManagedSessionStore {
       this.db
         .prepare(
           `UPDATE managed_messages
-           SET text = ?, thought = ?, tool_traces_json = ?, usage_json = ?, estimated_cost_usd = ?, stop_reason = ?
+           SET text = ?, thought = ?, tool_traces_json = ?, usage_json = ?, estimated_cost_usd = ?, stop_reason = ?, scrub_version = ?
            WHERE id = ?`,
         )
         .run(
@@ -2852,10 +3014,11 @@ export class ManagedSessionStore {
           nextUsageJson,
           nextEstimatedCostUsd,
           nextStopReason,
+          scrubVersion,
           messageId,
         );
 
-      if (patch.text !== undefined && !existing.is_sidecar && this.fts5Enabled) {
+      if ((patch.text !== undefined || nextText !== existing.text) && !existing.is_sidecar && this.fts5Enabled) {
         this.db.prepare('DELETE FROM managed_messages_fts WHERE rowid = ?').run(existing.seq);
         const indexed = tokenizeForCjkFts(nextText);
         if (indexed) {
@@ -2887,15 +3050,37 @@ export class ManagedSessionStore {
       }
     });
 
-    const updatedRow = this.db
-      .prepare(
-        `SELECT ${MESSAGE_SELECT_COLUMNS}
-         FROM managed_messages
-         WHERE id = ?`,
-      )
-      .get(messageId) as unknown as MessageRow;
-
-    return this.hydrateMessageRow(updatedRow);
+    const returnedEstimatedCostUsd =
+      typeof nextEstimatedCostUsd === 'number' &&
+      Number.isFinite(nextEstimatedCostUsd) &&
+      nextEstimatedCostUsd >= 0
+        ? nextEstimatedCostUsd
+        : undefined;
+    const isSidecar =
+      existing.is_sidecar === 1 || existing.mode === 'ask' || nextStopReason === 'sidecar';
+    return {
+      id: existing.id,
+      sessionId: existing.session_id,
+      role:
+        existing.role === 'user' || existing.role === 'assistant' || existing.role === 'system'
+          ? existing.role
+          : 'assistant',
+      text: nextText,
+      ...(nextThought ? { thought: nextThought } : {}),
+      ...(existing.mode === 'prompt' ||
+      existing.mode === 'steer' ||
+      existing.mode === 'followup' ||
+      existing.mode === 'ask'
+        ? { mode: existing.mode }
+        : {}),
+      ...(isSidecar ? { sidecar: true } : {}),
+      ...(existing.query_id ? { queryId: existing.query_id } : {}),
+      ...(nextToolTraces ? { toolTraces: nextToolTraces } : {}),
+      ...(nextUsage ? { usage: nextUsage } : {}),
+      ...(returnedEstimatedCostUsd !== undefined ? { estimatedCostUsd: returnedEstimatedCostUsd } : {}),
+      createdAt: existing.created_at,
+      ...(nextStopReason ? { stopReason: nextStopReason } : {}),
+    };
   }
 
   listMessages(sessionId: string): ManagedMessage[] {
@@ -2930,6 +3115,7 @@ export class ManagedSessionStore {
 
   private persistEventRow(eventInput: ManagedSessionEventInput): ManagedSessionEvent {
     const timestamp = eventInput.timestamp ?? Date.now();
+    const scrubVersion = this.getCurrentScrubVersion();
     const sanitized = this.sanitizeEventPayload(eventInput);
     const { type, sessionId, timestamp: _ts, ...restPayload } = sanitized as Record<
       string,
@@ -2941,7 +3127,7 @@ export class ManagedSessionStore {
     };
 
     const payloadJson = JSON.stringify(restPayload);
-    const res = this.stmtInsertEvent.run(sessionId, type, payloadJson, timestamp);
+    const res = this.stmtInsertEvent.run(sessionId, type, payloadJson, timestamp, scrubVersion);
     const seq = Number(res.lastInsertRowid);
     if ((sessionId === '__queue__' || sessionId === '__schedule__') && seq % 100 === 0) {
       this.db
@@ -3192,7 +3378,7 @@ export class ManagedSessionStore {
     const rows = sessionId
       ? (this.db
           .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp
+            `SELECT seq, session_id, type, payload_json, timestamp, scrub_version
              FROM managed_events
              WHERE session_id = ? AND seq > ?
              ORDER BY seq ASC
@@ -3201,7 +3387,7 @@ export class ManagedSessionStore {
           .all(sessionId, safeAfter, safeLimit) as unknown as EventRow[])
       : (this.db
           .prepare(
-            `SELECT seq, session_id, type, payload_json, timestamp
+            `SELECT seq, session_id, type, payload_json, timestamp, scrub_version
              FROM managed_events
              WHERE seq > ?
              ORDER BY seq ASC
@@ -3209,6 +3395,7 @@ export class ManagedSessionStore {
           )
           .all(safeAfter, safeLimit) as unknown as EventRow[]);
 
+    const currentScrubVersion = this.getCurrentScrubVersion();
     return rows.map((row) => {
       let rest: Record<string, unknown> = {};
       try {
@@ -3216,13 +3403,17 @@ export class ManagedSessionStore {
       } catch {
         rest = {};
       }
-      return this.scrubStructured({
+      const event = {
         ...rest,
         type: row.type,
         seq: row.seq,
         sessionId: row.session_id,
         timestamp: row.timestamp,
-      } as ManagedSessionEvent);
+      } as ManagedSessionEvent;
+      if (currentScrubVersion !== null && row.scrub_version === currentScrubVersion) {
+        return event;
+      }
+      return this.scrubStructured(event);
     });
   }
 

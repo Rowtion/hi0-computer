@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   DEFAULT_AGENT_BLUEPRINT_ID,
   ManagedSessionStore,
+  SECRET_REDACTION_RULES_VERSION,
   SqliteDurableWorld,
   maskApiKey,
   openManagedSqliteDb,
@@ -2417,5 +2419,354 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
     );
   } finally {
     store.close();
+  }
+});
+
+test('ManagedSessionStore skips read-time regex redaction and deep-cloning for current scrub_version rows and avoids double-scrubbing on write', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-scrub-marker-fast-'));
+  const dbPath = join(dir, 'fast.sqlite');
+  const rawKey = 'customFastPathSecret_918273';
+  const rawKeySha256 = createHash('sha256').update(rawKey).digest('hex');
+
+  const store = new ManagedSessionStore({ dbPath });
+  try {
+    store.updateProviderConfig({ provider: 'openai', apiKey: rawKey });
+    const session = store.createSession({ title: 'Fast Read Session' });
+
+    const hydrateSpy = t.mock.method(
+      store as unknown as { hydrateMessageRow: (row: unknown) => unknown },
+      'hydrateMessageRow',
+    );
+    const scrubStringSpy = t.mock.method(
+      store as unknown as { scrubString: (text: string) => string },
+      'scrubString',
+    );
+    const scrubStructuredSpy = t.mock.method(
+      store as unknown as { scrubStructured: <T>(val: T, key?: string) => T },
+      'scrubStructured',
+    );
+
+    const appended = store.appendMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      text: `Hello with ${rawKey}`,
+      thought: `Thinking about ${rawKey}`,
+      toolTraces: [
+        {
+          callId: 'tc_fast_1',
+          toolName: 'read_file',
+          status: 'completed',
+          startedAt: 100,
+          endedAt: 120,
+          inputPreview: `path=/tmp/${rawKey}`,
+          outputPreview: 'ok',
+        },
+      ],
+      usage: { inputTokens: 10, outputTokens: 20 },
+      estimatedCostUsd: 0.001,
+      stopReason: 'end_turn',
+    });
+
+    assert.equal(hydrateSpy.mock.callCount(), 0, 'appendMessage should not re-hydrate via hydrateMessageRow');
+    assert.equal(appended.text, 'Hello with [REDACTED]');
+    assert.equal(appended.thought, 'Thinking about [REDACTED]');
+    assert.equal(appended.toolTraces?.[0]?.inputPreview, 'path=/tmp/[REDACTED]');
+
+    const updated = store.updateMessage(appended.id, {
+      text: 'Updated clean message',
+      stopReason: 'end_turn',
+    });
+    assert.ok(updated);
+    assert.equal(hydrateSpy.mock.callCount(), 0, 'updateMessage should not re-hydrate via hydrateMessageRow');
+    assert.equal(updated.text, 'Updated clean message');
+    assert.equal(updated.thought, 'Thinking about [REDACTED]');
+    assert.equal(updated.toolTraces?.[0]?.inputPreview, 'path=/tmp/[REDACTED]');
+
+    // Add several more messages and events
+    for (let i = 0; i < 4; i++) {
+      store.appendMessage({
+        sessionId: session.id,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        text: `Clean turn ${i}`,
+        thought: `Clean thought ${i}`,
+        toolTraces: [
+          {
+            callId: `tc_clean_${i}`,
+            toolName: 'shell',
+            status: 'completed',
+            startedAt: 200 + i,
+            endedAt: 210 + i,
+            outputPreview: `out ${i}`,
+          },
+        ],
+      });
+      store.appendEvent({
+        type: 'text.delta',
+        sessionId: session.id,
+        turnId: `turn_${i}`,
+        messageId: `msg_${i}`,
+        delta: `delta ${i}`,
+      });
+    }
+
+    // Verify scrub_version markers are stamped and reveal no raw secret or unsalted hash
+    const msgRow = store.db
+      .prepare('SELECT scrub_version FROM managed_messages WHERE id = ?')
+      .get(appended.id) as { scrub_version: string | null };
+    const evRow = store.db
+      .prepare('SELECT scrub_version FROM managed_events WHERE session_id = ? LIMIT 1')
+      .get(session.id) as { scrub_version: string | null };
+    assert.ok(msgRow.scrub_version);
+    assert.ok(msgRow.scrub_version.startsWith(`${SECRET_REDACTION_RULES_VERSION}:`));
+    assert.equal(msgRow.scrub_version, evRow.scrub_version);
+    assert.equal(msgRow.scrub_version.includes(rawKey), false);
+    assert.equal(msgRow.scrub_version.includes(rawKeySha256), false);
+
+    const settingsRows = store.db
+      .prepare('SELECT key, value FROM managed_settings')
+      .all() as Array<{ key: string; value: string }>;
+    const settingsJson = JSON.stringify(settingsRows);
+    assert.equal(settingsJson.includes(rawKey), false);
+    assert.equal(settingsJson.includes(rawKeySha256), false);
+
+    // Reset counters and wrap RegExp.prototype[Symbol.replace] with try/finally for steady-state reads
+    scrubStringSpy.mock.resetCalls();
+    scrubStructuredSpy.mock.resetCalls();
+    const origRegexReplace = RegExp.prototype[Symbol.replace];
+    let regexReplaceCalls = 0;
+    RegExp.prototype[Symbol.replace] = function (this: RegExp, ...args: unknown[]): string {
+      regexReplaceCalls++;
+      return Reflect.apply(origRegexReplace, this, args) as string;
+    } as typeof origRegexReplace;
+    try {
+      const messages = store.listMessages(session.id);
+      assert.equal(messages.length, 5);
+      assert.deepEqual(messages[0], updated);
+      assert.equal(scrubStringSpy.mock.callCount(), 0, 'listMessages should skip scrubString');
+      assert.equal(scrubStructuredSpy.mock.callCount(), 0, 'listMessages should skip scrubStructured');
+      assert.equal(regexReplaceCalls, 0, 'listMessages should invoke zero regex redactions');
+
+      const events = store.listEventsAfter(0, session.id);
+      assert.ok(events.length >= 4);
+      assert.equal(scrubStringSpy.mock.callCount(), 0, 'listEventsAfter should skip scrubString');
+      assert.equal(scrubStructuredSpy.mock.callCount(), 0, 'listEventsAfter should skip scrubStructured');
+      assert.equal(regexReplaceCalls, 0, 'listEventsAfter should invoke zero regex redactions');
+    } finally {
+      RegExp.prototype[Symbol.replace] = origRegexReplace;
+    }
+
+    // getSessionDetail still scrubs session summary fields (title/last_message_preview) but skips all message rows
+    const detail = store.getSessionDetail(session.id);
+    assert.ok(detail);
+    assert.equal(detail.messages.length, 5);
+    assert.equal(scrubStructuredSpy.mock.callCount(), 0, 'getSessionDetail should not scrubStructured current messages');
+    assert.ok(
+      scrubStringSpy.mock.callCount() <= 2,
+      `Expected at most 2 scrubString calls for session summary fields, got ${scrubStringSpy.mock.callCount()}`,
+    );
+
+    store.close();
+
+    // Reopen the same DB on disk: deterministic HMAC marker still skips read-time scrubbing
+    const reopened = new ManagedSessionStore({ dbPath });
+    try {
+      const reopenedScrubString = t.mock.method(
+        reopened as unknown as { scrubString: (text: string) => string },
+        'scrubString',
+      );
+      const reopenedScrubStructured = t.mock.method(
+        reopened as unknown as { scrubStructured: <T>(val: T, key?: string) => T },
+        'scrubStructured',
+      );
+      assert.equal(reopened.listMessages(session.id).length, 5);
+      assert.ok(reopened.listEventsAfter(0, session.id).length >= 4);
+      assert.equal(reopenedScrubString.mock.callCount(), 0);
+      assert.equal(reopenedScrubStructured.mock.callCount(), 0);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore migrates legacy databases without scrub_version and falls back to scrubbing on null, rotated, or unready-vault rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-scrub-marker-legacy-'));
+  const dbPath = join(dir, 'legacy.sqlite');
+  const legacyKey = 'sk-ant-legacy-fixture-token-001122334455';
+  const rotatedKey = 'rotatedVaultSecret_445566';
+  const oauthSecret = 'oauthRotatedToken_778899';
+
+  try {
+    // 1. Create a legacy DB schema lacking scrub_version on managed_messages and managed_events
+    const rawDb = openManagedSqliteDb(dbPath);
+    try {
+      rawDb.exec(`
+        CREATE TABLE agents (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+          system_prompt TEXT NOT NULL, is_builtin INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE managed_sessions (
+          id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, title TEXT NOT NULL,
+          status TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+          last_message_preview TEXT, pending_question_json TEXT,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE managed_messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, role TEXT NOT NULL,
+          text TEXT NOT NULL, thought TEXT, mode TEXT,
+          tool_traces_json TEXT, stop_reason TEXT, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE managed_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL, type TEXT NOT NULL,
+          payload_json TEXT NOT NULL, timestamp INTEGER NOT NULL
+        );
+      `);
+      rawDb
+        .prepare(
+          `INSERT INTO agents (id, name, description, system_prompt, is_builtin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, 100, 100)`,
+        )
+        .run(DEFAULT_AGENT_BLUEPRINT_ID, 'Op', 'Desc', '');
+      rawDb
+        .prepare(
+          `INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+           VALUES ('sess_legacy', ?, 'Legacy', 'idle', 'anthropic', 'claude', 100, 100)`,
+        )
+        .run(DEFAULT_AGENT_BLUEPRINT_ID);
+      rawDb
+        .prepare(
+          `INSERT INTO managed_messages (id, session_id, role, text, thought, tool_traces_json, created_at)
+           VALUES ('msg_legacy', 'sess_legacy', 'assistant', ?, ?, ?, 100)`,
+        )
+        .run(
+          `Legacy leak ${legacyKey}`,
+          `Legacy thought ${legacyKey}`,
+          JSON.stringify([
+            {
+              callId: 'tc_leg',
+              toolName: 'shell',
+              status: 'completed',
+              startedAt: 100,
+              outputPreview: `out=${legacyKey}`,
+            },
+          ]),
+        );
+      rawDb
+        .prepare(
+          `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
+           VALUES ('sess_legacy', 'text.delta', ?, 100)`,
+        )
+        .run(JSON.stringify({ delta: `event leak ${legacyKey}` }));
+    } finally {
+      rawDb.close();
+    }
+
+    // 2. Open with ManagedSessionStore: migration adds scrub_version without data loss
+    const vaulted = new Map<string, string>();
+    let vaultReady = true;
+    const store = new ManagedSessionStore({
+      dbPath,
+      secretStore: {
+        isReady: () => vaultReady,
+        handles: (pid) => pid === 'gemini',
+        get: (pid) => vaulted.get(pid) ?? null,
+        set: (pid, secret) => {
+          vaulted.set(pid, secret);
+        },
+        delete: (pid) => {
+          vaulted.delete(pid);
+        },
+      },
+    });
+    try {
+      const msgCols = (
+        store.db.prepare('PRAGMA table_info(managed_messages)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      const evCols = (
+        store.db.prepare('PRAGMA table_info(managed_events)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      assert.ok(msgCols.includes('scrub_version'));
+      assert.ok(evCols.includes('scrub_version'));
+
+      // Legacy rows have NULL scrub_version and still redact secrets on read
+      const legacyMsgs = store.listMessages('sess_legacy');
+      assert.equal(legacyMsgs.length, 1);
+      assert.equal(legacyMsgs[0]!.text.includes(legacyKey), false);
+      assert.equal(legacyMsgs[0]!.thought?.includes(legacyKey), false);
+      assert.equal(legacyMsgs[0]!.toolTraces?.[0]?.outputPreview?.includes(legacyKey), false);
+
+      const legacyEvs = store.listEventsAfter(0, 'sess_legacy');
+      assert.equal(legacyEvs.length, 1);
+      assert.equal(JSON.stringify(legacyEvs[0]).includes(legacyKey), false);
+
+      // Partial updateMessage on a legacy row must scrub untouched fields before stamping current scrub_version
+      const patchedLegacy = store.updateMessage('msg_legacy', { stopReason: 'end_turn' });
+      assert.ok(patchedLegacy);
+      assert.equal(patchedLegacy.text.includes(legacyKey), false);
+      assert.equal(patchedLegacy.thought?.includes(legacyKey), false);
+      assert.equal(patchedLegacy.toolTraces?.[0]?.outputPreview?.includes(legacyKey), false);
+      const rereadLegacy = store.listMessages('sess_legacy');
+      assert.equal(JSON.stringify(rereadLegacy).includes(legacyKey), false);
+
+      // 3. Write rows containing future secrets BEFORE those secrets are added
+      const preRotateMsg = store.appendMessage({
+        sessionId: 'sess_legacy',
+        role: 'user',
+        text: `Future vault=${rotatedKey} oauth=${oauthSecret}`,
+      });
+      store.appendEvent({
+        type: 'text.delta',
+        sessionId: 'sess_legacy',
+        delta: `Future event vault=${rotatedKey} oauth=${oauthSecret}`,
+      });
+      assert.ok(preRotateMsg.text.includes(rotatedKey));
+
+      // Adding vaulted secret synchronously advances scrub marker -> old rows fall back and redact
+      store.updateProviderConfig({ provider: 'gemini', apiKey: rotatedKey });
+      const afterVaultDetail = store.getSessionDetail('sess_legacy');
+      assert.ok(afterVaultDetail);
+      assert.equal(JSON.stringify(afterVaultDetail.messages).includes(rotatedKey), false);
+      assert.equal(JSON.stringify(store.listEventsAfter(0, 'sess_legacy')).includes(rotatedKey), false);
+
+      // Adding OAuth secret synchronously advances scrub marker -> old rows fall back and redact
+      store.setOAuthCredentials('codex', { accessToken: oauthSecret, setActive: false });
+      assert.equal(JSON.stringify(store.listMessages('sess_legacy')).includes(oauthSecret), false);
+      assert.equal(JSON.stringify(store.listEventsAfter(0, 'sess_legacy')).includes(oauthSecret), false);
+
+      // 4. Unready vault stamps NULL and never skips read-time scrubbing
+      vaultReady = false;
+      const unreadyMsg = store.appendMessage({
+        sessionId: 'sess_legacy',
+        role: 'assistant',
+        text: 'Written while vault locked',
+      });
+      const unreadyRow = store.db
+        .prepare('SELECT scrub_version FROM managed_messages WHERE id = ?')
+        .get(unreadyMsg.id) as { scrub_version: string | null };
+      assert.equal(unreadyRow.scrub_version, null);
+
+      // 5. Copy-on-write scrubStructured preserves references when clean and avoids mutating input when dirty
+      const scrubStructured = (
+        store as unknown as { scrubStructured: <T>(v: T, k?: string) => T }
+      ).scrubStructured.bind(store);
+      const cleanObj = { nested: [{ text: 'hello world' }], count: 3 };
+      assert.equal(scrubStructured(cleanObj), cleanObj);
+
+      const dirtyInput = { nested: [{ text: `secret=${rotatedKey}` }], untouched: { ok: true } };
+      const scrubbedOut = scrubStructured(dirtyInput);
+      assert.notEqual(scrubbedOut, dirtyInput);
+      assert.equal(scrubbedOut.untouched, dirtyInput.untouched);
+      assert.equal(dirtyInput.nested[0]!.text, `secret=${rotatedKey}`);
+      assert.equal(scrubbedOut.nested[0]!.text, 'secret=[REDACTED]');
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
