@@ -261,6 +261,8 @@ export interface ProviderOAuthSecretPair {
 export interface ProviderSecretStore {
   readonly isPersistent?: boolean;
   isReady?(): boolean;
+  onReady?(listener: () => void): () => void;
+  awaitPendingRefresh?(): Promise<void>;
   handles(providerId: ManagedProviderId): boolean;
   get(providerId: ManagedProviderId): string | null;
   set(providerId: ManagedProviderId, secret: string): void;
@@ -430,6 +432,7 @@ export class ManagedSessionStore {
   private txCounter = 0;
   private fts5Enabled = false;
   private closed = false;
+  private unsubscribeSecretStoreReady: (() => void) | null = null;
 
   constructor(options: ManagedSessionStoreOptions = {}) {
     this.secretStore = options.secretStore;
@@ -487,6 +490,14 @@ export class ManagedSessionStore {
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
     this.migrateLegacyPlaintextSecrets();
+    if (this.secretStore?.isReady?.() === false && typeof this.secretStore.onReady === 'function') {
+      this.unsubscribeSecretStoreReady = this.secretStore.onReady(() => {
+        this.unsubscribeSecretStoreReady = null;
+        if (this.closed) return;
+        this.invalidateRawSecretsCache();
+        this.migrateLegacyPlaintextSecrets();
+      });
+    }
 
     if (options.recoverRunningOnOpen !== false) {
       this.recoverInterruptedSessions();
@@ -4134,8 +4145,20 @@ export class ManagedSessionStore {
     };
   }
 
+  async awaitSecretStoreRefresh(): Promise<void> {
+    await this.secretStore?.awaitPendingRefresh?.();
+  }
+
   close(): void {
     if (this.closed) return;
+    if (this.unsubscribeSecretStoreReady) {
+      try {
+        this.unsubscribeSecretStoreReady();
+      } catch {
+        // Ignore unsubscribe failures during shutdown
+      }
+      this.unsubscribeSecretStoreReady = null;
+    }
     try {
       this.flushPendingDeltas();
     } catch {

@@ -1056,6 +1056,7 @@ export function createDurableManagedAgentBackend(
     getPresets: () => MANAGED_PROVIDER_PRESETS,
     getPublicConfig: () => store.getPublicConfig(),
     isConfigured: () => store.isProviderConfigured(),
+    awaitSecretStoreRefresh: () => store.awaitSecretStoreRefresh(),
 
     async updateProviderConfig(patch) {
       let targetProvider: ManagedProviderId;

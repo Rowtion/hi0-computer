@@ -322,6 +322,7 @@ export class GeminiKeyVault {
   private consecutiveReadFailures = 0;
   private inFlightRefresh: Promise<void> | null = null;
   private stateGeneration = 0;
+  private readonly readyListeners = new Set<() => void>();
 
   constructor(options: GeminiKeyVaultOptions = {}) {
     this.baseDataDir = options.baseDataDir ? resolve(options.baseDataDir) : null;
@@ -371,8 +372,40 @@ export class GeminiKeyVault {
     return this.storageBackend;
   }
 
+  getNativeHelperTimeoutMs(): number {
+    return this.nativeHelperTimeoutMs;
+  }
+
   isLoaded(): boolean {
     return this.loaded;
+  }
+
+  onReady(listener: () => void): () => void {
+    if (this.loaded) {
+      try {
+        listener();
+      } catch {
+        // Never allow readiness subscribers to disrupt vault callers
+      }
+      return () => {};
+    }
+    this.readyListeners.add(listener);
+    return () => {
+      this.readyListeners.delete(listener);
+    };
+  }
+
+  private notifyReadyIfLoaded(): void {
+    if (!this.loaded || this.readyListeners.size === 0) return;
+    const listeners = [...this.readyListeners];
+    this.readyListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Never allow readiness subscribers to disrupt vault loading
+      }
+    }
   }
 
   private getOrCreateMasterKey(): Buffer {
@@ -633,6 +666,7 @@ export class GeminiKeyVault {
       this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
       this.loaded = true;
       this.clearFailureBackoff();
+      this.notifyReadyIfLoaded();
       return;
     }
 
@@ -651,6 +685,7 @@ export class GeminiKeyVault {
       }
       this.loaded = true;
       this.clearFailureBackoff();
+      this.notifyReadyIfLoaded();
       return;
     }
 
@@ -700,6 +735,23 @@ export class GeminiKeyVault {
     return this.refreshAsync().catch(() => {});
   }
 
+  /**
+   * Awaits any active in-flight async refresh (or starts one if backoff has expired)
+   * while preserving failure backoff so locked keychains do not block repeated reads.
+   */
+  async awaitPendingRefresh(): Promise<void> {
+    if (this.loaded || !this.nativeHelperPath) {
+      return;
+    }
+    if (this.inFlightRefresh) {
+      await this.inFlightRefresh.catch(() => {});
+      return;
+    }
+    if (this.consecutiveReadFailures === 0 || Date.now() >= this.nextRetryAtMs) {
+      await this.refreshAsync().catch(() => {});
+    }
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
 
@@ -727,6 +779,7 @@ export class GeminiKeyVault {
       this.cachedSecret = null;
     }
     this.loaded = true;
+    this.notifyReadyIfLoaded();
   }
 
   /**
@@ -772,6 +825,7 @@ export class GeminiKeyVault {
     this.verifiedAt = verifiedAt;
     this.loaded = true;
     this.clearFailureBackoff();
+    this.notifyReadyIfLoaded();
     return this.getStatus();
   }
 
@@ -787,6 +841,7 @@ export class GeminiKeyVault {
     this.loaded = true;
     this.clearFailureBackoff();
     this.storageBackend = this.nativeBackend ?? (this.envelopePath ? 'encrypted-vault' : 'memory');
+    this.notifyReadyIfLoaded();
     return this.getStatus();
   }
 
@@ -812,6 +867,10 @@ export class GeminiKeyVault {
    */
   toProviderSecretStore(): ProviderSecretStore {
     return {
+      isPersistent: this.storageBackend !== 'memory',
+      isReady: () => this.isLoaded(),
+      onReady: (listener) => this.onReady(listener),
+      awaitPendingRefresh: () => this.awaitPendingRefresh(),
       handles: (providerId) => providerId === 'gemini',
       get: (providerId) => (providerId === 'gemini' ? this.getKey() : null),
       set: (providerId, secret) => {

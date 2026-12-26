@@ -494,6 +494,8 @@ export interface HubServerOptions {
   connectorOptions?: Omit<CreateConnectorSubsystemOptions, 'dataDir' | 'getWorkspaceDir'>;
   /** Optional GeminiKeyVault overrides (e.g. native helper path or masterKey in tests). */
   geminiKeyVaultOptions?: Omit<GeminiKeyVaultOptions, 'baseDataDir'>;
+  /** Optional startup cap in ms for awaiting initial credential vault warmup (defaults to the native helper timeout). */
+  vaultWarmupTimeoutMs?: number;
   /** Optional fetch override for `/api/gemini/key` validation in isolated tests. */
   geminiFetchImpl?: typeof fetch;
 }
@@ -2833,8 +2835,32 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
-  void geminiKeyVault.warmupAsync();
-  void providerSecretVault.warmupAsync();
+  const warmupTimeoutMs =
+    typeof options.vaultWarmupTimeoutMs === 'number' &&
+    Number.isFinite(options.vaultWarmupTimeoutMs) &&
+    options.vaultWarmupTimeoutMs >= 0
+      ? options.vaultWarmupTimeoutMs
+      : Math.max(
+          geminiKeyVault.getNativeHelperTimeoutMs(),
+          providerSecretVault.getNativeHelperTimeoutMs(),
+        );
+  const warmupAll = Promise.all([
+    geminiKeyVault.warmupAsync(),
+    providerSecretVault.warmupAsync(),
+  ]);
+  let warmupTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      warmupAll,
+      new Promise<void>((resolveTimeout) => {
+        warmupTimer = setTimeout(resolveTimeout, warmupTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (warmupTimer !== null) {
+      clearTimeout(warmupTimer);
+    }
+  }
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -3123,6 +3149,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return vm;
       })();
       const degradedSubsystems = getDegradedSubsystems();
+      await Promise.all([
+        providerSecretVault.awaitPendingRefresh(),
+        managedAgentHostRef?.awaitSecretStoreRefresh?.(),
+      ]);
       const agentConfigured = Boolean(
         managedAgentHostRef?.isConfigured() ||
           osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||

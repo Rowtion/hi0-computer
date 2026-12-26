@@ -203,6 +203,7 @@ export class ProviderSecretVault {
   private consecutiveReadFailures = 0;
   private inFlightRefresh: Promise<void> | null = null;
   private stateGeneration = 0;
+  private readonly readyListeners = new Set<() => void>();
 
   constructor(options: ProviderSecretVaultOptions = {}) {
     this.baseDataDir = options.baseDataDir ? resolve(options.baseDataDir) : null;
@@ -247,14 +248,55 @@ export class ProviderSecretVault {
         ? options.failureBackoffMaxMs
         : DEFAULT_FAILURE_BACKOFF_MAX_MS,
     );
+
+    if (this.geminiKeyVault && !this.geminiKeyVault.isLoaded()) {
+      this.geminiKeyVault.onReady(() => {
+        this.notifyReadyIfLoaded();
+      });
+    }
   }
 
   getStorageBackend(): GeminiSecretStorageBackend {
     return this.storageBackend;
   }
 
+  getNativeHelperTimeoutMs(): number {
+    return this.nativeHelperTimeoutMs;
+  }
+
   isLoaded(): boolean {
     return this.loaded && (!this.geminiKeyVault || this.geminiKeyVault.isLoaded());
+  }
+
+  onReady(listener: () => void): () => void {
+    if (this.isLoaded()) {
+      try {
+        listener();
+      } catch {
+        // Never allow readiness subscribers to disrupt vault callers
+      }
+      return () => {};
+    }
+    this.readyListeners.add(listener);
+    return () => {
+      this.readyListeners.delete(listener);
+    };
+  }
+
+  private notifyReadyIfLoaded(): void {
+    if (this.loaded && this.geminiKeyVault && !this.geminiKeyVault.isLoaded()) {
+      void this.geminiKeyVault.awaitPendingRefresh();
+    }
+    if (!this.isLoaded() || this.readyListeners.size === 0) return;
+    const listeners = [...this.readyListeners];
+    this.readyListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Never allow readiness subscribers to disrupt vault loading
+      }
+    }
   }
 
   private getOrCreateMasterKey(): Buffer {
@@ -547,6 +589,7 @@ export class ProviderSecretVault {
       this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
       this.loaded = true;
       this.clearFailureBackoff();
+      this.notifyReadyIfLoaded();
       return;
     }
 
@@ -563,6 +606,7 @@ export class ProviderSecretVault {
         : (this.nativeBackend ?? 'macos-keychain');
       this.loaded = true;
       this.clearFailureBackoff();
+      this.notifyReadyIfLoaded();
       return;
     }
 
@@ -618,6 +662,27 @@ export class ProviderSecretVault {
     return this.refreshAsync().catch(() => {});
   }
 
+  /**
+   * Awaits any active in-flight async refresh (or starts one if backoff has expired)
+   * on this vault and its linked `GeminiKeyVault`, while preserving failure backoff.
+   */
+  async awaitPendingRefresh(): Promise<void> {
+    const pending: Promise<void>[] = [];
+    if (!this.loaded && this.nativeHelperPath) {
+      if (this.inFlightRefresh) {
+        pending.push(this.inFlightRefresh.catch(() => {}));
+      } else if (this.consecutiveReadFailures === 0 || Date.now() >= this.nextRetryAtMs) {
+        pending.push(this.refreshAsync().catch(() => {}));
+      }
+    }
+    if (this.geminiKeyVault) {
+      pending.push(this.geminiKeyVault.awaitPendingRefresh());
+    }
+    if (pending.length > 0) {
+      await Promise.all(pending);
+    }
+  }
+
   private ensureLoaded(options: { forMutation?: boolean } = {}): void {
     if (this.loaded) return;
 
@@ -646,6 +711,7 @@ export class ProviderSecretVault {
       this.applyLoadedJson(null);
     }
     this.loaded = true;
+    this.notifyReadyIfLoaded();
   }
 
   private persist(): void {
@@ -817,6 +883,8 @@ export class ProviderSecretVault {
     return {
       isPersistent: this.storageBackend !== 'memory',
       isReady: () => this.isLoaded(),
+      onReady: (listener) => this.onReady(listener),
+      awaitPendingRefresh: () => this.awaitPendingRefresh(),
       handles: () => true,
       get: (providerId) => this.getApiKey(providerId),
       set: (providerId, secret) => {

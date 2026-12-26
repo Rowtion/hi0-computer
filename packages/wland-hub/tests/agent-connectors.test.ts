@@ -1553,4 +1553,247 @@ describe('Phase 1 Local Agent-Identity Connectors', () => {
     assert.equal(isConfiguredCalls, 1);
     assert.equal(getStatusCalls, 0);
   });
+
+  it('awaits host.awaitSecretStoreRefresh before checking isConfigured() on Slack and Telegram inbound messages', async () => {
+    const dataDir = makeTempDir('connectors-refresh-wait-data');
+    const workspaceDir = makeTempDir('connectors-refresh-wait-ws');
+
+    const testXapp = 'xapp-1-A0987654321-1760000000000-refreshwait00000000000000000001';
+    const testXoxb = 'xoxb-9876543210-1760000000000-refreshwaitBotToken000001';
+    const botToken = '123456789:RefreshWaitBotToken_abcdef1234567890';
+
+    const slackReplies: Array<{ channel: string; text: string }> = [];
+    const tgReplies: Array<{ chat_id: number; text: string }> = [];
+    const tgUpdates: Array<Record<string, unknown>> = [];
+
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const wsAddr = wss.address();
+    assert.ok(wsAddr && typeof wsAddr === 'object');
+    const wsUrl = `ws://127.0.0.1:${wsAddr.port}`;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const client of wss.clients) {
+            client.terminate();
+          }
+          wss.close(() => resolve());
+        }),
+    );
+
+    let activeSocket: WsSocket | null = null;
+    const socketReady = new Promise<void>((resolve) => {
+      wss.on('connection', (socket) => {
+        activeSocket = socket;
+        socket.send(JSON.stringify({ type: 'hello', num_connections: 1 }));
+        resolve();
+      });
+    });
+
+    const waitForSlackReply = (substring: string) =>
+      new Promise<void>((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          done = true;
+          reject(new Error(`Timed out waiting for Slack reply containing "${substring}"`));
+        }, 5_000);
+        const check = () => {
+          if (done) return;
+          if (slackReplies.some((m) => m.text.includes(substring))) {
+            done = true;
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          setTimeout(check, 15);
+        };
+        check();
+      });
+
+    const waitForTgReply = (substring: string) =>
+      new Promise<void>((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          done = true;
+          reject(new Error(`Timed out waiting for Telegram reply containing "${substring}"`));
+        }, 5_000);
+        const check = () => {
+          if (done) return;
+          if (tgReplies.some((m) => m.text.includes(substring))) {
+            done = true;
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          setTimeout(check, 15);
+        };
+        check();
+      });
+
+    const { baseUrl: slackApiBase } = await startLocalHttpServer(async (req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      if (path === '/apps.connections.open') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, url: wsUrl }));
+        return;
+      }
+      if (path === '/auth.test') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            team: 'RefreshTeam',
+            team_id: 'T77REF',
+            user: 'hi0-bot',
+            user_id: 'U00HI0BOT',
+            bot_id: 'B00HI0BOT',
+          }),
+        );
+        return;
+      }
+      if (path === '/chat.postMessage') {
+        const body = await readReqJson(req);
+        slackReplies.push({
+          channel: String(body.channel ?? ''),
+          text: String(body.text ?? ''),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ts: `${Date.now()}.000100` }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const { baseUrl: tgApiBase } = await startLocalHttpServer(async (req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      if (path.endsWith('/getMe')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 999002, is_bot: true, username: 'hi0_ref_bot' } }));
+        return;
+      }
+      if (path.endsWith('/getUpdates')) {
+        const batch = tgUpdates.splice(0, tgUpdates.length);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: batch }));
+        return;
+      }
+      if (path.endsWith('/sendMessage')) {
+        const body = await readReqJson(req);
+        tgReplies.push({
+          chat_id: Number(body.chat_id ?? 0),
+          text: String(body.text ?? ''),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: tgReplies.length } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const hub = await createHubServer({
+      baseDataDir: dataDir,
+      workspaceDir,
+      port: 0,
+      hostBrowser: null,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          const lastLine = ctx.text.split('\n').pop() ?? '';
+          ctx.emitTextDelta(`Refreshed reply: ${lastLine}`);
+          return { text: `Refreshed reply: ${lastLine}` };
+        },
+      },
+      connectorOptions: {
+        masterKey: 'test-refresh-master-key-0123456789abcdef',
+        slackApiBase,
+        telegramApiBase: tgApiBase,
+        telegramPollTimeoutSec: 0,
+      },
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-api03-refreshwait1234567890abcdef',
+      model: 'claude-sonnet-4-6',
+      setActive: true,
+    });
+
+    // Simulate an unready vault that transitions to configured once awaitSecretStoreRefresh() resolves
+    const origIsConfigured = hub.managedAgentHost.isConfigured.bind(hub.managedAgentHost);
+    let simulatedReady = false;
+    let refreshAwaitCount = 0;
+    hub.managedAgentHost.isConfigured = () => (simulatedReady ? origIsConfigured() : false);
+    hub.managedAgentHost.awaitSecretStoreRefresh = async () => {
+      refreshAwaitCount += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      simulatedReady = true;
+    };
+
+    const authHeaders = {
+      'X-Hi0-Session-Token': hub.sessionToken,
+      'Content-Type': 'application/json',
+    };
+
+    const saveSlack = await fetch(`${hub.url}/api/connectors/slack/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ xappToken: testXapp, xoxbToken: testXoxb }),
+    });
+    assert.equal(saveSlack.status, 200);
+    await socketReady;
+
+    await hub.connectors.telegram.connect({ botToken, startPolling: false });
+    const pairing = hub.connectors.telegram.startPairing();
+    tgUpdates.push({
+      update_id: 200,
+      message: {
+        message_id: 20,
+        from: { id: 555000222, is_bot: false, username: 'bob' },
+        chat: { id: 555000222, type: 'private' },
+        text: `/pair ${pairing.code}`,
+      },
+    });
+    await hub.connectors.telegram.pollUpdatesOnce({ timeoutSec: 0 });
+
+    // Slack inbound arrives while simulatedReady is false -> awaits refresh -> succeeds!
+    const slackDone = waitForSlackReply('Refreshed reply: hello after refresh');
+    activeSocket!.send(
+      JSON.stringify({
+        envelope_id: 'env_ref_wait_1',
+        type: 'events_api',
+        payload: {
+          event_id: 'EvRefWait1',
+          event: {
+            type: 'app_mention',
+            user: 'U55BOB',
+            channel: 'C77REF',
+            ts: '1766160010.000100',
+            text: '<@U00HI0BOT> hello after refresh',
+          },
+        },
+      }),
+    );
+    await slackDone;
+    assert.equal(refreshAwaitCount, 1);
+
+    // Reset simulatedReady for Telegram inbound -> awaits refresh -> succeeds!
+    simulatedReady = false;
+    const tgDone = waitForTgReply('Refreshed reply: hello tg after refresh');
+    tgUpdates.push({
+      update_id: 201,
+      message: {
+        message_id: 21,
+        from: { id: 555000222, is_bot: false, username: 'bob' },
+        chat: { id: 555000222, type: 'private' },
+        text: 'hello tg after refresh',
+      },
+    });
+    await hub.connectors.telegram.pollUpdatesOnce({ timeoutSec: 0 });
+    await tgDone;
+    assert.equal(refreshAwaitCount, 2);
+  });
 });
+
