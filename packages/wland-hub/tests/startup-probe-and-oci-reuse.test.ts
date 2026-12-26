@@ -152,6 +152,7 @@ test('AppleContainerVmDriver: cold start deduplicates probes, persists fingerpri
       calls.filter((c) => c[0] === 'system' && c[1] === 'status').length <= 1,
       'system status must run at most once per boot',
     );
+    assert.equal(calls.filter((c) => c[0] === 'delete').length, 0, 'clean cold start must not call delete when container does not exist');
     assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
 
     // 2. Simulate container stopped between Hub sessions, then second cold start with unchanged config
@@ -200,8 +201,10 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
 
   let containerExists = false;
   let containerRunning = false;
+  let containerPaused = false;
   let failNextStart = false;
   let secretPresentAtStart = false;
+  const appliedEgressModes: string[] = [];
   const calls: string[][] = [];
 
   const createDriver = (
@@ -244,14 +247,15 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
           }
           return JSON.stringify([
             {
-              State: { Running: containerRunning },
+              State: { Running: containerRunning, Paused: containerPaused },
               NetworkSettings: {
-                Ports: containerRunning
-                  ? {
-                      '48080/tcp': [{ HostPort: String(vm.displayPort) }],
-                      '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
-                    }
-                  : {},
+                Ports:
+                  containerRunning || containerPaused
+                    ? {
+                        '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                        '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                      }
+                    : {},
               },
             },
           ]);
@@ -264,29 +268,40 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
           }
           activeToken = vm.getLauncherToken();
           containerRunning = true;
+          containerPaused = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          containerRunning = true;
+          containerPaused = false;
           return '';
         }
         if (args[0] === 'rm') {
           containerExists = false;
           containerRunning = false;
+          containerPaused = false;
           return '';
         }
         if (args[0] === 'run') {
           activeToken = vm.getLauncherToken();
           containerExists = true;
           containerRunning = true;
+          containerPaused = false;
           return 'cid-docker\n';
         }
         return '';
       },
     });
-    vm.applyNetworkEgressPolicy = async (policy) => ({
-      ok: true,
-      firewallActive: true,
-      mode: policy.mode,
-      allowedDomains: policy.allowedDomains,
-      appliedAt: Date.now(),
-    });
+    vm.applyNetworkEgressPolicy = async (policy) => {
+      appliedEgressModes.push(policy.mode);
+      return {
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      };
+    };
     return vm;
   };
 
@@ -298,7 +313,18 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
     assert.equal(st1.waylandReady, true);
     assert.equal(calls.filter((c) => c[0] === 'inspect').length, 1);
     assert.equal(calls.filter((c) => c[0] === 'info').length, 0, 'daemon-responded inspect avoids duplicate docker info');
+    assert.equal(calls.filter((c) => c[0] === 'rm').length, 0, 'clean cold start must not call rm when container does not exist');
     assert.equal(calls.filter((c) => c[0] === 'run').length, 1);
+    const initialRunArgs = calls.find((c) => c[0] === 'run') ?? [];
+    assert.ok(initialRunArgs.includes('HI0_EGRESS_MODE=none'), 'fresh container run args must still include HI0_EGRESS_MODE');
+    assert.ok(
+      initialRunArgs.includes('HI0_EGRESS_PROXY_URL=http://172.17.0.1:41234'),
+      'fresh container run args must still include egress proxy URL',
+    );
+    assert.ok(
+      initialRunArgs.includes('HI0_HOST_GATEWAY_IP=172.17.0.1'),
+      'fresh container run args must still include host gateway IP',
+    );
 
     // Verify every security-relevant dimension changes the canonical fingerprint
     const baseFp = vmBase.computeContainerConfigFingerprint();
@@ -339,6 +365,18 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
           ],
         }),
       },
+    ];
+    for (const m of mutations) {
+      assert.notEqual(
+        m.driver.computeContainerConfigFingerprint(),
+        baseFp,
+        `Changing ${m.label} must invalidate container config fingerprint`,
+      );
+    }
+
+    // Volatile egress policy and proxy endpoint variables are reconciled in-place via firewall.sh
+    // on start/resume and must preserve the canonical container config fingerprint.
+    const volatileMutations: Array<{ label: string; driver: DockerVmDriver }> = [
       {
         label: 'egressPolicy',
         driver: createDriver({ egressPolicy: { mode: 'allowlist', allowedDomains: ['example.com'] } }),
@@ -353,19 +391,32 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
           },
         }),
       },
+      {
+        label: 'unset egressProxyEndpoint',
+        driver: createDriver({ egressProxyEndpoint: undefined }),
+      },
     ];
-    for (const m of mutations) {
-      assert.notEqual(
+    for (const m of volatileMutations) {
+      assert.equal(
         m.driver.computeContainerConfigFingerprint(),
         baseFp,
-        `Changing ${m.label} must invalidate container config fingerprint`,
+        `Changing ${m.label} must preserve container config fingerprint`,
       );
     }
 
-    // 2. Unchanged stopped container resumes via `start`
+    // 2. Stopped container with updated egress policy + proxy endpoint still reuses via `start`
     containerRunning = false;
+    containerPaused = false;
     calls.length = 0;
-    const vmReuse = createDriver();
+    appliedEgressModes.length = 0;
+    const vmReuse = createDriver({
+      egressPolicy: { mode: 'allowlist', allowedDomains: ['example.com'] },
+      egressProxyEndpoint: {
+        url: 'http://172.17.0.1:49999',
+        hostGatewayIp: '172.17.0.1',
+        port: 49999,
+      },
+    });
     const st2 = await vmReuse.ensureRunning();
     assert.equal(st2.waylandReady, true);
     assert.equal(secretPresentAtStart, true);
@@ -373,6 +424,27 @@ test('DockerVmDriver: reuses stopped container when fingerprint matches, recreat
     assert.equal(calls.filter((c) => c[0] === 'start').length, 1);
     assert.equal(calls.filter((c) => c[0] === 'rm').length, 0);
     assert.equal(calls.filter((c) => c[0] === 'run').length, 0);
+    assert.deepEqual(appliedEgressModes, ['allowlist']);
+
+    // 2b. Paused container with updated egress policy + proxy endpoint resumes via `unpause`
+    containerRunning = false;
+    containerPaused = true;
+    calls.length = 0;
+    appliedEgressModes.length = 0;
+    const vmResumePaused = createDriver({
+      egressPolicy: { mode: 'all', allowedDomains: [] },
+      egressProxyEndpoint: {
+        url: 'http://172.17.0.1:51111',
+        hostGatewayIp: '172.17.0.1',
+        port: 51111,
+      },
+    });
+    const stPausedResume = await vmResumePaused.resume();
+    assert.equal(stPausedResume.waylandReady, true);
+    assert.equal(calls.filter((c) => c[0] === 'unpause').length, 1, 'paused container with egress/proxy change must resume via unpause');
+    assert.equal(calls.filter((c) => c[0] === 'rm').length, 0);
+    assert.equal(calls.filter((c) => c[0] === 'run').length, 0);
+    assert.deepEqual(appliedEgressModes, ['all']);
 
     // 3. Changed linked folder readOnly flag -> must rm -f and run -d (never `start`)
     containerRunning = false;
@@ -834,12 +906,12 @@ test('WslVmDriver.isVmRunning(): caches within probeCacheTtlMs, deduplicates inf
   }
 });
 
-test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port, probes distinct ports concurrently, avoids poisoning vmRunningCache on closed port, and reattaches when open', async () => {
+test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port, probes distinct ports concurrently, caches negative vmRunning on closed port, and reattaches when open', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-inspect-ports-'));
   const origFetch = globalThis.fetch;
 
   try {
-    // 1. Identical persisted and current launcherPort on a closed port -> only ONE HTTP probe, does not falsely poison vmRunningCache to false
+    // 1. Identical persisted and current launcherPort on a closed port -> only ONE HTTP probe, caches vmRunning=false
     const driverSame = new WslVmDriver({
       baseDataDir: dir,
       displayPort: 18080,
@@ -872,8 +944,8 @@ test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port,
     assert.equal(fallbackFetchHealthCalls, 0, 'must skip fallback fetchGuestHealth when persisted.launcherPort === this.launcherPort');
     assert.equal(
       driverSame.getCachedVmRunning(),
-      undefined,
-      'closed HTTP port alone must not mark WSL distro stopped without checking wsl --list --running',
+      false,
+      'closed HTTP port with no active guest process must cache vmRunning=false within probeCacheTtlMs',
     );
 
     // 2. Live reattachment when persisted.launcherPort === this.launcherPort and port is open
@@ -920,14 +992,14 @@ test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port,
     assert.equal(resDiff, null);
     assert.equal(probedUrlsDiff.length, 2);
     assert.equal(maxInFlight, 2, 'distinct persisted and current launcherPorts must be probed concurrently');
-    assert.equal(driverDiff.getCachedVmRunning(), undefined);
+    assert.equal(driverDiff.getCachedVmRunning(), false);
   } finally {
     globalThis.fetch = origFetch;
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('WslVmDriver: cold start skips duplicate fetchGuestHealth after closed port probe, checks wsl --list --running once, and lifecycle mutations invalidate vmRunningCache', async () => {
+test('WslVmDriver: cold start skips duplicate fetchGuestHealth and redundant wsl --list --running after closed port probe, and lifecycle mutations invalidate vmRunningCache', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-cold-shortcircuit-'));
   const origFetch = globalThis.fetch;
   let activeToken = '';
@@ -977,12 +1049,12 @@ test('WslVmDriver: cold start skips duplicate fetchGuestHealth after closed port
       appliedAt: Date.now(),
     });
 
-    // Simulate cold Hub boot: inspectRunningMappedPorts sees closed port -> records launcherKnownClosed hint without poisoning vmRunningCache
+    // Simulate cold Hub boot: inspectRunningMappedPorts sees closed port -> caches vmRunning=false
     globalThis.fetch = (async () => {
       throw new Error('ECONNREFUSED');
     }) as typeof fetch;
     assert.equal(await driver.inspectRunningMappedPorts(), null);
-    assert.equal(driver.getCachedVmRunning(), undefined);
+    assert.equal(driver.getCachedVmRunning(), false);
 
     // Restore real fetch for post-spawn waitForGuestReady, and count any fetchGuestHealth before spawnWsl
     globalThis.fetch = origFetch;
@@ -1008,8 +1080,8 @@ test('WslVmDriver: cold start skips duplicate fetchGuestHealth after closed port
     assert.equal(fetchHealthCountBeforeSpawn, 0, 'cold ensureGuestStartedUnlocked must skip pre-launch fetchGuestHealth');
     assert.equal(
       wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length,
-      1,
-      'cold ensureGuestStartedUnlocked must check wsl --list --running --quiet once to terminate any orphaned WSL distro',
+      0,
+      'cold ensureGuestStartedUnlocked must skip redundant wsl --list --running --quiet when vmRunning is cached false',
     );
     assert.equal(
       wslCalls.filter((c) => c[0] === '--set-default-version').length,
@@ -1019,7 +1091,7 @@ test('WslVmDriver: cold start skips duplicate fetchGuestHealth after closed port
     // vmRunningCache must have been invalidated on spawn so isVmRunning() probes live state
     assert.equal(driver.getCachedVmRunning(), undefined);
     assert.equal(await driver.isVmRunning(), true);
-    assert.equal(wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length, 2);
+    assert.equal(wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length, 1);
 
     // Warm start: calling ensureRunning() while guest is healthy must reuse it without respawning
     const spawnCountBeforeWarm = spawnedProc ? 1 : 0;

@@ -1254,7 +1254,22 @@ export class RuntimeBootstrapManager {
 
       const engineLabel = engineDisplayName(this.state.runtimeEngine);
 
-      // 1. Check container/VM engine availability
+      // 1. Check container/VM engine availability.
+      // When the engine is already known active (or on WSL2 where `--list --quiet` does not
+      // depend on `--status`), start `hasImage()` alongside diagnostics so both probes overlap.
+      const canSpeculateImageCheck =
+        Boolean(this.driver.isEngineKnownActive?.()) || this.state.runtimeEngine === 'wsl2';
+      let speculativeImagePromise: Promise<boolean> | null = null;
+      if (canSpeculateImageCheck) {
+        try {
+          speculativeImagePromise = Promise.resolve(this.driver.hasImage(this.driver.image));
+        } catch (err) {
+          speculativeImagePromise = Promise.reject(err);
+        }
+        // Attach a safe settlement handler so an unavailable engine, throwing diagnostics,
+        // or stale/cancelled run never causes an unhandled rejection.
+        speculativeImagePromise.catch(() => undefined);
+      }
       let diag: EngineDiagnostics;
       try {
         diag = this.driver.getEngineDiagnostics
@@ -1303,11 +1318,13 @@ export class RuntimeBootstrapManager {
       this.patch({ phase: 'starting_engine' });
       let imageExists: boolean;
       const canOverlapImageCheck =
-        Boolean(this.driver.isEngineKnownActive?.()) || this.state.runtimeEngine === 'wsl2';
+        Boolean(this.driver.isEngineKnownActive?.()) ||
+        this.state.runtimeEngine === 'wsl2' ||
+        speculativeImagePromise !== null;
       if (canOverlapImageCheck) {
         const [engineRes, imageRes] = await Promise.allSettled([
           this.driver.ensureSystemStarted(signal),
-          this.driver.hasImage(this.driver.image),
+          speculativeImagePromise ?? this.driver.hasImage(this.driver.image),
         ]);
         if (isStale()) return this.getSnapshot();
         if (engineRes.status === 'rejected') {
