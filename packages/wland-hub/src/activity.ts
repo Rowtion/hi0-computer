@@ -10,6 +10,8 @@ import type {
   ErrorCode,
   McpToolName,
   PendingHostFolderLinkRequest,
+  PendingRiskyActionRequest,
+  RiskyActionDecision,
   VisualTracePhase,
   VisualTracePhaseKind,
   WorkspaceOutputItem,
@@ -44,6 +46,7 @@ export type ActivityStreamEvent =
       recentOutputs: WorkspaceOutputItem[];
       recentClients: Array<{ name: string; lastSeenAt: number }>;
       pendingFolderLinkRequests?: PendingHostFolderLinkRequest[];
+      pendingRiskyActionRequests?: PendingRiskyActionRequest[];
       liveHierarchies?: ActivityLiveHierarchy[];
       shellRuns?: ShellRunRecord[];
     }
@@ -98,6 +101,15 @@ export type ActivityStreamEvent =
       id: string;
       decision: 'allow' | 'deny';
       containerPath?: string;
+    }
+  | {
+      type: 'agent.risky_action.requested';
+      request: PendingRiskyActionRequest;
+    }
+  | {
+      type: 'agent.risky_action.resolved';
+      id: string;
+      decision: RiskyActionDecision | 'timeout';
     }
   | {
       type: 'space.linked_folders.updated';

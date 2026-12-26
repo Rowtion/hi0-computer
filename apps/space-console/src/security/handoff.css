@@ -60,6 +60,32 @@
   min-width: 0;
 }
 
+.hi0-handoff-bar__body--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.hi0-handoff-bar__headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-handoff-bar__sub {
+  font-size: 11.5px;
+  font-weight: 450;
+  color: var(--hi0-handoff-target-ink);
+  line-height: 1.3;
+}
+
+.hi0-handoff-bar__code {
+  max-width: min(360px, 100%);
+}
+
 .hi0-handoff-bar__reason {
   font-weight: 550;
   white-space: normal;

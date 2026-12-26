@@ -1093,6 +1093,9 @@ export function createDurableManagedAgentBackend(
         ...(patch.apiKey !== undefined ? { apiKey: patch.apiKey } : {}),
         ...(patch.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(patch.effortMode !== undefined ? { effortMode: patch.effortMode } : {}),
+        ...(typeof patch.askBeforeRiskyActions === 'boolean'
+          ? { askBeforeRiskyActions: patch.askBeforeRiskyActions }
+          : {}),
       });
     },
 

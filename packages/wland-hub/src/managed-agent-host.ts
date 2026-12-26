@@ -46,6 +46,8 @@ import {
   type RememberUserProfileResult,
   type SandboxExecutionBackend,
   type SandboxImageAttachment,
+  type SandboxRiskyActionApprovalDecision,
+  type SandboxRiskyActionApprovalRequest,
   type SandboxToolActivityEvent,
   type SharedCapabilityRegistry,
   type UiSynthesisProgressEvent,
@@ -63,6 +65,8 @@ import type {
   ManagedMessage,
   ManagedModelInfo,
   ManagedProviderId,
+  PendingRiskyActionRequest,
+  RiskyActionDecision,
   ManagedProviderModelsResponse,
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
@@ -190,6 +194,7 @@ export interface ManagedProviderConfigPatch {
   apiKey?: string;
   clearApiKey?: boolean;
   effortMode?: ManagedEffortMode;
+  askBeforeRiskyActions?: boolean;
   setActive?: boolean;
 }
 
@@ -740,6 +745,11 @@ export interface ManagedAgentHost {
     patch: ManagedScheduleUpdatePatch,
   ): ManagedTaskSchedule | null;
   deleteSchedule(scheduleId: string): boolean;
+  listPendingRiskyActions(): PendingRiskyActionRequest[];
+  resolveRiskyAction(
+    id: string,
+    decision: RiskyActionDecision,
+  ): { ok: true; id: string; decision: RiskyActionDecision } | { ok: false; error: string };
   nudgeScheduler(): void;
   runSchedulerTick(now?: number): Promise<void>;
   close(): Promise<void>;
@@ -939,6 +949,7 @@ function createDefaultInMemoryBackend(
   const providerStore = new Map<ManagedProviderId, StoredProviderSecret>();
   let activeProvider: ManagedProviderId = 'anthropic';
   let effortMode: ManagedEffortMode = 'auto_fast';
+  let askBeforeRiskyActions = true;
   let activeSessionId: string | null = null;
 
   const sessions = new Map<string, InternalSessionRecord>();
@@ -1190,6 +1201,7 @@ function createDefaultInMemoryBackend(
       ...(cur.protocol ? { protocol: cur.protocol } : {}),
       ...(cur.label ? { label: cur.label } : {}),
       effortMode,
+      askBeforeRiskyActions,
       hasApiKey: activeHasKey,
       ...(activeHasKey ? { maskedApiKey: maskSecretKey(cur.apiKey) } : {}),
       oauthConnected: cur.oauthConnected,
@@ -1816,6 +1828,9 @@ function createDefaultInMemoryBackend(
           throw new Error(`Invalid effortMode: ${String(patch.effortMode)}`);
         }
         effortMode = patch.effortMode;
+      }
+      if (typeof patch.askBeforeRiskyActions === 'boolean') {
+        askBeforeRiskyActions = patch.askBeforeRiskyActions;
       }
       if (
         patch.activeProvider !== undefined ||
@@ -2936,6 +2951,40 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     const safeSummary = redactSecretText(rawSummary);
     const key = `${ev.sessionId}:${ev.callId}`;
 
+    if (ev.phase === 'awaiting_approval' || ev.phase === 'approved') {
+      kernelActionSeq += 1;
+      const actionId = `mact_${kernelActionSeq}`;
+      const now = Date.now();
+      const approvalNote =
+        ev.phase === 'awaiting_approval'
+          ? `Awaiting approval: ${redactSecretText(ev.riskyAction?.reason || safeSummary)}`
+          : `Approved once: ${redactSecretText(ev.riskyAction?.reason || safeSummary)}`;
+      const entry: ActivityEntry = {
+        actionId,
+        client,
+        userId: user.userId,
+        userDisplayName: user.displayName,
+        userColor: user.color,
+        sessionId: ev.sessionId,
+        tier,
+        tool: mappedTool,
+        summary: approvalNote,
+        status: ev.phase === 'awaiting_approval' ? 'running' : 'ok',
+        startedAt: now,
+        ...(ev.phase === 'approved' ? { finishedAt: now, elapsedMs: 0 } : {}),
+        outputTail: '',
+      };
+      deps.activityLog.unshift(entry);
+      if (deps.activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
+      }
+      deps.broadcastActivityEvent({
+        type: ev.phase === 'awaiting_approval' ? 'activity.start' : 'activity.done',
+        entry: { ...entry },
+      });
+      return;
+    }
+
     if (ev.phase === 'blocked') {
       kernelActionSeq += 1;
       const actionId = `mact_${kernelActionSeq}`;
@@ -3205,6 +3254,177 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     };
   }
 
+  interface PendingRiskyActionEntry {
+    request: PendingRiskyActionRequest;
+    resolve: (decision: SandboxRiskyActionApprovalDecision) => void;
+    cleanup: () => void;
+  }
+
+  const pendingRiskyActions = new Map<string, PendingRiskyActionEntry>();
+
+  function listPendingRiskyActions(): PendingRiskyActionRequest[] {
+    return Array.from(pendingRiskyActions.values()).map((entry) => entry.request);
+  }
+
+  function resolveRiskyAction(
+    id: string,
+    decision: RiskyActionDecision,
+  ): { ok: true; id: string; decision: RiskyActionDecision } | { ok: false; error: string } {
+    const entry = pendingRiskyActions.get(id);
+    if (!entry) {
+      return { ok: false, error: `Pending risky action "${id}" not found or already resolved.` };
+    }
+    pendingRiskyActions.delete(id);
+    entry.cleanup();
+
+    if (decision === 'pause_agent') {
+      const pauseReason = `Paused before risky ${entry.request.toolName}: ${entry.request.reason}`;
+      deps.arbiter.requestHumanTakeover({
+        windowId: 'workspace',
+        kind: 'review',
+        reason: pauseReason,
+      });
+      deps.broadcastControlEvent({
+        type: 'takeover.requested',
+        seq: deps.nextSeq(),
+        epoch: deps.arbiter.getSnapshot().epoch,
+        windowId: 'workspace',
+        kind: 'review',
+        reason: pauseReason,
+      });
+      deps.broadcastControlEvent(deps.makeStateEvent());
+    }
+
+    deps.broadcastActivityEvent({
+      type: 'agent.risky_action.resolved',
+      id,
+      decision,
+    });
+
+    if (decision === 'allow_once') {
+      entry.resolve({
+        decision: 'allow_once',
+        approvedArgsHash: entry.request.argsHash,
+      });
+    } else if (decision === 'pause_agent') {
+      entry.resolve({
+        decision: 'pause_agent',
+        reason: `Agent paused by user before ${entry.request.toolName} (${entry.request.reason}).`,
+      });
+    } else {
+      entry.resolve({
+        decision: 'deny',
+        reason: `User denied risky ${entry.request.toolName} action (${entry.request.reason}).`,
+      });
+    }
+
+    return { ok: true, id, decision };
+  }
+
+  function requestSandboxRiskyActionApproval(
+    req: SandboxRiskyActionApprovalRequest,
+  ): Promise<SandboxRiskyActionApprovalDecision> {
+    const publicConfig = backendRef?.getPublicConfig();
+    if (publicConfig?.askBeforeRiskyActions === false) {
+      return Promise.resolve({
+        decision: 'allow_once',
+        approvedArgsHash: req.argsHash,
+      });
+    }
+
+    if (req.signal?.aborted) {
+      return Promise.resolve({
+        decision: 'deny',
+        reason: 'Session cancelled while awaiting risky action approval.',
+      });
+    }
+
+    const requestId = `risk_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`;
+    const now = Date.now();
+    const pendingReq: PendingRiskyActionRequest = {
+      id: requestId,
+      sessionId: req.sessionId,
+      callId: req.callId,
+      toolName: req.toolName,
+      category: req.category,
+      label: req.label,
+      reason: redactSecretText(req.reason),
+      target: redactSecretText(req.target),
+      ...(req.command ? { command: redactSecretText(req.command) } : {}),
+      ...(req.cwd ? { cwd: req.cwd } : {}),
+      ...(req.path ? { path: redactSecretText(req.path) } : {}),
+      argsHash: req.argsHash,
+      client: 'Managed Agent',
+      requestedAt: now,
+      expiresAt: now + req.timeoutMs,
+    };
+
+    return new Promise<SandboxRiskyActionApprovalDecision>((resolveDecision) => {
+      let settled = false;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        pendingRiskyActions.delete(requestId);
+        deps.broadcastActivityEvent({
+          type: 'agent.risky_action.resolved',
+          id: requestId,
+          decision: 'deny',
+        });
+        resolveDecision({
+          decision: 'deny',
+          reason: 'Session cancelled while awaiting risky action approval.',
+        });
+      };
+
+      const cleanup = () => {
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        req.signal?.removeEventListener('abort', onAbort);
+      };
+
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        pendingRiskyActions.delete(requestId);
+        deps.broadcastActivityEvent({
+          type: 'agent.risky_action.resolved',
+          id: requestId,
+          decision: 'timeout',
+        });
+        resolveDecision({
+          decision: 'timeout',
+          reason: `Timed out waiting for approval of ${req.toolName} (${req.reason}).`,
+        });
+      }, req.timeoutMs);
+      timeoutTimer.unref?.();
+
+      if (req.signal) {
+        req.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      pendingRiskyActions.set(requestId, {
+        request: pendingReq,
+        resolve: (decision) => {
+          if (settled) return;
+          settled = true;
+          resolveDecision(decision);
+        },
+        cleanup,
+      });
+
+      deps.broadcastActivityEvent({
+        type: 'agent.risky_action.requested',
+        request: pendingReq,
+      });
+    });
+  }
+
   const sandboxBackend: SandboxExecutionBackend = {
     checkControlGate: checkSandboxControlGate,
     getWorkspaceRoot: () => deps.getCurrentSpaceState().spaceDir || deps.workspaceDir,
@@ -3241,6 +3461,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         stderr: res.stderr,
       };
     },
+    requestRiskyActionApproval: requestSandboxRiskyActionApproval,
     onActivity: recordKernelToolActivity,
   };
 
@@ -4230,6 +4451,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     deleteSchedule(scheduleId) {
       return requireSchedulerBackend().deleteSchedule(scheduleId);
     },
+    listPendingRiskyActions,
+    resolveRiskyAction,
     nudgeScheduler() {
       schedulerRef?.nudge();
     },
@@ -4239,6 +4462,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
     },
     async close() {
+      for (const [id, entry] of [...pendingRiskyActions.entries()]) {
+        pendingRiskyActions.delete(id);
+        entry.cleanup();
+        entry.resolve({
+          decision: 'deny',
+          reason: 'Hub closed while awaiting risky action approval.',
+        });
+      }
       schedulerRef?.close();
       await backend.close();
     },

@@ -358,9 +358,48 @@ export function createManagedAgentRouteController(
           ...(isValidManagedEffortMode(body.effortMode)
             ? { effortMode: body.effortMode as ManagedEffortMode }
             : {}),
+          ...(typeof body.askBeforeRiskyActions === 'boolean'
+            ? { askBeforeRiskyActions: body.askBeforeRiskyActions }
+            : {}),
           ...(typeof body.setActive === 'boolean' ? { setActive: body.setActive } : {}),
         });
         sendJson(res, 200, updated);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
+    // GET /api/managed/risky-actions
+    if (method === 'GET' && pathname === '/api/managed/risky-actions') {
+      sendJson(res, 200, {
+        ok: true,
+        pending: host.listPendingRiskyActions(),
+      });
+      return true;
+    }
+
+    // POST /api/managed/risky-actions/:id/decision
+    const riskyDecisionMatch = /^\/api\/managed\/risky-actions\/([^/]+)\/decision$/.exec(pathname);
+    if (method === 'POST' && riskyDecisionMatch) {
+      try {
+        const actionId = decodeURIComponent(riskyDecisionMatch[1]!);
+        const body = await readJsonBody(req);
+        const decision = body.decision;
+        if (decision !== 'allow_once' && decision !== 'deny' && decision !== 'pause_agent') {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_DECISION',
+            error: 'decision must be one of "allow_once", "deny", or "pause_agent".',
+          });
+          return true;
+        }
+        const resolved = host.resolveRiskyAction(actionId, decision);
+        if (!resolved.ok) {
+          sendJson(res, 404, resolved);
+          return true;
+        }
+        sendJson(res, 200, resolved);
       } catch (err) {
         sendErrorFromException(sendJson, res, err);
       }

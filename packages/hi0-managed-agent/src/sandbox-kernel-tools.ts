@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   constants as fsConstants,
   type Dirent,
@@ -23,6 +23,7 @@ export const MAX_GREP_SCAN_FILE_BYTES = 4 * 1024 * 1024;
 export const MAX_WRITE_FILE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
 export const MAX_SHELL_TIMEOUT_MS = 180_000;
+export const DEFAULT_RISKY_ACTION_APPROVAL_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
 const WALK_DIR_CONCURRENCY = 8;
 const GREP_FILE_CONCURRENCY = 8;
@@ -74,8 +75,58 @@ export interface SandboxShellExecResult {
   aborted?: boolean;
 }
 
+export type RiskyActionCategory =
+  | 'recursive_delete'
+  | 'forced_git_mutation'
+  | 'privilege_escalation'
+  | 'disk_utility'
+  | 'system_or_credential_tampering'
+  | 'sensitive_path_write';
+
+export interface RiskyActionAssessment {
+  risky: true;
+  category: RiskyActionCategory;
+  label: string;
+  reason: string;
+  target: string;
+}
+
+export interface SandboxRiskyActionApprovalRequest {
+  toolName: 'shell' | 'edit_file' | 'write_file';
+  callId: string;
+  sessionId: string;
+  argsHash: string;
+  category: RiskyActionCategory;
+  label: string;
+  reason: string;
+  command?: string;
+  cwd?: string;
+  path?: string;
+  target: string;
+  signal?: AbortSignal;
+  timeoutMs: number;
+}
+
+export type SandboxRiskyActionApprovalDecision =
+  | {
+      decision: 'allow_once';
+      approvedArgsHash: string;
+    }
+  | {
+      decision: 'deny';
+      reason?: string;
+    }
+  | {
+      decision: 'pause_agent';
+      reason?: string;
+    }
+  | {
+      decision: 'timeout';
+      reason?: string;
+    };
+
 export interface SandboxToolActivityEvent {
-  phase: 'start' | 'chunk' | 'done' | 'blocked';
+  phase: 'start' | 'chunk' | 'done' | 'blocked' | 'awaiting_approval' | 'approved';
   toolName: SandboxKernelToolName;
   callId: string;
   sessionId: string;
@@ -88,6 +139,13 @@ export interface SandboxToolActivityEvent {
   errorCode?: ErrorCode;
   outputPreview?: string;
   elapsedMs?: number;
+  riskyAction?: {
+    category: RiskyActionCategory;
+    label: string;
+    reason: string;
+    target: string;
+    argsHash: string;
+  };
 }
 
 /**
@@ -111,6 +169,10 @@ export interface SandboxExecutionBackend {
     command: string,
     options: SandboxShellExecOptions,
   ) => Promise<SandboxShellExecResult>;
+  requestRiskyActionApproval?: (
+    request: SandboxRiskyActionApprovalRequest,
+  ) => Promise<SandboxRiskyActionApprovalDecision>;
+  riskyActionApprovalTimeoutMs?: number;
   onActivity?: (event: SandboxToolActivityEvent) => void;
 }
 
@@ -1426,6 +1488,325 @@ function formatBoundedShellOutput(
   return truncateHeadTailUtf8(joined, maxTotalBytes).text;
 }
 
+function canonicalJsonForRiskyHash(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return Number.isFinite(value) || typeof value === 'boolean' ? JSON.stringify(value) : 'null';
+  }
+  if (typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonForRiskyHash(item)).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    const parts = keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonForRiskyHash(obj[k])}`);
+    return `{${parts.join(',')}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+/**
+ * Computes `sha256(toolName + ':' + canonicalJson(args))` to bind single-use approvals
+ * to the exact normalized tool invocation.
+ */
+export function computeRiskyActionArgsHash(
+  toolName: 'shell' | 'edit_file' | 'write_file',
+  args: Record<string, unknown>,
+): string {
+  const payload = `${toolName}:${canonicalJsonForRiskyHash(args)}`;
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+function normalizeRiskyToolArgs(
+  toolName: 'shell' | 'edit_file' | 'write_file',
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  if (toolName === 'shell') {
+    const command = typeof input.command === 'string' ? input.command.trim() : '';
+    const cwd =
+      typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : '/workspace';
+    return {
+      command,
+      cwd,
+      ...(typeof input.timeout_ms === 'number' && Number.isFinite(input.timeout_ms)
+        ? { timeout_ms: Math.trunc(input.timeout_ms) }
+        : {}),
+    };
+  }
+  if (toolName === 'edit_file') {
+    return {
+      path: typeof input.path === 'string' ? input.path.trim() : '',
+      old_string: typeof input.old_string === 'string' ? input.old_string : '',
+      new_string: typeof input.new_string === 'string' ? input.new_string : '',
+      replace_all: input.replace_all === true,
+    };
+  }
+  return {
+    path: typeof input.path === 'string' ? input.path.trim() : '',
+    content: typeof input.content === 'string' ? input.content : '',
+  };
+}
+
+const ENV_SAFE_SUFFIX_RE = /^\.env\.(?:example|sample|template|dist)$/i;
+const SENSITIVE_PRIVATE_KEY_BASENAMES = new Set([
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  'id_xmss',
+]);
+const SENSITIVE_KEY_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+const SENSITIVE_CREDENTIAL_EXT_RE = /\.(?:keychain|keychain-db|kdbx)$/i;
+const SENSITIVE_CREDENTIAL_BASENAMES = new Set([
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  'credentials.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+]);
+
+function classifySensitiveFilePath(rawPath: string): { reason: string } | null {
+  const normalized = rawPath.trim().replace(/\\/g, '/');
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  const segments = lower.split('/').filter(Boolean);
+  const leaf = segments[segments.length - 1] ?? '';
+
+  if (
+    segments.includes('.ssh') ||
+    /(?:^|\/)\.ssh(?:\/|$)/i.test(normalized) ||
+    /^~\/\.ssh(?:\/|$)/i.test(normalized)
+  ) {
+    return { reason: 'Modifies SSH configuration or keys' };
+  }
+
+  if (leaf === '.env' || (leaf.startsWith('.env.') && !ENV_SAFE_SUFFIX_RE.test(leaf))) {
+    return { reason: 'Modifies environment secrets file (.env)' };
+  }
+
+  if (
+    SENSITIVE_CREDENTIAL_BASENAMES.has(leaf) ||
+    SENSITIVE_CREDENTIAL_EXT_RE.test(leaf) ||
+    /(?:^|\/)\.aws\/(?:credentials|config)$/i.test(lower) ||
+    /(?:^|\/)\.docker\/config\.json$/i.test(lower) ||
+    /(?:^|\/)\.kube\/config$/i.test(lower) ||
+    /(?:^|\/)keychain(?:s)?(?:\/|$)/i.test(lower)
+  ) {
+    return { reason: 'Modifies keychain or credential store' };
+  }
+
+  if (
+    !leaf.endsWith('.pub') &&
+    (SENSITIVE_PRIVATE_KEY_BASENAMES.has(leaf) || SENSITIVE_KEY_EXT_RE.test(leaf))
+  ) {
+    return { reason: 'Modifies private key file' };
+  }
+
+  return null;
+}
+
+const SHELL_RM_RECURSIVE_RE =
+  /(?:^|[\s;|&(])rm(?=\s)(?:[^\n;|&]*?\s)(?:--recursive\b|-[a-zA-Z]*[rR][a-zA-Z]*\b)/;
+const SHELL_GIT_FORCE_PUSH_RE =
+  /(?:^|[\s;|&(])git\s+(?:-[a-zA-Z]\s+\S+\s+)*push(?=\s)(?:[^\n;|&]*?\s)(?:--force(?:-with-lease)?\b|-f\b|\+[^\s]+)/;
+const SHELL_GIT_RESET_HARD_RE =
+  /(?:^|[\s;|&(])git\s+(?:-[a-zA-Z]\s+\S+\s+)*reset(?=\s)(?:[^\n;|&]*?\s)--hard\b/;
+const SHELL_GIT_CLEAN_FORCE_RE =
+  /(?:^|[\s;|&(])git\s+(?:-[a-zA-Z]\s+\S+\s+)*clean(?=\s)(?:[^\n;|&]*?\s)(?:--force\b|-[a-zA-Z]*f[a-zA-Z]*\b)/;
+const SHELL_SUDO_RE = /(?:^|[;&|(\n]|\$\()\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo|doas)\b/;
+const SHELL_SU_ROOT_RE = /(?:^|[;&|(\n]|\$\()\s*su\s+(?:-|root\b)/;
+const SHELL_DISK_DD_RE = /(?:^|[\s;|&(])dd\s+[^\n;|&]*\b(?:of|if)=/;
+const SHELL_DISK_MKFS_RE = /(?:^|[\s;|&(])(?:mkfs(?:\.[a-z0-9_+-]+)?|fdisk|parted|wipefs|shred)\b/;
+const SHELL_PKG_REMOVE_RE =
+  /(?:^|[\s;|&(])(?:(?:apt|apt-get|yum|dnf|apk)\s+(?:remove|purge|autoremove)\b|dpkg\s+(?:-r|-P|--remove|--purge)\b|pacman\s+-R|brew\s+(?:uninstall|remove)\b)/;
+const SHELL_CHMOD_CHOWN_DANGEROUS_RE =
+  /(?:^|[\s;|&(])(?:chmod\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive|0?777)\b|chown\s+(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\b)/;
+const SHELL_CREDENTIAL_TAMPER_RE =
+  /(?:~\/\.ssh\b|\/\.ssh\/|\/etc\/(?:passwd|shadow|sudoers)\b|\.aws\/credentials\b|\.git-credentials\b|\.kube\/config\b|\.netrc\b|\bsecurity\s+delete-|\bsecret-tool\b|\bgpg\s+--delete)/i;
+const SHELL_SENSITIVE_WRITE_RE =
+  /(?:>|>>|\b(?:tee|rm|mv|cp|truncate|sed\s+-i)\b)[^\n;|&]*(?:\.env(?:\.[a-zA-Z0-9_-]+)?\b|id_rsa\b|id_ed25519\b|\.(?:pem|key|p12|pfx)\b)/i;
+
+function classifyRiskyShellCommand(command: string, cwd?: string): RiskyActionAssessment | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+  const inLinkedFolder =
+    /\/projects\//.test(trimmed) || (typeof cwd === 'string' && cwd.trim().startsWith('/projects/'));
+
+  if (SHELL_RM_RECURSIVE_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'recursive_delete',
+      label: 'Risky shell command',
+      reason: inLinkedFolder ? 'Recursive delete in linked folder' : 'Recursive file deletion',
+      target: trimmed,
+    };
+  }
+
+  if (SHELL_GIT_FORCE_PUSH_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'forced_git_mutation',
+      label: 'Risky shell command',
+      reason: 'Forced git push can overwrite remote history',
+      target: trimmed,
+    };
+  }
+
+  if (SHELL_GIT_RESET_HARD_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'forced_git_mutation',
+      label: 'Risky shell command',
+      reason: 'Hard git reset discards uncommitted changes',
+      target: trimmed,
+    };
+  }
+
+  if (SHELL_GIT_CLEAN_FORCE_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'forced_git_mutation',
+      label: 'Risky shell command',
+      reason: 'Forced git clean deletes untracked files',
+      target: trimmed,
+    };
+  }
+
+  if (SHELL_SUDO_RE.test(trimmed) || SHELL_SU_ROOT_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'privilege_escalation',
+      label: 'Risky shell command',
+      reason: 'Privilege escalation command',
+      target: trimmed,
+    };
+  }
+
+  if (SHELL_DISK_DD_RE.test(trimmed) || SHELL_DISK_MKFS_RE.test(trimmed)) {
+    return {
+      risky: true,
+      category: 'disk_utility',
+      label: 'Risky shell command',
+      reason: 'Low-level disk or erase utility',
+      target: trimmed,
+    };
+  }
+
+  if (
+    SHELL_PKG_REMOVE_RE.test(trimmed) ||
+    SHELL_CHMOD_CHOWN_DANGEROUS_RE.test(trimmed) ||
+    SHELL_CREDENTIAL_TAMPER_RE.test(trimmed) ||
+    SHELL_SENSITIVE_WRITE_RE.test(trimmed)
+  ) {
+    return {
+      risky: true,
+      category: 'system_or_credential_tampering',
+      label: 'Risky shell command',
+      reason: 'System package, permission, or credential modification',
+      target: trimmed,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Deterministic pre-execution risky-action classifier for mutating kernel tools
+ * (`shell`, `edit_file`, `write_file`). Read-only tools always return `null`.
+ */
+export function classifyRiskyAction(
+  toolName: SandboxKernelToolName,
+  input: Record<string, unknown>,
+): RiskyActionAssessment | null {
+  if (toolName === 'shell') {
+    const command = typeof input.command === 'string' ? input.command : '';
+    const cwd = typeof input.cwd === 'string' ? input.cwd : undefined;
+    return classifyRiskyShellCommand(command, cwd);
+  }
+  if (toolName === 'edit_file' || toolName === 'write_file') {
+    const rawPath = typeof input.path === 'string' ? input.path.trim() : '';
+    const sensitive = classifySensitiveFilePath(rawPath);
+    if (!sensitive) return null;
+    return {
+      risky: true,
+      category: 'sensitive_path_write',
+      label: toolName === 'edit_file' ? 'Sensitive file edit' : 'Sensitive file write',
+      reason: sensitive.reason,
+      target: rawPath,
+    };
+  }
+  return null;
+}
+
+async function awaitRiskyActionApproval(
+  backend: SandboxExecutionBackend,
+  request: SandboxRiskyActionApprovalRequest,
+): Promise<SandboxRiskyActionApprovalDecision | { decision: 'cancelled' }> {
+  const callback = backend.requestRiskyActionApproval;
+  if (!callback) {
+    return { decision: 'allow_once', approvedArgsHash: request.argsHash };
+  }
+  if (request.signal?.aborted) {
+    return { decision: 'cancelled' };
+  }
+
+  const timeoutMs =
+    typeof request.timeoutMs === 'number' && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+      ? Math.trunc(request.timeoutMs)
+      : DEFAULT_RISKY_ACTION_APPROVAL_TIMEOUT_MS;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+
+  const racePromises: Array<
+    Promise<SandboxRiskyActionApprovalDecision | { decision: 'cancelled' }>
+  > = [
+    Promise.resolve()
+      .then(() => callback(request))
+      .catch((err) => ({
+        decision: 'deny' as const,
+        reason: err instanceof Error ? err.message : String(err),
+      })),
+  ];
+
+  racePromises.push(
+    new Promise<SandboxRiskyActionApprovalDecision>((resolveTimeout) => {
+      timer = setTimeout(() => {
+        resolveTimeout({
+          decision: 'timeout',
+          reason: `Approval request timed out after ${timeoutMs}ms.`,
+        });
+      }, timeoutMs);
+    }),
+  );
+
+  if (request.signal) {
+    racePromises.push(
+      new Promise<{ decision: 'cancelled' }>((resolveAbort) => {
+        onAbort = () => resolveAbort({ decision: 'cancelled' });
+        request.signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    );
+  }
+
+  try {
+    return await Promise.race(racePromises);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (request.signal && onAbort) {
+      request.signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 /**
  * Create the 6 Sandboxed `fx` Kernel Coding Primitives (`FxAgentHostTool[]`).
  *
@@ -1465,6 +1846,173 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           elapsedMs: Date.now() - startedAt,
         });
         return makeToolErrorResult('HUMAN_IN_CONTROL', msg);
+      }
+
+      if (
+        (toolName === 'shell' || toolName === 'edit_file' || toolName === 'write_file') &&
+        backend.requestRiskyActionApproval
+      ) {
+        const assessment = classifyRiskyAction(toolName, input);
+        if (assessment) {
+          const normalizedArgs = normalizeRiskyToolArgs(toolName, input);
+          const argsHash = computeRiskyActionArgsHash(toolName, normalizedArgs);
+          const approvalTimeoutMs =
+            typeof backend.riskyActionApprovalTimeoutMs === 'number' &&
+            Number.isFinite(backend.riskyActionApprovalTimeoutMs) &&
+            backend.riskyActionApprovalTimeoutMs > 0
+              ? Math.trunc(backend.riskyActionApprovalTimeoutMs)
+              : DEFAULT_RISKY_ACTION_APPROVAL_TIMEOUT_MS;
+          const riskyMeta = {
+            category: assessment.category,
+            label: assessment.label,
+            reason: assessment.reason,
+            target: assessment.target,
+            argsHash,
+          };
+
+          emitActivity(backend, {
+            phase: 'awaiting_approval',
+            toolName,
+            callId,
+            sessionId,
+            input,
+            summary,
+            riskyAction: riskyMeta,
+          });
+
+          const approvalResult = await awaitRiskyActionApproval(backend, {
+            toolName,
+            callId,
+            sessionId,
+            argsHash,
+            category: assessment.category,
+            label: assessment.label,
+            reason: assessment.reason,
+            ...(toolName === 'shell'
+              ? {
+                  command: typeof normalizedArgs.command === 'string' ? normalizedArgs.command : '',
+                  cwd: typeof normalizedArgs.cwd === 'string' ? normalizedArgs.cwd : '/workspace',
+                }
+              : {
+                  path: typeof normalizedArgs.path === 'string' ? normalizedArgs.path : '',
+                }),
+            target: assessment.target,
+            signal: context?.signal,
+            timeoutMs: approvalTimeoutMs,
+          });
+
+          if (approvalResult.decision === 'cancelled') {
+            const msg = `Risky ${toolName} action cancelled while awaiting user approval.`;
+            emitActivity(backend, {
+              phase: 'blocked',
+              toolName,
+              callId,
+              sessionId,
+              input,
+              summary,
+              ok: false,
+              isError: true,
+              errorCode: 'TIMEOUT',
+              outputPreview: msg,
+              elapsedMs: Date.now() - startedAt,
+              riskyAction: riskyMeta,
+            });
+            return makeToolErrorResult('CANCELLED', msg);
+          }
+
+          if (approvalResult.decision === 'timeout') {
+            const msg =
+              approvalResult.reason ||
+              `Risky ${toolName} action timed out waiting for user approval.`;
+            emitActivity(backend, {
+              phase: 'blocked',
+              toolName,
+              callId,
+              sessionId,
+              input,
+              summary,
+              ok: false,
+              isError: true,
+              errorCode: 'TIMEOUT',
+              outputPreview: msg,
+              elapsedMs: Date.now() - startedAt,
+              riskyAction: riskyMeta,
+            });
+            return makeToolErrorResult('TIMEOUT', msg);
+          }
+
+          if (approvalResult.decision === 'pause_agent') {
+            const msg =
+              approvalResult.reason ||
+              `User paused the agent for risky ${toolName} action (${assessment.reason}). Awaiting human takeover.`;
+            emitActivity(backend, {
+              phase: 'blocked',
+              toolName,
+              callId,
+              sessionId,
+              input,
+              summary,
+              ok: false,
+              isError: true,
+              errorCode: 'HUMAN_IN_CONTROL',
+              outputPreview: msg,
+              elapsedMs: Date.now() - startedAt,
+              riskyAction: riskyMeta,
+            });
+            return makeToolErrorResult('HUMAN_IN_CONTROL', msg);
+          }
+
+          if (approvalResult.decision === 'deny') {
+            const msg =
+              approvalResult.reason ||
+              `User denied risky ${toolName} action (${assessment.reason}). Choose a safer approach or ask the user.`;
+            emitActivity(backend, {
+              phase: 'blocked',
+              toolName,
+              callId,
+              sessionId,
+              input,
+              summary,
+              ok: false,
+              isError: true,
+              errorCode: 'ACTION_BLOCKED',
+              outputPreview: msg,
+              elapsedMs: Date.now() - startedAt,
+              riskyAction: riskyMeta,
+            });
+            return makeToolErrorResult('ACTION_BLOCKED', msg);
+          }
+
+          if (approvalResult.approvedArgsHash !== argsHash) {
+            const msg = `Approval argument hash mismatch for ${toolName}; execution blocked.`;
+            emitActivity(backend, {
+              phase: 'blocked',
+              toolName,
+              callId,
+              sessionId,
+              input,
+              summary,
+              ok: false,
+              isError: true,
+              errorCode: 'ACTION_BLOCKED',
+              outputPreview: msg,
+              elapsedMs: Date.now() - startedAt,
+              riskyAction: riskyMeta,
+            });
+            return makeToolErrorResult('ACTION_BLOCKED', msg);
+          }
+
+          emitActivity(backend, {
+            phase: 'approved',
+            toolName,
+            callId,
+            sessionId,
+            input,
+            summary,
+            ok: true,
+            riskyAction: riskyMeta,
+          });
+        }
       }
 
       emitActivity(backend, {

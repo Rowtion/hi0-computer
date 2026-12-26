@@ -1365,6 +1365,12 @@ export class ManagedSessionStore {
     this.hardenPermissions();
   }
 
+  getAskBeforeRiskyActions(): boolean {
+    const raw = this.getSetting('ask_before_risky_actions');
+    if (raw === 'false' || raw === '0') return false;
+    return true;
+  }
+
   /**
    * Returns masked public provider configuration safe to expose over `/api/managed/status`
    * and `/api/managed/providers` — NEVER contains raw API keys or OAuth tokens.
@@ -1372,6 +1378,7 @@ export class ManagedSessionStore {
   getPublicConfig(): ManagedProviderPublicConfig {
     const activeProvider = this.getActiveProviderId();
     const effortMode = this.getEffortMode();
+    const askBeforeRiskyActions = this.getAskBeforeRiskyActions();
     const activePreset = this.getPreset(activeProvider);
     const rows = this.listRawCredentialRows();
     const rowById = new Map<ManagedProviderId, ProviderCredentialRow>();
@@ -1485,6 +1492,7 @@ export class ManagedSessionStore {
       ...(activeProtocol ? { protocol: activeProtocol } : {}),
       ...(activeLabel ? { label: activeLabel } : {}),
       effortMode,
+      askBeforeRiskyActions,
       hasApiKey,
       ...(maskedApiKey ? { maskedApiKey } : {}),
       oauthConnected,
@@ -1614,6 +1622,13 @@ export class ManagedSessionStore {
           throw new Error(`Unsupported effortMode: ${String(update.effortMode)}`);
         }
         this.setSetting('effort_mode', update.effortMode);
+      }
+
+      if (typeof update.askBeforeRiskyActions === 'boolean') {
+        this.setSetting(
+          'ask_before_risky_actions',
+          update.askBeforeRiskyActions ? 'true' : 'false',
+        );
       }
 
       const preset = this.getPreset(resolvedTarget);

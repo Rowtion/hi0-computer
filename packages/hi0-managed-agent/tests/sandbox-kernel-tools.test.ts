@@ -16,14 +16,18 @@ import type { ControlState } from '@hi0/protocol';
 import { createFxAgent, type FxAgentHostTool, type FxToolContext, type FxToolResult } from 'libfx';
 import { local } from 'libfx/durable-local';
 import {
+  classifyRiskyAction,
+  computeRiskyActionArgsHash,
   createSandboxKernelTools,
   MAX_GLOB_LISTED_MATCHES,
   MAX_IMAGE_FILE_BYTES,
   MAX_READ_FILE_BYTES,
   MAX_TOOL_RESULT_BYTES,
   type SandboxLinkedRoot,
+  type SandboxRiskyActionApprovalRequest,
   type SandboxShellExecOptions,
   type SandboxShellExecResult,
+  type SandboxToolActivityEvent,
 } from '../src/sandbox-kernel-tools.js';
 
 const tempDirs: string[] = [];
@@ -971,5 +975,134 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const escapeRes = await tools.read_file!.execute({ path: 'outside_link.txt' }, ctx);
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
+  });
+
+  it('classifies destructive shell commands and sensitive file paths deterministically while ignoring read-only tools', () => {
+    // High-risk shell commands
+    assert.equal(classifyRiskyAction('shell', { command: 'rm -rf /projects/app/dist' })?.category, 'recursive_delete');
+    assert.equal(classifyRiskyAction('shell', { command: 'cd /projects/app && rm -r build' })?.category, 'recursive_delete');
+    assert.equal(classifyRiskyAction('shell', { command: 'git push --force origin main' })?.category, 'forced_git_mutation');
+    assert.equal(classifyRiskyAction('shell', { command: 'git reset --hard HEAD~1' })?.category, 'forced_git_mutation');
+    assert.equal(classifyRiskyAction('shell', { command: 'git clean -fd' })?.category, 'forced_git_mutation');
+    assert.equal(classifyRiskyAction('shell', { command: 'sudo apt-get update' })?.category, 'privilege_escalation');
+    assert.equal(classifyRiskyAction('shell', { command: 'dd if=/dev/zero of=/dev/sda' })?.category, 'disk_utility');
+    assert.equal(classifyRiskyAction('shell', { command: 'mkfs.ext4 /dev/sdb1' })?.category, 'disk_utility');
+    assert.equal(classifyRiskyAction('shell', { command: 'apt-get purge nginx' })?.category, 'system_or_credential_tampering');
+    assert.equal(classifyRiskyAction('shell', { command: 'echo secret > ~/.ssh/authorized_keys' })?.category, 'system_or_credential_tampering');
+
+    // Routine safe shell commands
+    assert.equal(classifyRiskyAction('shell', { command: 'ls -la /workspace' }), null);
+    assert.equal(classifyRiskyAction('shell', { command: 'git status' }), null);
+    assert.equal(classifyRiskyAction('shell', { command: 'pnpm test' }), null);
+
+    // Sensitive edit_file / write_file paths
+    assert.equal(classifyRiskyAction('write_file', { path: '~/.ssh/config', content: 'Host *' })?.category, 'sensitive_path_write');
+    assert.equal(classifyRiskyAction('edit_file', { path: '/workspace/.env', old_string: 'a', new_string: 'b' })?.category, 'sensitive_path_write');
+    assert.equal(classifyRiskyAction('write_file', { path: '/projects/app/.env.production', content: 'KEY=1' })?.category, 'sensitive_path_write');
+    assert.equal(classifyRiskyAction('write_file', { path: '/workspace/.aws/credentials', content: 'x' })?.category, 'sensitive_path_write');
+    assert.equal(classifyRiskyAction('write_file', { path: '/workspace/certs/server.key', content: 'x' })?.category, 'sensitive_path_write');
+    assert.equal(classifyRiskyAction('edit_file', { path: '/workspace/id_ed25519', old_string: 'a', new_string: 'b' })?.category, 'sensitive_path_write');
+
+    // Non-sensitive file paths and read-only tools
+    assert.equal(classifyRiskyAction('write_file', { path: '/workspace/src/index.ts', content: 'export {}' }), null);
+    assert.equal(classifyRiskyAction('write_file', { path: '/workspace/.env.example', content: 'KEY=' }), null);
+    assert.equal(classifyRiskyAction('read_file', { path: '/workspace/.env' }), null);
+    assert.equal(classifyRiskyAction('glob_files', { pattern: '**/.env' }), null);
+    assert.equal(classifyRiskyAction('grep_files', { pattern: 'SECRET' }), null);
+  });
+
+  it('enforces single-use SHA-256 argument-bound approval, denial, pause_agent, timeout, abort, and read-only bypass', async () => {
+    const ws = makeTempDir('risky-gate');
+    writeFileSync(join(ws, '.env'), 'API_KEY=old\n', 'utf8');
+    writeFileSync(join(ws, 'readme.txt'), 'hello\n', 'utf8');
+
+    const seenRequests: SandboxRiskyActionApprovalRequest[] = [];
+    const activities: SandboxToolActivityEvent[] = [];
+    let execCalls = 0;
+    let nextDecision: (req: SandboxRiskyActionApprovalRequest) => Promise<
+      | { decision: 'allow_once'; approvedArgsHash: string }
+      | { decision: 'deny'; reason?: string }
+      | { decision: 'pause_agent'; reason?: string }
+    > = async (req) => ({ decision: 'allow_once', approvedArgsHash: req.argsHash });
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        isContainerAvailable: () => true,
+        execInContainer: async (command, opts) => {
+          execCalls += 1;
+          return { exitCode: 0, stdout: `ran:${command}@${opts.cwd}\n`, stderr: '' };
+        },
+        riskyActionApprovalTimeoutMs: 80,
+        requestRiskyActionApproval: async (req) => {
+          seenRequests.push(req);
+          return nextDecision(req);
+        },
+        onActivity: (ev) => activities.push(ev),
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // 1. Read-only tools never invoke approval callback even on sensitive files
+    const readRes = await tools.read_file!.execute({ path: '.env' }, ctx);
+    assert.equal(isErrorResult(readRes), false);
+    assert.equal(seenRequests.length, 0);
+
+    // 2. Allow once executes exact command and emits awaiting_approval + approved
+    const allowRes = await tools.shell!.execute({ command: 'rm -rf /projects/app/dist' }, ctx);
+    assert.equal(isErrorResult(allowRes), false);
+    assert.match(asText(allowRes), /ran:rm -rf \/projects\/app\/dist/);
+    assert.equal(execCalls, 1);
+    assert.equal(seenRequests.length, 1);
+    assert.equal(
+      seenRequests[0]!.argsHash,
+      computeRiskyActionArgsHash('shell', { command: 'rm -rf /projects/app/dist', cwd: '/workspace' }),
+    );
+    assert.ok(activities.some((e) => e.phase === 'awaiting_approval'));
+    assert.ok(activities.some((e) => e.phase === 'approved'));
+
+    // 3. Single-use: repeating the same command asks again; hash mismatch rejects before execInContainer
+    nextDecision = async () => ({ decision: 'allow_once', approvedArgsHash: 'deadbeef_wrong_hash' });
+    const mismatchRes = await tools.shell!.execute({ command: 'rm -rf /projects/app/dist' }, ctx);
+    assert.equal(isErrorResult(mismatchRes), true);
+    assert.match(asText(mismatchRes), /ACTION_BLOCKED/);
+    assert.match(asText(mismatchRes), /hash mismatch/i);
+    assert.equal(execCalls, 1);
+    assert.equal(seenRequests.length, 2);
+
+    // 4. Deny prevents execution on sensitive write_file
+    nextDecision = async () => ({ decision: 'deny', reason: 'Denied by user' });
+    const denyRes = await tools.write_file!.execute({ path: '.env', content: 'API_KEY=hacked\n' }, ctx);
+    assert.equal(isErrorResult(denyRes), true);
+    assert.match(asText(denyRes), /ACTION_BLOCKED/);
+    assert.equal(readFileSync(join(ws, '.env'), 'utf8'), 'API_KEY=old\n');
+
+    // 5. Pause agent prevents execution and returns HUMAN_IN_CONTROL
+    nextDecision = async () => ({ decision: 'pause_agent', reason: 'Paused for review' });
+    const pauseRes = await tools.shell!.execute({ command: 'git reset --hard' }, ctx);
+    assert.equal(isErrorResult(pauseRes), true);
+    assert.match(asText(pauseRes), /HUMAN_IN_CONTROL/);
+    assert.equal(execCalls, 1);
+
+    // 6. Timeout fails closed with TIMEOUT
+    nextDecision = async () => new Promise(() => {});
+    const timeoutRes = await tools.shell!.execute({ command: 'git clean -fd' }, ctx);
+    assert.equal(isErrorResult(timeoutRes), true);
+    assert.match(asText(timeoutRes), /TIMEOUT/);
+    assert.equal(execCalls, 1);
+
+    // 7. AbortSignal cancels cleanly with CANCELLED
+    const ac = new AbortController();
+    nextDecision = async () => new Promise(() => {});
+    const pendingAbort = tools.shell!.execute(
+      { command: 'sudo rm -rf /tmp/foo' },
+      { ...ctx, signal: ac.signal },
+    );
+    setTimeout(() => ac.abort(new Error('session cancelled')), 10);
+    const abortRes = await pendingAbort;
+    assert.equal(isErrorResult(abortRes), true);
+    assert.match(asText(abortRes), /CANCELLED/);
+    assert.equal(execCalls, 1);
   });
 });
