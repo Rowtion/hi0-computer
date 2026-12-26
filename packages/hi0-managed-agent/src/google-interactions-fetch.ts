@@ -171,7 +171,7 @@ function itemAlreadyCarriesImage(item: unknown): boolean {
 export interface GoogleInteractionsFetchOptions {
   registry: GoogleToolImageRegistry;
   upstreamFetch?: typeof fetch | FxFetch;
-  /** Maximum newest tool-result image groups to attach inline per request (default 2). */
+  /** Maximum tool-result image groups to attach inline per epoch or window (default 5). */
   maxInlineToolResults?: number;
   /** Optional shared screenshot retention policy (overrides `maxInlineToolResults` when specified). */
   screenshotRetention?: ScreenshotRetentionPolicy;
@@ -202,6 +202,7 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
       options.screenshotRetention?.maxInlineToolScreenshots ?? options.maxInlineToolResults,
     maxInlineToolScreenshotBase64Bytes:
       options.screenshotRetention?.maxInlineToolScreenshotBase64Bytes,
+    retentionMode: options.screenshotRetention?.retentionMode,
   });
 
   return async (input: string, init: RequestInit): Promise<Response> => {
