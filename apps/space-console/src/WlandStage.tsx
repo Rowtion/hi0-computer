@@ -16,6 +16,7 @@ import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
+import { PausedStageCard } from './components/PausedStageCard';
 import { StageAudioControl } from './components/StageAudioControl';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
@@ -76,6 +77,8 @@ import {
 import {
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
+  shouldShowPausedStageCard,
+  shouldShowStageAudioControl,
 } from './lib/display-lifecycle';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
@@ -149,6 +152,9 @@ export interface ActiveBrowserCanvasSummary {
 export interface WlandStageProps {
   waylandReady: boolean;
   vmLifecycleState?: VmLifecycleState;
+  resuming?: boolean;
+  onResumeVm?: () => void;
+  onOpenMaintenanceSettings?: () => void;
   systemWaking?: boolean;
   controlState: ControlState;
   clientId?: string;
@@ -1055,6 +1061,9 @@ function syncAllWindows(
 export const WlandStage = memo(function WlandStage({
   waylandReady,
   vmLifecycleState = 'running',
+  resuming = false,
+  onResumeVm,
+  onOpenMaintenanceSettings,
   systemWaking = false,
   controlState,
   clientId = 'local-console',
@@ -3949,6 +3958,18 @@ export const WlandStage = memo(function WlandStage({
     });
   }, [announce, stageStatusNotice?.key, stageStatusNotice?.text]);
 
+  const wasDisplayPausedRef = useRef(false);
+  useEffect(() => {
+    if (displayPaused && !wasDisplayPausedRef.current) {
+      announce(t('stage.paused.announced'), {
+        politeness: 'polite',
+        dedupeKey: 'stage-status:paused',
+        throttleMs: 1200,
+      });
+    }
+    wasDisplayPausedRef.current = displayPaused;
+  }, [announce, displayPaused, t]);
+
   useEffect(() => {
     if (!uploadProgress) return;
     announce(
@@ -4289,7 +4310,19 @@ export const WlandStage = memo(function WlandStage({
         </div>
       ) : null}
 
-      {waylandReady || hasEverBeenReady ? (
+      {shouldShowPausedStageCard({
+        vmLifecycleState,
+        displayPaused,
+        hasBootstrapIssue: Boolean(bootstrapIssue),
+      }) ? (
+        <PausedStageCard
+          resuming={resuming}
+          onResumeVm={onResumeVm}
+          onOpenMaintenanceSettings={onOpenMaintenanceSettings}
+        />
+      ) : null}
+
+      {shouldShowStageAudioControl({ waylandReady, hasEverBeenReady, displayPaused }) ? (
         <StageAudioControl
           volume={desktopAudioState.volume}
           muted={desktopAudioState.muted}

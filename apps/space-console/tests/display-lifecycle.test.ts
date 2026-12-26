@@ -1,11 +1,30 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
 import { resolve } from 'node:path';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DEFAULT_LOCALE, getLocale, setLocale } from '../src/i18n';
 import {
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
+  shouldFlushQueuedAppLaunch,
+  shouldQueueLaunchOnPausedVm,
+  shouldShowPausedStageCard,
+  shouldShowStageAudioControl,
 } from '../src/lib/display-lifecycle';
+
+register(
+  `data:text/javascript,${encodeURIComponent(`
+export async function load(url, context, nextLoad) {
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return { format: 'module', shortCircuit: true, source: 'export default {};' };
+  }
+  return nextLoad(url, context);
+}
+`)}`,
+);
 
 const consoleRoot = resolve(import.meta.dirname, '..');
 
@@ -215,4 +234,220 @@ test('App passes vmLifecycleState and WlandStage gates /ws/display, retry state,
     /if \(ev\.takenOver\) \{\s*setTakenOver\(true\);\s*setLinkStatus\('error'\);/,
     'WlandStage must preserve takenOver handling',
   );
+});
+
+test('shouldShowPausedStageCard and shouldShowStageAudioControl gate stage UI on pause/resume', () => {
+  assert.equal(
+    shouldShowPausedStageCard({
+      vmLifecycleState: 'paused',
+      displayPaused: true,
+      hasBootstrapIssue: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowPausedStageCard({
+      vmLifecycleState: 'running',
+      displayPaused: true,
+      hasBootstrapIssue: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowPausedStageCard({
+      vmLifecycleState: 'paused',
+      displayPaused: true,
+      hasBootstrapIssue: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowPausedStageCard({
+      vmLifecycleState: 'running',
+      displayPaused: false,
+      hasBootstrapIssue: false,
+    }),
+    false,
+  );
+
+  // StageAudioControl hides while displayPaused is true and reappears when resumed
+  assert.equal(
+    shouldShowStageAudioControl({
+      waylandReady: false,
+      hasEverBeenReady: true,
+      displayPaused: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowStageAudioControl({
+      waylandReady: true,
+      hasEverBeenReady: true,
+      displayPaused: false,
+    }),
+    true,
+  );
+});
+
+test('shouldQueueLaunchOnPausedVm and shouldFlushQueuedAppLaunch coordinate dock auto-resume', () => {
+  assert.equal(
+    shouldQueueLaunchOnPausedVm({
+      vmLifecycleState: 'paused',
+      resuming: false,
+      waylandReady: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldQueueLaunchOnPausedVm({
+      vmLifecycleState: 'running',
+      resuming: true,
+      waylandReady: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldQueueLaunchOnPausedVm({
+      vmLifecycleState: 'running',
+      resuming: false,
+      waylandReady: true,
+    }),
+    false,
+  );
+
+  assert.equal(
+    shouldFlushQueuedAppLaunch({
+      queuedAppId: 'foot',
+      waylandReady: false,
+      vmLifecycleState: 'paused',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFlushQueuedAppLaunch({
+      queuedAppId: 'foot',
+      waylandReady: false,
+      vmLifecycleState: 'running',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldFlushQueuedAppLaunch({
+      queuedAppId: 'foot',
+      waylandReady: true,
+      vmLifecycleState: 'running',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldFlushQueuedAppLaunch({
+      queuedAppId: null,
+      waylandReady: true,
+      vmLifecycleState: 'running',
+    }),
+    false,
+  );
+});
+
+test('PausedStageCard renders plain-language paused copy, actions, and resuming state', async () => {
+  const { PausedStageCard } = await import('../src/components/PausedStageCard.js');
+  const prevLocale = getLocale();
+  try {
+    await setLocale('en', { persist: false });
+
+    const idleHtml = renderToStaticMarkup(
+      React.createElement(PausedStageCard, {
+        resuming: false,
+        onResumeVm: () => {},
+        onOpenMaintenanceSettings: () => {},
+      }),
+    );
+    assert.ok(idleHtml.includes('Workspace paused'));
+    assert.ok(idleHtml.includes('Your files, installed apps, and settings are saved.'));
+    assert.ok(idleHtml.includes('Resume Workspace'));
+    assert.ok(idleHtml.includes('Maintenance Settings'));
+    assert.ok(idleHtml.includes('data-stage-paused="true"'));
+    assert.ok(!idleHtml.includes('disabled=""'));
+
+    const resumingHtml = renderToStaticMarkup(
+      React.createElement(PausedStageCard, {
+        resuming: true,
+        onResumeVm: () => {},
+        onOpenMaintenanceSettings: () => {},
+      }),
+    );
+    assert.ok(resumingHtml.includes('Resuming…'));
+    assert.ok(resumingHtml.includes('disabled=""'));
+  } finally {
+    await setLocale(prevLocale || DEFAULT_LOCALE, { persist: false });
+  }
+});
+
+test('App and WlandStage wire paused stage card, audio hiding, live announcement, and dock auto-resume guard', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
+  const enSettings = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/settings.json'), 'utf8'),
+  ) as Record<string, string>;
+
+  assert.match(
+    appSrc,
+    /<WlandStage[\s\S]*?resuming=\{resuming\}[\s\S]*?onResumeVm=\{handleStageResumeVm\}[\s\S]*?onOpenMaintenanceSettings=\{handleStageOpenMaintenanceSettings\}/,
+    'App.tsx must wire resuming, onResumeVm, and onOpenMaintenanceSettings into WlandStage',
+  );
+  assert.match(
+    appSrc,
+    /shouldQueueLaunchOnPausedVm\(\{[\s\S]*?setPendingResumeAppId\(id\);[\s\S]*?desktop\.launch\.resumingForApp[\s\S]*?handleResumeVm\(\)/,
+    'App.tsx launchApp must queue guest app ID, toast, and resume when paused',
+  );
+  assert.match(
+    appSrc,
+    /if \(!res\.ok \|\| !data\.ok\) \{\s*setPendingResumeAppId\(null\);/,
+    'App.tsx handleResumeVm must clear queued app ID when resume returns an error',
+  );
+  assert.match(
+    appSrc,
+    /shouldFlushQueuedAppLaunch\(\{[\s\S]*?setPendingResumeAppId\(null\);[\s\S]*?launchApp\(appId\)/,
+    'App.tsx must flush queued app launch once waylandReady becomes true',
+  );
+
+  assert.match(
+    stageSrc,
+    /shouldShowPausedStageCard\(\{[\s\S]*?<PausedStageCard/,
+    'WlandStage must render PausedStageCard when paused',
+  );
+  assert.match(
+    stageSrc,
+    /shouldShowStageAudioControl\(\{ waylandReady, hasEverBeenReady, displayPaused \}\)/,
+    'WlandStage must hide StageAudioControl while displayPaused is true',
+  );
+  assert.match(
+    stageSrc,
+    /if \(displayPaused && !wasDisplayPausedRef\.current\) \{\s*announce\(t\('stage\.paused\.announced'\)/,
+    'WlandStage must announce paused state via useLiveAnnouncer when displayPaused transitions to true',
+  );
+
+  // Requirement 7: English maintenance strings must avoid internal VM or guest jargon
+  const maintenanceKeys = [
+    'settings.general.maintenanceDesc',
+    'settings.general.pauseVm',
+    'settings.general.pauseVmDesc',
+    'settings.general.pauseButton',
+    'settings.general.pausing',
+    'settings.general.resumeButton',
+    'settings.general.resuming',
+    'settings.general.vmStateRunning',
+    'settings.general.vmStatePaused',
+    'settings.general.vmStateStopped',
+    'settings.general.localModeDisabled',
+    'settings.general.checkpointsTitle',
+    'settings.general.checkpointsDesc',
+    'settings.general.checkpointRestoreConfirmWarning',
+  ];
+  for (const key of maintenanceKeys) {
+    const value = enSettings[key];
+    assert.ok(typeof value === 'string' && value.length > 0, `missing ${key}`);
+    assert.doesNotMatch(value, /\bVM\b/i, `${key} must not contain VM jargon: ${value}`);
+    assert.doesNotMatch(value, /\bguest\b/i, `${key} must not contain guest jargon: ${value}`);
+  }
 });
