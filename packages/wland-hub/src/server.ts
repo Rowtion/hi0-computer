@@ -5431,6 +5431,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'managedAgentHost.close', run: () => managedAgentHost.close() },
             { name: 'osUsers.close', run: () => osUsers.close() },
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
+            { name: 'spaceRoutes.close', run: () => handleSpaceRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
             {
