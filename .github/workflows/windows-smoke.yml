@@ -53,17 +53,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
-      - name: Cache Cargo registry and win-shell target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            apps/win-shell/target
-          key: win-smoke-cargo-${{ hashFiles('apps/win-shell/rust-toolchain.toml', 'apps/win-shell/Cargo.toml', 'apps/win-shell/Cargo.lock') }}
-          restore-keys: |
-            win-smoke-cargo-
+          workspaces: apps/win-shell
+          key: x86_64-pc-windows-msvc
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
