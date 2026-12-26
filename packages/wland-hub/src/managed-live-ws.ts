@@ -145,6 +145,7 @@ export interface ManagedLiveWebSocketDeps {
   getServerPort: () => number;
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
+  ensureVaultReady?: () => Promise<boolean>;
   getShadow?: () => ShadowCompositor | undefined;
   vm?: LiveReflexVmLike;
   hostBrowser?: LiveReflexHostBrowserLike | null;
@@ -4269,9 +4270,37 @@ export function createManagedLiveWebSocketController(
       console.log(
         `[hi0-hub] WS upgrade ${url.pathname} bootstrap=${url.searchParams.get('bootstrap') ?? '0'} transport=${url.searchParams.get('transport') ?? 'websocket'}`,
       );
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        void handleClientConnection(ws, url);
-      });
+      const completeUpgrade = () => {
+        if (closed) {
+          if (!socket.destroyed) {
+            try {
+              socket.destroy();
+            } catch {
+              // Ignore destroy errors during shutdown
+            }
+          }
+          return;
+        }
+        if (socket.destroyed || !socket.writable) return;
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          void handleClientConnection(ws, url);
+        });
+      };
+      if (deps.ensureVaultReady) {
+        const onPreUpgradeError = () => {
+          // Guard unhandled socket errors while awaiting bounded vault warmup
+        };
+        socket.on('error', onPreUpgradeError);
+        void deps
+          .ensureVaultReady()
+          .catch(() => false)
+          .finally(() => {
+            socket.off('error', onPreUpgradeError);
+            completeUpgrade();
+          });
+      } else {
+        completeUpgrade();
+      }
       return true;
     },
     async switchActiveVoice(

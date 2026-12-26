@@ -12,6 +12,7 @@ import {
 import { join, resolve } from 'node:path';
 import type { ProviderOAuthSecretPair, ProviderSecretStore } from '@hi0/managed-agent';
 import type { ManagedProviderId } from '@hi0/protocol';
+import { raceWithTimeout } from './async-timeout.js';
 import {
   GeminiVaultError,
   type GeminiKeyVault,
@@ -73,6 +74,7 @@ const VAULT_ACCOUNT_NAME = 'provider-secrets-v1';
 const VAULT_AAD = Buffer.from('hi0-provider-secrets-vault:v1', 'utf8');
 const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
 const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+const DEFAULT_ENSURE_LOADED_TIMEOUT_MS = 3_000;
 const DEFAULT_FAILURE_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 
@@ -616,6 +618,46 @@ export class ProviderSecretVault {
    */
   warmupAsync(): Promise<void> {
     return this.refreshAsync().catch(() => {});
+  }
+
+  /**
+   * Awaits readiness of both this vault and its linked `GeminiKeyVault` in parallel up to a
+   * bounded timeout (default 3000ms, capped at `nativeHelperTimeoutMs`).
+   * Respects existing failure backoff so broken native helpers are not hammered on every request.
+   * Never rejects and never leaks timers.
+   */
+  async ensureLoadedAsync(timeoutMs?: number): Promise<boolean> {
+    if (this.isLoaded()) {
+      return true;
+    }
+    const requestedTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_ENSURE_LOADED_TIMEOUT_MS;
+    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, this.nativeHelperTimeoutMs);
+
+    const tasks: Array<Promise<unknown>> = [];
+    if (!this.loaded) {
+      if (!this.nativeHelperPath) {
+        this.ensureLoaded();
+      } else if (
+        this.inFlightRefresh ||
+        this.consecutiveReadFailures === 0 ||
+        Date.now() >= this.nextRetryAtMs
+      ) {
+        tasks.push(this.refreshAsync());
+      }
+    }
+    if (this.geminiKeyVault && !this.geminiKeyVault.isLoaded()) {
+      tasks.push(this.geminiKeyVault.ensureLoadedAsync(effectiveTimeoutMs));
+    }
+
+    if (tasks.length === 0) {
+      return this.isLoaded();
+    }
+
+    await raceWithTimeout(Promise.all(tasks), effectiveTimeoutMs);
+    return this.isLoaded();
   }
 
   private ensureLoaded(options: { forMutation?: boolean } = {}): void {

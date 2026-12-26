@@ -443,6 +443,7 @@ export interface ManagedAgentBackend {
   hasActiveTurn?(): boolean;
   getRunningSessionId?(): string | null;
   startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
+  migrateLegacyPlaintextSecrets?(): void;
   close(): Promise<void> | void;
 }
 
@@ -612,6 +613,7 @@ export interface ManagedAgentHostDeps {
 export interface ManagedAgentHost {
   readonly tools: readonly FxAgentHostTool[];
   isConfigured(): boolean;
+  migrateLegacyPlaintextSecrets(): void;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -4268,6 +4270,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     tools: hybridTools,
     isConfigured(): boolean {
       return backend.isConfigured();
+    },
+    migrateLegacyPlaintextSecrets(): void {
+      backend.migrateLegacyPlaintextSecrets?.();
     },
     getStatus(): ManagedAgentStatusResponse {
       return {

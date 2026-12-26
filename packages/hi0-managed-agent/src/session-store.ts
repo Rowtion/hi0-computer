@@ -1007,13 +1007,15 @@ export class ManagedSessionStore {
 
   /**
    * Eagerly migrates any legacy plaintext API keys or OAuth tokens in `provider_credentials`
-   * into `secretStore` on store open, scrubs the SQLite columns to NULL, and compacts the
-   * database + WAL so residual plaintext bytes are not left behind on disk.
+   * into `secretStore`, scrubs the SQLite columns to NULL, and compacts the database + WAL so
+   * residual plaintext bytes are not left behind on disk. Safe to call repeatedly (idempotent)
+   * once `secretStore.isReady()` transitions to true after async vault warmup.
    */
-  private migrateLegacyPlaintextSecrets(): void {
-    if (!this.secretStore) return;
-    if (this.dbPath && this.secretStore.isPersistent === false) return;
-    if (this.secretStore.isReady?.() === false) return;
+  migrateLegacyPlaintextSecrets(): boolean {
+    if (this.closed) return false;
+    if (!this.secretStore) return false;
+    if (this.dbPath && this.secretStore.isPersistent === false) return false;
+    if (this.secretStore.isReady?.() === false) return false;
     let scrubbedAny = false;
     for (const row of this.listRawCredentialRows()) {
       if (!isValidManagedProviderId(row.provider_id)) continue;
@@ -1075,6 +1077,7 @@ export class ManagedSessionStore {
         this.hardenPermissions();
       }
     }
+    return scrubbedAny;
   }
 
   private resolveStoredApiKey(

@@ -63,6 +63,7 @@ export interface ManagedAgentRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
+  ensureVaultReady?: () => Promise<boolean>;
 }
 
 export interface ManagedAgentRouteController {
@@ -175,7 +176,7 @@ function createSharedSseFrameGetter(ev: ManagedSessionEvent): SharedSseFrameGett
 export function createManagedAgentRouteController(
   deps: ManagedAgentRouteDeps,
 ): ManagedAgentRouteController {
-  const { host, readJsonBody, sendJson } = deps;
+  const { host, readJsonBody, sendJson, ensureVaultReady } = deps;
   const heartbeatMs = Math.max(100, deps.sseHeartbeatMs ?? DEFAULT_MANAGED_SSE_HEARTBEAT_MS);
   const activeSseCleanups = new Set<() => void>();
   const sseSubscribers = new Set<
@@ -220,6 +221,7 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/status
     if (method === 'GET' && pathname === '/api/managed/status') {
+      await ensureVaultReady?.().catch(() => false);
       sendJson(res, 200, host.getStatus());
       return true;
     }
@@ -305,6 +307,7 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/providers
     if (method === 'GET' && pathname === '/api/managed/providers') {
+      await ensureVaultReady?.().catch(() => false);
       sendJson(res, 200, host.getProviders());
       return true;
     }
@@ -457,6 +460,7 @@ export function createManagedAgentRouteController(
     // GET / POST / PUT /api/managed/providers/profiles (CC Switch Multi-Relay Profiles)
     if (pathname === '/api/managed/providers/profiles') {
       if (method === 'GET') {
+        await ensureVaultReady?.().catch(() => false);
         const snap = host.getProviders();
         sendJson(res, 200, {
           ok: true,

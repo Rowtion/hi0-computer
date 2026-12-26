@@ -2844,8 +2844,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
-  void geminiKeyVault.warmupAsync();
-  void providerSecretVault.warmupAsync();
+  const geminiWarmupPromise = geminiKeyVault.warmupAsync();
+  const providerWarmupPromise = providerSecretVault.warmupAsync();
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2887,11 +2887,28 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sharedCapabilities: hubSharedCapabilities.registry,
     extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
   });
+  let closePromise: Promise<void> | null = null;
   managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
+  void Promise.all([geminiWarmupPromise, providerWarmupPromise])
+    .then(() => {
+      if (closePromise) return;
+      if (!providerSecretVault.isLoaded()) return;
+      managedAgentHost.migrateLegacyPlaintextSecrets();
+    })
+    .catch((err) => {
+      console.warn(
+        '[wland-hub] Post-warmup legacy secret migration failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,
@@ -3071,20 +3088,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const hostPlatform = getHostPlatform();
       const defaultRuntime: VmRuntimeKind =
         hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
-      const vm = options.vm
-        ? await options.vm.status()
-        : {
-            runtime: defaultRuntime,
-            vmName: 'hi0-computer',
-            image: 'hi0-runtime:v1',
-            guestArch: getDefaultGuestArch(),
-            vmRunning: false,
-            waylandReady: false,
-            firewallActive: false,
-            blockedCidrs: [],
-            workspaceDir: '',
-            apps: [],
-          };
+      const [vm] = await Promise.all([
+        options.vm
+          ? options.vm.status()
+          : Promise.resolve({
+              runtime: defaultRuntime,
+              vmName: 'hi0-computer',
+              image: 'hi0-runtime:v1',
+              guestArch: getDefaultGuestArch(),
+              vmRunning: false,
+              waylandReady: false,
+              firewallActive: false,
+              blockedCidrs: [],
+              workspaceDir: '',
+              apps: [],
+            }),
+        providerSecretVault.ensureLoadedAsync(),
+      ]);
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
       }
@@ -5089,6 +5109,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getServerPort: () => actualPort ?? port,
     extraAllowedOrigins,
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
     arbiter,
     getShadow: () => shadow,
     vm: options.vm,
@@ -5450,8 +5471,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
   if (startupVmKnownRunning) {
     void options.vm?.warmupShellDispatcher?.();
   }
-
-  let closePromise: Promise<void> | null = null;
 
   return {
     host,
