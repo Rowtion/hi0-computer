@@ -11,6 +11,7 @@ import {
   detectMcpAppHostProfile,
   formatToolCallJsonRpcResult,
   getUnifiedMcpPrompt,
+  isConcurrentDispatchMcpRequest,
   isConcurrentReadOnlyMcpRequest,
   isLiveViewerEntrypointCall,
   listUnifiedMcpPrompts,
@@ -505,66 +506,31 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
     }
 
     if (method === 'prompts/list') {
-      try {
-        const res = await fetch(`${hubUrl}/api/mcp/prompts`, {
-          headers: buildStdioAuthHeaders(),
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) {
-          throw new Error(`Hub returned HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as { prompts?: unknown[] };
-        if (hasId) sendResult(id, { prompts: Array.isArray(data.prompts) ? data.prompts : [] });
-      } catch {
-        if (hasId) sendResult(id, { prompts: listUnifiedMcpPrompts() });
+      if (hasId) {
+        sendResult(id, { prompts: listUnifiedMcpPrompts() });
       }
       return;
     }
 
     if (method === 'prompts/get') {
-      const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
+      const name = typeof msg.params?.name === 'string' ? msg.params.name.trim() : '';
       const promptArgs =
         msg.params?.arguments &&
         typeof msg.params.arguments === 'object' &&
         !Array.isArray(msg.params.arguments)
           ? (msg.params.arguments as Record<string, unknown>)
           : {};
-      try {
-        const res = await fetch(`${hubUrl}/api/mcp/prompts/get`, {
-          method: 'POST',
-          headers: buildStdioAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ name, arguments: promptArgs }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          description?: string;
-          messages?: unknown[];
-          error?: string;
-        };
-        if (!res.ok || !data.ok || !Array.isArray(data.messages)) {
-          if (hasId) sendError(id, -32602, data.error ?? `Prompt not found: ${name}`);
-          return;
-        }
+      const prompt = getUnifiedMcpPrompt(name, promptArgs);
+      if (prompt) {
         if (hasId) {
           sendResult(id, {
-            description: data.description ?? '',
-            messages: data.messages,
+            description: prompt.description ?? '',
+            messages: prompt.messages,
           });
         }
-      } catch {
-        const fallback = getUnifiedMcpPrompt(name, promptArgs);
-        if (fallback) {
-          if (hasId) {
-            sendResult(id, {
-              description: fallback.description ?? '',
-              messages: fallback.messages,
-            });
-          }
-          return;
-        }
-        if (hasId) sendError(id, -32602, `Prompt not found: ${name}`);
+        return;
       }
+      if (hasId) sendError(id, -32602, `Prompt not found: ${name}`);
       return;
     }
 
@@ -623,7 +589,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
         }
       });
 
-    if (isOutOfBandStdioRequest(msg) || isConcurrentReadOnlyMcpRequest(msg)) {
+    if (isOutOfBandStdioRequest(msg) || isConcurrentDispatchMcpRequest(msg)) {
       void safeDispatch();
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});

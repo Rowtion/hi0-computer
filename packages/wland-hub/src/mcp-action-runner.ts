@@ -65,6 +65,12 @@ export interface McpToolCallMeta {
   client?: string;
   userId?: string;
   token?: string;
+  /** Pre-authenticated user context from trusted HTTP route dispatch (skips redundant token scan). */
+  authenticatedUser?: OsUser;
+  /** Pre-authenticated caller user ID propagated across nested hi0_execute RPCs (re-fetched live by ID). */
+  authenticatedUserId?: string;
+  /** True when the outer HTTP route already verified RBAC for this exact tool call. */
+  rbacChecked?: boolean;
   sessionId?: string;
   hostProfile?: McpAppHostProfile;
   turnId?: string;
@@ -205,42 +211,62 @@ export function createMcpActionRunner(deps: {
     const startedAt = Date.now();
     const intentEpoch = deps.arbiter.getSnapshot().epoch;
 
-    const rawToken = meta?.token?.trim() || '';
-    const tokenUser = rawToken ? deps.osUsers.resolveByToken(rawToken) : null;
-    if (rawToken && !tokenUser) {
-      const snap = deps.arbiter.getSnapshot();
-      return {
-        ok: false,
-        error: {
-          code: 'ACTION_BLOCKED',
-          message: 'Invalid or revoked Hi0 user token.',
-        },
-        epoch: intentEpoch,
-        controlState: snap.state,
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
-    }
-    const rawIdentity = (meta?.userId || meta?.client || '').trim();
-    let resolvedOsUser: OsUser | null = tokenUser;
-    if (!resolvedOsUser) {
-      if (meta?.trustedInternalAdmin) {
-        resolvedOsUser = deps.osUsers.get('admin')!;
-      } else {
-        resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
+    let resolvedOsUser: OsUser | null = null;
+    if (meta?.nestedCodeMode && meta.authenticatedUserId) {
+      resolvedOsUser = deps.osUsers.get(meta.authenticatedUserId);
+      if (!resolvedOsUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: `Agent user "${meta.authenticatedUserId}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
       }
-    }
-    if (!resolvedOsUser) {
-      const snap = deps.arbiter.getSnapshot();
-      return {
-        ok: false,
-        error: {
-          code: 'ACTION_BLOCKED',
-          message: `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
-        },
-        epoch: intentEpoch,
-        controlState: snap.state,
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
+    } else if (!meta?.nestedCodeMode && meta?.authenticatedUser) {
+      resolvedOsUser = meta.authenticatedUser;
+    } else {
+      const rawToken = meta?.token?.trim() || '';
+      const tokenUser = rawToken ? deps.osUsers.resolveByToken(rawToken) : null;
+      if (rawToken && !tokenUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: 'Invalid or revoked Hi0 user token.',
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
+      }
+      const rawIdentity = (meta?.userId || meta?.client || '').trim();
+      resolvedOsUser = tokenUser;
+      if (!resolvedOsUser) {
+        if (meta?.trustedInternalAdmin) {
+          resolvedOsUser = deps.osUsers.get('admin')!;
+        } else {
+          resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
+        }
+      }
+      if (!resolvedOsUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
+      }
     }
     const osUser: OsUser = resolvedOsUser;
 
@@ -272,7 +298,10 @@ export function createMcpActionRunner(deps: {
       meta?.client === 'hi0-builtin' ? 'hi0-builtin' : meta?.client || osUser.id,
     );
 
-    const access = deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
+    const skipOuterRbac = Boolean(!meta?.nestedCodeMode && meta?.rbacChecked);
+    const access = skipOuterRbac
+      ? { allowed: true }
+      : deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
     if (!access.allowed) {
       const deniedResult: ToolResponse<unknown> = {
         ok: false,
@@ -310,7 +339,9 @@ export function createMcpActionRunner(deps: {
       return deniedResult;
     }
 
-    deps.osUsers.touch(osUser.id, true);
+    if (!meta?.nestedCodeMode) {
+      deps.osUsers.touch(osUser.id, true);
+    }
 
     // Apply any explicit work declaration (e.g. `declare: { action: "new_session" }`) BEFORE
     // peeking live metadata so `peekLiveMeta` never creates an orphan inferred session beforehand.
@@ -2208,7 +2239,7 @@ export function createMcpActionRunner(deps: {
                     {
                       client,
                       userId: osUser.id,
-                      token: meta?.token,
+                      authenticatedUserId: osUser.id,
                       sessionId: meta?.sessionId,
                       hostProfile: meta?.hostProfile,
                       turnId: meta?.turnId,
@@ -2814,6 +2845,7 @@ export function createMcpActionRunner(deps: {
         });
     };
 
+    const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
     if (wsBeforePromise) {
       enqueuePostActionJob(async () => {
         let workspaceDiff: string[] = [];
@@ -2834,12 +2866,13 @@ export function createMcpActionRunner(deps: {
         }
         await emitActionResultAndDone(workspaceDiff);
       });
+    } else if (isNestedCodeMode && !hasSubscribers) {
+      void emitActionResultAndDone([]);
     } else if (pendingPostActionJobs > 0) {
       enqueuePostActionJob(() => emitActionResultAndDone([]));
     } else {
       const shouldBroadcastOutputs =
         declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
-      const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
       if (shouldBroadcastOutputs && hasSubscribers) {
         enqueuePostActionJob(() => emitActionResultAndDone([]));
       } else {

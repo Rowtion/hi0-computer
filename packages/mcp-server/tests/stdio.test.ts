@@ -881,7 +881,8 @@ test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with
 
       const shouldHold =
         (tool === 'hi0_execute' && typeof input.code === 'string' && input.code.includes('HOLD')) ||
-        (tool === 'hi0_search' && typeof input.query === 'string' && input.query.includes('HOLD'));
+        (tool === 'hi0_search' && typeof input.query === 'string' && input.query.includes('HOLD')) ||
+        (tool === 'ui_act' && typeof input.action === 'string' && input.action.includes('HOLD'));
 
       if (shouldHold) {
         let resolveAborted!: () => void;
@@ -912,7 +913,9 @@ test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with
         const key =
           tool === 'hi0_execute'
             ? `exec:${String(input.code ?? '')}`
-            : `${tool}:${String(input.query ?? '')}`;
+            : tool === 'ui_act'
+              ? `ui_act:${String(input.action ?? '')}`
+              : `${tool}:${String(input.query ?? '')}`;
         notifyArrival(key, held);
         return;
       }
@@ -942,6 +945,12 @@ test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with
       if (tool === 'hi0_execute') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, data: { result: input.code ?? 'ok' } }));
+        return;
+      }
+
+      if (tool === 'ui_act') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: { action: input.action ?? 'ok' } }));
         return;
       }
 
@@ -1100,7 +1109,8 @@ test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with
     });
     assert.equal((execAfterCancel.result as { isError?: boolean })?.isError, false);
 
-    // 4. Verify mutating hi0_execute calls remain serialized on writeChain
+    // 4. Verify two independent hi0_execute calls overlap concurrently off writeChain,
+    //    and cancelling one via notifications/cancelled leaves the other unaffected
     const exec4aPromise = rpc(40, 'tools/call', {
       name: 'hi0_execute',
       arguments: { code: 'HOLD_4A' },
@@ -1108,21 +1118,56 @@ test('stdio dispatches read-only hi0_search and hi0_screenshot concurrently with
     const heldExec4a = await waitForHeld('exec:HOLD_4A');
     const exec4bPromise = rpc(41, 'tools/call', {
       name: 'hi0_execute',
-      arguments: { code: 'SERIAL_4B' },
+      arguments: { code: 'HOLD_4B' },
+    });
+    const heldExec4b = await waitForHeld('exec:HOLD_4B');
+
+    // Both hi0_execute calls are simultaneously in flight! Cancel id=40 and verify id=41 succeeds
+    child.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 40, reason: 'Cancel only first concurrent hi0_execute' },
+      }) + '\n',
+    );
+    await heldExec4a.abortedPromise;
+    assert.equal(heldExec4a.aborted, true);
+    assert.equal(heldExec4b.aborted, false);
+    // Clear pending waiter for cancelled id=40
+    const cancelledEntry = pending.get(40);
+    if (cancelledEntry) {
+      clearTimeout(cancelledEntry.timer);
+      pending.delete(40);
+    }
+    void exec4aPromise;
+
+    heldExec4b.release({ ok: true, data: { result: 'exec-4b-done' } });
+    const exec4bRes = await exec4bPromise;
+    assert.equal((exec4bRes.result as { isError?: boolean })?.isError, false);
+
+    // 5. Verify single-step GUI-driving tools (ui_act) remain serialized on writeChain
+    const ui5aPromise = rpc(50, 'tools/call', {
+      name: 'ui_act',
+      arguments: { action: 'HOLD_CLICK_5A' },
+    });
+    const heldUi5a = await waitForHeld('ui_act:HOLD_CLICK_5A');
+    const ui5bPromise = rpc(51, 'tools/call', {
+      name: 'ui_act',
+      arguments: { action: 'SERIAL_CLICK_5B' },
     });
 
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(
-      arrivalLog.some((entry) => entry.code === 'SERIAL_4B'),
-      false,
-      'Second mutating hi0_execute must wait for the first on writeChain',
+      arrivalLog.filter((entry) => entry.tool === 'ui_act').length,
+      1,
+      'Second single-step GUI-driving ui_act must wait for the first on writeChain',
     );
 
-    heldExec4a.release({ ok: true, data: { result: 'exec-4a-done' } });
-    const [exec4aRes, exec4bRes] = await Promise.all([exec4aPromise, exec4bPromise]);
-    assert.equal((exec4aRes.result as { isError?: boolean })?.isError, false);
-    assert.equal((exec4bRes.result as { isError?: boolean })?.isError, false);
-    assert.ok(completionOrder.indexOf(40) < completionOrder.indexOf(41));
+    heldUi5a.release({ ok: true, data: { action: 'HOLD_CLICK_5A' } });
+    const [ui5aRes, ui5bRes] = await Promise.all([ui5aPromise, ui5bPromise]);
+    assert.equal((ui5aRes.result as { isError?: boolean })?.isError, false);
+    assert.equal((ui5bRes.result as { isError?: boolean })?.isError, false);
+    assert.ok(completionOrder.indexOf(50) < completionOrder.indexOf(51));
 
     // Cancelled requests must never emit JSON-RPC responses
     await new Promise((r) => setTimeout(r, 50));
@@ -1722,5 +1767,95 @@ test('MCP stdio and Hub REST discovery return immediately when vm.status() is sl
     await terminateChildProcess(child);
     await hub.close();
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('stdio serves prompts/list and prompts/get locally with zero HTTP requests to Hub', async () => {
+  const { createServer } = await import('node:http');
+  const httpRequests: string[] = [];
+  const spyHub = createServer((req, res) => {
+    httpRequests.push(`${req.method ?? 'GET'} ${req.url ?? '/'}`);
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Should never be called for prompts' }));
+  });
+
+  await new Promise<void>((resolveListen) => spyHub.listen(0, '127.0.0.1', resolveListen));
+  const addr = spyHub.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const spyHubUrl = `http://127.0.0.1:${port}`;
+
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', resolve('src/stdio.ts')],
+    {
+      env: { ...process.env, HI0_HUB_URL: spyHubUrl },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    },
+  );
+
+  const rl = createInterface({ input: child.stdout });
+  const pending = new Map<number, PendingRpcEntry>();
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as { id?: number };
+    if (typeof msg.id === 'number') {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(msg.id);
+        entry.resolve(msg as Record<string, unknown>);
+      }
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+      const timer = setTimeout(() => {
+        if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
+      }, 4000);
+      pending.set(id, { resolve: resolveMsg, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      clientInfo: { name: 'stdio-local-prompts-test' },
+    });
+
+    const listRes = (await rpc(2, 'prompts/list')) as {
+      result?: { prompts?: Array<{ name: string }> };
+    };
+    assert.ok(listRes.result?.prompts?.some((p) => p.name === 'hi0-computer-workflow'));
+
+    const getRes = (await rpc(3, 'prompts/get', {
+      name: 'hi0-computer-workflow',
+      arguments: { task: 'Inspect local workspace' },
+    })) as {
+      result?: { description?: string; messages?: Array<{ content: { text: string } }> };
+    };
+    assert.ok((getRes.result?.messages?.length ?? 0) > 0);
+    assert.match(getRes.result?.messages?.[0]?.content?.text ?? '', /hi0_execute/);
+
+    const unknownRes = (await rpc(4, 'prompts/get', {
+      name: 'does-not-exist',
+    })) as {
+      error?: { code: number; message: string };
+    };
+    assert.equal(unknownRes.error?.code, -32602);
+    assert.match(unknownRes.error?.message ?? '', /Prompt not found/i);
+
+    assert.deepEqual(
+      httpRequests,
+      [],
+      'prompts/list and prompts/get over stdio must complete with zero HTTP requests to Hub',
+    );
+  } finally {
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    rl.close();
+    await terminateChildProcess(child);
+    await new Promise<void>((resolveClose) => spyHub.close(() => resolveClose()));
   }
 });
