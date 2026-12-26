@@ -905,4 +905,44 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
     assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
     assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
   });
+
+  it('rejects invalid schedule timezone updates with statusCode 400 when turnExecutor is configured', async () => {
+    const workspaceDir = makeTempDir('tz-invalid-ws');
+    const hub = await createHubServer({
+      port: 0,
+      workspaceDir,
+      hostBrowser: null,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => ({ text: `ok:${ctx.text}`, stopReason: 'end_turn' }),
+      },
+    });
+    closers.push(() => hub.close());
+
+    const created = hub.managedAgentHost.createSchedule({
+      title: 'Daily Check',
+      prompt: 'Check status',
+      scheduleType: 'cron',
+      cronExpression: '0 9 * * *',
+      timezone: 'UTC',
+    });
+
+    assert.throws(
+      () => hub.managedAgentHost.updateSchedule(created.id, { timezone: 'Invalid/Timezone_XYZ' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as Error & { statusCode?: number }).statusCode, 400);
+        return true;
+      },
+    );
+
+    const patchRes = await fetch(`${hub.url}/api/managed/schedules/${encodeURIComponent(created.id)}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ timezone: 'Not/A_Real_Zone' }),
+    });
+    assert.equal(patchRes.status, 400);
+  });
 });

@@ -599,7 +599,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       session: { id: string; title: string };
     };
     const sessionId = created.session.id;
-    assert.match(sessionId, /^wrun_[0-9a-f]{24}$/);
+    assert.match(sessionId, /^wrun_[0-9a-f]{32}$/);
 
     // Connect live SSE stream
     const sse = await openSseReader(

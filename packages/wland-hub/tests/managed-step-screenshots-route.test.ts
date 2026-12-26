@@ -19,10 +19,11 @@ test('tool screenshots persist to disk, serve over Hub route, reject traversal, 
   const workspaceDir = join(baseDataDir, 'workspace');
   let server: ReturnType<typeof createServer> | null = null;
   let routeCtrl: ReturnType<typeof createManagedAgentRouteController> | null = null;
+  let host: ReturnType<typeof createManagedAgentHost> | null = null;
 
   try {
     let seq = 0;
-    const host = createManagedAgentHost({
+    host = createManagedAgentHost({
       workspaceDir,
       baseDataDir,
       getCurrentSpaceState: () => ({
@@ -208,6 +209,108 @@ test('tool screenshots persist to disk, serve over Hub route, reject traversal, 
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }
+    await host?.close();
     rmSync(baseDataDir, { recursive: true, force: true });
+  }
+});
+
+test('tool screenshots persist via temp dir in :memory: mode and clean up on close()', async () => {
+  const workspaceDir = mkdtempSync(join(tmpdir(), 'hi0-hub-mem-shots-ws-'));
+  let seq = 0;
+  const host = createManagedAgentHost({
+    workspaceDir,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: workspaceDir,
+      defaultSpaceDir: workspaceDir,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    getSessionTracker: () => null,
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    activityLog: [],
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => workspaceDir }),
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    extraTools: [
+      {
+        name: 'mock_screenshot_tool',
+        description: 'Returns a mock PNG screenshot',
+        idempotent: true,
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => ({
+          type: 'libfx.tool-result' as const,
+          text: '{"ok":true}',
+          images: [{ type: 'image' as const, mimeType: 'image/png', data: TINY_PNG_BASE64 }],
+        }),
+      },
+    ],
+    defaultBackendHooks: {
+      turnExecutor: async ({ tools, emitTextDelta }) => {
+        const shotTool = tools.find((t) => t.name === 'mock_screenshot_tool');
+        assert.ok(shotTool);
+        await shotTool.execute(
+          {},
+          {
+            executionId: 'call_mem_shot_1',
+            sessionId: 'ignored',
+            signal: new AbortController().signal,
+          } as never,
+        );
+        emitTextDelta('Captured in memory mode.');
+        return { text: 'Captured in memory mode.', stopReason: 'end_turn' };
+      },
+    },
+  });
+
+  try {
+    const created = host.createSession({ title: 'Memory Screenshot Test' });
+    await host.submitInput(created.id, 'Take a screenshot');
+    for (let i = 0; i < 40; i += 1) {
+      const cur = host.getSession(created.id);
+      if (cur && cur.status === 'idle' && cur.messages.length >= 2) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const detail = host.getSession(created.id);
+    assert.ok(detail);
+    const assistantMsg = detail.messages.find((m) => m.role === 'assistant');
+    const shots = assistantMsg?.toolTraces?.[0]?.screenshots;
+    assert.ok(shots && shots.length === 1);
+    const file = host.readStepScreenshot(created.id, shots[0]!.filename);
+    assert.ok(file);
+    assert.deepEqual(file.data, Buffer.from(TINY_PNG_BASE64, 'base64'));
+
+    await host.close();
+    assert.equal(host.readStepScreenshot(created.id, shots[0]!.filename), null);
+  } finally {
+    await host.close();
+    rmSync(workspaceDir, { recursive: true, force: true });
   }
 });
