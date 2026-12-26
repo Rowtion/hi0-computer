@@ -3394,9 +3394,9 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
   }
 });
 
-test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on archive read streams', () => {
+test('runtime-bootstrap.ts and vm-archive-stream.ts configure 1 MB highWaterMark on archive read streams', () => {
   const bootstrapSrc = readFileSync(resolve(import.meta.dirname, '../src/runtime-bootstrap.ts'), 'utf8');
-  const vmDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-driver.ts'), 'utf8');
+  const archiveStreamSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-archive-stream.ts'), 'utf8');
 
   const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
   assert.equal(
@@ -3405,8 +3405,8 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     `Expected all 3 gzip decompression createReadStream calls in runtime-bootstrap.ts to set 1 MB highWaterMark, found ${bootstrapMatches.length}`,
   );
   assert.match(
-    vmDriverSrc,
-    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
+    archiveStreamSrc,
+    /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected streamDecompressedArchiveToChildStdin to set 1 MB highWaterMark',
   );
 });
