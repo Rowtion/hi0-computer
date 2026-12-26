@@ -2405,4 +2405,142 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(fullStatusRes.status, 200);
     assert.equal(getStatusCalls, 1);
   });
+
+  it('validates and persists budget caps on POST/PATCH /api/managed/queue and /api/managed/schedules', async () => {
+    const dataDir = makeTempDir('queue-schedule-budget-data');
+    const workspaceDir = makeTempDir('queue-schedule-budget-ws');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: dataDir,
+      workspaceDir,
+      vm: {
+        status: async () => makeMockVmStatus(workspaceDir),
+      } as never,
+    });
+    closers.push(() => hub.close());
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. POST /api/managed/queue with valid budget
+    const createQueueRes = await fetch(`${hub.url}/api/managed/queue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Capped Queue Task',
+        prompt: 'Inspect build artifacts',
+        status: 'paused',
+        budget: { maxSteps: 25, maxSpendUsd: 1.25 },
+      }),
+    });
+    assert.equal(createQueueRes.status, 201);
+    const createdQueue = (await createQueueRes.json()) as {
+      ok: boolean;
+      task: { id: string; budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(createdQueue.task.budget, { maxSteps: 25, maxSpendUsd: 1.25 });
+
+    // 2. PATCH /api/managed/queue/:id updates and clears budget
+    const patchQueueRes = await fetch(`${hub.url}/api/managed/queue/${createdQueue.task.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: { maxSteps: 40, maxSpendUsd: null } }),
+    });
+    assert.equal(patchQueueRes.status, 200);
+    const patchedQueue = (await patchQueueRes.json()) as {
+      task: { budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(patchedQueue.task.budget, { maxSteps: 40 });
+
+    // 3. Invalid queue budgets return HTTP 400
+    for (const invalidBudget of [
+      { maxSteps: 0 },
+      { maxSteps: -3 },
+      { maxSteps: 1.5 },
+      { maxSteps: 'ten' },
+      { maxSpendUsd: 0 },
+      { maxSpendUsd: -2 },
+      { maxSpendUsd: 'five' },
+    ]) {
+      const badQueueRes = await fetch(`${hub.url}/api/managed/queue`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          prompt: 'Bad budget task',
+          budget: invalidBudget,
+        }),
+      });
+      assert.equal(badQueueRes.status, 400, `Expected 400 for ${JSON.stringify(invalidBudget)}`);
+      const badPatchRes = await fetch(`${hub.url}/api/managed/queue/${createdQueue.task.id}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ budget: invalidBudget }),
+      });
+      assert.equal(badPatchRes.status, 400, `Expected 400 PATCH for ${JSON.stringify(invalidBudget)}`);
+    }
+
+    // 4. POST /api/managed/schedules with valid budget
+    const createSchedRes = await fetch(`${hub.url}/api/managed/schedules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: 'Nightly Dependency Audit',
+        prompt: 'Check outdated packages',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        timezone: 'UTC',
+        status: 'paused',
+        budget: { maxSteps: 50, maxSpendUsd: 5 },
+      }),
+    });
+    assert.equal(createSchedRes.status, 201);
+    const createdSched = (await createSchedRes.json()) as {
+      schedule: { id: string; budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(createdSched.schedule.budget, { maxSteps: 50, maxSpendUsd: 5 });
+
+    // 5. PATCH /api/managed/schedules/:id updates budget and clears with null
+    const patchSchedRes = await fetch(`${hub.url}/api/managed/schedules/${createdSched.schedule.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: { maxSteps: 15, maxSpendUsd: 0.75 } }),
+    });
+    assert.equal(patchSchedRes.status, 200);
+    const patchedSched = (await patchSchedRes.json()) as {
+      schedule: { budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.deepEqual(patchedSched.schedule.budget, { maxSteps: 15, maxSpendUsd: 0.75 });
+
+    const clearSchedRes = await fetch(`${hub.url}/api/managed/schedules/${createdSched.schedule.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: null }),
+    });
+    assert.equal(clearSchedRes.status, 200);
+    const clearedSched = (await clearSchedRes.json()) as {
+      schedule: { budget?: { maxSteps?: number; maxSpendUsd?: number } };
+    };
+    assert.equal(clearedSched.schedule.budget, undefined);
+
+    // 6. Invalid schedule budgets return HTTP 400
+    const badSchedPost = await fetch(`${hub.url}/api/managed/schedules`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        prompt: 'Bad schedule budget',
+        scheduleType: 'cron',
+        cronExpression: '0 9 * * *',
+        budget: { maxSteps: 0 },
+      }),
+    });
+    assert.equal(badSchedPost.status, 400);
+
+    const badSchedPatch = await fetch(`${hub.url}/api/managed/schedules/${createdSched.schedule.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ budget: { maxSpendUsd: -1 } }),
+    });
+    assert.equal(badSchedPatch.status, 400);
+  });
 });

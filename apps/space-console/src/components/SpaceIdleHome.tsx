@@ -8,7 +8,8 @@ import {
 } from 'lucide-react';
 import { Button, Textarea } from '../ui';
 import { getRegisteredStageModelPopover } from '../managed-agent/stage-model-popover-registry';
-import type { ManagedSessionSummary } from '../managed-agent/types';
+import { BudgetCapPopover } from '../managed-agent/BudgetCapPopover';
+import type { ManagedSessionBudget, ManagedSessionSummary } from '../managed-agent/types';
 import { loadI18nNamespace, useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import { lazyWithReload } from '../lib/lazy-with-reload';
@@ -47,7 +48,10 @@ export interface SpaceIdleHomeProps {
   managedModelLabel?: string;
   managedLatestSession?: ManagedSessionSummary | null;
   managedSending?: boolean;
-  onSubmitManagedPrompt?: (text: string) => void | Promise<unknown>;
+  onSubmitManagedPrompt?: (
+    text: string,
+    budget?: ManagedSessionBudget | null,
+  ) => void | Promise<unknown>;
   onOpenAgentSettings?: () => void;
   onReopenManagedSession?: (sessionId: string) => void;
 }
@@ -72,6 +76,7 @@ export function SpaceIdleHome({
   const { t, tp } = useI18n();
   const [devPorts, setDevPorts] = useState<DevPortSummary[]>([]);
   const [commandDraft, setCommandDraft] = useState('');
+  const [draftBudget, setDraftBudget] = useState<ManagedSessionBudget | null>(null);
 
   useEffect(() => {
     if (!visible) return;
@@ -139,7 +144,7 @@ export function SpaceIdleHome({
     }
     if (!clean || managedSending) return;
     setCommandDraft('');
-    void onSubmitManagedPrompt?.(clean);
+    void onSubmitManagedPrompt?.(clean, draftBudget);
   };
 
   return (
@@ -203,6 +208,15 @@ export function SpaceIdleHome({
                     <span>{t('managed.noModelConfigured')}</span>
                   </span>
                 )}
+
+                {managedConfigured ? (
+                  <BudgetCapPopover
+                    budget={draftBudget}
+                    placement="bottom"
+                    disabled={managedSending}
+                    onSave={(next) => setDraftBudget(next)}
+                  />
+                ) : null}
 
                 {managedLatestSession && onReopenManagedSession ? (
                   <Button

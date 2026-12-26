@@ -86,6 +86,7 @@ export interface ManagedQueuedTask {
   startedAt: number | null;
   completedAt: number | null;
   error: string | null;
+  budget?: ManagedSessionBudget;
   createdAt: number;
   updatedAt: number;
 }
@@ -111,6 +112,7 @@ export interface ManagedTaskSchedule {
   lastQueuedTaskId: string | null;
   lastSessionId: string | null;
   runCount: number;
+  budget?: ManagedSessionBudget;
   createdAt: number;
   updatedAt: number;
 }

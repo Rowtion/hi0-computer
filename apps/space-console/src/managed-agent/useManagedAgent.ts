@@ -108,6 +108,7 @@ interface ManagedAgentActions {
       sessionId?: string | null;
       forceNewSession?: boolean;
       images?: readonly ManagedPromptImageAttachment[];
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<ManagedSessionDetail | null>;
   steer: (text: string, sessionId?: string | null) => Promise<boolean>;
@@ -119,7 +120,10 @@ interface ManagedAgentActions {
     sessionId?: string | null,
   ) => Promise<HubMutationResult<Record<string, unknown>>>;
   selectSession: (id: string | null, openOnStage?: boolean) => void;
-  createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
+  createNewSession: (
+    title?: string,
+    budget?: ManagedSessionBudget | null,
+  ) => Promise<ManagedSessionSummary | null>;
   renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
   updateSessionBudget: (
     id: string,
@@ -135,6 +139,7 @@ interface ManagedAgentActions {
     sessionId?: string | null;
     scheduledFor?: number | null;
     status?: 'queued' | 'paused';
+    budget?: ManagedSessionBudget | null;
   }) => Promise<ManagedQueuedTask | null>;
   updateQueuedTask: (
     taskId: string,
@@ -144,6 +149,7 @@ interface ManagedAgentActions {
       priority?: ManagedTaskPriority;
       status?: 'queued' | 'paused' | 'cancelled';
       scheduledFor?: number | null;
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<ManagedQueuedTask | null>;
   deleteQueuedTask: (taskId: string) => Promise<boolean>;
@@ -157,6 +163,7 @@ interface ManagedAgentActions {
     timezone?: string;
     misfirePolicy?: ManagedScheduleMisfirePolicy;
     status?: 'active' | 'paused';
+    budget?: ManagedSessionBudget | null;
   }) => Promise<ManagedTaskSchedule | null>;
   updateSchedule: (
     scheduleId: string,
@@ -170,6 +177,7 @@ interface ManagedAgentActions {
       timezone?: string;
       misfirePolicy?: ManagedScheduleMisfirePolicy;
       status?: 'active' | 'paused' | 'cancelled';
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<ManagedTaskSchedule | null>;
   deleteSchedule: (scheduleId: string) => Promise<boolean>;
@@ -1943,14 +1951,22 @@ export async function selectManagedSession(
 export async function createManagedSession(
   title?: string,
   fetchImpl?: typeof fetch,
+  budget?: ManagedSessionBudget | null,
 ): Promise<ManagedSessionSummary | null> {
   try {
+    const payload: Record<string, unknown> = {};
+    if (title?.trim()) {
+      payload.title = title.trim();
+    }
+    if (budget && (budget.maxSteps != null || budget.maxSpendUsd != null)) {
+      payload.budget = budget;
+    }
     const res = await hubFetch(
       '/api/managed/sessions',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(title?.trim() ? { title: title.trim() } : {}),
+        body: JSON.stringify(payload),
       },
       fetchImpl,
     );
@@ -2519,6 +2535,7 @@ export async function sendManagedPrompt(
     sessionId?: string | null;
     forceNewSession?: boolean;
     images?: readonly ManagedPromptImageAttachment[];
+    budget?: ManagedSessionBudget | null;
     fetchImpl?: typeof fetch;
   },
 ): Promise<ManagedSessionDetail | null> {
@@ -2652,6 +2669,9 @@ export async function sendManagedPrompt(
             provider: prev.config.activeProvider,
             model: prev.config.model,
             lastMessagePreview: text.slice(0, 140),
+            ...(opts?.budget && (opts.budget.maxSteps != null || opts.budget.maxSpendUsd != null)
+              ? { budget: opts.budget }
+              : {}),
             createdAt: now,
             updatedAt: now,
           };
@@ -2710,12 +2730,15 @@ export async function sendManagedPrompt(
     }
 
     if (isCreatingNewSession) {
+      const hasInitialBudget =
+        opts?.budget && (opts.budget.maxSteps != null || opts.budget.maxSpendUsd != null);
       const createRes = await hubFetch(
         '/api/managed/sessions',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            ...(hasInitialBudget ? { budget: opts.budget } : {}),
             prompt: {
               text,
               mode,
@@ -3510,6 +3533,7 @@ async function enqueueManagedTask(
     sessionId?: string | null;
     scheduledFor?: number | null;
     status?: 'queued' | 'paused';
+    budget?: ManagedSessionBudget | null;
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedQueuedTask | null> {
@@ -3555,6 +3579,7 @@ async function updateManagedQueuedTask(
     priority?: ManagedTaskPriority;
     status?: 'queued' | 'paused' | 'cancelled';
     scheduledFor?: number | null;
+    budget?: ManagedSessionBudget | null;
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedQueuedTask | null> {
@@ -3624,6 +3649,7 @@ async function createManagedSchedule(
     timezone?: string;
     misfirePolicy?: ManagedScheduleMisfirePolicy;
     status?: 'active' | 'paused';
+    budget?: ManagedSessionBudget | null;
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedTaskSchedule | null> {
@@ -3673,6 +3699,7 @@ async function updateManagedSchedule(
     timezone?: string;
     misfirePolicy?: ManagedScheduleMisfirePolicy;
     status?: 'active' | 'paused' | 'cancelled';
+    budget?: ManagedSessionBudget | null;
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedTaskSchedule | null> {
@@ -3795,7 +3822,7 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   answerQuestion: (requestId, answers, action = 'answered', sessionId) =>
     answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
   selectSession: (id, openOnStage = false) => selectManagedSession(id, { openOnStage }),
-  createNewSession: (title) => createManagedSession(title),
+  createNewSession: (title, budget) => createManagedSession(title, undefined, budget),
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),
   deleteSession: (id) => deleteManagedSession(id),

@@ -33,7 +33,13 @@ import {
   countNeedsYouDecisions,
   type NeedsYouApprovalItem,
 } from '../agent-island/NeedsYouTray';
-import type { ManagedQuestionRequest } from '../managed-agent/types';
+import { BudgetCapPopover, hasActiveBudgetCap } from '../managed-agent/BudgetCapPopover';
+import {
+  formatEstimatedUsd,
+  formatTokenCount,
+  type ManagedQuestionRequest,
+  type ManagedSessionBudget,
+} from '../managed-agent/types';
 import type {
   BlockedAgentNotice,
   LiveActivityEntry,
@@ -66,6 +72,11 @@ export interface SpatialTaskWindowData {
   entries: readonly LiveActivityEntry[];
   liveHierarchies: readonly LiveActivityHierarchy[];
   recentOutputs: readonly LiveWorkspaceOutput[];
+  stepCount?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number | null;
+  budget?: ManagedSessionBudget | null;
+  onUpdateBudget?: (budget: ManagedSessionBudget | null) => Promise<unknown> | void;
   pendingQuestion?: ManagedQuestionRequest | null;
   onAnswerQuestion?: (
     requestId: string,
@@ -624,6 +635,95 @@ export function SpatialTaskWindowCard({
             </section>
           </div>
         </MacScrollArea>
+
+        {(() => {
+          const hasCap = hasActiveBudgetCap(task.budget);
+          const totalTokens = task.totalTokens ?? 0;
+          const hasCost = typeof task.estimatedCostUsd === 'number';
+          const showFooter = hasCap || totalTokens > 0 || hasCost || Boolean(task.onUpdateBudget);
+          if (!showFooter) return null;
+
+          const effectiveSteps = Math.max(task.stepCount ?? 0, primaryRun.stepCount);
+          const meterParts: string[] = [];
+          if (task.budget?.maxSteps) {
+            meterParts.push(
+              t('managed.budget.stepsProgress', {
+                used: effectiveSteps,
+                cap: task.budget.maxSteps,
+              }),
+            );
+          }
+          if (task.budget?.maxSpendUsd) {
+            meterParts.push(
+              t('managed.budget.spendProgress', {
+                spent: formatEstimatedUsd(task.estimatedCostUsd ?? 0),
+                cap: formatEstimatedUsd(task.budget.maxSpendUsd),
+              }),
+            );
+          } else if (hasCost) {
+            meterParts.push(
+              t('managed.usage.estCost', {
+                cost: formatEstimatedUsd(task.estimatedCostUsd!),
+              }),
+            );
+          }
+          if (totalTokens > 0) {
+            meterParts.push(
+              t('managed.usage.tokens', { tokens: formatTokenCount(totalTokens) }),
+            );
+          }
+
+          const stepRatio = task.budget?.maxSteps ? effectiveSteps / task.budget.maxSteps : 0;
+          const spendRatio = task.budget?.maxSpendUsd
+            ? (task.estimatedCostUsd ?? 0) / task.budget.maxSpendUsd
+            : 0;
+          const progressPct = Math.min(
+            100,
+            Math.max(0, Math.round(Math.max(stepRatio, spendRatio) * 100)),
+          );
+          const isNearLimit = progressPct >= 85;
+
+          return (
+            <footer
+              className="hi0-spatial-task-window__budget-footer"
+              data-near-limit={isNearLimit ? 'true' : 'false'}
+              onPointerDown={(ev) => ev.stopPropagation()}
+            >
+              <div className="hi0-spatial-task-window__budget-meter">
+                <span className="hi0-spatial-task-window__budget-readout">
+                  {meterParts.length > 0
+                    ? meterParts.join(' · ')
+                    : t('managed.budget.title')}
+                </span>
+                {hasCap ? (
+                  <div
+                    className="hi0-spatial-task-window__budget-track"
+                    role="progressbar"
+                    aria-valuenow={progressPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={t('managed.budget.title')}
+                  >
+                    <div
+                      className="hi0-spatial-task-window__budget-fill"
+                      data-near-limit={isNearLimit ? 'true' : 'false'}
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+
+              {task.onUpdateBudget ? (
+                <BudgetCapPopover
+                  budget={task.budget}
+                  placement="top"
+                  triggerVariant="edit-cap"
+                  onSave={task.onUpdateBudget}
+                />
+              ) : null}
+            </footer>
+          );
+        })()}
         </InertLayer>
 
         {!stripFocused ? (

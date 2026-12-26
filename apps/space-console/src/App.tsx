@@ -3460,9 +3460,18 @@ export function App() {
     if (embedMode || setupModalOpen || !taskWindowState || !taskWindowState.visible) {
       return null;
     }
+    const stageSess = managedAgent.stageSession;
+    const stageUsage = stageSess?.usage;
+    const stageTotalTokens = stageUsage
+      ? (stageUsage.inputTokens ?? 0) +
+        (stageUsage.outputTokens ?? 0) +
+        (stageUsage.cacheReadTokens ?? 0) +
+        (stageUsage.cacheWriteTokens ?? 0) +
+        (stageUsage.reasoningTokens ?? 0)
+      : 0;
     return {
       runId: taskWindowState.runId,
-      sessionId: managedAgent.stageSession?.id ?? null,
+      sessionId: stageSess?.id ?? null,
       title: taskWindowState.title,
       running: managedIsRunning,
       finalSummary: latestManagedAssistantSummary,
@@ -3473,6 +3482,13 @@ export function App() {
       entries: activityEntries,
       liveHierarchies,
       recentOutputs,
+      stepCount: stageSess?.stepCount ?? 0,
+      totalTokens: stageTotalTokens,
+      estimatedCostUsd: stageSess?.estimatedCostUsd ?? null,
+      budget: stageSess?.budget ?? null,
+      onUpdateBudget: stageSess
+        ? (budget) => managedActions.updateSessionBudget(stageSess.id, budget)
+        : undefined,
       pendingQuestion: managedPendingQuestion,
       onAnswerQuestion: (requestId, answers, action) =>
         managedActions.answerQuestion(
@@ -3524,7 +3540,7 @@ export function App() {
     latestManagedAssistantSummary,
     liveHierarchies,
     managedActions,
-    managedAgent.stageSession?.id,
+    managedAgent.stageSession,
     managedIsRunning,
     managedPendingQuestion,
     recentOutputs,
@@ -4260,8 +4276,11 @@ export function App() {
         managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
         managedLatestSession={managedAgent.sessions[0] ?? null}
         managedSending={managedAgent.sending}
-        onSubmitManagedPrompt={(text) =>
-          void managedActions.sendPrompt(text, 'prompt', { forceNewSession: true })
+        onSubmitManagedPrompt={(text, budget) =>
+          void managedActions.sendPrompt(text, 'prompt', {
+            forceNewSession: true,
+            ...(budget ? { budget } : {}),
+          })
         }
         onOpenAgentSettings={() => openSettingsAt('agent')}
         onReopenManagedSession={(sessionId) => {
@@ -4342,7 +4361,10 @@ export function App() {
         onAnswerQuestion={(requestId, answers, action) =>
           managedActions.answerQuestion(requestId, answers, action)
         }
-        onCreateNewSession={() => managedActions.createNewSession()}
+        onCreateNewSession={(budget) => managedActions.createNewSession(undefined, budget)}
+        onUpdateSessionBudget={(sessionId, budget) =>
+          managedActions.updateSessionBudget(sessionId, budget)
+        }
         onOpenFullActivitySession={(sessionId) => {
           setActivityDrawerOpen(false);
           setLauncherOpen(false);

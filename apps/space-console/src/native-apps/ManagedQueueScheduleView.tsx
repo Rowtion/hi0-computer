@@ -12,14 +12,17 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
+import { Badge, Button, IconButton, Input, Select, Textarea, type SelectOption } from '../ui';
 import { useI18n } from '../i18n';
-import type {
-  ManagedQueuedTask,
-  ManagedScheduleMisfirePolicy,
-  ManagedTaskPriority,
-  ManagedTaskSchedule,
-  ManagedTaskScheduleType,
+import { validateBudgetDraft } from '../managed-agent/BudgetCapPopover';
+import {
+  formatEstimatedUsd,
+  type ManagedQueuedTask,
+  type ManagedScheduleMisfirePolicy,
+  type ManagedSessionBudget,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleType,
 } from '../managed-agent/types';
 
 interface ManagedQueueScheduleViewProps {
@@ -33,6 +36,7 @@ interface ManagedQueueScheduleViewProps {
     prompt: string;
     priority?: ManagedTaskPriority;
     scheduledFor?: number | null;
+    budget?: ManagedSessionBudget | null;
   }) => Promise<ManagedQueuedTask | null>;
   onUpdateQueuedTask: (
     taskId: string,
@@ -42,6 +46,7 @@ interface ManagedQueueScheduleViewProps {
       priority?: ManagedTaskPriority;
       status?: 'queued' | 'paused' | 'cancelled';
       scheduledFor?: number | null;
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<ManagedQueuedTask | null>;
   onDeleteQueuedTask: (taskId: string) => Promise<boolean>;
@@ -54,6 +59,7 @@ interface ManagedQueueScheduleViewProps {
     cronExpression?: string | null;
     timezone?: string;
     misfirePolicy?: ManagedScheduleMisfirePolicy;
+    budget?: ManagedSessionBudget | null;
   }) => Promise<ManagedTaskSchedule | null>;
   onUpdateSchedule: (
     scheduleId: string,
@@ -67,6 +73,7 @@ interface ManagedQueueScheduleViewProps {
       timezone?: string;
       misfirePolicy?: ManagedScheduleMisfirePolicy;
       status?: 'active' | 'paused' | 'cancelled';
+      budget?: ManagedSessionBudget | null;
     },
   ) => Promise<ManagedTaskSchedule | null>;
   onDeleteSchedule: (scheduleId: string) => Promise<boolean>;
@@ -208,6 +215,8 @@ export function ManagedQueueScheduleView({
   const [queuePrompt, setQueuePrompt] = useState('');
   const [queuePriority, setQueuePriority] = useState<ManagedTaskPriority>('MEDIUM');
   const [queueRunAt, setQueueRunAt] = useState('');
+  const [queueMaxSteps, setQueueMaxSteps] = useState('');
+  const [queueMaxSpend, setQueueMaxSpend] = useState('');
 
   // Schedule form state
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
@@ -219,6 +228,8 @@ export function ManagedQueueScheduleView({
   const [schedCron, setSchedCron] = useState('0 8 * * 1-5');
   const [schedTimezone, setSchedTimezone] = useState(() => getDefaultTimezone());
   const [schedMisfire, setSchedMisfire] = useState<ManagedScheduleMisfirePolicy>('coalesce');
+  const [schedMaxSteps, setSchedMaxSteps] = useState('');
+  const [schedMaxSpend, setSchedMaxSpend] = useState('');
 
   const priorityOptions = useMemo<SelectOption[]>(
     () => PRIORITIES.map((p) => ({ value: p, label: t(`activity.queue.priority.${p}`) })),
@@ -290,6 +301,11 @@ export function ManagedQueueScheduleView({
       setFormError(t('activity.queue.validationRunAt'));
       return;
     }
+    const parsedBudget = validateBudgetDraft(queueMaxSteps, queueMaxSpend);
+    if (!parsedBudget.ok) {
+      setFormError(t(parsedBudget.errorKey));
+      return;
+    }
     setSubmitting(true);
     try {
       const created = await onEnqueueTask({
@@ -297,12 +313,15 @@ export function ManagedQueueScheduleView({
         prompt,
         priority: queuePriority,
         scheduledFor,
+        ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
       });
       if (created) {
         setQueueTitle('');
         setQueuePrompt('');
         setQueuePriority('MEDIUM');
         setQueueRunAt('');
+        setQueueMaxSteps('');
+        setQueueMaxSpend('');
       }
     } finally {
       setSubmitting(false);
@@ -319,6 +338,8 @@ export function ManagedQueueScheduleView({
     setSchedCron('0 8 * * 1-5');
     setSchedTimezone(getDefaultTimezone());
     setSchedMisfire('coalesce');
+    setSchedMaxSteps('');
+    setSchedMaxSpend('');
     setFormError(null);
   };
 
@@ -333,6 +354,8 @@ export function ManagedQueueScheduleView({
     setSchedCron(sched.cronExpression || '0 8 * * 1-5');
     setSchedTimezone(sched.timezone || getDefaultTimezone());
     setSchedMisfire(sched.misfirePolicy);
+    setSchedMaxSteps(sched.budget?.maxSteps ? String(sched.budget.maxSteps) : '');
+    setSchedMaxSpend(sched.budget?.maxSpendUsd ? String(sched.budget.maxSpendUsd) : '');
     setFormError(null);
   };
 
@@ -342,6 +365,11 @@ export function ManagedQueueScheduleView({
     const prompt = schedPrompt.trim();
     if (!prompt) {
       setFormError(t('activity.queue.validationPrompt'));
+      return;
+    }
+    const parsedBudget = validateBudgetDraft(schedMaxSteps, schedMaxSpend);
+    if (!parsedBudget.ok) {
+      setFormError(t(parsedBudget.errorKey));
       return;
     }
     if (schedType === 'once') {
@@ -362,6 +390,7 @@ export function ManagedQueueScheduleView({
               cronExpression: null,
               timezone: schedTimezone.trim() || 'UTC',
               misfirePolicy: schedMisfire,
+              budget: parsedBudget.budget,
             })
           : await onCreateSchedule({
               title: schedTitle.trim() || undefined,
@@ -371,6 +400,7 @@ export function ManagedQueueScheduleView({
               scheduledFor,
               timezone: schedTimezone.trim() || 'UTC',
               misfirePolicy: schedMisfire,
+              ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
             });
         if (res) resetScheduleForm();
       } finally {
@@ -396,6 +426,7 @@ export function ManagedQueueScheduleView({
             cronExpression: cronExpr,
             timezone: schedTimezone.trim() || 'UTC',
             misfirePolicy: schedMisfire,
+            budget: parsedBudget.budget,
           })
         : await onCreateSchedule({
             title: schedTitle.trim() || undefined,
@@ -405,6 +436,7 @@ export function ManagedQueueScheduleView({
             cronExpression: cronExpr,
             timezone: schedTimezone.trim() || 'UTC',
             misfirePolicy: schedMisfire,
+            ...(parsedBudget.budget ? { budget: parsedBudget.budget } : {}),
           });
       if (res) resetScheduleForm();
     } finally {
@@ -545,6 +577,32 @@ export function ManagedQueueScheduleView({
                   className="hi0-qs-input"
                   value={queueRunAt}
                   onChange={(ev) => setQueueRunAt(ev.target.value)}
+                />
+              </div>
+
+              <div className="hi0-qs-field">
+                <Input
+                  label={t('managed.budget.maxStepsLabel')}
+                  type="number"
+                  min={1}
+                  step={1}
+                  className="hi0-qs-input"
+                  value={queueMaxSteps}
+                  placeholder={t('managed.budget.maxStepsPlaceholder')}
+                  onChange={(ev) => setQueueMaxSteps(ev.target.value)}
+                />
+              </div>
+
+              <div className="hi0-qs-field">
+                <Input
+                  label={t('managed.budget.maxSpendLabel')}
+                  type="number"
+                  min={0.01}
+                  step={0.01}
+                  className="hi0-qs-input"
+                  value={queueMaxSpend}
+                  placeholder={t('managed.budget.maxSpendPlaceholder')}
+                  onChange={(ev) => setQueueMaxSpend(ev.target.value)}
                 />
               </div>
             </div>
@@ -722,6 +780,18 @@ export function ManagedQueueScheduleView({
                           })}
                         </span>
                       ) : null}
+                      {task.budget?.maxSteps ? (
+                        <Badge size="sm" tone="neutral">
+                          {t('managed.budget.capSteps', { steps: task.budget.maxSteps })}
+                        </Badge>
+                      ) : null}
+                      {task.budget?.maxSpendUsd ? (
+                        <Badge size="sm" tone="neutral">
+                          {t('managed.budget.capSpend', {
+                            spend: formatEstimatedUsd(task.budget.maxSpendUsd),
+                          })}
+                        </Badge>
+                      ) : null}
                       {task.error ? <span className="hi0-qs-card__error">{task.error}</span> : null}
                     </div>
                   </article>
@@ -858,6 +928,32 @@ export function ManagedQueueScheduleView({
                   onValueChange={(val) =>
                     setSchedMisfire(val as ManagedScheduleMisfirePolicy)
                   }
+                />
+              </div>
+
+              <div className="hi0-qs-field">
+                <Input
+                  label={t('managed.budget.maxStepsLabel')}
+                  type="number"
+                  min={1}
+                  step={1}
+                  className="hi0-qs-input"
+                  value={schedMaxSteps}
+                  placeholder={t('managed.budget.maxStepsPlaceholder')}
+                  onChange={(ev) => setSchedMaxSteps(ev.target.value)}
+                />
+              </div>
+
+              <div className="hi0-qs-field">
+                <Input
+                  label={t('managed.budget.maxSpendLabel')}
+                  type="number"
+                  min={0.01}
+                  step={0.01}
+                  className="hi0-qs-input"
+                  value={schedMaxSpend}
+                  placeholder={t('managed.budget.maxSpendPlaceholder')}
+                  onChange={(ev) => setSchedMaxSpend(ev.target.value)}
                 />
               </div>
             </div>
@@ -1022,6 +1118,18 @@ export function ManagedQueueScheduleView({
                         </span>
                       ) : null}
                       <span>{tp('activity.queue.runCount', sched.runCount)}</span>
+                      {sched.budget?.maxSteps ? (
+                        <Badge size="sm" tone="neutral">
+                          {t('managed.budget.capSteps', { steps: sched.budget.maxSteps })}
+                        </Badge>
+                      ) : null}
+                      {sched.budget?.maxSpendUsd ? (
+                        <Badge size="sm" tone="neutral">
+                          {t('managed.budget.capSpend', {
+                            spend: formatEstimatedUsd(sched.budget.maxSpendUsd),
+                          })}
+                        </Badge>
+                      ) : null}
                     </div>
                   </article>
                 );

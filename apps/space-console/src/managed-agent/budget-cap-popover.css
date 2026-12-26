@@ -1,0 +1,185 @@
+/* Shared Inline Budget Cap Popover — Cloud & Abyss v2.2 Matte Tokens */
+
+.hi0-budget-pop {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.hi0-budget-pop__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-budget-pop__trigger[data-active='true'] {
+  background: var(--hi0-accent-soft);
+  border-color: var(--hi0-accent-border, var(--hi0-border-strong));
+  color: var(--hi0-accent-text);
+}
+
+.hi0-budget-pop__trigger--compact {
+  padding-inline: 8px;
+}
+
+.hi0-budget-pop__trigger-label {
+  white-space: nowrap;
+}
+
+.hi0-budget-pop__edit-trigger {
+  color: var(--hi0-accent-text);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.hi0-budget-pop__dialog {
+  position: absolute;
+  z-index: 4400;
+  width: 368px;
+  max-width: calc(100vw - 24px);
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  background: var(--hi0-card);
+  border: 1px solid var(--hi0-border-strong, var(--hi0-border));
+  color: var(--hi0-ink);
+  box-shadow: var(--shadow-lg, var(--hi0-shadow-lg));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-family: var(--font-ui);
+}
+
+.hi0-budget-pop__dialog--portal {
+  position: fixed;
+}
+
+.hi0-budget-pop__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.hi0-budget-pop__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--hi0-ink);
+}
+
+.hi0-budget-pop__presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.hi0-budget-pop__preset {
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--hi0-border);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-budget-pop__preset[data-selected='true'] {
+  background: var(--hi0-accent-soft);
+  border-color: var(--hi0-accent-border, var(--hi0-border-strong));
+  color: var(--hi0-accent-text);
+}
+
+.hi0-budget-pop__inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+}
+
+.hi0-budget-pop__field {
+  min-width: 0;
+}
+
+.hi0-budget-pop__field input {
+  font-variant-numeric: tabular-nums;
+}
+
+.hi0-budget-pop__error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--hi0-danger);
+}
+
+.hi0-budget-pop__hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-budget-pop__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hi0-border);
+}
+
+/* Spatial Task Window Live Spend Meter Footer */
+
+.hi0-spatial-task-window__budget-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--hi0-sunken);
+  border-top: 1px solid var(--hi0-border);
+  flex-shrink: 0;
+}
+
+.hi0-spatial-task-window__budget-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-spatial-task-window__budget-readout {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hi0-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-spatial-task-window__budget-track {
+  flex: 1;
+  max-width: 140px;
+  min-width: 48px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-border-strong, var(--hi0-border));
+  overflow: hidden;
+}
+
+.hi0-spatial-task-window__budget-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-accent);
+  transition: width var(--duration-fast, 120ms) var(--ease-standard, ease);
+}
+
+.hi0-spatial-task-window__budget-fill[data-near-limit='true'] {
+  background: var(--hi0-warning, var(--hi0-danger));
+}

@@ -45,6 +45,61 @@ function parsePriorityInput(raw: unknown): ManagedTaskPriority | undefined {
   return VALID_PRIORITIES.has(upper) ? (upper as ManagedTaskPriority) : undefined;
 }
 
+function parseBudgetInput(
+  raw: unknown,
+):
+  | { ok: true; value: { maxSteps?: number | null; maxSpendUsd?: number | null } | null | undefined }
+  | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: 'budget must be an object with optional maxSteps and maxSpendUsd.',
+    };
+  }
+  const rawBudget = raw as Record<string, unknown>;
+  const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
+  if (rawBudget.maxSteps !== undefined) {
+    if (rawBudget.maxSteps === null) {
+      parsedBudget.maxSteps = null;
+    } else if (
+      typeof rawBudget.maxSteps === 'number' &&
+      Number.isFinite(rawBudget.maxSteps) &&
+      Number.isInteger(rawBudget.maxSteps) &&
+      rawBudget.maxSteps > 0
+    ) {
+      parsedBudget.maxSteps = rawBudget.maxSteps;
+    } else {
+      return {
+        ok: false,
+        error: 'budget.maxSteps must be a positive integer or null.',
+      };
+    }
+  }
+  if (rawBudget.maxSpendUsd !== undefined) {
+    if (rawBudget.maxSpendUsd === null) {
+      parsedBudget.maxSpendUsd = null;
+    } else if (
+      typeof rawBudget.maxSpendUsd === 'number' &&
+      Number.isFinite(rawBudget.maxSpendUsd) &&
+      rawBudget.maxSpendUsd > 0
+    ) {
+      parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
+    } else {
+      return {
+        ok: false,
+        error: 'budget.maxSpendUsd must be a positive number or null.',
+      };
+    }
+  }
+  return { ok: true, value: parsedBudget };
+}
+
 function parseOptionalEpochMs(raw: unknown): number | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null || raw === '') return null;
@@ -840,56 +895,19 @@ export function createManagedAgentRouteController(
           };
         }
 
-        let initialBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } | undefined;
-        if (body.budget !== undefined && body.budget !== null) {
-          if (typeof body.budget !== 'object' || Array.isArray(body.budget)) {
-            sendJson(res, 400, {
-              ok: false,
-              code: 'INVALID_BUDGET',
-              error: 'budget must be an object with optional maxSteps and maxSpendUsd.',
-            });
-            return true;
-          }
-          const rawBudget = body.budget as Record<string, unknown>;
-          const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
-          if (rawBudget.maxSteps !== undefined) {
-            if (rawBudget.maxSteps === null) {
-              parsedBudget.maxSteps = null;
-            } else if (
-              typeof rawBudget.maxSteps === 'number' &&
-              Number.isFinite(rawBudget.maxSteps) &&
-              rawBudget.maxSteps > 0
-            ) {
-              parsedBudget.maxSteps = Math.floor(rawBudget.maxSteps);
-            } else {
-              sendJson(res, 400, {
-                ok: false,
-                code: 'INVALID_BUDGET',
-                error: 'budget.maxSteps must be a positive integer or null.',
-              });
-              return true;
-            }
-          }
-          if (rawBudget.maxSpendUsd !== undefined) {
-            if (rawBudget.maxSpendUsd === null) {
-              parsedBudget.maxSpendUsd = null;
-            } else if (
-              typeof rawBudget.maxSpendUsd === 'number' &&
-              Number.isFinite(rawBudget.maxSpendUsd) &&
-              rawBudget.maxSpendUsd > 0
-            ) {
-              parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
-            } else {
-              sendJson(res, 400, {
-                ok: false,
-                code: 'INVALID_BUDGET',
-                error: 'budget.maxSpendUsd must be a positive number or null.',
-              });
-              return true;
-            }
-          }
-          initialBudget = parsedBudget;
+        const parsedSessionBudget = parseBudgetInput(body.budget);
+        if (!parsedSessionBudget.ok) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_BUDGET',
+            error: parsedSessionBudget.error,
+          });
+          return true;
         }
+        const initialBudget =
+          parsedSessionBudget.value && parsedSessionBudget.value !== null
+            ? parsedSessionBudget.value
+            : undefined;
 
         const session = host.createSession({
           ...(typeof body.title === 'string' ? { title: body.title } : {}),
@@ -974,6 +992,15 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedQueueBudget = parseBudgetInput(body.budget);
+          if (!parsedQueueBudget.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: parsedQueueBudget.error,
+            });
+            return true;
+          }
           const task = host.enqueueTask({
             prompt,
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
@@ -983,6 +1010,7 @@ export function createManagedAgentRouteController(
               : {}),
             ...(scheduledFor !== undefined ? { scheduledFor } : {}),
             ...(body.status === 'paused' ? { status: 'paused' } : {}),
+            ...(parsedQueueBudget.value !== undefined ? { budget: parsedQueueBudget.value } : {}),
           });
           sendJson(res, 201, { ok: true, task });
         } catch (err) {
@@ -1064,6 +1092,15 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedPatchQueueBudget = parseBudgetInput(body.budget);
+          if (!parsedPatchQueueBudget.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: parsedPatchQueueBudget.error,
+            });
+            return true;
+          }
           const updated = await host.updateQueuedTask(taskId, {
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
@@ -1072,6 +1109,9 @@ export function createManagedAgentRouteController(
               : {}),
             ...(rawStatus !== undefined ? { status: rawStatus as ManagedQueuedTaskStatus } : {}),
             ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+            ...(parsedPatchQueueBudget.value !== undefined
+              ? { budget: parsedPatchQueueBudget.value }
+              : {}),
           });
           if (!updated) {
             sendJson(res, 404, {
@@ -1158,6 +1198,15 @@ export function createManagedAgentRouteController(
               : body.misfirePolicy === 'coalesce'
                 ? 'coalesce'
                 : undefined;
+          const parsedScheduleBudget = parseBudgetInput(body.budget);
+          if (!parsedScheduleBudget.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: parsedScheduleBudget.error,
+            });
+            return true;
+          }
           const schedule = host.createSchedule({
             prompt,
             scheduleType,
@@ -1173,6 +1222,9 @@ export function createManagedAgentRouteController(
             ...(typeof body.timezone === 'string' ? { timezone: body.timezone } : {}),
             ...(misfirePolicy ? { misfirePolicy } : {}),
             ...(body.status === 'paused' ? { status: 'paused' } : {}),
+            ...(parsedScheduleBudget.value !== undefined
+              ? { budget: parsedScheduleBudget.value }
+              : {}),
           });
           sendJson(res, 201, { ok: true, schedule });
         } catch (err) {
@@ -1253,6 +1305,15 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const parsedPatchScheduleBudget = parseBudgetInput(body.budget);
+          if (!parsedPatchScheduleBudget.ok) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: parsedPatchScheduleBudget.error,
+            });
+            return true;
+          }
           const updated = host.updateSchedule(scheduleId, {
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
@@ -1272,6 +1333,9 @@ export function createManagedAgentRouteController(
               : {}),
             ...(body.status !== undefined
               ? { status: body.status as ManagedTaskScheduleStatus }
+              : {}),
+            ...(parsedPatchScheduleBudget.value !== undefined
+              ? { budget: parsedPatchScheduleBudget.value }
               : {}),
           });
           if (!updated) {
