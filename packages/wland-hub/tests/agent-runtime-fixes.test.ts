@@ -1811,3 +1811,38 @@ test('QA regression: classifyStepForPhase infers write/edit action from workspac
   assert.equal(classified.kind, 'edit');
   assert.equal(classified.singleTitle, 'Wrote hn-top3.md');
 });
+
+test('QA regression: ActivitySessionTracker reuses generated sessionId/traceId on nested hi0_execute RPCs instead of spawning duplicate orphan running sessions', async () => {
+  const { ActivitySessionTracker } = await import('../src/activity.js');
+  const tracker = new ActivitySessionTracker();
+
+  // 1. Stateless external MCP call starts without sessionId -> tracker generates traceId and uses it as sessionId
+  const meta = tracker.peekLiveMeta({
+    userId: 'qa-external-agent',
+    client: 'qa-external-agent',
+    title: 'Verify safe window close',
+  });
+  assert.equal(meta.sessionId, meta.traceId);
+
+  // 2. Nested RPC / step completion passes back `sessionId: meta.sessionId` -> MUST resolve the same session, never fork a second orphan
+  const recorded = tracker.recordCompletedActivity({
+    actionId: 'act_qa_1',
+    sessionId: meta.sessionId,
+    userId: 'qa-external-agent',
+    client: 'qa-external-agent',
+    tier: 'T0',
+    tool: 'hi0_execute',
+    summary: 'Verify safe window close',
+    status: 'ok',
+    outputTail: '',
+    startedAt: Date.now() - 20,
+    finishedAt: Date.now(),
+    elapsedMs: 20,
+  });
+  assert.equal(recorded.traceId, meta.traceId);
+
+  const recent = tracker.listRecentSessions(10);
+  assert.equal(recent.length, 1);
+  assert.equal(recent[0]!.sessionId, meta.sessionId);
+  assert.equal(recent[0]!.status, 'ok');
+});

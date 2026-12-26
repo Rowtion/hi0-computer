@@ -978,7 +978,10 @@ export class ActivitySessionTracker {
   }): InternalSessionState {
     const bucketKey = this.resolveBucketKey(ctx);
     const activeId = this.bucketToTraceId.get(bucketKey);
-    const existing = activeId ? this.sessions.get(activeId) : undefined;
+    const trimmedSessionId = ctx.sessionId?.trim();
+    const existing =
+      (activeId ? this.sessions.get(activeId) : undefined) ??
+      (trimmedSessionId ? this.sessions.get(trimmedSessionId) : undefined);
     if (existing) {
       if (ctx.userId) existing.userId = ctx.userId;
       if (ctx.userDisplayName) existing.userDisplayName = ctx.userDisplayName;
@@ -1344,7 +1347,7 @@ export class ActivitySessionTracker {
     };
     if (sessionId) {
       const id = this.bucketToTraceId.get(sessionId);
-      const sess = id ? this.sessions.get(id) : undefined;
+      const sess = (id ? this.sessions.get(id) : undefined) ?? this.sessions.get(sessionId);
       if (sess) settleSession(sess);
       return;
     }
@@ -1357,23 +1360,24 @@ export class ActivitySessionTracker {
     const clean = sessionId.trim();
     if (!clean) return;
     const id = this.bucketToTraceId.get(clean);
-    if (id) {
-      const sess = this.sessions.get(id);
-      if (sess) {
-        const now = Date.now();
-        if (sess.currentTurn.status === 'running') {
-          sess.currentTurn.status = 'ok';
-          sess.currentTurn.finishedAt = now;
-        }
-        for (const ph of sess.currentTurn.phases) {
-          if (ph.status === 'running') {
-            ph.status = 'ok';
-            ph.finishedAt = now;
-            ph.elapsedMs = Math.max(0, now - ph.startedAt);
-          }
+    const sess = (id ? this.sessions.get(id) : undefined) ?? this.sessions.get(clean);
+    if (sess) {
+      const now = Date.now();
+      if (sess.currentTurn.status === 'running') {
+        sess.currentTurn.status = 'ok';
+        sess.currentTurn.finishedAt = now;
+      }
+      for (const ph of sess.currentTurn.phases) {
+        if (ph.status === 'running') {
+          ph.status = 'ok';
+          ph.finishedAt = now;
+          ph.elapsedMs = Math.max(0, now - ph.startedAt);
         }
       }
       this.bucketToTraceId.delete(clean);
+      if (this.bucketToTraceId.get(sess.bucketKey) === sess.traceId) {
+        this.bucketToTraceId.delete(sess.bucketKey);
+      }
     }
   }
 
