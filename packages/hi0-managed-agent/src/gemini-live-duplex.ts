@@ -80,12 +80,22 @@ const DEFAULT_MAX_RECONNECT_ELAPSED_MS = 15_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 4_000;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
+const MAX_RECENT_TRANSCRIPT_TURNS = 12;
+const MAX_RECENT_TRANSCRIPT_ENTRY_CHARS = 320;
+const MAX_RECENT_TRANSCRIPT_TOTAL_CHARS = 2_400;
 
 const NON_RETRYABLE_ERROR_RE =
   /\b(?:401|403|unauthenticated|unauthorized|forbidden|permission[_\s-]?denied)\b|api[\s_-]*key|invalid[\s_-]*(?:api[\s_-]*)?key|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
 
+const RESUMPTION_REJECTED_RE =
+  /previous_interaction_id|session[\s_-]*resum|resum(?:e|ption|able)|invalid[\s_-]*(?:handle|session|interaction|argument|token)|handle[\s_-]*(?:expired|invalid|not[\s_-]*found|rejected|unknown)|interaction[\s_-]*(?:not[\s_-]*found|expired|invalid|unknown|closed)|session[\s_-]*(?:not[\s_-]*found|expired|invalid|unknown)|not[\s_-]*found|expired|invalid_argument|\b400\b|\b404\b|\(1007:/i;
+
 function isNonRetryableErrorMessage(message: string): boolean {
   return NON_RETRYABLE_ERROR_RE.test(message);
+}
+
+function isResumptionRejectedError(message: string): boolean {
+  return RESUMPTION_REJECTED_RE.test(message);
 }
 
 function isNonRetryableCloseCode(code: number, reason: string): boolean {
@@ -385,6 +395,12 @@ export interface GeminiLiveDuplexTransportOptions {
   fallbackBidiModels?: readonly string[];
   /** Disable automatic fallback to `BidiGenerateContent` when set to `false` (default `true`). */
   allowBidiFallback?: boolean;
+  /**
+   * Enable stateful `interactions_live` continuity (`store: true` and `previous_interaction_id`
+   * on reconnect). Set to `false` as a privacy opt-out to send `store: false`, skip
+   * `previous_interaction_id`, and fall back to the local transcript buffer (default `true`).
+   */
+  storeInteractions?: boolean;
   /** Optional custom system instruction override/addition. */
   extraSystemInstruction?: string;
   /** Enables first-boot voice awakening mode (short-beat pacing, identity tool, no premature name). */
@@ -876,12 +892,24 @@ export function stripInteractionsModelPrefix(model: string): string {
   return clean.startsWith('models/') ? clean.slice('models/'.length) : clean;
 }
 
-function scrubSecretText(raw: string, apiKey?: string): string {
+function scrubSecretText(raw: string, apiKey?: string, extraSecrets?: readonly string[]): string {
   let out = raw;
   if (apiKey && apiKey.trim()) {
     const trimmed = apiKey.trim();
     const encoded = encodeURIComponent(trimmed);
     out = out.split(trimmed).join('[REDACTED_KEY]').split(encoded).join('[REDACTED_KEY]');
+  }
+  if (extraSecrets) {
+    for (const secret of extraSecrets) {
+      const trimmed = secret.trim();
+      if (!trimmed) continue;
+      const encoded = encodeURIComponent(trimmed);
+      out = out
+        .split(trimmed)
+        .join('[REDACTED_HANDLE]')
+        .split(encoded)
+        .join('[REDACTED_HANDLE]');
+    }
   }
   out = out.replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_KEY]');
   return redactSecrets(out);
@@ -1084,6 +1112,17 @@ interface LiveConnectMetadata {
   initialExtras: GeminiLiveStageExtras | null;
 }
 
+interface RecentLiveTranscriptEntry {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+interface LiveConnectResumptionOptions {
+  mode: 'native' | 'transcript_fallback';
+  previousInteractionId?: string;
+  bidiHandle?: string;
+}
+
 /**
  * Production Full-Duplex Audio-Visual Transport for Google AI Studio `gemini-live-1`
  * (`/v1beta/interactions/live`), with automatic staggered fallback to `BidiGenerateContent`
@@ -1100,6 +1139,8 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     { abort: AbortController; cancelled: boolean }
   >();
   private readonly recentMilestones: GeminiLiveWorkerMilestone[] = [];
+  private readonly recentTranscripts: RecentLiveTranscriptEntry[] = [];
+  private recentTranscriptChars = 0;
   private readonly preConnectAudioQueue: Array<{ pcmBytes: Buffer; sampleRateHz: number }> = [];
   private preConnectAudioBytes = 0;
 
@@ -1120,6 +1161,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private externalEventSender: ((payload: Record<string, unknown>) => boolean) | null = null;
   private activeModel: string = GEMINI_LIVE_MULTILINGUAL_MODEL;
   private interactionId: string | null = null;
+  private bidiResumptionHandle: string | null = null;
   private lifecycleState: GeminiLiveTransportLifecycleState = 'idle';
   private closedEventEmitted = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1141,8 +1183,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
   private bidiUserTranscriptBuf = '';
   private bidiUserTurnDone = false;
+  private bidiUserTranscriptRecorded = false;
   private bidiModelTranscriptBuf = '';
   private bidiModelQueryId = '';
+  private bidiModelTranscriptRecorded = false;
   private activeVisualOutput: LiveVisualOutputPayload | null = null;
   private abortCleanup: (() => void) | null = null;
 
@@ -1231,9 +1275,61 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     return [...merged.values()];
   }
 
+  private clearRecentTranscripts(): void {
+    this.recentTranscripts.length = 0;
+    this.recentTranscriptChars = 0;
+  }
+
+  private resetResumptionState(): void {
+    this.interactionId = null;
+    this.bidiResumptionHandle = null;
+    this.clearRecentTranscripts();
+    this.bidiUserTranscriptRecorded = false;
+    this.bidiModelTranscriptRecorded = false;
+  }
+
+  private recordFinalizedTranscript(role: 'user' | 'assistant', rawText: string): void {
+    const clean = redactSecrets(sanitizeLiveTranscriptText(rawText, { trim: true }))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return;
+    const cappedText =
+      clean.length > MAX_RECENT_TRANSCRIPT_ENTRY_CHARS
+        ? `${clean.slice(0, MAX_RECENT_TRANSCRIPT_ENTRY_CHARS - 1)}…`
+        : clean;
+    this.recentTranscripts.push({ role, text: cappedText });
+    this.recentTranscriptChars += cappedText.length;
+    while (
+      this.recentTranscripts.length > MAX_RECENT_TRANSCRIPT_TURNS ||
+      (this.recentTranscriptChars > MAX_RECENT_TRANSCRIPT_TOTAL_CHARS &&
+        this.recentTranscripts.length > 1)
+    ) {
+      const evicted = this.recentTranscripts.shift();
+      if (evicted) {
+        this.recentTranscriptChars -= evicted.text.length;
+      }
+    }
+  }
+
+  private getSensitiveHandles(extra?: readonly string[]): string[] {
+    const secrets: string[] = [];
+    if (this.bidiResumptionHandle) {
+      secrets.push(this.bidiResumptionHandle);
+    }
+    if (extra) {
+      for (const s of extra) {
+        if (s && !secrets.includes(s)) {
+          secrets.push(s);
+        }
+      }
+    }
+    return secrets;
+  }
+
   private composeSystemInstruction(
     initialSnapshot?: ManagedLiveExecutionSnapshot | null,
     initialExtras?: GeminiLiveStageExtras | null,
+    opts?: { includeTranscriptFallback?: boolean },
   ): string {
     const parts = [
       this.options.bootstrapMode
@@ -1272,6 +1368,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         .map((m) => `- [${m.kind}] ${m.summary}`)
         .join('\n');
       parts.push(`Recent worker milestones:\n${notes}`);
+    }
+    if (opts?.includeTranscriptFallback && this.recentTranscripts.length > 0) {
+      const summaryLines = this.recentTranscripts
+        .map((entry) => `- ${entry.role === 'user' ? 'User' : 'Assistant'}: ${entry.text}`)
+        .join('\n');
+      parts.push(
+        `Recent live conversation summary (for continuity after reconnect):\n${summaryLines}`,
+      );
     }
     return parts.join('\n\n');
   }
@@ -1816,6 +1920,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
     this.lifecycleState = 'connecting';
     this.closedEventEmitted = false;
+    this.resetResumptionState();
     this.bidiUserTranscriptBuf = '';
     this.bidiUserTurnDone = false;
     this.bidiModelTranscriptBuf = '';
@@ -1959,13 +2064,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     model: string,
     creds: GeminiLiveDuplexCredentials,
     metadataPromise: Promise<LiveConnectMetadata>,
-    opts?: { handshakeTimeoutMs?: number },
+    opts?: {
+      handshakeTimeoutMs?: number;
+      resumption?: LiveConnectResumptionOptions;
+    },
   ): Promise<void> {
     await this.connectCandidates([{ mode, model }], creds, metadataPromise, {
       stagger: false,
       ...(opts?.handshakeTimeoutMs !== undefined
         ? { handshakeTimeoutMs: opts.handshakeTimeoutMs }
         : {}),
+      ...(opts?.resumption ? { resumption: opts.resumption } : {}),
     });
   }
 
@@ -1973,7 +2082,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     candidates: readonly LiveCandidateSpec[],
     creds: GeminiLiveDuplexCredentials,
     metadataPromise: Promise<LiveConnectMetadata>,
-    opts: { stagger: boolean; signal?: AbortSignal; handshakeTimeoutMs?: number },
+    opts: {
+      stagger: boolean;
+      signal?: AbortSignal;
+      handshakeTimeoutMs?: number;
+      resumption?: LiveConnectResumptionOptions;
+    },
   ): Promise<LiveCandidateSpec> {
     if (this.isTearingDown()) {
       throw new Error('Live Duplex Voice transport is detaching.');
@@ -1983,6 +2097,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.transcripts.clear();
     this.bidiModelTranscriptBuf = '';
     this.bidiModelQueryId = '';
+    this.bidiModelTranscriptRecorded = false;
 
     if (candidates.length === 0) {
       throw new Error('No Gemini Live candidates configured.');
@@ -2122,7 +2237,17 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           probeSettled = true;
           activeProbes.delete(idx);
           cleanupLocalProbe('Handshake failed');
-          recordFailure(idx, candidate, scrubSecretText(reason, creds.apiKey));
+          recordFailure(
+            idx,
+            candidate,
+            scrubSecretText(
+              reason,
+              creds.apiKey,
+              this.getSensitiveHandles(
+                opts.resumption?.bidiHandle ? [opts.resumption.bidiHandle] : undefined,
+              ),
+            ),
+          );
         };
 
         const finishProbeOk = () => {
@@ -2179,16 +2304,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                 const sysInstruction = this.composeSystemInstruction(
                   initialSnapshot,
                   initialExtras,
+                  {
+                    includeTranscriptFallback: opts.resumption?.mode === 'transcript_fallback',
+                  },
                 );
                 const voiceName = this.attachedOptions?.voiceName?.trim();
                 if (mode === 'interactions_live') {
                   const liveThinkingLevel = /duplex/i.test(model) ? 'low' : 'minimal';
                   const audioConfig = this.buildInteractionsAudioConfig(model);
+                  const storeEnabled = this.options.storeInteractions !== false;
+                  const previousInteractionId =
+                    storeEnabled && opts.resumption?.mode === 'native'
+                      ? opts.resumption.previousInteractionId?.trim() || ''
+                      : '';
                   ws.send(
                     JSON.stringify({
                       event_type: 'interaction.create',
                       model,
-                      store: false,
+                      store: storeEnabled,
+                      ...(previousInteractionId
+                        ? { previous_interaction_id: previousInteractionId }
+                        : {}),
                       system_instruction: sysInstruction,
                       generation_config: {
                         thinking_level: liveThinkingLevel,
@@ -2204,6 +2340,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                     }),
                   );
                 } else {
+                  const bidiHandle =
+                    opts.resumption?.mode === 'native'
+                      ? opts.resumption.bidiHandle?.trim() || ''
+                      : '';
                   ws.send(
                     JSON.stringify({
                       setup: {
@@ -2220,6 +2360,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
                               }
                             : {}),
                         },
+                        sessionResumption: bidiHandle ? { handle: bidiHandle } : {},
                         inputAudioTranscription: {},
                         outputAudioTranscription: {},
                         proactivity: {
@@ -2818,7 +2959,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   sendUserTextTurn(text: string): boolean {
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
     if (!clean) return false;
-    return this.notifySystemEvent(clean);
+    const sent = this.notifySystemEvent(clean);
+    if (sent) {
+      this.recordFinalizedTranscript('user', clean);
+    }
+    return sent;
   }
 
   interruptOutput(): void {
@@ -2944,6 +3089,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         if (track.source === 'user') {
           const cleanFinal = sanitizeLiveTranscriptText(track.text, { trim: true });
           if (!cleanFinal) return;
+          this.recordFinalizedTranscript('user', cleanFinal);
           this.emit({
             type: 'audio.transcript.input',
             sessionId,
@@ -2952,6 +3098,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
             timestamp: Date.now(),
           });
         } else {
+          const cleanModelFinal = sanitizeLiveTranscriptText(track.text, { trim: true });
+          if (cleanModelFinal) {
+            this.recordFinalizedTranscript('assistant', cleanModelFinal);
+          }
           this.emit({
             type: 'audio.transcript.output',
             sessionId,
@@ -2993,17 +3143,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'interaction.requires_reconnection') {
-      if (this.activeTransportKind === 'webrtc') {
-        if (this.interactionId) {
-          this.options.onWebRtcRenegotiate?.({
-            interactionId: this.interactionId,
-            model: this.activeModel,
-            voice: this.attachedOptions?.voiceName?.trim() ?? '',
-          });
-        }
-        return;
-      }
-      void this.handleRequiresReconnection('interaction.requires_reconnection');
+      this.requestReconnectForActiveTransport('interaction.requires_reconnection');
       return;
     }
 
@@ -3027,10 +3167,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.emit({
         type: 'audio.error',
         sessionId,
-        error: scrubSecretText(rawErr, this.activeCreds?.apiKey),
+        error: scrubSecretText(rawErr, this.activeCreds?.apiKey, this.getSensitiveHandles()),
         timestamp: Date.now(),
       });
       return;
+    }
+
+    const resumptionUpdate =
+      (msg.sessionResumptionUpdate as Record<string, unknown> | undefined) ??
+      (msg.session_resumption_update as Record<string, unknown> | undefined);
+    if (resumptionUpdate && typeof resumptionUpdate === 'object') {
+      const resumable = resumptionUpdate.resumable === true;
+      const rawHandle =
+        typeof resumptionUpdate.newHandle === 'string'
+          ? resumptionUpdate.newHandle
+          : typeof resumptionUpdate.new_handle === 'string'
+            ? resumptionUpdate.new_handle
+            : '';
+      const trimmedHandle = rawHandle.trim();
+      if (resumable && trimmedHandle) {
+        this.bidiResumptionHandle = trimmedHandle;
+      }
     }
 
     // Also handle `serverContent` / `server_content` & `toolCall` / `tool_call` (BidiGenerateContent & hybrid events)
@@ -3087,8 +3244,22 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
 
     if ('goAway' in msg || 'go_away' in msg) {
-      void this.handleRequiresReconnection('go_away');
+      this.requestReconnectForActiveTransport('go_away');
     }
+  }
+
+  private requestReconnectForActiveTransport(triggerReason: string): void {
+    if (this.activeTransportKind === 'webrtc') {
+      if (this.interactionId) {
+        this.options.onWebRtcRenegotiate?.({
+          interactionId: this.interactionId,
+          model: this.activeModel,
+          voice: this.attachedOptions?.voiceName?.trim() ?? '',
+        });
+      }
+      return;
+    }
+    void this.handleRequiresReconnection(triggerReason);
   }
 
   private handleBidiServerContent(
@@ -3098,6 +3269,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (serverContent.interrupted === true) {
       this.bidiModelTranscriptBuf = '';
       this.bidiModelQueryId = '';
+      this.bidiModelTranscriptRecorded = false;
       this.emit({
         type: 'audio.barge_in',
         sessionId,
@@ -3116,6 +3288,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       if (this.bidiUserTurnDone) {
         this.bidiUserTranscriptBuf = '';
         this.bidiUserTurnDone = false;
+        this.bidiUserTranscriptRecorded = false;
       }
       this.bidiUserTranscriptBuf = reconcileBidiInputTranscript(
         this.bidiUserTranscriptBuf,
@@ -3124,6 +3297,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       const isUserFinal = Boolean(inputTrans?.finished);
       if (isUserFinal) {
         this.bidiUserTurnDone = true;
+        if (!this.bidiUserTranscriptRecorded && this.bidiUserTranscriptBuf.trim()) {
+          this.recordFinalizedTranscript('user', this.bidiUserTranscriptBuf);
+          this.bidiUserTranscriptRecorded = true;
+        }
       }
       this.emit({
         type: 'audio.transcript.input',
@@ -3132,6 +3309,14 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         final: isUserFinal,
         timestamp: Date.now(),
       });
+    } else if (
+      inputTrans?.finished === true &&
+      this.bidiUserTranscriptBuf.trim() &&
+      !this.bidiUserTranscriptRecorded
+    ) {
+      this.bidiUserTurnDone = true;
+      this.recordFinalizedTranscript('user', this.bidiUserTranscriptBuf);
+      this.bidiUserTranscriptRecorded = true;
     }
 
     const outputTrans =
@@ -3144,17 +3329,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (cleanOutputTransText) {
       if (this.bidiUserTranscriptBuf) {
         this.bidiUserTurnDone = true;
+        if (!this.bidiUserTranscriptRecorded && this.bidiUserTranscriptBuf.trim()) {
+          this.recordFinalizedTranscript('user', this.bidiUserTranscriptBuf);
+          this.bidiUserTranscriptRecorded = true;
+        }
       }
       if (!this.bidiModelQueryId) {
         this.bidiModelQueryId = `bidi_tr_${randomUUID().slice(0, 8)}`;
+        this.bidiModelTranscriptRecorded = false;
       }
       this.bidiModelTranscriptBuf += cleanOutputTransText;
+      const isOutputFinal = Boolean(outputTrans?.finished);
+      if (isOutputFinal && !this.bidiModelTranscriptRecorded && this.bidiModelTranscriptBuf.trim()) {
+        this.recordFinalizedTranscript('assistant', this.bidiModelTranscriptBuf);
+        this.bidiModelTranscriptRecorded = true;
+      }
       this.emit({
         type: 'audio.transcript.output',
         sessionId,
         queryId: this.bidiModelQueryId,
         delta: cleanOutputTransText,
-        final: Boolean(outputTrans?.finished),
+        final: isOutputFinal,
         timestamp: Date.now(),
       });
     }
@@ -3209,8 +3404,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     if (serverContent.turnComplete === true || serverContent.turn_complete === true) {
       if (this.bidiUserTranscriptBuf) {
         this.bidiUserTurnDone = true;
+        if (!this.bidiUserTranscriptRecorded && this.bidiUserTranscriptBuf.trim()) {
+          this.recordFinalizedTranscript('user', this.bidiUserTranscriptBuf);
+          this.bidiUserTranscriptRecorded = true;
+        }
       }
       if (this.bidiModelQueryId) {
+        if (!this.bidiModelTranscriptRecorded && this.bidiModelTranscriptBuf.trim()) {
+          this.recordFinalizedTranscript('assistant', this.bidiModelTranscriptBuf);
+        }
         this.emit({
           type: 'audio.transcript.output',
           sessionId,
@@ -3221,6 +3423,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         });
         this.bidiModelTranscriptBuf = '';
         this.bidiModelQueryId = '';
+        this.bidiModelTranscriptRecorded = false;
       }
     }
   }
@@ -3826,6 +4029,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       ...this.attachedOptions,
       sessionId: cleanId,
     };
+    this.resetResumptionState();
     return true;
   }
 
@@ -4178,6 +4382,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   ): Promise<void> {
     if (
       this.isTearingDown() ||
+      this.activeTransportKind === 'webrtc' ||
       this.lifecycleState === 'reconnecting' ||
       !this.attachedOptions ||
       !this.snapshotGetter ||
@@ -4188,14 +4393,19 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     const initialSessionId = this.attachedOptions.sessionId;
     const getCurrentSessionId = () => this.attachedOptions?.sessionId ?? initialSessionId;
     const seenApiKeys = new Set<string>();
+    const seenResumptionHandles = new Set<string>();
     if (this.activeCreds.apiKey) {
       seenApiKeys.add(this.activeCreds.apiKey);
     }
+    if (this.bidiResumptionHandle) {
+      seenResumptionHandles.add(this.bidiResumptionHandle);
+    }
     const scrubReconnectError = (raw: string): string => {
-      let safe = scrubSecretText(raw, this.activeCreds?.apiKey);
+      const handles = this.getSensitiveHandles(Array.from(seenResumptionHandles));
+      let safe = scrubSecretText(raw, this.activeCreds?.apiKey, handles);
       for (const key of seenApiKeys) {
         if (key !== this.activeCreds?.apiKey) {
-          safe = scrubSecretText(safe, key);
+          safe = scrubSecretText(safe, key, handles);
         }
       }
       return safe;
@@ -4346,14 +4556,81 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           budgetExhausted = true;
           break;
         }
+        const storeEnabled = this.options.storeInteractions !== false;
+        let resumption: LiveConnectResumptionOptions = { mode: 'transcript_fallback' };
+        if (candidate.mode === 'interactions_live') {
+          if (storeEnabled && this.interactionId) {
+            resumption = {
+              mode: 'native',
+              previousInteractionId: this.interactionId,
+            };
+          }
+        } else if (this.bidiResumptionHandle) {
+          seenResumptionHandles.add(this.bidiResumptionHandle);
+          resumption = {
+            mode: 'native',
+            bidiHandle: this.bidiResumptionHandle,
+          };
+        }
+
+        let candidateConnected = false;
         try {
           await this.connectCandidate(
             candidate.mode,
             candidate.model,
             this.activeCreds,
             metadataPromise,
-            { handshakeTimeoutMs: candidateRemainingBudgetMs },
+            { handshakeTimeoutMs: candidateRemainingBudgetMs, resumption },
           );
+          candidateConnected = true;
+        } catch (err) {
+          const safeErr = scrubReconnectError(err instanceof Error ? err.message : String(err));
+          lastErrorMessage = safeErr;
+          if (isNonRetryableErrorMessage(safeErr)) {
+            nonRetryable = true;
+            break;
+          }
+          if (resumption.mode === 'native' && isResumptionRejectedError(safeErr)) {
+            if (candidate.mode === 'interactions_live') {
+              this.interactionId = null;
+            } else {
+              this.bidiResumptionHandle = null;
+            }
+            if (!this.isTearingDown()) {
+              const fallbackElapsedMs = Date.now() - startedAt;
+              const fallbackRemainingBudgetMs = maxElapsedMs - fallbackElapsedMs;
+              if (fallbackRemainingBudgetMs <= 0) {
+                lastErrorMessage = `Reconnect time budget exhausted after ${fallbackElapsedMs}ms (${lastErrorMessage})`;
+                budgetExhausted = true;
+                break;
+              }
+              try {
+                await this.connectCandidate(
+                  candidate.mode,
+                  candidate.model,
+                  this.activeCreds,
+                  metadataPromise,
+                  {
+                    handshakeTimeoutMs: fallbackRemainingBudgetMs,
+                    resumption: { mode: 'transcript_fallback' },
+                  },
+                );
+                candidateConnected = true;
+              } catch (fallbackErr) {
+                const safeFallbackErr = scrubReconnectError(
+                  fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+                );
+                lastErrorMessage = safeFallbackErr;
+                if (isNonRetryableErrorMessage(safeFallbackErr)) {
+                  nonRetryable = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        if (candidateConnected) {
           if (this.isTearingDown()) {
             this.cleanupSocketOnly();
             return;
@@ -4374,13 +4651,6 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           });
           this.drainPendingVoiceSwitch();
           return;
-        } catch (err) {
-          const safeErr = scrubReconnectError(err instanceof Error ? err.message : String(err));
-          lastErrorMessage = safeErr;
-          if (isNonRetryableErrorMessage(safeErr)) {
-            nonRetryable = true;
-            break;
-          }
         }
       }
 
@@ -4460,6 +4730,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeToolCalls.clear();
     this.clearPreConnectAudioQueue();
     this.transcripts.clear();
+    this.resetResumptionState();
     this.bidiUserTranscriptBuf = '';
     this.bidiUserTurnDone = false;
     this.bidiModelTranscriptBuf = '';

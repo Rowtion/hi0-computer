@@ -416,7 +416,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
     assert.equal(createWire.msg.event_type, 'interaction.create');
     assert.equal(createWire.msg.model, 'gemini-live-1');
-    assert.equal(createWire.msg.store, false);
+    assert.equal(createWire.msg.store, true);
     const sysInst = String(createWire.msg.system_instruction ?? '');
     assert.equal(
       /per turn/i.test(sysInst),
@@ -5101,5 +5101,505 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     } finally {
       process.off('uncaughtException', onUncaught);
     }
+  });
+
+  it('BidiGenerateContent sends sessionResumption, stores resumable newHandle/new_handle, resumes on reconnect, and falls back with redacted transcript summary when handle is rejected', async () => {
+    const setupPayloads: Array<Record<string, unknown>> = [];
+    const peers: MockWsPeer[] = [];
+    let connCount = 0;
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connCount += 1;
+      const myConn = connCount;
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (!('setup' in msg)) return;
+        const setup = msg.setup as Record<string, unknown>;
+        setupPayloads.push(setup);
+        const sr = setup.sessionResumption as { handle?: string } | undefined;
+        if (myConn === 1) {
+          peer.sendJson({ setupComplete: {} });
+          return;
+        }
+        if (myConn === 2) {
+          // Second connection: accept native resumption handle
+          assert.equal(sr?.handle, 'res_handle_v2_camel');
+          peer.sendJson({ setupComplete: {} });
+          return;
+        }
+        if (myConn === 3) {
+          // Third connection: reject expired snake_case handle
+          assert.equal(sr?.handle, 'res_handle_v3_snake');
+          peer.sendJson({
+            error: {
+              message: 'Invalid session resumption handle res_handle_v3_snake: expired',
+            },
+          });
+          peer.close(1007, 'Invalid handle');
+          return;
+        }
+        // Fourth connection: stateless fallback retry succeeds
+        peer.sendJson({ setupComplete: {} });
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      model: 'models/gemini-4-live',
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 15,
+      reconnectMaxDelayMs: 30,
+      reconnectJitterRatio: 0,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBidiResumptionKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_bidi_res_01' },
+      () => ({ sessionId: 'msess_bidi_res_01', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(setupPayloads.length, 1);
+    assert.deepEqual(setupPayloads[0]?.sessionResumption, {});
+
+    // Non-resumable update must NOT overwrite handle
+    peers[0]!.sendJson({
+      sessionResumptionUpdate: { newHandle: 'ignored_unresumable', resumable: false },
+    });
+    // Resumable camelCase update is stored
+    peers[0]!.sendJson({
+      sessionResumptionUpdate: { newHandle: 'res_handle_v2_camel', resumable: true },
+    });
+    // Record finalized user & assistant transcripts (with a secret that must be redacted)
+    peers[0]!.sendJson({
+      serverContent: {
+        inputTranscription: {
+          text: 'Remember my token sk-1234567890abcdefghijklmnop and check weather',
+          finished: true,
+        },
+        outputTranscription: {
+          text: 'Sure, checking the Tokyo weather forecast now.',
+          finished: true,
+        },
+        turnComplete: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Trigger rollover via goAway -> reconnects with saved handle
+    peers[0]!.sendJson({ goAway: { timeLeft: '0s' } });
+    await waitForCondition(
+      () => events.filter((e) => e.type === 'audio.ready').length >= 2,
+      2_000,
+      'bidi native resumption succeeded',
+    );
+    assert.equal(setupPayloads.length, 2);
+    assert.deepEqual(setupPayloads[1]?.sessionResumption, { handle: 'res_handle_v2_camel' });
+    const nativeSysText = String(
+      ((setupPayloads[1]?.systemInstruction as { parts?: Array<{ text?: string }> })?.parts?.[0]
+        ?.text) ?? '',
+    );
+    assert.equal(
+      nativeSysText.includes('Recent live conversation summary'),
+      false,
+      'Native resumption must not inject fallback transcript summary',
+    );
+
+    // Update handle using snake_case `session_resumption_update`
+    peers[1]!.sendJson({
+      session_resumption_update: { new_handle: 'res_handle_v3_snake', resumable: true },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Trigger second rollover where upstream rejects the handle -> retries once stateless with transcript summary
+    peers[1]!.sendJson({ go_away: { time_left: '0s' } });
+    await waitForCondition(
+      () => events.filter((e) => e.type === 'audio.ready').length >= 3,
+      2_000,
+      'bidi stateless fallback succeeded after rejected handle',
+    );
+    assert.equal(setupPayloads.length, 4);
+    assert.deepEqual(setupPayloads[2]?.sessionResumption, { handle: 'res_handle_v3_snake' });
+    assert.deepEqual(setupPayloads[3]?.sessionResumption, {});
+
+    const fallbackSysText = String(
+      ((setupPayloads[3]?.systemInstruction as { parts?: Array<{ text?: string }> })?.parts?.[0]
+        ?.text) ?? '',
+    );
+    assert.ok(fallbackSysText.includes('Recent live conversation summary'));
+    assert.ok(fallbackSysText.includes('check weather'));
+    assert.ok(fallbackSysText.includes('Tokyo weather forecast'));
+    assert.equal(
+      fallbackSysText.includes('sk-1234567890abcdefghijklmnop'),
+      false,
+      'Secrets in transcript fallback must be redacted',
+    );
+    assert.equal(
+      events.some(
+        (e) =>
+          e.type === 'audio.error' &&
+          (e.error.includes('res_handle_v3_snake') || e.error.includes('res_handle_v2_camel')),
+      ),
+      false,
+      'Raw resumption handles must never appear in emitted audio.error events',
+    );
+
+    await transport.detach();
+  });
+
+  it('interactions_live sends store:true + previous_interaction_id on reconnect and falls back with recent transcripts if handle is rejected', async () => {
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const peers: MockWsPeer[] = [];
+    let connCount = 0;
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      connCount += 1;
+      const myConn = connCount;
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (msg.event_type !== 'interaction.create') return;
+        createPayloads.push(msg);
+        if (myConn === 1) {
+          peer.sendJson({ interaction_id: 'int_stateful_001', event_type: 'interaction.created' });
+          return;
+        }
+        if (myConn === 2) {
+          assert.equal(msg.previous_interaction_id, 'int_stateful_001');
+          peer.sendJson({ interaction_id: 'int_stateful_002', event_type: 'interaction.created' });
+          return;
+        }
+        if (myConn === 3) {
+          assert.equal(msg.previous_interaction_id, 'int_stateful_002');
+          peer.sendJson({
+            event_type: 'error',
+            error: { message: 'Invalid previous_interaction_id: interaction not found' },
+          });
+          peer.close(1007, 'Invalid previous_interaction_id');
+          return;
+        }
+        // Fourth connection: stateless fallback without previous_interaction_id succeeds
+        peer.sendJson({ interaction_id: 'int_stateful_003', event_type: 'interaction.created' });
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 15,
+      reconnectMaxDelayMs: 30,
+      reconnectJitterRatio: 0,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeInteractionsResKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_il_res_01' },
+      () => ({ sessionId: 'msess_il_res_01', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(createPayloads.length, 1);
+    assert.equal(createPayloads[0]?.store, true);
+    assert.equal(createPayloads[0]?.previous_interaction_id, undefined);
+
+    // Finalize user and model transcripts over interactions_live
+    peers[0]!.sendJson({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+    peers[0]!.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'u1',
+      text: 'Summarize Q4 revenue and keep key ghp_1234567890abcdefghijklmnopqrstuvwx private',
+    });
+    peers[0]!.sendJson({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+    peers[0]!.sendJson({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+    peers[0]!.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'm1',
+      text: 'Q4 revenue grew 18 percent year over year.',
+    });
+    peers[0]!.sendJson({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Rollover 1: native previous_interaction_id succeeds
+    peers[0]!.sendJson({ event_type: 'interaction.requires_reconnection' });
+    await waitForCondition(
+      () => events.filter((e) => e.type === 'audio.ready').length >= 2,
+      2_000,
+      'interactions_live native resumption succeeded',
+    );
+    assert.equal(createPayloads.length, 2);
+    assert.equal(createPayloads[1]?.store, true);
+    assert.equal(createPayloads[1]?.previous_interaction_id, 'int_stateful_001');
+    assert.equal(transport.currentInteractionId, 'int_stateful_002');
+
+    // Rollover 2: upstream rejects previous_interaction_id -> retries once without it + transcript summary
+    peers[1]!.sendJson({ event_type: 'interaction.requires_reconnection' });
+    await waitForCondition(
+      () => events.filter((e) => e.type === 'audio.ready').length >= 3,
+      2_000,
+      'interactions_live transcript fallback succeeded',
+    );
+    assert.equal(createPayloads.length, 4);
+    assert.equal(createPayloads[2]?.previous_interaction_id, 'int_stateful_002');
+    assert.equal(createPayloads[3]?.previous_interaction_id, undefined);
+    assert.equal(createPayloads[3]?.store, true);
+    assert.equal(transport.currentInteractionId, 'int_stateful_003');
+
+    const fallbackSys = String(createPayloads[3]?.system_instruction ?? '');
+    assert.ok(fallbackSys.includes('Recent live conversation summary'));
+    assert.ok(fallbackSys.includes('Summarize Q4 revenue'));
+    assert.ok(fallbackSys.includes('Q4 revenue grew 18 percent'));
+    assert.equal(
+      fallbackSys.includes('ghp_1234567890abcdefghijklmnopqrstuvwx'),
+      false,
+      'Secrets must be redacted in fallback transcript summary',
+    );
+
+    await transport.detach();
+  });
+
+  it('storeInteractions: false privacy opt-out sends store:false, skips previous_interaction_id, and falls back to local transcript buffer', async () => {
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          createPayloads.push(msg);
+          peer.sendJson({
+            interaction_id: `int_priv_${createPayloads.length}`,
+            event_type: 'interaction.created',
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'interactions_live',
+      allowBidiFallback: false,
+      storeInteractions: false,
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 15,
+      reconnectMaxDelayMs: 30,
+      reconnectJitterRatio: 0,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakePrivacyOptOutKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach(
+      { sessionId: 'msess_priv_01' },
+      () => ({ sessionId: 'msess_priv_01', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(createPayloads[0]?.store, false);
+
+    peers[0]!.sendJson({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+    peers[0]!.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'u1',
+      text: 'Keep this conversation ephemeral',
+    });
+    peers[0]!.sendJson({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    peers[0]!.sendJson({ goAway: {} });
+    await waitForCondition(
+      () => events.filter((e) => e.type === 'audio.ready').length >= 2,
+      2_000,
+      'store:false reconnect completed',
+    );
+    assert.equal(createPayloads.length, 2);
+    assert.equal(createPayloads[1]?.store, false);
+    assert.equal(createPayloads[1]?.previous_interaction_id, undefined);
+    assert.ok(
+      String(createPayloads[1]?.system_instruction ?? '').includes(
+        'Keep this conversation ephemeral',
+      ),
+    );
+
+    await transport.detach();
+  });
+
+  it('routes goAway and go_away on active WebRTC transport to onWebRtcRenegotiate with zero WebSocket dials', async () => {
+    let wsCreatedCount = 0;
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      createWebSocket: () => {
+        wsCreatedCount += 1;
+        throw new Error('WebSocket must never be created for WebRTC goAway');
+      },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ id: 'int_webrtc_goaway_01' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcGoAwayKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => {
+        renegotiates.push({
+          interactionId: payload.interactionId,
+          model: payload.model,
+          voice: payload.voice,
+        });
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_goaway', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_goaway', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+
+    transport.handleExternalUpstreamEvent({ goAway: {} });
+    transport.handleExternalUpstreamEvent({ go_away: {} });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(wsCreatedCount, 0);
+    assert.equal(renegotiates.length, 2);
+    assert.deepEqual(renegotiates[0], {
+      interactionId: 'int_webrtc_goaway_01',
+      model: 'gemini-live-1',
+      voice: 'Aoede',
+    });
+    assert.deepEqual(renegotiates[1], {
+      interactionId: 'int_webrtc_goaway_01',
+      model: 'gemini-live-1',
+      voice: 'Aoede',
+    });
+    assert.equal(transport.transportKind, 'webrtc');
+    assert.equal(transport.state, 'connected');
+
+    await transport.detach();
+  });
+
+  it('clears stored resumption handles, interactionId, and buffered transcripts on detach() and setSessionId() so subsequent sessions start clean', async () => {
+    const setupPayloads: Array<Record<string, unknown>> = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      hooks.onJson((msg) => {
+        if ('setup' in msg) {
+          setupPayloads.push(msg.setup as Record<string, unknown>);
+          peer.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      preferredMode: 'bidi',
+      model: 'models/gemini-4-live',
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 15,
+      reconnectMaxDelayMs: 30,
+      reconnectJitterRatio: 0,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeCleanDetachKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((ev) => events.push(ev));
+
+    // Session 1: store resumption handle and transcript
+    await transport.attach(
+      { sessionId: 'msess_clean_1' },
+      () => ({ sessionId: 'msess_clean_1', isRunning: false, recentMessages: [] }),
+    );
+    peers[0]!.sendJson({
+      sessionResumptionUpdate: { newHandle: 'stale_handle_session_1', resumable: true },
+    });
+    peers[0]!.sendJson({
+      serverContent: {
+        inputTranscription: { text: 'Secret project codename Apollo', finished: true },
+        outputTranscription: { text: 'Understood, working on Apollo.', finished: true },
+        turnComplete: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Explicit detach must wipe handle, interactionId, and transcripts
+    await transport.detach();
+    assert.equal(transport.currentInteractionId, null);
+
+    // Session 2: attach fresh and trigger reconnect -> must NOT carry handle or Apollo transcript
+    await transport.attach(
+      { sessionId: 'msess_clean_2' },
+      () => ({ sessionId: 'msess_clean_2', isRunning: false, recentMessages: [] }),
+    );
+    assert.deepEqual(setupPayloads[1]?.sessionResumption, {});
+
+    peers[1]!.sendJson({ goAway: {} });
+    await waitForCondition(
+      () => setupPayloads.length >= 3 && transport.connected,
+      2_000,
+      'session 2 reconnect completed cleanly',
+    );
+    assert.deepEqual(setupPayloads[2]?.sessionResumption, {});
+    const sess2ReconnectSys = String(
+      ((setupPayloads[2]?.systemInstruction as { parts?: Array<{ text?: string }> })?.parts?.[0]
+        ?.text) ?? '',
+    );
+    assert.equal(
+      sess2ReconnectSys.includes('Apollo'),
+      false,
+      'Transcript from detached session must never leak into subsequent session',
+    );
+
+    // Session switch via setSessionId must also wipe handle & transcripts
+    peers[2]!.sendJson({
+      sessionResumptionUpdate: { newHandle: 'stale_handle_session_2', resumable: true },
+    });
+    peers[2]!.sendJson({
+      serverContent: {
+        inputTranscription: { text: 'Confidential codename Borealis', finished: true },
+        turnComplete: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(transport.setSessionId('msess_clean_3'), true);
+    assert.equal(transport.currentInteractionId, null);
+
+    peers[2]!.sendJson({ goAway: {} });
+    await waitForCondition(
+      () => setupPayloads.length >= 4 && transport.connected,
+      2_000,
+      'session 3 reconnect completed cleanly after setSessionId',
+    );
+    assert.deepEqual(setupPayloads[3]?.sessionResumption, {});
+    const sess3ReconnectSys = String(
+      ((setupPayloads[3]?.systemInstruction as { parts?: Array<{ text?: string }> })?.parts?.[0]
+        ?.text) ?? '',
+    );
+    assert.equal(
+      sess3ReconnectSys.includes('Borealis'),
+      false,
+      'Transcript from prior session must never leak after setSessionId switch',
+    );
+
+    await transport.detach();
   });
 });
