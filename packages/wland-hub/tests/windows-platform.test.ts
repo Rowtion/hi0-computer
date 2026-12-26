@@ -1531,6 +1531,9 @@ test('Windows release pipeline signs installer, uninstaller, and binaries with o
   assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*\/p\b/);
   // Must not sign the portable ZIP archive itself
   assert.doesNotMatch(buildWin, /Invoke-AuthenticodeSign\s+-FilePath\s+\$PortableZip/);
+  // Must define Invoke-AuthenticodeSign exactly once so staging uses Resolve-SignToolPath and retries
+  const signFnDefs = buildWin.match(/\bfunction\s+Invoke-AuthenticodeSign\b/gi) ?? [];
+  assert.equal(signFnDefs.length, 1, 'expected exactly one Invoke-AuthenticodeSign definition in scripts/build-win.ps1');
 
   // 3. release.yml package-windows configures optional PFX signing, exports signer pins, and always cleans up PFX
   const pkgWinMatch = releaseYml.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
