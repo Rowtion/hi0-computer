@@ -95,10 +95,6 @@ export class AdaptiveEffortPolicy {
       : { consecutiveToolErrors: 0, escalated: false };
   }
 
-  clearSession(sessionId: string): void {
-    this.sessionStates.delete(sessionId);
-  }
-
   resolveModelOptions(input: ResolveAdaptiveEffortInput): FxModelOptions {
     const modelId = input.model.trim();
     const capKey = this.capabilityKey(input.providerId, modelId);

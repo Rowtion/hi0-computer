@@ -579,10 +579,6 @@ export class ManagedDuplexSidecar {
     return this.audioTransport;
   }
 
-  attachAudioTransport(transport: ManagedDuplexAudioTransport | null): void {
-    this.audioTransport = transport;
-  }
-
   private capabilityKey(providerId: ManagedProviderId, model: string): string {
     return `${providerId}::${model.trim().toLowerCase()}`;
   }

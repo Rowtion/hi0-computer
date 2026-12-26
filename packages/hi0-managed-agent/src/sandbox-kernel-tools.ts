@@ -27,16 +27,13 @@ export const MAX_TOOL_RESULT_BYTES = 48 * 1024;
 const WALK_DIR_CONCURRENCY = 8;
 const GREP_FILE_CONCURRENCY = 8;
 
-export const SANDBOX_KERNEL_TOOL_NAMES = [
-  'read_file',
-  'glob_files',
-  'grep_files',
-  'edit_file',
-  'write_file',
-  'shell',
-] as const;
-
-export type SandboxKernelToolName = (typeof SANDBOX_KERNEL_TOOL_NAMES)[number];
+export type SandboxKernelToolName =
+  | 'read_file'
+  | 'glob_files'
+  | 'grep_files'
+  | 'edit_file'
+  | 'write_file'
+  | 'shell';
 
 export interface SandboxLinkedRoot {
   /** Mount name exposed inside container at `/projects/<mountName>`. */
