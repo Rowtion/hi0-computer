@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -673,10 +673,12 @@ test('ui_screenshot default JPEG probes sensitive fields first and issues a sing
     const shotData = shotRes.data as {
       mimeType: string;
       dataBase64: string;
+      bytes: number;
       redactedRegions?: number;
     };
     assert.equal(shotData.mimeType, 'image/jpeg');
     assert.equal(shotData.redactedRegions, undefined);
+    assert.equal(shotData.bytes, fakeJpeg.length);
     const jpegBuf = Buffer.from(shotData.dataBase64, 'base64');
     assert.equal(jpegBuf[0], 0xff);
     assert.equal(jpegBuf[1], 0xd8);
@@ -684,6 +686,145 @@ test('ui_screenshot default JPEG probes sensitive fields first and issues a sing
     assert.equal(jpegBuf[jpegBuf.length - 1], 0xd9);
   } finally {
     runtime.close();
+  }
+});
+
+test('ui_screenshot passes through unchanged CDP JPEG and PNG base64 without decode/re-encode round-trip and supports saveAs', async () => {
+  // Include lengths with all base64 padding cases (mod 3 === 0, 1, 2)
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x01, 0xff, 0xd9]); // 13 bytes ('==')
+  const fakeJpegBase64 = fakeJpeg.toString('base64');
+  const whitePng = makeSolidRgbaPng(16, 12, 255, 255, 255, 255);
+  const whitePngBase64 = whitePng.toString('base64');
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cdp-passthrough-'));
+
+  let activePayloadBase64 = fakeJpegBase64;
+  const runtime = createMcpRuntime({
+    arbiter: new InputArbiter(),
+    workspaceDir: wsDir,
+    vm: {
+      cdpCommand: async (method: string) => {
+        if (method === 'Runtime.evaluate') {
+          return {
+            ok: true,
+            targetId: 't1',
+            result: {
+              result: {
+                value: {
+                  width: 1280,
+                  height: 800,
+                  dpr: 1,
+                  sensitiveRects: [],
+                },
+              },
+            },
+          };
+        }
+        if (method === 'Page.captureScreenshot') {
+          return {
+            ok: true,
+            targetId: 't1',
+            result: { data: activePayloadBase64 },
+          };
+        }
+        return { ok: true, targetId: 't1', result: {} };
+      },
+    } as never,
+  });
+
+  const origBufferFrom = Buffer.from;
+  const origBufferToString = Buffer.prototype.toString;
+  let base64DecodeCalls = 0;
+  let base64EncodeCalls = 0;
+
+  try {
+    Buffer.from = ((...args: unknown[]) => {
+      if (args[1] === 'base64') base64DecodeCalls += 1;
+      return (origBufferFrom as (...a: unknown[]) => Buffer)(...args);
+    }) as typeof Buffer.from;
+    Buffer.prototype.toString = function patchedToString(this: Buffer, ...args: unknown[]): string {
+      if (args[0] === 'base64') base64EncodeCalls += 1;
+      return (origBufferToString as (this: Buffer, ...a: unknown[]) => string).apply(this, args);
+    };
+
+    // 1. Unredacted JPEG passthrough (no saveAs): zero base64 decode or encode calls
+    activePayloadBase64 = fakeJpegBase64;
+    base64DecodeCalls = 0;
+    base64EncodeCalls = 0;
+    const jpegRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp' });
+    assert.equal(jpegRes.ok, true);
+    const jpegData = jpegRes.data as { mimeType: string; dataBase64: string; bytes: number; redactedRegions?: number };
+    assert.equal(jpegData.mimeType, 'image/jpeg');
+    assert.equal(jpegData.dataBase64, fakeJpegBase64);
+    assert.equal(jpegData.bytes, fakeJpeg.length);
+    assert.equal(jpegData.redactedRegions, undefined);
+    assert.equal(base64DecodeCalls, 0);
+    assert.equal(base64EncodeCalls, 0);
+
+    // 2. Unredacted explicit PNG passthrough (no saveAs): zero base64 decode or encode calls
+    activePayloadBase64 = whitePngBase64;
+    base64DecodeCalls = 0;
+    base64EncodeCalls = 0;
+    const pngRes = await runtime.executeTool('ui_screenshot', { scope: 'cdp', format: 'png' });
+    assert.equal(pngRes.ok, true);
+    const pngData = pngRes.data as { mimeType: string; dataBase64: string; bytes: number; redactedRegions?: number };
+    assert.equal(pngData.mimeType, 'image/png');
+    assert.equal(pngData.dataBase64, whitePngBase64);
+    assert.equal(pngData.bytes, whitePng.length);
+    assert.equal(pngData.redactedRegions, undefined);
+    assert.equal(base64DecodeCalls, 0);
+    assert.equal(base64EncodeCalls, 0);
+
+    // 3. Unredacted PNG with saveAs: decodes once to write file, never re-encodes base64
+    activePayloadBase64 = whitePngBase64;
+    base64DecodeCalls = 0;
+    base64EncodeCalls = 0;
+    const savePngRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      format: 'png',
+      saveAs: 'passthrough.png',
+    });
+    assert.equal(savePngRes.ok, true);
+    const savePngData = savePngRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      bytes: number;
+      savedPath?: string;
+    };
+    assert.equal(savePngData.mimeType, 'image/png');
+    assert.equal(savePngData.dataBase64, whitePngBase64);
+    assert.equal(savePngData.bytes, whitePng.length);
+    assert.equal(savePngData.savedPath, '/workspace/out/passthrough.png');
+    assert.equal(base64DecodeCalls, 1);
+    assert.equal(base64EncodeCalls, 0);
+    assert.deepEqual(readFileSync(join(wsDir, 'out', 'passthrough.png')), whitePng);
+
+    // 4. Unredacted JPEG with saveAs: decodes once to write file, never re-encodes base64
+    activePayloadBase64 = fakeJpegBase64;
+    base64DecodeCalls = 0;
+    base64EncodeCalls = 0;
+    const saveJpegRes = await runtime.executeTool('ui_screenshot', {
+      scope: 'cdp',
+      saveAs: 'passthrough.jpg',
+    });
+    assert.equal(saveJpegRes.ok, true);
+    const saveJpegData = saveJpegRes.data as {
+      mimeType: string;
+      dataBase64: string;
+      bytes: number;
+      savedPath?: string;
+    };
+    assert.equal(saveJpegData.mimeType, 'image/jpeg');
+    assert.equal(saveJpegData.dataBase64, fakeJpegBase64);
+    assert.equal(saveJpegData.bytes, fakeJpeg.length);
+    assert.equal(saveJpegData.savedPath, '/workspace/out/passthrough.jpg');
+    assert.equal(base64DecodeCalls, 1);
+    assert.equal(base64EncodeCalls, 0);
+    assert.deepEqual(readFileSync(join(wsDir, 'out', 'passthrough.jpg')), fakeJpeg);
+  } finally {
+    Buffer.from = origBufferFrom;
+    Buffer.prototype.toString = origBufferToString;
+    runtime.close();
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });
 

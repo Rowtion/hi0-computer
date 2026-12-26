@@ -4596,14 +4596,16 @@ export function createMcpRuntime(options: {
         if (!shot.ok || !shot.result?.data) {
           return makeFail('SEMANTIC_UNAVAILABLE', shot.error ?? 'Failed to capture screenshot');
         }
-        let finalImgBuf: Buffer = Buffer.from(shot.result.data, 'base64');
+        const rawShotBase64 = shot.result.data;
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
           : [];
         const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
+        let finalImgBuf: Buffer | null = null;
+        let finalBase64: string = rawShotBase64;
         let redactedCount = 0;
         if (useLocalRegionCrop && cdpRegion) {
-          const processed = await redactAndCropPngAsync(finalImgBuf, {
+          const processed = await redactAndCropPngAsync(Buffer.from(rawShotBase64, 'base64'), {
             regions: cdpSensitiveRects,
             cropRegion: cdpRegion,
             viewport: vp ? { width: vp.width, height: vp.height } : undefined,
@@ -4611,14 +4613,16 @@ export function createMcpRuntime(options: {
             quality: cdpQuality,
           });
           finalImgBuf = processed.data;
+          finalBase64 = finalImgBuf.toString('base64');
           cdpFinalFormat = processed.format;
           redactedCount = processed.redactedCount;
         } else if (cdpSensitiveRects.length > 0) {
           // cdpFinalFormat is guaranteed to be 'png' here (probed upfront for JPEG requests,
           // or captured directly as PNG for explicit PNG requests).
           try {
-            const redacted = await redactPngRegionsAsync(finalImgBuf, cdpSensitiveRects);
+            const redacted = await redactPngRegionsAsync(Buffer.from(rawShotBase64, 'base64'), cdpSensitiveRects);
             finalImgBuf = redacted.png;
+            finalBase64 = finalImgBuf.toString('base64');
             redactedCount = redacted.redactedCount;
           } catch (err) {
             return makeFail(
@@ -4627,7 +4631,11 @@ export function createMcpRuntime(options: {
             );
           }
         }
-        const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;
+        let savedPath: string | undefined;
+        if (rawCdpSaveAs) {
+          finalImgBuf ??= Buffer.from(rawShotBase64, 'base64');
+          savedPath = await saveOutPng(finalImgBuf, rawCdpSaveAs);
+        }
         return makeOk({
           mimeType: cdpFinalFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
           scope: 'cdp',
@@ -4646,8 +4654,8 @@ export function createMcpRuntime(options: {
           ...(matchedShotWin
             ? { bounds: { x: matchedShotWin.x, y: matchedShotWin.y, width: matchedShotWin.width, height: matchedShotWin.height } }
             : {}),
-          dataBase64: finalImgBuf.toString('base64'),
-          bytes: finalImgBuf.length,
+          dataBase64: finalBase64,
+          bytes: finalImgBuf ? finalImgBuf.length : Buffer.byteLength(rawShotBase64, 'base64'),
           ...(redactedCount > 0 ? { redactedRegions: redactedCount } : {}),
           ...(savedPath ? { savedPath } : {}),
         });
