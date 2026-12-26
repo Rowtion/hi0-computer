@@ -639,29 +639,40 @@ export function DesktopEntryLayer({
 
   // Keep dragged cards safely inside viewport bounds on window resize
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onResize = () => {
+    if (!visible || receded || typeof window === 'undefined') return;
+    let resizeRafId = 0;
+    let glassRafId = 0;
+    let disposed = false;
+
+    const scheduleGlassPing = () => {
+      if (disposed) return;
+      if (glassRafId) {
+        window.cancelAnimationFrame(glassRafId);
+      }
+      glassRafId = window.requestAnimationFrame(() => {
+        glassRafId = 0;
+        if (!disposed) pingCardGlass();
+      });
+    };
+
+    const clampLayout = () => {
+      resizeRafId = 0;
+      if (disposed) return;
       const vp = { w: window.innerWidth, h: window.innerHeight };
+      const tasksEl = cardSlotRefs.current.tasks;
+      const appEl = cardSlotRefs.current.apps;
+      const tasksSize = {
+        w: tasksEl?.offsetWidth || CARD_WIDTH,
+        h: tasksEl?.offsetHeight || DEFAULT_CARD_HEIGHT.tasks,
+      };
+      const appsSize = {
+        w: appEl?.offsetWidth || CARD_WIDTH,
+        h: appEl?.offsetHeight || DEFAULT_CARD_HEIGHT.apps,
+      };
       setLayout((prev) => {
-        const tasksEl = cardSlotRefs.current.tasks;
-        const appEl = cardSlotRefs.current.apps;
         const next: DesktopCardsLayout = {
-          tasks: clampDesktopCardPosition(
-            prev.tasks,
-            {
-              w: tasksEl?.offsetWidth || CARD_WIDTH,
-              h: tasksEl?.offsetHeight || DEFAULT_CARD_HEIGHT.tasks,
-            },
-            vp,
-          ),
-          apps: clampDesktopCardPosition(
-            prev.apps,
-            {
-              w: appEl?.offsetWidth || CARD_WIDTH,
-              h: appEl?.offsetHeight || DEFAULT_CARD_HEIGHT.apps,
-            },
-            vp,
-          ),
+          tasks: clampDesktopCardPosition(prev.tasks, tasksSize, vp),
+          apps: clampDesktopCardPosition(prev.apps, appsSize, vp),
         };
         if (
           next.tasks.x === prev.tasks.x &&
@@ -671,13 +682,31 @@ export function DesktopEntryLayer({
         ) {
           return prev;
         }
+        scheduleGlassPing();
         return next;
       });
-      window.requestAnimationFrame(() => pingCardGlass());
     };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [pingCardGlass]);
+
+    const onResize = () => {
+      if (resizeRafId) return;
+      resizeRafId = window.requestAnimationFrame(clampLayout);
+    };
+
+    onResize();
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      disposed = true;
+      window.removeEventListener('resize', onResize);
+      if (resizeRafId) {
+        window.cancelAnimationFrame(resizeRafId);
+        resizeRafId = 0;
+      }
+      if (glassRafId) {
+        window.cancelAnimationFrame(glassRafId);
+        glassRafId = 0;
+      }
+    };
+  }, [visible, receded, pingCardGlass]);
 
   const recentTasks = useMemo(
     () =>

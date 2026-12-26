@@ -781,6 +781,52 @@ test('DesktopEntryLayer caches drag dimensions, drags via CSS transforms without
   assert.match(finishDragBlock[1], /pingCardGlass\(\)/);
 });
 
+test('DesktopEntryLayer guards window resize on visible/receded, coalesces into one rAF, conditionally pings glass, and cancels frames on cleanup', () => {
+  const layerSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
+    'utf8',
+  );
+
+  const resizeEffectMatch = layerSrc.match(
+    /\/\/ Keep dragged cards safely inside viewport bounds on window resize\n  useEffect\(\(\) => \{([\s\S]*?)\n  \}, \[([^\]]*)\]\);/,
+  );
+  assert.ok(resizeEffectMatch, 'window resize useEffect must exist');
+  const [, resizeEffectBody, deps] = resizeEffectMatch;
+
+  // Visibility and receded guard + dependency array matching wallpaper effect
+  assert.match(
+    resizeEffectBody,
+    /if\s*\(!visible\s*\|\|\s*receded\s*\|\|\s*typeof window === 'undefined'\)\s*return;/,
+  );
+  assert.match(deps, /\bvisible\b/);
+  assert.match(deps, /\breceded\b/);
+  assert.match(deps, /\bpingCardGlass\b/);
+
+  // Passive resize listener and single-rAF coalescing
+  assert.match(
+    resizeEffectBody,
+    /window\.addEventListener\('resize',\s*onResize,\s*\{\s*passive:\s*true\s*\}\)/,
+  );
+  assert.match(resizeEffectBody, /if\s*\(resizeRafId\)\s*return;/);
+  assert.match(resizeEffectBody, /resizeRafId\s*=\s*window\.requestAnimationFrame\(/);
+
+  // Initial coalesced clamp check when effect attaches (e.g. visible/receded transition)
+  assert.match(resizeEffectBody, /\bonResize\(\);/);
+
+  // Conditional pingCardGlass() via coalesced glassRafId only when clamped coordinates change
+  assert.match(resizeEffectBody, /glassRafId\s*=\s*window\.requestAnimationFrame\(/);
+  assert.match(resizeEffectBody, /if\s*\(glassRafId\)\s*\{\s*window\.cancelAnimationFrame\(glassRafId\);/);
+  const onResizeBlock = resizeEffectBody.match(/const onResize = \(\) => \{([\s\S]*?)\n    \};/);
+  assert.ok(onResizeBlock, 'onResize handler must exist');
+  assert.doesNotMatch(onResizeBlock[1], /\bpingCardGlass\b/);
+  assert.doesNotMatch(onResizeBlock[1], /offsetWidth|offsetHeight/);
+
+  // Cleanup removes listener and cancels both pending rAFs
+  assert.match(resizeEffectBody, /window\.removeEventListener\('resize',\s*onResize\)/);
+  assert.match(resizeEffectBody, /window\.cancelAnimationFrame\(resizeRafId\)/);
+  assert.match(resizeEffectBody, /window\.cancelAnimationFrame\(glassRafId\)/);
+});
+
 function findChromeBinary(): string | null {
   const candidates = [
     process.env.CHROME_BIN,
@@ -1225,6 +1271,331 @@ createRoot(document.getElementById('root')).render(<DragHarness />);
 
     assert.equal(result.transformAfterCancel, '', 'inline transform must clear on pointercancel');
     assert.equal(result.draggingAttrAfterCancel, null, 'data-dragging must clear on pointercancel');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((resolveExit) => {
+        chrome!.once('exit', () => resolveExit());
+        chrome!.kill('SIGTERM');
+        setTimeout(() => {
+          if (chrome && chrome.exitCode === null) chrome.kill('SIGKILL');
+          resolveExit();
+        }, 3000);
+      });
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Ignore transient Chrome helper cleanup race on temp profile dir
+    }
+  }
+});
+
+test('DesktopEntryLayer coalesces window resize bursts, skips work while hidden/receded, and re-clamps on return in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider } from '/src/i18n';
+import { DesktopEntryLayer } from '/src/managed-agent/DesktopEntryLayer';
+
+function ResizeHarness() {
+  const [visible, setVisible] = useState(true);
+  const [receded, setReceded] = useState(false);
+  (window).__setLayerState = (next) => {
+    if (typeof next.visible === 'boolean') setVisible(next.visible);
+    if (typeof next.receded === 'boolean') setReceded(next.receded);
+  };
+  return (
+    <I18nProvider>
+      <div style={{ position: 'relative', width: '100vw', height: '100vh', background: '#0f172a' }}>
+        <DesktopEntryLayer
+          visible={visible}
+          receded={receded}
+          wallpaperTone="dark"
+          sessions={[]}
+          outputs={[]}
+          unseenOutputsCount={0}
+          apps={[]}
+          onOpenTaskHistory={() => undefined}
+          onOpenLaunchpad={() => undefined}
+        />
+      </div>
+    </I18nProvider>
+  );
+}
+
+localStorage.setItem(
+  'hi0.desktopCards.layout.v1',
+  JSON.stringify({ tasks: { x: 960, y: 120 }, apps: { x: 40, y: 120 } }),
+);
+createRoot(document.getElementById('root')).render(<ResizeHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-dcard-resize-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-dcard-resize'),
+    logLevel: 'silent',
+    server: {
+      port: 42000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'dcard-resize-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__dcard_resize_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body style="margin:0"><div id="root"></div><script type="module" src="/__dcard_resize_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__dcard_resize_test__.tsx') return '/__dcard_resize_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__dcard_resize_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 40200 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1440,900',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__dcard_resize_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      15_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const mounted = await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `Boolean(document.querySelector('[data-card-id="tasks"]') && document.querySelector('[data-card-id="apps"]'))`,
+        ),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true, 'DesktopEntryLayer cards should mount');
+
+    // Set up counters after initial mount timers (720ms wallpaper glass ping) settle
+    await cdp.eval(`(async () => {
+      await new Promise((r) => setTimeout(r, 950));
+      const tasksEl = document.querySelector('[data-card-id="tasks"]');
+      const appsEl = document.querySelector('[data-card-id="apps"]');
+      const owDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+      const ohDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+
+      window.__sizeReads = 0;
+      for (const el of [tasksEl, appsEl]) {
+        Object.defineProperty(el, 'offsetWidth', {
+          configurable: true,
+          get() {
+            window.__sizeReads += 1;
+            return owDesc.get.call(this);
+          },
+        });
+        Object.defineProperty(el, 'offsetHeight', {
+          configurable: true,
+          get() {
+            window.__sizeReads += 1;
+            return ohDesc.get.call(this);
+          },
+        });
+      }
+
+      window.__glassMeasures = 0;
+      for (const host of document.querySelectorAll('[data-glass-host]')) {
+        host.addEventListener('glass-measure', () => {
+          window.__glassMeasures += 1;
+        });
+      }
+      window.__waitFrames = (n = 3) => new Promise((resolve) => {
+        let left = n;
+        const step = () => {
+          left -= 1;
+          if (left <= 0) resolve();
+          else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+    })()`);
+
+    // 1. Burst of 5 resize events while cards are in bounds -> 1 frame (4 reads), 0 glass-measure
+    const unchangedBurst = await cdp.eval<{ sizeReads: number; glassMeasures: number }>(`(async () => {
+      window.__sizeReads = 0;
+      window.__glassMeasures = 0;
+      for (let i = 0; i < 5; i += 1) {
+        window.dispatchEvent(new Event('resize'));
+      }
+      await window.__waitFrames(4);
+      return { sizeReads: window.__sizeReads, glassMeasures: window.__glassMeasures };
+    })()`);
+    assert.equal(
+      unchangedBurst.sizeReads,
+      4,
+      '5 synchronous resize events should coalesce into 1 frame (4 offset reads total)',
+    );
+    assert.equal(
+      unchangedBurst.glassMeasures,
+      0,
+      'resize that does not change clamped coordinates must skip pingCardGlass()',
+    );
+
+    // 2. Shrink viewport synchronously and fire a 5-event resize burst so tasks card (x=960) must clamp -> 1 frame (4 reads), 1 pingCardGlass() (2 hosts)
+    const clampedResult = await cdp.eval<{
+      sizeReads: number;
+      glassMeasures: number;
+      tasksLeft: number;
+      innerWidth: number;
+      tasksWidth: number;
+    }>(`(async () => {
+      window.__sizeReads = 0;
+      window.__glassMeasures = 0;
+      const origInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+      Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => 900 });
+      try {
+        for (let i = 0; i < 5; i += 1) {
+          window.dispatchEvent(new Event('resize'));
+        }
+        await window.__waitFrames(4);
+        const tasksEl = document.querySelector('[data-card-id="tasks"]');
+        const owDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+        return {
+          sizeReads: window.__sizeReads,
+          glassMeasures: window.__glassMeasures,
+          tasksLeft: Number.parseInt(tasksEl.style.left, 10),
+          innerWidth: window.innerWidth,
+          tasksWidth: owDesc.get.call(tasksEl),
+        };
+      } finally {
+        if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+      }
+    })()`);
+    assert.equal(clampedResult.sizeReads, 4, '5-event resize burst after viewport shrink should read sizes once (4 reads)');
+    assert.equal(
+      clampedResult.glassMeasures,
+      2,
+      'clamped coordinate change should dispatch pingCardGlass() once (2 card hosts)',
+    );
+    assert.ok(
+      clampedResult.tasksLeft + clampedResult.tasksWidth <= clampedResult.innerWidth,
+      `tasks card should clamp within 900px viewport, got left=${clampedResult.tasksLeft}, width=${clampedResult.tasksWidth}`,
+    );
+
+    // 3. While receded, resize events do no work; shrinking viewport while receded re-clamps on return
+    await cdp.eval(`(async () => {
+      window.__setLayerState({ receded: true });
+      await window.__waitFrames(3);
+      window.__sizeReads = 0;
+      window.__glassMeasures = 0;
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 680,
+      height: 600,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const recededResize = await cdp.eval<{ sizeReads: number; glassMeasures: number }>(`(async () => {
+      for (let i = 0; i < 5; i += 1) {
+        window.dispatchEvent(new Event('resize'));
+      }
+      await window.__waitFrames(4);
+      return { sizeReads: window.__sizeReads, glassMeasures: window.__glassMeasures };
+    })()`);
+    assert.equal(recededResize.sizeReads, 0, 'receded layer must skip resize layout reads');
+    assert.equal(recededResize.glassMeasures, 0, 'receded layer must skip resize glass-measure');
+
+    // Return from receded -> must re-clamp tasks card inside 680px viewport
+    const returnedResult = await cdp.eval<{
+      tasksLeft: number;
+      tasksWidth: number;
+      innerWidth: number;
+    }>(`(async () => {
+      window.__setLayerState({ receded: false });
+      await window.__waitFrames(4);
+      const tasksEl = document.querySelector('[data-card-id="tasks"]');
+      const owDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+      return {
+        tasksLeft: Number.parseInt(tasksEl.style.left, 10),
+        tasksWidth: owDesc.get.call(tasksEl),
+        innerWidth: window.innerWidth,
+      };
+    })()`);
+    assert.ok(
+      returnedResult.tasksLeft + returnedResult.tasksWidth <= returnedResult.innerWidth,
+      `tasks card must re-clamp within 680px viewport when returning from receded, got left=${returnedResult.tasksLeft}, width=${returnedResult.tasksWidth}`,
+    );
+
+    // 4. While hidden (visible=false), resize events do no work
+    await cdp.eval(`(async () => {
+      window.__setLayerState({ visible: false });
+      await window.__waitFrames(3);
+      window.__sizeReads = 0;
+      window.__glassMeasures = 0;
+    })()`);
+    const hiddenResize = await cdp.eval<{ sizeReads: number; glassMeasures: number }>(`(async () => {
+      for (let i = 0; i < 5; i += 1) {
+        window.dispatchEvent(new Event('resize'));
+      }
+      await window.__waitFrames(4);
+      return { sizeReads: window.__sizeReads, glassMeasures: window.__glassMeasures };
+    })()`);
+    assert.equal(hiddenResize.sizeReads, 0, 'hidden layer must skip resize layout reads');
+    assert.equal(hiddenResize.glassMeasures, 0, 'hidden layer must skip resize glass-measure');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {
