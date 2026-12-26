@@ -972,4 +972,129 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
   });
+
+  it('read_file streams 64 KiB chunks across CRLF/UTF-8 boundaries, clips ultra-long lines, preserves trailing-newline counts, rejects binaries, and exits early on large files', async () => {
+    const ws = makeTempDir('read-file-stream');
+    const CHUNK = 64 * 1024;
+
+    // 1. CRLF split directly across a 64 KiB chunk boundary:
+    // Place '\r' at byte offset 65535 (last byte of chunk 0) and '\n' at byte offset 65536 (first byte of chunk 1).
+    const prefixBeforeCr = 'a'.repeat(CHUNK - 1);
+    writeFileSync(join(ws, 'crlf-boundary.txt'), `${prefixBeforeCr}\r\nsecond-line\r\n`, 'utf8');
+
+    // 2. Multi-byte UTF-8 (3-byte CJK '中' and 4-byte emoji '🚀') split across a 64 KiB chunk boundary:
+    // Put 2 bytes of '中' (E4 B8 | AD) at the end of chunk 0 and 1 byte at the start of chunk 1,
+    // and on the next boundary split '🚀' (F0 9F | 9A 80) across the 128 KiB boundary.
+    const utf8Line1 = `${'b'.repeat(CHUNK - 2)}中-after-cjk`;
+    const utf8Line2 = `${'c'.repeat(CHUNK - 2 - Buffer.byteLength('中-after-cjk\n', 'utf8'))}🚀-after-emoji`;
+    writeFileSync(join(ws, 'utf8-boundary.txt'), `${utf8Line1}\n${utf8Line2}\n`, 'utf8');
+
+    // 3. Ultra-long single line exceeding 128 KiB (with multi-byte UTF-8 near the 128 KiB clip boundary)
+    const ultraLong = `${'z'.repeat(130_000)}${'界'.repeat(2_000)}${'y'.repeat(100_000)}`;
+    writeFileSync(join(ws, 'ultra-long.txt'), ultraLong, 'utf8');
+
+    // 4. Trailing newline vs no trailing newline
+    writeFileSync(join(ws, 'trailing-nl.txt'), 'alpha\nbeta\n', 'utf8');
+    writeFileSync(join(ws, 'no-trailing-nl.txt'), 'alpha\nbeta', 'utf8');
+
+    // 5. Binary file (contains NUL bytes)
+    writeFileSync(join(ws, 'binary.bin'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02, 0x03]));
+
+    // 6. Multi-megabyte log file (~8 MiB) to verify early exit and pagination
+    const logLine = `${'L'.repeat(100)} log-entry\n`; // 111 bytes per line
+    const logLineCount = 75_000; // ~8.3 MiB
+    const logContent = Array.from({ length: logLineCount }, (_, i) => `entry-${i + 1} ${logLine}`).join('');
+    writeFileSync(join(ws, 'huge.log'), logContent, 'utf8');
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // Verify CRLF split across 64 KiB boundary has no stray '\r'
+    const crlfRes = asText(
+      await tools.read_file!.execute({ path: 'crlf-boundary.txt', start_line: 1, line_count: 5 }, ctx),
+    );
+    assert.equal(crlfRes.includes('\r'), false, 'Expected split CRLF to strip trailing CR cleanly');
+    assert.match(crlfRes, /1\| a+\n2\| second-line\n3\| \n/);
+    assert.match(crlfRes, /lines 1-3 of 3\]$/);
+
+    // Verify split UTF-8 sequences decode without replacement characters (U+FFFD)
+    const utf8Line1Res = asText(
+      await tools.read_file!.execute({ path: 'utf8-boundary.txt', start_line: 1, line_count: 1 }, ctx),
+    );
+    assert.equal(utf8Line1Res.includes('\uFFFD'), false, 'Expected split 3-byte CJK not to corrupt');
+    assert.ok(utf8Line1Res.includes('中-after-cjk'), 'Expected 3-byte CJK character across chunk boundary');
+
+    const utf8Line2Res = asText(
+      await tools.read_file!.execute({ path: 'utf8-boundary.txt', start_line: 2, line_count: 1 }, ctx),
+    );
+    assert.equal(utf8Line2Res.includes('\uFFFD'), false, 'Expected split 4-byte emoji not to corrupt');
+    assert.ok(utf8Line2Res.includes('🚀-after-emoji'), 'Expected 4-byte emoji across chunk boundary');
+
+    // Verify ultra-long single line (>128 KiB) clips cleanly within MAX_READ_FILE_BYTES
+    const ultraRes = asText(
+      await tools.read_file!.execute({ path: 'ultra-long.txt', start_line: 1, line_count: 10 }, ctx),
+    );
+    assert.ok(
+      Buffer.byteLength(ultraRes, 'utf8') <= MAX_READ_FILE_BYTES,
+      `Expected <= ${MAX_READ_FILE_BYTES} bytes, got ${Buffer.byteLength(ultraRes, 'utf8')}`,
+    );
+    assert.equal(ultraRes.includes('\uFFFD'), false, 'Expected clipped UTF-8 line to avoid split codepoints');
+    assert.match(ultraRes, /\.\.\. \[line truncated at 128 KiB cap\]/);
+    assert.match(ultraRes, /Output capped at 128 KiB; pass start_line=2 to continue/);
+
+    // Verify trailing newline semantics match split(/\r?\n/)
+    const trailingAll = asText(
+      await tools.read_file!.execute({ path: 'trailing-nl.txt', start_line: 1, line_count: 10 }, ctx),
+    );
+    assert.match(trailingAll, /1\| alpha\n2\| beta\n3\| \n\[\/workspace\/trailing-nl\.txt: lines 1-3 of 3\]$/);
+
+    // Early exit right on final byte ('\n') of trailing-nl.txt (lines 1-2 of 3, no '+')
+    const trailingExactTwo = asText(
+      await tools.read_file!.execute({ path: 'trailing-nl.txt', start_line: 1, line_count: 2 }, ctx),
+    );
+    assert.match(
+      trailingExactTwo,
+      /1\| alpha\n2\| beta\n\[\/workspace\/trailing-nl\.txt: lines 1-2 of 3\] \[Pass start_line=3 to read further\]$/,
+    );
+
+    // Exact end of file without trailing newline (lines 1-2 of 2, no '+' and no 'read further')
+    const noTrailingExactTwo = asText(
+      await tools.read_file!.execute({ path: 'no-trailing-nl.txt', start_line: 1, line_count: 2 }, ctx),
+    );
+    assert.match(
+      noTrailingExactTwo,
+      /1\| alpha\n2\| beta\n\[\/workspace\/no-trailing-nl\.txt: lines 1-2 of 2\]$/,
+    );
+
+    // start_line past EOF message
+    const pastEof = asText(
+      await tools.read_file!.execute({ path: 'no-trailing-nl.txt', start_line: 5, line_count: 10 }, ctx),
+    );
+    assert.equal(pastEof, '/workspace/no-trailing-nl.txt: start_line 5 is past end of file (2 total lines).');
+
+    // Binary file rejection
+    const binRes = await tools.read_file!.execute({ path: 'binary.bin' }, ctx);
+    assert.equal(isErrorResult(binRes), true);
+    assert.match(asText(binRes), /BINARY_FILE/);
+
+    // Multi-megabyte log file early exit + pagination
+    const headLog = asText(
+      await tools.read_file!.execute({ path: 'huge.log', start_line: 1, line_count: 250 }, ctx),
+    );
+    assert.match(headLog, /  1\| entry-1 /);
+    assert.match(headLog, /250\| entry-250 /);
+    assert.match(headLog, /lines 1-250 of 250\+\] \[Pass start_line=251 to read further\]$/);
+
+    const midLog = asText(
+      await tools.read_file!.execute({ path: 'huge.log', start_line: 1000, line_count: 5 }, ctx),
+    );
+    assert.match(midLog, /1000\| entry-1000 /);
+    assert.match(midLog, /1004\| entry-1004 /);
+    assert.match(midLog, /lines 1000-1004 of 1004\+\] \[Pass start_line=1005 to read further\]$/);
+  });
 });
