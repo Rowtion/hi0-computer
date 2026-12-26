@@ -774,7 +774,7 @@ const ISOLATED_SMOKE_BOOTSTRAP_FRAME = `${JSON.stringify({
   bootstrapSource: ISOLATED_SMOKE_BOOTSTRAP_SOURCE,
 })}\n`;
 
-const SMOKE_WORKER_POOL_TARGET_SIZE = 1;
+const SMOKE_WORKER_POOL_TARGET_SIZE = 2;
 const SMOKE_WORKER_POOL_MAX_SIZE = 2;
 const SMOKE_WORKER_IDLE_TTL_MS = 30_000;
 const SMOKE_TEST_TIMEOUT_MS = 800;
@@ -789,7 +789,6 @@ interface StandbySmokeWorker {
 }
 
 const standbySmokeWorkers: StandbySmokeWorker[] = [];
-let pendingReplenishTimer: NodeJS.Timeout | null = null;
 let smokePoolExitHookRegistered = false;
 
 interface RefableStream {
@@ -883,16 +882,6 @@ function enqueueStandbySmokeWorker(): void {
   standbySmokeWorkers.push(entry);
 }
 
-function scheduleStandbyPoolReplenish(): void {
-  if (pendingReplenishTimer !== null) return;
-  if (standbySmokeWorkers.length >= SMOKE_WORKER_POOL_TARGET_SIZE) return;
-  pendingReplenishTimer = setTimeout(() => {
-    pendingReplenishTimer = null;
-    warmSmokeTestWorkerPool();
-  }, 0);
-  pendingReplenishTimer.unref();
-}
-
 /**
  * Pre-warms up to `count` single-use standby smoke-test workers (bounded by the pool max size)
  * so subsequent `smokeTestInteractiveHtmlApp` calls avoid Node.js + VM bootstrap cold-start latency.
@@ -905,14 +894,9 @@ export function warmSmokeTestWorkerPool(count = SMOKE_WORKER_POOL_TARGET_SIZE): 
 }
 
 /**
- * Immediately terminates all idle standby smoke-test workers with `SIGKILL` and cancels
- * any scheduled background replenishment.
+ * Immediately terminates all idle standby smoke-test workers with `SIGKILL`.
  */
 export function disposeSmokeTestWorkerPool(): void {
-  if (pendingReplenishTimer !== null) {
-    clearTimeout(pendingReplenishTimer);
-    pendingReplenishTimer = null;
-  }
   while (standbySmokeWorkers.length > 0) {
     const entry = standbySmokeWorkers.pop()!;
     removeStandbySmokeWorker(entry, true);
@@ -931,14 +915,22 @@ function checkoutIsolatedSmokeWorker(): ChildProcess {
       Boolean(entry.child.stdin && !entry.child.stdin.destroyed && !entry.child.stdin.writableEnded);
     if (isAlive) {
       refSmokeWorkerProcess(entry.child);
-      scheduleStandbyPoolReplenish();
+      try {
+        warmSmokeTestWorkerPool();
+      } catch {
+        // Best-effort synchronous refill: never abort the checked-out worker on spawn failure.
+      }
       return entry.child;
     }
     killSmokeWorkerProcess(entry.child);
   }
 
   const coldChild = spawnIsolatedSmokeWorker();
-  scheduleStandbyPoolReplenish();
+  try {
+    warmSmokeTestWorkerPool();
+  } catch {
+    // Best-effort synchronous refill: never abort the checked-out worker on spawn failure.
+  }
   return coldChild;
 }
 
