@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2780,5 +2781,538 @@ test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redac
   } finally {
     shutdownJpegWorker();
     shutdownPngWorker();
+  }
+});
+
+test('verifyDeliverableFileBeforePresent skips fs.stat when precomputed fileStat is supplied and calls fs.stat when omitted', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-gate-stat-reuse-'));
+  try {
+    const htmlPath = join(tmp, 'report.html');
+    writeFileSync(htmlPath, '<!doctype html><html><body><h1>Summary</h1></body></html>', 'utf8');
+    const dirPath = join(tmp, 'subdir');
+    mkdirSync(dirPath, { recursive: true });
+
+    const precomputedFileStat = await fsPromises.stat(htmlPath);
+    const precomputedDirStat = await fsPromises.stat(dirPath);
+
+    const statMock = t.mock.method(fsPromises, 'stat');
+
+    const withPrecomputed = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/report.html',
+      fileStat: precomputedFileStat,
+    });
+    assert.equal(withPrecomputed.ok, true);
+    assert.equal(
+      statMock.mock.callCount(),
+      0,
+      'Expected zero fsPromises.stat calls when fileStat is supplied',
+    );
+
+    const dirWithPrecomputed = await verifyDeliverableFileBeforePresent(dirPath, {
+      relOrDisplayPath: '/workspace/subdir',
+      fileStat: precomputedDirStat,
+    });
+    assert.equal(dirWithPrecomputed.ok, false);
+    assert.match(dirWithPrecomputed.reason ?? '', /directory/);
+    assert.equal(
+      statMock.mock.callCount(),
+      0,
+      'Expected zero fsPromises.stat calls for directory check when fileStat is supplied',
+    );
+
+    const withoutPrecomputed = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/report.html',
+    });
+    assert.equal(withoutPrecomputed.ok, true);
+    assert.equal(
+      statMock.mock.callCount(),
+      1,
+      'Expected one fsPromises.stat call when fileStat is omitted',
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_present runs bounded parallel deliverable verification (max 2 HTML offscreen probes) faster than serial execution and avoids duplicate stat', async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-present-parallel-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  writeFileSync(
+    join(tmp, 'out', 'page1.html'),
+    '<!doctype html><html><body><h1>Page 1</h1></body></html>',
+    'utf8',
+  );
+  writeFileSync(
+    join(tmp, 'out', 'page2.html'),
+    '<!doctype html><html><body><h1>Page 2</h1></body></html>',
+    'utf8',
+  );
+  writeFileSync(
+    join(tmp, 'out', 'page3.html'),
+    '<!doctype html><html><body><h1>Page 3</h1></body></html>',
+    'utf8',
+  );
+  writeFileSync(
+    join(tmp, 'out', 'page4.html'),
+    '<!doctype html><html><body><h1>Page 4</h1></body></html>',
+    'utf8',
+  );
+  writeFileSync(join(tmp, 'out', 'data1.json'), '{"ok":true,"n":1}', 'utf8');
+  writeFileSync(join(tmp, 'out', 'data2.json'), '{"ok":true,"n":2}', 'utf8');
+
+  const PROBE_DELAY_MS = 90;
+  let activeProbes = 0;
+  let maxConcurrentProbes = 0;
+  let probeCalls = 0;
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+    activityLog: [],
+    verifyHtmlDeliverableOffscreen: async () => {
+      probeCalls += 1;
+      activeProbes += 1;
+      if (activeProbes > maxConcurrentProbes) {
+        maxConcurrentProbes = activeProbes;
+      }
+      await new Promise((r) => setTimeout(r, PROBE_DELAY_MS));
+      activeProbes -= 1;
+      return {
+        ok: true,
+        exceptions: [],
+        visibleTextLength: 10,
+        visualElementCount: 1,
+        bodyHeight: 40,
+      };
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    backend: () =>
+      ({
+        isConfigured: () => false,
+        getPublicConfig: () => ({}) as never,
+        getActiveSession: () => null,
+        listSessions: () => [],
+        close: async () => {},
+      }) as never,
+  });
+
+  try {
+    const presentTool = host.tools.find((tool) => tool.name === 'hi0_present');
+    assert.ok(presentTool, 'Expected hi0_present tool');
+    const toolCtx = {
+      signal: new AbortController().signal,
+      executionId: 'call_present_parallel',
+      sessionId: 'sess_present_parallel',
+    };
+
+    const gateStatMock = t.mock.method(fsPromises, 'stat');
+
+    // Benchmark 1: 4 deliverables (2 HTML + 2 JSON) run concurrently in ~1 probe wave vs 2 serial waves
+    const t0 = performance.now();
+    const res4 = await presentTool.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/page1.html', title: 'Page 1' },
+          { path: '/workspace/out/data1.json', title: 'Data 1' },
+          { path: '/workspace/out/page2.html', title: 'Page 2' },
+          { path: '/workspace/out/data2.json', title: 'Data 2' },
+        ],
+        openOnStage: false,
+      },
+      toolCtx,
+    );
+    const elapsed4Ms = performance.now() - t0;
+    assert.equal(typeof res4, 'string');
+    const parsed4 = JSON.parse(res4 as string) as { ok: boolean; presented: unknown[] };
+    assert.equal(parsed4.ok, true);
+    assert.equal(parsed4.presented.length, 4);
+    assert.equal(probeCalls, 2);
+    assert.equal(maxConcurrentProbes, 2, 'Expected 2 HTML probes to run concurrently');
+    assert.ok(
+      elapsed4Ms < PROBE_DELAY_MS * 1.75,
+      `Expected parallel 2-HTML presentation (${elapsed4Ms.toFixed(1)}ms) to beat serial (${PROBE_DELAY_MS * 2}ms)`,
+    );
+    assert.equal(
+      gateStatMock.mock.callCount(),
+      0,
+      'Expected verifyDeliverableFileBeforePresent to reuse stat from hi0_present without calling fsPromises.stat',
+    );
+
+    // Benchmark 2: 4 HTML deliverables must strictly respect the max-2 offscreen HTML cap while beating serial 4-wave time
+    probeCalls = 0;
+    maxConcurrentProbes = 0;
+    const t1 = performance.now();
+    const resHtml4 = await presentTool.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/page1.html', title: 'Page 1' },
+          { path: '/workspace/out/page2.html', title: 'Page 2' },
+          { path: '/workspace/out/page3.html', title: 'Page 3' },
+          { path: '/workspace/out/page4.html', title: 'Page 4' },
+        ],
+        openOnStage: false,
+      },
+      toolCtx,
+    );
+    const elapsedHtml4Ms = performance.now() - t1;
+    assert.equal(typeof resHtml4, 'string');
+    assert.equal(probeCalls, 4);
+    assert.equal(
+      maxConcurrentProbes,
+      2,
+      `Expected offscreen HTML probes to be capped at 2, observed ${maxConcurrentProbes}`,
+    );
+    assert.ok(
+      elapsedHtml4Ms < PROBE_DELAY_MS * 3.2,
+      `Expected bounded-parallel 4-HTML presentation (${elapsedHtml4Ms.toFixed(1)}ms) to beat serial (${PROBE_DELAY_MS * 4}ms)`,
+    );
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_present returns immediately before delayed listOutputsWithOwners resolves and handles rejection safely', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-present-async-broadcast-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  writeFileSync(
+    join(tmp, 'out', 'report.html'),
+    '<!doctype html><html><body><h1>Async Broadcast Report</h1></body></html>',
+    'utf8',
+  );
+
+  const activityLog: ActivityEntry[] = [];
+  const broadcastEvents: ActivityStreamEvent[] = [];
+  const spatialEvents: unknown[] = [];
+  const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
+
+  const deferred: {
+    resolve:
+      | ((items: Array<{ path: string; title: string; size: number; mtimeMs: number; kind: string }>) => void)
+      | null;
+    reject: ((err: Error) => void) | null;
+  } = { resolve: null, reject: null };
+  let callMode: 'resolve' | 'reject' = 'resolve';
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs,
+    activityLog,
+    issueFilePreviewUrl: (_wsRoot, relPath) => `http://127.0.0.1/preview/${relPath}`,
+    broadcastSpatialDeliverable: (ev) => {
+      spatialEvents.push(ev);
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: () =>
+      new Promise((resolve, reject) => {
+        if (callMode === 'resolve') {
+          deferred.resolve = resolve as typeof deferred.resolve;
+        } else {
+          deferred.reject = reject;
+        }
+      }),
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: (ev) => {
+      broadcastEvents.push(ev);
+    },
+    backend: () =>
+      ({
+        isConfigured: () => false,
+        getPublicConfig: () => ({}) as never,
+        getActiveSession: () => null,
+        listSessions: () => [],
+        close: async () => {},
+      }) as never,
+  });
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  try {
+    const presentTool = host.tools.find((tool) => tool.name === 'hi0_present');
+    assert.ok(presentTool, 'Expected hi0_present tool');
+    const toolCtx = {
+      signal: new AbortController().signal,
+      executionId: 'call_present_async',
+      sessionId: 'sess_present_async',
+    };
+
+    // 1. Delayed resolution must not block hi0_present return
+    callMode = 'resolve';
+    const result1 = await presentTool.execute(
+      { path: '/workspace/out/report.html', title: 'Async Report', openOnStage: true },
+      toolCtx,
+    );
+    assert.equal(typeof result1, 'string');
+    const parsed1 = JSON.parse(result1 as string) as { ok: boolean; openedOnStage: boolean };
+    assert.equal(parsed1.ok, true);
+    assert.equal(parsed1.openedOnStage, true);
+    assert.equal(declaredOutputs.list(tmp).length, 1);
+    assert.equal(spatialEvents.length, 1);
+    assert.equal(activityLog.length, 1);
+    assert.equal(
+      broadcastEvents.length,
+      0,
+      'Expected hi0_present to return before delayed listOutputsWithOwners settles',
+    );
+    assert.ok(deferred.resolve, 'Expected listOutputsWithOwners to be invoked');
+
+    const mockOutputs = [
+      {
+        path: '/workspace/out/report.html',
+        title: 'Async Report',
+        size: 64,
+        mtimeMs: Date.now(),
+        kind: 'html',
+      },
+    ];
+    deferred.resolve(mockOutputs);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(broadcastEvents.length, 1);
+    assert.equal(broadcastEvents[0]!.type, 'activity.done');
+    assert.deepEqual(
+      (broadcastEvents[0] as Extract<ActivityStreamEvent, { type: 'activity.done' }>).recentOutputs,
+      mockOutputs,
+    );
+
+    // 2. Rejection falls back to empty recentOutputs without emitting unhandledRejection
+    callMode = 'reject';
+    const result2 = await presentTool.execute(
+      { path: '/workspace/out/report.html', title: 'Async Report 2', openOnStage: false },
+      toolCtx,
+    );
+    assert.equal(typeof result2, 'string');
+    assert.equal(JSON.parse(result2 as string).ok, true);
+    assert.ok(deferred.reject, 'Expected second listOutputsWithOwners call');
+    deferred.reject(new Error('simulated workspace scan failure'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(broadcastEvents.length, 2);
+    assert.equal(broadcastEvents[1]!.type, 'activity.done');
+    assert.deepEqual(
+      (broadcastEvents[1] as Extract<ActivityStreamEvent, { type: 'activity.done' }>).recentOutputs,
+      [],
+    );
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      `Expected zero unhandled rejections, got ${unhandledRejections.length}`,
+    );
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('hi0_present returns the first failing deliverable error in input order and declares zero outputs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-present-error-order-'));
+  mkdirSync(join(tmp, 'out'), { recursive: true });
+  writeFileSync(
+    join(tmp, 'out', 'slow-bad.html'),
+    '<!doctype html><html><body><h1>Slow Failing Page</h1></body></html>',
+    'utf8',
+  );
+  writeFileSync(join(tmp, 'out', 'bad.json'), '{ invalid json', 'utf8');
+  writeFileSync(
+    join(tmp, 'out', 'good.html'),
+    '<!doctype html><html><body><h1>Valid Page</h1></body></html>',
+    'utf8',
+  );
+
+  const declaredOutputs = new DeclaredOutputsStore({ getSpaceDir: () => tmp });
+
+  const host = createManagedAgentHost({
+    baseDataDir: tmp,
+    workspaceDir: tmp,
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs,
+    activityLog: [],
+    verifyHtmlDeliverableOffscreen: async (_wsRoot, relPath) => {
+      if (relPath.endsWith('slow-bad.html')) {
+        await new Promise((r) => setTimeout(r, 70));
+        return {
+          ok: false,
+          exceptions: ['TypeError: slowFirstFailure'],
+          visibleTextLength: 0,
+          visualElementCount: 0,
+          bodyHeight: 0,
+        };
+      }
+      return {
+        ok: true,
+        exceptions: [],
+        visibleTextLength: 10,
+        visualElementCount: 1,
+        bodyHeight: 40,
+      };
+    },
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: tmp,
+      defaultSpaceDir: tmp,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    backend: () =>
+      ({
+        isConfigured: () => false,
+        getPublicConfig: () => ({}) as never,
+        getActiveSession: () => null,
+        listSessions: () => [],
+        close: async () => {},
+      }) as never,
+  });
+
+  try {
+    const presentTool = host.tools.find((tool) => tool.name === 'hi0_present');
+    assert.ok(presentTool, 'Expected hi0_present tool');
+    const toolCtx = {
+      signal: new AbortController().signal,
+      executionId: 'call_present_errors',
+      sessionId: 'sess_present_errors',
+    };
+
+    // Item 0 fails slowly offscreen while items 1 and 2 fail immediately; must return item 0's error
+    const errRes1 = await presentTool.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/slow-bad.html', title: 'Slow Bad' },
+          { path: '/workspace/out/missing.json', title: 'Missing' },
+          { path: '/workspace/out/bad.json', title: 'Bad JSON' },
+          { path: '/workspace/out/good.html', title: 'Good' },
+        ],
+      },
+      toolCtx,
+    );
+    assert.equal(typeof errRes1, 'object');
+    const errObj1 = errRes1 as { isError?: boolean; text?: string };
+    assert.equal(errObj1.isError, true);
+    assert.match(errObj1.text ?? '', /^\[DELIVERABLE_RENDER_ERROR\]/);
+    assert.match(errObj1.text ?? '', /slow-bad\.html/);
+    assert.match(errObj1.text ?? '', /slowFirstFailure/);
+    assert.equal(
+      declaredOutputs.list(tmp).length,
+      0,
+      'Expected zero declared outputs when verification fails',
+    );
+
+    // Item 0 succeeds, item 1 is missing ([NOT_FOUND]), item 2 has invalid JSON -> must return item 1's [NOT_FOUND]
+    const errRes2 = await presentTool.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/good.html', title: 'Good' },
+          { path: '/workspace/out/missing.json', title: 'Missing' },
+          { path: '/workspace/out/bad.json', title: 'Bad JSON' },
+        ],
+      },
+      toolCtx,
+    );
+    assert.equal(typeof errRes2, 'object');
+    const errObj2 = errRes2 as { isError?: boolean; text?: string };
+    assert.equal(errObj2.isError, true);
+    assert.match(errObj2.text ?? '', /^\[NOT_FOUND\]/);
+    assert.match(errObj2.text ?? '', /missing\.json/);
+    assert.equal(
+      declaredOutputs.list(tmp).length,
+      0,
+      'Expected zero declared outputs when a later item fails with NOT_FOUND',
+    );
+  } finally {
+    await host.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
