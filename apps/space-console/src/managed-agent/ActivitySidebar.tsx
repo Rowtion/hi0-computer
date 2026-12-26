@@ -12,6 +12,7 @@ import {
   CornerUpLeft,
   FileText,
   History,
+  Image as ImageIcon,
   Loader2,
   MoreHorizontal,
   MoreVertical,
@@ -25,10 +26,9 @@ import {
 import { ActivityTimeline } from '../agent-island/ActivityTimeline';
 import { NeedsYouTray } from '../agent-island/NeedsYouTray';
 import type { QuickLookOriginRect } from '../components/quick-look-helpers';
-import { formatDuration, useI18n } from '../i18n';
+import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { normalizeWorkspaceRel } from '../lib/outputs-model';
-import { deliverableMicroBadge } from '../lib/task-history-model';
+import { isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
 import type { BlockedAgentNotice, LiveWorkspaceOutput } from '../types/activity';
 import {
   Button,
@@ -623,7 +623,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   onModifyScheduleInChat,
   onOpenOutputItem,
 }: ActivitySidebarProps) {
-  const { formatDate, locale, t, tp } = useI18n();
+  const { formatDate, t } = useI18n();
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const hydratedSessionsRef = useRef<Set<string>>(new Set());
   const lastFocusSeqRef = useRef<number | null>(requestedFocus?.seq ?? null);
@@ -1184,29 +1184,12 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     const isExpanded = expandedTaskKey === card.key;
     const isCollapsing = !isExpanded && Boolean(collapsingTaskKeys[card.key]);
     const showDetailDrawer = isExpanded || isCollapsing;
-    const relativeTime = formatActivityRelativeTime(
+    const subtitle = formatActivityRelativeTime(
       card.latestActivityAt,
       nowMs,
       t as (key: never, params?: Record<string, string | number>) => string,
       card.isScheduledRun,
     );
-    const phaseCount = card.hierarchy.phases.length;
-    const totalPhaseMs = card.hierarchy.phases.reduce(
-      (sum, phase) => sum + Math.max(0, phase.elapsedMs || 0),
-      0,
-    );
-    const subtitle =
-      isExpanded && phaseCount > 0
-        ? [
-            relativeTime,
-            tp('activity.run.phases', phaseCount),
-            totalPhaseMs > 0
-              ? formatDuration(totalPhaseMs, { running: card.status === 'running' }, locale)
-              : '',
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : relativeTime;
     const cardNeedsYou =
       Boolean(card.pendingQuestion) ||
       (card.status === 'running' && (isAwaitingHuman || Boolean(activeBlockedNotice)));
@@ -1353,7 +1336,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                   <div className="hi0-m3-deliverables" data-role="card-deliverables">
                     {featuredDeliverables.map((item) => {
                       const rel = normalizeWorkspaceRel(item.path);
-                      const badge = deliverableMicroBadge(item.name || rel);
+                      const isImg = isImageOutputItem(item);
                       const label = item.title?.trim() || item.name || rel.split('/').pop() || rel;
                       return (
                         <ChromeButton
@@ -1364,17 +1347,17 @@ export const ActivitySidebar = memo(function ActivitySidebar({
                           title={label}
                           onClick={() => onOpenOutputItem(rel, card.outputs)}
                         >
-                          <span
-                            className="hi0-m3-deliverable-badge"
-                            data-kind={badge.kind}
-                            aria-hidden="true"
-                          >
-                            {badge.ext}
+                          <span className="hi0-m3-deliverable-icon" aria-hidden="true">
+                            {isImg ? (
+                              <ImageIcon size={14} strokeWidth={1.85} />
+                            ) : (
+                              <FileText size={14} strokeWidth={1.85} />
+                            )}
                           </span>
                           <span className="hi0-m3-deliverable-title">{label}</span>
                           <ArrowUpRight
                             size={13}
-                            strokeWidth={2}
+                            strokeWidth={1.9}
                             className="hi0-m3-deliverable-arrow"
                             aria-hidden="true"
                           />

@@ -2462,7 +2462,7 @@ test('ActivitySidebar semantic turn titles, concise icon-backed phase titles, an
     assert.doesNotMatch(pt, /^(?:运行命令|读写文件|发布产出)\s*·/);
   }
 
-  // Expanded SSR renders Tier-1 meta subtitle + Tier-3 clickable deliverable footer chips
+  // Expanded SSR keeps header subtitle clean (no phase count / total duration stats) and renders borderless deliverable rows
   const expandedHtml = renderToStaticMarkup(
     React.createElement(ActivitySidebar, {
       visible: true,
@@ -2475,10 +2475,9 @@ test('ActivitySidebar semantic turn titles, concise icon-backed phase titles, an
       onOpenOutputItem: () => undefined,
     }),
   );
-  assert.match(expandedHtml, /5 阶段/);
+  assert.doesNotMatch(expandedHtml, /5 阶段/);
   assert.match(expandedHtml, /data-role="card-deliverables"/);
   assert.match(expandedHtml, /data-action="open-card-deliverable"/);
-  assert.match(expandedHtml, />PNG</);
-  assert.match(expandedHtml, />MD</);
+  assert.doesNotMatch(expandedHtml, /hi0-m3-deliverable-badge/);
   assert.match(expandedHtml, /肺腺癌 GSE40419 显著差异基因 Top 15 汇总报告/);
 });

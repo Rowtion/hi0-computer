@@ -506,16 +506,10 @@
 }
 
 .hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__main {
-  min-height: 64px;
   padding: var(--space-3) var(--space-2) var(--space-3) var(--space-4);
 }
 
 .hi0-m3-task-card--expandable[data-expanded='true'] .hi0-m3-task-card__title {
-  font-size: var(--text-control);
-  font-weight: 600;
-  line-height: 1.38;
-  letter-spacing: -0.01em;
-  color: var(--md-sys-color-on-surface);
   white-space: normal;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -713,7 +707,7 @@
   gap: var(--space-1);
 }
 
-/* Tier 2 — Scannable Single-Line Vertical Timeline Rail inside Embedded Task Cards */
+/* Tier 2 — Scannable Single-Line Vertical Timeline Rail aligned strictly to Header Icon (28px) & Title (52px) */
 .hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phases {
   position: relative;
   gap: 1px;
@@ -724,7 +718,7 @@
   position: absolute;
   top: 15px;
   bottom: 15px;
-  left: 15px;
+  left: 16px;
   width: 1px;
   background: color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
   pointer-events: none;
@@ -742,22 +736,22 @@
 .hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-btn {
   align-items: center;
   min-height: 30px;
-  padding: 5px var(--space-2);
-  gap: var(--space-2);
+  padding: 5px var(--space-2) 5px var(--space-1);
+  gap: var(--space-3);
   border-radius: var(--md-sys-shape-corner-md);
 }
 
 .hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-icon {
   position: relative;
   z-index: 1;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 20px;
   margin-top: 0;
-  margin-left: -1px;
+  margin-left: 0;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface-variant);
-  opacity: 0.92;
+  opacity: 0.9;
 }
 
 .hi0-m3-detail-stream
@@ -771,7 +765,7 @@
   font-size: var(--text-caption);
   font-weight: 430;
   line-height: 1.35;
-  color: color-mix(in oklab, var(--md-sys-color-on-surface) 86%, transparent);
+  color: color-mix(in oklab, var(--md-sys-color-on-surface) 84%, transparent);
   display: block;
   -webkit-line-clamp: unset;
   white-space: nowrap;
@@ -812,7 +806,7 @@
   line-height: 1.2;
   font-size: var(--text-eyebrow);
   color: var(--md-sys-color-on-surface-variant);
-  opacity: 0.68;
+  opacity: 0.62;
 }
 
 .hi0-m3-detail-stream .hi0-hier[data-embedded='true'] .hi0-hier__phase-chev {
@@ -834,70 +828,62 @@
   opacity: 0.88;
 }
 
-/* Tier 3 — Highlighted Clickable Deliverable Footer Strip */
+/* Tier 3 — Borderless Monochrome Deliverable Rows (Zero Box-in-Box, Aligned on 28px/52px Card Grid) */
 .hi0-m3-deliverables {
+  position: relative;
   margin-top: var(--space-1);
   padding-top: var(--space-2);
-  border-top: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 62%, transparent);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 1px;
+}
+
+.hi0-m3-deliverables::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: var(--space-1);
+  right: var(--space-1);
+  height: 1px;
+  background: color-mix(in oklab, var(--md-sys-color-outline-variant) 62%, transparent);
+  pointer-events: none;
 }
 
 .hi0-m3-deliverable-chip {
   width: 100%;
-  min-height: 36px;
-  padding: var(--space-1) var(--space-2);
+  min-height: 32px;
+  padding: 5px var(--space-2) 5px var(--space-1);
   border-radius: var(--md-sys-shape-corner-md);
-  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
-  background: var(--md-sys-color-surface-container);
+  border: 0;
+  background: transparent;
   color: var(--md-sys-color-on-surface);
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   text-align: left;
   cursor: pointer;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+  transition: background-color var(--duration-fast) var(--ease-standard);
 }
 
 .hi0-m3-deliverable-chip:hover {
-  background: var(--md-sys-color-surface-container-high);
-  border-color: color-mix(in oklab, var(--md-sys-color-primary) 42%, var(--md-sys-color-outline-variant));
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 7%, transparent);
 }
 
-.hi0-m3-deliverable-badge {
+.hi0-m3-deliverable-icon {
   flex-shrink: 0;
+  width: 24px;
   height: 20px;
-  padding: 0 6px;
-  border-radius: var(--md-sys-shape-corner-xs);
-  background: color-mix(in oklab, var(--md-sys-color-primary) 16%, transparent);
+  display: inline-grid;
+  place-items: center;
   color: var(--md-sys-color-primary);
-  font-family: var(--font-mono);
-  font-size: var(--text-micro);
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.hi0-m3-deliverable-badge[data-kind='image'] {
-  background: color-mix(in oklab, var(--md-sys-color-tertiary) 18%, transparent);
-  color: var(--md-sys-color-tertiary);
-}
-
-.hi0-m3-deliverable-badge[data-kind='data'] {
-  background: color-mix(in oklab, var(--md-sys-color-secondary) 18%, transparent);
-  color: var(--md-sys-color-secondary);
+  opacity: 0.88;
 }
 
 .hi0-m3-deliverable-title {
   flex: 1;
   min-width: 0;
   font-size: var(--text-caption);
-  font-weight: 520;
+  font-weight: 500;
   line-height: 1.35;
   color: var(--md-sys-color-on-surface);
   white-space: nowrap;
@@ -908,7 +894,7 @@
 .hi0-m3-deliverable-arrow {
   flex-shrink: 0;
   color: var(--md-sys-color-on-surface-variant);
-  opacity: 0.7;
+  opacity: 0.48;
   transition:
     transform var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
@@ -916,8 +902,8 @@
 }
 
 .hi0-m3-deliverable-chip:hover .hi0-m3-deliverable-arrow {
-  color: var(--md-sys-color-primary);
-  opacity: 1;
+  color: var(--md-sys-color-on-surface);
+  opacity: 0.92;
   transform: translate(1px, -1px);
 }
 
