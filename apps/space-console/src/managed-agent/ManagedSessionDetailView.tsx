@@ -37,6 +37,7 @@ import {
 } from '../ui';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import { OutputThumbnail } from '../components/OutputThumbnail';
+import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { buildOutputThumbUrl, isImageOutputItem, normalizeWorkspaceRel } from '../lib/outputs-model';
@@ -305,9 +306,11 @@ const ToolTracesList = memo(function ToolTracesList({
                       aria-label={t('activity.managed.openScreenshotAria')}
                       onClick={() => onOpenReplayAt?.(frameIdx)}
                     >
-                      <img
+                      <OutputThumbnail
                         src={buildStepScreenshotUrl(sessionId, shot.filename)}
+                        name={shot.filename}
                         alt=""
+                        iconSize={16}
                         loading="lazy"
                       />
                     </ChromeButton>
@@ -351,9 +354,11 @@ const ToolTracesList = memo(function ToolTracesList({
                             aria-label={t('activity.managed.openScreenshotAria')}
                             onClick={() => onOpenReplayAt?.(frameIdx)}
                           >
-                            <img
+                            <OutputThumbnail
                               src={buildStepScreenshotUrl(sessionId, shot.filename)}
+                              name={shot.filename}
                               alt=""
+                              iconSize={20}
                               loading="lazy"
                             />
                           </ChromeButton>
@@ -1287,13 +1292,20 @@ export function ManagedSessionDetailView({
         )}
       </div>
 
-      <StepReplayModal
-        open={replayOpen}
-        onOpenChange={setReplayOpen}
-        sessionTitle={displayTitle}
-        frames={replayFrames}
-        initialIndex={replayStartIndex}
-      />
+      <SurfaceErrorBoundary
+        surfaceName={t('activity.managed.replayTitle')}
+        presentation="overlay"
+        resetKey={`${session?.id ?? ''}:${replayOpen ? 'open' : 'closed'}:${replayStartIndex}`}
+        onClose={() => setReplayOpen(false)}
+      >
+        <StepReplayModal
+          open={replayOpen}
+          onOpenChange={setReplayOpen}
+          sessionTitle={displayTitle}
+          frames={replayFrames}
+          initialIndex={replayStartIndex}
+        />
+      </SurfaceErrorBoundary>
     </div>
   );
 }

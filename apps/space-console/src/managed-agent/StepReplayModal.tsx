@@ -1,9 +1,30 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
-import { Badge, ChromeButton, Dialog, DialogContent, IconButton } from '../ui';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { ChevronLeft, ChevronRight, ImageOff, Pause, Play, RotateCw, X } from 'lucide-react';
+import { Badge, Button, ChromeButton, Dialog, DialogContent, IconButton } from '../ui';
+import { OutputThumbnail } from '../components/OutputThumbnail';
 import { useI18n } from '../i18n';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { SessionReplayFrame } from './session-export';
+
+type StageImageStatus = 'loading' | 'loaded' | 'error';
+
+export function computeScrubberFrameIndex(
+  clientX: number,
+  trackLeft: number,
+  trackWidth: number,
+  frameCount: number,
+): number | null {
+  if (frameCount <= 1 || trackWidth <= 0) return null;
+  const ratio = Math.max(0, Math.min(1, (clientX - trackLeft) / trackWidth));
+  return Math.round(ratio * (frameCount - 1));
+}
+
+export function buildStageImageUrl(baseUrl: string, retryNonce: number): string {
+  if (!baseUrl) return '';
+  if (retryNonce <= 0) return baseUrl;
+  const separator = baseUrl.includes('?') ? '&' : '?';
+  return `${baseUrl}${separator}retry=${retryNonce}`;
+}
 
 interface StepReplayModalProps {
   open: boolean;
@@ -23,20 +44,111 @@ export function StepReplayModal({
   const { t } = useI18n();
   const [activeIndex, setActiveIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [stageLoad, setStageLoad] = useState<{ key: string; status: StageImageStatus }>({
+    key: '',
+    status: 'loading',
+  });
   const filmstripRef = useRef<HTMLDivElement | null>(null);
+  const stageImgRef = useRef<HTMLImageElement | null>(null);
+  const dragPointerIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (open) {
       const clamped = Math.max(0, Math.min(initialIndex, Math.max(0, frames.length - 1)));
       setActiveIndex(clamped);
       setPlaying(false);
+      setRetryNonce(0);
     } else {
       setPlaying(false);
+      setDragging(false);
+      dragPointerIdRef.current = null;
     }
   }, [open, initialIndex, frames.length]);
 
   const safeIndex = Math.max(0, Math.min(activeIndex, Math.max(0, frames.length - 1)));
   const current = frames[safeIndex] ?? null;
+  const currentImageUrl = current?.imageUrl ?? '';
+
+  useEffect(() => {
+    setRetryNonce(0);
+  }, [currentImageUrl]);
+
+  const stageSrc = useMemo(
+    () => buildStageImageUrl(currentImageUrl, retryNonce),
+    [currentImageUrl, retryNonce],
+  );
+  const stageKey = `${stageSrc}::${retryNonce}`;
+  const stageStatus: StageImageStatus = !stageSrc
+    ? 'error'
+    : stageLoad.key === stageKey
+      ? stageLoad.status
+      : 'loading';
+
+  useEffect(() => {
+    if (!open || !stageSrc) return;
+    const img = stageImgRef.current;
+    if (!img || !img.complete) return;
+    if (img.naturalWidth > 0) {
+      setStageLoad({ key: stageKey, status: 'loaded' });
+    } else {
+      setStageLoad({ key: stageKey, status: 'error' });
+    }
+  }, [open, stageKey, stageSrc]);
+
+  const handleRetryStageImage = useCallback(() => {
+    setRetryNonce((prev) => prev + 1);
+  }, []);
+
+  const seekFromClientX = useCallback(
+    (clientX: number, trackEl: HTMLDivElement) => {
+      const rect = trackEl.getBoundingClientRect();
+      const nextIndex = computeScrubberFrameIndex(clientX, rect.left, rect.width, frames.length);
+      if (nextIndex === null) return;
+      setPlaying(false);
+      setActiveIndex(nextIndex);
+    },
+    [frames.length],
+  );
+
+  const handleScrubberPointerDown = useCallback(
+    (ev: ReactPointerEvent<HTMLDivElement>) => {
+      if (frames.length <= 1) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      ev.preventDefault();
+      dragPointerIdRef.current = ev.pointerId;
+      setDragging(true);
+      try {
+        ev.currentTarget.setPointerCapture?.(ev.pointerId);
+      } catch {
+        // Ignore synthetic events where pointer capture is unavailable.
+      }
+      seekFromClientX(ev.clientX, ev.currentTarget);
+    },
+    [frames.length, seekFromClientX],
+  );
+
+  const handleScrubberPointerMove = useCallback(
+    (ev: ReactPointerEvent<HTMLDivElement>) => {
+      if (dragPointerIdRef.current !== ev.pointerId) return;
+      seekFromClientX(ev.clientX, ev.currentTarget);
+    },
+    [seekFromClientX],
+  );
+
+  const handleScrubberPointerEnd = useCallback((ev: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragPointerIdRef.current !== ev.pointerId) return;
+    dragPointerIdRef.current = null;
+    setDragging(false);
+    try {
+      if (ev.currentTarget.hasPointerCapture?.(ev.pointerId)) {
+        ev.currentTarget.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Ignore synthetic events where pointer capture is unavailable.
+    }
+  }, []);
 
   const stepPrev = useCallback(() => {
     setPlaying(false);
@@ -156,12 +268,41 @@ export function StepReplayModal({
           </div>
         </header>
 
-        <div className="hi0-msess-replay__stage">
-          <img
-            src={current.imageUrl}
-            alt={`${current.parsed.actionLabel} (${safeIndex + 1}/${frames.length})`}
-            className="hi0-msess-replay__img"
-          />
+        <div className="hi0-msess-replay__stage" data-state={stageStatus}>
+          {stageStatus === 'error' ? (
+            <div className="hi0-msess-replay__stage-error" role="alert">
+              <ImageOff size={24} className="hi0-msess-replay__stage-error-icon" aria-hidden="true" />
+              <span className="hi0-msess-replay__stage-error-text">
+                {t('activity.managed.replayImageLoadFailed')}
+              </span>
+              <Button size="sm" variant="secondary" onClick={handleRetryStageImage}>
+                <RotateCw size={13} aria-hidden="true" />
+                <span>{t('activity.managed.replayImageRetry')}</span>
+              </Button>
+            </div>
+          ) : (
+            <>
+              {stageStatus === 'loading' ? (
+                <div
+                  className="hi0-msess-replay__stage-placeholder"
+                  role="status"
+                  aria-live="polite"
+                  aria-label={t('activity.managed.replayImageLoading')}
+                />
+              ) : null}
+              <img
+                ref={stageImgRef}
+                key={stageKey}
+                src={stageSrc}
+                alt={`${current.parsed.actionLabel} (${safeIndex + 1}/${frames.length})`}
+                className="hi0-msess-replay__img"
+                data-loaded={stageStatus === 'loaded' ? 'true' : 'false'}
+                draggable={false}
+                onLoad={() => setStageLoad({ key: stageKey, status: 'loaded' })}
+                onError={() => setStageLoad({ key: stageKey, status: 'error' })}
+              />
+            </>
+          )}
         </div>
 
         <div className="hi0-msess-replay__meta-bar">
@@ -233,14 +374,14 @@ export function StepReplayModal({
             aria-valuemax={Math.max(1, frames.length)}
             aria-valuenow={safeIndex + 1}
             aria-disabled={frames.length <= 1 ? 'true' : undefined}
+            data-dragging={dragging ? 'true' : undefined}
             className="hi0-msess-replay__scrubber-track"
+            onPointerDown={handleScrubberPointerDown}
+            onPointerMove={handleScrubberPointerMove}
+            onPointerUp={handleScrubberPointerEnd}
+            onPointerCancel={handleScrubberPointerEnd}
             onClick={(ev) => {
-              if (frames.length <= 1) return;
-              const rect = ev.currentTarget.getBoundingClientRect();
-              if (rect.width <= 0) return;
-              const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-              setPlaying(false);
-              setActiveIndex(Math.round(ratio * (frames.length - 1)));
+              seekFromClientX(ev.clientX, ev.currentTarget);
             }}
           >
             <div
@@ -286,7 +427,13 @@ export function StepReplayModal({
                   setActiveIndex(frame.frameIndex);
                 }}
               >
-                <img src={frame.imageUrl} alt="" loading="lazy" />
+                <OutputThumbnail
+                  src={frame.imageUrl}
+                  name={frame.screenshot.filename}
+                  alt=""
+                  iconSize={16}
+                  loading="lazy"
+                />
                 <span className="hi0-msess-replay__thumb-idx tabular-nums">
                   {frame.frameIndex + 1}
                 </span>

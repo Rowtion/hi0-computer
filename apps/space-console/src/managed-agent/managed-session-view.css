@@ -866,6 +866,7 @@
 }
 
 .hi0-msess-replay__stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -876,11 +877,46 @@
   overflow: hidden;
 }
 
+.hi0-msess-replay__stage-placeholder {
+  position: absolute;
+  inset: 0;
+  background: var(--hi0-sunken);
+  animation: hi0-msess-replay-pulse 1.35s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.hi0-msess-replay__stage-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-msess-replay__stage-error-icon {
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-msess-replay__stage-error-text {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--hi0-ink-secondary);
+}
+
 .hi0-msess-replay__img {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   display: block;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.hi0-msess-replay__img[data-loaded='true'] {
+  opacity: 1;
 }
 
 .hi0-msess-replay__meta-bar {
@@ -934,7 +970,17 @@
   border-radius: var(--radius-pill);
   background: var(--hi0-sunken);
   border: 1px solid var(--hi0-border);
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.hi0-msess-replay__scrubber-track[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.hi0-msess-replay__scrubber-track[aria-disabled='true'] {
+  cursor: default;
 }
 
 .hi0-msess-replay__scrubber-track:focus-visible {
@@ -958,6 +1004,11 @@
   border: 2px solid var(--hi0-accent);
   transform: translate(-50%, -50%);
   pointer-events: none;
+  transition: transform 120ms ease;
+}
+
+.hi0-msess-replay__scrubber-track[data-dragging='true'] .hi0-msess-replay__scrubber-knob {
+  transform: translate(-50%, -50%) scale(1.12);
 }
 
 .hi0-msess-replay__filmstrip {
@@ -997,10 +1048,33 @@
   position: absolute;
   right: 4px;
   bottom: 3px;
+  z-index: 1;
   padding: 0 4px;
   border-radius: var(--radius-xs);
   font-size: 10px;
   font-weight: 600;
   background: color-mix(in srgb, var(--hi0-card) 86%, transparent);
   color: var(--hi0-ink-strong);
+}
+
+@keyframes hi0-msess-replay-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-msess-replay__stage-placeholder {
+    animation: none;
+    opacity: 0.7;
+  }
+
+  .hi0-msess-replay__img,
+  .hi0-msess-replay__scrubber-knob {
+    transition: none;
+  }
 }
