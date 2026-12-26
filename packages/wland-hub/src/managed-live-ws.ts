@@ -347,6 +347,7 @@ interface ClientBridge {
   readonly ws: WebSocket;
   sessionId: string;
   missedPongs: number;
+  readonly autoAssignedLiveSession?: boolean;
   readonly teardown: (closeOptions?: { code: number; reason: string }) => Promise<void>;
 }
 
@@ -529,8 +530,22 @@ export function createManagedLiveWebSocketController(
     const existing = activeBridgesBySessionId.get(nextSessionId);
     bridge.sessionId = nextSessionId;
     activeBridgesBySessionId.set(nextSessionId, bridge);
+    const toSupersede = new Set<ClientBridge>();
     if (existing && existing !== bridge) {
-      await existing.teardown({
+      toSupersede.add(existing);
+    }
+    // Single human desktop speaker guarantee: when a new auto-assigned desktop Live Voice
+    // bridge connects, supersede any earlier auto-assigned Live Voice bridge even if its
+    // session ID diverged so two Live Voice speakers can NEVER talk over each other.
+    if (bridge.autoAssignedLiveSession) {
+      for (const other of activeBridges) {
+        if (other !== bridge && other.autoAssignedLiveSession) {
+          toSupersede.add(other);
+        }
+      }
+    }
+    for (const stale of toSupersede) {
+      await stale.teardown({
         code: 4409,
         reason: 'Superseded by a newer live voice connection for this session',
       });
@@ -3008,6 +3023,7 @@ export function createManagedLiveWebSocketController(
       ws: clientWs,
       sessionId: '',
       missedPongs: 0,
+      autoAssignedLiveSession: ephemeralLiveSessionId !== null,
       teardown: teardownClient,
     };
     triggerTeardown = () => {

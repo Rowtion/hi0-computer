@@ -1487,6 +1487,92 @@ export function useLiveDuplexVoice(
     setPlaybackBlocked(false);
   }, [releaseAllResources, voiceLevelChannel]);
 
+  const stopSilentlyForTakeover = useCallback(() => {
+    if (!wsRef.current && !webrtcClientRef.current && !fallbackCtxRef.current && !mediaStreamRef.current) {
+      return;
+    }
+    releaseAllResources({ playStopChime: false });
+    abortUnfinishedSpatialDeliverable();
+    setLiveCanvasActivity({ phase: 'idle' });
+    if (!mountedRef.current) return;
+    setStatus('idle');
+    voiceLevelChannel.set(0);
+    setCaption(null);
+    setUserCaption(null);
+    setAssistantCaption(null);
+    setRecentToolCall(null);
+    setActiveModel(null);
+    setActiveTransport(null);
+    playbackBlockedRef.current = false;
+    setPlaybackBlocked(false);
+  }, [releaseAllResources, voiceLevelChannel]);
+
+  const liveVoiceTabIdRef = useRef<string>(
+    `lv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const broadcastLiveVoiceClaim = useCallback(() => {
+    const ownerId = liveVoiceTabIdRef.current;
+    const payload = { type: 'live_voice_claim', ownerId, at: Date.now() };
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('hi0-live-voice-exclusive');
+        ch.postMessage(payload);
+        ch.close();
+      }
+    } catch {
+      // Non-fatal
+    }
+    try {
+      window.localStorage?.setItem('hi0.liveVoice.owner', JSON.stringify(payload));
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const myId = liveVoiceTabIdRef.current;
+    const handleClaim = (ownerId: unknown) => {
+      if (typeof ownerId === 'string' && ownerId && ownerId !== myId) {
+        stopSilentlyForTakeover();
+      }
+    };
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('hi0-live-voice-exclusive');
+        channel.onmessage = (ev: MessageEvent) => {
+          const data = ev.data as { type?: string; ownerId?: string } | null;
+          if (data?.type === 'live_voice_claim') {
+            handleClaim(data.ownerId);
+          }
+        };
+      }
+    } catch {
+      channel = null;
+    }
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== 'hi0.liveVoice.owner' || !ev.newValue) return;
+      try {
+        const parsed = JSON.parse(ev.newValue) as { type?: string; ownerId?: string } | null;
+        if (parsed?.type === 'live_voice_claim') {
+          handleClaim(parsed.ownerId);
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      try {
+        channel?.close();
+      } catch {
+        // Ignore
+      }
+    };
+  }, [stopSilentlyForTakeover]);
+
   const maybeSendDeferredBootstrapAudioReady = useCallback((epoch: number): boolean => {
     if (
       epoch !== startEpochRef.current ||
@@ -1617,6 +1703,9 @@ export function useLiveDuplexVoice(
       ) {
         return;
       }
+
+      // Immediately silence any other open Hi0 tab running Live Voice before dialing a new session
+      broadcastLiveVoiceClaim();
 
       const targetModel = overrideModel ?? preferredModel;
       const claimedPrewarm = isSilentStart ? null : prewarmedMicRef.current;
@@ -2010,6 +2099,19 @@ export function useLiveDuplexVoice(
         },
         onRetryDue: ({ attempt, maxRetries, reason }) => {
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          // Never resurrect Live Voice silently in a hidden background tab after a disconnect/restart.
+          if (
+            typeof document !== 'undefined' &&
+            document.hidden &&
+            !bootstrapActiveRef.current
+          ) {
+            releaseAllResources({ playStopChime: false });
+            setLiveCanvasActivity({ phase: 'idle' });
+            voiceLevelChannel.set(0);
+            setActiveTransport(null);
+            setStatus('idle');
+            return;
+          }
           if (transportModeRef.current === 'webrtc') {
             const retryReason = `ws_retry_${attempt}/${maxRetries}:${reason}`;
             supervisor.beginFallbackToWebSocket(retryReason);

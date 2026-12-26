@@ -87,7 +87,8 @@ export function isFatalLiveErrorCode(code: string | null | undefined): boolean {
 }
 
 export function isNormalWebSocketCloseCode(code: number): boolean {
-  return code === 1000;
+  // 1000 = clean close; 4409 = explicitly superseded by a newer Live Voice tab/connection (never retry!).
+  return code === 1000 || code === 4409;
 }
 
 /**
