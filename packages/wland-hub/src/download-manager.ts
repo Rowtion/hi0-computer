@@ -3,7 +3,6 @@ import fs, {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   statSync,
 } from 'node:fs';
 import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/promises';
@@ -12,8 +11,9 @@ import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
 import { proxyFetch } from './proxy-fetch.js';
 
-const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
+const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 const CLEANUP_RETRY_DELAYS_MS = [25, 50, 100, 150];
+const RENAME_RETRY_DELAYS_MS = [50, 100, 200, 400, 800, 1200];
 const DEFAULT_MAX_REDIRECTS = 5;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const CROSS_ORIGIN_SAFE_HEADERS = new Set(['range', 'accept']);
@@ -171,9 +171,9 @@ async function fetchWithRedirectGuard(options: {
 }
 
 /**
- * Remove a file with bounded retries for transient Windows file-lock errors (`EBUSY` / `EPERM`).
+ * Remove a file with bounded retries for transient Windows file-lock errors (`EBUSY` / `EPERM` / `EACCES`).
  */
-async function removeFileWithRetry(targetPath: string): Promise<void> {
+export async function removeFileWithRetry(targetPath: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       await fsPromises.rm(targetPath, { force: true });
@@ -184,6 +184,29 @@ async function removeFileWithRetry(targetPath: string): Promise<void> {
         throw err;
       }
       await new Promise((resolve) => setTimeout(resolve, CLEANUP_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
+/**
+ * Rename a file with bounded async backoff retries for transient Windows file-lock errors
+ * (`EBUSY` / `EPERM` / `EACCES`). Non-retryable errors are rethrown immediately.
+ */
+export async function renameFileWithRetry(
+  srcPath: string,
+  destPath: string,
+  retryDelaysMs: readonly number[] = RENAME_RETRY_DELAYS_MS,
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsPromises.rename(srcPath, destPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (!code || !RETRYABLE_FS_ERROR_CODES.has(code) || attempt >= retryDelaysMs.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
     }
   }
 }
@@ -1153,6 +1176,7 @@ export async function downloadVerifiedFile(
     await cleanupPartBestEffort();
     options.onSourceSelected?.({ url, totalBytes: expectedSizeBytes });
 
+    let checksumVerified = false;
     try {
       const common = {
         url,
@@ -1195,15 +1219,21 @@ export async function downloadVerifiedFile(
           `${label} checksum mismatch (expected ${expectedSha256.slice(0, 12)}, got ${actualSha.slice(0, 12)})`,
         );
       }
+      checksumVerified = true;
 
       await removeFileWithRetry(options.destPath);
-      renameSync(partPath, options.destPath);
+      await renameFileWithRetry(partPath, options.destPath);
       await removeFileWithRetry(chunksMetaPath);
       return { filePath: options.destPath, fromCache: false, sourceUrl: url, sizeBytes: finalSize, sha256: actualSha };
     } catch (err) {
-      await cleanupPartBestEffort();
+      const errCode = (err as NodeJS.ErrnoException | null)?.code;
+      const preserveVerifiedPart =
+        checksumVerified && Boolean(errCode && RETRYABLE_FS_ERROR_CODES.has(errCode));
+      if (!preserveVerifiedPart) {
+        await cleanupPartBestEffort();
+      }
       lastError = err instanceof Error ? err : new Error(String(err));
-      if (options.signal?.aborted) throw lastError;
+      if (options.signal?.aborted || preserveVerifiedPart) throw lastError;
     }
   }
 

@@ -12,6 +12,8 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
   downloadVerifiedFile,
+  removeFileWithRetry,
+  renameFileWithRetry,
   type DownloadProgressMetrics,
 } from '../src/download-manager.js';
 
@@ -1154,6 +1156,212 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     assert.equal(diskSha, expectedSha);
     assert.equal(readStreamCalls.length, 1);
     assert.equal(readStreamCalls[0]?.highWaterMark, 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('renameFileWithRetry retries EBUSY, EPERM, and EACCES and succeeds when lock clears', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rename-retry-'));
+  try {
+    const srcPath = join(dir, 'installer.msi.part');
+    const destPath = join(dir, 'installer.msi');
+    const payload = Buffer.from('verified-installer-payload');
+    writeFileSync(srcPath, payload);
+
+    const realRename = fsPromises.rename.bind(fsPromises);
+    const transientCodes = ['EBUSY', 'EPERM', 'EACCES'] as const;
+    let attempts = 0;
+    t.mock.method(fsPromises, 'rename', async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+      attempts += 1;
+      const errCode = transientCodes[attempts - 1];
+      if (errCode) {
+        const err = new Error(`simulated ${errCode}`) as NodeJS.ErrnoException;
+        err.code = errCode;
+        throw err;
+      }
+      return realRename(oldPath, newPath);
+    });
+
+    await renameFileWithRetry(srcPath, destPath, [5, 10, 20, 40]);
+
+    assert.equal(attempts, 4);
+    assert.equal(existsSync(srcPath), false);
+    assert.deepEqual(readFileSync(destPath), payload);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('renameFileWithRetry exhausts bounded retries on persistent lock error and rethrows non-retryable errors immediately', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rename-exhaust-'));
+  try {
+    const srcPath = join(dir, 'locked.part');
+    const destPath = join(dir, 'locked.bin');
+    writeFileSync(srcPath, 'locked-bytes');
+
+    // 1. Default retry schedule exhausts after 1 initial attempt + 6 backoff retries = 7 attempts
+    let ebusyAttempts = 0;
+    const ebusyMock = t.mock.method(fsPromises, 'rename', async () => {
+      ebusyAttempts += 1;
+      const err = new Error('simulated persistent EBUSY') as NodeJS.ErrnoException;
+      err.code = 'EBUSY';
+      throw err;
+    });
+
+    await assert.rejects(
+      () => renameFileWithRetry(srcPath, destPath),
+      (err: NodeJS.ErrnoException) => err.code === 'EBUSY',
+    );
+    assert.equal(ebusyAttempts, 7);
+    assert.equal(existsSync(srcPath), true);
+    ebusyMock.mock.restore();
+
+    // 2. Non-retryable errors (ENOENT, EXDEV) must rethrow immediately on attempt 1
+    for (const nonRetryableCode of ['ENOENT', 'EXDEV'] as const) {
+      let attempts = 0;
+      const mock = t.mock.method(fsPromises, 'rename', async () => {
+        attempts += 1;
+        const err = new Error(`simulated ${nonRetryableCode}`) as NodeJS.ErrnoException;
+        err.code = nonRetryableCode;
+        throw err;
+      });
+
+      await assert.rejects(
+        () => renameFileWithRetry(srcPath, destPath),
+        (err: NodeJS.ErrnoException) => err.code === nonRetryableCode,
+      );
+      assert.equal(attempts, 1, `${nonRetryableCode} must not retry`);
+      mock.mock.restore();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('removeFileWithRetry retries EACCES alongside EBUSY and EPERM', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rm-retry-'));
+  try {
+    const targetPath = join(dir, 'chunks.json');
+    writeFileSync(targetPath, '{}');
+
+    const realRm = fsPromises.rm.bind(fsPromises);
+    const transientCodes = ['EACCES', 'EBUSY', 'EPERM'] as const;
+    let attempts = 0;
+    t.mock.method(fsPromises, 'rm', async (p: fs.PathLike, opts?: fs.RmOptions) => {
+      attempts += 1;
+      const errCode = transientCodes[attempts - 1];
+      if (errCode) {
+        const err = new Error(`simulated ${errCode}`) as NodeJS.ErrnoException;
+        err.code = errCode;
+        throw err;
+      }
+      return realRm(p, opts);
+    });
+
+    await removeFileWithRetry(targetPath);
+
+    assert.equal(attempts, 4);
+    assert.equal(existsSync(targetPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadVerifiedFile retries transient lock errors on rename and preserves verified .part on exhaustion', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-part-preserve-'));
+  try {
+    const payload = Buffer.from('verified-250mb-simulator-payload');
+    const expectedSha = sha256Hex(payload);
+    const realRename = fsPromises.rename.bind(fsPromises);
+
+    // 1. Transient EBUSY + EACCES on rename succeeds automatically
+    const transientDest = join(dir, 'transient.msi');
+    let transientRenameAttempts = 0;
+    const transientMock = t.mock.method(
+      fsPromises,
+      'rename',
+      async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        transientRenameAttempts += 1;
+        if (transientRenameAttempts === 1) {
+          const err = new Error('transient EBUSY') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }
+        if (transientRenameAttempts === 2) {
+          const err = new Error('transient EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return realRename(oldPath, newPath);
+      },
+    );
+
+    const okResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/transient.msi'],
+      destPath: transientDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async () => makeByteResponse(payload),
+    });
+    transientMock.mock.restore();
+
+    assert.equal(okResult.filePath, transientDest);
+    assert.equal(transientRenameAttempts, 3);
+    assert.deepEqual(readFileSync(transientDest), payload);
+    assert.equal(existsSync(`${transientDest}.part`), false);
+
+    // 2. Persistent EPERM after checksum verification preserves verified .part and stops candidate failover
+    const lockedDest = join(dir, 'locked.msi');
+    const lockedPart = `${lockedDest}.part`;
+    const fetchedUrls: string[] = [];
+    const persistentMock = t.mock.method(fsPromises, 'rename', async () => {
+      const err = new Error('persistent EPERM') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+          destPath: lockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            fetchedUrls.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    persistentMock.mock.restore();
+
+    assert.deepEqual(
+      fetchedUrls,
+      ['https://mirror1.example/locked.msi'],
+      'Must not fail over to another mirror and re-download when verified .part hits a local lock',
+    );
+    assert.equal(existsSync(lockedDest), false);
+    assert.equal(existsSync(lockedPart), true, 'Verified .part file must be preserved on lock error');
+    assert.deepEqual(readFileSync(lockedPart), payload);
+
+    // 3. Checksum mismatch still deletes the unverified .part file
+    const corruptDest = join(dir, 'corrupt.msi');
+    const corruptPayload = Buffer.from('corrupt-bytes');
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/corrupt.msi'],
+          destPath: corruptDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: corruptPayload.byteLength,
+          fetchFn: async () => makeByteResponse(corruptPayload),
+        }),
+      /checksum mismatch/i,
+    );
+    assert.equal(existsSync(corruptDest), false);
+    assert.equal(existsSync(`${corruptDest}.part`), false, 'Unverified .part file must be deleted on checksum mismatch');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

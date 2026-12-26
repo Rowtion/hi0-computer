@@ -18,6 +18,8 @@ import {
   computeFileSha256,
   downloadParallelRanges,
   downloadSingleStream,
+  removeFileWithRetry,
+  renameFileWithRetry,
   type DownloadParallelRangesResult,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
@@ -2484,9 +2486,9 @@ export class RuntimeBootstrapManager {
 
       // Atomically promote verified .part file to staged archive and write metadata
       const previousArchiveFilename = existingStaged?.archiveFilename ?? null;
-      renameSync(partPath, stagedPath);
+      await renameFileWithRetry(partPath, stagedPath);
       try {
-        rmSync(chunksMetaPath, { force: true });
+        await removeFileWithRetry(chunksMetaPath);
       } catch {
         // Ignore cleanup failure
       }

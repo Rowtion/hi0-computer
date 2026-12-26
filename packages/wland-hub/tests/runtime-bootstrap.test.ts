@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -3409,4 +3410,187 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
     'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
   );
+});
+
+test('runBackgroundFreshnessCheck promotes verified .part via renameFileWithRetry and preserves .part on lock exhaustion', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-rename-retry-'));
+  const payloadV2 = Buffer.from('staged-runtime-v2-payload-bytes', 'utf8');
+  const shaV2 = createHash('sha256').update(payloadV2).digest('hex');
+  const manifestUrl = 'https://dl.hi0.app/runtime/manifest.json';
+  const archiveUrl = 'https://dl.hi0.app/runtime/hi0-runtime-v2-arm64.tar';
+
+  const makeFetch = (): typeof fetch => async (input) => {
+    const url = String(input);
+    if (url === manifestUrl) {
+      return new Response(
+        JSON.stringify({
+          image: 'hi0-runtime:v1',
+          arch: 'arm64',
+          version: '2.0.0',
+          url: archiveUrl,
+          sizeBytes: payloadV2.byteLength,
+          sha256: shaV2,
+          compression: 'none',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(new Uint8Array(payloadV2), {
+      status: 200,
+      headers: { 'content-length': String(payloadV2.byteLength) },
+    });
+  };
+
+  const makeDriver = (): RuntimeBootstrapDriver => ({
+    image: 'hi0-runtime:v1',
+    guestArch: 'arm64',
+    imageFormat: 'oci',
+    async checkContainerCli() {
+      return true;
+    },
+    async ensureSystemStarted() {},
+    async hasImage() {
+      return true;
+    },
+    async loadImageArchive() {},
+    async ensureRunning() {
+      return { vmRunning: true, waylandReady: true };
+    },
+    async reset() {
+      return { vmRunning: true, waylandReady: true };
+    },
+  });
+
+  try {
+    // 1. Transient EBUSY / EPERM / EACCES on rename and EACCES on chunks.json removal both recover
+    const dirRecover = join(dir, 'recover');
+    mkdirSync(dirRecover, { recursive: true });
+    writeFileSync(
+      join(dirRecover, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        format: 'oci',
+        version: '1.0.0',
+        sha256: '0'.repeat(64),
+        installedAt: new Date().toISOString(),
+      }),
+    );
+
+    const stagedPathRecover = join(dirRecover, 'hi0-runtime_v1-arm64.staged.tar');
+    const partPathRecover = `${stagedPathRecover}.part`;
+    const chunksMetaRecover = `${partPathRecover}.chunks.json`;
+    const realRename = fsPromises.rename.bind(fsPromises);
+    const realRm = fsPromises.rm.bind(fsPromises);
+
+    const renameCodes = ['EBUSY', 'EPERM', 'EACCES'] as const;
+    let renameAttempts = 0;
+    const renameMock = t.mock.method(
+      fsPromises,
+      'rename',
+      async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        if (String(oldPath) === partPathRecover && String(newPath) === stagedPathRecover) {
+          renameAttempts += 1;
+          const code = renameCodes[renameAttempts - 1];
+          if (code) {
+            const err = new Error(`simulated ${code}`) as NodeJS.ErrnoException;
+            err.code = code;
+            throw err;
+          }
+        }
+        return realRename(oldPath, newPath);
+      },
+    );
+
+    let chunksRmAttempts = 0;
+    const rmMock = t.mock.method(
+      fsPromises,
+      'rm',
+      async (targetPath: fs.PathLike, opts?: fs.RmOptions) => {
+        if (String(targetPath) === chunksMetaRecover) {
+          chunksRmAttempts += 1;
+          if (chunksRmAttempts === 1) {
+            const err = new Error('simulated EACCES') as NodeJS.ErrnoException;
+            err.code = 'EACCES';
+            throw err;
+          }
+        }
+        return realRm(targetPath, opts);
+      },
+    );
+
+    const mgr1 = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: dirRecover,
+      manifestUrl,
+      fetchFn: makeFetch(),
+    });
+    const boot1 = await mgr1.start();
+    assert.equal(boot1.phase, 'ready');
+    await mgr1.waitForBackgroundUpdate();
+    renameMock.mock.restore();
+    rmMock.mock.restore();
+
+    const snap1 = mgr1.getSnapshot();
+    assert.equal(snap1.backgroundUpdateStatus, 'staged');
+    assert.equal(snap1.stagedUpdateReady, true);
+    assert.equal(renameAttempts, 4);
+    assert.equal(chunksRmAttempts, 2);
+    assert.equal(existsSync(stagedPathRecover), true);
+    assert.deepEqual(readFileSync(stagedPathRecover), payloadV2);
+    assert.equal(existsSync(partPathRecover), false);
+
+    // 2. Persistent EBUSY on rename exhausts retries, sets background error, and preserves verified .part
+    const dirExhaust = join(dir, 'exhaust');
+    mkdirSync(dirExhaust, { recursive: true });
+    writeFileSync(
+      join(dirExhaust, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'arm64',
+        format: 'oci',
+        version: '1.0.0',
+        sha256: '0'.repeat(64),
+        installedAt: new Date().toISOString(),
+      }),
+    );
+
+    const stagedPathExhaust = join(dirExhaust, 'hi0-runtime_v1-arm64.staged.tar');
+    const partPathExhaust = `${stagedPathExhaust}.part`;
+    let exhaustAttempts = 0;
+    const exhaustMock = t.mock.method(
+      fsPromises,
+      'rename',
+      async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        if (String(oldPath) === partPathExhaust && String(newPath) === stagedPathExhaust) {
+          exhaustAttempts += 1;
+          const err = new Error('persistent EBUSY') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }
+        return realRename(oldPath, newPath);
+      },
+    );
+
+    const mgr2 = new RuntimeBootstrapManager({
+      driver: makeDriver(),
+      cacheDir: dirExhaust,
+      manifestUrl,
+      fetchFn: makeFetch(),
+    });
+    const boot2 = await mgr2.start();
+    assert.equal(boot2.phase, 'ready');
+    await mgr2.waitForBackgroundUpdate();
+    exhaustMock.mock.restore();
+
+    const snap2 = mgr2.getSnapshot();
+    assert.equal(snap2.backgroundUpdateStatus, 'error');
+    assert.equal(snap2.stagedUpdateReady, false);
+    assert.equal(exhaustAttempts, 7);
+    assert.equal(existsSync(stagedPathExhaust), false);
+    assert.equal(existsSync(partPathExhaust), true, 'Verified background .part must be preserved on lock exhaustion');
+    assert.deepEqual(readFileSync(partPathExhaust), payloadV2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
