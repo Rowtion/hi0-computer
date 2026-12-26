@@ -392,7 +392,7 @@ export interface GuestRootSpawnOptions {
 
 export type VmLifecycleState = 'running' | 'paused' | 'stopped';
 
-export type VmSnapshotArtifactType = 'oci-image' | 'oci-rootfs' | 'wsl-tar';
+export type VmSnapshotArtifactType = 'oci-image' | 'oci-rootfs' | 'wsl-tar' | 'wsl-vhdx';
 
 export interface VmSnapshotInfo {
   id: string;
@@ -976,6 +976,7 @@ export abstract class BaseHttpGuestVmDriver {
   private readonly statusListeners = new Set<(status: VmStatus) => void>();
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
+  private backgroundCleanupTail: Promise<void> = Promise.resolve();
   protected paused = false;
   protected activeImageOverride: string | null = null;
   readonly maxSnapshots: number;
@@ -1695,6 +1696,29 @@ export abstract class BaseHttpGuestVmDriver {
   closeShellDispatcher(): void {
     this.shellDispatcher?.close();
     this.shellDispatcher = null;
+  }
+
+  protected enqueueBackgroundCleanup(job: () => Promise<void>): void {
+    const run = async (): Promise<void> => {
+      try {
+        await job();
+      } catch (err) {
+        console.warn(
+          `[hi0-vm] background cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    };
+    this.backgroundCleanupTail = this.backgroundCleanupTail.then(run, run);
+  }
+
+  async drainBackgroundWork(): Promise<void> {
+    while (true) {
+      const current = this.backgroundCleanupTail;
+      await current;
+      if (this.backgroundCleanupTail === current) {
+        break;
+      }
+    }
   }
 
   private getOrCreateShellDispatcher(): ShellDispatcher {
@@ -3255,19 +3279,24 @@ export abstract class BaseHttpGuestVmDriver {
         );
       }
 
-      // Commit two-phase runtime and host directory transactions only after guest readiness succeeds.
-      try {
-        await runtimeTx.commit();
-      } catch {
-        // Best-effort runtime commit cleanup
-      }
-      for (const tx of rollbacks) {
+      // Trigger two-phase runtime and host directory commit cleanup only after guest readiness succeeds,
+      // without blocking the ready response.
+      const commitTx = runtimeTx;
+      const commitRollbacks = [...rollbacks];
+      this.enqueueBackgroundCleanup(async () => {
         try {
-          await tx.commit();
+          await commitTx.commit();
         } catch {
-          // Best-effort directory backup cleanup
+          // Best-effort runtime commit cleanup
         }
-      }
+        for (const tx of commitRollbacks) {
+          try {
+            await tx.commit();
+          } catch {
+            // Best-effort directory backup cleanup
+          }
+        }
+      });
       return status;
     } catch (err) {
       if (runtimeTx) {

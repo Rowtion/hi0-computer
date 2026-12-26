@@ -1026,6 +1026,7 @@ test('WslVmDriver.loadImageArchive stages into a fresh slot, cleans orphaned ext
     await driver1.loadImageArchive(join(dir, 'rootfs.tar'));
     assert.notEqual(importedIntoDir1, installDir1);
     assert.ok(existsSync(importedIntoDir1));
+    await driver1.drainBackgroundWork();
     assert.equal(existsSync(join(installDir1, 'ext4.vhdx')), false);
 
     // Case 2: First --import fails with ERROR_FILE_EXISTS -> cleans failed staged slot and retries into a fresh staged slot
@@ -1162,6 +1163,9 @@ test('WslVmDriver stages upgrades side-by-side, preserves active distro on impor
     const reloadedDriver = new WslVmDriver({ baseDataDir: dir });
     assert.equal(reloadedDriver.distroName, newActiveDistro);
     assert.equal(reloadedDriver.wslInstallDir, newActiveDir);
+
+    // Drain asynchronous background retirement before verifying old distros and stale dirs were cleaned
+    await swapDriver.drainBackgroundWork();
 
     // Old managed distros were retired, while unrelated Ubuntu was never touched
     assert.ok(swapCalls.some((c) => c[0] === '--unregister' && c[1] === 'Hi0Computer'));
