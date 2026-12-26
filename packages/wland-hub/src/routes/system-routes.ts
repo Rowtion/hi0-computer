@@ -41,7 +41,6 @@ import {
   checkForHi0Update,
   CURRENT_HI0_VERSION,
   DEFAULT_RELEASES_PAGE_URL,
-  hasConfiguredUpdatePublicKeys,
   parseAllowedExternalHostUrl,
 } from '../update-checker.js';
 import type { VmStatus } from '../vm-driver.js';
@@ -981,10 +980,7 @@ export function createSystemRouteHandler(deps: {
         });
         return true;
       }
-      if (
-        (hasConfiguredUpdatePublicKeys() || Boolean(process.env.HI0_UPDATE_MIRROR_URL?.trim())) &&
-        latest.signatureVerified !== true
-      ) {
+      if (latest.signatureVerified !== true) {
         deps.sendJson(res, 400, {
           ok: false,
           error: 'Release manifest signature verification failed; automatic update blocked',

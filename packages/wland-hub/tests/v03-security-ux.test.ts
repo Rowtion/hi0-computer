@@ -40,6 +40,7 @@ import {
 } from '../src/space-config.js';
 import {
   DEFAULT_UPDATE_PUBLIC_KEYS,
+  hasConfiguredUpdatePublicKeys,
   checkForHi0Update,
   clearUpdateCheckCache,
 } from '../src/update-checker.js';
@@ -777,19 +778,22 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   assert.equal(verified.signatureVerified, true);
   assert.equal(verified.downloadUrl, 'https://dl.hi0.app/releases/v0.4.0/Hi0-0.4.0-arm64.dmg');
 
-  // 1b. When unconfigured, forAutoApply still blocks unsigned GitHub API fallback while remaining compatible with manifest;
-  // when requireSignature=true or keys are configured, it fails closed on unsigned and forged manifests.
+  // 1b. Even when unconfigured (no env key / empty pinned keys), forAutoApply strictly fails closed
+  // on unsigned and forged manifests (and cannot be bypassed with requireSignature: false).
   const prevEnvKey = process.env.HI0_UPDATE_PUBLIC_KEY;
   delete process.env.HI0_UPDATE_PUBLIC_KEY;
   try {
     assert.ok(Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS));
+    assert.equal(hasConfiguredUpdatePublicKeys(null), false);
+    assert.equal(hasConfiguredUpdatePublicKeys(kp.publicKeyBase64), true);
+    assert.equal(hasConfiguredUpdatePublicKeys(), DEFAULT_UPDATE_PUBLIC_KEYS.length > 0);
     clearUpdateCheckCache();
     const forgedManifest = {
       ...unsignedManifest,
       signatureAlg: 'ed25519',
       signature: 'forged-invalid-sig',
     };
-    const compatAutoApply = await checkForHi0Update({
+    const unconfiguredUnsignedAutoApply = await checkForHi0Update({
       currentVersion: '0.3.0',
       platform: 'darwin',
       arch: 'arm64',
@@ -797,22 +801,38 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
       force: true,
       fetchImpl: async () => new Response(JSON.stringify(unsignedManifest), { status: 200 }),
     });
-    assert.equal(compatAutoApply.ok, true);
-    assert.equal(compatAutoApply.signatureVerified, false);
+    assert.equal(unconfiguredUnsignedAutoApply.ok, false);
+    assert.equal(unconfiguredUnsignedAutoApply.updateAvailable, false);
+    assert.equal(unconfiguredUnsignedAutoApply.signatureVerified, false);
+    assert.match(unconfiguredUnsignedAutoApply.error ?? '', /signature/i);
 
-    const explicitRequireNoKey = await checkForHi0Update({
+    const unconfiguredForgedAutoApply = await checkForHi0Update({
       currentVersion: '0.3.0',
       platform: 'darwin',
       arch: 'arm64',
       forAutoApply: true,
-      requireSignature: true,
+      allowUnsignedFallback: false,
       force: true,
       fetchImpl: async () => new Response(JSON.stringify(forgedManifest), { status: 200 }),
     });
-    assert.equal(explicitRequireNoKey.ok, false);
-    assert.equal(explicitRequireNoKey.updateAvailable, false);
-    assert.equal(explicitRequireNoKey.signatureVerified, false);
-    assert.match(explicitRequireNoKey.error ?? '', /signature/i);
+    assert.equal(unconfiguredForgedAutoApply.ok, false);
+    assert.equal(unconfiguredForgedAutoApply.updateAvailable, false);
+    assert.equal(unconfiguredForgedAutoApply.signatureVerified, false);
+    assert.match(unconfiguredForgedAutoApply.error ?? '', /signature/i);
+
+    const bypassAttemptAutoApply = await checkForHi0Update({
+      currentVersion: '0.3.0',
+      platform: 'darwin',
+      arch: 'arm64',
+      forAutoApply: true,
+      requireSignature: false,
+      force: true,
+      fetchImpl: async () => new Response(JSON.stringify(forgedManifest), { status: 200 }),
+    });
+    assert.equal(bypassAttemptAutoApply.ok, false);
+    assert.equal(bypassAttemptAutoApply.updateAvailable, false);
+    assert.equal(bypassAttemptAutoApply.signatureVerified, false);
+    assert.match(bypassAttemptAutoApply.error ?? '', /signature/i);
 
     const unsignedWithKeyAutoApply = await checkForHi0Update({
       currentVersion: '0.3.0',
