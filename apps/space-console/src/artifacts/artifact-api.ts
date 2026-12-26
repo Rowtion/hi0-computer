@@ -8,6 +8,7 @@ export interface ArtifactVersionSummary {
   label?: string;
   files: string[];
   capabilities?: Record<string, unknown>;
+  hasReference?: boolean;
 }
 
 export interface ArtifactDetailResponse {
@@ -26,6 +27,8 @@ export interface ArtifactDetailResponse {
   };
   version: ArtifactVersionSummary | null;
   previewUrl: string | null;
+  referenceUrl?: string | null;
+  hasReference?: boolean;
   dbStats: { docs: number; bytes: number };
   assets: { files: Array<{ id: string; mime: string; size: number }>; usage: { files: number; bytes: number } };
   lan: ArtifactLanShareState;
@@ -384,4 +387,46 @@ export function getArtifactExportUrl(
   return appendViewerTokenToUrl(
     `/api/artifacts/${encodeURIComponent(id)}/export?${params.toString()}`,
   );
+}
+
+export function getArtifactReferenceDownloadUrl(
+  id: string,
+  version?: number | null,
+): string {
+  const params = new URLSearchParams({ download: '1' });
+  if (version && version > 0) params.set('version', String(version));
+  return appendViewerTokenToUrl(
+    `/api/artifacts/${encodeURIComponent(id)}/reference.md?${params.toString()}`,
+  );
+}
+
+export async function fetchArtifactReference(
+  id: string,
+  version?: number | null,
+): Promise<{
+  ok: boolean;
+  markdown?: string;
+  explicit?: boolean;
+  tokens?: number;
+  filename?: string;
+}> {
+  const qs = version && version > 0 ? `?version=${version}` : '';
+  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}/reference${qs}`);
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    markdown?: string;
+    explicit?: boolean;
+    tokens?: number;
+    filename?: string;
+  } | null;
+  if (!res.ok || !body?.ok || typeof body.markdown !== 'string') {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    markdown: body.markdown,
+    explicit: body.explicit,
+    tokens: body.tokens,
+    filename: body.filename,
+  };
 }

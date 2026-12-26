@@ -7,6 +7,12 @@ import {
   HI0_ARTIFACT_LIBS_PREFIX,
   readArtifactLib,
 } from './artifact-libs.js';
+import {
+  ARTIFACT_REFERENCE_FILE,
+  buildArtifactSlug,
+  formatAgentReferenceDocument,
+  injectAgentReferenceMetadataIntoHtml,
+} from './artifact-reference.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 
 // Pure-Node CRC-32 table for RFC 1952 / ZIP central directory headers (zero external deps)
@@ -212,9 +218,22 @@ export function exportArtifactAsZip(
   const { libs, blobs } = collectReferencedLibsAndBlobs(textContents);
   const dbSnapshot = db.dumpSnapshot(id);
   const hasDbDocs = Object.keys(dbSnapshot).length > 0;
+  const pageRawHtml = fileBufs.get(ARTIFACT_PAGE_FILE)?.toString('utf8') ?? '';
+  const storedRefMd = fileBufs.get(ARTIFACT_REFERENCE_FILE)?.toString('utf8') ?? null;
+  const resolvedRef = formatAgentReferenceDocument({
+    artifact: meta,
+    version: ver,
+    rawReference: storedRefMd,
+    html: pageRawHtml,
+    dbSnapshot,
+  });
   const entries: ZipEntryInput[] = [];
 
   for (const [rel, raw] of fileBufs.entries()) {
+    if (rel === ARTIFACT_REFERENCE_FILE) {
+      // Written canonically below with YAML frontmatter + privacy redaction
+      continue;
+    }
     if (/\.(?:html?|css|m?js|tsx?|jsx?)$/i.test(rel)) {
       const pref = depthPrefix(rel);
       let txt = raw
@@ -222,17 +241,28 @@ export function exportArtifactAsZip(
         .replaceAll(HI0_ARTIFACT_LIBS_PREFIX, `${pref}_libs/`)
         .replaceAll(COMPAT_ARTIFACT_LIBS_PREFIX, `${pref}_libs/`)
         .replaceAll('/_blob/', `${pref}_blobs/`);
-      if (rel === ARTIFACT_PAGE_FILE && hasDbDocs) {
-        const shim = buildOfflineReadOnlyDbShim(dbSnapshot);
-        txt = /<head\b[^>]*>/i.test(txt)
-          ? txt.replace(/<head\b[^>]*>/i, (m) => `${m}\n${shim}`)
-          : `${shim}\n${txt}`;
+      if (rel === ARTIFACT_PAGE_FILE) {
+        if (hasDbDocs) {
+          const shim = buildOfflineReadOnlyDbShim(dbSnapshot);
+          txt = /<head\b[^>]*>/i.test(txt)
+            ? txt.replace(/<head\b[^>]*>/i, (m) => `${m}\n${shim}`)
+            : `${shim}\n${txt}`;
+        }
+        txt = injectAgentReferenceMetadataIntoHtml(txt, {
+          referenceMd: resolvedRef.markdown,
+          referenceHref: `./${ARTIFACT_REFERENCE_FILE}`,
+        });
       }
       entries.push({ name: rel, data: Buffer.from(txt, 'utf8') });
     } else {
       entries.push({ name: rel, data: raw });
     }
   }
+
+  entries.push({
+    name: ARTIFACT_REFERENCE_FILE,
+    data: Buffer.from(resolvedRef.markdown, 'utf8'),
+  });
 
   for (const libName of libs) {
     const lib = readArtifactLib(libName, './_libs/');
@@ -255,11 +285,7 @@ export function exportArtifactAsZip(
     });
   }
 
-  const slug = meta.title
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || id.slice(0, 8);
+  const slug = buildArtifactSlug(meta.title, id);
 
   return {
     filename: `${slug}-v${ver.n}.zip`,
@@ -325,11 +351,20 @@ export function exportArtifactAsStandaloneHtml(
       : `${shim}\n${html}`;
   }
 
-  const slug = meta.title
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || id.slice(0, 8);
+  // Embed privacy-scrubbed Agent Reference Markdown directly inside standalone HTML export
+  const refRead = store.readVersionFile(id, ver.n, ARTIFACT_REFERENCE_FILE);
+  const resolvedRef = formatAgentReferenceDocument({
+    artifact: meta,
+    version: ver,
+    rawReference: refRead.ok ? refRead.data.toString('utf8') : null,
+    html: pageRead.data.toString('utf8'),
+    dbSnapshot,
+  });
+  html = injectAgentReferenceMetadataIntoHtml(html, {
+    referenceMd: resolvedRef.markdown,
+  });
+
+  const slug = buildArtifactSlug(meta.title, id);
 
   return { filename: `${slug}-v${ver.n}.html`, html };
 }

@@ -15,6 +15,10 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
+import {
+  ARTIFACT_REFERENCE_FILE,
+  sanitizeAgentReferenceMarkdown,
+} from './artifact-reference.js';
 
 export const ARTIFACT_PAGE_FILE = 'index.html';
 const THUMB_FILENAME = 'thumb.jpg';
@@ -56,6 +60,8 @@ export interface ArtifactVersionRecord {
   title?: string;
   /** Editable React TSX/JSX source filename retained alongside compiled `index.html`. */
   tsxSource?: string;
+  /** True when this version contains an explicitly authored `agent.md` reference brief. */
+  hasReference?: boolean;
 }
 
 export interface ArtifactMeta {
@@ -109,6 +115,8 @@ export interface PublishArtifactInput {
   edits?: ArtifactFileEdit[];
   capabilities?: ArtifactCapabilities | null;
   theme?: 'dark' | 'light';
+  /** Optional Markdown reference brief for AI agents (`agent.md`), scrubbed of secrets & host paths. */
+  reference?: string | null;
 }
 
 export interface PublishArtifactResult {
@@ -782,6 +790,7 @@ export class ArtifactStore {
       input.tsx !== undefined ||
       input.pageFromPath !== undefined ||
       input.dirPath !== undefined ||
+      input.reference !== undefined ||
       (input.files && Object.keys(input.files).length > 0) ||
       (input.edits && input.edits.length > 0) ||
       input.capabilities !== undefined;
@@ -892,6 +901,23 @@ export class ArtifactStore {
 
     const shas: Record<string, string> = {};
     let hadIfMatch = false;
+
+    // Write or clear the Dual-Surface `agent.md` reference brief if explicitly specified
+    if (input.reference !== undefined) {
+      if (input.reference === null || !input.reference.trim()) {
+        nextFiles.delete(ARTIFACT_REFERENCE_FILE);
+      } else {
+        const sanitizedRef = sanitizeAgentReferenceMarkdown(input.reference);
+        if (sanitizedRef) {
+          nextFiles.set(ARTIFACT_REFERENCE_FILE, {
+            kind: 'buf',
+            data: Buffer.from(`${sanitizedRef}\n`, 'utf8'),
+          });
+        } else {
+          nextFiles.delete(ARTIFACT_REFERENCE_FILE);
+        }
+      }
+    }
 
     // Apply `files` updates/deletions
     if (input.files) {
@@ -1137,6 +1163,7 @@ export class ArtifactStore {
       ...(nextCapabilities ? { capabilities: nextCapabilities } : {}),
       title: derivedTitle,
       ...(activeTsxSource && nextFiles.has(activeTsxSource) ? { tsxSource: activeTsxSource } : {}),
+      ...(nextFiles.has(ARTIFACT_REFERENCE_FILE) ? { hasReference: true } : {}),
     };
 
     const nextMeta: ArtifactMeta = {
@@ -1223,9 +1250,22 @@ export class ArtifactStore {
     const ver = this.getVersion(meta, versionNum);
     if (!ver) throw new ArtifactStoreError('not_found', 'Version not found.');
 
+    const restFiles = ver.files.filter(
+      (f) => f !== ver.tsxSource && f !== ARTIFACT_REFERENCE_FILE,
+    );
+    const hasRefFile = ver.files.includes(ARTIFACT_REFERENCE_FILE);
     const orderedAux = ver.tsxSource && ver.files.includes(ver.tsxSource)
-      ? [ver.tsxSource, ARTIFACT_PAGE_FILE, ...ver.files.filter((f) => f !== ver.tsxSource)]
-      : [ARTIFACT_PAGE_FILE, ...ver.files];
+      ? [
+          ver.tsxSource,
+          ARTIFACT_PAGE_FILE,
+          ...(hasRefFile ? [ARTIFACT_REFERENCE_FILE] : []),
+          ...restFiles,
+        ]
+      : [
+          ARTIFACT_PAGE_FILE,
+          ...(hasRefFile ? [ARTIFACT_REFERENCE_FILE] : []),
+          ...restFiles,
+        ];
     return orderedAux.map((rel) => {
       const read = this.readVersionFile(id, ver.n, rel);
       if (!read.ok) return { path: rel, size: 0, isText: false };

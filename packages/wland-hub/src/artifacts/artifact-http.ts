@@ -6,6 +6,14 @@ import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from '.
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
 import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
+import {
+  ARTIFACT_CONTENT_SIGNAL,
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  injectAgentReferenceMetadataIntoHtml,
+  type ResolvedAgentReference,
+} from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
 import {
   ARTIFACT_PAGE_FILE,
@@ -39,6 +47,7 @@ export interface ArtifactHttpHandlerDeps {
   getTheme: () => 'dark' | 'light';
   getAllowedFrameAncestors?: () => readonly string[];
   getPreviewOrigin: () => string | null;
+  getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
   runSample?: (req: ArtifactSampleRequest) => Promise<ArtifactSampleResult>;
   onArtifactPublished?: (artifactId: string, version: number) => void;
 }
@@ -73,8 +82,9 @@ function lookupStaticMime(filePath: string): string {
     case '.obj':
     case '.mtl':
     case '.txt':
-    case '.md':
       return 'text/plain; charset=utf-8';
+    case '.md':
+      return 'text/markdown; charset=utf-8';
     case '.csv':
       return 'text/csv; charset=utf-8';
     case '.xml':
@@ -333,6 +343,31 @@ export class ArtifactHttpController {
     else pipeline(createReadStream(resolved.absPath), res, () => {});
   }
 
+  private sendAgentReferenceResponse(
+    method: string,
+    res: ServerResponse,
+    ref: { id: string; version?: number },
+    resolved: ResolvedAgentReference,
+  ): void {
+    const buf = Buffer.from(resolved.markdown, 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Content-Length': String(buf.byteLength),
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+      'Access-Control-Allow-Origin': '*',
+      'Vary': 'Accept, Sec-Fetch-Mode',
+      'X-Markdown-Tokens': String(resolved.tokens),
+      'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
+      'X-Hi0-Agent-Reference': resolved.explicit ? 'authored' : 'synthesized',
+      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'ETag': `"${ref.id}-v${resolved.version}-md"`,
+    });
+    if (method === 'HEAD') res.end();
+    else res.end(buf);
+  }
+
   private handleArtifactFile(
     req: IncomingMessage,
     res: ServerResponse,
@@ -343,6 +378,23 @@ export class ArtifactHttpController {
     const method = (req.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
+      return;
+    }
+
+    const lowerRel = relPath.toLowerCase();
+    // Dual-Surface B-side endpoints: explicit `/agent.md` or `/reference.md`, OR `Accept: text/markdown` on entry HTML
+    if (
+      this.deps.getAgentReference &&
+      (lowerRel === ARTIFACT_REFERENCE_FILE ||
+        lowerRel === ARTIFACT_REFERENCE_ALIAS ||
+        (relPath === ARTIFACT_PAGE_FILE && acceptsMarkdown(req.headers.accept)))
+    ) {
+      const resolvedRef = this.deps.getAgentReference(ref.id, ref.version);
+      if (!resolvedRef) {
+        sendJsonResponse(res, 404, { ok: false, error: 'Artifact not found' });
+        return;
+      }
+      this.sendAgentReferenceResponse(method, res, ref, resolvedRef);
       return;
     }
 
@@ -360,13 +412,24 @@ export class ArtifactHttpController {
 
     const isHtml =
       relPath === ARTIFACT_PAGE_FILE ||
-      relPath.toLowerCase().endsWith('.html') ||
-      relPath.toLowerCase().endsWith('.htm');
+      lowerRel.endsWith('.html') ||
+      lowerRel.endsWith('.htm');
 
     let payloadBuf = read.data;
     let contentType = lookupStaticMime(relPath);
 
     if (isHtml) {
+      let htmlOut = read.data.toString('utf8');
+      // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
+      if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
+        const resolvedRef = this.deps.getAgentReference(ref.id, read.version.n);
+        if (resolvedRef) {
+          htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
+            referenceMd: resolvedRef.markdown,
+            referenceHref: `./${ARTIFACT_REFERENCE_FILE}`,
+          });
+        }
+      }
       // Inject runtime + PageToken ONLY on document navigations (never cross-origin fetches!)
       const fetchMode = String(req.headers['sec-fetch-mode'] ?? '').toLowerCase();
       const isNavigate = !fetchMode || fetchMode === 'navigate';
@@ -375,7 +438,7 @@ export class ArtifactHttpController {
         const effectiveTheme: 'dark' | 'light' =
           qTheme === 'light' || qTheme === 'dark' ? qTheme : this.deps.getTheme();
         const apiBase = `/a/${ref.version ? `${ref.id}@${ref.version}` : ref.id}/_api`;
-        const injected = injectArtifactRuntime(read.data.toString('utf8'), {
+        htmlOut = injectArtifactRuntime(htmlOut, {
           artifactId: ref.id,
           version: read.version.n,
           apiBase,
@@ -383,8 +446,8 @@ export class ArtifactHttpController {
           capabilities: read.version.capabilities ?? {},
           theme: effectiveTheme,
         });
-        payloadBuf = Buffer.from(injected, 'utf8');
       }
+      payloadBuf = Buffer.from(htmlOut, 'utf8');
       contentType = 'text/html; charset=utf-8';
     } else if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
       const compiled = transformArtifactScript(relPath, read.data.toString('utf8'));
@@ -403,7 +466,7 @@ export class ArtifactHttpController {
       'Referrer-Policy': 'no-referrer',
       'Cross-Origin-Resource-Policy': 'cross-origin',
       'Access-Control-Allow-Origin': '*',
-      'Vary': 'Sec-Fetch-Mode',
+      'Vary': 'Accept, Sec-Fetch-Mode',
       'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
       'ETag': `"${ref.id}-v${read.version.n}"`,
     };

@@ -1,4 +1,5 @@
 import {
+  Bot,
   Check,
   Code2,
   Crosshair,
@@ -25,7 +26,9 @@ import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, Select, ToggleButton } from '../ui';
 import {
+  fetchArtifactReference,
   getArtifactExportUrl,
+  getArtifactReferenceDownloadUrl,
   getArtifactStandaloneUrl,
   type ArtifactVersionSummary,
   type ArtifactViewportPreset,
@@ -83,9 +86,39 @@ export function ArtifactToolbarExtras({
   const [menuOpen, setMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600);
+  const { copied: agentRefCopied, copy: copyAgentRef } = useCopyFeedback(1800);
+  const cachedAgentRef = useRef<{ key: string; markdown: string } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const refCacheKey = `${artifactId}@${activeVersion}`;
+
+  // Quietly prefetch agent.md so clicking "Copy for Agent" copies synchronously inside the user gesture
+  useEffect(() => {
+    let cancelled = false;
+    void fetchArtifactReference(artifactId, selectedVersion).then((res) => {
+      if (!cancelled && res.ok && res.markdown) {
+        cachedAgentRef.current = { key: refCacheKey, markdown: res.markdown };
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [artifactId, refCacheKey, selectedVersion]);
+
+  const handleCopyForAgent = () => {
+    const cached = cachedAgentRef.current;
+    if (cached && cached.key === refCacheKey) {
+      void copyAgentRef(cached.markdown);
+      return;
+    }
+    void fetchArtifactReference(artifactId, selectedVersion).then((res) => {
+      if (res.ok && res.markdown) {
+        cachedAgentRef.current = { key: refCacheKey, markdown: res.markdown };
+        void copyAgentRef(res.markdown);
+      }
+    });
+  };
 
   useEscapeLayer(
     menuOpen || versionMenuOpen,
@@ -204,6 +237,30 @@ export function ArtifactToolbarExtras({
           ) : null}
         </div>
       ) : null}
+
+      <ChromeButton
+        className="hi0-art-icon-btn"
+        data-action="artifact-copy-agent-ref"
+        data-active={agentRefCopied ? 'true' : 'false'}
+        title={t('artifact.copyForAgentTitle')}
+        aria-label={
+          compact
+            ? agentRefCopied
+              ? t('artifact.copiedForAgent')
+              : t('artifact.copyForAgent')
+            : undefined
+        }
+        onClick={handleCopyForAgent}
+      >
+        {agentRefCopied ? (
+          <Check size={13} aria-hidden="true" />
+        ) : (
+          <Bot size={13} aria-hidden="true" />
+        )}
+        {!compact ? (
+          <span>{agentRefCopied ? t('artifact.copiedForAgent') : t('artifact.copyForAgent')}</span>
+        ) : null}
+      </ChromeButton>
 
       {!hideAnnotate ? (
         <ToggleButton
@@ -404,6 +461,17 @@ export function ArtifactToolbarExtras({
 
             <div className="hi0-art-menu-section">
               <div className="hi0-art-menu-label">{t('artifact.menu.export')}</div>
+              <a
+                role="menuitem"
+                className="hi0-art-menu-item"
+                data-action="artifact-export-agent-md"
+                href={getArtifactReferenceDownloadUrl(artifactId, selectedVersion)}
+                download
+                onClick={() => setMenuOpen(false)}
+              >
+                <Bot size={14} aria-hidden="true" />
+                <span>{t('artifact.exportAgentMd')}</span>
+              </a>
               <a
                 role="menuitem"
                 className="hi0-art-menu-item"

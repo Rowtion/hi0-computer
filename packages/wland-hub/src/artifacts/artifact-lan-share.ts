@@ -19,6 +19,13 @@ import {
   HI0_ARTIFACT_LIBS_PREFIX,
   readArtifactLib,
 } from './artifact-libs.js';
+import {
+  ARTIFACT_CONTENT_SIGNAL,
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  type ResolvedAgentReference,
+} from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
 import { ARTIFACT_PAGE_FILE, type ArtifactStore } from './artifact-store.js';
 
@@ -310,8 +317,9 @@ function lookupMime(pathStr: string): string {
     case '.obj':
     case '.mtl':
     case '.txt':
-    case '.md':
       return 'text/plain; charset=utf-8';
+    case '.md':
+      return 'text/markdown; charset=utf-8';
     case '.glb':
       return 'model/gltf-binary';
     case '.gltf':
@@ -368,6 +376,7 @@ function buildLanViewerShellHtml(title: string, frameSrc: string, token: string)
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${safeTitle} · Hi0 LAN Share</title>
+<link rel="alternate" type="text/markdown" href="./${ARTIFACT_REFERENCE_FILE}" title="Agent Reference (Markdown)">
 <style>
 *{box-sizing:border-box}html,body{margin:0;height:100%;font:13.5px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",system-ui,sans-serif;background:#0e1218;color:#f2f5fa;overflow:hidden}
 .shell{display:grid;grid-template-rows:44px 1fr;height:100%}
@@ -392,6 +401,7 @@ textarea{min-height:66px;resize:vertical}
   <header>
     <h1>${safeTitle}</h1>
     <span class="badge">LAN Preview</span>
+    <button id="copyAgentRef" type="button">Copy for Agent</button>
     <button id="toggleCmt" type="button">Comments</button>
   </header>
   <div class="body">
@@ -411,6 +421,8 @@ textarea{min-height:66px;resize:vertical}
 const TOKEN=${JSON.stringify(token)};
 const drawer=document.getElementById("drawer"),list=document.getElementById("cmtList"),nameEl=document.getElementById("guestName"),textEl=document.getElementById("guestText");
 try{nameEl.value=localStorage.getItem("hi0.lan.guest")||"";}catch(_){}
+const copyBtn=document.getElementById("copyAgentRef");
+if(copyBtn){copyBtn.onclick=async()=>{try{const r=await fetch("/"+TOKEN+"/${ARTIFACT_REFERENCE_FILE}");if(!r.ok)return;const md=await r.text();if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(md);}else{const ta=document.createElement("textarea");ta.value=md;document.body.appendChild(ta);ta.select();document.execCommand("copy");ta.remove();}copyBtn.textContent="Copied";setTimeout(()=>{copyBtn.textContent="Copy for Agent";},1800);}catch(_){}};}
 document.getElementById("toggleCmt").onclick=()=>{drawer.classList.toggle("open");if(drawer.classList.contains("open"))load();};
 async function load(){
   const r=await fetch("/"+TOKEN+"/comments");if(!r.ok)return;
@@ -444,6 +456,7 @@ export class ArtifactLanShareManager {
   private readonly store: ArtifactStore;
   private readonly assets: ArtifactAssetManager;
   private readonly comments: ArtifactCommentsManager;
+  private readonly getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
   private readonly activeByArtifact = new Map<string, ActiveLanShare>();
   private readonly activeByToken = new Map<string, ActiveLanShare>();
   private readonly activeByPageKey = new Map<string, ActiveLanShare>();
@@ -454,10 +467,12 @@ export class ArtifactLanShareManager {
     store: ArtifactStore;
     assets: ArtifactAssetManager;
     comments: ArtifactCommentsManager;
+    getAgentReference?: (id: string, version?: number) => ResolvedAgentReference | null;
   }) {
     this.store = deps.store;
     this.assets = deps.assets;
     this.comments = deps.comments;
+    this.getAgentReference = deps.getAgentReference;
   }
 
   private async ensureServerStarted(): Promise<number> {
@@ -575,6 +590,33 @@ export class ArtifactLanShareManager {
         return;
       }
       const rel = slash >= 0 ? rest.slice(slash + 1) || ARTIFACT_PAGE_FILE : ARTIFACT_PAGE_FILE;
+      const lowerRel = rel.toLowerCase();
+      if (
+        this.getAgentReference &&
+        (lowerRel === ARTIFACT_REFERENCE_FILE ||
+          lowerRel === ARTIFACT_REFERENCE_ALIAS ||
+          (rel === ARTIFACT_PAGE_FILE && acceptsMarkdown(req.headers.accept)))
+      ) {
+        const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
+        if (resolvedRef) {
+          const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Length': String(mdBuf.byteLength),
+            'Access-Control-Allow-Origin': '*',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Vary': 'Accept',
+            'X-Markdown-Tokens': String(resolvedRef.tokens),
+            'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
+            'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
+            'Cache-Control': 'no-store',
+          });
+          if (method === 'HEAD') res.end();
+          else res.end(mdBuf);
+          return;
+        }
+      }
       const read = this.store.readVersionFile(share.artifactId, latest.n, rel);
       if (!read.ok) {
         res.writeHead(404);
@@ -635,15 +677,66 @@ export class ArtifactLanShareManager {
     }
 
     if (segs.length === 1) {
+      if (this.getAgentReference && acceptsMarkdown(req.headers.accept)) {
+        const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
+        if (resolvedRef) {
+          const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Length': String(mdBuf.byteLength),
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+            'Vary': 'Accept',
+            'X-Markdown-Tokens': String(resolvedRef.tokens),
+            'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
+            'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
+            'Cache-Control': 'no-store',
+          });
+          if (method === 'HEAD') res.end();
+          else res.end(mdBuf);
+          return;
+        }
+      }
       const html = buildLanViewerShellHtml(meta.title, `/p/${share.pageKey}/`, share.token);
       const buf = Buffer.from(html, 'utf8');
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Length': String(buf.byteLength),
+        'Vary': 'Accept',
         'Cache-Control': 'no-store',
         'Referrer-Policy': 'no-referrer',
       });
-      res.end(buf);
+      if (method === 'HEAD') res.end();
+      else res.end(buf);
+      return;
+    }
+
+    if (
+      segs.length === 2 &&
+      (segs[1] === ARTIFACT_REFERENCE_FILE || segs[1] === ARTIFACT_REFERENCE_ALIAS) &&
+      (method === 'GET' || method === 'HEAD') &&
+      this.getAgentReference
+    ) {
+      const resolvedRef = this.getAgentReference(share.artifactId, latest.n);
+      if (!resolvedRef) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const mdBuf = Buffer.from(resolvedRef.markdown, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Length': String(mdBuf.byteLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Vary': 'Accept',
+        'X-Markdown-Tokens': String(resolvedRef.tokens),
+        'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
+        'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
+        'Cache-Control': 'no-store',
+      });
+      if (method === 'HEAD') res.end();
+      else res.end(mdBuf);
       return;
     }
 

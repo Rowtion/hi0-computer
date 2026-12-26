@@ -15,6 +15,12 @@ import { exportArtifactAsStandaloneHtml, exportArtifactAsZip } from './artifact-
 import { ArtifactHttpController, type ArtifactSampleRequest, type ArtifactSampleResult } from './artifact-http.js';
 import { ArtifactLanShareManager } from './artifact-lan-share.js';
 import {
+  ARTIFACT_REFERENCE_FILE,
+  formatAgentReferenceDocument,
+  type ResolvedAgentReference,
+} from './artifact-reference.js';
+import {
+  ARTIFACT_PAGE_FILE,
   ArtifactStore,
   type ArtifactMeta,
   type PublishArtifactInput,
@@ -102,6 +108,7 @@ export class ArtifactService {
       store: this.store,
       assets: this.assets,
       comments: this.comments,
+      getAgentReference: (id, ver) => this.getAgentReference(id, ver),
     });
     this.http = new ArtifactHttpController({
       store: this.store,
@@ -111,6 +118,7 @@ export class ArtifactService {
       getTheme: options.getTheme,
       getAllowedFrameAncestors: options.getAllowedFrameAncestors,
       getPreviewOrigin: options.getPreviewOrigin,
+      getAgentReference: (id, ver) => this.getAgentReference(id, ver),
       runSample: options.runSample,
     });
   }
@@ -223,6 +231,28 @@ export class ArtifactService {
 
     this.pendingThumbnails.set(inflightKey, task);
     return task;
+  }
+
+  getAgentReference(id: string, versionNum?: number): ResolvedAgentReference | null {
+    const meta = this.store.get(id);
+    if (!meta) return null;
+    const ver = this.store.getVersion(meta, versionNum);
+    if (!ver) return null;
+    const pageRead = this.store.readVersionFile(id, ver.n, ARTIFACT_PAGE_FILE);
+    if (!pageRead.ok) return null;
+    const refRead = this.store.readVersionFile(id, ver.n, ARTIFACT_REFERENCE_FILE);
+    return formatAgentReferenceDocument({
+      artifact: meta,
+      version: ver,
+      rawReference: refRead.ok ? refRead.data.toString('utf8') : null,
+      html: pageRead.data.toString('utf8'),
+      dbSnapshot: this.db.dumpSnapshot(id),
+    });
+  }
+
+  getReferenceUrl(id: string, version?: number): string | null {
+    const preview = this.getPreviewUrl(id, version);
+    return preview ? `${preview}${ARTIFACT_REFERENCE_FILE}` : null;
   }
 
   exportZip(id: string, versionNum?: number): { filename: string; buffer: Buffer } {

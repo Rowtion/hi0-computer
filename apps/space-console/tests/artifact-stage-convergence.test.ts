@@ -93,4 +93,18 @@ test('Plan B Architecture: Artifacts open in Human-First ArtifactWorkbenchOverla
   assert.doesNotMatch(gallerySrc, /ArtifactGallerySection/);
   assert.match(gallerySrc, /useArtifactsList/);
   assert.match(activitySrc, /activeArtifactsCount/);
+
+  // 6. Dual-Surface Artifacts: Copy for Agent button + agent.md export + i18n parity
+  const zhArts = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/zh-Hans/artifacts.json'), 'utf8'),
+  ) as Record<string, string>;
+  const enArts = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/artifacts.json'), 'utf8'),
+  ) as Record<string, string>;
+  assert.match(toolbarSrc, /data-action="artifact-copy-agent-ref"/);
+  assert.match(toolbarSrc, /data-action="artifact-export-agent-md"/);
+  assert.match(toolbarSrc, /fetchArtifactReference/);
+  assert.match(toolbarSrc, /getArtifactReferenceDownloadUrl/);
+  assert.ok(zhArts['artifact.copyForAgent'] && enArts['artifact.copyForAgent']);
+  assert.ok(zhArts['artifact.exportAgentMd'] && enArts['artifact.exportAgentMd']);
 });

@@ -34,6 +34,11 @@ export const ARTIFACT_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] =
         pinned: { type: 'boolean' },
         html: { type: 'string', description: 'Complete HTML5 document for index.html.' },
         tsx: { type: 'string', description: 'Standalone React .tsx/.jsx default-exported component (auto-compiled & wrapped offline with React 18 + Tailwind v3.4 + Lucide, while retaining App.tsx for clean edits & diffs).' },
+        reference: {
+          type: 'string',
+          description:
+            'Optional Markdown reference brief for AI agents (stored as agent.md): TL;DR, structured core data/tables, verified source URLs, methodology & remix notes. Automatically served via Accept: text/markdown & /agent.md and embedded in exports (synthesized automatically if omitted).',
+        },
         filePath: { type: 'string', description: 'Optional workspace/linked file path (.html or .tsx/.jsx) to publish as index.html.' },
         dirPath: { type: 'string', description: 'Optional workspace/linked directory path containing a built multi-file web/3D/WebGPU app (root index.html + JS/ESM/WGSL/GLB/WASM/audio/textures, up to 512 files).' },
         files: {
@@ -74,6 +79,7 @@ export const ARTIFACT_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] =
         version: { type: 'number', description: 'Optional specific version number.' },
         path: { type: 'string', description: 'Optional specific relative file path to read (defaults to index.html when `includeSource: true`).' },
         includeSource: { type: 'boolean', description: 'Include file source text.' },
+        includeReference: { type: 'boolean', description: 'Include the Dual-Surface agent.md Markdown reference brief.' },
         includeComments: { type: 'boolean', description: 'Include owner/agent comment threads.' },
         list: { type: 'boolean', description: 'List artifacts in the current Space.' },
         query: { type: 'string', description: 'Search filter when listing.' },
@@ -244,6 +250,7 @@ export async function executeArtifactMcpTool(
         pinned: typeof rawArgs.pinned === 'boolean' ? rawArgs.pinned : undefined,
         html: typeof rawArgs.html === 'string' ? rawArgs.html : undefined,
         tsx: typeof rawArgs.tsx === 'string' ? rawArgs.tsx : undefined,
+        reference: typeof rawArgs.reference === 'string' ? rawArgs.reference : undefined,
         pageFromPath: typeof rawArgs.filePath === 'string' ? rawArgs.filePath : undefined,
         dirPath: typeof rawArgs.dirPath === 'string' ? rawArgs.dirPath : undefined,
         files:
@@ -266,6 +273,8 @@ export async function executeArtifactMcpTool(
           title: result.artifact.title,
           version: result.version.n,
           url: result.previewUrl,
+          referenceUrl: service.getReferenceUrl(result.artifact.id),
+          hasReference: Boolean(result.version.hasReference),
           files: ['index.html', ...result.version.files],
           capabilities: Object.keys(result.version.capabilities ?? {}),
           openOnStage: result.openedOnStage,
@@ -310,6 +319,7 @@ export async function executeArtifactMcpTool(
     );
     if (!ver) return { ok: false, error: 'Artifact version not found.' };
 
+    const resolvedRef = service.getAgentReference(id, ver.n);
     const out: Record<string, unknown> = {
       id: meta.id,
       title: meta.title,
@@ -317,16 +327,31 @@ export async function executeArtifactMcpTool(
       version: ver.n,
       versions: meta.versions,
       url: service.getPreviewUrl(id, ver.n),
+      referenceUrl: service.getReferenceUrl(id, ver.n),
+      hasReference: Boolean(ver.hasReference),
+      ...(resolvedRef ? { referenceTokens: resolvedRef.tokens } : {}),
       capabilities: ver.capabilities ?? {},
       dbStats: service.db.stats(id),
       assetsCount: service.assets.list(id).usage.files,
     };
 
+    if (rawArgs.includeReference && resolvedRef) {
+      out.reference = {
+        markdown: resolvedRef.markdown,
+        explicit: resolvedRef.explicit,
+        tokens: resolvedRef.tokens,
+      };
+    }
+
     if (rawArgs.includeSource || typeof rawArgs.path === 'string') {
       const targetPath = typeof rawArgs.path === 'string' ? rawArgs.path : 'index.html';
-      const read = service.store.readVersionFile(id, ver.n, targetPath);
-      if (!read.ok) return { ok: false, error: read.error };
-      out.file = { path: targetPath, content: read.data.toString('utf8') };
+      if (targetPath.toLowerCase() === 'agent.md' && resolvedRef) {
+        out.file = { path: 'agent.md', content: resolvedRef.markdown };
+      } else {
+        const read = service.store.readVersionFile(id, ver.n, targetPath);
+        if (!read.ok) return { ok: false, error: read.error };
+        out.file = { path: targetPath, content: read.data.toString('utf8') };
+      }
     }
     if (rawArgs.includeComments) {
       // Strictly exclude untrusted visitor comments from agent read path!

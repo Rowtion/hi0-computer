@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
+import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
 import { isValidArtifactId } from './artifact-store.js';
 
 export interface ArtifactHubRouteDeps {
@@ -61,7 +62,9 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           ...art,
           latestVersion,
           capabilities: Object.keys(latest?.capabilities ?? {}),
+          hasReference: Boolean(latest?.hasReference),
           previewUrl: service.getPreviewUrl(art.id),
+          referenceUrl: service.getReferenceUrl(art.id),
           hasThumbnail,
           thumbUrl,
           dbDocs: dbStats.docs,
@@ -91,6 +94,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           description: typeof body.description === 'string' ? body.description : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
           tsx: typeof body.tsx === 'string' ? body.tsx : undefined,
+          reference: typeof body.reference === 'string' ? body.reference : undefined,
           agent: typeof body.agent === 'string' ? body.agent : 'user',
           openOnStage: body.openOnStage !== false,
         });
@@ -126,6 +130,8 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         artifact: meta,
         version: ver,
         previewUrl: service.getPreviewUrl(id, vParam > 0 ? vParam : undefined),
+        referenceUrl: service.getReferenceUrl(id, vParam > 0 ? vParam : undefined),
+        hasReference: Boolean(ver?.hasReference),
         dbStats: service.db.stats(id),
         assets: service.assets.list(id),
         comments: service.comments.list(id, { includeVisitors: true }),
@@ -193,6 +199,45 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         'Cache-Control': 'private, max-age=120',
       });
       res.end(method === 'HEAD' ? undefined : thumb.data);
+      return true;
+    }
+
+    // GET /api/artifacts/<id>/reference?version=N (JSON) or /reference.md (raw text/markdown)
+    if ((action === 'reference' || action === 'reference.md' || action === 'agent.md') && (method === 'GET' || method === 'HEAD')) {
+      const vParam = Number(url.searchParams.get('version') ?? 0);
+      const resolvedRef = service.getAgentReference(id, vParam > 0 ? vParam : undefined);
+      if (!resolvedRef) {
+        sendJson(res, 404, { ok: false, error: 'Artifact reference not found.' });
+        return true;
+      }
+      if (action === 'reference') {
+        sendJson(res, 200, {
+          ok: true,
+          id,
+          version: resolvedRef.version,
+          explicit: resolvedRef.explicit,
+          tokens: resolvedRef.tokens,
+          filename: resolvedRef.filename,
+          markdown: resolvedRef.markdown,
+          referenceUrl: service.getReferenceUrl(id, vParam > 0 ? vParam : undefined),
+        });
+        return true;
+      }
+      const buf = Buffer.from(resolvedRef.markdown, 'utf8');
+      const headers: Record<string, string> = {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Content-Length': String(buf.byteLength),
+        'X-Markdown-Tokens': String(resolvedRef.tokens),
+        'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
+        'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
+        'Cache-Control': 'no-store',
+      };
+      if (url.searchParams.get('download') === '1') {
+        headers['Content-Disposition'] =
+          `attachment; filename*=UTF-8''${encodeURIComponent(resolvedRef.filename)}`;
+      }
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : buf);
       return true;
     }
 

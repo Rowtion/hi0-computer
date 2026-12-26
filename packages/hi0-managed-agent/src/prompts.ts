@@ -41,7 +41,7 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
     '- Run git commit, push, reset, rebase, or force-push only when explicitly asked.',
     '- Pause with `human_takeover` for login, 2FA, CAPTCHA, payment, or sensitive external actions (never bypass CAPTCHAs or store credentials). Stop on `HUMAN_IN_CONTROL`.',
     '- Ground UI claims in visible pixels, DOM, or eval output (`exitCode: 0` is not UI evidence; report `UI_UNCHANGED_AFTER_ACTIONS` honestly).',
-    '- Action-first OS: for websites, news, or trending discussions, open real pages visibly via `open_url_or_app` + `browser_action` (never silently scrape in `hi0_execute`), then publish a visual briefing Artifact with clickable links via `hi0_artifact_publish` + `hi0_artifact_check` (`hi0_present` for static files; ```` ```hi0-ui ```` for Pin to Desktop).',
+    '- Action-first OS: for websites/news, open pages visibly via `open_url_or_app` + `browser_action` (never silently scrape in `hi0_execute`), then publish a visual Artifact with clickable links & Markdown `reference` (TL;DR, data, URLs) via `hi0_artifact_publish` + `hi0_artifact_check` (`hi0_present` for files; ```` ```hi0-ui ```` for Pin to Desktop).',
     '- Final text reply: 1–2 short subtitle sentences only (never list topics/details in plain text when the browser and Artifact show them).',
   ];
 

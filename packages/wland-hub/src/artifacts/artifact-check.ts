@@ -4,6 +4,7 @@ import {
   cleanArtifactRelPath,
   type ArtifactStore,
 } from './artifact-store.js';
+import { ARTIFACT_REFERENCE_ALIAS, ARTIFACT_REFERENCE_FILE } from './artifact-reference.js';
 import {
   COMPAT_ARTIFACT_LIBS_PREFIX,
   HI0_ARTIFACT_LIBS_PREFIX,
@@ -97,7 +98,12 @@ function runStaticArtifactCheck(
   }
 
   // Validate relative files, /__hi0_libs/*, and /_blob/* references
-  const versionFiles = new Set([ARTIFACT_PAGE_FILE, ...ver.files]);
+  const versionFiles = new Set([
+    ARTIFACT_PAGE_FILE,
+    ARTIFACT_REFERENCE_FILE,
+    ARTIFACT_REFERENCE_ALIAS,
+    ...ver.files,
+  ]);
   for (const m of html.matchAll(LOCAL_REF_RE)) {
     const rawRef = (m[1] ?? m[2] ?? '').trim();
     if (!rawRef || rawRef.startsWith('#') || rawRef.startsWith('data:') || rawRef.startsWith('blob:')) {
