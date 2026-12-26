@@ -1360,7 +1360,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     const askRes = await fetch(`${hub.url}${sessionPath}/ask`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ text: '现在做到哪一步了？' }),
+      body: JSON.stringify({ text: '现在做到哪一步了？', includeStageFrame: true }),
     });
     const askLatency = Date.now() - askT0;
     assert.equal(askRes.status, 200);
