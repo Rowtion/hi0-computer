@@ -399,8 +399,9 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
           this.invalidateContainerStateCache();
           return;
         } catch (err) {
-          this.invalidateContainerStateCache();
-          throw err;
+          console.warn(
+            `[hi0-vm] ${this.cliBin} unpause failed for ${this.vmName}, falling back to cold restart: ${extractContainerCliErrorText(err)}`,
+          );
         }
       }
       this.clearPersistedContainerConfigFingerprint();
