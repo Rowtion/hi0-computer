@@ -105,6 +105,69 @@ npx skills add Rowtion/hi0-computer
 | `hi0_screenshot` | Capture desktop, window, or logical region screenshots on demand. |
 | `human_takeover` | Pause and hand control to the human for passwords, logins, 2FA, CAPTCHA, payment, or review. |
 
+## CLI Automation & Hub API
+
+Run headless desktop automation, inspect sessions, tail live SSE logs, upload workspace files, and manage queued or scheduled tasks directly from any terminal or CI pipeline using the `hi0` CLI (`pnpm hi0 ...`).
+
+### Authentication
+
+Operational commands authenticate against the local Hub (`http://127.0.0.1:1108` by default, override with `--url` or `HI0_HUB_URL`) using the Hub session token resolved in order:
+
+1. `--token <token>` CLI flag
+2. `HI0_HUB_SESSION_TOKEN` environment variable
+3. Automatic local `0600` runtime token file written by the Hub at `<baseDataDir>/hub-session.token` (outside guest-writable `/workspace`)
+
+### Operational CLI Reference
+
+All operational subcommands accept `--json` for machine-readable JSON output (or NDJSON event streams for `hi0 logs`) and return standard non-zero exit codes on authentication, network, or task failures.
+
+```bash
+# Run a one-shot headless task, stream until completion, and capture structured JSON
+pnpm hi0 run "Summarize quarterly metrics from report.csv" --wait --json
+
+# Inspect and control managed sessions
+pnpm hi0 sessions list --json
+pnpm hi0 sessions get <sessionId> --json
+pnpm hi0 sessions cancel <sessionId> --json
+
+# Replay or follow live SSE events (with automatic Last-Event-ID / afterSeq resume)
+pnpm hi0 logs <sessionId> --follow
+pnpm hi0 logs <sessionId> --after-seq 12 --follow --json
+
+# Upload a local file into the workspace (POST /api/space/upload)
+pnpm hi0 upload ./report.csv --name report.csv --json
+
+# Manage the prioritized task queue
+pnpm hi0 queue list --json
+pnpm hi0 queue add "Generate weekly summary" --priority HIGH --json
+pnpm hi0 queue pause <taskId>
+pnpm hi0 queue resume <taskId>
+pnpm hi0 queue cancel <taskId>
+
+# Manage one-shot and recurring cron schedules
+pnpm hi0 schedule list --json
+pnpm hi0 schedule add "Check dashboard metrics" --cron "0 9 * * 1-5" --tz UTC --json
+pnpm hi0 schedule pause <scheduleId>
+pnpm hi0 schedule resume <scheduleId>
+pnpm hi0 schedule cancel <scheduleId>
+```
+
+### Hub REST & SSE API (OpenAPI 3.1)
+
+The complete machine-readable OpenAPI 3.1 specification for all `/api/managed/*` endpoints and `POST /api/space/upload` is published at **[`docs/openapi.yaml`](docs/openapi.yaml)**.
+
+| Endpoint | Method | Purpose |
+| :--- | :--- | :--- |
+| `/api/managed/sessions` | `GET`, `POST` | List sessions or create a session with an optional initial prompt/ask. |
+| `/api/managed/sessions/{id}` | `GET`, `PATCH`, `DELETE` | Inspect session detail, update title/budget, or delete a session. |
+| `/api/managed/sessions/{id}/{action}` | `POST` | Submit `prompt`, `steer`, `ask`, `cancel`, or `answer` actions. |
+| `/api/managed/events` | `GET` (SSE) | Stream `ManagedSessionEvent` frames with `sessionId`, `afterSeq`, and `Last-Event-ID` resume. |
+| `/api/managed/queue` | `GET`, `POST` | Inspect queue snapshot or enqueue prioritized tasks. |
+| `/api/managed/queue/{id}/{action}` | `POST` | `pause`, `resume`, or `cancel` a queued task (also `PATCH`/`DELETE /api/managed/queue/{id}`). |
+| `/api/managed/schedules` | `GET`, `POST` | List or create one-shot and recurring cron schedules. |
+| `/api/managed/schedules/{id}/{action}` | `POST` | `pause`, `resume`, or `cancel` a schedule (also `PATCH`/`DELETE /api/managed/schedules/{id}`). |
+| `/api/space/upload` | `POST` | Stream raw `application/octet-stream` bytes into the workspace with `X-Hi0-Filename`. |
+
 ## Architecture
 
 ```text

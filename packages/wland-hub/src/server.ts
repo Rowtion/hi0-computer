@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
 import { dirname, extname, join, normalize, relative, resolve } from 'node:path';
@@ -61,6 +61,7 @@ import {
   listenServerSafely,
   spawnDetachedSafely,
 } from './emitter-lifecycle.js';
+import { HUB_SESSION_TOKEN_FILENAME } from './hi0-cli-ops.js';
 import {
   installHi0Skill,
   removeHi0Skills,
@@ -5241,6 +5242,36 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const addr = httpServer.address();
   actualPort = typeof addr === 'object' && addr ? addr.port : port;
 
+  let runtimeSessionTokenFilePath: string | null = null;
+  if (options.baseDataDir) {
+    const resolvedBaseDataDir = resolve(options.baseDataDir);
+    const candidateTokenPath = join(resolvedBaseDataDir, HUB_SESSION_TOKEN_FILENAME);
+    const workspaceRoot = options.workspaceDir ? resolve(options.workspaceDir) : null;
+    const insideWorkspace = workspaceRoot ? isPathEqualOrInside(candidateTokenPath, workspaceRoot) : false;
+    if (!insideWorkspace) {
+      try {
+        mkdirSync(resolvedBaseDataDir, { recursive: true, mode: 0o700 });
+        let isSymlink = false;
+        try {
+          isSymlink = lstatSync(candidateTokenPath).isSymbolicLink();
+        } catch {
+          // File does not exist yet
+        }
+        if (!isSymlink) {
+          writeFileSync(candidateTokenPath, `${sessionToken}\n`, { encoding: 'utf8', mode: 0o600 });
+          try {
+            chmodSync(candidateTokenPath, 0o600);
+          } catch {
+            // Windows does not enforce POSIX chmod
+          }
+          runtimeSessionTokenFilePath = candidateTokenPath;
+        }
+      } catch (err) {
+        recordDegradedStartup('runtimeSessionTokenFile', err);
+      }
+    }
+  }
+
   const previewInfo = await workspacePreview.start();
 
   if (shadow) {
@@ -5423,6 +5454,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (!closePromise) {
         closePromise = runIsolatedTeardown(
           [
+            {
+              name: 'runtimeSessionTokenFile.cleanup',
+              run: () => {
+                if (!runtimeSessionTokenFilePath) return;
+                try {
+                  const st = lstatSync(runtimeSessionTokenFilePath);
+                  if (!st.isSymbolicLink() && st.isFile()) {
+                    const current = readFileSync(runtimeSessionTokenFilePath, 'utf8').trim();
+                    if (current === sessionToken) {
+                      rmSync(runtimeSessionTokenFilePath, { force: true });
+                    }
+                  }
+                } catch {
+                  // Best-effort cleanup
+                }
+                runtimeSessionTokenFilePath = null;
+              },
+            },
             { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
             { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
             { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
