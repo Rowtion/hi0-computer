@@ -201,6 +201,8 @@ export const DEFAULT_ORB_RAIL: SpiritOrbRailPosition = {
 export const ORB_DIAMETER_PX = 62;
 export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2;
 export const ORB_EDGE_MARGIN_PX = 18;
+/** Extra bottom subtitle clearance (px) so hidden-orb bottom captions sit 16px above `.hi0-voice-overlay-pill` (bottom 18px + height 36px = 54px; 34px base + 36px = 70px). */
+const VOICE_OVERLAY_PILL_CLEARANCE_PX = 36;
 /** Minimum vertical clearance from top of screen so maximized window `— □ ×` controls & browser tabs are NEVER covered. */
 export const ORB_TOP_CLEARANCE_PX = 60;
 export const ORB_CORNER_INSET_PX = 56;
@@ -2853,6 +2855,12 @@ export function SpiritOrbDock({
                     fallbackCaption: effectiveLiveCaption,
                     topBannerVisible,
                     orbAnchor: safePoint.anchor,
+                    extraBottomOffsetPx:
+                      effectiveLiveVoiceActive &&
+                      effectiveSubtitleStyle.placement === 'bottom' &&
+                      safePoint.anchor !== 'bottom-center'
+                        ? VOICE_OVERLAY_PILL_CLEARANCE_PX
+                        : 0,
                     usePortal: useSubtitlePortal,
                   }
             }

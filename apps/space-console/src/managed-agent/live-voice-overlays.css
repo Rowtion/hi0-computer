@@ -647,12 +647,15 @@
 
 /* Floating Live Voice Control Pill while full-screen overlays (Settings / Outputs / QuickLook) hide the Orb */
 .hi0-voice-overlay-pill {
+  --hi0-voice-pill-bottom: 18px;
+  --hi0-voice-pill-height: 36px;
+  --hi0-voice-pill-clearance: 36px;
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  bottom: var(--hi0-voice-pill-bottom);
   transform: translateX(-50%);
   z-index: var(--z-overlay-voice-pill, 4560);
-  height: 36px;
+  height: var(--hi0-voice-pill-height);
   padding: 0 8px 0 12px;
   border-radius: 999px;
   background: var(--hi0-card);
