@@ -443,6 +443,7 @@
 }
 
 .hi0-browser-menu--context {
+  z-index: var(--z-overlay-popover-portal, 6100);
   transform-origin: top left;
 }
 
@@ -2116,7 +2117,7 @@
 }
 
 .hi0-spatial-deliverable__menu {
-  z-index: 4400;
+  z-index: var(--z-overlay-popover-portal, 6100);
   min-width: 196px;
   padding: 5px;
   border-radius: 10px;

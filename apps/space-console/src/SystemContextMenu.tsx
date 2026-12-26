@@ -134,7 +134,6 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
       align={menu.align ?? 'start'}
       sideOffset={6}
       collisionPadding={16}
-      style={{ zIndex: 5400 }}
       onContextMenu={(ev) => ev.preventDefault()}
       onCloseAutoFocus={(ev) => {
         ev.preventDefault();

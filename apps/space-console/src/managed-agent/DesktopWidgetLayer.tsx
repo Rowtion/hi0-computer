@@ -509,7 +509,6 @@ export function DesktopWidgetLayer({
                             align="end"
                             sideOffset={6}
                             collisionPadding={10}
-                            style={{ zIndex: 4300 }}
                           >
                             <DropdownMenu.RadioGroup
                               className="hi0-dwidget__slot-picker-grid"

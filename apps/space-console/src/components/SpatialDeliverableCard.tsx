@@ -737,7 +737,6 @@ export function SpatialDeliverableCard({
       align="end"
       sideOffset={6}
       collisionPadding={10}
-      style={{ zIndex: 4400 }}
       onPointerDown={(ev) => ev.stopPropagation()}
       onCloseAutoFocus={(ev) => {
         ev.preventDefault();
