@@ -130,6 +130,7 @@
   "quickLook.openBrowser": "在浏览器中打开",
   "quickLook.sheetsAria": "工作表列表",
   "quickLook.sheetTruncated": "显示前 {{rows}} 行（共 {{totalRows}} 行）",
+  "quickLook.previewRegionAria": "{{name}} 预览",
   "activity.console.output": "输出",
   "activity.console.params": "参数",
   "activity.console.copy": "复制内容",

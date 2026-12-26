@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
@@ -24,6 +24,7 @@ import {
   ChromeButton,
   Dialog,
   DialogContent,
+  FocusableScrollRegion,
   Input,
   motionTokens,
   OverlayDialog,
@@ -153,6 +154,35 @@ function isDetailSettingsRoute(route: SettingsRouteId): boolean {
     route === 'voice' ||
     route === 'connectors' ||
     route === 'network'
+  );
+}
+
+function SettingsScrollContainer({
+  focusable,
+  label,
+  scrollRef,
+  children,
+}: {
+  focusable: boolean;
+  label: string;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+}) {
+  if (focusable) {
+    return (
+      <FocusableScrollRegion
+        className="hi0-macset__scroll"
+        ref={scrollRef}
+        aria-label={label}
+      >
+        {children}
+      </FocusableScrollRegion>
+    );
+  }
+  return (
+    <div className="hi0-macset__scroll" ref={scrollRef}>
+      {children}
+    </div>
   );
 }
 
@@ -735,7 +765,11 @@ export function SettingsModal({
               </Button>
             </header>
 
-            <div className="hi0-macset__scroll" ref={scrollRef}>
+            <SettingsScrollContainer
+              focusable={currentRoute === 'general/licenses'}
+              label={t('settings.about.openSourceLicenses')}
+              scrollRef={scrollRef}
+            >
               <SurfaceErrorBoundary
                 surfaceName={
                   isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')
@@ -2106,7 +2140,7 @@ export function SettingsModal({
                 ) : null}
                 </div>
               </SurfaceErrorBoundary>
-            </div>
+            </SettingsScrollContainer>
           </div>
         </div>
       </DialogContent>
