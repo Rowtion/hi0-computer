@@ -20,6 +20,17 @@ Notes:
 - Format code with `cargo fmt --all` inside `apps/win-shell` so `cargo fmt --all -- --check` exits with code 0.
 - Do not suppress `clippy` warnings globally; fix reported lints directly.
 
+## Swift (`apps/mac-shell`)
+
+Run the macOS native shell unit tests on macOS before committing Swift changes:
+
+```bash
+swift test --package-path apps/mac-shell
+```
+
+Notes:
+- `apps/mac-shell/Package.swift` defines `MacShellCore` (`Sources/MacShellCore`) and `MacShellCoreTests` (`Tests/MacShellCoreTests`), so place new macOS shell library modules and `XCTestCase` suites under those directories for automatic discovery in CI and release workflows.
+
 ## Container Python Checks (`container/`)
 
 The guest runtime and tests under `container/` target Python 3.13 (matching `debian:trixie-slim` in `container/Containerfile`) and are configured in the root `pyproject.toml`.
