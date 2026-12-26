@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
-import socket
 import sys
 import threading
 import time
@@ -20,7 +19,6 @@ if _PARENT_DIR not in sys.path:
 from hi0_guest.http_lite import (
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
     HOP_BY_HOP_HEADERS,
-    MAX_JSON_BODY_BYTES,
     UNIX_BACKEND_TIMEOUT_SEC,
     UNIX_POOL_IDLE_TTL_SEC,
     UNIX_POOL_MAX_SIZE,
@@ -31,7 +29,6 @@ from hi0_guest.http_lite import (
     ThreadingHTTPServer,
     UnixHTTPConnection,
     UnixHTTPResponse,
-    connect_guest_loopback,
     init_launcher_token,
     start_shutdown_fd_watcher,
 )
@@ -68,29 +65,7 @@ def _ensure_no_new_privs() -> bool:
     return False
 
 
-def _resolve_dev_ports_symbol(name: str):
-    gl_mod = sys.modules.get("guest_launcher")
-    if gl_mod is not None and name in gl_mod.__dict__:
-        return gl_mod.__dict__[name]
-    from hi0_guest import dev_ports
-
-    return getattr(dev_ports, name)
-
-
-def _resolve_connect_guest_loopback():
-    gl_mod = sys.modules.get("guest_launcher")
-    if gl_mod is not None and "_connect_guest_loopback" in gl_mod.__dict__:
-        return gl_mod.__dict__["_connect_guest_loopback"]
-    return connect_guest_loopback
-
-
-class _UnixHTTPConnection(UnixHTTPConnection):
-    """Persistent raw-socket HTTP/1.1 connection over an AF_UNIX socket."""
-
-    def __init__(
-        self, socket_path: str, timeout: float = UNIX_BACKEND_TIMEOUT_SEC
-    ) -> None:
-        super().__init__(socket_path, timeout=timeout)
+_UnixHTTPConnection = UnixHTTPConnection
 
 
 class _UnixConnectionPool:
@@ -183,109 +158,14 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
     the guiuser (UID 1000) backend.
     """
 
-    def do_CONNECT(self) -> None:
-        """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)."""
-        if not self._authorize_request(is_connect=True):
-            return
-        raw_target = (self.path or "").strip()
-        port_num: int | None = None
-        if raw_target.startswith("/dev/tunnel/"):
-            raw_port = (
-                raw_target[len("/dev/tunnel/") :]
-                .split("/", 1)[0]
-                .split("?", 1)[0]
-                .strip()
-            )
-            if raw_port.isdigit():
-                port_num = int(raw_port)
-        elif ":" in raw_target:
-            host_part, _, port_part = raw_target.rpartition(":")
-            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
-                port_num = int(port_part)
-
-        if port_num is None or not _resolve_dev_ports_symbol("_is_allowed_dev_port")(
-            port_num
-        ):
-            self.close_connection = True
-            self.send_error(403, "Forbidden tunnel target")
-            return
-
-        upstream: socket.socket | None = None
-        try:
-            upstream = _resolve_connect_guest_loopback()(port_num)
-        except OSError as err:
-            self.close_connection = True
-            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
-            return
-
-        client_sock = self.connection
-        try:
-            with contextlib.suppress(OSError):
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                client_sock.settimeout(None)
-                _resolve_dev_ports_symbol("_relay_bidirectional_sockets")(
-                    client_sock, upstream
-                )
-        finally:
-            with contextlib.suppress(OSError):
-                upstream.close()
-            self.close_connection = True
-
     def _proxy_to_backend(self, method: str) -> None:
         if not self._authorize_request():
             return
 
-        if (self.headers.get("Transfer-Encoding") or "").strip():
-            self.close_connection = True
-            self._send_json(
-                501, {"ok": False, "error": "Transfer-Encoding is not supported"}
-            )
+        body_bytes, err, err_status = self._read_bounded_body()
+        if err is not None:
+            self._send_json(err_status, {"ok": False, "error": err})
             return
-
-        raw_len = (self.headers.get("Content-Length") or "").strip()
-        body_bytes: bytes | None = None
-        if raw_len:
-            try:
-                length = int(raw_len)
-            except ValueError:
-                self.close_connection = True
-                self._send_json(
-                    400, {"ok": False, "error": "Invalid Content-Length header"}
-                )
-                return
-            if length < 0:
-                self.close_connection = True
-                self._send_json(
-                    400, {"ok": False, "error": "Invalid Content-Length header"}
-                )
-                return
-            if length > MAX_JSON_BODY_BYTES:
-                self.close_connection = True
-                self._send_json(
-                    413,
-                    {
-                        "ok": False,
-                        "error": f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
-                    },
-                )
-                return
-            if length > 0:
-                try:
-                    body_bytes = self.rfile.read(length)
-                except TimeoutError:
-                    self.close_connection = True
-                    self._send_json(
-                        408, {"ok": False, "error": "Request body read timed out"}
-                    )
-                    return
-                if len(body_bytes) < length:
-                    self.close_connection = True
-                    self._send_json(
-                        400, {"ok": False, "error": "Incomplete request body"}
-                    )
-                    return
-            else:
-                body_bytes = b""
 
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():

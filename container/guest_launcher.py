@@ -27,7 +27,7 @@ from hi0_guest.http_lite import (
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
     DEFAULT_LAUNCHER_TOKEN_FILE,  # noqa: F401
     HTTP_KEEPALIVE_TIMEOUT_SEC,  # noqa: F401
-    MAX_JSON_BODY_BYTES,
+    MAX_JSON_BODY_BYTES,  # noqa: F401
     UNIX_BACKEND_TIMEOUT_SEC,  # noqa: F401
     UNIX_POOL_IDLE_TTL_SEC,  # noqa: F401
     UNIX_POOL_MAX_SIZE,  # noqa: F401
@@ -38,7 +38,7 @@ from hi0_guest.http_lite import (
     reset_launcher_token_cache,  # noqa: F401
 )
 from hi0_guest.http_lite import (
-    connect_guest_loopback as _connect_guest_loopback,
+    connect_guest_loopback as _connect_guest_loopback,  # noqa: F401
 )
 from hi0_guest.http_lite import (
     get_expected_launcher_token as _get_expected_launcher_token,  # noqa: F401
@@ -2383,37 +2383,11 @@ class Handler(LiteHTTPRequestHandler):
     def _read_json_body(
         self, allow_empty: bool = False
     ) -> tuple[dict | None, str | None, int]:
-        if (self.headers.get("Transfer-Encoding") or "").strip():
-            self.close_connection = True
-            return None, "Transfer-Encoding is not supported", 501
-        raw_len = (self.headers.get("Content-Length") or "").strip()
-        if not raw_len:
+        raw, err, err_status = self._read_bounded_body()
+        if err is not None:
+            return None, err, err_status
+        if not raw:
             return {}, None, 200
-        try:
-            length = int(raw_len)
-        except ValueError:
-            self.close_connection = True
-            return None, "Invalid Content-Length header", 400
-        if length < 0:
-            self.close_connection = True
-            return None, "Invalid Content-Length header", 400
-        if length > MAX_JSON_BODY_BYTES:
-            self.close_connection = True
-            return (
-                None,
-                f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
-                413,
-            )
-        if length == 0:
-            return {}, None, 200
-        try:
-            raw = self.rfile.read(length)
-        except TimeoutError:
-            self.close_connection = True
-            return None, "Request body read timed out", 408
-        if len(raw) < length:
-            self.close_connection = True
-            return None, "Incomplete request body", 400
         try:
             body = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -2679,56 +2653,6 @@ class Handler(LiteHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 500, res)
             return
         self._send_json(404, {"ok": False, "error": "Not found"})
-
-    def do_CONNECT(self) -> None:
-        """Loopback-only TCP tunnel (`CONNECT /dev/tunnel/<port>` or `CONNECT 127.0.0.1:<port>`)
-        allowing host wland-hub to proxy any guest dev server (HTTP, WebSocket HMR, DB)
-        over the existing launcherPort without container restarts."""
-        if not self._authorize_request(is_connect=True):
-            return
-        raw_target = (self.path or "").strip()
-        port_num: int | None = None
-        if raw_target.startswith("/dev/tunnel/"):
-            raw_port = (
-                raw_target[len("/dev/tunnel/") :]
-                .split("/", 1)[0]
-                .split("?", 1)[0]
-                .strip()
-            )
-            if raw_port.isdigit():
-                port_num = int(raw_port)
-        elif ":" in raw_target:
-            host_part, _, port_part = raw_target.rpartition(":")
-            if host_part in ("127.0.0.1", "localhost", "[::1]") and port_part.isdigit():
-                port_num = int(port_part)
-
-        if port_num is None or not _load_hi0_guest_symbol("_is_allowed_dev_port")(
-            port_num
-        ):
-            self.close_connection = True
-            self.send_error(403, "Forbidden tunnel target")
-            return
-
-        upstream: socket.socket | None = None
-        try:
-            upstream = _connect_guest_loopback(port_num)
-        except OSError as err:
-            self.close_connection = True
-            self.send_error(502, f"Cannot reach guest port {port_num}: {err}")
-            return
-
-        client_sock = self.connection
-        try:
-            with contextlib.suppress(OSError):
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                client_sock.settimeout(None)
-                _load_hi0_guest_symbol("_relay_bidirectional_sockets")(
-                    client_sock, upstream
-                )
-        finally:
-            with contextlib.suppress(OSError):
-                upstream.close()
-            self.close_connection = True
 
     def do_DELETE(self) -> None:
         if not self._authorize_request():
