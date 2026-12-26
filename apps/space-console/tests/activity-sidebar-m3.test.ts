@@ -1510,7 +1510,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
     await cdp.eval(`document.querySelector('[data-action="open-task-detail"]').click()`);
     const topDeliverablesReady = await waitForCondition(
       () =>
-        cdp!.eval<{ hasDeliverables: boolean; hasTraceToggle: boolean; traceOpen: string | null } | null>(`(() => {
+        cdp!.eval<{ hasDeliverables: boolean; hasTraceToggle: boolean; traceOpen: string | null; traceText: string } | null>(`(() => {
           const card = document.querySelector('.hi0-m3-task-card--expandable[data-expanded="true"]');
           if (!card) return null;
           const deliv = card.querySelector('.hi0-m3-deliverables');
@@ -1520,11 +1520,14 @@ createRoot(document.getElementById('root')).render(<Harness />);
             hasDeliverables: true,
             hasTraceToggle: true,
             traceOpen: toggle.getAttribute('data-open'),
+            traceText: toggle.textContent?.trim() ?? '',
           };
         })()`),
       (v) => Boolean(v?.hasDeliverables && v?.hasTraceToggle && v?.traceOpen === 'false'),
     );
     assert.ok(topDeliverablesReady, 'Completed card with outputs must pin deliverables at top and collapse trace by default');
+    assert.doesNotMatch(topDeliverablesReady.traceText, /\{count\}/, 'Trace toggle label must interpolate step count cleanly');
+    assert.match(topDeliverablesReady.traceText, /2/, 'Trace toggle label must include actual step count');
     await cdp.eval(`document.querySelector('[data-action="toggle-card-trace"]').click()`);
     const detailStreamInfo = await waitForCondition(
       () =>

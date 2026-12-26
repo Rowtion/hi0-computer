@@ -630,7 +630,7 @@
   "activitySidebar.emptyTitle": "暂无活动记录",
   "activitySidebar.taskMenuAria": "任务选项",
   "activitySidebar.askAboutTask": "就任务提问",
-  "activitySidebar.traceToggle": "执行过程 · {count} 步",
+  "activitySidebar.traceToggle": "执行过程 · {{count}} 步",
   "activitySidebar.askTaskPromptPrefix": "关于任务「{{title}}」：",
   "activitySidebar.stepRepeated": "{{time}} · {{count}} 次",
   "activitySidebar.stepEmpty": "已完成任务",
