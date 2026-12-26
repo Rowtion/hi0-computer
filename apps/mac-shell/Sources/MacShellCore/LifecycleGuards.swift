@@ -2,17 +2,19 @@ import Foundation
 
 /// Sliding-window crash loop guard for `WKWebView` content process terminations:
 /// allows up to 3 automatic reloads within 30 seconds before surfacing the startup error page.
-struct WebViewCrashTracker {
-    static let crashWindowSeconds: TimeInterval = 30.0
-    static let maxCrashReloads = 3
+public struct WebViewCrashTracker: Sendable {
+    public static let crashWindowSeconds: TimeInterval = 30.0
+    public static let maxCrashReloads = 3
 
     private var recentCrashes: [TimeInterval] = []
 
-    mutating func reset() {
+    public init() {}
+
+    public mutating func reset() {
         recentCrashes.removeAll()
     }
 
-    mutating func recordAndShouldReload(
+    public mutating func recordAndShouldReload(
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
         recentCrashes.removeAll { max(0, now - $0) > Self.crashWindowSeconds }
@@ -21,7 +23,7 @@ struct WebViewCrashTracker {
     }
 }
 
-enum HubLivenessDecision: Equatable {
+public enum HubLivenessDecision: Equatable, Sendable {
     case healthy(shouldResetRestartAttempts: Bool)
     case probeFailed(consecutiveFailures: Int)
     case hung
@@ -30,11 +32,11 @@ enum HubLivenessDecision: Equatable {
 /// Tracks post-startup `/api/status` liveness probes for a single shell-owned Hub process.
 /// Resets `hubRestartAttempts` only after 60 seconds of sustained healthy probes, and marks
 /// the Hub as hung after 3 consecutive failed probes.
-struct HubLivenessTracker {
-    static let probeIntervalSeconds: TimeInterval = 10.0
-    static let probeTimeoutSeconds: TimeInterval = 2.0
-    static let failureThreshold = 3
-    static let healthyResetDurationSeconds: TimeInterval = 60.0
+public struct HubLivenessTracker: Sendable {
+    public static let probeIntervalSeconds: TimeInterval = 10.0
+    public static let probeTimeoutSeconds: TimeInterval = 2.0
+    public static let failureThreshold = 3
+    public static let healthyResetDurationSeconds: TimeInterval = 60.0
 
     private var healthySince: TimeInterval?
     private var restartAttemptsReset = false
@@ -42,7 +44,7 @@ struct HubLivenessTracker {
     private let failureThreshold: Int
     private let healthyResetDurationSeconds: TimeInterval
 
-    init(
+    public init(
         failureThreshold: Int = HubLivenessTracker.failureThreshold,
         healthyResetDurationSeconds: TimeInterval = HubLivenessTracker.healthyResetDurationSeconds
     ) {
@@ -50,13 +52,13 @@ struct HubLivenessTracker {
         self.healthyResetDurationSeconds = healthyResetDurationSeconds
     }
 
-    mutating func markReady(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    public mutating func markReady(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if healthySince == nil {
             healthySince = now
         }
     }
 
-    mutating func recordProbe(
+    public mutating func recordProbe(
         healthy: Bool,
         now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> HubLivenessDecision {
