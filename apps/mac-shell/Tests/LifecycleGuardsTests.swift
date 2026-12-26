@@ -96,11 +96,59 @@ private func testHubLivenessTrackerUptimeAndHungDetection() {
     )
 }
 
+private func testWebViewRevealGuard() {
+    // Starts hidden until first navigation commits
+    var commitGuard = WebViewRevealGuard()
+    expect(commitGuard.isWebViewHidden, "webView must start hidden on init")
+    expect(!commitGuard.hasCommittedInitialFrame, "initial frame must not be marked committed on init")
+    expect(commitGuard.shouldArmFailsafe, "failsafe should be armed while hidden")
+
+    expect(commitGuard.markNavigationCommitted(), "first didCommit must transition hidden -> visible")
+    expect(!commitGuard.isWebViewHidden, "webView must be visible after didCommit")
+    expect(commitGuard.hasCommittedInitialFrame, "initial frame must be marked committed after didCommit")
+    expect(!commitGuard.shouldArmFailsafe, "failsafe should not arm once visible")
+    expect(!commitGuard.markNavigationCommitted(), "subsequent didCommit must be a no-op")
+    expect(!commitGuard.markNavigationFinished(), "didFinish after didCommit must not re-transition")
+    expect(!commitGuard.markFailsafeTriggered(), "failsafe after reveal must be a no-op")
+
+    // Reveals on didFinish if didCommit did not precede it
+    var finishGuard = WebViewRevealGuard()
+    expect(finishGuard.markNavigationFinished(), "didFinish while hidden must reveal webView")
+    expect(!finishGuard.isWebViewHidden, "webView must be visible after didFinish")
+    expect(finishGuard.hasCommittedInitialFrame, "didFinish must mark initial frame committed")
+    expect(!finishGuard.shouldArmFailsafe, "failsafe should not arm after didFinish")
+
+    // Reveals on failsafe timeout without falsely claiming a frame commit
+    var failsafeGuard = WebViewRevealGuard()
+    expect(failsafeGuard.markFailsafeTriggered(), "failsafe while hidden must reveal webView")
+    expect(!failsafeGuard.isWebViewHidden, "webView must be visible after failsafe")
+    expect(!failsafeGuard.hasCommittedInitialFrame, "failsafe alone must not mark frame committed")
+    expect(!failsafeGuard.shouldArmFailsafe, "failsafe should not re-arm once visible")
+    expect(!failsafeGuard.markNavigationCommitted(), "didCommit after failsafe reveal must not re-transition")
+    expect(failsafeGuard.hasCommittedInitialFrame, "didCommit after failsafe must record frame commit")
+
+    // Re-hides on WebContent renderer termination and re-reveals on recovery commit
+    commitGuard.markRendererTerminated()
+    expect(commitGuard.isWebViewHidden, "renderer termination must re-hide webView")
+    expect(!commitGuard.hasCommittedInitialFrame, "renderer termination must clear committed flag")
+    expect(commitGuard.shouldArmFailsafe, "renderer termination must allow re-arming failsafe")
+    expect(commitGuard.markNavigationCommitted(), "recovery didCommit must reveal webView again")
+    expect(!commitGuard.isWebViewHidden, "webView must be visible after recovery didCommit")
+    expect(commitGuard.hasCommittedInitialFrame, "recovery didCommit must mark frame committed")
+
+    // Re-hides on renderer termination and can also recover via failsafe
+    commitGuard.markRendererTerminated()
+    expect(commitGuard.isWebViewHidden, "second renderer termination must re-hide webView")
+    expect(commitGuard.markFailsafeTriggered(), "failsafe after renderer termination must reveal webView")
+    expect(!commitGuard.isWebViewHidden, "webView must be visible after recovery failsafe")
+}
+
 @main
 enum LifecycleGuardsTests {
     static func main() {
         testWebViewCrashTracker()
         testHubLivenessTrackerUptimeAndHungDetection()
+        testWebViewRevealGuard()
         print("mac-shell LifecycleGuardsTests passed")
     }
 }
