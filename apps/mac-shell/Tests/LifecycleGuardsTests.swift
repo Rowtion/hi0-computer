@@ -96,11 +96,127 @@ private func testHubLivenessTrackerUptimeAndHungDetection() {
     )
 }
 
+private func testHubStopCoordinatorBridgeGenerationGuard() {
+    var coordinator = HubStopCoordinator()
+    expect(coordinator.bridgeGeneration == 0, "initial bridge generation should be 0")
+    expect(coordinator.shouldCleanupBridge(expectedGeneration: nil), "nil expectedGeneration should allow unconditional cleanup")
+    expect(coordinator.shouldCleanupBridge(expectedGeneration: 0), "matching initial generation should allow cleanup")
+    expect(!coordinator.shouldCleanupBridge(expectedGeneration: 1), "mismatched future generation should reject cleanup")
+
+    let gen1 = coordinator.nextBridgeGeneration()
+    expect(gen1 == 1 && coordinator.bridgeGeneration == 1, "first bridge generation should be 1")
+    expect(coordinator.shouldCleanupBridge(expectedGeneration: gen1), "current generation should allow cleanup")
+    expect(!coordinator.shouldCleanupBridge(expectedGeneration: 0), "stale generation 0 should be rejected after advancing to 1")
+
+    let gen2 = coordinator.nextBridgeGeneration()
+    expect(gen2 == 2 && coordinator.bridgeGeneration == 2, "second bridge generation should be 2")
+    expect(!coordinator.shouldCleanupBridge(expectedGeneration: gen1), "stale generation 1 should be rejected after advancing to 2")
+    expect(coordinator.shouldCleanupBridge(expectedGeneration: gen2), "current generation 2 should allow cleanup")
+    expect(coordinator.shouldCleanupBridge(expectedGeneration: nil), "unconditional cleanup should remain allowed")
+}
+
+private func testHubStopCoordinatorChainsRetriesAndDrainsFIFO() {
+    var coordinator = HubStopCoordinator()
+    let gen1 = coordinator.nextBridgeGeneration()
+    expect(!coordinator.isStopInFlight, "no stop should be in flight initially")
+    expect(!coordinator.enqueueCompletionIfStopping({}), "enqueue should return false when no stop is active")
+
+    var events: [String] = []
+    let stopID = coordinator.beginAsyncStop(bridgeGeneration: gen1) {
+        events.append("timeout-stop")
+    }
+    expect(coordinator.isStopInFlight, "stop should be marked in flight")
+    expect(coordinator.inFlightBridgeGeneration == gen1, "in-flight bridge generation should match gen1")
+
+    expect(
+        coordinator.enqueueCompletionIfStopping {
+            events.append("retry-1")
+        },
+        "first retry completion should chain onto in-flight async stop"
+    )
+    expect(
+        coordinator.enqueueCompletionIfStopping(nil),
+        "nil completion should still report stop in flight"
+    )
+    expect(
+        coordinator.enqueueCompletionIfStopping {
+            events.append("retry-2")
+        },
+        "second retry completion should chain onto in-flight async stop"
+    )
+
+    // Mismatched stop ID must not finish the active stop
+    expect(coordinator.finishStop(id: stopID + 1) == nil, "mismatched stop ID should return nil")
+    expect(coordinator.isStopInFlight, "mismatched finishStop must leave active stop intact")
+
+    guard let finished = coordinator.finishStop(id: stopID) else {
+        expect(false, "matching finishStop should succeed")
+        return
+    }
+    expect(finished.bridgeGeneration == gen1, "finished stop should report gen1")
+    expect(!coordinator.isStopInFlight, "coordinator should clear in-flight state after finish")
+    expect(coordinator.inFlightBridgeGeneration == nil, "in-flight bridge generation should be cleared")
+
+    for completion in finished.completions {
+        completion()
+    }
+    expect(events == ["timeout-stop", "retry-1", "retry-2"], "queued completions must drain in FIFO order")
+
+    // Duplicate finish for the same stop ID must be ignored
+    expect(coordinator.finishStop(id: stopID) == nil, "duplicate finishStop should return nil")
+}
+
+private func testHubStopCoordinatorSynchronousTakeover() {
+    var coordinator = HubStopCoordinator()
+    expect(
+        coordinator.takeOverInFlightStopSynchronously() == nil,
+        "synchronous takeover should return nil when no stop is in flight"
+    )
+
+    let gen1 = coordinator.nextBridgeGeneration()
+    var events: [String] = []
+    let stopID = coordinator.beginAsyncStop(bridgeGeneration: gen1, completion: nil)
+    expect(
+        coordinator.enqueueCompletionIfStopping {
+            events.append("queued-retry-1")
+        },
+        "retry-1 should enqueue onto active async stop"
+    )
+    expect(
+        coordinator.enqueueCompletionIfStopping {
+            events.append("queued-retry-2")
+        },
+        "retry-2 should enqueue onto active async stop"
+    )
+
+    guard let takenOver = coordinator.takeOverInFlightStopSynchronously() else {
+        expect(false, "synchronous takeover should return active stop state")
+        return
+    }
+    expect(takenOver.bridgeGeneration == gen1, "synchronous takeover should preserve gen1")
+    expect(!coordinator.isStopInFlight, "synchronous takeover should clear in-flight state")
+    expect(coordinator.inFlightBridgeGeneration == nil, "synchronous takeover should clear in-flight generation")
+
+    for completion in takenOver.completions {
+        completion()
+    }
+    expect(events == ["queued-retry-1", "queued-retry-2"], "synchronous takeover must drain completions in FIFO order")
+
+    // Late async completion callback must become a no-op
+    expect(
+        coordinator.finishStop(id: stopID) == nil,
+        "late finishStop after synchronous takeover must return nil"
+    )
+}
+
 @main
 enum LifecycleGuardsTests {
     static func main() {
         testWebViewCrashTracker()
         testHubLivenessTrackerUptimeAndHungDetection()
+        testHubStopCoordinatorBridgeGenerationGuard()
+        testHubStopCoordinatorChainsRetriesAndDrainsFIFO()
+        testHubStopCoordinatorSynchronousTakeover()
         print("mac-shell LifecycleGuardsTests passed")
     }
 }

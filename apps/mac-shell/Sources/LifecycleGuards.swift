@@ -82,3 +82,97 @@ struct HubLivenessTracker {
         return .probeFailed(consecutiveFailures: consecutiveFailures)
     }
 }
+
+/// Coordinates managed Hub stdout bridge ownership across restarts and serializes
+/// overlapping asynchronous and synchronous Hub stop requests.
+struct HubStopCoordinator {
+    private(set) var bridgeGeneration: UInt64 = 0
+    private var nextStopID: UInt64 = 0
+    private var activeStopID: UInt64?
+    private var activeStopBridgeGeneration: UInt64?
+    private var pendingCompletions: [() -> Void] = []
+
+    var isStopInFlight: Bool {
+        activeStopID != nil
+    }
+
+    var inFlightBridgeGeneration: UInt64? {
+        activeStopBridgeGeneration
+    }
+
+    /// Advances and returns the new stdout bridge generation when installing a new Hub bridge.
+    @discardableResult
+    mutating func nextBridgeGeneration() -> UInt64 {
+        bridgeGeneration &+= 1
+        return bridgeGeneration
+    }
+
+    /// Returns true if a cleanup request is allowed to tear down the currently installed stdout bridge.
+    /// Passing `nil` performs an unconditional cleanup (e.g., before installing a new bridge).
+    func shouldCleanupBridge(expectedGeneration: UInt64?) -> Bool {
+        guard let expectedGeneration else {
+            return true
+        }
+        return expectedGeneration == bridgeGeneration
+    }
+
+    /// Registers a new in-flight asynchronous stop for the given bridge generation,
+    /// stores its optional completion, and returns a unique stop ID.
+    mutating func beginAsyncStop(
+        bridgeGeneration: UInt64,
+        completion: (() -> Void)? = nil
+    ) -> UInt64 {
+        nextStopID &+= 1
+        let stopID = nextStopID
+        activeStopID = stopID
+        activeStopBridgeGeneration = bridgeGeneration
+        if let completion {
+            pendingCompletions.append(completion)
+        }
+        return stopID
+    }
+
+    /// Appends a completion to an in-flight stop. Returns true if a stop is currently active
+    /// and the caller was queued, or false if no stop is in flight.
+    @discardableResult
+    mutating func enqueueCompletionIfStopping(_ completion: (() -> Void)?) -> Bool {
+        guard activeStopID != nil else {
+            return false
+        }
+        if let completion {
+            pendingCompletions.append(completion)
+        }
+        return true
+    }
+
+    /// Completes an in-flight async stop identified by `stopID`.
+    /// Returns the captured bridge generation and drained FIFO completions if `stopID` matched
+    /// the active stop, or `nil` if the stop was already finished or taken over synchronously.
+    mutating func finishStop(
+        id stopID: UInt64
+    ) -> (bridgeGeneration: UInt64, completions: [() -> Void])? {
+        guard activeStopID == stopID, let generation = activeStopBridgeGeneration else {
+            return nil
+        }
+        activeStopID = nil
+        activeStopBridgeGeneration = nil
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
+        return (bridgeGeneration: generation, completions: completions)
+    }
+
+    /// Synchronously takes over any in-flight async stop, clearing the active stop state so the
+    /// background async callback becomes a no-op when it later returns to the main queue.
+    /// Returns the captured bridge generation and drained FIFO completions, or `nil` if no stop
+    /// was in flight.
+    mutating func takeOverInFlightStopSynchronously() -> (bridgeGeneration: UInt64, completions: [() -> Void])? {
+        guard activeStopID != nil, let generation = activeStopBridgeGeneration else {
+            return nil
+        }
+        activeStopID = nil
+        activeStopBridgeGeneration = nil
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
+        return (bridgeGeneration: generation, completions: completions)
+    }
+}

@@ -237,6 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var unifiedToolbar: NSToolbar?
     private var webView: FullBleedWebView!
     private var hubProcess: Process?
+    private var stoppingHubProcess: Process?
+    private var hubStopCoordinator = HubStopCoordinator()
     private var hubStdinPipe: Pipe?
     private var hubStdoutSource: DispatchSourceRead?
     private var hubStdoutCancelGroup: DispatchGroup?
@@ -828,6 +830,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         logger.flush()
     }
 
+    private static func waitAndForceKillHubProcess(
+        _ proc: Process,
+        gracefulTimeout: TimeInterval,
+        onForceKill: (Int32) -> Void
+    ) {
+        let pid = proc.processIdentifier
+        let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+        while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            onForceKill(pid)
+            kill(pid, SIGKILL)
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
+    }
+
     private func stopManagedHubProcess(
         reason: String,
         synchronous: Bool = false,
@@ -849,50 +871,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         shellOwnsHub = false
         proc?.terminationHandler = nil
 
-        guard owned, let proc, proc.isRunning else {
-            cleanupHubStdoutBridge()
+        let hasRunningManagedProcess = owned && (proc?.isRunning == true)
+
+        if !hasRunningManagedProcess {
+            if hubStopCoordinator.isStopInFlight {
+                if synchronous {
+                    let inFlightProc = stoppingHubProcess
+                    stoppingHubProcess = nil
+                    let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously()
+                    if let inFlightProc, inFlightProc.isRunning {
+                        logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
+                        AppDelegate.waitAndForceKillHubProcess(
+                            inFlightProc,
+                            gracefulTimeout: gracefulTimeout
+                        ) { pid in
+                            self.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
+                        }
+                    }
+                    if let takenOver {
+                        cleanupHubStdoutBridge(expectedGeneration: takenOver.bridgeGeneration)
+                        for queuedCompletion in takenOver.completions {
+                            queuedCompletion()
+                        }
+                    }
+                    completion?()
+                    return
+                }
+                hubStopCoordinator.enqueueCompletionIfStopping(completion)
+                return
+            }
+            cleanupHubStdoutBridge(expectedGeneration: hubStopCoordinator.bridgeGeneration)
             completion?()
             return
         }
 
+        guard let proc else {
+            cleanupHubStdoutBridge(expectedGeneration: hubStopCoordinator.bridgeGeneration)
+            completion?()
+            return
+        }
+
+        let bridgeGeneration = hubStopCoordinator.bridgeGeneration
         let pid = proc.processIdentifier
         logShell("stopping managed hi0-hub pid=\(pid) (\(reason))")
         proc.terminate()
 
         if synchronous {
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
+            var queuedCompletions: [() -> Void] = []
+            if hubStopCoordinator.isStopInFlight {
+                let inFlightProc = stoppingHubProcess
+                stoppingHubProcess = nil
+                if let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously() {
+                    queuedCompletions = takenOver.completions
+                }
+                if let inFlightProc, inFlightProc !== proc, inFlightProc.isRunning {
+                    logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
+                    AppDelegate.waitAndForceKillHubProcess(
+                        inFlightProc,
+                        gracefulTimeout: gracefulTimeout
+                    ) { inFlightPid in
+                        self.logShell("force-killing hi0-hub pid=\(inFlightPid) (\(reason))")
+                    }
                 }
             }
-            cleanupHubStdoutBridge()
+            AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
+                self.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
+            }
+            cleanupHubStdoutBridge(expectedGeneration: bridgeGeneration)
+            for queuedCompletion in queuedCompletions {
+                queuedCompletion()
+            }
             completion?()
             return
         }
 
+        let stopID = hubStopCoordinator.beginAsyncStop(
+            bridgeGeneration: bridgeGeneration,
+            completion: completion
+        )
+        stoppingHubProcess = proc
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                self?.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
+            AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
+                self?.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
             }
             DispatchQueue.main.async {
-                self?.cleanupHubStdoutBridge()
-                completion?()
+                guard let self else { return }
+                guard let finished = self.hubStopCoordinator.finishStop(id: stopID) else {
+                    return
+                }
+                if self.stoppingHubProcess === proc {
+                    self.stoppingHubProcess = nil
+                }
+                self.cleanupHubStdoutBridge(expectedGeneration: finished.bridgeGeneration)
+                for queuedCompletion in finished.completions {
+                    queuedCompletion()
+                }
             }
         }
     }
@@ -1006,6 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isTerminating else { return }
                 self.readinessPollGeneration &+= 1
+                let retryGeneration = self.readinessPollGeneration
                 self.cancelPendingHideUnload()
                 self.cancelPendingWebViewRetry(resetAttempts: true)
                 self.stopHubLivenessMonitor()
@@ -1021,7 +1096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     return
                 }
                 self.stopManagedHubProcess(reason: "user retry") { [weak self] in
-                    guard let self, !self.isTerminating else { return }
+                    guard let self, !self.isTerminating, self.readinessPollGeneration == retryGeneration else { return }
                     if !self.isLocalPortAvailable(self.hubPort),
                        let freePort = self.pickNonReservedFreeLocalPort() {
                         self.logShell("port \(self.hubPort) occupied during retry; switching to \(freePort)")
@@ -1726,7 +1801,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
-    private func cleanupHubStdoutBridge() {
+    private func cleanupHubStdoutBridge(expectedGeneration: UInt64? = nil) {
+        guard hubStopCoordinator.shouldCleanupBridge(expectedGeneration: expectedGeneration) else {
+            return
+        }
         let sourceToCancel = hubStdoutSource
         let groupToWait = hubStdoutCancelGroup
         hubStdoutSource = nil
@@ -3036,6 +3114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hubStdinPipe = stdinPipe
 
         cleanupHubStdoutBridge()
+        let bridgeGeneration = hubStopCoordinator.nextBridgeGeneration()
         let logDir = resolveHi0LogDir()
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
@@ -3155,7 +3234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return true
         } catch {
             try? stdoutPipe.fileHandleForReading.close()
-            cleanupHubStdoutBridge()
+            cleanupHubStdoutBridge(expectedGeneration: bridgeGeneration)
             logShell("failed to start hi0-hub: \(error.localizedDescription)")
             showStartupErrorPage(
                 title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
