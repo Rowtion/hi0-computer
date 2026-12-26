@@ -18,7 +18,7 @@ if CONTAINER_DIR not in sys.path:
     sys.path.insert(0, CONTAINER_DIR)
 
 import guest_launcher
-from hi0_guest import audio_streamer, session_supervisor
+from hi0_guest import audio_streamer, dev_ports, session_supervisor
 
 
 class _FakeEncoder:
@@ -949,6 +949,12 @@ class AudioStreamerTests(unittest.TestCase):
             timeout=10.0,
         )
         self.assertEqual(res.stdout.strip(), "[]")
+
+    def test_dev_ports_blocks_audio_port_48082_and_custom_audio_port(self) -> None:
+        self.assertFalse(dev_ports._is_allowed_dev_port(48082))
+        self.assertTrue(dev_ports._is_allowed_dev_port(5173))
+        with mock.patch.dict(os.environ, {"HI0_AUDIO_PORT": "49282"}, clear=False):
+            self.assertFalse(dev_ports._is_allowed_dev_port(49282))
 
 
 if __name__ == "__main__":

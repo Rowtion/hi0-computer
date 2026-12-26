@@ -31,13 +31,34 @@ test('parsePortlessHost and isValidDevPort validate portless subdomains and rese
     label: '48080',
     directPort: null,
   });
+  assert.deepEqual(parsePortlessHost('48082.hi0.localhost:18789'), {
+    label: '48082',
+    directPort: null,
+  });
   assert.equal(parsePortlessHost('127.0.0.1:1108'), null);
   assert.equal(parsePortlessHost('localhost:1108'), null);
   assert.equal(parsePortlessHost('a.b.hi0.localhost'), null);
   assert.equal(isValidDevPort(5173), true);
   assert.equal(isValidDevPort(48080), false);
   assert.equal(isValidDevPort(48081), false);
+  assert.equal(isValidDevPort(48082), false);
   assert.equal(isValidDevPort(9222), false);
+  assert.equal(isValidDevPort(49282, [49282]), false);
+  const prevAudioPort = process.env.HI0_AUDIO_PORT;
+  try {
+    process.env.HI0_AUDIO_PORT = '49382';
+    assert.equal(isValidDevPort(49382), false);
+    assert.deepEqual(parsePortlessHost('49382.hi0.localhost:18789'), {
+      label: '49382',
+      directPort: null,
+    });
+  } finally {
+    if (prevAudioPort === undefined) {
+      delete process.env.HI0_AUDIO_PORT;
+    } else {
+      process.env.HI0_AUDIO_PORT = prevAudioPort;
+    }
+  }
 });
 
 test('Portless HTTP proxy, alias routing, and host local TCP forward work end-to-end through Hub', async () => {
