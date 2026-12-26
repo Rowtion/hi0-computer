@@ -2436,8 +2436,8 @@ test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQ
   console.error = (...args: unknown[]) => errors.push(args);
 
   const store = new ManagedSessionStore({
-    deltaCoalesceWindowMs: 15,
-    liveDeltaCoalesceWindowMs: 15,
+    deltaCoalesceWindowMs: 40,
+    liveDeltaCoalesceWindowMs: 40,
   });
 
   try {
@@ -2469,10 +2469,17 @@ test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQ
     let busyFailuresLeft = 1;
     let ioerrFailuresLeft = 1;
     let permFailureLeft = 0;
+    let resolveBusyFired!: () => void;
+    const busyFired = new Promise<void>((res) => {
+      resolveBusyFired = res;
+    });
 
     internal.stmtInsertEvent.run = (...args: unknown[]) => {
       if (busyFailuresLeft > 0) {
         busyFailuresLeft -= 1;
+        if (busyFailuresLeft === 0) {
+          resolveBusyFired();
+        }
         const err = new Error('SQLITE_BUSY: database is locked') as Error & { errcode: number };
         err.errcode = 5;
         throw err;
@@ -2506,8 +2513,18 @@ test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQ
       delta: 'think1',
     });
 
-    // Wait for first timer fire (fails with SQLITE_BUSY), then append another delta while retained
-    await new Promise((r) => setTimeout(r, 30));
+    // Wait deterministically for first timer fire (fails with SQLITE_BUSY), then append another delta while retained
+    let busyTimeout: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        busyFired,
+        new Promise<never>((_, reject) => {
+          busyTimeout = setTimeout(() => reject(new Error('Timed out waiting for SQLITE_BUSY flush')), 2000);
+        }),
+      ]);
+    } finally {
+      if (busyTimeout !== null) clearTimeout(busyTimeout);
+    }
     assert.equal(busyFailuresLeft, 0);
     assert.ok(
       internal.pendingDeltasBySession.has(session.id),
@@ -2551,15 +2568,33 @@ test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQ
     }
     assert.equal(received.length, 3);
 
-    // Non-transient error (SQLITE_FULL) logs error and drops unflushable buffer without crashing
+    // Non-transient error (SQLITE_FULL) logs error and drops unflushable buffer without crashing.
+    // First consume the leading-edge cooldown so the next delta is guaranteed to buffer for the timer flush.
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't2',
+      delta: 'perm-lead-',
+    });
     store.enqueueDeltaEvent({
       type: 'text.delta',
       sessionId: session.id,
       turnId: 't2',
       delta: 'drop-me',
     });
+    assert.equal(
+      internal.pendingDeltasBySession.has(session.id),
+      true,
+      'Expected second delta within coalesce window to buffer for timer flush',
+    );
     permFailureLeft = 1;
-    await new Promise((r) => setTimeout(r, 60));
+    const permDeadline = Date.now() + 2000;
+    while (
+      (permFailureLeft > 0 || internal.pendingDeltasBySession.has(session.id)) &&
+      Date.now() < permDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
     assert.equal(permFailureLeft, 0);
     assert.equal(internal.pendingDeltasBySession.has(session.id), false);
     assert.ok(errors.length >= 1, 'Expected permanent flush failure to be logged');
@@ -2588,8 +2623,8 @@ test('ManagedSessionStore isolates throwing event subscribers on global and sess
   console.error = (...args: unknown[]) => errors.push(args);
 
   const store = new ManagedSessionStore({
-    deltaCoalesceWindowMs: 15,
-    liveDeltaCoalesceWindowMs: 15,
+    deltaCoalesceWindowMs: 40,
+    liveDeltaCoalesceWindowMs: 40,
   });
 
   try {
@@ -2630,7 +2665,13 @@ test('ManagedSessionStore isolates throwing event subscribers on global and sess
       delta: 'second',
     });
 
-    await new Promise((r) => setTimeout(r, 60));
+    const deadline = Date.now() + 2000;
+    while (
+      (globalReceived.length < 2 || sessionReceived.length < 2) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
 
     assert.deepEqual(globalReceived, ['first', 'second']);
     assert.deepEqual(sessionReceived, ['first', 'second']);

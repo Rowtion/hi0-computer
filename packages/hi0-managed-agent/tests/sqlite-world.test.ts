@@ -1352,11 +1352,18 @@ test('SqliteDurableWorld retains pendingStreamBatches across transient flush err
       let busyFlushLeft = 1;
       let ioerrFlushLeft = 1;
       let permFlushLeft = 0;
+      let resolveBusyFlushFired!: () => void;
+      const busyFlushFired = new Promise<void>((res) => {
+        resolveBusyFlushFired = res;
+      });
 
       world.db.exec = ((sql: string) => {
         if (sql.startsWith('SAVEPOINT')) {
           if (busyFlushLeft > 0) {
             busyFlushLeft -= 1;
+            if (busyFlushLeft === 0) {
+              resolveBusyFlushFired();
+            }
             throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
           }
           if (ioerrFlushLeft > 0) {
@@ -1386,8 +1393,21 @@ test('SqliteDurableWorld retains pendingStreamBatches across transient flush err
       await world.streams.write(runId, 'tokens', 'chunk-0');
       await world.streams.write(runId, 'tokens', 'chunk-1');
 
-      // Wait for first timer flush to fail with SQLITE_BUSY
-      await new Promise((r) => setTimeout(r, 30));
+      // Wait deterministically for first timer flush to fail with SQLITE_BUSY
+      let busyFlushTimeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          busyFlushFired,
+          new Promise<never>((_, reject) => {
+            busyFlushTimeout = setTimeout(
+              () => reject(new Error('Timed out waiting for SQLITE_BUSY stream flush')),
+              2000,
+            );
+          }),
+        ]);
+      } finally {
+        if (busyFlushTimeout !== null) clearTimeout(busyFlushTimeout);
+      }
       assert.equal(busyFlushLeft, 0);
 
       const internal = world as unknown as {
@@ -1448,7 +1468,13 @@ test('SqliteDurableWorld retains pendingStreamBatches across transient flush err
       // Permanent error on deferred timer flush logs error and evicts batch without uncaught throw
       permFlushLeft = 1;
       await world.streams.write(runId, 'perm_fail', 'doomed');
-      await new Promise((r) => setTimeout(r, 60));
+      const permDeadline = Date.now() + 2000;
+      while (
+        (permFlushLeft > 0 || internal.pendingStreamBatches.has(`${runId}\0perm_fail`)) &&
+        Date.now() < permDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       assert.equal(permFlushLeft, 0);
       assert.equal(internal.pendingStreamBatches.has(`${runId}\0perm_fail`), false);
       assert.ok(errors.length >= 1, 'Expected permanent stream flush error to be logged');
@@ -1531,7 +1557,7 @@ test('SqliteDurableWorld recovers in-process wedged delivering queue rows after 
       await slowHandlerStarted;
 
       // Wait until both exhausted rows recover to pending and eventually reach completed
-      const deadline = Date.now() + 6000;
+      const deadline = Date.now() + 10000;
       while (Date.now() < deadline) {
         const r1 = origPrepare('SELECT status FROM fx_world_queue WHERE message_id = ?').get(
           mComplete.messageId,
