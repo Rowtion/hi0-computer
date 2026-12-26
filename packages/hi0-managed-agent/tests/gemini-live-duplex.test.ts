@@ -5102,4 +5102,835 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       process.off('uncaughtException', onUncaught);
     }
   });
+
+  it('runBoundedReconnect staggers fallback candidate at probeStaggerMs (900ms) when primary stalls, promotes winner before handshakeTimeoutMs (3,800ms), and updates verifiedCandidateCache', async (t) => {
+    const flushMicrotasks = async (turns = 10) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    interface DeterministicMockSocket {
+      url: string;
+      readyState: number;
+      binaryType?: string;
+      activeListeners: Map<string, Set<(ev: unknown) => void>>;
+      addedCount: number;
+      removedCount: number;
+      closeCalls: Array<{ code?: number; reason?: string }>;
+      createdAt: number;
+      addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      send(data: string | Uint8Array | ArrayBuffer): void;
+      close(code?: number, reason?: string): void;
+      emitEvent(type: 'open' | 'message' | 'close' | 'error', ev: unknown): void;
+    }
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const sockets: DeterministicMockSocket[] = [];
+    const uniqueKey = 'AIzaSyStaggerReconnectWinner_01';
+    const baseUrl = 'https://mock-stagger-reconnect.local/v1beta';
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        preferredMode: 'auto',
+        reconnectBaseDelayMs: 100,
+        reconnectJitterRatio: 0,
+        maxReconnectAttempts: 3,
+        resolveCredentials: () => ({ apiKey: uniqueKey, baseUrl }),
+        createWebSocket: (url) => {
+          const idx = sockets.length;
+          const sock: DeterministicMockSocket = {
+            url,
+            readyState: 0,
+            activeListeners: new Map(),
+            addedCount: 0,
+            removedCount: 0,
+            closeCalls: [],
+            createdAt: Date.now(),
+            addEventListener(type, fn) {
+              if (!this.activeListeners.has(type)) {
+                this.activeListeners.set(type, new Set());
+              }
+              this.activeListeners.get(type)!.add(fn);
+              this.addedCount += 1;
+            },
+            removeEventListener(type, fn) {
+              if (this.activeListeners.get(type)?.delete(fn)) {
+                this.removedCount += 1;
+              }
+            },
+            send(data) {
+              const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+              // Initial attach (socket 0): primary interactions_live succeeds immediately
+              if (idx === 0 && parsed.event_type === 'interaction.create') {
+                queueMicrotask(() => {
+                  if (sock.readyState === 1) {
+                    sock.emitEvent('message', {
+                      data: JSON.stringify({
+                        event_type: 'interaction.created',
+                        interaction_id: 'int_stagger_initial',
+                      }),
+                    });
+                  }
+                });
+                return;
+              }
+              // Reconnect probe 0 (socket 1): primary interactions_live stalls forever
+              // Reconnect probe 1 (socket 2): fallback bidi succeeds after 10ms
+              if (idx === 2 && 'setup' in parsed) {
+                setTimeout(() => {
+                  if (sock.readyState === 1) {
+                    sock.emitEvent('message', {
+                      data: JSON.stringify({ setupComplete: {} }),
+                    });
+                  }
+                }, 10);
+              }
+            },
+            close(code, reason) {
+              this.closeCalls.push({ code, reason });
+              this.readyState = 3;
+            },
+            emitEvent(type, ev) {
+              for (const fn of [...(this.activeListeners.get(type) ?? [])]) {
+                fn(ev);
+              }
+            },
+          };
+          sockets.push(sock);
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              sock.emitEvent('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => transport.detach());
+
+      const events: ManagedDuplexAudioEvent[] = [];
+      transport.subscribe((ev) => events.push(ev));
+
+      await transport.attach({ sessionId: 'sess_stagger_reconnect' }, () => ({
+        sessionId: 'sess_stagger_reconnect',
+        isRunning: false,
+        recentMessages: [],
+      }));
+      assert.equal(transport.protocolMode, 'interactions_live');
+      assert.equal(sockets.length, 1);
+
+      const dropAt = Date.now();
+      sockets[0]!.emitEvent('close', { code: 1011, reason: 'upstream stalled' });
+      await flushMicrotasks();
+
+      // Advance past reconnect delay (100ms): primary reconnect probe dials and stalls
+      t.mock.timers.tick(100);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 2, 'Primary reconnect probe must dial after reconnect delay');
+      assert.ok(sockets[1]!.url.includes('/interactions/live'));
+
+      // At 899ms into primary stall, fallback must NOT have dialed yet
+      t.mock.timers.tick(899);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 2, 'Fallback probe must not dial before probeStaggerMs (900ms)');
+
+      // At exactly 900ms, fallback candidate dials
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 3, 'Fallback probe must dial at probeStaggerMs (900ms)');
+      assert.ok(sockets[2]!.url.includes('BidiGenerateContent'));
+      assert.equal(
+        sockets[2]!.createdAt - sockets[1]!.createdAt,
+        900,
+        'Stagger delta between primary and fallback reconnect probes must equal default 900ms',
+      );
+
+      // 10ms later, fallback wins well before default handshakeTimeoutMs (3,800ms)
+      t.mock.timers.tick(10);
+      await flushMicrotasks();
+
+      const totalReconnectMs = Date.now() - dropAt;
+      assert.equal(transport.connected, true);
+      assert.equal(transport.protocolMode, 'bidi');
+      assert.equal(transport.modelId, GEMINI_BIDI_FALLBACK_MODELS[0]);
+      assert.ok(
+        totalReconnectMs < 3_800,
+        `Reconnect must finish well before 3,800ms handshake timeout, took ${totalReconnectMs}ms`,
+      );
+      assert.equal(events.filter((e) => e.type === 'audio.ready').length, 2);
+      assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
+      assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+
+      // Losing primary reconnect probe must be closed with 1000 and have all listeners removed
+      const losingProbe = sockets[1]!;
+      assert.equal(losingProbe.closeCalls.length, 1);
+      assert.equal(losingProbe.closeCalls[0]?.code, 1000);
+      assert.equal(losingProbe.addedCount, 4);
+      assert.equal(losingProbe.removedCount, 4);
+      for (const set of losingProbe.activeListeners.values()) {
+        assert.equal(set.size, 0);
+      }
+
+      await transport.detach();
+
+      // Verify verifiedCandidateCache was updated with the winning bidi candidate
+      const cachedFirstUrls: string[] = [];
+      const cachedTransport = new GeminiLiveDuplexTransport({
+        preferredMode: 'auto',
+        resolveCredentials: () => ({ apiKey: uniqueKey, baseUrl }),
+        createWebSocket: (url) => {
+          cachedFirstUrls.push(url);
+          const listeners = new Map<string, Set<(ev: unknown) => void>>();
+          const emit = (type: string, ev: unknown) => {
+            for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+          };
+          const sock = {
+            readyState: 0,
+            binaryType: 'arraybuffer',
+            addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              if (!listeners.has(type)) listeners.set(type, new Set());
+              listeners.get(type)!.add(fn);
+            },
+            removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void) {
+              listeners.get(type)?.delete(fn);
+            },
+            send() {
+              queueMicrotask(() => {
+                if (sock.readyState === 1) {
+                  emit('message', { data: JSON.stringify({ setupComplete: {} }) });
+                }
+              });
+            },
+            close() {
+              sock.readyState = 3;
+            },
+          };
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              emit('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => cachedTransport.detach());
+
+      await cachedTransport.attach({ sessionId: 'sess_stagger_cached' }, () => ({
+        sessionId: 'sess_stagger_cached',
+        isRunning: false,
+        recentMessages: [],
+      }));
+      assert.equal(cachedFirstUrls.length, 1);
+      assert.ok(
+        cachedFirstUrls[0]!.includes('BidiGenerateContent'),
+        'Subsequent attach must promote the cached winning reconnect candidate first',
+      );
+      await cachedTransport.detach();
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
+  it('runBoundedReconnect aborts sibling staggered probes and stops retrying immediately on non-retryable 401/403 error', async (t) => {
+    const flushMicrotasks = async (turns = 10) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    interface TrackedSocket {
+      url: string;
+      readyState: number;
+      binaryType?: string;
+      activeListeners: Map<string, Set<(ev: unknown) => void>>;
+      closeCalls: Array<{ code?: number; reason?: string }>;
+      addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      send(data: string | Uint8Array | ArrayBuffer): void;
+      close(code?: number, reason?: string): void;
+      emitEvent(type: 'open' | 'message' | 'close' | 'error', ev: unknown): void;
+    }
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const sockets: TrackedSocket[] = [];
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        preferredMode: 'auto',
+        reconnectBaseDelayMs: 50,
+        reconnectJitterRatio: 0,
+        maxReconnectAttempts: 3,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyStaggerNonRetryable_01',
+          baseUrl: 'https://mock-non-retryable-stagger.local/v1beta',
+        }),
+        createWebSocket: (url) => {
+          const idx = sockets.length;
+          const sock: TrackedSocket = {
+            url,
+            readyState: 0,
+            activeListeners: new Map(),
+            closeCalls: [],
+            addEventListener(type, fn) {
+              if (!this.activeListeners.has(type)) this.activeListeners.set(type, new Set());
+              this.activeListeners.get(type)!.add(fn);
+            },
+            removeEventListener(type, fn) {
+              this.activeListeners.get(type)?.delete(fn);
+            },
+            send(data) {
+              const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+              if (idx === 0 && parsed.event_type === 'interaction.create') {
+                queueMicrotask(() => {
+                  if (sock.readyState === 1) {
+                    sock.emitEvent('message', {
+                      data: JSON.stringify({
+                        event_type: 'interaction.created',
+                        interaction_id: 'int_non_retryable_init',
+                      }),
+                    });
+                  }
+                });
+              }
+            },
+            close(code, reason) {
+              this.closeCalls.push({ code, reason });
+              this.readyState = 3;
+            },
+            emitEvent(type, ev) {
+              for (const fn of [...(this.activeListeners.get(type) ?? [])]) fn(ev);
+            },
+          };
+          sockets.push(sock);
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              sock.emitEvent('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => transport.detach());
+
+      const events: ManagedDuplexAudioEvent[] = [];
+      transport.subscribe((ev) => events.push(ev));
+
+      await transport.attach({ sessionId: 'sess_non_retryable_stagger' }, () => ({
+        sessionId: 'sess_non_retryable_stagger',
+        isRunning: false,
+        recentMessages: [],
+      }));
+
+      // Trigger reconnect and advance so both primary (socket 1) and fallback (socket 2) are active
+      sockets[0]!.emitEvent('close', { code: 1011, reason: 'temporary drop' });
+      await flushMicrotasks();
+      t.mock.timers.tick(50);
+      await flushMicrotasks();
+      t.mock.timers.tick(900);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 3, 'Both primary and staggered fallback probes must be active');
+
+      // Primary probe returns non-retryable 403 Forbidden while fallback probe is still in flight
+      sockets[1]!.emitEvent('message', {
+        data: JSON.stringify({
+          event_type: 'error',
+          error: { message: 'HTTP 403 Forbidden: permission_denied' },
+        }),
+      });
+      await flushMicrotasks();
+
+      // Sibling fallback probe (socket 2) must be aborted immediately
+      assert.equal(sockets[2]!.closeCalls.length, 1);
+      assert.equal(sockets[2]!.closeCalls[0]?.code, 1000);
+      for (const set of sockets[2]!.activeListeners.values()) {
+        assert.equal(set.size, 0);
+      }
+
+      // Advance well past any retry backoff to prove no further reconnect attempts occur
+      t.mock.timers.tick(5_000);
+      await flushMicrotasks();
+
+      assert.equal(
+        events.filter((e) => e.type === 'audio.reconnecting').length,
+        1,
+        'Non-retryable error must stop further reconnect attempts immediately',
+      );
+      assert.equal(events.filter((e) => e.type === 'audio.error').length, 1);
+      assert.equal(events.filter((e) => e.type === 'audio.closed').length, 1);
+      assert.equal(sockets.length, 3, 'No additional sockets may be opened after non-retryable error');
+      assert.equal(transport.state, 'closed');
+
+      await transport.detach();
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
+  it('runBoundedReconnect stops cleanly when maxReconnectElapsedMs expires while multiple staggered probes are active', async (t) => {
+    const flushMicrotasks = async (turns = 10) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    interface TrackedSocket {
+      url: string;
+      readyState: number;
+      binaryType?: string;
+      activeListeners: Map<string, Set<(ev: unknown) => void>>;
+      closeCalls: Array<{ code?: number; reason?: string }>;
+      addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
+      send(data: string | Uint8Array | ArrayBuffer): void;
+      close(code?: number, reason?: string): void;
+      emitEvent(type: 'open' | 'message' | 'close' | 'error', ev: unknown): void;
+    }
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const sockets: TrackedSocket[] = [];
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        preferredMode: 'auto',
+        handshakeTimeoutMs: 3_800,
+        probeStaggerMs: 900,
+        maxReconnectElapsedMs: 1_200,
+        reconnectBaseDelayMs: 50,
+        reconnectJitterRatio: 0,
+        maxReconnectAttempts: 3,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyStaggerBudgetExpiry_01',
+          baseUrl: 'https://mock-budget-stagger.local/v1beta',
+        }),
+        createWebSocket: (url) => {
+          const idx = sockets.length;
+          const sock: TrackedSocket = {
+            url,
+            readyState: 0,
+            activeListeners: new Map(),
+            closeCalls: [],
+            addEventListener(type, fn) {
+              if (!this.activeListeners.has(type)) this.activeListeners.set(type, new Set());
+              this.activeListeners.get(type)!.add(fn);
+            },
+            removeEventListener(type, fn) {
+              this.activeListeners.get(type)?.delete(fn);
+            },
+            send(data) {
+              const parsed = JSON.parse(String(data)) as Record<string, unknown>;
+              if (idx === 0 && parsed.event_type === 'interaction.create') {
+                queueMicrotask(() => {
+                  if (sock.readyState === 1) {
+                    sock.emitEvent('message', {
+                      data: JSON.stringify({
+                        event_type: 'interaction.created',
+                        interaction_id: 'int_budget_stagger_init',
+                      }),
+                    });
+                  }
+                });
+              }
+              // All reconnect probes hang forever
+            },
+            close(code, reason) {
+              this.closeCalls.push({ code, reason });
+              this.readyState = 3;
+            },
+            emitEvent(type, ev) {
+              for (const fn of [...(this.activeListeners.get(type) ?? [])]) fn(ev);
+            },
+          };
+          sockets.push(sock);
+          queueMicrotask(() => {
+            if (sock.readyState === 0) {
+              sock.readyState = 1;
+              sock.emitEvent('open', {});
+            }
+          });
+          return sock;
+        },
+      });
+      cleanups.push(() => transport.detach());
+
+      const events: ManagedDuplexAudioEvent[] = [];
+      transport.subscribe((ev) => events.push(ev));
+
+      await transport.attach({ sessionId: 'sess_budget_stagger' }, () => ({
+        sessionId: 'sess_budget_stagger',
+        isRunning: false,
+        recentMessages: [],
+      }));
+
+      sockets[0]!.emitEvent('close', { code: 1011, reason: 'network blackhole' });
+      await flushMicrotasks();
+
+      // 50ms reconnect delay -> probe 0 launches
+      t.mock.timers.tick(50);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 2);
+
+      // +900ms stagger (elapsed = 950ms) -> probe 1 launches while probe 0 is still active
+      t.mock.timers.tick(900);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 3);
+
+      // +249ms (elapsed = 1,199ms) -> budget not yet expired
+      t.mock.timers.tick(249);
+      await flushMicrotasks();
+      assert.equal(transport.state, 'reconnecting');
+      assert.equal(sockets[1]!.closeCalls.length, 0);
+      assert.equal(sockets[2]!.closeCalls.length, 0);
+
+      // +1ms (elapsed = 1,200ms) -> budget expires, both active staggered probes abort immediately
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+
+      assert.equal(sockets[1]!.closeCalls.length, 1);
+      assert.equal(sockets[1]!.closeCalls[0]?.code, 1000);
+      assert.equal(sockets[2]!.closeCalls.length, 1);
+      assert.equal(sockets[2]!.closeCalls[0]?.code, 1000);
+      for (const sock of [sockets[1]!, sockets[2]!]) {
+        for (const set of sock.activeListeners.values()) {
+          assert.equal(set.size, 0);
+        }
+      }
+
+      // Advance further to verify no additional reconnect attempts are scheduled
+      t.mock.timers.tick(5_000);
+      await flushMicrotasks();
+      assert.equal(sockets.length, 3);
+      assert.equal(transport.state, 'closed');
+      const errorEvents = events.filter(
+        (e): e is Extract<ManagedDuplexAudioEvent, { type: 'audio.error' }> =>
+          e.type === 'audio.error',
+      );
+      assert.equal(errorEvents.length, 1);
+      assert.match(errorEvents[0]!.error, /Reconnect time budget exhausted/);
+      assert.equal(events.filter((e) => e.type === 'audio.closed').length, 1);
+
+      await transport.detach();
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
+  it('prepareWebRtcInteraction passes { includeStageFrame: false }, overlaps resolveCredentials with loadConnectMetadata, and applies to WebRTC switchVoice', async (t) => {
+    const flushMicrotasks = async (turns = 10) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const snapshotCalls: Array<{ includeStageFrame?: boolean } | undefined> = [];
+    const fetchPayloads: Array<Record<string, unknown>> = [];
+    const fetchTimestamps: number[] = [];
+    const renegotiated: Array<{ interactionId: string; voice: string }> = [];
+
+    try {
+      const transport = new GeminiLiveDuplexTransport({
+        resolveCredentials: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 120));
+          return {
+            apiKey: 'AIzaSyWebRtcParallelMeta_01',
+            baseUrl: 'https://mock-webrtc-meta.local/v1beta',
+          };
+        },
+        workerBridge: {
+          dispatchOrSteer: async ({ sessionId }) => ({
+            accepted: true,
+            sessionId,
+            action: 'dispatched',
+            status: 'running',
+          }),
+          stopWorker: async () => ({
+            stopped: false,
+            sessionId: 'sess_webrtc_meta',
+            status: 'idle',
+          }),
+          getStageExtras: async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 110));
+            return {
+              approximateLocation: 'Tokyo, JP',
+              openWindows: [{ app: 'Terminal', title: 'bash' }],
+              userContextBlock: 'User prefers concise spoken replies.',
+            };
+          },
+        },
+        onWebRtcRenegotiate: (info) => {
+          renegotiated.push({ interactionId: info.interactionId, voice: info.voice });
+        },
+        fetchImpl: (async (_url, init) => {
+          fetchTimestamps.push(Date.now());
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          fetchPayloads.push(body);
+          return new Response(
+            JSON.stringify({ id: `int_webrtc_meta_${fetchPayloads.length}` }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }) as typeof fetch,
+      });
+      cleanups.push(() => transport.detach());
+
+      const getSnapshot = async (
+        opts?: { includeStageFrame?: boolean },
+      ): Promise<ManagedLiveExecutionSnapshot> => {
+        snapshotCalls.push(opts);
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
+        return {
+          sessionId: 'sess_webrtc_meta',
+          isRunning: true,
+          activeTurn: {
+            sessionId: 'sess_webrtc_meta',
+            turnId: 'turn_webrtc_meta_1',
+            messageId: 'msg_webrtc_meta_1',
+            promptText: 'check terminal',
+            startedAt: Date.now(),
+            elapsedMs: 100,
+            phase: 'executing_tool',
+            accumulatedThought: '',
+            accumulatedText: '',
+            activeTool: {
+              callId: 'call_bash_1',
+              toolName: 'bash_exec',
+              startedAt: Date.now(),
+              elapsedMs: 50,
+            },
+            completedTools: [],
+          },
+          recentMessages: [],
+        };
+      };
+
+      // Part 1: Direct prepareWebRtcInteraction overlaps resolveCredentials (120ms) with metadata (100ms / 110ms)
+      const start1 = Date.now();
+      const preparePromise = transport.prepareWebRtcInteraction(
+        { sessionId: 'sess_webrtc_meta', voiceName: 'Aoede' },
+        getSnapshot,
+      );
+      await flushMicrotasks();
+
+      assert.equal(
+        snapshotCalls.length,
+        1,
+        'getSnapshot must start immediately in parallel with resolveCredentials',
+      );
+      assert.deepEqual(snapshotCalls[0], { includeStageFrame: false });
+
+      // Total preflight time must equal max(120, 110, 100) = 120ms, not serial 120 + 110 = 230ms
+      t.mock.timers.tick(119);
+      await flushMicrotasks();
+      assert.equal(fetchPayloads.length, 0);
+
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+      const prepared = await preparePromise;
+
+      assert.equal(prepared.interactionId, 'int_webrtc_meta_1');
+      assert.equal(
+        fetchTimestamps[0]! - start1,
+        120,
+        'POST /v1beta/interactions must fire at 120ms (parallel overlap), not 230ms (serial)',
+      );
+      assert.equal(fetchPayloads[0]?.store, false);
+      const sysInstruction = String(fetchPayloads[0]?.system_instruction ?? '');
+      assert.match(sysInstruction, /User prefers concise spoken replies\./);
+      assert.match(sysInstruction, /approximate_location: Tokyo, JP/);
+      assert.match(sysInstruction, /worker_running: true/);
+      assert.match(sysInstruction, /active_tool: bash_exec/);
+      assert.match(sysInstruction, /open_windows_count: 1/);
+
+      // Part 2: WebRTC switchVoice calls prepareWebRtcInteraction directly and also enforces { includeStageFrame: false }
+      transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false });
+      const switchPromise = transport.switchVoice('Puck', { announce: false });
+      await flushMicrotasks();
+      assert.equal(snapshotCalls.length, 2);
+      assert.deepEqual(snapshotCalls[1], { includeStageFrame: false });
+
+      t.mock.timers.tick(120);
+      await flushMicrotasks();
+      const switched = await switchPromise;
+      assert.equal(switched, true);
+      assert.equal(renegotiated.length, 1);
+      assert.equal(renegotiated[0]?.voice, 'Puck');
+      assert.deepEqual(
+        (fetchPayloads[1]?.generation_config as Record<string, unknown> | undefined)?.speech_config,
+        [{ voice: 'Puck' }],
+      );
+
+      await transport.detach();
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+
+  it('prepareWebRtcInteraction bounds hanging getStageExtras and getSnapshot to connectMetadataTimeoutMs and clears timers on abort/detach', async (t) => {
+    const flushMicrotasks = async (turns = 10) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+
+    try {
+      // Case A: Hanging getStageExtras resolves to null after default connectMetadataTimeoutMs (700ms)
+      const payloadsA: Array<Record<string, unknown>> = [];
+      const transportA = new GeminiLiveDuplexTransport({
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyWebRtcHangExtras_01',
+          baseUrl: 'https://mock-webrtc-hang.local/v1beta',
+        }),
+        workerBridge: {
+          dispatchOrSteer: async ({ sessionId }) => ({
+            accepted: true,
+            sessionId,
+            action: 'dispatched',
+            status: 'running',
+          }),
+          stopWorker: async () => ({
+            stopped: false,
+            sessionId: 'sess_hang_extras',
+            status: 'idle',
+          }),
+          getStageExtras: () => new Promise(() => {}),
+        },
+        fetchImpl: (async (_url, init) => {
+          payloadsA.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return new Response(JSON.stringify({ id: 'int_hang_extras' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+      cleanups.push(() => transportA.detach());
+
+      const prepA = transportA.prepareWebRtcInteraction(
+        { sessionId: 'sess_hang_extras', voiceName: 'Aoede' },
+        () => ({
+          sessionId: 'sess_hang_extras',
+          isRunning: true,
+          recentMessages: [],
+        }),
+      );
+      await flushMicrotasks();
+
+      t.mock.timers.tick(699);
+      await flushMicrotasks();
+      assert.equal(payloadsA.length, 0, 'Must wait up to connectMetadataTimeoutMs (700ms)');
+
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+      const resA = await prepA;
+      assert.equal(resA.interactionId, 'int_hang_extras');
+      assert.equal(payloadsA.length, 1);
+      const sysA = String(payloadsA[0]?.system_instruction ?? '');
+      assert.match(sysA, /worker_running: true/);
+      assert.doesNotMatch(sysA, /approximate_location:/);
+      assert.doesNotMatch(sysA, /open_windows_count:/);
+      await transportA.detach();
+
+      // Case B: Hanging getSnapshot resolves to null after custom connectMetadataTimeoutMs (250ms)
+      const payloadsB: Array<Record<string, unknown>> = [];
+      const transportB = new GeminiLiveDuplexTransport({
+        connectMetadataTimeoutMs: 250,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyWebRtcHangSnapshot_01',
+          baseUrl: 'https://mock-webrtc-hang.local/v1beta',
+        }),
+        workerBridge: {
+          dispatchOrSteer: async ({ sessionId }) => ({
+            accepted: true,
+            sessionId,
+            action: 'dispatched',
+            status: 'running',
+          }),
+          stopWorker: async () => ({
+            stopped: false,
+            sessionId: 'sess_hang_snapshot',
+            status: 'idle',
+          }),
+          getStageExtras: async () => ({
+            approximateLocation: 'San Francisco, US',
+          }),
+        },
+        fetchImpl: (async (_url, init) => {
+          payloadsB.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return new Response(JSON.stringify({ id: 'int_hang_snapshot' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+      cleanups.push(() => transportB.detach());
+
+      const prepB = transportB.prepareWebRtcInteraction(
+        { sessionId: 'sess_hang_snapshot', voiceName: 'Aoede' },
+        () => new Promise(() => {}),
+      );
+      await flushMicrotasks();
+
+      t.mock.timers.tick(249);
+      await flushMicrotasks();
+      assert.equal(payloadsB.length, 0);
+
+      t.mock.timers.tick(1);
+      await flushMicrotasks();
+      const resB = await prepB;
+      assert.equal(resB.interactionId, 'int_hang_snapshot');
+      assert.equal(payloadsB.length, 1);
+      const sysB = String(payloadsB[0]?.system_instruction ?? '');
+      assert.match(sysB, /approximate_location: San Francisco, US/);
+      assert.doesNotMatch(sysB, /worker_running:/);
+      await transportB.detach();
+
+      // Case C: AbortSignal / detach immediately aborts pending metadata wait without waiting for timeout
+      let fetchCallsC = 0;
+      const transportC = new GeminiLiveDuplexTransport({
+        connectMetadataTimeoutMs: 700,
+        resolveCredentials: () => ({
+          apiKey: 'AIzaSyWebRtcAbortMeta_01',
+          baseUrl: 'https://mock-webrtc-hang.local/v1beta',
+        }),
+        workerBridge: {
+          dispatchOrSteer: async ({ sessionId }) => ({
+            accepted: true,
+            sessionId,
+            action: 'dispatched',
+            status: 'running',
+          }),
+          stopWorker: async () => ({
+            stopped: false,
+            sessionId: 'sess_abort_meta',
+            status: 'idle',
+          }),
+          getStageExtras: () => new Promise(() => {}),
+        },
+        fetchImpl: (async () => {
+          fetchCallsC += 1;
+          return new Response(JSON.stringify({ id: 'should_not_run' }), { status: 200 });
+        }) as typeof fetch,
+      });
+      cleanups.push(() => transportC.detach());
+
+      const abortController = new AbortController();
+      const prepC = transportC.prepareWebRtcInteraction(
+        { sessionId: 'sess_abort_meta', signal: abortController.signal },
+        () => new Promise(() => {}),
+      );
+      await flushMicrotasks();
+
+      t.mock.timers.tick(50);
+      abortController.abort();
+      await assert.rejects(prepC, /Live WebRTC interaction setup aborted\./);
+      assert.equal(fetchCallsC, 0);
+      await transportC.detach();
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
 });
