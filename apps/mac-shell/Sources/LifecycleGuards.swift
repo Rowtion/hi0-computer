@@ -82,3 +82,54 @@ struct HubLivenessTracker {
         return .probeFailed(consecutiveFailures: consecutiveFailures)
     }
 }
+
+/// Tracks whether the main `WKWebView` should remain hidden until the first navigation
+/// commits or finishes (or a bounded failsafe timeout elapses) so the theme-matched
+/// native container background displays without an opaque white flash.
+struct WebViewRevealGuard: Equatable {
+    static let failsafeTimeoutSeconds: TimeInterval = 1.5
+
+    private(set) var isWebViewHidden: Bool = true
+    private(set) var hasCommittedInitialFrame: Bool = false
+
+    /// Returns `true` when the caller should arm the reveal failsafe timer.
+    var shouldArmFailsafe: Bool {
+        isWebViewHidden
+    }
+
+    /// Marks the WebView as revealed after `didCommit`.
+    /// Returns `true` if visibility transitioned from hidden to visible.
+    @discardableResult
+    mutating func markNavigationCommitted() -> Bool {
+        hasCommittedInitialFrame = true
+        guard isWebViewHidden else { return false }
+        isWebViewHidden = false
+        return true
+    }
+
+    /// Marks the WebView as revealed after `didFinish`.
+    /// Returns `true` if visibility transitioned from hidden to visible.
+    @discardableResult
+    mutating func markNavigationFinished() -> Bool {
+        hasCommittedInitialFrame = true
+        guard isWebViewHidden else { return false }
+        isWebViewHidden = false
+        return true
+    }
+
+    /// Marks the WebView as revealed when the bounded failsafe timer fires.
+    /// Returns `true` if visibility transitioned from hidden to visible.
+    @discardableResult
+    mutating func markFailsafeTriggered() -> Bool {
+        guard isWebViewHidden else { return false }
+        isWebViewHidden = false
+        return true
+    }
+
+    /// Re-hides the WebView when the WebContent process terminates so recovery
+    /// reloads do not flash an unpainted white backing surface.
+    mutating func markRendererTerminated() {
+        hasCommittedInitialFrame = false
+        isWebViewHidden = true
+    }
+}
