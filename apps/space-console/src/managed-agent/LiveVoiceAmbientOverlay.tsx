@@ -472,7 +472,14 @@ export function LiveVoiceAmbientOverlay({
     let darkMix = themeRef.current === 'dark' ? 1 : 0;
     let rafId = 0;
 
+    const isDocumentHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
     const renderFrame = (now: number) => {
+      rafId = 0;
+      if (isDocumentHidden()) {
+        return;
+      }
       const dt = Math.min((now - lastTs) / 1000, 0.05);
       lastTs = now;
       simTime += dt;
@@ -558,23 +565,46 @@ export function LiveVoiceAmbientOverlay({
         gl.drawArrays(gl.POINTS, 0, SPARK_COUNT);
       }
 
-      if ((isActive || presence > 0.008) && !isReduced) {
+      if ((isActive || presence > 0.008) && !isReduced && !isDocumentHidden()) {
         rafId = window.requestAnimationFrame(renderFrame);
       } else {
         rafId = 0;
       }
     };
 
+    const onVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+      lastTs = performance.now();
+      if ((activeRef.current || presence > 0.008) && !reducedMotionRef.current && !rafId) {
+        rafId = window.requestAnimationFrame(renderFrame);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     renderOnceRef.current = () => {
-      if (!reducedMotionRef.current || rafId) return;
+      if (!reducedMotionRef.current || rafId || isDocumentHidden()) return;
       rafId = window.requestAnimationFrame(renderFrame);
     };
 
-    rafId = window.requestAnimationFrame(renderFrame);
+    if (!isDocumentHidden()) {
+      rafId = window.requestAnimationFrame(renderFrame);
+    }
 
     return () => {
       renderOnceRef.current = null;
       window.removeEventListener('resize', onResize);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       if (rafId) {
         window.cancelAnimationFrame(rafId);
       }

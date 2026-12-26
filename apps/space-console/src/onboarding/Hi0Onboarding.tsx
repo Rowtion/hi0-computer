@@ -531,7 +531,6 @@ function WaveBackgroundCanvas({
     const gl = canvas.getContext('webgl', {
       alpha: false,
       antialias: false,
-      powerPreference: 'high-performance',
     });
     if (!gl) {
       setGlFailed(true);
@@ -604,6 +603,24 @@ function WaveBackgroundCanvas({
       lastTs: 0,
     };
 
+    let cachedWidth = 0;
+    let cachedHeight = 0;
+    let cachedDpr = Math.min(2, window.devicePixelRatio || 1);
+
+    const syncCachedDimensions = () => {
+      const parent = canvas.parentElement;
+      const rect = parent?.getBoundingClientRect();
+      if (rect && rect.width > 1 && rect.height > 1) {
+        cachedWidth = rect.width;
+        cachedHeight = rect.height;
+      } else {
+        cachedWidth = 0;
+        cachedHeight = 0;
+      }
+      cachedDpr = Math.min(2, window.devicePixelRatio || 1);
+    };
+    syncCachedDimensions();
+
     const paintFrame = (
       timeVal: number,
       progVal: number,
@@ -612,12 +629,9 @@ function WaveBackgroundCanvas({
       energyVal: number,
       darkVal: boolean,
     ) => {
-      const parent = canvas.parentElement;
-      const rect = parent?.getBoundingClientRect();
-      if (!rect || rect.width <= 1 || rect.height <= 1) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const tw = Math.round(rect.width * dpr);
-      const th = Math.round(rect.height * dpr);
+      if (cachedWidth <= 1 || cachedHeight <= 1) return;
+      const tw = Math.round(cachedWidth * cachedDpr);
+      const th = Math.round(cachedHeight * cachedDpr);
       if (canvas.width !== tw || canvas.height !== th) {
         canvas.width = tw;
         canvas.height = th;
@@ -640,6 +654,9 @@ function WaveBackgroundCanvas({
       paintFrame(1.6, clamped, lag, 0, 0.72, dark);
     };
 
+    const isDocumentHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
     let rafId = 0;
     const stopLoop = () => {
       if (rafId) {
@@ -649,6 +666,10 @@ function WaveBackgroundCanvas({
     };
 
     const render = (ts: number) => {
+      rafId = 0;
+      if (isDocumentHidden()) {
+        return;
+      }
       if (propsRef.current.reducedMotion) {
         stopLoop();
         drawStaticRef.current?.();
@@ -679,13 +700,41 @@ function WaveBackgroundCanvas({
         state.energy,
         dark,
       );
-      rafId = window.requestAnimationFrame(render);
+      if (!isDocumentHidden()) {
+        rafId = window.requestAnimationFrame(render);
+      }
     };
+
+    const onVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        stopLoop();
+        return;
+      }
+      if (propsRef.current.reducedMotion) {
+        drawStaticRef.current?.();
+      } else if (!rafId) {
+        state.lastTs = 0;
+        rafId = window.requestAnimationFrame(render);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    const onWindowResize = () => {
+      syncCachedDimensions();
+      if (propsRef.current.reducedMotion && !isDocumentHidden()) {
+        drawStaticRef.current?.();
+      }
+    };
+    window.addEventListener('resize', onWindowResize, { passive: true });
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && canvas.parentElement) {
       ro = new ResizeObserver(() => {
-        if (propsRef.current.reducedMotion) {
+        syncCachedDimensions();
+        if (propsRef.current.reducedMotion && !isDocumentHidden()) {
           drawStaticRef.current?.();
         }
       });
@@ -693,13 +742,19 @@ function WaveBackgroundCanvas({
     }
 
     if (propsRef.current.reducedMotion) {
-      drawStaticRef.current();
-    } else {
+      if (!isDocumentHidden()) {
+        drawStaticRef.current();
+      }
+    } else if (!isDocumentHidden()) {
       rafId = window.requestAnimationFrame(render);
     }
 
     return () => {
       stopLoop();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      window.removeEventListener('resize', onWindowResize);
       drawStaticRef.current = null;
       ro?.disconnect();
       gl.deleteBuffer(buffer);
@@ -869,12 +924,32 @@ export function Hi0Onboarding({
     verifiedAt?: number;
   } | null>(null);
   const [micCheckState, setMicCheckState] = useState<'idle' | 'checking' | 'ready' | 'denied'>('idle');
-  const [micLevel, setMicLevel] = useState(0);
+  const micMeterTrackRef = useRef<HTMLDivElement | null>(null);
+  const micMeterFillRef = useRef<HTMLDivElement | null>(null);
+  const micVisibilityHandlerRef = useRef<(() => void) | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micAudioCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
 
+  const applyMicMeterLevel = useCallback((level: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(level)));
+    if (micMeterTrackRef.current) {
+      micMeterTrackRef.current.setAttribute('aria-valuenow', String(clamped));
+    }
+    if (micMeterFillRef.current) {
+      micMeterFillRef.current.style.width = `${clamped}%`;
+    }
+  }, []);
+
   const stopMicCheck = useCallback(() => {
+    if (
+      micVisibilityHandlerRef.current &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('visibilitychange', micVisibilityHandlerRef.current);
+      micVisibilityHandlerRef.current = null;
+    }
     if (micRafRef.current !== null) {
       window.cancelAnimationFrame(micRafRef.current);
       micRafRef.current = null;
@@ -893,8 +968,8 @@ export function Hi0Onboarding({
       void micAudioCtxRef.current.close().catch(() => undefined);
       micAudioCtxRef.current = null;
     }
-    setMicLevel(0);
-  }, []);
+    applyMicMeterLevel(0);
+  }, [applyMicMeterLevel]);
 
   useEffect(() => {
     if (!open || setupStep !== 'byok-voice') {
@@ -2122,7 +2197,11 @@ export function Hi0Onboarding({
         analyser.fftSize = 256;
         source.connect(analyser);
         const dataArray = new Uint8Array(analyser.fftSize);
+        const isHidden = () =>
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
         const tick = () => {
+          micRafRef.current = null;
+          if (micAudioCtxRef.current !== ctx || isHidden()) return;
           analyser.getByteTimeDomainData(dataArray);
           let sum = 0;
           for (let i = 0; i < dataArray.length; i += 1) {
@@ -2130,10 +2209,29 @@ export function Hi0Onboarding({
             sum += v * v;
           }
           const rms = Math.sqrt(sum / dataArray.length);
-          setMicLevel(Math.min(100, Math.round(rms * 280)));
-          micRafRef.current = window.requestAnimationFrame(tick);
+          applyMicMeterLevel(Math.min(100, Math.round(rms * 280)));
+          if (!isHidden()) {
+            micRafRef.current = window.requestAnimationFrame(tick);
+          }
         };
-        micRafRef.current = window.requestAnimationFrame(tick);
+        const onVisibilityChange = () => {
+          if (micAudioCtxRef.current !== ctx) return;
+          if (isHidden()) {
+            if (micRafRef.current !== null) {
+              window.cancelAnimationFrame(micRafRef.current);
+              micRafRef.current = null;
+            }
+          } else if (micRafRef.current === null) {
+            micRafRef.current = window.requestAnimationFrame(tick);
+          }
+        };
+        micVisibilityHandlerRef.current = onVisibilityChange;
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+        if (!isHidden()) {
+          micRafRef.current = window.requestAnimationFrame(tick);
+        }
       }
       setMicCheckState('ready');
       return true;
@@ -2142,7 +2240,7 @@ export function Hi0Onboarding({
       setMicCheckState('denied');
       return false;
     }
-  }, [stopMicCheck]);
+  }, [applyMicMeterLevel, stopMicCheck]);
 
   const handleStartVoiceFromOnboarding = useCallback(async () => {
     if (exiting) return;
@@ -3527,16 +3625,18 @@ export function Hi0Onboarding({
                             </ChromeButton>
                           </div>
                           <div
+                            ref={micMeterTrackRef}
                             className="hi0-os-ob__mic-meter-track"
                             role="progressbar"
                             aria-label={t('onboarding.os.voiceMicCheckTitle')}
                             aria-valuemin={0}
                             aria-valuemax={100}
-                            aria-valuenow={micLevel}
+                            aria-valuenow={0}
                           >
                             <div
+                              ref={micMeterFillRef}
                               className="hi0-os-ob__mic-meter-fill"
-                              style={{ width: `${micLevel}%` }}
+                              style={{ width: '0%' }}
                             />
                           </div>
                           {micCheckState === 'ready' ? (
