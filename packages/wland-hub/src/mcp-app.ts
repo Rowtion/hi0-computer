@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, promises as fsPromises, readFileSync, type Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ControlState } from '@hi0/protocol';
@@ -392,7 +392,14 @@ export function resolveMcpAppCspDomains(
   };
 }
 
+interface CachedHtmlBundle {
+  html: string;
+  mtimeMs: number;
+  size: number;
+}
+
 const cachedHtmlPaths = new Map<string, string>();
+const cachedHtmlBundles = new Map<string, CachedHtmlBundle>();
 
 function resolveBundledHtmlPath(filename: string, envVar: string): string | null {
   const envOverride = (process.env[envVar] ?? '').trim();
@@ -409,6 +416,53 @@ function resolveBundledHtmlPath(filename: string, envVar: string): string | null
     if (existsSync(candidate)) {
       cachedHtmlPaths.set(filename, candidate);
       return candidate;
+    }
+  }
+  return null;
+}
+
+async function resolveBundledHtmlPathAsync(
+  filename: string,
+  envVar: string,
+): Promise<{ path: string; stat: Stats } | null> {
+  const envOverride = (process.env[envVar] ?? '').trim();
+  if (envOverride) {
+    try {
+      const st = await fsPromises.stat(envOverride);
+      if (st.isFile()) {
+        return { path: envOverride, stat: st };
+      }
+    } catch {
+      // Fall through to cache eviction and null return when explicit override is missing
+    }
+    cachedHtmlBundles.delete(envOverride);
+    return null;
+  }
+
+  const cached = cachedHtmlPaths.get(filename);
+  if (cached) {
+    try {
+      const st = await fsPromises.stat(cached);
+      if (st.isFile()) {
+        return { path: cached, stat: st };
+      }
+    } catch {
+      cachedHtmlPaths.delete(filename);
+      cachedHtmlBundles.delete(cached);
+    }
+  }
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [join(here, filename), join(here, '..', 'dist', filename)];
+  for (const candidate of candidates) {
+    try {
+      const st = await fsPromises.stat(candidate);
+      if (st.isFile()) {
+        cachedHtmlPaths.set(filename, candidate);
+        return { path: candidate, stat: st };
+      }
+    } catch {
+      cachedHtmlBundles.delete(candidate);
     }
   }
   return null;
@@ -442,29 +496,21 @@ export function buildMcpAppResourceDescriptors(
   ];
 }
 
-export function readHi0McpAppResourceByUri(
-  uri: string,
-  httpOrigin: string,
-  extraFrameOrigins?: readonly string[],
-): {
+interface McpAppResourceReadResult {
   contents: Array<{
     uri: string;
     mimeType: string;
     text: string;
     _meta: Record<string, unknown>;
   }>;
-} | null {
-  if (uri !== HI0_MCP_APP_RESOURCE_URI) {
-    return null;
-  }
-  const htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
-  if (!htmlPath) return null;
-  let html: string;
-  try {
-    html = readFileSync(htmlPath, 'utf8');
-  } catch {
-    return null;
-  }
+}
+
+function formatMcpAppResourceResult(
+  uri: string,
+  html: string,
+  httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
+): McpAppResourceReadResult {
   const { connectDomains, frameDomains } = resolveMcpAppCspDomains(httpOrigin, extraFrameOrigins);
   return {
     contents: [
@@ -481,6 +527,56 @@ export function readHi0McpAppResourceByUri(
       },
     ],
   };
+}
+
+export function readHi0McpAppResourceByUri(
+  uri: string,
+  httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
+): McpAppResourceReadResult | null {
+  if (uri !== HI0_MCP_APP_RESOURCE_URI) {
+    return null;
+  }
+  const htmlPath = resolveBundledHtmlPath('mcp-app-live.html', 'HI0_MCP_APP_HTML');
+  if (!htmlPath) return null;
+  let html: string;
+  try {
+    html = readFileSync(htmlPath, 'utf8');
+  } catch {
+    return null;
+  }
+  return formatMcpAppResourceResult(uri, html, httpOrigin, extraFrameOrigins);
+}
+
+export async function readHi0McpAppResourceByUriAsync(
+  uri: string,
+  httpOrigin: string,
+  extraFrameOrigins?: readonly string[],
+): Promise<McpAppResourceReadResult | null> {
+  if (uri !== HI0_MCP_APP_RESOURCE_URI) {
+    return null;
+  }
+  const resolved = await resolveBundledHtmlPathAsync('mcp-app-live.html', 'HI0_MCP_APP_HTML');
+  if (!resolved) return null;
+
+  const cached = cachedHtmlBundles.get(resolved.path);
+  let html: string;
+  if (cached && cached.mtimeMs === resolved.stat.mtimeMs && cached.size === resolved.stat.size) {
+    html = cached.html;
+  } else {
+    try {
+      html = await fsPromises.readFile(resolved.path, 'utf8');
+    } catch {
+      cachedHtmlBundles.delete(resolved.path);
+      return null;
+    }
+    cachedHtmlBundles.set(resolved.path, {
+      html,
+      mtimeMs: resolved.stat.mtimeMs,
+      size: resolved.stat.size,
+    });
+  }
+  return formatMcpAppResourceResult(uri, html, httpOrigin, extraFrameOrigins);
 }
 
 export interface McpAppLiveControllerDeps {

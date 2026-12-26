@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, promises as fsPromises, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,7 @@ import {
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   McpViewerGrantStore,
+  readHi0McpAppResourceByUriAsync,
 } from '../src/mcp-app.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import {
@@ -1056,5 +1057,71 @@ test('Live viewer WebSockets (not unexpired grants) control liveViewerOpen, Shad
     }
     await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('readHi0McpAppResourceByUriAsync caches HTML across repeated reads, reloads on change, and returns null when removed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-mcp-app-cache-'));
+  const htmlPath = join(dir, 'custom-live.html');
+  const prevEnv = process.env.HI0_MCP_APP_HTML;
+  try {
+    writeFileSync(htmlPath, '<!doctype html><html><body>v1</body></html>', 'utf8');
+    process.env.HI0_MCP_APP_HTML = htmlPath;
+
+    const readFileSpy = t.mock.method(fsPromises, 'readFile');
+
+    const first = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(first);
+    assert.equal(first.contents[0]?.text, '<!doctype html><html><body>v1</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 1);
+
+    // Repeated read hits in-memory cache without re-reading file contents
+    const second = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(second);
+    assert.equal(second.contents[0]?.text, '<!doctype html><html><body>v1</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 1);
+
+    // Changing content size triggers cache reload
+    writeFileSync(htmlPath, '<!doctype html><html><body>v2-updated</body></html>', 'utf8');
+    const third = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(third);
+    assert.equal(third.contents[0]?.text, '<!doctype html><html><body>v2-updated</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 2);
+
+    // Changing mtimeMs with identical byte size also triggers cache reload
+    writeFileSync(htmlPath, '<!doctype html><html><body>v3-updated</body></html>', 'utf8');
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(htmlPath, future, future);
+    const fourth = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(fourth);
+    assert.equal(fourth.contents[0]?.text, '<!doctype html><html><body>v3-updated</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 3);
+
+    // Removing the file evicts the cache and returns null
+    rmSync(htmlPath);
+    const missing = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.equal(missing, null);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.HI0_MCP_APP_HTML;
+    } else {
+      process.env.HI0_MCP_APP_HTML = prevEnv;
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 });

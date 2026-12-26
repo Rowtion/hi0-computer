@@ -247,3 +247,142 @@ test('DeclaredOutputsStore.listAsync and list omit missing files, directories, m
     rmSync(baseDir, { recursive: true, force: true });
   }
 });
+
+test('DeclaredOutputsStore.declareOutputsAsync serializes concurrent writes and supports removeAsync and clearAsync', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-declared-outputs-concurrent-'));
+  try {
+    mkdirSync(join(wsDir, 'out'), { recursive: true });
+    const store = new DeclaredOutputsStore({ getSpaceDir: () => wsDir });
+    const baseTime = 1_700_000_000_000;
+    const total = 25;
+
+    for (let i = 0; i < total; i += 1) {
+      writeFileSync(join(wsDir, 'out', `doc-${i}.txt`), `body-${i}`);
+    }
+
+    await Promise.all(
+      Array.from({ length: total }, (_, i) =>
+        store.declareOutputsAsync(
+          [{ path: `/workspace/out/doc-${i}.txt`, title: `Doc ${i}` }],
+          { now: baseTime + i * 100, wsRoot: wsDir },
+        ),
+      ),
+    );
+
+    const raw = JSON.parse(await fsPromises.readFile(join(wsDir, '.hi0', 'outputs.json'), 'utf8')) as {
+      version: number;
+      items: Array<{ relPath: string; title: string }>;
+    };
+    assert.equal(raw.version, 1);
+    assert.equal(raw.items.length, total);
+
+    const reloaded = new DeclaredOutputsStore({ getSpaceDir: () => wsDir });
+    const listed = await reloaded.listAsync(wsDir, [], undefined, 120);
+    assert.equal(listed.length, total);
+
+    // removeAsync persists without deleting disk file
+    assert.equal(await reloaded.removeAsync('/workspace/out/doc-0.txt'), true);
+    assert.equal(existsSync(join(wsDir, 'out', 'doc-0.txt')), true);
+    const afterRemove = new DeclaredOutputsStore({ getSpaceDir: () => wsDir });
+    assert.equal((await afterRemove.listAsync(wsDir, [], undefined, 120)).length, total - 1);
+
+    // clearAsync empties persisted manifest
+    await afterRemove.clearAsync();
+    const afterClear = new DeclaredOutputsStore({ getSpaceDir: () => wsDir });
+    assert.deepEqual(await afterClear.listAsync(wsDir, [], undefined, 120), []);
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('DeclaredOutputsStore.declareOutputsAsync rejects symlinked .hi0, symlinked outputs.json, directories, and escaping paths', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'hi0-declared-outputs-guard-'));
+  const wsDir = join(baseDir, 'space');
+  const outsideDir = join(baseDir, 'outside');
+  try {
+    mkdirSync(join(wsDir, 'out', 'nested-dir'), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(wsDir, 'out', 'good.txt'), 'ok');
+    writeFileSync(join(outsideDir, 'secret.txt'), 'nope');
+    symlinkSync(join(outsideDir, 'secret.txt'), join(wsDir, 'out', 'escape.txt'));
+
+    const store = new DeclaredOutputsStore({ getSpaceDir: () => wsDir });
+    const res = await store.declareOutputsAsync(
+      [
+        { path: '/workspace/out/nested-dir', title: 'Directory Should Reject' },
+        { path: '/workspace/out/escape.txt', title: 'Escaping Symlink Should Reject' },
+        { path: '../outside/secret.txt', title: 'Traversal Should Reject' },
+        { path: '/workspace/out/good.txt', title: 'Good File' },
+      ],
+      { wsRoot: wsDir },
+    );
+    assert.deepEqual(
+      res.map((r) => r.path),
+      ['/workspace/out/good.txt'],
+    );
+
+    // Symlinked .hi0 directory must NOT be written through
+    const symSpace = join(baseDir, 'sym-hi0-space');
+    const symTarget = join(baseDir, 'sym-hi0-target');
+    mkdirSync(join(symSpace, 'out'), { recursive: true });
+    mkdirSync(symTarget, { recursive: true });
+    writeFileSync(join(symSpace, 'out', 'a.txt'), 'a');
+    symlinkSync(symTarget, join(symSpace, '.hi0'));
+
+    const symStore = new DeclaredOutputsStore({ getSpaceDir: () => symSpace });
+    await symStore.declareOutputsAsync([{ path: '/workspace/out/a.txt', title: 'A' }], { wsRoot: symSpace });
+    assert.equal(existsSync(join(symTarget, 'outputs.json')), false);
+
+    // Symlinked outputs.json must NOT be overwritten
+    const symFileSpace = join(baseDir, 'sym-file-space');
+    const outsideOutputs = join(baseDir, 'outside-outputs.json');
+    mkdirSync(join(symFileSpace, 'out'), { recursive: true });
+    mkdirSync(join(symFileSpace, '.hi0'), { recursive: true });
+    writeFileSync(join(symFileSpace, 'out', 'b.txt'), 'b');
+    writeFileSync(outsideOutputs, '{"sentinel":true}\n');
+    symlinkSync(outsideOutputs, join(symFileSpace, '.hi0', 'outputs.json'));
+
+    const symFileStore = new DeclaredOutputsStore({ getSpaceDir: () => symFileSpace });
+    await symFileStore.declareOutputsAsync([{ path: '/workspace/out/b.txt', title: 'B' }], { wsRoot: symFileSpace });
+    assert.equal(await fsPromises.readFile(outsideOutputs, 'utf8'), '{"sentinel":true}\n');
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('DeclaredOutputsStore.declareOutputsAsync guards queued writes against space directory switches', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'hi0-declared-outputs-switch-'));
+  const spaceA = join(baseDir, 'space-a');
+  const spaceB = join(baseDir, 'space-b');
+  try {
+    mkdirSync(join(spaceA, 'out'), { recursive: true });
+    mkdirSync(join(spaceB, 'out'), { recursive: true });
+    writeFileSync(join(spaceA, 'out', 'from-a.txt'), 'a');
+    writeFileSync(join(spaceB, 'out', 'from-b.txt'), 'b');
+
+    let activeSpace = spaceA;
+    const store = new DeclaredOutputsStore({ getSpaceDir: () => activeSpace });
+
+    // Start a write for spaceA, then immediately switch activeSpace to spaceB and write for spaceB
+    const pendingA = store.declareOutputsAsync(
+      [{ path: '/workspace/out/from-a.txt', title: 'From A' }],
+      { wsRoot: spaceA },
+    );
+    activeSpace = spaceB;
+    const pendingB = store.declareOutputsAsync(
+      [{ path: '/workspace/out/from-b.txt', title: 'From B' }],
+      { wsRoot: spaceB },
+    );
+    await Promise.all([pendingA, pendingB]);
+
+    // spaceB must only contain from-b.txt (never contaminated by spaceA)
+    const spaceBStore = new DeclaredOutputsStore({ getSpaceDir: () => spaceB });
+    const spaceBItems = await spaceBStore.listAsync(spaceB);
+    assert.deepEqual(
+      spaceBItems.map((i) => i.path),
+      ['/workspace/out/from-b.txt'],
+    );
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});

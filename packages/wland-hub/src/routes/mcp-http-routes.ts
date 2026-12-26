@@ -70,14 +70,24 @@ export interface McpHttpRouteDeps {
       mimeType: string;
       _meta: Record<string, unknown>;
     }>;
-    readAppResource: (uri: string) => {
-      contents: Array<{
-        uri: string;
-        mimeType: string;
-        text: string;
-        _meta: Record<string, unknown>;
-      }>;
-    } | null;
+    readAppResource: (uri: string) =>
+      | Promise<{
+          contents: Array<{
+            uri: string;
+            mimeType: string;
+            text: string;
+            _meta: Record<string, unknown>;
+          }>;
+        } | null>
+      | {
+          contents: Array<{
+            uri: string;
+            mimeType: string;
+            text: string;
+            _meta: Record<string, unknown>;
+          }>;
+        }
+      | null;
     handleEntrypointLaunch: (ctx: {
       sessionKey: string;
       userId: string;
@@ -787,7 +797,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         deps.touchExternalAgentIdleTimer();
         const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
         if (isMcpAppUiResourceUri(uri) && deps.mcpApp) {
-          const appResource = deps.mcpApp.readAppResource(uri);
+          const appResource = await deps.mcpApp.readAppResource(uri);
           console.log(
             `[hi0-mcp] resources/read uri=${uri} client=${sessionMeta?.clientName || explicitClient || 'unknown'} profile=${sessionMeta?.mcpAppHostProfile ?? 'none'} ok=${Boolean(appResource)}`,
           );

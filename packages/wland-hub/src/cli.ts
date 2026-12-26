@@ -156,7 +156,7 @@ async function main() {
   // is enabled (default ON), without re-enabling it if the user explicitly turned it off in Settings.
   if (!cloudLocal && process.env.HI0_DISABLE_MCP_AUTOSYNC !== '1' && port === DEFAULT_HI0_HUB_PORT) {
     try {
-      const accessRes = hub.syncExternalAgentAccess();
+      const accessRes = await hub.syncExternalAgentAccess();
       if (accessRes.enabled) {
         if (accessRes.provisionedClients.length > 0 || accessRes.installedSkills.length > 0) {
           console.log(
