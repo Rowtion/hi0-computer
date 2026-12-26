@@ -733,9 +733,9 @@
 /* Guest Desktop Audio Control (bottom-right stage pill) */
 .hi0-stage-audio-control {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
-  z-index: 3850;
+  right: 56px;
+  bottom: calc(16px + var(--hi0-voice-pill-clearance, 0px));
+  z-index: 4210;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -746,7 +746,22 @@
   border: 1px solid var(--hi0-border);
   box-shadow: var(--hi0-shadow-float);
   color: var(--hi0-ink);
-  transition: opacity var(--duration-fast) var(--ease-standard);
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    right var(--duration-fast) var(--ease-standard),
+    bottom var(--duration-fast) var(--ease-standard);
+}
+
+@media (min-width: 601px) {
+  :root:has(.hi0-spirit-dock[data-stage='panel'][data-panel-side='right']) .hi0-stage-audio-control {
+    right: calc(min(392px, calc(100vw - 32px)) + 24px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-stage-audio-control {
+    transition: none;
+  }
 }
 
 .hi0-stage-audio-control[data-ducked='true'] {
@@ -768,7 +783,11 @@
 }
 
 .hi0-stage-audio-btn:hover {
-  background: var(--hi0-control);
+  background: var(--hi0-control-hover);
+}
+
+.hi0-stage-audio-btn:active {
+  background: var(--hi0-control-active);
 }
 
 .hi0-stage-audio-btn:focus-visible {
@@ -792,7 +811,7 @@
   flex-grow: 1;
   height: 4px;
   border-radius: var(--radius-pill);
-  background: var(--hi0-control);
+  background: var(--hi0-border);
 }
 
 .hi0-stage-audio-slider-range {

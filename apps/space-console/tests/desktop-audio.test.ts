@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   clampVolume,
   computeEffectiveDesktopAudioGain,
@@ -625,4 +628,58 @@ test('DesktopAudioPlayer retries worklet load on subsequent unlock after transie
     player.dispose();
     env.restore();
   }
+});
+
+test('console.css uses high-contrast tokens and clear bottom-right placement for stage audio pill', () => {
+  const consoleCssPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../src/console.css',
+  );
+  const css = readFileSync(consoleCssPath, 'utf8');
+
+  const extractRule = (selectorPattern: RegExp, source = css): string => {
+    const match = source.match(selectorPattern);
+    assert.ok(match, `Expected CSS rule matching ${selectorPattern}`);
+    return match[1];
+  };
+
+  const controlBlock = extractRule(/\.hi0-stage-audio-control\s*\{([^}]*)\}/);
+  assert.match(controlBlock, /right:\s*56px\s*;/);
+  assert.match(
+    controlBlock,
+    /bottom:\s*calc\(\s*16px\s*\+\s*var\(--hi0-voice-pill-clearance,\s*0px\)\s*\)\s*;/,
+  );
+  assert.match(controlBlock, /z-index:\s*4210\s*;/);
+  assert.match(
+    controlBlock,
+    /transition:[\s\S]*\bright\s+var\(--duration-fast\)\s+var\(--ease-standard\)/,
+  );
+  assert.match(
+    controlBlock,
+    /transition:[\s\S]*\bbottom\s+var\(--duration-fast\)\s+var\(--ease-standard\)/,
+  );
+
+  const trackBlock = extractRule(/\.hi0-stage-audio-slider-track\s*\{([^}]*)\}/);
+  assert.match(trackBlock, /background:\s*var\(--hi0-border\)\s*;/);
+  assert.doesNotMatch(trackBlock, /var\(--hi0-control\)/);
+
+  const btnHoverBlock = extractRule(/\.hi0-stage-audio-btn:hover\s*\{([^}]*)\}/);
+  assert.match(btnHoverBlock, /background:\s*var\(--hi0-control-hover\)\s*;/);
+  assert.doesNotMatch(btnHoverBlock, /var\(--hi0-control\)/);
+
+  const btnActiveBlock = extractRule(/\.hi0-stage-audio-btn:active\s*\{([^}]*)\}/);
+  assert.match(btnActiveBlock, /background:\s*var\(--hi0-control-active\)\s*;/);
+
+  const spiritPanelMediaBlock = extractRule(
+    /@media\s*\(min-width:\s*601px\)\s*\{\s*:root:has\(\.hi0-spirit-dock\[data-stage='panel'\]\[data-panel-side='right'\]\)\s+\.hi0-stage-audio-control\s*\{([^}]*)\}\s*\}/,
+  );
+  assert.match(
+    spiritPanelMediaBlock,
+    /right:\s*calc\(\s*min\(\s*392px,\s*calc\(\s*100vw\s*-\s*32px\s*\)\s*\)\s*\+\s*24px\s*\)\s*;/,
+  );
+
+  const reducedMotionBlock = extractRule(
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.hi0-stage-audio-control\s*\{([^}]*)\}\s*\}/,
+  );
+  assert.match(reducedMotionBlock, /transition:\s*none\s*;/);
 });
