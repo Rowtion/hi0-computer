@@ -7,6 +7,8 @@ import { useEffect, useRef } from 'react';
 export const ESCAPE_LAYER_PRIORITY = {
   SYSTEM_CONTEXT_MENU: 6100,
   ONBOARDING: 6000,
+  SHORTCUT_GUIDE: 4530,
+  COMMAND_PALETTE: 4520,
   LAUNCHER: 4500,
   SETTINGS_CONFIRM: 4460,
   SETTINGS_MODAL: 4450,
@@ -109,7 +111,7 @@ export function createEscapeStack(
       if (
         top.priority < 5000 &&
         document.querySelector(
-          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
+          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog):not(.hi0-cmd-palette):not(.hi0-shortcut-guide), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
         )
       ) {
         return;
