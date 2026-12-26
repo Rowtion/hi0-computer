@@ -1,15 +1,23 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  isValidScreenshotFilename,
+  isValidScreenshotSessionId,
   mintCustomProfileId,
   normalizeRelayProtocol,
   type DesktopCustomizationPatch,
 } from '@hi0/managed-agent';
-import type {
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedProviderId,
-  ManagedRelayProtocol,
-  ManagedSessionEvent,
+import {
+  MANAGED_TASK_PRIORITIES,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedProviderId,
+  type ManagedQueuedTaskStatus,
+  type ManagedRelayProtocol,
+  type ManagedScheduleMisfirePolicy,
+  type ManagedSessionEvent,
+  type ManagedTaskPriority,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
 } from '@hi0/protocol';
 import {
   isValidManagedEffortMode,
@@ -28,6 +36,27 @@ const VALID_INPUT_MODES = new Set<ManagedInputMode>([
   'followup',
   'ask',
 ]);
+const VALID_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
+
+function parsePriorityInput(raw: unknown): ManagedTaskPriority | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') return undefined;
+  const upper = raw.trim().toUpperCase();
+  return VALID_PRIORITIES.has(upper) ? (upper as ManagedTaskPriority) : undefined;
+}
+
+function parseOptionalEpochMs(raw: unknown): number | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.floor(raw);
+  if (typeof raw === 'string') {
+    const num = Number(raw);
+    if (Number.isFinite(num)) return Math.floor(num);
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return Math.floor(parsed);
+  }
+  return undefined;
+}
 
 export interface ManagedAgentRouteDeps {
   host: ManagedAgentHost;
@@ -213,7 +242,7 @@ export function createManagedAgentRouteController(
       return true;
     }
 
-    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb, wallpaper widgets & scheduled tasks)
+    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widgets)
     if (method === 'GET' && pathname === '/api/managed/desktop/events') {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -227,17 +256,9 @@ export function createManagedAgentRouteController(
         if (closed || res.writableEnded || res.destroyed) return;
         res.write(`data: ${JSON.stringify({ type: 'desktop.updated', state })}\n\n`);
       };
-      const pushSchedules = (tasks: unknown) => {
-        if (closed || res.writableEnded || res.destroyed) return;
-        res.write(`data: ${JSON.stringify({ type: 'schedules.updated', tasks })}\n\n`);
-      };
       pushState(host.getDesktopCustomization());
-      pushSchedules(host.listScheduledTasks());
       const unsub = host.subscribeDesktopCustomization((nextState) => {
         pushState(nextState);
-      });
-      const unsubSchedules = host.subscribeScheduledTasks((nextTasks) => {
-        pushSchedules(nextTasks);
       });
       const heartbeat = setInterval(() => {
         if (closed || res.writableEnded || res.destroyed) {
@@ -252,7 +273,6 @@ export function createManagedAgentRouteController(
         closed = true;
         clearInterval(heartbeat);
         unsub();
-        unsubSchedules();
         activeSseCleanups.delete(cleanupDesktopSse);
         if (!res.writableEnded && !res.destroyed) {
           res.end();
@@ -262,91 +282,6 @@ export function createManagedAgentRouteController(
       req.on('close', cleanupDesktopSse);
       res.on('close', cleanupDesktopSse);
       return true;
-    }
-
-    // GET /api/managed/schedules
-    if (method === 'GET' && pathname === '/api/managed/schedules') {
-      sendJson(res, 200, { ok: true, tasks: host.listScheduledTasks() });
-      return true;
-    }
-
-    // PUT / POST /api/managed/schedules
-    if ((method === 'PUT' || method === 'POST') && pathname === '/api/managed/schedules') {
-      try {
-        const body = await readJsonBody(req);
-        const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
-        const id = typeof body.id === 'string' ? body.id.trim() : '';
-        if (action === 'toggle') {
-          const task = id ? host.toggleScheduledTaskEnabled(id) : null;
-          if (!task) {
-            sendJson(res, 404, { ok: false, error: 'Scheduled task not found' });
-            return true;
-          }
-          sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
-          return true;
-        }
-        if (action === 'pause' || action === 'resume') {
-          const task = id ? host.setScheduledTaskEnabled(id, action === 'resume') : null;
-          if (!task) {
-            sendJson(res, 404, { ok: false, error: 'Scheduled task not found' });
-            return true;
-          }
-          sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
-          return true;
-        }
-        if (action === 'delete') {
-          const deleted = id ? host.deleteScheduledTask(id) : null;
-          sendJson(res, 200, {
-            ok: true,
-            deleted: Boolean(deleted),
-            tasks: host.listScheduledTasks(),
-          });
-          return true;
-        }
-        if (action === 'run_now') {
-          const result = id ? await host.runScheduledTaskNow(id) : { ok: false, error: 'missing_id' };
-          sendJson(res, result.ok ? 200 : 400, {
-            ...result,
-            tasks: host.listScheduledTasks(),
-          });
-          return true;
-        }
-        const task = host.upsertScheduledTask(body);
-        if (!task) {
-          sendJson(res, 400, { ok: false, error: 'Scheduled task requires non-empty title and prompt' });
-          return true;
-        }
-        sendJson(res, 200, { ok: true, task, tasks: host.listScheduledTasks() });
-      } catch (err) {
-        sendErrorFromException(sendJson, res, err);
-      }
-      return true;
-    }
-
-    // POST /api/managed/schedules/:id/run & DELETE /api/managed/schedules/:id
-    if (pathname.startsWith('/api/managed/schedules/')) {
-      const rest = pathname.slice('/api/managed/schedules/'.length);
-      if (method === 'POST' && rest.endsWith('/run')) {
-        const scheduleId = decodeURIComponent(rest.slice(0, -'/run'.length)).trim();
-        const result = scheduleId
-          ? await host.runScheduledTaskNow(scheduleId)
-          : { ok: false, error: 'missing_id' };
-        sendJson(res, result.ok ? 200 : 404, {
-          ...result,
-          tasks: host.listScheduledTasks(),
-        });
-        return true;
-      }
-      if (method === 'DELETE' && rest && !rest.includes('/')) {
-        const scheduleId = decodeURIComponent(rest).trim();
-        const deleted = scheduleId ? host.deleteScheduledTask(scheduleId) : null;
-        sendJson(res, 200, {
-          ok: true,
-          deleted: Boolean(deleted),
-          tasks: host.listScheduledTasks(),
-        });
-        return true;
-      }
     }
 
     // GET / POST /api/managed/catalog (and /api/managed/catalog/refresh)
@@ -801,6 +736,8 @@ export function createManagedAgentRouteController(
               images?: ManagedPromptImageInput[];
               autoRouteAsk?: boolean;
               includeStageFrame?: boolean;
+              priority?: ManagedTaskPriority;
+              scheduledFor?: number | null;
             }
           | undefined;
 
@@ -841,6 +778,8 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          const priority = parsePriorityInput(promptObj.priority ?? body.priority);
+          const scheduledFor = parseOptionalEpochMs(promptObj.scheduledFor ?? body.scheduledFor);
           initialPrompt = {
             text,
             mode: (rawMode as ManagedInputMode | undefined) ?? 'auto',
@@ -849,6 +788,8 @@ export function createManagedAgentRouteController(
             ...(typeof promptObj.includeStageFrame === 'boolean'
               ? { includeStageFrame: promptObj.includeStageFrame }
               : {}),
+            ...(priority ? { priority } : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
           };
         }
 
@@ -899,11 +840,63 @@ export function createManagedAgentRouteController(
           };
         }
 
+        let initialBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } | undefined;
+        if (body.budget !== undefined && body.budget !== null) {
+          if (typeof body.budget !== 'object' || Array.isArray(body.budget)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_BUDGET',
+              error: 'budget must be an object with optional maxSteps and maxSpendUsd.',
+            });
+            return true;
+          }
+          const rawBudget = body.budget as Record<string, unknown>;
+          const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
+          if (rawBudget.maxSteps !== undefined) {
+            if (rawBudget.maxSteps === null) {
+              parsedBudget.maxSteps = null;
+            } else if (
+              typeof rawBudget.maxSteps === 'number' &&
+              Number.isFinite(rawBudget.maxSteps) &&
+              rawBudget.maxSteps > 0
+            ) {
+              parsedBudget.maxSteps = Math.floor(rawBudget.maxSteps);
+            } else {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_BUDGET',
+                error: 'budget.maxSteps must be a positive integer or null.',
+              });
+              return true;
+            }
+          }
+          if (rawBudget.maxSpendUsd !== undefined) {
+            if (rawBudget.maxSpendUsd === null) {
+              parsedBudget.maxSpendUsd = null;
+            } else if (
+              typeof rawBudget.maxSpendUsd === 'number' &&
+              Number.isFinite(rawBudget.maxSpendUsd) &&
+              rawBudget.maxSpendUsd > 0
+            ) {
+              parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
+            } else {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'INVALID_BUDGET',
+                error: 'budget.maxSpendUsd must be a positive number or null.',
+              });
+              return true;
+            }
+          }
+          initialBudget = parsedBudget;
+        }
+
         const session = host.createSession({
           ...(typeof body.title === 'string' ? { title: body.title } : {}),
           ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
           ...(isValidManagedProviderId(body.provider) ? { provider: body.provider } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(initialBudget ? { budget: initialBudget } : {}),
         });
 
         if (initialPrompt) {
@@ -913,6 +906,10 @@ export function createManagedAgentRouteController(
             ...(initialPrompt.autoRouteAsk ? { autoRouteAsk: true } : {}),
             ...(initialPrompt.includeStageFrame !== undefined
               ? { includeStageFrame: initialPrompt.includeStageFrame }
+              : {}),
+            ...(initialPrompt.priority ? { priority: initialPrompt.priority } : {}),
+            ...(initialPrompt.scheduledFor !== undefined
+              ? { scheduledFor: initialPrompt.scheduledFor }
               : {}),
           });
           sendJson(res, 201, { ok: true, ...submitted });
@@ -935,6 +932,380 @@ export function createManagedAgentRouteController(
         sendErrorFromException(sendJson, res, err);
       }
       return true;
+    }
+
+    // GET / POST /api/managed/queue
+    if (pathname === '/api/managed/queue') {
+      if (method === 'GET') {
+        sendJson(res, 200, host.getQueueSnapshot());
+        return true;
+      }
+      if (method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const prompt =
+            typeof body.prompt === 'string'
+              ? body.prompt
+              : typeof body.text === 'string'
+                ? body.text
+                : '';
+          if (!prompt.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_PROMPT',
+              error: 'Non-empty prompt is required.',
+            });
+            return true;
+          }
+          if (body.priority !== undefined && !parsePriorityInput(body.priority)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PRIORITY',
+              error: 'priority must be one of URGENT, HIGH, MEDIUM, or LOW.',
+            });
+            return true;
+          }
+          const scheduledFor = parseOptionalEpochMs(body.scheduledFor);
+          if (body.scheduledFor !== undefined && scheduledFor === undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SCHEDULED_FOR',
+              error: 'scheduledFor must be a valid epoch timestamp or ISO date string.',
+            });
+            return true;
+          }
+          const task = host.enqueueTask({
+            prompt,
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+            ...(parsePriorityInput(body.priority)
+              ? { priority: parsePriorityInput(body.priority) }
+              : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+            ...(body.status === 'paused' ? { status: 'paused' } : {}),
+          });
+          sendJson(res, 201, { ok: true, task });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // /api/managed/queue/:id(/(pause|resume|cancel))?
+    const queueMatch = pathname.match(
+      /^\/api\/managed\/queue\/([^/]+)(?:\/(pause|resume|cancel))?$/,
+    );
+    if (queueMatch) {
+      let taskId: string;
+      try {
+        taskId = decodeURIComponent(queueMatch[1]!);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed task ID' });
+        return true;
+      }
+      const subAction = queueMatch[2];
+
+      if (subAction && method === 'POST') {
+        try {
+          const nextStatus: ManagedQueuedTaskStatus =
+            subAction === 'pause' ? 'paused' : subAction === 'resume' ? 'queued' : 'cancelled';
+          const updated = await host.updateQueuedTask(taskId, { status: nextStatus });
+          if (!updated) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Queued task not found: ${taskId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, task: updated });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (!subAction && method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req);
+          if (body.priority !== undefined && !parsePriorityInput(body.priority)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PRIORITY',
+              error: 'priority must be one of URGENT, HIGH, MEDIUM, or LOW.',
+            });
+            return true;
+          }
+          const scheduledFor = parseOptionalEpochMs(body.scheduledFor);
+          if (body.scheduledFor !== undefined && scheduledFor === undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SCHEDULED_FOR',
+              error: 'scheduledFor must be a valid epoch timestamp or ISO date string.',
+            });
+            return true;
+          }
+          const rawStatus = body.status;
+          const allowedPatchStatuses = new Set<ManagedQueuedTaskStatus>([
+            'queued',
+            'paused',
+            'cancelled',
+          ]);
+          if (
+            rawStatus !== undefined &&
+            (typeof rawStatus !== 'string' ||
+              !allowedPatchStatuses.has(rawStatus as ManagedQueuedTaskStatus))
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_STATUS',
+              error: 'status must be one of "queued", "paused", or "cancelled".',
+            });
+            return true;
+          }
+          const updated = await host.updateQueuedTask(taskId, {
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(parsePriorityInput(body.priority)
+              ? { priority: parsePriorityInput(body.priority) }
+              : {}),
+            ...(rawStatus !== undefined ? { status: rawStatus as ManagedQueuedTaskStatus } : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+          });
+          if (!updated) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Queued task not found: ${taskId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, task: updated });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (!subAction && method === 'DELETE') {
+        try {
+          const deleted = host.deleteQueuedTask(taskId);
+          if (!deleted) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Queued task not found: ${taskId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, deleted: true, id: taskId });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // GET / POST /api/managed/schedules
+    if (pathname === '/api/managed/schedules') {
+      if (method === 'GET') {
+        sendJson(res, 200, host.listSchedules());
+        return true;
+      }
+      if (method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const prompt =
+            typeof body.prompt === 'string'
+              ? body.prompt
+              : typeof body.text === 'string'
+                ? body.text
+                : '';
+          if (!prompt.trim()) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'EMPTY_PROMPT',
+              error: 'Non-empty prompt is required.',
+            });
+            return true;
+          }
+          if (body.priority !== undefined && !parsePriorityInput(body.priority)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PRIORITY',
+              error: 'priority must be one of URGENT, HIGH, MEDIUM, or LOW.',
+            });
+            return true;
+          }
+          const rawType = body.scheduleType;
+          const scheduleType: ManagedTaskScheduleType =
+            rawType === 'cron' || (!rawType && typeof body.cronExpression === 'string')
+              ? 'cron'
+              : 'once';
+          const scheduledFor = parseOptionalEpochMs(body.scheduledFor);
+          if (body.scheduledFor !== undefined && scheduledFor === undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SCHEDULED_FOR',
+              error: 'scheduledFor must be a valid epoch timestamp or ISO date string.',
+            });
+            return true;
+          }
+          const misfirePolicy: ManagedScheduleMisfirePolicy | undefined =
+            body.misfirePolicy === 'skip'
+              ? 'skip'
+              : body.misfirePolicy === 'coalesce'
+                ? 'coalesce'
+                : undefined;
+          const schedule = host.createSchedule({
+            prompt,
+            scheduleType,
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+            ...(parsePriorityInput(body.priority)
+              ? { priority: parsePriorityInput(body.priority) }
+              : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+            ...(typeof body.cronExpression === 'string'
+              ? { cronExpression: body.cronExpression }
+              : {}),
+            ...(typeof body.timezone === 'string' ? { timezone: body.timezone } : {}),
+            ...(misfirePolicy ? { misfirePolicy } : {}),
+            ...(body.status === 'paused' ? { status: 'paused' } : {}),
+          });
+          sendJson(res, 201, { ok: true, schedule });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+    }
+
+    // /api/managed/schedules/:id(/(pause|resume|cancel))?
+    const scheduleMatch = pathname.match(
+      /^\/api\/managed\/schedules\/([^/]+)(?:\/(pause|resume|cancel))?$/,
+    );
+    if (scheduleMatch) {
+      let scheduleId: string;
+      try {
+        scheduleId = decodeURIComponent(scheduleMatch[1]!);
+      } catch {
+        sendJson(res, 400, { ok: false, error: 'Malformed schedule ID' });
+        return true;
+      }
+      const subAction = scheduleMatch[2];
+
+      if (subAction && method === 'POST') {
+        try {
+          const nextStatus: ManagedTaskScheduleStatus =
+            subAction === 'pause' ? 'paused' : subAction === 'resume' ? 'active' : 'cancelled';
+          const updated = host.updateSchedule(scheduleId, { status: nextStatus });
+          if (!updated) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Schedule not found: ${scheduleId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, schedule: updated });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (!subAction && method === 'PATCH') {
+        try {
+          const body = await readJsonBody(req);
+          if (body.priority !== undefined && !parsePriorityInput(body.priority)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PRIORITY',
+              error: 'priority must be one of URGENT, HIGH, MEDIUM, or LOW.',
+            });
+            return true;
+          }
+          const scheduledFor = parseOptionalEpochMs(body.scheduledFor);
+          if (body.scheduledFor !== undefined && scheduledFor === undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SCHEDULED_FOR',
+              error: 'scheduledFor must be a valid epoch timestamp or ISO date string.',
+            });
+            return true;
+          }
+          const allowedScheduleStatuses = new Set<ManagedTaskScheduleStatus>([
+            'active',
+            'paused',
+            'cancelled',
+          ]);
+          if (
+            body.status !== undefined &&
+            (typeof body.status !== 'string' ||
+              !allowedScheduleStatuses.has(body.status as ManagedTaskScheduleStatus))
+          ) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_STATUS',
+              error: 'status must be one of "active", "paused", or "cancelled".',
+            });
+            return true;
+          }
+          const updated = host.updateSchedule(scheduleId, {
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(typeof body.prompt === 'string' ? { prompt: body.prompt } : {}),
+            ...(parsePriorityInput(body.priority)
+              ? { priority: parsePriorityInput(body.priority) }
+              : {}),
+            ...(body.scheduleType === 'once' || body.scheduleType === 'cron'
+              ? { scheduleType: body.scheduleType }
+              : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
+            ...(body.cronExpression === null || typeof body.cronExpression === 'string'
+              ? { cronExpression: body.cronExpression }
+              : {}),
+            ...(typeof body.timezone === 'string' ? { timezone: body.timezone } : {}),
+            ...(body.misfirePolicy === 'coalesce' || body.misfirePolicy === 'skip'
+              ? { misfirePolicy: body.misfirePolicy }
+              : {}),
+            ...(body.status !== undefined
+              ? { status: body.status as ManagedTaskScheduleStatus }
+              : {}),
+          });
+          if (!updated) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Schedule not found: ${scheduleId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, schedule: updated });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
+
+      if (!subAction && method === 'DELETE') {
+        try {
+          const deleted = host.deleteSchedule(scheduleId);
+          if (!deleted) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Schedule not found: ${scheduleId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, deleted: true, id: scheduleId });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
+      }
     }
 
     // GET /api/managed/events (SSE stream ?sessionId=...&afterSeq=...)
@@ -1034,6 +1405,51 @@ export function createManagedAgentRouteController(
       return true;
     }
 
+    // Session step screenshot media route: GET /api/managed/sessions/:id/screenshots/:filename
+    const screenshotMatch = pathname.match(
+      /^\/api\/managed\/sessions\/([^/]+)\/screenshots\/([^/]+)$/,
+    );
+    if (screenshotMatch) {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+        return true;
+      }
+      let sessionId: string;
+      let filename: string;
+      try {
+        sessionId = decodeURIComponent(screenshotMatch[1]!);
+        filename = decodeURIComponent(screenshotMatch[2]!);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_PATH', error: 'Malformed screenshot path' });
+        return true;
+      }
+      if (!isValidScreenshotSessionId(sessionId) || !isValidScreenshotFilename(filename)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_SCREENSHOT_REF',
+          error: 'Invalid session ID or screenshot filename',
+        });
+        return true;
+      }
+      const media = host.readStepScreenshot(sessionId, filename);
+      if (!media) {
+        sendJson(res, 404, {
+          ok: false,
+          code: 'NOT_FOUND',
+          error: 'Step screenshot not found',
+        });
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': media.mimeType,
+        'Content-Length': String(media.bytes),
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(media.data);
+      return true;
+    }
+
     // Session item & sub-resource routes: /api/managed/sessions/:id(/...)
     const sessionMatch = pathname.match(
       /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer))?$/,
@@ -1066,25 +1482,103 @@ export function createManagedAgentRouteController(
         if (method === 'PATCH') {
           try {
             const body = await readJsonBody(req);
-            const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-            if (!rawTitle) {
+            const hasTitle = body.title !== undefined;
+            const hasBudget = body.budget !== undefined;
+            if (!hasTitle && !hasBudget) {
               sendJson(res, 400, {
                 ok: false,
                 code: 'INVALID_TITLE',
-                error: 'Non-empty title is required.',
+                error: 'Non-empty title or budget is required.',
               });
               return true;
             }
-            const renamed = host.renameSession(sessionId, rawTitle);
-            if (!renamed) {
-              sendJson(res, 404, {
-                ok: false,
-                code: 'NOT_FOUND',
-                error: `Managed session not found: ${sessionId}`,
-              });
-              return true;
+
+            let updated: ReturnType<typeof host.renameSession> = null;
+
+            if (hasTitle) {
+              const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+              if (!rawTitle) {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: 'INVALID_TITLE',
+                  error: 'Non-empty title is required.',
+                });
+                return true;
+              }
+              updated = host.renameSession(sessionId, rawTitle);
+              if (!updated) {
+                sendJson(res, 404, {
+                  ok: false,
+                  code: 'NOT_FOUND',
+                  error: `Managed session not found: ${sessionId}`,
+                });
+                return true;
+              }
             }
-            sendJson(res, 200, { ok: true, session: renamed });
+
+            if (hasBudget) {
+              if (body.budget === null) {
+                updated = host.updateSessionBudget(sessionId, null);
+              } else if (typeof body.budget === 'object' && !Array.isArray(body.budget)) {
+                const rawBudget = body.budget as Record<string, unknown>;
+                const parsedBudget: { maxSteps?: number | null; maxSpendUsd?: number | null } = {};
+                if (rawBudget.maxSteps !== undefined) {
+                  if (rawBudget.maxSteps === null) {
+                    parsedBudget.maxSteps = null;
+                  } else if (
+                    typeof rawBudget.maxSteps === 'number' &&
+                    Number.isFinite(rawBudget.maxSteps) &&
+                    rawBudget.maxSteps > 0
+                  ) {
+                    parsedBudget.maxSteps = Math.floor(rawBudget.maxSteps);
+                  } else {
+                    sendJson(res, 400, {
+                      ok: false,
+                      code: 'INVALID_BUDGET',
+                      error: 'budget.maxSteps must be a positive integer or null.',
+                    });
+                    return true;
+                  }
+                }
+                if (rawBudget.maxSpendUsd !== undefined) {
+                  if (rawBudget.maxSpendUsd === null) {
+                    parsedBudget.maxSpendUsd = null;
+                  } else if (
+                    typeof rawBudget.maxSpendUsd === 'number' &&
+                    Number.isFinite(rawBudget.maxSpendUsd) &&
+                    rawBudget.maxSpendUsd > 0
+                  ) {
+                    parsedBudget.maxSpendUsd = rawBudget.maxSpendUsd;
+                  } else {
+                    sendJson(res, 400, {
+                      ok: false,
+                      code: 'INVALID_BUDGET',
+                      error: 'budget.maxSpendUsd must be a positive number or null.',
+                    });
+                    return true;
+                  }
+                }
+                updated = host.updateSessionBudget(sessionId, parsedBudget);
+              } else {
+                sendJson(res, 400, {
+                  ok: false,
+                  code: 'INVALID_BUDGET',
+                  error: 'budget must be an object or null.',
+                });
+                return true;
+              }
+
+              if (!updated) {
+                sendJson(res, 404, {
+                  ok: false,
+                  code: 'NOT_FOUND',
+                  error: `Managed session not found: ${sessionId}`,
+                });
+                return true;
+              }
+            }
+
+            sendJson(res, 200, { ok: true, session: updated });
           } catch (err) {
             sendErrorFromException(sendJson, res, err);
           }
@@ -1162,6 +1656,23 @@ export function createManagedAgentRouteController(
             });
             return true;
           }
+          if (body.priority !== undefined && !parsePriorityInput(body.priority)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_PRIORITY',
+              error: 'priority must be one of URGENT, HIGH, MEDIUM, or LOW.',
+            });
+            return true;
+          }
+          const scheduledFor = parseOptionalEpochMs(body.scheduledFor);
+          if (body.scheduledFor !== undefined && scheduledFor === undefined) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_SCHEDULED_FOR',
+              error: 'scheduledFor must be a valid epoch timestamp or ISO date string.',
+            });
+            return true;
+          }
           const submitted = await host.submitInput(sessionId, text, {
             mode: (rawMode as ManagedInputMode | undefined) ?? 'auto',
             ...(images ? { images } : {}),
@@ -1169,6 +1680,10 @@ export function createManagedAgentRouteController(
             ...(typeof body.includeStageFrame === 'boolean'
               ? { includeStageFrame: body.includeStageFrame }
               : {}),
+            ...(parsePriorityInput(body.priority)
+              ? { priority: parsePriorityInput(body.priority) }
+              : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor } : {}),
           });
           sendJson(res, 200, { ok: true, ...submitted });
         } catch (err) {

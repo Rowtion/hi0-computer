@@ -122,6 +122,10 @@ const MAX_SURFACE_BUFFER_FRAMES = 32;
 const MAX_SURFACE_BUFFER_PATCHES = MAX_SURFACE_BUFFER_FRAMES - 1;
 const SHADOW_VIEWER_CLIENT_ID = '__hi0_shadow__';
 const MAX_VIEWER_ACK_BUFFERED_BYTES = 4 * 1024 * 1024;
+const MAX_BACKPRESSURE_ACK_RETRIES = 10;
+const DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_PENDING_UPSTREAM_FRAMES = 256;
+const DEFAULT_MAX_PENDING_UPSTREAM_BYTES = 4 * 1024 * 1024;
 
 function buildSetSuspendedCallFrame(suspended: boolean): Buffer {
   const buf = Buffer.alloc(11);
@@ -302,6 +306,18 @@ export class DisplayProtocolLedger {
     }
   }
 
+  buildSurfaceBufferFrames(): Buffer[] {
+    const out: Buffer[] = [];
+    for (const log of this.surfaceBuffers.values()) {
+      if (log.base) out.push(log.base);
+      for (let i = 0; i < log.count; i++) {
+        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
+        if (patch) out.push(patch);
+      }
+    }
+    return out;
+  }
+
   buildSnapshotFrames(): Buffer[] {
     const out: Buffer[] = [];
     for (const f of this.features) out.push(f);
@@ -315,12 +331,8 @@ export class DisplayProtocolLedger {
       }
     }
 
-    for (const log of this.surfaceBuffers.values()) {
-      if (log.base) out.push(log.base);
-      for (let i = 0; i < log.count; i++) {
-        const patch = log.patches[(log.head + i) % MAX_SURFACE_BUFFER_PATCHES];
-        if (patch) out.push(patch);
-      }
+    for (const f of this.buildSurfaceBufferFrames()) {
+      out.push(f);
     }
 
     if (this.syncedFrame) {
@@ -350,6 +362,18 @@ export interface DisplayMuxOptions {
   createUpstream?: (url: string) => WebSocket;
   log?: (msg: string) => void;
   /**
+   * Max ms to wait for the upstream WebSocket opening handshake before aborting (default 5000ms).
+   */
+  handshakeTimeoutMs?: number;
+  /**
+   * Max queued pre-open frames while upstream is CONNECTING before aborting (default 256).
+   */
+  maxPendingUpstreamFrames?: number;
+  /**
+   * Max queued pre-open bytes while upstream is CONNECTING before aborting (default 4 MiB).
+   */
+  maxPendingUpstreamBytes?: number;
+  /**
    * Max ms to hold a ShadowCompositor FRAME_ACK waiting for a real UI viewer before flushing it.
    * Prevents occluded/App-Napped macOS WKWebView tabs from throttling Wayland to <1 FPS (default 32ms).
    */
@@ -361,6 +385,9 @@ export class DisplayMux {
   private readonly canForwardInput: (clientId: string) => boolean;
   private readonly createUpstream: (url: string) => WebSocket;
   private readonly log: (msg: string) => void;
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxPendingUpstreamFrames: number;
+  private readonly maxPendingUpstreamBytes: number;
   private readonly deferredShadowAckDeadlineMs: number;
 
   private upstream: WebSocket | null = null;
@@ -368,6 +395,7 @@ export class DisplayMux {
   private upstreamFramesReceived = false;
   private upstreamSuspended = false;
   private pendingUpstream: Buffer[] = [];
+  private pendingUpstreamBytes = 0;
   private ledger = new DisplayProtocolLedger();
   private viewers = new Map<number, ViewerRecord>();
   private activeViewportViewerId: number | null = null;
@@ -381,8 +409,31 @@ export class DisplayMux {
   constructor(options: DisplayMuxOptions) {
     this.upstreamWsUrl = options.upstreamWsUrl;
     this.canForwardInput = options.canForwardInput;
+    this.handshakeTimeoutMs =
+      typeof options.handshakeTimeoutMs === 'number' &&
+      Number.isFinite(options.handshakeTimeoutMs) &&
+      options.handshakeTimeoutMs > 0
+        ? Math.round(options.handshakeTimeoutMs)
+        : DEFAULT_UPSTREAM_HANDSHAKE_TIMEOUT_MS;
+    this.maxPendingUpstreamFrames =
+      typeof options.maxPendingUpstreamFrames === 'number' &&
+      Number.isFinite(options.maxPendingUpstreamFrames) &&
+      options.maxPendingUpstreamFrames > 0
+        ? Math.floor(options.maxPendingUpstreamFrames)
+        : DEFAULT_MAX_PENDING_UPSTREAM_FRAMES;
+    this.maxPendingUpstreamBytes =
+      typeof options.maxPendingUpstreamBytes === 'number' &&
+      Number.isFinite(options.maxPendingUpstreamBytes) &&
+      options.maxPendingUpstreamBytes > 0
+        ? Math.floor(options.maxPendingUpstreamBytes)
+        : DEFAULT_MAX_PENDING_UPSTREAM_BYTES;
     this.createUpstream =
-      options.createUpstream ?? ((url) => new WebSocket(url, { perMessageDeflate: false }));
+      options.createUpstream ??
+      ((url) =>
+        new WebSocket(url, {
+          perMessageDeflate: false,
+          handshakeTimeout: this.handshakeTimeoutMs,
+        }));
     this.log = options.log ?? (() => {});
     this.deferredShadowAckDeadlineMs =
       typeof options.deferredShadowAckDeadlineMs === 'number' &&
@@ -500,6 +551,21 @@ export class DisplayMux {
     return false;
   }
 
+  private hasBackpressuredRealViewer(): boolean {
+    for (const v of this.viewers.values()) {
+      if (
+        !this.isShadowViewer(v.clientId) &&
+        v.syncedSent &&
+        !v.suspended &&
+        v.ws.readyState === WebSocket.OPEN &&
+        v.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private clearDeferredShadowAckTimers(): void {
     for (const timer of this.deferredShadowAckTimers.values()) {
       clearTimeout(timer);
@@ -535,13 +601,17 @@ export class DisplayMux {
     }
   }
 
-  private scheduleDeferredShadowAckFallback(key: string): void {
+  private scheduleDeferredShadowAckFallback(key: string, attempt = 0): void {
     if (this.deferredShadowAckDeadlineMs <= 0 || this.deferredShadowAckTimers.has(key)) return;
     const timer = setTimeout(() => {
       this.deferredShadowAckTimers.delete(key);
       if (this.closing || !this.upstream || this.ackedSerials.has(key)) return;
       const frame = this.deferredShadowAcks.get(key);
       if (!frame) return;
+      if (this.hasBackpressuredRealViewer() && attempt < MAX_BACKPRESSURE_ACK_RETRIES) {
+        this.scheduleDeferredShadowAckFallback(key, attempt + 1);
+        return;
+      }
       this.markAcked(key);
       this.sendToUpstream(frame);
     }, this.deferredShadowAckDeadlineMs);
@@ -574,7 +644,7 @@ export class DisplayMux {
           }
           return;
         }
-        if (stillAlive.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES && attempt < 10) {
+        if (stillAlive.ws.bufferedAmount > MAX_VIEWER_ACK_BUFFERED_BYTES && attempt < MAX_BACKPRESSURE_ACK_RETRIES) {
           this.scheduleBackpressuredAck(stillAlive, key, frame, attempt + 1);
           return;
         }
@@ -611,6 +681,17 @@ export class DisplayMux {
     this.viewers.clear();
   }
 
+  private replaySurfaceBuffersTo(viewer: ViewerRecord): void {
+    if (viewer.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.checkViewerBufferLimit(viewer)) return;
+    const frames = this.ledger.buildSurfaceBufferFrames();
+    for (const frame of frames) {
+      if (viewer.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.checkViewerBufferLimit(viewer)) return;
+      viewer.ws.send(frame, { binary: true });
+    }
+  }
+
   private replayLedgerTo(viewer: ViewerRecord): void {
     if (viewer.ws.readyState !== WebSocket.OPEN) return;
     if (!this.checkViewerBufferLimit(viewer)) return;
@@ -639,17 +720,23 @@ export class DisplayMux {
     return true;
   }
 
-  private openUpstream(): void {
-    if (this.upstream || this.closing) return;
-    this.ledger.reset();
+  private resetUpstreamState(): void {
     this.upstreamInitSent = false;
     this.upstreamFramesReceived = false;
     this.upstreamSuspended = false;
     this.pendingUpstream = [];
+    this.pendingUpstreamBytes = 0;
+    this.activeViewportViewerId = null;
     this.ackedSerials.clear();
     this.deferredShadowAcks.clear();
     this.clearDeferredShadowAckTimers();
     this.clearBackpressureTimersForViewer();
+    this.ledger.reset();
+  }
+
+  private openUpstream(): void {
+    if (this.upstream || this.closing) return;
+    this.resetUpstreamState();
 
     const up = this.createUpstream(this.upstreamWsUrl);
     this.upstream = up;
@@ -658,7 +745,9 @@ export class DisplayMux {
       if (this.upstream !== up) return;
       this.log(`[hi0-mux] upstream open url=${this.upstreamWsUrl}`);
       while (this.pendingUpstream.length > 0 && up.readyState === WebSocket.OPEN) {
-        up.send(this.pendingUpstream.shift()!);
+        const next = this.pendingUpstream.shift()!;
+        this.pendingUpstreamBytes = Math.max(0, this.pendingUpstreamBytes - next.byteLength);
+        up.send(next);
       }
     });
 
@@ -669,13 +758,43 @@ export class DisplayMux {
       this.ledger.ingest(buf, { immutable: true });
       const nowSynced = this.ledger.isSynced();
 
+      let suspendedPayload: Buffer | null | undefined;
+      const getSuspendedPayload = (): Buffer | null => {
+        if (suspendedPayload !== undefined) return suspendedPayload;
+        const kept: Buffer[] = [];
+        let droppedAny = false;
+        for (const frame of splitStreamV2Frames(buf)) {
+          if (frame.length === 0) continue;
+          const t = frame[0];
+          if (t === FRAME_BUFFER || t === FRAME_BUFFER_LZ || t === FRAME_COMMIT) {
+            droppedAny = true;
+            continue;
+          }
+          kept.push(frame);
+        }
+        if (kept.length === 0) {
+          suspendedPayload = null;
+        } else if (!droppedAny) {
+          suspendedPayload = buf;
+        } else {
+          suspendedPayload = kept.length === 1 ? kept[0] : Buffer.concat(kept);
+        }
+        return suspendedPayload;
+      };
+
       for (const viewer of this.viewers.values()) {
         if (viewer.ws.readyState !== WebSocket.OPEN) continue;
         if (!this.checkViewerBufferLimit(viewer)) continue;
         if (viewer.syncedSent) {
-          viewer.ws.send(buf, { binary: true });
+          const payload = viewer.suspended ? getSuspendedPayload() : buf;
+          if (payload !== null) {
+            viewer.ws.send(payload, { binary: true });
+          }
         } else if (viewer.receivesInitialStream) {
-          viewer.ws.send(buf, { binary: true });
+          const payload = viewer.suspended ? getSuspendedPayload() : buf;
+          if (payload !== null) {
+            viewer.ws.send(payload, { binary: true });
+          }
           if (nowSynced) {
             viewer.syncedSent = true;
           }
@@ -690,28 +809,28 @@ export class DisplayMux {
       if (this.upstream !== up) return;
       this.log(`[hi0-mux] upstream closed code=${code} reason=${reason.toString()}`);
       this.upstream = null;
-      this.upstreamInitSent = false;
-      this.upstreamFramesReceived = false;
-      this.upstreamSuspended = false;
-      this.pendingUpstream = [];
-      this.activeViewportViewerId = null;
-      this.ledger.reset();
+      this.resetUpstreamState();
 
       // Notify viewers cleanly so they reconnect if still open (never propagate 4000 takenOver unless real)
       const safeCode = code === 4000 ? 4000 : 1001;
-      for (const viewer of Array.from(this.viewers.values())) {
+      const viewersToClose = Array.from(this.viewers.values());
+      this.viewers.clear();
+      for (const viewer of viewersToClose) {
         if (viewer.ws.readyState === WebSocket.OPEN) {
-          viewer.ws.close(safeCode, reason.toString());
+          try {
+            viewer.ws.close(safeCode, reason.toString());
+          } catch {
+            // Ignore
+          }
         }
       }
-      this.viewers.clear();
     });
 
     up.on('error', (err) => {
       if (this.upstream !== up) return;
       this.log(`[hi0-mux] upstream error: ${err.message}`);
       try {
-        up.close();
+        up.terminate();
       } catch {
         // Ignore
       }
@@ -721,16 +840,7 @@ export class DisplayMux {
   private closeUpstream(): void {
     const up = this.upstream;
     this.upstream = null;
-    this.upstreamInitSent = false;
-    this.upstreamFramesReceived = false;
-    this.upstreamSuspended = false;
-    this.pendingUpstream = [];
-    this.activeViewportViewerId = null;
-    this.ackedSerials.clear();
-    this.deferredShadowAcks.clear();
-    this.clearDeferredShadowAckTimers();
-    this.clearBackpressureTimersForViewer();
-    this.ledger.reset();
+    this.resetUpstreamState();
     if (up) {
       try {
         if (up.readyState === WebSocket.OPEN || up.readyState === WebSocket.CONNECTING) {
@@ -748,7 +858,34 @@ export class DisplayMux {
     if (up.readyState === WebSocket.OPEN) {
       up.send(payload);
     } else if (up.readyState === WebSocket.CONNECTING) {
+      const nextCount = this.pendingUpstream.length + 1;
+      const nextBytes = this.pendingUpstreamBytes + payload.byteLength;
+      if (nextCount > this.maxPendingUpstreamFrames || nextBytes > this.maxPendingUpstreamBytes) {
+        this.log(
+          `[hi0-mux] pendingUpstream cap exceeded (frames=${nextCount}/${this.maxPendingUpstreamFrames}, bytes=${nextBytes}/${this.maxPendingUpstreamBytes}); terminating stalled upstream`,
+        );
+        this.upstream = null;
+        this.resetUpstreamState();
+        try {
+          up.terminate();
+        } catch {
+          // Ignore
+        }
+        const viewersToClose = Array.from(this.viewers.values());
+        this.viewers.clear();
+        for (const viewer of viewersToClose) {
+          if (viewer.ws.readyState === WebSocket.OPEN) {
+            try {
+              viewer.ws.close(1001, 'Upstream stalled');
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        return;
+      }
       this.pendingUpstream.push(payload);
+      this.pendingUpstreamBytes = nextBytes;
     }
   }
 
@@ -770,14 +907,11 @@ export class DisplayMux {
             this.deferredShadowAcks.set(key, Buffer.from(frame));
             this.scheduleDeferredShadowAckFallback(key);
             if (this.deferredShadowAcks.size > MAX_DEFERRED_SHADOW_ACKS) {
-              const oldest = this.deferredShadowAcks.keys().next().value;
-              if (oldest) {
-                this.deferredShadowAcks.delete(oldest);
-                const t = this.deferredShadowAckTimers.get(oldest);
-                if (t) {
-                  clearTimeout(t);
-                  this.deferredShadowAckTimers.delete(oldest);
-                }
+              const oldestEntry = this.deferredShadowAcks.entries().next().value;
+              if (oldestEntry) {
+                const [oldestKey, oldestFrame] = oldestEntry;
+                this.markAcked(oldestKey);
+                outFrames.push(oldestFrame);
               }
             }
           }
@@ -816,6 +950,7 @@ export class DisplayMux {
         // the shared upstream or holding ShadowCompositor ACKs hostage while other viewers are open.
         if (op === 5 && frame.length >= 11) {
           const isSuspended = frame.readUInt32LE(7) !== 0;
+          const wasSuspended = viewer.suspended;
           viewer.suspended = isSuspended;
           if (isSuspended && !this.hasSyncedRealViewer() && this.deferredShadowAcks.size > 0) {
             this.flushDeferredShadowAcks();
@@ -826,6 +961,12 @@ export class DisplayMux {
             }
             this.upstreamSuspended = true;
           } else {
+            if (wasSuspended && viewer.syncedSent) {
+              this.replaySurfaceBuffersTo(viewer);
+              if (!this.viewers.has(viewer.id)) {
+                continue;
+              }
+            }
             this.upstreamSuspended = false;
           }
         }

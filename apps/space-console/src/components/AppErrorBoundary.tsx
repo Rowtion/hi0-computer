@@ -5,7 +5,7 @@ import { formatCrashDetails } from '../lib/crash-report';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { useDocumentTitle } from '../lib/use-document-title';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
-import { HI0_ISSUES_URL } from '../settings/diagnostics-helpers';
+import { HI0_ISSUES_URL } from '../settings/diagnostics-links';
 import { ShellWindowChrome } from './ShellWindowChrome';
 
 const HI0_APP_VERSION = '0.4.0';

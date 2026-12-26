@@ -1,5 +1,4 @@
-import { createHash } from 'node:crypto';
-import { DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
+import { buildCdpHelperKey, DOM_SECRET_FIELD_CHECK_HELPER } from '../ui-commitment-guard.js';
 
 const DOM_DEEP_TRAVERSAL_SNIPPET = `
   const MAX_TRAVERSE_DEPTH = 8;
@@ -248,32 +247,112 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
 export const OBSERVE_EXPRESSION = `(snapId, maxNodes, rawQuery, includeTextSample = true) => {
   const limit = Math.max(1, Math.min(Number(maxNodes) || 60, 120));
   const queryNeedle = typeof rawQuery === 'string' ? rawQuery.trim().toLowerCase() : '';
+  const queryTokens = queryNeedle ? queryNeedle.split(/\\s+/).filter(Boolean) : [];
   const selector = 'a[href],button,input,textarea,select,option,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="option"],[role="tab"],[role="menuitem"],[role="menubar"],[role="treeitem"],[role="row"],[role="listitem"],[role="combobox"],[role="switch"],[role="gridcell"],[role="status"],[role="alert"],[role="heading"],[role="dialog"],[aria-live],h1,h2,h3,canvas,svg';
 ${DOM_DEEP_TRAVERSAL_SNIPPET}
   const { entries, scopes } = deepQueryAllWithScopes(document, selector);
   if (queryNeedle) {
-    const queryTokens = queryNeedle.split(/\\s+/).filter(Boolean);
-    const seenEls = new Set(entries.map((entry) => entry.el));
-    let extraMatches = 0;
-    for (const scope of scopes) {
-      if (extraMatches >= 12) break;
-      let candidates = [];
-      try {
-        candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
-      } catch {
-        continue;
+    if (queryTokens.length > 0) {
+      let anchorToken = queryTokens[0];
+      for (let ti = 1; ti < queryTokens.length; ti++) {
+        if (queryTokens[ti].length > anchorToken.length) {
+          anchorToken = queryTokens[ti];
+        }
       }
-      for (const candidate of candidates) {
+      const ALLOWED_TAGS = new Set(['P', 'SPAN', 'DIV', 'LI', 'TD', 'TH', 'LABEL', 'H4', 'H5', 'H6']);
+      const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+      const showTextFilter = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      let seenEls = null;
+      let extraMatches = 0;
+      for (const scope of scopes) {
         if (extraMatches >= 12) break;
-        if (seenEls.has(candidate) || candidate.children.length > 2) continue;
-        const rawText = String(candidate.textContent || '').toLowerCase();
-        if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
-        const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (!txt || txt.length > 180) continue;
-        if (txt.toLowerCase().includes(queryNeedle)) {
-          entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
-          seenEls.add(candidate);
-          extraMatches += 1;
+        const walkRoot = scope.root.body || scope.root.documentElement || scope.root;
+        if (!walkRoot) continue;
+        const scopeTextRaw = walkRoot.textContent;
+        if (typeof scopeTextRaw === 'string') {
+          const scopeText = scopeTextRaw.toLowerCase();
+          if (!scopeText || !queryTokens.every((tok) => scopeText.includes(tok))) continue;
+        }
+        if (!seenEls) {
+          seenEls = new Set();
+          for (let ei = 0; ei < entries.length; ei++) {
+            seenEls.add(entries[ei].el);
+          }
+        }
+        let usedTreeWalker = false;
+        const doc = scope.root.ownerDocument || scope.root || document;
+        if (typeof doc.createTreeWalker === 'function') {
+          let walker = null;
+          try {
+            walker = doc.createTreeWalker(walkRoot, showTextFilter);
+          } catch {}
+          if (walker) {
+            usedTreeWalker = true;
+            const checkedEls = new Set();
+            for (let textNode = walker.nextNode(); textNode; textNode = walker.nextNode()) {
+              if (extraMatches >= 12) break;
+              const parentEl = textNode.parentElement;
+              if (!parentEl) continue;
+              const parentTag = parentEl.tagName ? parentEl.tagName.toUpperCase() : '';
+              if (SKIP_TAGS.has(parentTag)) continue;
+              const nodeVal = textNode.nodeValue;
+              if (!nodeVal) continue;
+              if (!nodeVal.toLowerCase().includes(anchorToken)) {
+                const splitHost =
+                  parentEl.children && parentEl.children.length > 0 && parentEl.children.length <= 2
+                    ? parentEl
+                    : parentEl.parentElement &&
+                        parentEl.parentElement !== walkRoot &&
+                        parentEl.parentElement.children &&
+                        parentEl.parentElement.children.length <= 2
+                      ? parentEl.parentElement
+                      : null;
+                if (!splitHost || !String(splitHost.textContent || '').toLowerCase().includes(anchorToken)) {
+                  continue;
+                }
+              }
+              let cur = parentEl;
+              while (cur && cur !== walkRoot) {
+                if (extraMatches >= 12) break;
+                if (checkedEls.has(cur)) break;
+                checkedEls.add(cur);
+                const curTag = cur.tagName ? cur.tagName.toUpperCase() : '';
+                if (ALLOWED_TAGS.has(curTag) && !seenEls.has(cur) && cur.children.length <= 2) {
+                  const rawText = String(cur.textContent || '').toLowerCase();
+                  if (rawText && queryTokens.every((tok) => rawText.includes(tok))) {
+                    const txt = String(cur.innerText || cur.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (txt && txt.length <= 180 && txt.toLowerCase().includes(queryNeedle)) {
+                      entries.push({ el: cur, offsetX: scope.offsetX, offsetY: scope.offsetY });
+                      seenEls.add(cur);
+                      extraMatches += 1;
+                    }
+                  }
+                }
+                cur = cur.parentElement;
+              }
+            }
+          }
+        }
+        if (!usedTreeWalker) {
+          let candidates = [];
+          try {
+            candidates = scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6');
+          } catch {
+            continue;
+          }
+          for (const candidate of candidates) {
+            if (extraMatches >= 12) break;
+            if (seenEls.has(candidate) || candidate.children.length > 2) continue;
+            const rawText = String(candidate.textContent || '').toLowerCase();
+            if (!rawText || !queryTokens.every((tok) => rawText.includes(tok))) continue;
+            const txt = String(candidate.innerText || candidate.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!txt || txt.length > 180) continue;
+            if (txt.toLowerCase().includes(queryNeedle)) {
+              entries.push({ el: candidate, offsetX: scope.offsetX, offsetY: scope.offsetY });
+              seenEls.add(candidate);
+              extraMatches += 1;
+            }
+          }
         }
       }
     }
@@ -290,6 +369,11 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 
   const nodes = [];
   const chartRectIndexByKey = new Map();
+  const queryMatchesRedacted = queryNeedle
+    ? '[redacted]'.includes(queryNeedle) || queryNeedle.includes('redacted')
+    : false;
+  const sensitiveNameRe =
+    /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
   for (const entry of entries) {
     if (nodes.length >= limit) break;
     const el = entry.el;
@@ -297,6 +381,42 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const oy = entry.offsetY;
     const tag = el.tagName.toLowerCase();
     if (tag === 'option') continue;
+    let inputType;
+    let role;
+    if (queryNeedle) {
+      inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+      role = resolveDomRole(el, tag, inputType);
+      const bypassPreFilter =
+        tag === 'canvas' ||
+        tag === 'svg' ||
+        queryMatchesRedacted ||
+        Boolean(el.getAttribute('aria-labelledby')) ||
+        ('labels' in el && Boolean(el.labels && el.labels.length > 0)) ||
+        (typeof el.closest === 'function' && Boolean(el.closest('label'))) ||
+        (typeof el.querySelector === 'function' && Boolean(el.querySelector('slot'))) ||
+        (Boolean(el.shadowRoot) &&
+          typeof el.shadowRoot.querySelector === 'function' &&
+          Boolean(el.shadowRoot.querySelector('slot')));
+      if (!bypassPreFilter) {
+        const quickHay = [
+          role,
+          el.getAttribute('aria-label'),
+          el.getAttribute('placeholder'),
+          el.getAttribute('title'),
+          el.getAttribute('alt'),
+          el.getAttribute('name'),
+          el.id,
+          tag === 'a' && typeof el.href === 'string' && el.href ? el.href : '',
+          tag === 'a' ? el.getAttribute('href') : '',
+          'value' in el && typeof el.value === 'string' ? el.value : '',
+          el.textContent,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!queryTokens.every((tok) => quickHay.includes(tok))) continue;
+      }
+    }
     const rawRect = el.getBoundingClientRect();
     let rect = {
       left: rawRect.left + ox,
@@ -316,7 +436,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     const style = elWin.getComputedStyle(el);
     if (style.visibility === 'hidden' || style.display === 'none') continue;
-    const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : undefined;
+    if (inputType === undefined && tag === 'input') {
+      inputType = (el.getAttribute('type') || 'text').toLowerCase();
+    }
     if (tag === 'input' && (inputType === 'radio' || inputType === 'checkbox')) {
       const scope = resolveRootQueryScope(el);
       const lbl =
@@ -353,7 +475,9 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const existingChartIdx = chartKey ? chartRectIndexByKey.get(chartKey) : undefined;
     const nodeId = existingChartIdx !== undefined ? 'n' + (existingChartIdx + 1) : 'n' + (nodes.length + 1);
     snapMap[nodeId] = el;
-    const role = resolveDomRole(el, tag, inputType);
+    if (role === undefined) {
+      role = resolveDomRole(el, tag, inputType);
+    }
     const cx = Math.round(rect.left + rect.width / 2);
     const cy = Math.round(rect.top + rect.height / 2);
     const inViewport = cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
@@ -378,8 +502,6 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
     const dataSecret =
       el.hasAttribute('data-hi0-secret') ||
       (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-    const sensitiveNameRe =
-      /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
     const isEditableField =
       (tag === 'input' &&
         inputType !== 'button' &&
@@ -541,8 +663,7 @@ ${DOM_IDENTITY_HELPERS_SNIPPET}
 }`;
 
 export function buildObserveHelperKey(expression: string): string {
-  const shortHash = createHash('sha256').update(expression).digest('hex').slice(0, 12);
-  return `__hi0Observe_${shortHash}`;
+  return buildCdpHelperKey('__hi0Observe', expression);
 }
 
 export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
@@ -659,6 +780,11 @@ ${DOM_SECRET_FIELD_CHECK_HELPER}
   return { x: cx, y: cy, inViewport, hitMatches, viewport: { width: vw, height: vh }, isCombobox, hitProtected, url, title };
 }`;
 
+export const SCROLL_REF_INTO_VIEW_HELPER_KEY = buildCdpHelperKey(
+  '__hi0ScrollRef',
+  SCROLL_REF_INTO_VIEW_EXPRESSION,
+);
+
 export const PAGE_SUMMARY_EXPRESSION = `() => ({
   url: location.href,
   title: document.title,
@@ -712,6 +838,11 @@ export const CDP_POST_ACTION_SETTLE_EXPRESSION = `(isComboboxFill) => new Promis
   requestAnimationFrame(check);
 })`;
 
+export const CDP_POST_ACTION_SETTLE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0PostSettle',
+  CDP_POST_ACTION_SETTLE_EXPRESSION,
+);
+
 export const CDP_NAVIGATE_SETTLE_EXPRESSION = `(maxMs) => new Promise((resolve) => {
   let done = false;
   const finish = () => {
@@ -738,6 +869,11 @@ export const CDP_NAVIGATE_SETTLE_EXPRESSION = `(maxMs) => new Promise((resolve) 
     window.addEventListener('load', onReady, { once: true });
   }
 })`;
+
+export const CDP_NAVIGATE_SETTLE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0NavSettle',
+  CDP_NAVIGATE_SETTLE_EXPRESSION,
+);
 
 /**
  * Validate a CSS selector before passing it to `ui_wait` / `document.querySelector`.
@@ -1123,35 +1259,112 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   }, budget);
 })`;
 
-export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
-  return `(() => {
-    const dpr = window.devicePixelRatio || 1;
-    const re = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
-    const acSet = new Set(['current-password','new-password','one-time-code','cc-number','cc-csc']);
-    const rects = [];
-    const fullPage = ${Boolean(fullPage)};
-    const sx = fullPage ? (window.scrollX || 0) : 0;
-    const sy = fullPage ? (window.scrollY || 0) : 0;
-${DOM_DEEP_TRAVERSAL_SNIPPET}
-    for (const entry of deepQueryAllWithOffsets(document, 'input,textarea,[data-hi0-secret],[data-secret="true"]')) {
-      const el = entry.el;
-      const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-      const style = elWin.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      const tag = el.tagName.toLowerCase();
-      const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-      if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) continue;
-      const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/);
-      const dataSecret = el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true';
-      const hit = dataSecret || t === 'password' || ac.some((x) => acSet.has(x)) || [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')].filter(Boolean).some((s) => re.test(String(s)));
-      if (hit) {
-        rects.push({ x: (r.left + entry.offsetX + sx) * dpr, y: (r.top + entry.offsetY + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+export const CDP_WAIT_CONDITION_HELPER_KEY = buildCdpHelperKey(
+  '__hi0WaitCond',
+  CDP_WAIT_CONDITION_EXPRESSION,
+);
+
+export const SENSITIVE_RECTS_PROBE_EXPRESSION = `(fullPage) => {
+  const dpr = window.devicePixelRatio || 1;
+  const re = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+  const acSet = new Set(['current-password','new-password','one-time-code','cc-number','cc-csc']);
+  const rects = [];
+  const useFullPage = Boolean(fullPage);
+  const sx = useFullPage ? (window.scrollX || 0) : 0;
+  const sy = useFullPage ? (window.scrollY || 0) : 0;
+  const MAX_TRAVERSE_DEPTH = 8;
+  const MAX_SCANNED = 6000;
+  const SELECTOR = 'input:not([type="button" i]):not([type="submit" i]):not([type="reset" i]):not([type="checkbox" i]):not([type="radio" i]):not([type="file" i]):not([type="hidden" i]),textarea,[data-hi0-secret],[data-secret="true" i]';
+  const seenEls = new Set();
+  const seenRoots = new Set();
+  let scanned = 0;
+  const showElement = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_ELEMENT : 1;
+  const isSensitive = (el) => {
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    const t = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag === 'input' && (t === 'button' || t === 'submit' || t === 'reset' || t === 'checkbox' || t === 'radio' || t === 'file' || t === 'hidden')) return false;
+    if (t === 'password' || el.hasAttribute('data-hi0-secret') || (el.getAttribute('data-secret') || '').toLowerCase() === 'true') return true;
+    const acAttr = el.getAttribute('autocomplete');
+    if (acAttr) {
+      const acTokens = acAttr.toLowerCase().split(/\\s+/);
+      for (let i = 0; i < acTokens.length; i++) {
+        if (acSet.has(acTokens[i])) return true;
       }
     }
-    return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
-  })()`;
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr && re.test(String(nameAttr))) return true;
+    const idAttr = el.id;
+    if (idAttr && re.test(String(idAttr))) return true;
+    const ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel && re.test(String(ariaLabel))) return true;
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder && re.test(String(placeholder))) return true;
+    return false;
+  };
+  const visit = (root, ox, oy, depth) => {
+    if (!root || depth > MAX_TRAVERSE_DEPTH || seenRoots.has(root) || scanned >= MAX_SCANNED) return;
+    seenRoots.add(root);
+    try {
+      const matched = root.querySelectorAll(SELECTOR);
+      for (const el of matched) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        if (!isSensitive(el)) continue;
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const style = elWin.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        rects.push({ x: (r.left + ox + sx) * dpr, y: (r.top + oy + sy) * dpr, width: r.width * dpr, height: r.height * dpr });
+      }
+    } catch {}
+    if (depth >= MAX_TRAVERSE_DEPTH) return;
+    const ownerDoc = root.ownerDocument || root;
+    if (!ownerDoc || typeof ownerDoc.createTreeWalker !== 'function') return;
+    let walker = null;
+    try {
+      walker = ownerDoc.createTreeWalker(root, showElement);
+    } catch {
+      return;
+    }
+    let node = walker.nextNode();
+    while (node) {
+      scanned += 1;
+      if (scanned >= MAX_SCANNED) break;
+      if (node.shadowRoot) {
+        visit(node.shadowRoot, ox, oy, depth + 1);
+      }
+      const tagName = node.tagName ? node.tagName.toUpperCase() : '';
+      if (tagName === 'IFRAME' || tagName === 'FRAME') {
+        try {
+          const fdoc = node.contentDocument;
+          if (fdoc) {
+            const r = node.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+              const win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+              const cs = win.getComputedStyle(node);
+              const fx = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+              const fy = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+              visit(fdoc, ox + fx, oy + fy, depth + 1);
+            }
+          }
+        } catch {}
+      }
+      if (scanned >= MAX_SCANNED) break;
+      node = walker.nextNode();
+    }
+  };
+  visit(document, 0, 0, 0);
+  return { width: window.innerWidth || 0, height: window.innerHeight || 0, dpr, sensitiveRects: rects };
+}`;
+
+export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0SensitiveRects',
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
+);
+
+export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
+  return `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(${Boolean(fullPage)})`;
 }
 
 export const KEY_CODE_MAP: Record<string, { code: string; key: string; keyCode: number }> = {

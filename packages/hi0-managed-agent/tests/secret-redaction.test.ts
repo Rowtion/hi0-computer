@@ -5,9 +5,9 @@ import {
   REDACTED_VALUE,
   maskSecretToken,
   redactSecretText,
+  redactSecrets,
   redactStructuredValue,
 } from '../src/secret-redaction.js';
-import { redactSecrets } from '../src/untrusted.js';
 
 test('redactSecretText scrubs unified secret formats and remains idempotent across custom placeholders', () => {
   const sample = [

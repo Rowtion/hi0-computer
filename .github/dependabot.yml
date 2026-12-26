@@ -21,10 +21,29 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore"
+    ignore:
+      # Keep @types/node aligned with the pinned/bundled Node.js 22.15.0 runtime (.node-version).
+      - dependency-name: "@types/node"
+        versions:
+          - ">= 23.0.0"
+      # Vite 8 switches from Rollup to Rolldown and requires a dedicated vite.config.ts manualChunks migration.
+      - dependency-name: "vite"
+        versions:
+          - ">= 8.0.0"
+      - dependency-name: "@vitejs/plugin-react"
+        versions:
+          - ">= 6.0.0"
     groups:
+      vite-stack:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
       npm-minor-and-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          - "vite"
+          - "@vitejs/*"
         update-types:
           - "minor"
           - "patch"
@@ -38,9 +57,22 @@ updates:
     commit-message:
       prefix: "chore"
     groups:
+      win-shell-tauri-stack:
+        patterns:
+          - "tao"
+          - "wry"
+          - "tray-icon"
+          - "webview2-com*"
+          - "windows*"
       cargo-minor-and-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          - "tao"
+          - "wry"
+          - "tray-icon"
+          - "webview2-com*"
+          - "windows*"
         update-types:
           - "minor"
           - "patch"

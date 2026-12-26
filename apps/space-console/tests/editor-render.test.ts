@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import type { EditorLanguage } from '../src/lib/file-types';
-import { renderMarkdownDocument, tokenizeCodeLine } from '../src/native-apps/editor-render';
+import {
+  createIncrementalCodeHighlightCache,
+  renderHighlightedCode,
+  renderHighlightedCodeIncremental,
+  renderMarkdownDocument,
+  tokenizeCodeLine,
+} from '../src/native-apps/editor-render';
+
+(globalThis as { React?: unknown }).React = React;
 
 test('renderMarkdownDocument never infinite-loops on empty heading templates or fenced info strings', () => {
   // Exact 4-byte template produced by Text Editor "New Markdown" that previously froze Split/Preview
@@ -155,4 +165,67 @@ test('tokenizeCodeLine allocates zero RegExp instances per line across all langu
   } finally {
     globalThis.RegExp = OriginalRegExp;
   }
+});
+
+test('renderHighlightedCodeIncremental matches renderHighlightedCode across 1-byte, 7-byte, and 50-byte chunks and never re-tokenizes completed lines', () => {
+  const code = [
+    'export interface Metric { readonly value: number; }',
+    'export function double(m: Metric): number {',
+    '  const next = m.value * 2; // multiply',
+    '  return next + 1;',
+    '}',
+  ].join('\n');
+
+  for (const chunkSize of [1, 7, 50]) {
+    const cache = createIncrementalCodeHighlightCache();
+    for (let pos = chunkSize; pos <= code.length; pos += chunkSize) {
+      const slice = code.slice(0, pos);
+      const incNodes = renderHighlightedCodeIncremental(cache, slice, 'typescript');
+      const fullNodes = renderHighlightedCode(slice, 'typescript');
+      const incHtml = renderToStaticMarkup(React.createElement('code', null, incNodes));
+      const fullHtml = renderToStaticMarkup(React.createElement('code', null, fullNodes));
+      assert.equal(
+        incHtml,
+        fullHtml,
+        `Incremental highlight HTML diverged at chunkSize=${chunkSize}, pos=${pos}`,
+      );
+    }
+  }
+
+  // Verify completed lines keep exact ReactNode identity and are not re-tokenized on subsequent appends
+  const cache = createIncrementalCodeHighlightCache();
+  const step1 = 'const firstLine = 1;\nconst secondLine = 2;\nconst third';
+  const nodes1 = renderHighlightedCodeIncremental(cache, step1, 'typescript');
+  assert.equal(nodes1.length, 3);
+
+  const originalExec = RegExp.prototype.exec;
+  const scannedInputs: string[] = [];
+  RegExp.prototype.exec = function (input: string) {
+    scannedInputs.push(input);
+    return originalExec.call(this, input);
+  };
+
+  let nodes2: React.ReactNode[];
+  try {
+    nodes2 = renderHighlightedCodeIncremental(cache, `${step1}Line = 3;`, 'typescript');
+  } finally {
+    RegExp.prototype.exec = originalExec;
+  }
+
+  assert.equal(nodes2.length, 3);
+  assert.equal(nodes2[0], nodes1[0], 'Completed line 0 ReactNode must be reused');
+  assert.equal(nodes2[1], nodes1[1], 'Completed line 1 ReactNode must be reused');
+  assert.notEqual(nodes2[2], nodes1[2], 'Active trailing line must re-render');
+  assert.equal(
+    scannedInputs.some((s) => s.includes('firstLine') || s.includes('secondLine')),
+    false,
+    'Completed lines must not be re-tokenized on subsequent append deltas',
+  );
+
+  // Language change or non-monotonic edit resets cleanly
+  const resetNodes = renderHighlightedCodeIncremental(cache, 'def py(): return 1', 'python');
+  assert.equal(
+    renderToStaticMarkup(React.createElement('code', null, resetNodes)),
+    renderToStaticMarkup(React.createElement('code', null, renderHighlightedCode('def py(): return 1', 'python'))),
+  );
 });

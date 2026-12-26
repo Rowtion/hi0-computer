@@ -375,6 +375,7 @@ test('AppleContainerVmDriver.inspectRunningMappedPorts: parses JSON shapes and r
     assert.deepEqual(await vmLocal.inspectRunningMappedPorts(), {
       displayPort: 49080,
       launcherPort: 49081,
+      audioPort: 48082,
     });
 
     // 2. Top-level id + string status='running'

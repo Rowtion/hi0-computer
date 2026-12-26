@@ -1,7 +1,11 @@
 import {
   Activity,
+  BookOpen,
+  Bug,
   Check,
   Copy,
+  Download,
+  ExternalLink,
   FolderOpen,
   RefreshCw,
 } from 'lucide-react';
@@ -9,11 +13,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
-import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/human-copy';
+import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/diagnostics-copy';
 import { hubFetch } from '../lib/hub-auth';
-import { Badge, Button, useLiveAnnouncer } from '../ui';
+import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
+import { Badge, Button, ChromeButton, useLiveAnnouncer } from '../ui';
 import {
+  buildPrefilledIssueUrl,
   formatDoctorReportText,
+  HI0_DOCS_URL,
   resolvePlatformLogPath,
   type DoctorCheckStatus,
   type DoctorReport,
@@ -38,6 +45,7 @@ export function DiagnosticsSettingsSection({
   const { announce } = useLiveAnnouncer();
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exportingBundle, setExportingBundle] = useState(false);
   const [error, setError] = useState<{ message?: string } | null>(null);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(2000);
   const seqRef = useRef(0);
@@ -104,6 +112,46 @@ export function DiagnosticsSettingsSection({
     [copyKey],
   );
 
+  const handleExportSupportBundle = useCallback(async () => {
+    setExportingBundle(true);
+    try {
+      const res = await hubFetch('/api/system/support-bundle');
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errBody?.error || t('settings.diagnostics.exportSupportBundleError'));
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get('content-disposition') ?? '';
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const filename = filenameMatch?.[1]?.trim() || 'hi0-support-bundle.json';
+
+      if (typeof document !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const objectUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = filename;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        window.setTimeout(() => {
+          URL.revokeObjectURL(objectUrl);
+        }, 1000);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : t('settings.diagnostics.exportSupportBundleError');
+      announce(message, {
+        politeness: 'assertive',
+        dedupeKey: 'diagnostics:support-bundle-error',
+      });
+    } finally {
+      setExportingBundle(false);
+    }
+  }, [announce, t]);
+
   const canOpenNativeLogs =
     typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function';
   const fallbackLogPath = resolvePlatformLogPath(report?.platform);
@@ -138,6 +186,19 @@ export function DiagnosticsSettingsSection({
                 </span>
               </Button>
             ) : null}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={exportingBundle}
+              onClick={() => void handleExportSupportBundle()}
+            >
+              <Download size={13} aria-hidden="true" />
+              <span>
+                {exportingBundle
+                  ? t('settings.diagnostics.exportingSupportBundle')
+                  : t('settings.diagnostics.exportSupportBundle')}
+              </span>
+            </Button>
             <Button
               size="sm"
               variant="primary"
@@ -286,6 +347,57 @@ export function DiagnosticsSettingsSection({
               )}
             </div>
           </div>
+        </div>
+      </section>
+
+      <section className="hi0-macset__section">
+        <h3 className="hi0-macset__section-label">{t('settings.diagnostics.sectionSupport')}</h3>
+        <div className="hi0-macset__group">
+          <ChromeButton
+            type="button"
+            className="hi0-macset__row hi0-macset__row--drill"
+            onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
+          >
+            <span className="hi0-macset__row-left">
+              <span className="hi0-macset__row-icon" aria-hidden="true">
+                <BookOpen size={17} strokeWidth={1.9} />
+              </span>
+              <span className="hi0-macset__row-text">
+                <span className="hi0-macset__row-title">
+                  {t('settings.support.documentation')}
+                </span>
+                <span className="hi0-macset__row-sub">
+                  {t('settings.support.documentationDesc')}
+                </span>
+              </span>
+            </span>
+            <span className="hi0-macset__row-right">
+              <ExternalLink size={15} aria-hidden="true" />
+            </span>
+          </ChromeButton>
+
+          <ChromeButton
+            type="button"
+            className="hi0-macset__row hi0-macset__row--drill"
+            onClick={() => void openUpdateExternalUrl(buildPrefilledIssueUrl(report))}
+          >
+            <span className="hi0-macset__row-left">
+              <span className="hi0-macset__row-icon" aria-hidden="true">
+                <Bug size={17} strokeWidth={1.9} />
+              </span>
+              <span className="hi0-macset__row-text">
+                <span className="hi0-macset__row-title">
+                  {t('settings.support.reportIssue')}
+                </span>
+                <span className="hi0-macset__row-sub">
+                  {t('settings.support.reportIssueDesc')}
+                </span>
+              </span>
+            </span>
+            <span className="hi0-macset__row-right">
+              <ExternalLink size={15} aria-hidden="true" />
+            </span>
+          </ChromeButton>
         </div>
       </section>
     </>

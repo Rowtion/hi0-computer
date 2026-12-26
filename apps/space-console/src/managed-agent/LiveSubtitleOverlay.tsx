@@ -1,3 +1,4 @@
+import './live-voice-overlays.css';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
@@ -5,16 +6,14 @@ import { useLiveAnnouncer } from '../ui';
 import {
   computeStreamingRevealDelayMs,
   countCommonPrefixTokens,
+  resolveVisibleDualTrackCaptions,
   tokenizeStreamingSubtitle,
 } from './live-duplex-timeline';
 import {
   resolveSubtitleDisplayPalette,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
-import {
-  resolveVisibleDualTrackCaptions,
-  type LiveVoiceCaption,
-} from './useLiveDuplexVoice';
+import type { LiveVoiceCaption } from './live-voice-preferences';
 
 export interface LiveSubtitleOverlayProps {
   active: boolean;

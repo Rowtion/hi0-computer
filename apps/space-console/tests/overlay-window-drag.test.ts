@@ -11,6 +11,7 @@ import {
   type UseWindowDragOptions,
   type WindowDragHandlers,
 } from '../src/components/OverlayDragStrip';
+import { SurfaceErrorBoundary } from '../src/components/SurfaceErrorBoundary';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
@@ -155,13 +156,13 @@ test('Quick Look, Settings, Launcher, and Agent Control shield mount OverlayDrag
   );
   assert.match(
     settingsSrc,
-    /<Dialog[\s\S]*?createPortal\(<OverlayDragStrip\s+zIndex=\{4452\}\s*\/>,\s*document\.body\)[\s\S]*?overlayClassName="hi0-macset-backdrop"/,
-    'SettingsModal must portal OverlayDragStrip to document.body above the Settings backdrop (4450) and sheet (4451)',
+    /<DialogContent[\s\S]*?overlayClassName="hi0-macset-backdrop"[\s\S]*?dragStripZIndex=\{4452\}/,
+    'SettingsModal must delegate its OverlayDragStrip to DialogContent at z-index 4452 above the Settings backdrop (4450) and sheet (4451)',
   );
-  assert.match(
+  assert.doesNotMatch(
     settingsSrc,
-    /onPointerDownOutside=[\s\S]*?\.hi0-overlay-drag-strip[\s\S]*?preventDefault\(\)/,
-    'SettingsModal DialogContent must ignore pointerDownOutside events targeting .hi0-overlay-drag-strip',
+    /createPortal\(<OverlayDragStrip/,
+    'SettingsModal must not duplicate OverlayDragStrip via a separate createPortal',
   );
   assert.match(
     appSrc,
@@ -173,4 +174,67 @@ test('Quick Look, Settings, Launcher, and Agent Control shield mount OverlayDrag
     /className="hi0-launcher"[\s\S]*?<OverlayDragStrip\s*\/>/,
     'App.tsx must mount OverlayDragStrip inside .hi0-launcher',
   );
+});
+
+test('Shared DialogContent mounts OverlayDragStrip when showOverlay is true and ignores drag-strip pointerDownOutside', () => {
+  const dialogSrc = readFileSync(resolve(consoleRoot, 'src/components/arc/dialog/dialog.tsx'), 'utf8');
+
+  assert.match(
+    dialogSrc,
+    /import\s*\{\s*OverlayDragStrip\s*\}\s*from\s*["']\.\.\/\.\.\/OverlayDragStrip["']/,
+    'DialogContent must import OverlayDragStrip',
+  );
+  assert.match(
+    dialogSrc,
+    /dragStripZIndex\s*=\s*5002/,
+    'DialogContent must default dragStripZIndex to 5002 (above overlay 5000 / content 5001 and below caption controls 6200)',
+  );
+  const stripMatches = dialogSrc.match(/showOverlay\s*\?\s*<OverlayDragStrip\s+zIndex=\{dragStripZIndex\}\s*\/>\s*:\s*null/g) ?? [];
+  assert.equal(
+    stripMatches.length,
+    2,
+    'DialogContent must mount OverlayDragStrip inside both the bare-Radix and AnimatePresence portal branches when showOverlay is true',
+  );
+  assert.match(
+    dialogSrc,
+    /const pressOutside[\s\S]*?target\?\.closest\?\.\(["']\.hi0-overlay-drag-strip["']\)[\s\S]*?event\.preventDefault\(\)/,
+    'DialogContent pressOutside must prevent outside-pointer dismissal when dragging on .hi0-overlay-drag-strip',
+  );
+});
+
+test('SurfaceErrorBoundary mounts OverlayDragStrip at zIndex 6051 for overlay presentation only', () => {
+  const boundarySrc = readFileSync(resolve(consoleRoot, 'src/components/SurfaceErrorBoundary.tsx'), 'utf8');
+  assert.match(
+    boundarySrc,
+    /if\s*\(isOverlay\)[\s\S]*?<OverlayDragStrip\s+zIndex=\{6051\}\s*\/>/,
+    'SurfaceErrorBoundary must mount OverlayDragStrip at zIndex 6051 inside the overlay container',
+  );
+
+  const errorState = {
+    hasError: true,
+    reloading: false,
+    isStaleChunk: false,
+    diagnosticText: 'Error: simulated crash',
+    copied: false,
+    retryNonce: 0,
+  };
+
+  const overlayBoundary = new SurfaceErrorBoundary({
+    surfaceName: 'Overlay Surface',
+    presentation: 'overlay',
+    children: null,
+  });
+  overlayBoundary.state = errorState;
+  const overlayHtml = renderToStaticMarkup(overlayBoundary.render() as React.ReactElement);
+  assert.match(overlayHtml, /class="hi0-overlay-drag-strip"/);
+  assert.match(overlayHtml, /z-index:6051/);
+
+  const inlineBoundary = new SurfaceErrorBoundary({
+    surfaceName: 'Inline Surface',
+    presentation: 'inline',
+    children: null,
+  });
+  inlineBoundary.state = errorState;
+  const inlineHtml = renderToStaticMarkup(inlineBoundary.render() as React.ReactElement);
+  assert.doesNotMatch(inlineHtml, /hi0-overlay-drag-strip/);
 });

@@ -22,10 +22,10 @@ export const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'gemini-auto',
 ]);
 
-const DEFAULT_DECISION_TIMEOUT_MS = 800;
+const DEFAULT_DECISION_TIMEOUT_MS = 300;
 const MIN_FALLBACK_BUDGET_MS = 120;
 const DEFAULT_ENDPOINT_COOLDOWN_MS = 30_000;
-const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 2;
+const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 1;
 const DEFAULT_CARBON_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_CARBON_TURNS_PER_WINDOW = 12;
 const MAX_TRACKED_SESSIONS = 128;
@@ -60,7 +60,7 @@ export interface GeminiRoutingDecision {
   reason: GeminiRoutingReason;
   carbonCappedByFairUse: boolean;
   escalatedFromErrorsOrCorrection: boolean;
-  source: 'decisions_api' | 'heuristic_fallback';
+  source: 'decisions_api' | 'local_fast_path' | 'heuristic_fallback';
   decisionModelUsed?: string;
   latencyMs: number;
   inputTokens?: number;
@@ -96,7 +96,7 @@ export interface RecordRoutedTurnOutcomeInput {
 
 export interface GeminiDecisionRouterOptions {
   fetchImpl?: typeof fetch | FxFetch;
-  /** Total per-turn router timeout budget in ms across attempts (defaults to `800` ms). */
+  /** Total per-turn router timeout budget in ms across attempts (defaults to `300` ms). */
   timeoutMs?: number;
   /** Rolling fair-use window duration for `gemini-4-carbon` turns (defaults to `24h`). */
   carbonWindowMs?: number;
@@ -197,6 +197,12 @@ const HEURISTIC_USER_CORRECTION_RE =
 
 const HEURISTIC_SHORT_CONTINUATION_RE =
   /^(?:继续|接着写|展开说说|详细说说|按(?:照)?(?:方案|第)[一二三123]|下一步|改吧|落地吧|\b(?:continue|go\s+ahead|proceed|expand\s+on\s+that|do\s+option\s+[123]|next\s+step)\b)/i;
+
+const FAST_PATH_SHORT_CONTINUATION_RE =
+  /^(?:继续|接着写|展开说说|详细说说|按(?:照)?(?:方案|第)[一二三123](?:改|写|来|做|实现)?|下一步|改吧|落地吧|continue|go\s+ahead|proceed|expand\s+on\s+that|do\s+option\s+[123]|next\s+step)[\s.!?。！？~～]*$/i;
+
+const FAST_PATH_TRIVIAL_PROMPT_RE =
+  /^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|晚安|谢谢(?:你|啦|了)?|感谢|多谢|好的|好哒|好滴|收到|明白|知道了|没问题|再见|拜拜|在吗|在么|ping|hi|hello|hey|hi\s+there|hello\s+there|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|thanks?(?:\s+you)?|thx|ty|ok|okay|got\s+it|sounds\s+good|sure|bye|goodbye|see\s+you)[\s!！?？.。,，~～]*$/i;
 
 export function isGoogleAutoModelAlias(model: string | null | undefined): boolean {
   if (typeof model !== 'string') return false;
@@ -422,7 +428,7 @@ export class GeminiDecisionRouter {
     this.fetchFn = options.fetchImpl
       ? (input, init) => (options.fetchImpl as FxFetch)(input, init)
       : (input, init) => globalThis.fetch(input, init);
-    this.timeoutMs = Math.max(250, Math.floor(options.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS));
+    this.timeoutMs = Math.max(100, Math.floor(options.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS));
     this.carbonWindowMs = Math.max(
       1_000,
       Math.floor(options.carbonWindowMs ?? DEFAULT_CARBON_WINDOW_MS),
@@ -632,6 +638,71 @@ export class GeminiDecisionRouter {
     }
   }
 
+  private canUseLocalFastPath(params: {
+    cleanPrompt: string;
+    imageCount: number;
+    consecutiveToolErrors: number;
+    ledger?: SessionRoutingLedger;
+    heuristicSignals: GeminiDecisionRouterSignals;
+  }): boolean {
+    const { cleanPrompt, imageCount, consecutiveToolErrors, ledger, heuristicSignals } = params;
+
+    // 1. Deterministic runtime tool-error escalation: when already on Neon/Carbon and
+    //    `consecutiveToolErrors >= 2`, local escalation unconditionally targets Carbon
+    //    (or fair-use-capped Neon) regardless of any remote decision score.
+    if (
+      consecutiveToolErrors >= 2 &&
+      ledger &&
+      (ledger.lastModel === GOOGLE_ROUTED_FRONTIER_MODEL ||
+        ledger.lastModel === GOOGLE_ROUTED_DEEP_MODEL)
+    ) {
+      return true;
+    }
+
+    if (!cleanPrompt) {
+      return false;
+    }
+
+    // 2. High-confidence explicit deep-audit intent (`gemini-4-carbon` or fair-use-capped `gemini-4-neon`).
+    if (
+      cleanPrompt.length >= 20 &&
+      heuristicSignals.needsFrontierModel.noul >= 0.68 &&
+      heuristicSignals.needsDeepThinkingEffort.noul >= 0.72 &&
+      heuristicSignals.explicitDeepOrAuditIntent.noul >= 0.72
+    ) {
+      return true;
+    }
+
+    // 3. Clear short continuation on an active frontier/deep session (no new images).
+    if (
+      imageCount === 0 &&
+      ledger &&
+      (ledger.lastModel === GOOGLE_ROUTED_FRONTIER_MODEL ||
+        ledger.lastModel === GOOGLE_ROUTED_DEEP_MODEL) &&
+      cleanPrompt.length <= 64 &&
+      heuristicSignals.needsFrontierModel.noul >= 0.45 &&
+      heuristicSignals.userCorrectionOrRetrySignal.noul < 0.25 &&
+      FAST_PATH_SHORT_CONTINUATION_RE.test(cleanPrompt)
+    ) {
+      return true;
+    }
+
+    // 4. Clear trivial conversational prompt with no images.
+    if (
+      imageCount === 0 &&
+      cleanPrompt.length <= 48 &&
+      heuristicSignals.needsFrontierModel.noul < 0.25 &&
+      heuristicSignals.needsFrontierModel.confidence >= 0.7 &&
+      heuristicSignals.explicitDeepOrAuditIntent.noul < 0.25 &&
+      heuristicSignals.userCorrectionOrRetrySignal.noul < 0.25 &&
+      FAST_PATH_TRIVIAL_PROMPT_RE.test(cleanPrompt)
+    ) {
+      return true;
+    }
+
+    return false;
+  }
+
   async routeTurn(input: RouteGoogleTurnInput): Promise<GeminiRoutingDecision> {
     const startedAt = this.nowFn();
     const cleanPrompt = input.promptText.trim();
@@ -647,12 +718,22 @@ export class GeminiDecisionRouter {
       previousModel: ledger?.lastModel,
     });
     let signals: GeminiDecisionRouterSignals = heuristicSignals;
-    let source: 'decisions_api' | 'heuristic_fallback' = 'heuristic_fallback';
+    let source: 'decisions_api' | 'local_fast_path' | 'heuristic_fallback' = 'heuristic_fallback';
     let decisionModelUsed: string | undefined;
     let inputTokens: number | undefined;
 
     const apiKey = input.apiKey.trim();
-    if (apiKey && (cleanPrompt.length > 0 || imageCount > 0)) {
+    if (
+      this.canUseLocalFastPath({
+        cleanPrompt,
+        imageCount,
+        consecutiveToolErrors,
+        ledger,
+        heuristicSignals,
+      })
+    ) {
+      source = 'local_fast_path';
+    } else if (apiKey && (cleanPrompt.length > 0 || imageCount > 0)) {
       const endpoint = normalizeDecisionsEndpoint(input.baseUrl);
       const health = this.endpointHealth.get(endpoint);
       const inCooldown = health !== undefined && this.nowFn() < health.cooldownUntil;
@@ -721,6 +802,9 @@ export class GeminiDecisionRouter {
                 ? this.nowFn() + DEFAULT_ENDPOINT_COOLDOWN_MS
                 : 0;
             this.endpointHealth.set(endpoint, { consecutiveFailures, cooldownUntil });
+          }
+          if (res.modelUnsupported && candidateModel === GEMINI_DECISION_PRIMARY_MODEL) {
+            this.preferredDecisionModelByEndpoint.set(endpoint, GEMINI_DECISION_FALLBACK_MODEL);
           }
           if (!res.modelUnsupported) {
             break;
@@ -811,6 +895,8 @@ export class GeminiDecisionRouter {
           escalatedFromErrorsOrCorrection = true;
         } else {
           targetModel = GOOGLE_ROUTED_FRONTIER_MODEL;
+          reason = 'tool_error_escalation';
+          escalatedFromErrorsOrCorrection = true;
           carbonCappedByFairUse = true;
         }
       } else {

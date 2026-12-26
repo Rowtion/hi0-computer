@@ -184,6 +184,152 @@ function normalizeStorePlainDate(raw: unknown): string | undefined {
   return Number(dStr) <= maxDay ? clean : undefined;
 }
 
+function mapManagedTaskScheduleToActivityItem(
+  rec: Record<string, unknown>,
+): ActivityScheduledTaskItem | null {
+  if (rec.status === 'cancelled') return null;
+  const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+  const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+  const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
+  if (!id || !prompt) return null;
+  const resolvedTitle = (title || prompt.slice(0, 64)).slice(0, 120);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const scheduleType = rec.scheduleType === 'cron' ? 'cron' : 'once';
+  let cadence: ActivityScheduledCadence = 'daily';
+  let scheduleText = '';
+  let timeOfDay: string | undefined;
+  let minuteOfHour: number | undefined;
+  let daysOfWeek: number[] | undefined;
+  let dayOfMonth: number | undefined;
+  let monthOfYear: number | undefined;
+  let runDate: string | undefined;
+
+  if (scheduleType === 'once') {
+    cadence = 'once';
+    if (typeof rec.scheduledFor === 'number' && Number.isFinite(rec.scheduledFor)) {
+      const dt = new Date(rec.scheduledFor);
+      runDate = `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+      timeOfDay = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    }
+  } else {
+    const cron = typeof rec.cronExpression === 'string' ? rec.cronExpression.trim() : '';
+    const fields = cron.split(/\s+/);
+    if (fields.length === 5) {
+      const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string];
+      const minN = /^\d+$/.test(minF) ? Number(minF) : null;
+      const hourN = /^\d+$/.test(hourF) ? Number(hourF) : null;
+      if (minN !== null && hourF === '*' && domF === '*' && monF === '*' && dowF === '*') {
+        cadence = 'hourly';
+        minuteOfHour = minN;
+      } else if (minN !== null && hourN !== null) {
+        timeOfDay = `${pad2(hourN)}:${pad2(minN)}`;
+        if (domF === '*' && monF === '*' && dowF === '*') {
+          cadence = 'daily';
+        } else if (domF === '*' && monF === '*' && /^[\d,]+$/.test(dowF)) {
+          cadence = 'weekly';
+          daysOfWeek = [
+            ...new Set(
+              dowF
+                .split(',')
+                .map((d) => Number(d))
+                .filter((d) => Number.isInteger(d) && d >= 0 && d <= 7)
+                .map((d) => (d === 0 ? 7 : d)),
+            ),
+          ].sort((a, b) => a - b);
+        } else if (/^\d+$/.test(domF) && monF === '*' && dowF === '*') {
+          cadence = 'monthly';
+          dayOfMonth = Number(domF);
+        } else if (/^\d+$/.test(domF) && /^\d+$/.test(monF) && dowF === '*') {
+          cadence = 'yearly';
+          dayOfMonth = Number(domF);
+          monthOfYear = Number(monF);
+        } else {
+          cadence = 'custom';
+          scheduleText = cron;
+        }
+      } else {
+        cadence = 'custom';
+        scheduleText = cron;
+      }
+    } else {
+      cadence = 'custom';
+      scheduleText = cron;
+    }
+  }
+
+  const enabled = rec.status ? rec.status === 'active' : rec.enabled !== false;
+  return {
+    id,
+    title: resolvedTitle,
+    prompt: prompt.slice(0, 2000),
+    cadence,
+    scheduleText,
+    ...(timeOfDay !== undefined ? { timeOfDay } : {}),
+    ...(minuteOfHour !== undefined ? { minuteOfHour } : {}),
+    ...(daysOfWeek !== undefined ? { daysOfWeek } : {}),
+    ...(dayOfMonth !== undefined ? { dayOfMonth } : {}),
+    ...(monthOfYear !== undefined ? { monthOfYear } : {}),
+    ...(runDate !== undefined ? { runDate } : {}),
+    enabled,
+    ...(typeof rec.lastRunAt === 'number' && Number.isFinite(rec.lastRunAt)
+      ? { lastRunAt: rec.lastRunAt }
+      : {}),
+    ...(typeof rec.lastSessionId === 'string' && rec.lastSessionId.trim()
+      ? { lastSessionId: rec.lastSessionId.trim() }
+      : {}),
+    createdAt:
+      typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt)
+        ? rec.createdAt
+        : Date.now(),
+  };
+}
+
+function buildSqlSchedulePayload(item: ActivityScheduledTaskItem): {
+  title: string;
+  prompt: string;
+  scheduleType: 'once' | 'cron';
+  scheduledFor?: number;
+  cronExpression?: string;
+  status: 'active' | 'paused';
+} {
+  const status = item.enabled ? 'active' : 'paused';
+  const [hhStr, mmStr] = (item.timeOfDay ?? '09:00').split(':');
+  const hh = Number.isFinite(Number(hhStr)) ? Number(hhStr) : 9;
+  const mm = Number.isFinite(Number(mmStr)) ? Number(mmStr) : 0;
+  if (item.cadence === 'once') {
+    let scheduledFor: number;
+    if (item.runDate && PLAIN_DATE_RE.test(item.runDate)) {
+      const [y, mo, d] = item.runDate.split('-').map(Number);
+      scheduledFor = new Date(y!, (mo ?? 1) - 1, d ?? 1, hh, mm, 0, 0).getTime();
+    } else {
+      const now = new Date();
+      const cand = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0).getTime();
+      scheduledFor = cand > now.getTime() ? cand : cand + 86_400_000;
+    }
+    return { title: item.title, prompt: item.prompt, scheduleType: 'once', scheduledFor, status };
+  }
+  let cronExpression = `${mm} ${hh} * * *`;
+  if (item.cadence === 'hourly') {
+    cronExpression = `${item.minuteOfHour ?? 0} * * * *`;
+  } else if (item.cadence === 'weekly') {
+    const dow =
+      item.daysOfWeek && item.daysOfWeek.length > 0
+        ? item.daysOfWeek.map((d) => (d === 7 ? 0 : d)).join(',')
+        : '1';
+    cronExpression = `${mm} ${hh} * * ${dow}`;
+  } else if (item.cadence === 'monthly') {
+    cronExpression = `${mm} ${hh} ${item.dayOfMonth ?? 1} * *`;
+  } else if (item.cadence === 'yearly') {
+    cronExpression = `${mm} ${hh} ${item.dayOfMonth ?? 1} ${item.monthOfYear ?? 1} *`;
+  } else if (item.cadence === 'custom' && item.scheduleText.trim()) {
+    const raw = item.scheduleText.trim();
+    if (raw.startsWith('@') || raw.split(/\s+/).length === 5) {
+      cronExpression = raw;
+    }
+  }
+  return { title: item.title, prompt: item.prompt, scheduleType: 'cron', cronExpression, status };
+}
+
 function parseScheduledTaskList(parsed: unknown): ActivityScheduledTaskItem[] | null {
   if (!Array.isArray(parsed)) return null;
   const clean: ActivityScheduledTaskItem[] = [];
@@ -191,6 +337,14 @@ function parseScheduledTaskList(parsed: unknown): ActivityScheduledTaskItem[] | 
   for (const entry of parsed.slice(0, 32)) {
     if (!entry || typeof entry !== 'object') continue;
     const rec = entry as Record<string, unknown>;
+    if (rec.scheduleType === 'once' || rec.scheduleType === 'cron') {
+      const mapped = mapManagedTaskScheduleToActivityItem(rec);
+      if (mapped && !seen.has(mapped.id)) {
+        seen.add(mapped.id);
+        clean.push(mapped);
+      }
+      continue;
+    }
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     const title = typeof rec.title === 'string' ? rec.title.trim() : '';
     const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
@@ -324,40 +478,54 @@ export async function refreshActivityScheduledTasks(): Promise<void> {
   try {
     const res = await hubFetch('/api/managed/schedules', { cache: 'no-store' });
     if (!res.ok) return;
-    const data = (await res.json()) as { ok?: boolean; tasks?: unknown };
-    if (!data?.ok || !Array.isArray(data.tasks)) return;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      schedules?: unknown;
+      tasks?: unknown;
+    };
+    const rawList = Array.isArray(data?.schedules)
+      ? data.schedules
+      : Array.isArray(data?.tasks)
+        ? data.tasks
+        : null;
+    if (!data?.ok || !rawList) return;
     serverSchedulesConnected = true;
-    const serverTasks = parseScheduledTaskList(data.tasks) ?? [];
-    // One-time seamless migration if browser localStorage had pre-existing schedules and Hub store is empty
-    if (serverTasks.length === 0 && scheduledSnapshot.length > 0) {
-      for (const localItem of [...scheduledSnapshot].reverse()) {
-        await hubFetch('/api/managed/schedules', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(localItem),
-        }).catch(() => null);
-      }
-      return;
-    }
+    const serverTasks = parseScheduledTaskList(rawList) ?? [];
     applyServerScheduledTasksSnapshot(serverTasks);
   } catch {
     // Hub offline or running in isolated unit test harness
   }
 }
 
-function syncScheduleMutationToHub(payload: Record<string, unknown>): void {
+function syncScheduleUpsertToHub(item: ActivityScheduledTaskItem, isExisting: boolean): void {
   if (!serverSchedulesConnected || typeof window === 'undefined') return;
-  void hubFetch('/api/managed/schedules', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data: { ok?: boolean; tasks?: unknown } | null) => {
-      if (data?.ok && Array.isArray(data.tasks)) {
-        applyServerScheduledTasksSnapshot(data.tasks);
-      }
+  const sqlPayload = buildSqlSchedulePayload(item);
+  if (isExisting) {
+    void hubFetch(`/api/managed/schedules/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sqlPayload),
     })
+      .then((res) => {
+        if (res.status === 404) {
+          return hubFetch('/api/managed/schedules', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(sqlPayload),
+          });
+        }
+        return res;
+      })
+      .then(() => refreshActivityScheduledTasks())
+      .catch(() => null);
+    return;
+  }
+  void hubFetch('/api/managed/schedules', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(sqlPayload),
+  })
+    .then(() => refreshActivityScheduledTasks())
     .catch(() => null);
 }
 
@@ -470,10 +638,7 @@ export function upsertActivityScheduledTask(input: {
   scheduledSnapshot = next.slice(0, 32);
   persistScheduledTasks(scheduledSnapshot);
   emitScheduledChange();
-  syncScheduleMutationToHub({
-    ...item,
-    ...(input.endDate === null || input.endDate === '' ? { endDate: null } : {}),
-  });
+  syncScheduleUpsertToHub(item, existingIdx >= 0);
   return item;
 }
 
@@ -489,10 +654,14 @@ export function toggleActivityScheduledTask(id: string): void {
   scheduledSnapshot = next;
   persistScheduledTasks(scheduledSnapshot);
   emitScheduledChange();
-  syncScheduleMutationToHub({
-    action: nextEnabled ? 'resume' : 'pause',
-    id: cleanId,
-  });
+  if (serverSchedulesConnected && typeof window !== 'undefined') {
+    const action = nextEnabled ? 'resume' : 'pause';
+    void hubFetch(`/api/managed/schedules/${encodeURIComponent(cleanId)}/${action}`, {
+      method: 'POST',
+    })
+      .then(() => refreshActivityScheduledTasks())
+      .catch(() => null);
+  }
 }
 
 export function removeActivityScheduledTask(id: string): void {
@@ -502,7 +671,13 @@ export function removeActivityScheduledTask(id: string): void {
   scheduledSnapshot = scheduledSnapshot.filter((item) => item.id !== cleanId);
   persistScheduledTasks(scheduledSnapshot);
   emitScheduledChange();
-  syncScheduleMutationToHub({ action: 'delete', id: cleanId });
+  if (serverSchedulesConnected && typeof window !== 'undefined') {
+    void hubFetch(`/api/managed/schedules/${encodeURIComponent(cleanId)}`, {
+      method: 'DELETE',
+    })
+      .then(() => refreshActivityScheduledTasks())
+      .catch(() => null);
+  }
 }
 
 export function markActivityScheduledTaskRun(id: string, atMs = Date.now()): void {

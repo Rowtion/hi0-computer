@@ -730,6 +730,7 @@ export function GlassLayer({
       button: swell,
       // A button is pulled after the pointer that holds it (PULL); glass that holds still (a card) is not.
       pull: pull && swell,
+      cursorLight: tuneRef.current.optics?.cursorLight ?? true,
       grow: 1,
       step: (dt, still) => {
         if (still) {
@@ -979,6 +980,8 @@ export function GlassLayer({
               // On its way in a droplet is let go of sooner: its bridge would swell the body's end.
               return [{ x, y: b.y + rise / 2, r: b.r * size, k: soft * (1 - 0.6 * closing) }]
             })
+        const cursorLight = o?.cursorLight ?? true
+        view.cursorLight = cursorLight
         return {
           // The canvas is placed against the padding box; the glass is measured on the border box.
           left: -padX - host.clientLeft,
@@ -1032,7 +1035,7 @@ export function GlassLayer({
           outline: clear && outline ? { ...outline, width: Math.max(0, o?.outlineWidth ?? 1) } : undefined,
           surface,
           edgeClear: 0.2,
-          cursorLight: o?.cursorLight ?? true,
+          cursorLight,
           pointerLight: true,
           // What the rim of clear glass mirrors: the page around it. Tinted glass mirrors nothing.
           reflection: !clear ? undefined : {
@@ -1236,6 +1239,7 @@ export function GlassLayer({
 
     const isDisabled = () => host.matches(":disabled, [aria-disabled='true']")
     const dirty = () => {
+      view.cursorLight = tuneRef.current.optics?.cursorLight ?? true
       view.dirty = true
       engine.wake()
     }

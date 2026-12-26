@@ -25,12 +25,14 @@ import type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
 } from '@hi0/protocol';
 
 export type {
@@ -60,12 +62,14 @@ export type {
   ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
+  ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionRenameRequest,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedToolTrace,
   ManagedTurnHeartbeatPhase,
+  ManagedTurnUsage,
 };
 
 export interface ManagedOAuthCredentials {
@@ -97,14 +101,6 @@ export interface ManagedQuestionAnswerPayload {
   answers?: Record<string, ManagedQuestionAnswerValue>;
 }
 
-export interface ManagedTurnUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  reasoningTokens?: number;
-}
-
 export interface ManagedEventEnvelope {
   seq: number;
   sessionId: string;
@@ -126,7 +122,7 @@ export type ManagedSessionEventPayload =
       model: string;
       effort?: string;
       fast?: boolean;
-      routingSource?: 'decisions_api' | 'heuristic_fallback' | 'direct';
+      routingSource?: 'decisions_api' | 'local_fast_path' | 'heuristic_fallback' | 'direct';
       routingReason?:
         | 'fast_default'
         | 'frontier_complexity'
@@ -141,14 +137,14 @@ export type ManagedSessionEventPayload =
       turnId: string;
       messageId: string;
       delta: string;
-      text: string;
+      text?: string;
     }
   | {
       type: 'thought.delta';
       turnId: string;
       messageId: string;
       delta: string;
-      thought: string;
+      thought?: string;
     }
   | {
       type: 'tool.started';
@@ -198,6 +194,7 @@ export type ManagedSessionEventPayload =
       messageId?: string;
       error: string;
       code?: string;
+      usage?: ManagedTurnUsage;
     }
   | {
       type: 'turn.heartbeat';

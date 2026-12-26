@@ -596,7 +596,7 @@ test('createHubServer: skips vm.status() when initialVmRunning is known false or
   }
 });
 
-test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once and --set-default-version 2 once', async () => {
+test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once and skips --set-default-version 2', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-single-probe-'));
   let activeToken = '';
   const launcher = await startFakeGuestLauncher(() => activeToken);
@@ -666,9 +666,9 @@ test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once 
       'WSL2 cold start must run wsl --status exactly once',
     );
     assert.equal(
-      wslCalls.filter((c) => c[0] === '--set-default-version' && c[1] === '2').length,
-      1,
-      'WSL2 cold start must run wsl --set-default-version 2 at most once',
+      wslCalls.filter((c) => c[0] === '--set-default-version').length,
+      0,
+      'WSL2 cold start must NOT run wsl --set-default-version 2 (loadImageArchive already uses --version 2)',
     );
     assert.equal(
       wslCalls.filter((c) => c[0] === '--list' && c[1] === '--quiet').length,
@@ -678,7 +678,7 @@ test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once 
     assert.equal(
       wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length,
       1,
-      'WSL2 cold start must run wsl --list --running --quiet once',
+      'WSL2 cold start must run wsl --list --running --quiet once when cache is empty',
     );
 
     // Negative diagnostics must NOT be cached across retries
@@ -703,6 +703,337 @@ test('WslVmDriver: cold boot via RuntimeBootstrapManager runs wsl --status once 
     assert.equal(d2.available, true);
     assert.equal(failStatusCalls, 2, 'unavailable WSL diagnostics must not be cached');
   } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver.isVmRunning(): caches within probeCacheTtlMs, deduplicates inflight calls, respects bypassCache and probeCacheTtlMs=0, and invalidates on lifecycle transitions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-isvmrunning-cache-'));
+  let running = true;
+  let runningListCalls = 0;
+  let releaseFirstProbe: () => void = () => undefined;
+  let gateNextProbe = false;
+
+  try {
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 5_000,
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === '--list' && args[1] === '--running') {
+          runningListCalls += 1;
+          const observedRunning = running;
+          if (gateNextProbe) {
+            gateNextProbe = false;
+            await new Promise<void>((resolve) => {
+              releaseFirstProbe = resolve;
+            });
+          }
+          return { stdout: observedRunning ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        if (args[0] === '--terminate') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--unregister') {
+          running = false;
+          return { stdout: '', stderr: '' };
+        }
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: `${driver.distroName}\n`, stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null,
+          pid: 65432,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+
+    // 1. Concurrent calls share a single inflight wsl.exe --list --running --quiet execution
+    gateNextProbe = true;
+    const p1 = driver.isVmRunning();
+    const p2 = driver.isVmRunning();
+    const p3 = driver.isVmRunning();
+    assert.equal(runningListCalls, 1, 'concurrent isVmRunning() calls must share one inflight wsl.exe call');
+    releaseFirstProbe();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.deepEqual([r1, r2, r3], [true, true, true]);
+    assert.equal(runningListCalls, 1);
+
+    // 2. Repeated calls within probeCacheTtlMs return cached boolean without spawning wsl.exe
+    running = false; // mutate underlying state; cache should still return true within TTL
+    assert.equal(await driver.isVmRunning(), true);
+    assert.equal(runningListCalls, 1, 'repeated call within TTL must hit cache');
+
+    // 3. bypassCache: true forces a fresh wsl.exe probe and updates cache
+    assert.equal(await driver.isVmRunning({ bypassCache: true }), false);
+    assert.equal(runningListCalls, 2, 'bypassCache: true must spawn a fresh wsl.exe probe');
+    assert.equal(await driver.isVmRunning(), false);
+    assert.equal(runningListCalls, 2, 'fresh bypassCache result must populate cache');
+
+    // 4. Lifecycle invalidation (invalidateProbeCache / pause / unregisterDistro) clears cache and pending promise
+    running = true;
+    driver.invalidateProbeCache({ keepEngine: true });
+    assert.equal(await driver.isVmRunning(), true);
+    assert.equal(runningListCalls, 3, 'invalidateProbeCache must force a fresh probe');
+
+    // Inflight probe invalidated mid-flight must not poison cache with stale true result
+    gateNextProbe = true;
+    const staleInflight = driver.isVmRunning({ bypassCache: true });
+    assert.equal(runningListCalls, 4);
+    driver.invalidateProbeCache({ keepEngine: true });
+    releaseFirstProbe();
+    assert.equal(await staleInflight, true);
+    assert.equal(driver.getCachedVmRunning(), undefined, 'invalidated inflight probe must not repopulate cache');
+
+    // pause() terminates distro and invalidates cache so subsequent probes observe stopped state
+    gateNextProbe = true;
+    const prePauseInflight = driver.isVmRunning();
+    assert.equal(runningListCalls, 5);
+    await driver.pause();
+    releaseFirstProbe();
+    assert.equal(await prePauseInflight, true);
+    assert.equal(await driver.isVmRunning(), false, 'post-pause probe must observe stopped distro, not stale inflight true');
+
+    // Distro retirement via unregisterDistro() invalidates cache
+    running = true;
+    const callsBeforeUnreg = runningListCalls;
+    await driver.unregisterDistro();
+    assert.equal(driver.getCachedVmRunning(), undefined, 'unregisterDistro must invalidate probe cache');
+    assert.equal(await driver.isVmRunning(), false);
+    assert.equal(runningListCalls, callsBeforeUnreg + 1);
+
+    // 5. probeCacheTtlMs: 0 disables caching cleanly
+    let uncachedCalls = 0;
+    const uncachedDriver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 0,
+      execWsl: async (args): Promise<{ stdout: string; stderr: string }> => {
+        if (args[0] === '--list' && args[1] === '--running') {
+          uncachedCalls += 1;
+          return { stdout: `${uncachedDriver.distroName}\n`, stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(await uncachedDriver.isVmRunning(), true);
+    assert.equal(await uncachedDriver.isVmRunning(), true);
+    assert.equal(uncachedCalls, 2, 'probeCacheTtlMs: 0 must disable caching cleanly');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port, probes distinct ports concurrently, avoids poisoning vmRunningCache on closed port, and reattaches when open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-inspect-ports-'));
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. Identical persisted and current launcherPort on a closed port -> only ONE HTTP probe, does not falsely poison vmRunningCache to false
+    const driverSame = new WslVmDriver({
+      baseDataDir: dir,
+      displayPort: 18080,
+      launcherPort: 18081,
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+    });
+    const portStatePath = join(dir, `wsl-ports-${driverSame.distroName}.json`);
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(
+      portStatePath,
+      JSON.stringify({ displayPort: 18080, launcherPort: 18081, audioPort: 18082 }),
+      'utf8',
+    );
+
+    const probedUrlsSame: string[] = [];
+    let fallbackFetchHealthCalls = 0;
+    (driverSame as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth = async () => {
+      fallbackFetchHealthCalls += 1;
+      return null;
+    };
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      probedUrlsSame.push(String(input));
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+
+    const resSame = await driverSame.inspectRunningMappedPorts();
+    assert.equal(resSame, null);
+    assert.equal(probedUrlsSame.length, 1, 'identical persisted and current launcherPort must be probed only once');
+    assert.equal(probedUrlsSame[0], 'http://127.0.0.1:18081/health');
+    assert.equal(fallbackFetchHealthCalls, 0, 'must skip fallback fetchGuestHealth when persisted.launcherPort === this.launcherPort');
+    assert.equal(
+      driverSame.getCachedVmRunning(),
+      undefined,
+      'closed HTTP port alone must not mark WSL distro stopped without checking wsl --list --running',
+    );
+
+    // 2. Live reattachment when persisted.launcherPort === this.launcherPort and port is open
+    const probedUrlsOpen: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      probedUrlsOpen.push(String(input));
+      return new Response(JSON.stringify({ ok: true, waylandReady: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const driverOpen = new WslVmDriver({
+      baseDataDir: dir,
+      displayPort: 18080,
+      launcherPort: 18081,
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+    });
+    const resOpen = await driverOpen.inspectRunningMappedPorts();
+    assert.deepEqual(resOpen, { displayPort: 18080, launcherPort: 18081, audioPort: 18082 });
+    assert.equal(probedUrlsOpen.length, 1, 'live reattachment must succeed on first probe');
+    assert.equal(driverOpen.getCachedVmRunning(), true);
+
+    // 3. Distinct persisted vs current launcherPort -> probed concurrently, not sequentially
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const probedUrlsDiff: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      probedUrlsDiff.push(String(input));
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+
+    const driverDiff = new WslVmDriver({
+      baseDataDir: dir,
+      displayPort: 19080,
+      launcherPort: 19081,
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+    });
+    const resDiff = await driverDiff.inspectRunningMappedPorts();
+    assert.equal(resDiff, null);
+    assert.equal(probedUrlsDiff.length, 2);
+    assert.equal(maxInFlight, 2, 'distinct persisted and current launcherPorts must be probed concurrently');
+    assert.equal(driverDiff.getCachedVmRunning(), undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WslVmDriver: cold start skips duplicate fetchGuestHealth after closed port probe, checks wsl --list --running once, and lifecycle mutations invalidate vmRunningCache', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-cold-shortcircuit-'));
+  const origFetch = globalThis.fetch;
+  let activeToken = '';
+  const launcher = await startFakeGuestLauncher(() => activeToken);
+
+  try {
+    const wslCalls: string[][] = [];
+    let running = false;
+    let spawnedProc: EventEmitter | null = null;
+    let fetchHealthCountBeforeSpawn = 0;
+
+    const driver: WslVmDriver = new WslVmDriver({
+      baseDataDir: dir,
+      displayPort: 18080,
+      launcherPort: launcher.port,
+      probeCacheTtlMs: 30_000,
+      execWsl: async (args) => {
+        wslCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: `${driver.distroName}\n`, stderr: '' };
+        if (args[0] === '--list' && args[1] === '--running') {
+          return { stdout: running ? `${driver.distroName}\n` : '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        running = true;
+        activeToken = driver.getLauncherToken();
+        const fakeProc = Object.assign(new EventEmitter(), {
+          exitCode: null as number | null,
+          pid: 65432,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        spawnedProc = fakeProc;
+        return fakeProc as unknown as ReturnType<
+          NonNullable<NonNullable<ConstructorParameters<typeof WslVmDriver>[0]>['spawnWsl']>
+        >;
+      },
+    });
+    driver.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    // Simulate cold Hub boot: inspectRunningMappedPorts sees closed port -> records launcherKnownClosed hint without poisoning vmRunningCache
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+    assert.equal(await driver.inspectRunningMappedPorts(), null);
+    assert.equal(driver.getCachedVmRunning(), undefined);
+
+    // Restore real fetch for post-spawn waitForGuestReady, and count any fetchGuestHealth before spawnWsl
+    globalThis.fetch = origFetch;
+    const origFetchHealth = (
+      driver as unknown as { fetchGuestHealth: () => Promise<unknown> }
+    ).fetchGuestHealth.bind(driver);
+    (driver as unknown as { fetchGuestHealth: () => Promise<unknown> }).fetchGuestHealth = async () => {
+      if (!running) {
+        fetchHealthCountBeforeSpawn += 1;
+        return null;
+      }
+      return origFetchHealth();
+    };
+
+    const bootstrap = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: join(dir, 'runtime-cache'),
+      checkRemoteFreshness: false,
+    });
+    const snap = await bootstrap.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(fetchHealthCountBeforeSpawn, 0, 'cold ensureGuestStartedUnlocked must skip pre-launch fetchGuestHealth');
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length,
+      1,
+      'cold ensureGuestStartedUnlocked must check wsl --list --running --quiet once to terminate any orphaned WSL distro',
+    );
+    assert.equal(
+      wslCalls.filter((c) => c[0] === '--set-default-version').length,
+      0,
+      'cold boot must not call wsl --set-default-version 2',
+    );
+    // vmRunningCache must have been invalidated on spawn so isVmRunning() probes live state
+    assert.equal(driver.getCachedVmRunning(), undefined);
+    assert.equal(await driver.isVmRunning(), true);
+    assert.equal(wslCalls.filter((c) => c[0] === '--list' && c[1] === '--running').length, 2);
+
+    // Warm start: calling ensureRunning() while guest is healthy must reuse it without respawning
+    const spawnCountBeforeWarm = spawnedProc ? 1 : 0;
+    const warmStatus = await driver.ensureRunning();
+    assert.equal(warmStatus.waylandReady, true);
+    assert.equal(spawnCountBeforeWarm, 1);
+    assert.equal(driver.getCachedVmRunning(), true);
+
+    // Guest process exit must invalidate vmRunningCache
+    assert.ok(spawnedProc);
+    (spawnedProc as EventEmitter).emit('exit', 0);
+    assert.equal(driver.getCachedVmRunning(), undefined, 'guest process exit must invalidate vmRunningCache');
+  } finally {
+    globalThis.fetch = origFetch;
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });
   }

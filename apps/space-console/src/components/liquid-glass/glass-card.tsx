@@ -74,19 +74,9 @@ const MIN_LIGHT_TINT = 0.72
 const MIN_DARK_TINT = DARK.tint
 const BLUR = 3
 
-// The look before the glass draws (first paint, and the permanent look without WebGL2):
-// the same tint, frost and line in CSS, through --glass-card-tint (-dark) and --glass-card-blur.
-const fallback: Record<GlassMaterial, string> = {
-  // Text follows the glass's own tone once it draws, so it reads on any backdrop.
-  clear:
-    'border border-transparent bg-white/(--glass-card-tint) text-neutral-900 backdrop-blur-(--glass-card-blur) backdrop-saturate-150 dark:border-white/45 dark:bg-[#282828]/(--glass-card-tint-dark) dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900',
-  tinted: '',
-}
-
+// The look before the glass draws (first paint, and the permanent look without WebGL2)
+// is styled by the host stylesheet without Tailwind utility classes or CSS backdrop blur.
 export function GlassCard({ children, material = 'clear', tint, blur = BLUR, live = false, disabled = false, optics, className = '', style, ...rest }: GlassCardProps) {
-  // Rounded unless you bring your own corners: any `rounded-*` class replaces the default
-  // (the stylesheet's order, not the class order, would otherwise decide which one wins).
-  const corners = /(^|\s)!?rounded-/.test(className) ? '' : 'rounded-[28px]'
   const safeLightTint = Math.min(1, Math.max(MIN_LIGHT_TINT, tint ?? TINT))
   const safeDarkTint = Math.min(1, Math.max(MIN_DARK_TINT, optics?.dark?.tint ?? tint ?? DARK.tint))
   const look = {
@@ -113,11 +103,21 @@ export function GlassCard({ children, material = 'clear', tint, blur = BLUR, liv
     [optics, safeDarkTint],
   )
   return (
-    <div data-glass-host="" className={`${corners} ${fallback[material]} ${className}`} style={{ ...look, ...style }} {...rest}>
+    <div data-glass-host="" className={className || undefined} style={{ ...look, ...style }} {...rest}>
       {/* The glass layer must be the host's first child. */}
       <GlassLayer material={material} tint={safeLightTint} blur={blur} live={live} disabled={disabled} swell={false} optics={glass} />
       {/* The drop shadow, under the glass: an outer box-shadow never paints inside its own box. */}
-      <span aria-hidden className="pointer-events-none absolute inset-0 rounded-[inherit]" style={{ zIndex: -2, boxShadow: SHADOW }} />
+      <span
+        aria-hidden
+        style={{
+          position: 'absolute',
+          inset: 0,
+          borderRadius: 'inherit',
+          pointerEvents: 'none',
+          zIndex: -2,
+          boxShadow: SHADOW,
+        }}
+      />
       {children}
     </div>
   )

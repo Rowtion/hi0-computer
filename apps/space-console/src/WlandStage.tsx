@@ -16,6 +16,7 @@ import type { ControlState } from '@hi0/protocol';
 import type { LiveActivityHighlight } from './types/activity';
 import { AgentPointerOverlay } from './components/AgentPointerOverlay';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
+import { StageAudioControl } from './components/StageAudioControl';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { renderFirstPartyTitlebarIconSvg } from './AppIcon';
 import {
@@ -29,6 +30,8 @@ import {
   computeSnapRect,
   computeWaylandDragFrame,
   createRafCoalescer,
+  createStageBoundsGuard,
+  resolveNextViewportSize,
   type AgentStageWindowInput,
   type DragSnapZone,
   type SnapSide,
@@ -67,6 +70,16 @@ import {
   type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
 } from './components/host-browser-helpers';
+import {
+  DesktopAudioPlayer,
+  shouldRunDesktopAudioStream,
+  type DesktopAudioState,
+} from './lib/desktop-audio-player';
+import {
+  isWaylandDisplayPaused,
+  shouldConnectWaylandDisplay,
+} from './lib/display-lifecycle';
+import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
 const Hi0BrowserWindow = lazyWithReload(() =>
@@ -81,6 +94,7 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
+import { copyTextToClipboard } from './lib/clipboard';
 import { useWslInstaller } from './lib/use-wsl-installer';
 import {
   hasDraggedFiles,
@@ -158,6 +172,7 @@ export interface ActiveBrowserCanvasSummary {
 
 export interface WlandStageProps {
   waylandReady: boolean;
+  vmLifecycleState?: VmLifecycleState;
   systemWaking?: boolean;
   controlState: ControlState;
   clientId?: string;
@@ -184,6 +199,8 @@ export interface WlandStageProps {
   spatialTaskWindow?: SpatialTaskWindowData | null;
   /** Callback invoked after OS files are dropped and uploaded to /workspace/input. */
   onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
+  /** True while Spirit Orb Gemini Live voice capture is active (ducks guest desktop audio). */
+  spiritOrbVoiceActive?: boolean;
 }
 
 interface AgentWindowGeometry {
@@ -248,6 +265,8 @@ function scheduleShadowViewportSync(width: number, decoratedWorkH: number): void
   }, 180);
 }
 
+const applyStageEngineBounds = createStageBoundsGuard<Wland>();
+
 function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const vp = getStageViewport(host);
   const w = Math.max(320, Math.round(vp.width));
@@ -257,7 +276,7 @@ function syncStageBounds(wl: Wland, host: HTMLElement | null): void {
   const decoratedWorkH = Math.max(200, workH - TITLEBAR_HEIGHT);
   // Hi0 wraps EVERY non-fullscreen window (both SSD and GTK/Electron CSD) with a 34px server titlebar,
   // so both client-side and decorated bounds must use decoratedWorkH to stay cleanly above the bottom Dock.
-  wl.engine.setBounds(workW, decoratedWorkH, workW, decoratedWorkH);
+  applyStageEngineBounds(wl, workW, decoratedWorkH);
   scheduleShadowViewportSync(w, decoratedWorkH);
 }
 
@@ -1059,6 +1078,7 @@ function syncAllWindows(
 
 export const WlandStage = memo(function WlandStage({
   waylandReady,
+  vmLifecycleState = 'running',
   systemWaking = false,
   controlState,
   clientId = 'local-console',
@@ -1083,10 +1103,80 @@ export const WlandStage = memo(function WlandStage({
   highlightedSourceUrl = null,
   spatialTaskWindow = null,
   onFilesUploaded,
+  spiritOrbVoiceActive = false,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [fileDropActive, setFileDropActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
+  const desktopAudioRef = useRef<DesktopAudioPlayer | null>(null);
+  const [desktopAudioState, setDesktopAudioState] = useState<DesktopAudioState>(() => ({
+    volume: 0.85,
+    muted: false,
+    connected: false,
+    unlocked: false,
+    ducked: false,
+    decoderMode: 'unavailable',
+  }));
+
+  useEffect(() => {
+    const player = new DesktopAudioPlayer({
+      onStateChange: (next) => {
+        setDesktopAudioState(next);
+      },
+    });
+    desktopAudioRef.current = player;
+    setDesktopAudioState(player.getState());
+    return () => {
+      desktopAudioRef.current = null;
+      player.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    const player = desktopAudioRef.current;
+    if (!player) return;
+    const shouldStream = shouldRunDesktopAudioStream({
+      waylandReady,
+      unlocked: desktopAudioState.unlocked,
+      muted: desktopAudioState.muted,
+    });
+    if (shouldStream) {
+      player.start();
+    } else {
+      player.stop();
+    }
+  }, [waylandReady, desktopAudioState.unlocked, desktopAudioState.muted]);
+
+  useEffect(() => {
+    desktopAudioRef.current?.setDucked(Boolean(spiritOrbVoiceActive));
+  }, [spiritOrbVoiceActive]);
+
+  const unlockDesktopAudio = useCallback(() => {
+    void desktopAudioRef.current?.unlock();
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !waylandReady || desktopAudioState.unlocked) return;
+    const onFirstGesture = () => {
+      void desktopAudioRef.current?.unlock();
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { passive: true, capture: true });
+    window.addEventListener('click', onFirstGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', onFirstGesture, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', onFirstGesture, true);
+      window.removeEventListener('click', onFirstGesture, true);
+      window.removeEventListener('keydown', onFirstGesture, true);
+    };
+  }, [desktopAudioState.unlocked, waylandReady]);
+
+  const handleToggleDesktopAudioMute = useCallback(() => {
+    desktopAudioRef.current?.toggleMute();
+  }, []);
+
+  const handleDesktopAudioVolumeChange = useCallback((volume: number) => {
+    desktopAudioRef.current?.setVolume(volume);
+  }, []);
   const fileDragDepthRef = useRef(0);
   const onFilesUploadedRef = useRef(onFilesUploaded);
   onFilesUploadedRef.current = onFilesUploaded;
@@ -1458,6 +1548,9 @@ export const WlandStage = memo(function WlandStage({
   });
 
   const [hasEverBeenReady, setHasEverBeenReady] = useState(waylandReady);
+  const [awaitingResumeReady, setAwaitingResumeReady] = useState(
+    () => vmLifecycleState === 'paused',
+  );
   const [linkStatus, setLinkStatus] = useState<'connecting' | 'synced' | 'reconnecting' | 'error'>(
     'connecting',
   );
@@ -2500,6 +2593,14 @@ export const WlandStage = memo(function WlandStage({
   }, [waylandReady]);
 
   useEffect(() => {
+    if (vmLifecycleState === 'paused') {
+      setAwaitingResumeReady(true);
+    } else if (waylandReady) {
+      setAwaitingResumeReady(false);
+    }
+  }, [vmLifecycleState, waylandReady]);
+
+  useEffect(() => {
     publishCurrent();
   }, [apps, controlState, locale]);
 
@@ -2517,17 +2618,25 @@ export const WlandStage = memo(function WlandStage({
 
   useEffect(() => {
     const updateSize = () => {
-      setStageViewport(getStageViewport(stageRef.current));
+      const next = getStageViewport(stageRef.current);
+      setStageViewport((prev) => resolveNextViewportSize(prev, next));
+    };
+    const resizeCoalescer = createRafCoalescer<void>(() => {
+      updateSize();
+    });
+    const scheduleUpdateSize = () => {
+      resizeCoalescer.schedule(undefined);
     };
     updateSize();
-    window.addEventListener('resize', updateSize);
+    window.addEventListener('resize', scheduleUpdateSize);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
-      ro = new ResizeObserver(updateSize);
+      ro = new ResizeObserver(scheduleUpdateSize);
       ro.observe(stageRef.current);
     }
     return () => {
-      window.removeEventListener('resize', updateSize);
+      resizeCoalescer.cancel();
+      window.removeEventListener('resize', scheduleUpdateSize);
       ro?.disconnect();
     };
   }, []);
@@ -2825,9 +2934,30 @@ export const WlandStage = memo(function WlandStage({
     };
   }, []);
 
+  const displayPaused = isWaylandDisplayPaused({
+    vmLifecycleState,
+    waylandReady,
+    awaitingResumeReady,
+  });
+  const shouldConnectDisplay = shouldConnectWaylandDisplay({
+    hasEverBeenReady,
+    displaySleeping,
+    vmLifecycleState,
+    waylandReady,
+    awaitingResumeReady,
+  });
+
+  useEffect(() => {
+    if (!displayPaused) return;
+    retryCountRef.current = 0;
+    setTakenOver(false);
+    setLinkStatus((prev) => (prev === 'connecting' ? prev : 'connecting'));
+    syncWaylandSummaryFromList([]);
+  }, [displayPaused]);
+
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !hasEverBeenReady || displaySleeping) return;
+    if (!el || !shouldConnectDisplay) return;
 
     let cancelled = false;
     let instance: Wland | null = null;
@@ -2845,6 +2975,9 @@ export const WlandStage = memo(function WlandStage({
       if (isAgentControlRef.current) return;
       syncStageBounds(wl, el);
     };
+    const boundsResizeCoalescer = createRafCoalescer<void>(() => {
+      if (!cancelled && instance) syncBounds(instance);
+    });
 
     type HubManualWindowLayout = {
       key: string;
@@ -3098,7 +3231,7 @@ export const WlandStage = memo(function WlandStage({
         syncBounds(wl);
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(() => {
-            if (!cancelled && instance) syncBounds(instance);
+            boundsResizeCoalescer.schedule(undefined);
           });
           resizeObserver.observe(el);
         }
@@ -3123,10 +3256,104 @@ export const WlandStage = memo(function WlandStage({
       if (cancelled || !instance || isAgentControlRef.current) return;
       const text = ev.clipboardData?.getData('text/plain');
       if (text) {
+        lastSyncedGuestClipboard = text;
         setSelectionText(instance.engine, text);
       }
     };
     el.addEventListener('paste', onExplicitPaste, true);
+
+    // Bridge guest-to-host plain-text copy on explicit user copy/cut gestures
+    // without re-enabling focus-triggered navigator.clipboard.readText() polling.
+    const GUEST_CLIPBOARD_SYNC_DELAY_MS = 100;
+    const GUEST_CLIPBOARD_RETRY_DELAY_MS = 150;
+    let clipboardSyncTimer: number | undefined;
+    let clipboardSyncSeq = 0;
+    let lastSyncedGuestClipboard = '';
+    let isSyncingHostClipboard = false;
+
+    // Seed baseline guest clipboard text on mount without modifying the host clipboard so an early
+    // terminal Ctrl+C (SIGINT) never overwrites host clipboard contents with pre-existing guest text.
+    void hubFetch('/api/clipboard', { cache: 'no-store' })
+      .then(async (res) => {
+        if (cancelled || clipboardSyncSeq !== 0 || !res.ok) return;
+        const body = (await res.json()) as { ok?: boolean; text?: unknown };
+        if (!cancelled && clipboardSyncSeq === 0 && typeof body?.text === 'string') {
+          lastSyncedGuestClipboard = body.text;
+        }
+      })
+      .catch(() => {});
+
+    const runGuestClipboardSync = async (seq: number, attempt: number): Promise<void> => {
+      if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+        return;
+      }
+      try {
+        const res = await hubFetch('/api/clipboard', { cache: 'no-store' });
+        if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        if (!res.ok) return;
+        const body = (await res.json()) as { ok?: boolean; text?: unknown };
+        if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+          return;
+        }
+        const text = typeof body?.text === 'string' ? body.text : '';
+        if (attempt === 0 && (!text || text === lastSyncedGuestClipboard)) {
+          clipboardSyncTimer = window.setTimeout(() => {
+            clipboardSyncTimer = undefined;
+            void runGuestClipboardSync(seq, 1);
+          }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+          return;
+        }
+        if (!text || text === lastSyncedGuestClipboard) return;
+        isSyncingHostClipboard = true;
+        try {
+          const ok = await copyTextToClipboard(text);
+          if (ok) {
+            lastSyncedGuestClipboard = text;
+          }
+        } finally {
+          isSyncingHostClipboard = false;
+        }
+      } catch {
+        // Fail silently when guest clipboard is unavailable or host denies clipboard write.
+      }
+    };
+
+    const scheduleGuestClipboardSync = () => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      if (clipboardSyncTimer !== undefined) {
+        window.clearTimeout(clipboardSyncTimer);
+        clipboardSyncTimer = undefined;
+      }
+      clipboardSyncSeq += 1;
+      const seq = clipboardSyncSeq;
+      clipboardSyncTimer = window.setTimeout(() => {
+        clipboardSyncTimer = undefined;
+        void runGuestClipboardSync(seq, 0);
+      }, GUEST_CLIPBOARD_SYNC_DELAY_MS);
+    };
+
+    const onExplicitCopyOrCut = () => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      scheduleGuestClipboardSync();
+    };
+
+    const onCopyShortcutKeyDown = (ev: KeyboardEvent) => {
+      if (cancelled || !instance || isAgentControlRef.current || isSyncingHostClipboard) return;
+      if (ev.repeat || ev.isComposing || ev.keyCode === 229 || ev.altKey) return;
+      const key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+      const isCtrlCopyOrCut = ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (key === 'c' || key === 'x');
+      const isMetaCopyOrCut = ev.metaKey && !ev.ctrlKey && !ev.shiftKey && (key === 'c' || key === 'x');
+      const isCtrlShiftCopy = ev.ctrlKey && !ev.metaKey && ev.shiftKey && key === 'c';
+      if (isCtrlCopyOrCut || isMetaCopyOrCut || isCtrlShiftCopy) {
+        scheduleGuestClipboardSync();
+      }
+    };
+
+    el.addEventListener('copy', onExplicitCopyOrCut, true);
+    el.addEventListener('cut', onExplicitCopyOrCut, true);
+    el.addEventListener('keydown', onCopyShortcutKeyDown, true);
 
     // Guard wland's hidden contentEditable IME sink against duplicate `keydown` + `beforeinput(insertText)`
     // character insertion (e.g. CDP/WebView synthetic char dispatch or non-composing text events firing
@@ -3186,7 +3413,15 @@ export const WlandStage = memo(function WlandStage({
 
     return () => {
       cancelled = true;
+      clipboardSyncSeq += 1;
+      if (clipboardSyncTimer !== undefined) {
+        window.clearTimeout(clipboardSyncTimer);
+        clipboardSyncTimer = undefined;
+      }
       el.removeEventListener('paste', onExplicitPaste, true);
+      el.removeEventListener('copy', onExplicitCopyOrCut, true);
+      el.removeEventListener('cut', onExplicitCopyOrCut, true);
+      el.removeEventListener('keydown', onCopyShortcutKeyDown, true);
       el.removeEventListener('keydown', onSinkKeyDownCapture, true);
       el.removeEventListener('beforeinput', onSinkBeforeInputCapture, true);
       window.removeEventListener('online', onWakeOrVisible);
@@ -3202,6 +3437,7 @@ export const WlandStage = memo(function WlandStage({
         windowReportTimerRef.current = null;
       }
       lastReportedWindowsJsonRef.current = '';
+      boundsResizeCoalescer.cancel();
       resizeObserver?.disconnect();
       initializedKnownKeysRef.current = false;
       knownKeysRef.current.clear();
@@ -3212,7 +3448,7 @@ export const WlandStage = memo(function WlandStage({
       onWindowsChangeRef.current?.(withHostBrowserWindowEntry([]), { webgl: 0, canvas2d: 0 });
       instance?.dispose();
     };
-  }, [hasEverBeenReady, reconnectTick, clientId, displaySleeping]);
+  }, [shouldConnectDisplay, reconnectTick, clientId]);
 
   const snapPreviewRect = (() => {
     if (!dragSnapZone) return null;
@@ -3953,7 +4189,7 @@ export const WlandStage = memo(function WlandStage({
   });
 
   const { announce } = useLiveAnnouncer();
-  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill
+  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill || displayPaused
     ? null
     : systemWaking && !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized)
       ? { key: 'waking', text: t('stage.status.waking') }
@@ -4310,7 +4546,7 @@ export const WlandStage = memo(function WlandStage({
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
-      ) : linkStatus === 'error' && !hideWaylandDisplayPill ? (
+      ) : linkStatus === 'error' && !hideWaylandDisplayPill && !displayPaused ? (
         <div className="hi0-stage-pill hi0-stage-pill--action">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
@@ -4325,11 +4561,23 @@ export const WlandStage = memo(function WlandStage({
             {t('stage.status.reconnect')}
           </button>
         </div>
-      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill ? (
+      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill && !displayPaused ? (
         <div className="hi0-stage-pill">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>
         </div>
+      ) : null}
+
+      {waylandReady || hasEverBeenReady ? (
+        <StageAudioControl
+          volume={desktopAudioState.volume}
+          muted={desktopAudioState.muted}
+          ducked={desktopAudioState.ducked}
+          unlocked={desktopAudioState.unlocked}
+          onToggleMute={handleToggleDesktopAudioMute}
+          onVolumeChange={handleDesktopAudioVolumeChange}
+          onUserGesture={unlockDesktopAudio}
+        />
       ) : null}
 
       {uploadProgress ? (

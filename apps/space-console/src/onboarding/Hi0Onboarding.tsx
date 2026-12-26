@@ -3,12 +3,15 @@ import { useReducedMotion } from 'motion/react';
 import {
   ArrowLeft,
   ArrowRight,
+  Bug,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
+  FolderOpen,
   Globe,
   KeyRound,
   LoaderCircle,
@@ -18,12 +21,21 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import {
+  buildPrefilledIssueUrl,
+  formatSetupErrorDiagnostics,
+  resolvePlatformLogPath,
+  type DoctorReport,
+} from '../settings/diagnostics-helpers';
 import { selectSpaceDir } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatUserError } from '../lib/error-format';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
+import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
 import {
   fetchManagedProviderModels,
@@ -38,6 +50,7 @@ import {
 } from '../stores/mcp-clients-store';
 import {
   Badge,
+  Button,
   ChromeButton,
   Input,
   OverlayDialog,
@@ -58,6 +71,7 @@ import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
   requestBootstrapStart,
+  runOnboardingPrewarm,
   shouldClearBootstrapStartError,
   type BootstrapStartResult,
   type RuntimeBootstrapSnapshot,
@@ -539,6 +553,73 @@ export function Hi0Onboarding({
       setupStep,
     });
 
+  const { copiedKeys: errorCopiedKeys, copyKey: copyErrorKey } = useKeyedCopyFeedback(2000);
+  const [errorActionBusy, setErrorActionBusy] = useState<'copy' | 'report' | null>(null);
+
+  const fetchOnboardingDoctorReport = useCallback(async (): Promise<DoctorReport | null> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer =
+      controller && typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), 4000)
+        : null;
+    try {
+      const res = await hubFetch(
+        '/api/system/doctor',
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => null)) as DoctorReport | null;
+      if (!data || !Array.isArray(data.checks)) return null;
+      return data;
+    } catch {
+      return null;
+    } finally {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    }
+  }, []);
+
+  const handleCopyOnboardingDiagnostics = useCallback(
+    async (message: string, technicalDetail?: string | null) => {
+      setErrorActionBusy('copy');
+      try {
+        const report = await fetchOnboardingDoctorReport();
+        const text = formatSetupErrorDiagnostics({
+          errorMessage: message,
+          technicalDetail,
+          report,
+        });
+        await copyErrorKey('ob-diag', text);
+      } finally {
+        setErrorActionBusy(null);
+      }
+    },
+    [copyErrorKey, fetchOnboardingDoctorReport],
+  );
+
+  const handleOpenOnboardingLogs = useCallback(async () => {
+    if (typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function') {
+      window.hi0Native.openLogsFolder();
+      return;
+    }
+    await copyErrorKey('ob-logs', resolvePlatformLogPath());
+  }, [copyErrorKey]);
+
+  const handleReportOnboardingIssue = useCallback(
+    async (setupError: string) => {
+      setErrorActionBusy('report');
+      try {
+        const report = await fetchOnboardingDoctorReport();
+        const url = buildPrefilledIssueUrl(report, { setupError });
+        await openUpdateExternalUrl(url);
+      } finally {
+        setErrorActionBusy(null);
+      }
+    },
+    [fetchOnboardingDoctorReport],
+  );
+
   const handleCloseToDesktop = useCallback(() => {
     if (exiting) return;
     setExiting(true);
@@ -553,19 +634,32 @@ export function Hi0Onboarding({
     }, delayMs);
   }, [exiting, onClose, onComplete, reducedMotion]);
 
-  useEffect(() => {
-    if (!open || !reconfigureMode || langMenuOpen) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        const activeEl = document.activeElement as HTMLElement | null;
-        if (activeEl?.closest('.hi0-mpick__popover')) return;
-        ev.preventDefault();
-        handleCloseToDesktop();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, reconfigureMode, langMenuOpen, handleCloseToDesktop]);
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ONBOARDING, () => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (
+      activeEl?.closest(
+        '.hi0-mpick__popover, [role="listbox"], [data-open="true"].hi0-mpick__trigger, [data-expanded="true"] [role="combobox"], [aria-expanded="true"][aria-haspopup]',
+      )
+    ) {
+      return false;
+    }
+    if (langMenuOpen) {
+      setLangMenuOpen(false);
+      return true;
+    }
+    if (editingDir) {
+      setEditingDir(false);
+      return true;
+    }
+    if ((!reconfigureMode && (!spaceInitialized || !isReady)) || !onClose) {
+      return false;
+    }
+    handleCloseToDesktop();
+    return true;
+  });
 
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
@@ -573,44 +667,42 @@ export function Hi0Onboarding({
   useEffect(() => {
     if (!open || reconfigureMode) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const [bootRes, statusData] = (await Promise.all([
-          hubFetch('/api/system/bootstrap').catch(() => null),
-          hubFetch('/api/status').then((r) => (r.ok ? r.json() : null)),
-        ])) as [
-          Response | null,
-          { ok?: boolean; vm?: { waylandReady?: boolean; vmRunning?: boolean } } | null,
-        ];
-        const bootUnsupported = bootRes?.status === 501;
-        const bootData = bootRes?.ok
-          ? ((await bootRes.json().catch(() => null)) as {
-              ok?: boolean;
-              bootstrap?: RuntimeBootstrapSnapshot;
-            } | null)
-          : null;
-        if (cancelled) return;
-        const vmAlreadyLive = Boolean(
-          statusData?.ok && (statusData.vm?.waylandReady || statusData.vm?.vmRunning),
-        );
-        if (bootData?.ok && bootData.bootstrap) {
-          if (vmAlreadyLive && bootData.bootstrap.phase === 'idle' && !bootData.bootstrap.ready) {
-            setBootstrap({ ...bootData.bootstrap, phase: 'ready', ready: true });
-            setWsError(null);
-            setBootstrapStartError(null);
-            setConfirmed(true);
-            return;
+    void runOnboardingPrewarm({
+      fetchFn: hubFetch,
+      isCancelled: () => cancelled,
+      hasStartedPrewarm: () => silentPrewarmStartedRef.current,
+      markPrewarmStarted: () => {
+        silentPrewarmStartedRef.current = true;
+      },
+      spaceInitialized,
+      targetDir: chosenDir || defaultSpaceDir || '',
+      selectSpaceDir,
+      onSpaceSelected: (resolvedDir) => {
+        setChosenDir(resolvedDir);
+        setDraftDir(resolvedDir);
+        onSpaceInitialized(resolvedDir);
+      },
+      onBootstrap: (snapshot) => {
+        setBootstrap(snapshot);
+      },
+      onClearWsError: () => {
+        setWsError(null);
+      },
+      onClearBootstrapStartError: () => {
+        setBootstrapStartError(null);
+      },
+      onConfirmed: () => {
+        setConfirmed(true);
+      },
+      onVmAlreadyLive: (existingBootstrap) => {
+        setBootstrap((prev) => {
+          const base = existingBootstrap ?? prev;
+          if (base) {
+            return base.ready && base.phase === 'ready'
+              ? base
+              : { ...base, phase: 'ready', ready: true };
           }
-          setBootstrap(bootData.bootstrap);
-          if (bootData.bootstrap.phase !== 'idle' || bootData.bootstrap.needsReboot) {
-            setWsError(null);
-            if (shouldClearBootstrapStartError(bootData.bootstrap)) {
-              setBootstrapStartError(null);
-            }
-            setConfirmed(true);
-          }
-        } else if (vmAlreadyLive || bootUnsupported) {
-          setBootstrap({
+          return {
             phase: 'ready',
             ready: true,
             downloadedBytes: 0,
@@ -618,55 +710,15 @@ export function Hi0Onboarding({
             percent: 100,
             speedBps: 0,
             error: null,
-          });
-          setWsError(null);
-          setBootstrapStartError(null);
-          setConfirmed(true);
-          return;
-        }
-
-        // Silent prewarm: auto-initialize default visible space dir and start container bootstrap
-        if (!silentPrewarmStartedRef.current) {
-          silentPrewarmStartedRef.current = true;
-          const targetDir = (chosenDir || defaultSpaceDir || '').trim();
-          if (!spaceInitialized && targetDir) {
-            const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
-            if (!cancelled && selRes.ok) {
-              const resolvedDir = selRes.spaceDir || targetDir;
-              setChosenDir(resolvedDir);
-              setDraftDir(resolvedDir);
-              onSpaceInitialized(resolvedDir);
-            }
-          }
-          if (!cancelled) {
-            setConfirmed(true);
-            const initialPhase = bootData?.bootstrap?.phase;
-            const alreadyBlockedForRecovery =
-              initialPhase === 'error' ||
-              initialPhase === 'need_container_cli' ||
-              Boolean(bootData?.bootstrap?.needsReboot);
-            if (!vmAlreadyLive && !bootData?.bootstrap?.ready && !alreadyBlockedForRecovery) {
-              const startRes = await hubFetch('/api/system/bootstrap/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ forceRetry: false }),
-              }).catch(() => null);
-              const started = startRes
-                ? ((await startRes.json().catch(() => null)) as {
-                    ok?: boolean;
-                    bootstrap?: RuntimeBootstrapSnapshot;
-                  } | null)
-                : null;
-              if (!cancelled && started?.ok && started.bootstrap) {
-                setBootstrap(started.bootstrap);
-              }
-            }
-          }
-        }
-      } catch {
-        // Non-fatal: polling will continue retrying
-      }
-    })();
+          };
+        });
+        setWsError(null);
+        setBootstrapStartError(null);
+        setConfirmed(true);
+      },
+    }).catch(() => {
+      // Non-fatal: polling will continue retrying
+    });
     return () => {
       cancelled = true;
     };
@@ -1248,6 +1300,60 @@ export function Hi0Onboarding({
     [onAgentChanged],
   );
 
+  const handleAct0BrainSaved = useCallback(
+    async (summary: SavedBrainSummary) => {
+      setSavedBrain(summary);
+      setManagedProbe((prev) => ({
+        configured: true,
+        geminiConfigured: summary.includesLiveVoice || Boolean(prev?.geminiConfigured),
+        activeProviderLabel: summary.providerLabel,
+        activeModelLabel: summary.model,
+      }));
+      await awaitAgentChangedRefresh(onAgentChanged);
+      if (isError) {
+        void triggerBootstrapStart({ recordStartError: false });
+      }
+      if (!reconfigureMode && !directWakeAllowed) {
+        return;
+      }
+      if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
+        setWakingToAbyss(true);
+        onStartVoiceBootstrap({ runtimeReady: false, silent: true });
+        return;
+      }
+      handleEnterDesktop();
+    },
+    [
+      directWakeAllowed,
+      handleEnterDesktop,
+      isError,
+      isReady,
+      onAgentChanged,
+      onStartVoiceBootstrap,
+      reconfigureMode,
+      triggerBootstrapStart,
+    ],
+  );
+
+  const handleSkipAct0 = useCallback(() => {
+    if (exiting || wakingToAbyss) return;
+    if (!reconfigureMode && !directWakeAllowed) return;
+    if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: true });
+      return;
+    }
+    handleEnterDesktop();
+  }, [
+    directWakeAllowed,
+    exiting,
+    handleEnterDesktop,
+    isReady,
+    onStartVoiceBootstrap,
+    reconfigureMode,
+    wakingToAbyss,
+  ]);
+
   // Act 0 Gemini API Key verification: unlocks audio + prewarms mic SYNCHRONOUSLY inside the user's
   // click stack before async Hub key validation, resolves the best Gemini model from discovered
   // models, persists provider config, and transitions straight into abyss awakening in a SINGLE click.
@@ -1754,6 +1860,10 @@ export function Hi0Onboarding({
       }}
       aria-label={headingText}
       onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ONBOARDING)) {
+          ev.preventDefault();
+          return;
+        }
         if (langMenuOpen) {
           ev.preventDefault();
           setLangMenuOpen(false);
@@ -2116,7 +2226,9 @@ export function Hi0Onboarding({
                           type="submit"
                           className="hi0-os-ob__wake-primary-pill"
                           data-action="verify-gemini-key"
-                          disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
+                          disabled={
+                            savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)
+                          }
                         >
                           <Mic size={15} strokeWidth={2.1} aria-hidden="true" />
                           <span>
@@ -2129,7 +2241,9 @@ export function Hi0Onboarding({
                           type="button"
                           className="hi0-os-ob__wake-silent-pill"
                           data-action="verify-gemini-key-silent"
-                          disabled={savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)}
+                          disabled={
+                            savingVoiceKey || exiting || (!reconfigureMode && !directWakeAllowed)
+                          }
                           onClick={() => {
                             void handleVerifyGeminiKeyAndWake({ silent: true });
                           }}
@@ -2228,6 +2342,8 @@ export function Hi0Onboarding({
                           locale,
                           context: 'setup',
                         });
+                        const setupErrorForIssue =
+                          formattedError.technicalDetail || formattedError.message;
                         return (
                           <div className="hi0-os-ob__error-bar" role="alert">
                             <div>{formattedError.message}</div>
@@ -2235,6 +2351,60 @@ export function Hi0Onboarding({
                               compact
                               details={formattedError.technicalDetail}
                             />
+                            <div className="hi0-os-ob__error-actions">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                disabled={errorActionBusy === 'copy'}
+                                onClick={() =>
+                                  void handleCopyOnboardingDiagnostics(
+                                    formattedError.message,
+                                    formattedError.technicalDetail,
+                                  )
+                                }
+                              >
+                                {errorCopiedKeys['ob-diag'] ? (
+                                  <Check size={12} aria-hidden="true" />
+                                ) : (
+                                  <Copy size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {errorCopiedKeys['ob-diag']
+                                    ? t('settings.diagnostics.copied')
+                                    : t('settings.diagnostics.copyDiagnostics')}
+                                </span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                onClick={() => void handleOpenOnboardingLogs()}
+                              >
+                                {errorCopiedKeys['ob-logs'] ? (
+                                  <Check size={12} aria-hidden="true" />
+                                ) : (
+                                  <FolderOpen size={12} aria-hidden="true" />
+                                )}
+                                <span>
+                                  {errorCopiedKeys['ob-logs']
+                                    ? t('settings.diagnostics.copied')
+                                    : t('settings.diagnostics.openLogs')}
+                                </span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                className="hi0-os-ob__error-action-btn"
+                                disabled={errorActionBusy === 'report'}
+                                onClick={() =>
+                                  void handleReportOnboardingIssue(setupErrorForIssue)
+                                }
+                              >
+                                <Bug size={12} aria-hidden="true" />
+                                <span>{t('settings.diagnostics.reportIssue')}</span>
+                              </Button>
+                            </div>
                           </div>
                         );
                       })()
@@ -2630,8 +2800,12 @@ export function Hi0Onboarding({
 
                 <div className="hi0-os-ob__wizard-body">
                   <OnboardingByokBrainForm
-                    active={open && isReady && setupStep === 'byok-brain'}
-                    onSavedBrain={handleBrainSaved}
+                    active={open && (isReady || !reconfigureMode) && setupStep === 'byok-brain'}
+                    onSavedBrain={(summary) =>
+                      !reconfigureMode && !isReady
+                        ? void handleAct0BrainSaved(summary)
+                        : handleBrainSaved(summary)
+                    }
                   />
                 </div>
               </section>
@@ -2944,18 +3118,19 @@ export function Hi0Onboarding({
           {primaryCtaLabel}
         </ChromeButton>
 
-        {showAct0KeyGate ? null : isReady && setupStep === 'login' && !reconfigureMode ? (
+        {(showAct0KeyGate || isReady) && setupStep === 'login' && !reconfigureMode ? (
           <div className="hi0-os-ob__skip-wrap">
             <ChromeButton
               type="button"
               className="hi0-os-ob__skip-btn"
-              disabled={exiting}
-              onClick={handleEnterDesktop}
+              data-action="skip-onboarding"
+              disabled={exiting || (showAct0KeyGate && !directWakeAllowed)}
+              onClick={handleSkipAct0}
             >
               {t('onboarding.os.ctaSkipKey')}
             </ChromeButton>
           </div>
-        ) : (isReady || showWizardCta) && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
+        ) : showAct0KeyGate ? null : (isReady || showWizardCta) && setupStep === 'byo-agent' && pendingSelectedClients.length > 0 ? (
           <div className="hi0-os-ob__skip-wrap">
             <ChromeButton
               type="button"

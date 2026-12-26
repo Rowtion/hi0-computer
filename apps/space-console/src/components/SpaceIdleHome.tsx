@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   KeyRound,
@@ -7,11 +7,19 @@ import {
   Send,
 } from 'lucide-react';
 import { Button, Textarea } from '../ui';
-import { StageModelPopover } from '../managed-agent/StageModelPopover';
+import { getRegisteredStageModelPopover } from '../managed-agent/stage-model-popover-registry';
 import type { ManagedSessionSummary } from '../managed-agent/types';
-import { useI18n } from '../i18n';
+import { loadI18nNamespace, useI18n } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import './space-idle-home.css';
+
+const LazyStageModelPopover = lazyWithReload(() =>
+  Promise.all([
+    import('../managed-agent/StageModelPopover'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.StageModelPopover })),
+);
 
 interface DevPortSummary {
   port: number;
@@ -168,11 +176,27 @@ export function SpaceIdleHome({
             <div className="hi0-idle-home__composer-bar">
               <div className="hi0-idle-home__composer-meta">
                 {managedConfigured ? (
-                  <StageModelPopover
-                    modelLabel={managedModelLabel}
-                    placement="bottom"
-                    onManageProviders={onOpenAgentSettings}
-                  />
+                  (() => {
+                    const RegisteredPopover = getRegisteredStageModelPopover();
+                    if (RegisteredPopover) {
+                      return (
+                        <RegisteredPopover
+                          modelLabel={managedModelLabel}
+                          placement="bottom"
+                          onManageProviders={onOpenAgentSettings}
+                        />
+                      );
+                    }
+                    return (
+                      <Suspense fallback={null}>
+                        <LazyStageModelPopover
+                          modelLabel={managedModelLabel}
+                          placement="bottom"
+                          onManageProviders={onOpenAgentSettings}
+                        />
+                      </Suspense>
+                    );
+                  })()
                 ) : (
                   <span className="hi0-idle-home__unconf-status">
                     <KeyRound size={12.5} aria-hidden="true" />

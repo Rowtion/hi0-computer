@@ -45,9 +45,6 @@ pub const INSTALLER_WAIT_TIMEOUT_MS: u32 = 300_000;
 pub const WIN32_WAIT_OBJECT_0: u32 = 0x0000_0000;
 /// Win32 `WAIT_TIMEOUT` (0x00000102): waited process did not exit within timeout.
 pub const WIN32_WAIT_TIMEOUT: u32 = 0x0000_0102;
-/// Win32 `WAIT_FAILED` (0xFFFFFFFF): `WaitForSingleObject` failed.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const WIN32_WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -520,6 +517,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Win32 `WAIT_FAILED` (0xFFFFFFFF): `WaitForSingleObject` failed.
+    const WIN32_WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
     #[test]
     fn builds_inno_setup_parameters_without_trailing_slash_or_runas() {

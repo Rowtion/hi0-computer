@@ -19,6 +19,7 @@ import {
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
+  type HostBrowserNavigationEvent,
   type HostBrowserNavigationUrlOptions,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
@@ -34,6 +35,7 @@ import type { OffscreenPageVerificationResult } from './deliverable-quality-gate
 import type {
   CdpBatchCommand,
   CdpBatchResult,
+  CdpCallOptions,
   CdpCommandResult,
   CdpTarget,
   LaunchAppResult,
@@ -43,6 +45,8 @@ const MAX_WS_INCOMING_BYTES = 64 * 1024;
 const MAX_WS_BACKPRESSURE_BYTES = 512 * 1024;
 const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
 const MAX_CLIENT_FRAMES_IN_FLIGHT = 2;
+const MAX_CLIENT_INPUT_IN_FLIGHT = 4;
+const CLIENT_RESIZE_DEBOUNCE_MS = 50;
 const BROWSER_APP_ALIASES = new Set(['chromium', 'chromium-browser', 'chrome', 'browser']);
 const VALID_MOUSE_EVENT_TYPES = new Set(['mouseMoved', 'mousePressed', 'mouseReleased']);
 const VALID_MOUSE_BUTTONS = new Set(['none', 'left', 'middle', 'right', 'back', 'forward']);
@@ -131,18 +135,25 @@ export interface HostBrowserLike {
   notifyFrameSubscriberReady?(): void;
   ensureScreencast?(): Promise<void>;
   subscribeState(cb: (state: HostBrowserStateEvent) => void): () => void;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
   dispatchInput(
     inputEvent: HostBrowserInputEvent,
     targetId?: string,
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
-  cdpTargets(): Promise<CdpTarget[]>;
+  getMainFrameId?(targetId?: string): string | null;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -169,13 +180,20 @@ export interface HostBrowserRuntimeBridge {
   shouldPreferForDesktopScreenshot(visibleWaylandWindowCount: number): boolean;
   shouldRouteDefaultCdp(): boolean;
   hasTrackedTarget?(targetId: string): boolean;
-  cdpTargets(): Promise<CdpTarget[]>;
+  getMainFrameId?(targetId?: string): string | null;
+  subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
+  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
+    options?: CdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
-  cdpBatch(commands: readonly CdpBatchCommand[], targetId?: string): Promise<CdpBatchResult>;
+  cdpBatch(
+    commands: readonly CdpBatchCommand[],
+    targetId?: string,
+    options?: CdpCallOptions,
+  ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
   getDialogLogs?(options?: HostBrowserDialogQuery): HostBrowserDialogResult;
@@ -514,7 +532,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const wsClients = new Map<
     WebSocket,
-    { clientId: string; stateOnly: boolean; framesInFlight: number }
+    { clientId: string; stateOnly: boolean; framesInFlight: number; cleanup: () => void }
   >();
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
@@ -919,37 +937,35 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
   const createClientInputQueue = (clientId: string) => {
     const queue: HostBrowserInputEvent[] = [];
-    let inFlight = false;
+    let inFlightCount = 0;
     let cleared = false;
 
-    const drain = async (): Promise<void> => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        while (!cleared && queue.length > 0) {
-          const next = queue.shift()!;
-          if (closed || !hostBrowser || !isEnabled() || !canForwardInput(clientId)) {
-            queue.length = 0;
-            break;
-          }
-          if (
-            next.type === 'mouse' &&
-            next.eventType === 'mousePressed' &&
-            lastActiveSurface !== 'host-browser'
-          ) {
-            setActiveSurface('host-browser');
-          }
-          try {
-            await hostBrowser.dispatchInput(next);
-          } catch {
+    const pump = (): void => {
+      while (!cleared && inFlightCount < MAX_CLIENT_INPUT_IN_FLIGHT && queue.length > 0) {
+        if (closed || !hostBrowser || !isEnabled() || !canForwardInput(clientId)) {
+          queue.length = 0;
+          break;
+        }
+        const next = queue.shift()!;
+        if (
+          next.type === 'mouse' &&
+          next.eventType === 'mousePressed' &&
+          lastActiveSurface !== 'host-browser'
+        ) {
+          setActiveSurface('host-browser');
+        }
+        inFlightCount += 1;
+        void hostBrowser
+          .dispatchInput(next)
+          .catch(() => {
             // Ignore transient input dispatch errors
-          }
-        }
-      } finally {
-        inFlight = false;
-        if (!cleared && queue.length > 0) {
-          void drain();
-        }
+          })
+          .finally(() => {
+            inFlightCount -= 1;
+            if (!cleared && queue.length > 0) {
+              pump();
+            }
+          });
       }
     };
 
@@ -982,8 +998,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         queue.push(event);
       }
 
-      if (!inFlight) {
-        void drain();
+      if (inFlightCount < MAX_CLIENT_INPUT_IN_FLIGHT) {
+        pump();
       }
     };
 
@@ -995,10 +1011,97 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     return { enqueue, clear };
   };
 
+  type ClientResizeTarget = { width: number; height: number; dpr?: number };
+
+  const createClientResizeCoalescer = () => {
+    let inFlight = false;
+    let inBurst = false;
+    let cleared = false;
+    let pending: ClientResizeTarget | null = null;
+    let lastExecuted: ClientResizeTarget | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearDebounceTimer = (): void => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+    };
+
+    const isSameTarget = (a: ClientResizeTarget | null, b: ClientResizeTarget | null): boolean =>
+      a !== null && b !== null && a.width === b.width && a.height === b.height && a.dpr === b.dpr;
+
+    const armTrailingTimer = (): void => {
+      clearDebounceTimer();
+      if (cleared) return;
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        if (cleared || inFlight) return;
+        if (!pending) {
+          inBurst = false;
+          lastExecuted = null;
+          return;
+        }
+        const next = pending;
+        pending = null;
+        if (isSameTarget(next, lastExecuted)) {
+          inBurst = false;
+          lastExecuted = null;
+          return;
+        }
+        execute(next);
+      }, CLIENT_RESIZE_DEBOUNCE_MS);
+      debounceTimer.unref?.();
+    };
+
+    const execute = (target: ClientResizeTarget): void => {
+      if (cleared || closed || !hostBrowser || !isEnabled()) {
+        inBurst = false;
+        pending = null;
+        lastExecuted = null;
+        return;
+      }
+      inFlight = true;
+      inBurst = true;
+      lastExecuted = target;
+      void hostBrowser
+        .resizeViewport(target.width, target.height, target.dpr)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+          if (cleared) return;
+          armTrailingTimer();
+        });
+    };
+
+    const schedule = (target: ClientResizeTarget): void => {
+      if (cleared || closed || !hostBrowser || !isEnabled()) return;
+      if (!inFlight && !inBurst) {
+        execute(target);
+        return;
+      }
+      pending = target;
+      if (!inFlight) {
+        armTrailingTimer();
+      }
+    };
+
+    const clear = (): void => {
+      cleared = true;
+      inBurst = false;
+      pending = null;
+      lastExecuted = null;
+      clearDebounceTimer();
+    };
+
+    return { schedule, clear };
+  };
+
   const handleClientWsMessage = async (
     clientId: string,
     raw: string,
     enqueueInput: (event: HostBrowserInputEvent) => void,
+    scheduleResize: (target: ClientResizeTarget) => void,
   ): Promise<void> => {
     if (!hostBrowser || !isEnabled()) return;
     let parsed: unknown;
@@ -1062,7 +1165,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
       const dpr =
         typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
-      await hostBrowser.resizeViewport(width, targetHeight, dpr).catch(() => undefined);
+      scheduleResize({
+        width,
+        height: targetHeight,
+        ...(dpr !== undefined ? { dpr } : {}),
+      });
       return;
     }
 
@@ -1195,8 +1302,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       rawFrames === 'false';
 
     const hadDesktopBefore = hasDesktopFrameClients();
-    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0 });
     const inputQueue = createClientInputQueue(clientId);
+    const resizeCoalescer = createClientResizeCoalescer();
+    const cleanupClient = () => {
+      inputQueue.clear();
+      resizeCoalescer.clear();
+    };
+    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0, cleanup: cleanupClient });
     ensureSubscriptions();
     if (!stateOnly) {
       hostBrowser.notifyFrameSubscriberReady?.();
@@ -1214,11 +1326,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           ? Buffer.concat(data)
           : Buffer.from(data as ArrayBuffer);
       if (buf.length > MAX_WS_INCOMING_BYTES) return;
-      void handleClientWsMessage(clientId, buf.toString('utf8'), inputQueue.enqueue);
+      void handleClientWsMessage(
+        clientId,
+        buf.toString('utf8'),
+        inputQueue.enqueue,
+        resizeCoalescer.schedule,
+      );
     });
 
     const detach = () => {
-      inputQueue.clear();
+      cleanupClient();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
       teardownSubscriptionsIfIdle();
@@ -1330,15 +1447,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     res: ServerResponse,
     url: URL,
   ): Promise<boolean> => {
-    // Support both canonical `/api/browser/*` and `/api/host-browser/*` aliases
-    const normalizedPath =
-      url.pathname === '/api/host-browser/state'
-        ? '/api/browser/status'
-        : url.pathname.startsWith('/api/host-browser/')
-          ? `/api/browser/${url.pathname.slice('/api/host-browser/'.length)}`
-          : url.pathname;
-
-    if (req.method === 'GET' && normalizedPath === '/api/browser/status') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/status') {
       const previewOrigin = deps.getPreviewOrigin?.() ?? null;
       const newTabUrl = deps.getNewTabUrl?.() ?? null;
       if (isEnabled() && hostBrowser) {
@@ -1376,7 +1485,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/console') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/console') {
       if (!isEnabled() || !hostBrowser?.getConsoleLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1397,7 +1506,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/network') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/network') {
       if (!isEnabled() || !hostBrowser?.getNetworkLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1422,7 +1531,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/dialogs') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/dialogs') {
       if (!isEnabled() || !hostBrowser?.getDialogLogs) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1440,7 +1549,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/dialogs/policy') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/dialogs/policy') {
       if (!isEnabled() || !hostBrowser?.setDialogPolicy) {
         sendJson(res, 503, { ok: false, error: 'Host browser diagnostics unavailable.' });
         return true;
@@ -1455,7 +1564,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/clear-data') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/clear-data') {
       if (hostBrowser?.clearBrowserData) {
         try {
           const result = await hostBrowser.clearBrowserData();
@@ -1481,7 +1590,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'POST' && normalizedPath === '/api/browser/close-all') {
+    if (req.method === 'POST' && url.pathname === '/api/browser/close-all') {
       if (isEnabled() && hostBrowser) {
         try {
           const result = await hostBrowser.closeAll();
@@ -1513,7 +1622,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       return true;
     }
 
-    if (req.method === 'GET' && normalizedPath === '/api/browser/tabs/snapshot') {
+    if (req.method === 'GET' && url.pathname === '/api/browser/tabs/snapshot') {
       const targetId = (url.searchParams.get('id') ?? url.searchParams.get('targetId') ?? '').trim();
       if (!targetId) {
         sendJson(res, 400, { ok: false, error: 'id query parameter is required' });
@@ -1552,14 +1661,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     }
 
     const isTabsRoute =
-      (req.method === 'GET' && normalizedPath === '/api/browser/tabs') ||
+      (req.method === 'GET' && url.pathname === '/api/browser/tabs') ||
       (req.method === 'POST' &&
-        (normalizedPath === '/api/browser/tabs/new' ||
-          normalizedPath === '/api/browser/tabs/activate' ||
-          normalizedPath === '/api/browser/tabs/close' ||
-          normalizedPath === '/api/browser/tabs/navigate' ||
-          normalizedPath === '/api/browser/tabs/history' ||
-          normalizedPath === '/api/browser/tabs/context'));
+        (url.pathname === '/api/browser/tabs/new' ||
+          url.pathname === '/api/browser/tabs/activate' ||
+          url.pathname === '/api/browser/tabs/close' ||
+          url.pathname === '/api/browser/tabs/navigate' ||
+          url.pathname === '/api/browser/tabs/history' ||
+          url.pathname === '/api/browser/tabs/context'));
 
     if (!isTabsRoute) {
       return false;
@@ -1567,7 +1676,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     if (isEnabled() && hostBrowser) {
       try {
-        if (req.method === 'GET' && normalizedPath === '/api/browser/tabs') {
+        if (req.method === 'GET' && url.pathname === '/api/browser/tabs') {
           const result = await hostBrowser.listTabs();
           if (result.ok) {
             updateCachedTabs(result.tabs);
@@ -1584,7 +1693,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               ? body.targetId.trim()
               : '';
 
-        if (normalizedPath === '/api/browser/tabs/new') {
+        if (url.pathname === '/api/browser/tabs/new') {
           let targetUrl: string | undefined;
           if (typeof body.url === 'string' && body.url.trim() !== '') {
             const checked = normalizeHostBrowserUserUrl(body.url, userUrlOptions);
@@ -1620,7 +1729,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/activate') {
+        if (url.pathname === '/api/browser/tabs/activate') {
           if (!tabId) {
             sendJson(res, 400, {
               ok: false,
@@ -1647,7 +1756,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/close') {
+        if (url.pathname === '/api/browser/tabs/close') {
           if (!tabId) {
             sendJson(res, 400, {
               ok: false,
@@ -1672,7 +1781,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/navigate') {
+        if (url.pathname === '/api/browser/tabs/navigate') {
           const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
           if (!rawUrl) {
             sendJson(res, 400, {
@@ -1713,7 +1822,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/history') {
+        if (url.pathname === '/api/browser/tabs/history') {
           const action = typeof body.action === 'string' ? body.action.trim() : '';
           if (!VALID_HISTORY_ACTIONS.has(action)) {
             sendJson(res, 400, {
@@ -1743,7 +1852,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           return true;
         }
 
-        if (normalizedPath === '/api/browser/tabs/context') {
+        if (url.pathname === '/api/browser/tabs/context') {
           if (!hostBrowser.inspectContext) {
             sendJson(res, 501, { ok: false, error: 'Context inspection is unavailable' });
             return true;
@@ -1885,14 +1994,25 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     shouldRouteDefaultCdp: () => isEnabled(),
     hasTrackedTarget: (targetId: string) =>
       isEnabled() && Boolean(hostBrowser?.isRunning() && hostBrowser.hasTrackedTarget?.(targetId)),
-    cdpTargets: async () => {
+    getMainFrameId: (targetId?: string) => {
+      if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
+      return hostBrowser.getMainFrameId?.(targetId) ?? null;
+    },
+    subscribeNavigation: (cb: (event: HostBrowserNavigationEvent) => void) => {
+      if (!isEnabled() || !hostBrowser?.subscribeNavigation) {
+        return () => undefined;
+      }
+      return hostBrowser.subscribeNavigation(cb);
+    },
+    cdpTargets: async (options?: CdpCallOptions) => {
       if (!isEnabled() || !hostBrowser) return [];
-      return hostBrowser.cdpTargets();
+      return hostBrowser.cdpTargets(options);
     },
     cdpCommand: async <T = unknown>(
       method: string,
       params?: Record<string, unknown>,
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpCommandResult<T>> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -1908,11 +2028,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldCdpMethodClaimActiveSurface(method)) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpCommand<T>(method, params, targetId);
+      return hostBrowser.cdpCommand<T>(method, params, targetId, options);
     },
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
+      options?: CdpCallOptions,
     ): Promise<CdpBatchResult> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -1940,7 +2061,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (shouldClaimSurface) {
         setActiveSurface('host-browser');
       }
-      return hostBrowser.cdpBatch(commands, targetId);
+      return hostBrowser.cdpBatch(commands, targetId, options);
     },
   };
 
@@ -1989,7 +2110,8 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     lastFrameTargetId = null;
     lastFrameViewportSig = null;
 
-    for (const client of Array.from(wsClients.keys())) {
+    for (const [client, meta] of Array.from(wsClients.entries())) {
+      meta.cleanup();
       try {
         client.close(1001, 'Hub closing');
       } catch {

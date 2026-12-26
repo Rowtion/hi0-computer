@@ -16,6 +16,17 @@ const here = dirname(fileURLToPath(import.meta.url));
 const defaultStaticDir = resolve(here, '../../../apps/space-console/dist');
 
 async function main() {
+  let activeShutdown: ((code: number) => Promise<void>) | null = null;
+  registerProcessFaultHandlers(process, {
+    onFatalException: () => {
+      if (activeShutdown) {
+        void activeShutdown(1);
+      } else {
+        process.exit(1);
+      }
+    },
+  });
+
   const cloudLocal = process.env.HI0_CLOUD_LOCAL === '1';
   const preferredHubPort = Number(
     process.env.HI0_HUB_PORT ?? (cloudLocal ? 8080 : DEFAULT_HI0_HUB_PORT),
@@ -45,6 +56,7 @@ async function main() {
   const vmName = process.env.HI0_VM_NAME ?? (cloudLocal ? 'hi0-cloud-preview' : 'hi0-computer');
   const preferredDisplayPort = Number(process.env.HI0_VM_DISPLAY_PORT ?? (cloudLocal ? 48080 : 18080));
   const preferredLauncherPort = Number(process.env.HI0_VM_LAUNCHER_PORT ?? (cloudLocal ? 48081 : 18081));
+  const preferredAudioPort = Number(process.env.HI0_VM_AUDIO_PORT ?? (cloudLocal ? 48082 : 18082));
 
   const envVmMemory = process.env.HI0_VM_MEMORY?.trim();
   const envVmCpus = Number(process.env.HI0_VM_CPUS);
@@ -53,6 +65,7 @@ async function main() {
     image: process.env.HI0_VM_IMAGE ?? 'hi0-runtime:v1',
     displayPort: preferredDisplayPort,
     launcherPort: preferredLauncherPort,
+    audioPort: preferredAudioPort,
     baseDataDir,
     workspaceDir: initialSpace.spaceDir,
     linkedFolders: initialSpace.linkedFolders,
@@ -65,7 +78,12 @@ async function main() {
   if (!cloudLocal) {
     const livePorts = await vm.inspectRunningMappedPorts().catch(() => null);
     if (livePorts) {
-      vm.setMappedPorts(livePorts.displayPort, livePorts.launcherPort);
+      const resolvedAudioPort =
+        livePorts.audioPort ??
+        (await findAvailableLocalPort(preferredAudioPort, {
+          exclude: new Set<number>([port, livePorts.displayPort, livePorts.launcherPort]),
+        }));
+      vm.setMappedPorts(livePorts.displayPort, livePorts.launcherPort, resolvedAudioPort);
       initialVmRunning = true;
     } else {
       initialVmRunning = vm.getCachedVmRunning() ?? false;
@@ -73,10 +91,16 @@ async function main() {
       const displayPort = await findAvailableLocalPort(preferredDisplayPort, { exclude: reserved });
       reserved.add(displayPort);
       const launcherPort = await findAvailableLocalPort(preferredLauncherPort, { exclude: reserved });
-      vm.setMappedPorts(displayPort, launcherPort);
-      if (displayPort !== preferredDisplayPort || launcherPort !== preferredLauncherPort) {
+      reserved.add(launcherPort);
+      const audioPort = await findAvailableLocalPort(preferredAudioPort, { exclude: reserved });
+      vm.setMappedPorts(displayPort, launcherPort, audioPort);
+      if (
+        displayPort !== preferredDisplayPort ||
+        launcherPort !== preferredLauncherPort ||
+        audioPort !== preferredAudioPort
+      ) {
         console.log(
-          `[hi0-hub] host VM ports auto-assigned display=${displayPort} launcher=${launcherPort}`,
+          `[hi0-hub] host VM ports auto-assigned display=${displayPort} launcher=${launcherPort} audio=${audioPort}`,
         );
       }
     }
@@ -113,6 +137,7 @@ async function main() {
     wallpaperDir: join(vm.baseDataDir, 'wallpapers'),
     workspaceDir: initialSpace.spaceDir,
     upstreamDisplayWsUrl: `ws://127.0.0.1:${vm.displayPort}/ws`,
+    upstreamAudioWsUrl: `ws://127.0.0.1:${vm.audioPort}/ws`,
     initialControlState: 'HUMAN_TAKEOVER',
     initialControlLocked: false,
     initialControllerClientId: 'local-console',
@@ -172,13 +197,9 @@ async function main() {
   const shutdown = createCliShutdownHandler({
     close: () => hub.close(),
   });
+  activeShutdown = shutdown;
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
-  registerProcessFaultHandlers(process, {
-    onFatalException: () => {
-      void shutdown(1);
-    },
-  });
 
   // When launched by Hi0.app with a stdin watchdog pipe, exit automatically if the parent dies (e.g. SIGKILL)
   if (process.env.HI0_PARENT_STDIN_WATCH === '1') {

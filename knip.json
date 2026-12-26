@@ -17,6 +17,11 @@
         "src/components/liquid-glass/**"
       ]
     },
+    "packages/hi0-managed-agent": {
+      "entry": [
+        "tests/*.test.ts"
+      ]
+    },
     "packages/wland-hub": {
       "entry": [
         "src/hi0-cli.ts",

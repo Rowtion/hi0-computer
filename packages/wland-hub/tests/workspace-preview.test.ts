@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -548,6 +548,7 @@ test('Seam 3 (unit): extractWorkspaceHtmlTarget, validatePreviewRelSegments, and
   const workspaceDir = join(root, 'workspace');
   const outsideDir = join(root, 'outside');
   mkdirSync(join(workspaceDir, 'out', 'sub'), { recursive: true });
+  mkdirSync(join(workspaceDir, 'out', 'dir.html'), { recursive: true });
   mkdirSync(join(workspaceDir, '.git'), { recursive: true });
   mkdirSync(join(workspaceDir, '.hi0'), { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
@@ -631,12 +632,48 @@ test('Seam 3 (unit): extractWorkspaceHtmlTarget, validatePreviewRelSegments, and
       );
     }
 
-    // Filesystem symlink & directory checks
+    // Filesystem symlink, directory, missing path & size checks
     assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'report.html'], { requireHtml: true }).ok, true);
-    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-escape.html']).ok, false);
-    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-internal.html']).ok, false);
-    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['symdir', 'leak.html']).ok, false);
-    assert.equal(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'missing.html']).ok, false);
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-escape.html']), {
+      ok: false,
+      status: 403,
+      error: 'Symbolic link rejected in Space preview',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'sym-internal.html']), {
+      ok: false,
+      status: 403,
+      error: 'Symbolic link rejected in Space preview',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['symdir', 'leak.html']), {
+      ok: false,
+      status: 403,
+      error: 'Symbolic link rejected in Space preview',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'missing.html']), {
+      ok: false,
+      status: 404,
+      error: 'Not found',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'no-such-dir', 'report.html']), {
+      ok: false,
+      status: 404,
+      error: 'Not found',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'report.html', 'child.html']), {
+      ok: false,
+      status: 404,
+      error: 'Not found',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'dir.html']), {
+      ok: false,
+      status: 403,
+      error: 'Directory access is forbidden in Space preview',
+    });
+    assert.deepEqual(resolveSafeWorkspacePreviewFile(workspaceDir, ['out', 'report.html'], { maxBytes: 4 }), {
+      ok: false,
+      status: 413,
+      error: 'File exceeds Space preview size limit',
+    });
 
     // Backwards-compatibility: shouldRouteAppLaunchToHostBrowser without resolver keeps file:///workspace on container
     assert.deepEqual(
@@ -1590,7 +1627,7 @@ test('Async preview streaming: GET/HEAD, zero-byte files, 413 oversized files, a
   const root = mkdtempSync(join(tmpdir(), 'hi0-preview-stream-'));
   const spaceDir = join(root, 'space');
   const outsideDir = join(root, 'outside');
-  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  mkdirSync(join(spaceDir, 'out', 'dir.txt'), { recursive: true });
   mkdirSync(outsideDir, { recursive: true });
 
   const samplePayload = Buffer.alloc(256 * 1024);
@@ -1603,6 +1640,17 @@ test('Async preview streaming: GET/HEAD, zero-byte files, 413 oversized files, a
   writeFileSync(join(outsideDir, 'outside.txt'), 'OUTSIDE');
   const symPath = join(spaceDir, 'out', 'sym.txt');
   symlinkSync(join(outsideDir, 'outside.txt'), symPath);
+  symlinkSync(outsideDir, join(spaceDir, 'out', 'symdir'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  let unixSocketServer: ReturnType<typeof createNetServer> | null = null;
+  if (process.platform !== 'win32') {
+    const sockPath = join(spaceDir, 'out', 'socket.txt');
+    unixSocketServer = createNetServer();
+    await new Promise<void>((resolveListen, rejectListen) => {
+      unixSocketServer!.once('error', rejectListen);
+      unixSocketServer!.listen(sockPath, () => resolveListen());
+    });
+  }
 
   const maxFileBytes = 300 * 1024;
   const preview = createWorkspacePreviewController({
@@ -1660,6 +1708,86 @@ test('Async preview streaming: GET/HEAD, zero-byte files, 413 oversized files, a
     });
     assert.equal(oversizedHead.status, 413);
 
+    // 3b. Sync vs async confinement parity across missing paths, symlinks, directories, non-regular files, and oversized files
+    const parityCases: Array<{
+      label: string;
+      segments: string[];
+      expectedStatus: number;
+      expectedError: string;
+    }> = [
+      {
+        label: 'missing file',
+        segments: ['out', 'missing.txt'],
+        expectedStatus: 404,
+        expectedError: 'Not found',
+      },
+      {
+        label: 'missing intermediate directory',
+        segments: ['out', 'no-such-dir', 'asset.txt'],
+        expectedStatus: 404,
+        expectedError: 'Not found',
+      },
+      {
+        label: 'file as intermediate path component',
+        segments: ['out', 'asset.txt', 'child.txt'],
+        expectedStatus: 404,
+        expectedError: 'Not found',
+      },
+      {
+        label: 'symlink leaf',
+        segments: ['out', 'sym.txt'],
+        expectedStatus: 403,
+        expectedError: 'Symbolic link rejected in Space preview',
+      },
+      {
+        label: 'symlink directory',
+        segments: ['out', 'symdir', 'outside.txt'],
+        expectedStatus: 403,
+        expectedError: 'Symbolic link rejected in Space preview',
+      },
+      {
+        label: 'directory target with allowlisted extension',
+        segments: ['out', 'dir.txt'],
+        expectedStatus: 403,
+        expectedError: 'Directory access is forbidden in Space preview',
+      },
+      {
+        label: 'oversized file',
+        segments: ['out', 'oversized.txt'],
+        expectedStatus: 413,
+        expectedError: 'File exceeds Space preview size limit',
+      },
+    ];
+    if (process.platform !== 'win32') {
+      parityCases.push({
+        label: 'non-regular file (unix socket)',
+        segments: ['out', 'socket.txt'],
+        expectedStatus: 403,
+        expectedError: 'Target is not a regular file',
+      });
+    }
+
+    for (const tc of parityCases) {
+      const syncResult = resolveSafeWorkspacePreviewFile(spaceDir, tc.segments, {
+        maxBytes: maxFileBytes,
+      });
+      assert.deepEqual(
+        syncResult,
+        { ok: false, status: tc.expectedStatus, error: tc.expectedError },
+        `Sync mismatch for ${tc.label}`,
+      );
+
+      const relUrlPath = tc.segments.map((seg) => encodeURIComponent(seg)).join('/');
+      const asyncRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${token}/${relUrlPath}`);
+      assert.equal(asyncRes.status, tc.expectedStatus, `Async status mismatch for ${tc.label}`);
+      const asyncJson = (await asyncRes.json()) as { ok: boolean; error: string };
+      assert.deepEqual(
+        asyncJson,
+        { ok: false, error: tc.expectedError },
+        `Async error mismatch for ${tc.label}`,
+      );
+    }
+
     // 4. openVerifiedPreviewFile: ELOOP on symlink -> 403
     const resolvedAsset = resolveSafeWorkspacePreviewFile(spaceDir, ['out', 'asset.txt'], {
       maxBytes: maxFileBytes,
@@ -1709,6 +1837,9 @@ test('Async preview streaming: GET/HEAD, zero-byte files, 413 oversized files, a
       assert.equal(tooLargeOpen.status, 413);
     }
   } finally {
+    if (unixSocketServer) {
+      await new Promise<void>((resolveClose) => unixSocketServer!.close(() => resolveClose()));
+    }
     await preview.close();
     rmSync(root, { recursive: true, force: true });
   }

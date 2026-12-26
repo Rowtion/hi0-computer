@@ -45,6 +45,7 @@ import { MacScrollArea } from './MacScrollArea';
 import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
 import type { SpatialWindowPlacement } from './spatial-browser-canvas';
+import { ManagedLiveThought } from '../managed-agent/ManagedLiveThought';
 import { InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
 
@@ -52,9 +53,10 @@ export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
 
 export interface SpatialTaskWindowData {
   runId: string;
+  sessionId?: string | null;
   title: string;
   running: boolean;
-  statusSummary: string | null;
+  statusSummary?: string | null;
   liveThought?: string | null;
   finalSummary?: string | null;
   startedAt: number;
@@ -124,25 +126,6 @@ function collectEntryFilePaths(step: LiveActivityEntry): Array<{ rawPath: string
     }
   }
   return out;
-}
-
-function formatCleanThoughtSnippet(raw: string | null | undefined, maxChars = 220): string | null {
-  if (!raw) return null;
-  const clean = raw.replace(/\s+/g, ' ').trim();
-  if (!clean) return null;
-  if (clean.length <= maxChars) return clean;
-  // Take the newest complete sentence(s) without chopping mid-word!
-  const sentences = clean.split(/(?<=[。！？.!?])\s*/).filter(Boolean);
-  let tail = '';
-  for (let i = sentences.length - 1; i >= 0; i -= 1) {
-    const candidate = tail ? `${sentences[i]} ${tail}` : sentences[i]!;
-    if (candidate.length > maxChars && tail) break;
-    tail = candidate;
-  }
-  if (tail.length <= maxChars) return tail;
-  const slice = tail.slice(0, maxChars);
-  const lastSpace = slice.lastIndexOf(' ');
-  return `${(lastSpace > maxChars * 0.6 ? slice.slice(0, lastSpace) : slice).trim()}…`;
 }
 
 export function SpatialTaskWindowCard({
@@ -332,11 +315,6 @@ export function SpatialTaskWindowCard({
       blockedEgressDomain: task.blockedEgressDomain ?? null,
       pendingApprovals: task.pendingApprovals ?? [],
     }) > 0;
-
-  const cleanThought = useMemo(
-    () => (task.running ? formatCleanThoughtSnippet(task.liveThought, 240) : null),
-    [task.liveThought, task.running],
-  );
 
   const copyLogPayload = useMemo(() => {
     if (primaryRun.allSteps.length === 0) return '';
@@ -600,11 +578,14 @@ export function SpatialTaskWindowCard({
                 </div>
               ) : null}
 
-              {cleanThought && !runningStep ? (
-                <div className="hi0-spatial-task-window__thought">
-                  <span className="hi0-spatial-task-window__thought-dot" aria-hidden="true" />
-                  <span>{cleanThought}</span>
-                </div>
+              {!runningStep ? (
+                <ManagedLiveThought
+                  sessionId={task.sessionId ?? null}
+                  thought={task.liveThought}
+                  running={task.running}
+                  maxChars={240}
+                  variant="banner"
+                />
               ) : null}
 
               {primaryRun.phases.length > 0 || primaryRun.ungroupedSteps.length > 0 ? (
@@ -620,9 +601,18 @@ export function SpatialTaskWindowCard({
                 />
               ) : (
                 <div className="hi0-spatial-task-window__empty">
-                  {task.running
-                    ? (cleanThought ?? t('managed.stage.thinking'))
-                    : (task.finalSummary ?? t('drawer.state.hi0Ready'))}
+                  {task.running ? (
+                    <ManagedLiveThought
+                      sessionId={task.sessionId ?? null}
+                      thought={task.liveThought}
+                      running={task.running}
+                      maxChars={240}
+                      variant="inline"
+                      fallback={t('managed.stage.thinking')}
+                    />
+                  ) : (
+                    task.finalSummary ?? t('drawer.state.hi0Ready')
+                  )}
                 </div>
               )}
 

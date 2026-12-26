@@ -1,14 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import type { Stats } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { MAX_TOOL_RESULT_BYTES } from '@hi0/managed-agent';
@@ -74,26 +66,38 @@ export function isToolResultSpillDescriptor(value: unknown): value is ToolResult
   );
 }
 
+async function lstatOrNull(targetPath: string): Promise<Stats | null> {
+  try {
+    return await fsPromises.lstat(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
 /**
  * Ensure `.hi0/tool-results` exists under `workspaceDir` without following symlinks.
  */
-function ensureSafeSpillDir(workspaceDir: string): string | null {
+async function ensureSafeSpillDir(workspaceDir: string): Promise<string | null> {
   try {
     const hi0Dir = join(workspaceDir, '.hi0');
-    if (existsSync(hi0Dir)) {
-      const hi0Stat = lstatSync(hi0Dir);
-      if (hi0Stat.isSymbolicLink() || !hi0Stat.isDirectory()) return null;
-    } else {
-      mkdirSync(hi0Dir, { recursive: true });
+    let hi0Stat = await lstatOrNull(hi0Dir);
+    if (!hi0Stat) {
+      await fsPromises.mkdir(hi0Dir, { recursive: true });
+      hi0Stat = await fsPromises.lstat(hi0Dir);
     }
+    if (hi0Stat.isSymbolicLink() || !hi0Stat.isDirectory()) return null;
 
     const spillDir = join(hi0Dir, 'tool-results');
-    if (existsSync(spillDir)) {
-      const spillStat = lstatSync(spillDir);
-      if (spillStat.isSymbolicLink() || !spillStat.isDirectory()) return null;
-    } else {
-      mkdirSync(spillDir, { recursive: true });
+    let spillStat = await lstatOrNull(spillDir);
+    if (!spillStat) {
+      await fsPromises.mkdir(spillDir, { recursive: true });
+      spillStat = await fsPromises.lstat(spillDir);
     }
+    if (spillStat.isSymbolicLink() || !spillStat.isDirectory()) return null;
+
     return spillDir;
   } catch {
     return null;
@@ -104,7 +108,7 @@ function ensureSafeSpillDir(workspaceDir: string): string | null {
  * Rotate/prune old spill files in `<workspaceDir>/.hi0/tool-results/` so
  * oversized tool payloads never exhaust container or host disk space.
  */
-export function pruneToolResultSpillDir(
+export async function pruneToolResultSpillDir(
   spillDir: string,
   options?: {
     keepFileName?: string;
@@ -113,7 +117,7 @@ export function pruneToolResultSpillDir(
     maxAgeMs?: number;
     nowMs?: number;
   },
-): void {
+): Promise<void> {
   const maxFiles = Math.max(1, options?.maxFiles ?? MAX_SPILL_FILES_PER_SPACE);
   const maxTotalBytes = Math.max(1024, options?.maxTotalBytes ?? MAX_SPILL_TOTAL_BYTES_PER_SPACE);
   const maxAgeMs = Math.max(0, options?.maxAgeMs ?? MAX_SPILL_FILE_AGE_MS);
@@ -121,22 +125,22 @@ export function pruneToolResultSpillDir(
   const keepFileName = options?.keepFileName;
 
   try {
-    if (!existsSync(spillDir) || lstatSync(spillDir).isSymbolicLink()) return;
-    const entries = readdirSync(spillDir, { withFileTypes: true });
+    const dirStat = await lstatOrNull(spillDir);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    const entries = await fsPromises.readdir(spillDir, { withFileTypes: true });
     const files: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
 
     for (const ent of entries) {
       if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
       const fullPath = join(spillDir, ent.name);
       try {
-        const lst = lstatSync(fullPath);
+        const lst = await fsPromises.lstat(fullPath);
         if (lst.isSymbolicLink() || !lst.isFile()) continue;
-        const st = statSync(fullPath);
         files.push({
           name: ent.name,
           fullPath,
-          mtimeMs: st.mtimeMs,
-          size: st.size,
+          mtimeMs: lst.mtimeMs,
+          size: lst.size,
         });
       } catch {
         // Ignore transient/vanished files
@@ -156,7 +160,7 @@ export function pruneToolResultSpillDir(
 
       if (!isKept && (expired || overCount || overBytes)) {
         try {
-          rmSync(f.fullPath, { force: true });
+          await fsPromises.rm(f.fullPath, { force: true });
         } catch {
           // Non-fatal cleanup error
         }
@@ -176,10 +180,10 @@ export function pruneToolResultSpillDir(
  * (falling back to a temp directory only when no workspace directory is available),
  * prune old spill files in that directory, and return a compact structured descriptor.
  */
-export function spillJsonPayloadToWorkspace(
+export async function spillJsonPayloadToWorkspace(
   rawJson: string,
   options: SpillJsonPayloadOptions,
-): ToolResultSpillDescriptor {
+): Promise<ToolResultSpillDescriptor> {
   const totalBytes = Buffer.byteLength(rawJson, 'utf8');
   const fileName = `${sanitizeSpillId(options.runId)}.json`;
 
@@ -187,12 +191,12 @@ export function spillJsonPayloadToWorkspace(
   let spilledTo: string;
 
   if (options.workspaceDir && options.workspaceDir.trim()) {
-    spillDir = ensureSafeSpillDir(options.workspaceDir);
+    spillDir = await ensureSafeSpillDir(options.workspaceDir);
     spilledTo = posix.join(TOOL_RESULTS_CONTAINER_DIR, fileName);
   } else {
     spillDir = join(tmpdir(), 'hi0-tool-results');
     try {
-      mkdirSync(spillDir, { recursive: true });
+      await fsPromises.mkdir(spillDir, { recursive: true });
     } catch {
       spillDir = null;
     }
@@ -204,10 +208,10 @@ export function spillJsonPayloadToWorkspace(
     let tmpPath: string | null = null;
     try {
       tmpPath = join(spillDir, `.${fileName}.${randomBytes(6).toString('hex')}.tmp`);
-      writeFileSync(tmpPath, rawJson, { encoding: 'utf8', flag: 'wx' });
-      renameSync(tmpPath, targetPath);
+      await fsPromises.writeFile(tmpPath, rawJson, { encoding: 'utf8', flag: 'wx' });
+      await fsPromises.rename(tmpPath, targetPath);
       tmpPath = null;
-      pruneToolResultSpillDir(spillDir, {
+      await pruneToolResultSpillDir(spillDir, {
         keepFileName: fileName,
         maxFiles: options.maxFiles,
         maxTotalBytes: options.maxTotalBytes,
@@ -216,7 +220,7 @@ export function spillJsonPayloadToWorkspace(
     } catch {
       if (tmpPath) {
         try {
-          rmSync(tmpPath, { force: true });
+          await fsPromises.rm(tmpPath, { force: true });
         } catch {
           // Ignore cleanup error
         }

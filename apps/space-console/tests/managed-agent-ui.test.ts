@@ -674,7 +674,11 @@ test('Managed Agent REST store actions (including live model fetch, 1-click quic
 });
 
 test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and StageModelPopover render cleanly across zh-Hans/en and strictly obey Cloud & Abyss v2.2 matte CSS rules', async () => {
-  const { setLocale } = await import('../src/i18n');
+  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
@@ -1175,6 +1179,8 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   for (const relCss of [
     'src/settings/agent-models.css',
     'src/managed-agent/managed-stage.css',
+    'src/managed-agent/intelligent-ui.css',
+    'src/managed-agent/live-voice-overlays.css',
     'src/managed-agent/managed-session-view.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8');
@@ -2318,6 +2324,7 @@ test('Live Voice activation chime synthesizer and full-viewport ambient wake ove
   const { LiveVoiceAmbientOverlay } = await import(
     '../src/managed-agent/LiveVoiceAmbientOverlay.js'
   );
+  await import('../src/managed-agent/LiveVoiceRuntimeBridge.js');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
 
   // 1. Acoustic envelope invariants: ultra-brief tactile micro-tap on start (<= 65ms, <= 0.036 gain
@@ -3047,8 +3054,161 @@ test('Hi0BrowserWindow and SpiritOrbDock obey React Rules of Hooks with zero hoo
   }
 });
 
+test('useManagedAgent accumulates usage and estimated cost on turn.completed and turn.failed, and ManagedSessionDetailView displays estimates, unavailable notice, and budget caps', async () => {
+  const {
+    applyManagedEventToSnapshot,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { ManagedSessionDetailView } = await import(
+    '../src/managed-agent/ManagedSessionDetailView'
+  );
+  const { setLocale } = await import('../src/i18n/index');
+
+  setLocale('en');
+  resetManagedAgentStoreForTest();
+  let snap = getManagedAgentSnapshot();
+
+  snap = {
+    ...snap,
+    sessionDetails: {
+      s_usage: {
+        id: 's_usage',
+        agentId: 'default-operator',
+        title: 'Budgeted Task',
+        status: 'running',
+        provider: 'anthropic',
+        model: 'claude-sonnet-5-5',
+        createdAt: 1000,
+        updatedAt: 1000,
+        budget: { maxSteps: 10, maxSpendUsd: 0.5 },
+        messages: [],
+      },
+    },
+  };
+
+  // Turn 1 completes with usage + cost estimate
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 1,
+    sessionId: 's_usage',
+    timestamp: 1100,
+    type: 'turn.completed',
+    usage: { inputTokens: 12_000, outputTokens: 3_000, cacheReadTokens: 5_000 },
+    estimatedCostUsd: 0.0825,
+    message: {
+      id: 'm_asst_1',
+      sessionId: 's_usage',
+      role: 'assistant',
+      text: 'Turn 1 complete',
+      createdAt: 1100,
+      usage: { inputTokens: 12_000, outputTokens: 3_000, cacheReadTokens: 5_000 },
+      estimatedCostUsd: 0.0825,
+      toolTraces: [
+        { callId: 'tc1', toolName: 'shell', status: 'completed', startedAt: 1050, endedAt: 1080 },
+      ],
+    },
+  });
+
+  assert.deepEqual(snap.sessionDetails.s_usage?.usage, {
+    inputTokens: 12_000,
+    outputTokens: 3_000,
+    cacheReadTokens: 5_000,
+  });
+  assert.equal(snap.sessionDetails.s_usage?.estimatedCostUsd, 0.0825);
+  assert.equal(snap.sessionDetails.s_usage?.stepCount, 1);
+
+  // Turn 2 fails with partial usage -> still accumulated on session
+  snap = applyManagedEventToSnapshot(snap, {
+    seq: 2,
+    sessionId: 's_usage',
+    timestamp: 1200,
+    type: 'turn.failed',
+    error: 'Rate limited',
+    usage: { inputTokens: 4_000, outputTokens: 500 },
+    estimatedCostUsd: 0.0195,
+  });
+
+  assert.deepEqual(snap.sessionDetails.s_usage?.usage, {
+    inputTokens: 16_000,
+    outputTokens: 3_500,
+    cacheReadTokens: 5_000,
+  });
+  assert.equal(snap.sessionDetails.s_usage?.estimatedCostUsd, 0.102);
+
+  const baseDetailProps = {
+    configured: true,
+    streaming: null,
+    onCreateSession: async () => undefined,
+    onDeleteSession: async () => undefined,
+    onSendPrompt: async () => undefined,
+    onSteer: async () => undefined,
+    onCancel: async () => undefined,
+    onAnswerQuestion: async () => undefined,
+    onUpdateBudget: async () => undefined,
+  };
+
+  // Render priced session detail view
+  const pricedHtml = renderToStaticMarkup(
+    React.createElement(ManagedSessionDetailView, {
+      ...baseDetailProps,
+      session: snap.sessionDetails.s_usage!,
+    }),
+  );
+  assert.ok(pricedHtml.includes('24.5k tokens'), 'Expected cumulative formatted token count');
+  assert.ok(pricedHtml.includes('Est. $0.102'), 'Expected estimated USD cost label');
+  assert.ok(pricedHtml.includes('Steps 1/10'), 'Expected active step cap progress badge');
+  assert.ok(pricedHtml.includes('Est. $0.102/$0.500'), 'Expected active spend cap progress badge');
+  assert.ok(
+    pricedHtml.includes('hi0-msess__turn-usage') && pricedHtml.includes('Est. $0.083'),
+    'Expected per-turn usage and cost estimate on assistant message',
+  );
+  assert.ok(pricedHtml.includes('Budget'), 'Expected Budget control button');
+
+  // Render unpriced custom-relay session -> must show "Cost est. unavailable" instead of guessing
+  const unpricedHtml = renderToStaticMarkup(
+    React.createElement(ManagedSessionDetailView, {
+      ...baseDetailProps,
+      session: {
+        id: 's_unpriced',
+        agentId: 'default-operator',
+        title: 'Custom Relay Task',
+        status: 'idle',
+        provider: 'custom:relay',
+        model: 'private-llm',
+        createdAt: 1000,
+        updatedAt: 1100,
+        usage: { inputTokens: 5_000, outputTokens: 1_000 },
+        messages: [
+          {
+            id: 'm_unpriced_1',
+            sessionId: 's_unpriced',
+            role: 'assistant',
+            text: 'Done via custom relay.',
+            createdAt: 1100,
+            usage: { inputTokens: 5_000, outputTokens: 1_000 },
+          },
+        ],
+      },
+    }),
+  );
+  assert.ok(unpricedHtml.includes('6.0k tokens'), 'Expected token count for unpriced model');
+  assert.ok(
+    unpricedHtml.includes('Cost est. unavailable'),
+    'Expected Cost est. unavailable notice for unpriced model',
+  );
+  assert.equal(
+    unpricedHtml.includes('Est. $'),
+    false,
+    'Unpriced model must not display a guessed dollar estimate',
+  );
+});
+
 test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover within viewport, and Settings exposes single-provider and Gemini Voice controls inline', async () => {
-  const { setLocale } = await import('../src/i18n');
+  const { loadI18nNamespace, setLocale } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { computeStagePopoverPosition } = await import('../src/managed-agent/StageModelPopover');
   const { AgentModelsSettingsSection } = await import('../src/settings/AgentModelsSettingsSection');
@@ -3218,6 +3378,199 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   assert.match(voiceReadySettingsHtml, /Live Voice ready/);
   assert.match(voiceReadySettingsHtml, />Live Voice</);
   assert.doesNotMatch(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
+
+  resetManagedAgentStoreForTest();
+});
+
+test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyless local Ollama, and persisted Skip for now', async () => {
+  const { I18nProvider, setLocale } = await import('../src/i18n');
+  const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
+  const { OnboardingByokBrainForm } = await import('../src/onboarding/OnboardingByokBrainForm');
+  const {
+    refreshManagedStatus,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
+
+  resetManagedAgentStoreForTest();
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  // Reset managed store to unconfigured first-run state
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: false,
+        config: {
+          activeProvider: 'gemini',
+          model: 'auto',
+          effortMode: 'auto_fast',
+          hasApiKey: false,
+          configuredProviders: {},
+          customProfiles: [],
+        },
+        presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  // 1. First-run Act 0 renders Personal Agent First-Encounter awakening hero, frameless Gemini capsule,
+  //    voice/silent wake pills, multi-model / external MCP link, and visible Skip for now footer action.
+  const firstRunAct0Html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0Onboarding, {
+        open: true,
+        workspaceDir: '',
+        defaultSpaceDir: '/tmp/hi0-first-run',
+        spaceInitialized: false,
+        reconfigureMode: false,
+        initialStep: 'login',
+        onSpaceInitialized: () => undefined,
+        onComplete: () => undefined,
+      }),
+    ),
+  );
+
+  for (const label of [
+    'Hi, I’m Hi0',
+    'Your personal agent, with a computer of its own.',
+    'Wake with Voice',
+    'Enter silently',
+    'Use another model, or connect Claude Code / Cursor',
+    'Skip for now',
+  ]) {
+    assert.ok(firstRunAct0Html.includes(label), `First-run Act 0 missing "${label}"`);
+  }
+  assert.match(firstRunAct0Html, /class="hi0-os-ob__hero-orb-slot"/);
+  assert.match(firstRunAct0Html, /data-action="verify-gemini-key"/);
+  assert.match(firstRunAct0Html, /data-action="verify-gemini-key-silent"/);
+  assert.match(firstRunAct0Html, /data-action="open-gemini-guide"/);
+  assert.match(firstRunAct0Html, /data-action="open-external-mcp-flow"/);
+  assert.match(firstRunAct0Html, /data-action="skip-onboarding"/);
+  assert.equal(
+    (firstRunAct0Html.match(/<form\b/g) ?? []).length,
+    1,
+    'Act 0 must render exactly one <form> (no nested forms)',
+  );
+
+  // 2. Reconfigure mode + BYOK brain step expose Back to Desktop and full multi-provider selector (including Ollama)
+  const reconfigureAct0Html = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0Onboarding, {
+        open: true,
+        workspaceDir: '/tmp/hi0-space',
+        spaceInitialized: true,
+        reconfigureMode: true,
+        initialStep: 'login',
+        onSpaceInitialized: () => undefined,
+        onComplete: () => undefined,
+        onClose: () => undefined,
+      }),
+    ),
+  );
+  assert.ok(reconfigureAct0Html.includes('Back to Desktop'), 'Reconfigure Act 0 missing "Back to Desktop"');
+  assert.match(reconfigureAct0Html, /data-action="close-onboarding"/);
+  assert.match(reconfigureAct0Html, /data-action="open-byo-flow"/);
+  assert.doesNotMatch(reconfigureAct0Html, /data-action="skip-onboarding"/);
+
+  const byokBrainHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: true,
+        onSavedBrain: () => undefined,
+      }),
+    ),
+  );
+  for (const label of [
+    'Gemini',
+    'Anthropic',
+    'OpenAI',
+    'ChatGPT',
+    'More…',
+    'OpenRouter',
+    'DeepSeek',
+    'Ollama',
+    'LM Studio',
+  ]) {
+    assert.ok(byokBrainHtml.includes(label), `OnboardingByokBrainForm missing "${label}"`);
+  }
+
+  // 3. When a local provider (Ollama) is selected in OnboardingByokBrainForm with renderGeminiPanel,
+  //    it renders the Base URL input and Verify & Continue button WITHOUT requiring an API key.
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: {
+          activeProvider: 'ollama',
+          model: 'llama3.2',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          effortMode: 'auto_fast',
+          hasApiKey: false,
+          configuredProviders: {
+            ollama: {
+              provider: 'ollama',
+              model: 'llama3.2',
+              baseUrl: 'http://127.0.0.1:11434/v1',
+              hasApiKey: false,
+            },
+          },
+          customProfiles: [],
+        },
+        presets: DEFAULT_MANAGED_PROVIDER_PRESETS,
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  );
+
+  const ollamaFormHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: false,
+        onSavedBrain: () => undefined,
+        renderGeminiPanel: () => React.createElement('div', { 'data-testid': 'gemini-fast-path' }),
+      }),
+    ),
+  );
+  assert.doesNotMatch(ollamaFormHtml, /data-testid="gemini-fast-path"/);
+  assert.match(ollamaFormHtml, /http:\/\/127\.0\.0\.1:11434\/v1/);
+  assert.match(ollamaFormHtml, /data-action="save-onboarding-brain"/);
+  assert.doesNotMatch(ollamaFormHtml, /type="password"/, 'Ollama must not require a cloud API key');
+
+  // 4. App.tsx routes unconfigured SpiritOrbDock directly to multi-provider login setup and strips ?onboarding=1 on complete
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /onOpenAgentSettings=\{\(\) =>\s*managedAgent\.configured \? openSettingsAt\('agent'\) : openOnboardingSetup\('login'\)\s*\}/,
+  );
+  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
+  assert.ok(onCompleteIdx >= 0);
+  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 700);
+  assert.ok(onCompleteSlice.includes("localStorage.setItem('hi0.onboarding.v1.done', 'true')"));
+  assert.ok(onCompleteSlice.includes('stripOnboardingQueryParam'));
+
+  // 5. Hi0Onboarding wires Act 0 non-Gemini saves through directWakeAllowed / abyss silent bootstrap or handleEnterDesktop
+  const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  assert.ok(act0SavedIdx >= 0);
+  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 900);
+  assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
+  assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
+  assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
 
   resetManagedAgentStoreForTest();
 });

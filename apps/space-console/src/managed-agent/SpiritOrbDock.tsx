@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import React, {
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -22,8 +23,9 @@ import React, {
   useState,
 } from 'react';
 import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
-import { useI18n } from '../i18n';
-import { hubFetch } from '../lib/hub-auth';
+import { loadI18nNamespace, useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -42,11 +44,13 @@ import {
   useOrbDefaultInteraction,
   type LiveSubtitleStyle,
 } from './live-subtitle-style';
-import { LiveSubtitleOverlay } from './LiveSubtitleOverlay';
-import { LiveVoiceAmbientOverlay } from './LiveVoiceAmbientOverlay';
+import type {
+  LiveVoiceRuntimeController,
+  LiveVoiceRuntimeState,
+} from './LiveVoiceRuntimeBridge';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
-import { StageModelPopover } from './StageModelPopover';
+import { getRegisteredStageModelPopover } from './stage-model-popover-registry';
 import {
   DEFAULT_ORB_STYLE,
   perceivedLuma,
@@ -68,17 +72,75 @@ import type {
   ManagedToolTrace,
   ManagedTurnHeartbeat,
 } from './types';
-import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import {
-  useLiveDuplexVoice,
+  useManagedSessionSidecar,
+  useManagedSessionStreaming,
+  type ManagedPromptImageAttachment,
+} from './useManagedAgent';
+import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
+import {
+  createVoiceLevelChannel,
   type LiveVoiceCaption,
   type LiveVoiceStageSource,
+  type LiveVoiceStartOptions,
   type LiveVoiceStatus,
   type LiveVoiceTurnTranscript,
   type LiveVoiceVisualOutput,
   type PreferredLiveVoiceModel,
-} from './useLiveDuplexVoice';
+} from './live-voice-preferences';
 import { resolveZeroOrbState, ZeroSpiritOrb, type ZeroOrbState } from './ZeroSpiritOrb';
+import { getRegisteredLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
+
+const LazyLiveVoiceRuntimeBridge = lazyWithReload(() =>
+  import('./LiveVoiceRuntimeBridge').then((m) => ({ default: m.LiveVoiceRuntimeBridge })),
+);
+
+const LazyStageModelPopover = lazyWithReload(() =>
+  Promise.all([
+    import('./StageModelPopover'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.StageModelPopover })),
+);
+
+const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
+  active: false,
+  status: 'idle',
+  voiceLevelChannel: createVoiceLevelChannel(0),
+  caption: null,
+  userCaption: null,
+  assistantCaption: null,
+  error: null,
+  errorCode: null,
+  playbackBlocked: false,
+  silentMode: false,
+  recentToolCall: null,
+  liveActivityPhase: 'idle',
+  bootstrapSignal: {
+    identitySavedAt: null,
+    dawnAppliedAt: null,
+    userInteractionCount: 0,
+    assistantTurnCompletedCount: 0,
+    micDeniedAt: null,
+  },
+};
+
+type QueuedVoiceCommand =
+  | { type: 'prepareBootstrapAudio'; opts?: { silent?: boolean } }
+  | { type: 'prewarmMic'; opts?: { force?: boolean; ttlMs?: number } }
+  | {
+      type: 'start';
+      overrideModel?: PreferredLiveVoiceModel;
+      startOpts?: LiveVoiceStartOptions;
+    }
+  | { type: 'toggle' }
+  | { type: 'launchBootstrapMission'; instruction: string; label?: string }
+  | { type: 'completeBootstrap' }
+  | { type: 'sendBootstrapProgress'; ready: boolean }
+  | {
+      type: 'sendBootstrapStageCue';
+      cue: 'ready' | 'quiet_pause' | 'mission_running';
+      mission?: string;
+    };
 
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
@@ -590,7 +652,7 @@ export interface SpiritOrbDockProps {
   suppressOverheadThinkingPill?: boolean;
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
-  streaming: ManagedStreamingTurnState | null;
+  streaming?: ManagedStreamingTurnState | null;
   lastError: string | null;
   liveActivityTail?: readonly string[];
   heartbeat?: ManagedTurnHeartbeat | null;
@@ -662,10 +724,10 @@ export function SpiritOrbDock({
   suppressOverheadThinkingPill = false,
   orbStyle,
   session,
-  streaming,
+  streaming: streamingProp,
   lastError,
   heartbeat,
-  sidecarStream,
+  sidecarStream: sidecarStreamProp,
   pendingDecisionsCount = 0,
   liveVoiceActive: controlledLiveVoiceActive,
   voiceLevel: controlledVoiceLevel,
@@ -697,6 +759,14 @@ export function SpiritOrbDock({
   const { t, locale, formatNumber } = useI18n();
   const dormantTipId = useId();
   const reducedMotion = useReducedMotion();
+  const storeStreaming = useManagedSessionStreaming(
+    streamingProp === undefined ? (session?.id ?? null) : null,
+  );
+  const streaming = streamingProp !== undefined ? streamingProp : storeStreaming;
+  const storeSidecar = useManagedSessionSidecar(
+    sidecarStreamProp === undefined ? (session?.id ?? null) : null,
+  );
+  const sidecarStream = sidecarStreamProp !== undefined ? sidecarStreamProp : storeSidecar;
   const spatialDeliverables = useSpatialDeliverables();
   const orbDefaultInteraction = useOrbDefaultInteraction();
   const isBootstrapActive = bootstrapPhase !== 'inactive';
@@ -852,11 +922,219 @@ export function SpiritOrbDock({
   );
   const isLightOrb = perceivedLuma(resolvedOrbStyle.bodyColor) > 0.55;
 
-  const liveVoice = useLiveDuplexVoice({
-    sessionId: session?.id ?? null,
-    configured,
-    onOpenAgentSettings,
-  });
+  const [voiceRuntimeMounted, setVoiceRuntimeMounted] = useState(
+    () =>
+      Boolean(controlledLiveVoiceActive || autoStartVoiceSeq > 0 || bootstrapPhase !== 'inactive'),
+  );
+  const [liveVoiceState, setLiveVoiceState] = useState<LiveVoiceRuntimeState>(
+    INITIAL_LIVE_VOICE_STATE,
+  );
+  const voiceControllerRef = useRef<LiveVoiceRuntimeController | null>(null);
+  const pendingVoiceCommandsRef = useRef<QueuedVoiceCommand[]>([]);
+
+  useEffect(() => {
+    if (controlledLiveVoiceActive || autoStartVoiceSeq > 0 || bootstrapPhase !== 'inactive') {
+      setVoiceRuntimeMounted(true);
+    }
+  }, [autoStartVoiceSeq, bootstrapPhase, controlledLiveVoiceActive]);
+
+  const handleVoiceBridgeReady = useCallback((controller: LiveVoiceRuntimeController) => {
+    const queued = pendingVoiceCommandsRef.current.splice(0);
+    for (const cmd of queued) {
+      switch (cmd.type) {
+        case 'prepareBootstrapAudio':
+          controller.prepareBootstrapAudio(cmd.opts);
+          break;
+        case 'prewarmMic':
+          controller.prewarmMic(cmd.opts);
+          break;
+        case 'start':
+          void controller.start(cmd.overrideModel, cmd.startOpts);
+          break;
+        case 'toggle':
+          controller.toggle();
+          break;
+        case 'launchBootstrapMission':
+          controller.launchBootstrapMission(cmd.instruction, cmd.label);
+          break;
+        case 'completeBootstrap':
+          controller.completeBootstrap();
+          break;
+        case 'sendBootstrapProgress':
+          controller.sendBootstrapProgress(cmd.ready);
+          break;
+        case 'sendBootstrapStageCue':
+          controller.sendBootstrapStageCue(cmd.cue, cmd.mission);
+          break;
+      }
+    }
+  }, []);
+
+  const livePrepareBootstrapAudio = useCallback((opts?: { silent?: boolean }) => {
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      controller.prepareBootstrapAudio(opts);
+      return;
+    }
+    pendingVoiceCommandsRef.current.push({ type: 'prepareBootstrapAudio', opts });
+    setVoiceRuntimeMounted(true);
+  }, []);
+
+  const liveCancelBootstrapAudioPrep = useCallback(() => {
+    pendingVoiceCommandsRef.current = pendingVoiceCommandsRef.current.filter(
+      (cmd) => cmd.type !== 'prepareBootstrapAudio',
+    );
+    voiceControllerRef.current?.cancelBootstrapAudioPrep();
+  }, []);
+
+  const livePrewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number }) => {
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      controller.prewarmMic(opts);
+      return;
+    }
+    pendingVoiceCommandsRef.current.push({ type: 'prewarmMic', opts });
+    setVoiceRuntimeMounted(true);
+  }, []);
+
+  const liveCancelPrewarmMic = useCallback(() => {
+    pendingVoiceCommandsRef.current = pendingVoiceCommandsRef.current.filter(
+      (cmd) => cmd.type !== 'prewarmMic',
+    );
+    voiceControllerRef.current?.cancelPrewarmMic();
+  }, []);
+
+  const liveStartVoice = useCallback(
+    async (overrideModel?: PreferredLiveVoiceModel, startOpts?: LiveVoiceStartOptions) => {
+      const controller = voiceControllerRef.current;
+      if (controller) {
+        await controller.start(overrideModel, startOpts);
+        return;
+      }
+      pendingVoiceCommandsRef.current.push({ type: 'start', overrideModel, startOpts });
+      setVoiceRuntimeMounted(true);
+    },
+    [],
+  );
+
+  const liveStopVoice = useCallback(() => {
+    pendingVoiceCommandsRef.current = pendingVoiceCommandsRef.current.filter(
+      (cmd) =>
+        cmd.type !== 'start' &&
+        cmd.type !== 'toggle' &&
+        cmd.type !== 'prewarmMic' &&
+        cmd.type !== 'prepareBootstrapAudio',
+    );
+    voiceControllerRef.current?.stop();
+  }, []);
+
+  const liveToggleVoice = useCallback(() => {
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      controller.toggle();
+      return;
+    }
+    pendingVoiceCommandsRef.current.push({ type: 'toggle' });
+    setVoiceRuntimeMounted(true);
+  }, []);
+
+  const liveResumeBlockedAudio = useCallback(async () => {
+    const controller = voiceControllerRef.current;
+    if (!controller) return false;
+    return controller.resumeBlockedAudio();
+  }, []);
+
+  const liveSendTextTurn = useCallback(
+    (text: string, opts?: { muteReplyAudio?: boolean }) => {
+      const controller = voiceControllerRef.current;
+      if (!controller) return false;
+      return controller.sendTextTurn(text, opts);
+    },
+    [],
+  );
+
+  const liveLaunchBootstrapMission = useCallback((instruction: string, label?: string) => {
+    if (!instruction.trim()) return false;
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      return controller.launchBootstrapMission(instruction, label);
+    }
+    pendingVoiceCommandsRef.current.push({ type: 'launchBootstrapMission', instruction, label });
+    setVoiceRuntimeMounted(true);
+    return true;
+  }, []);
+
+  const liveCompleteBootstrap = useCallback(() => {
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      controller.completeBootstrap();
+      return;
+    }
+    if (voiceRuntimeMounted) {
+      pendingVoiceCommandsRef.current.push({ type: 'completeBootstrap' });
+    }
+  }, [voiceRuntimeMounted]);
+
+  const liveSendBootstrapProgress = useCallback((ready: boolean) => {
+    const controller = voiceControllerRef.current;
+    if (controller) {
+      return controller.sendBootstrapProgress(ready);
+    }
+    if (voiceRuntimeMounted) {
+      pendingVoiceCommandsRef.current.push({ type: 'sendBootstrapProgress', ready });
+    }
+    return false;
+  }, [voiceRuntimeMounted]);
+
+  const liveSendBootstrapStageCue = useCallback(
+    (cue: 'ready' | 'quiet_pause' | 'mission_running', mission?: string) => {
+      const controller = voiceControllerRef.current;
+      if (controller) {
+        return controller.sendBootstrapStageCue(cue, mission);
+      }
+      if (voiceRuntimeMounted) {
+        pendingVoiceCommandsRef.current.push({ type: 'sendBootstrapStageCue', cue, mission });
+      }
+      return false;
+    },
+    [voiceRuntimeMounted],
+  );
+
+  const liveVoice = useMemo(
+    () => ({
+      ...liveVoiceState,
+      prepareBootstrapAudio: livePrepareBootstrapAudio,
+      cancelBootstrapAudioPrep: liveCancelBootstrapAudioPrep,
+      prewarmMic: livePrewarmMic,
+      cancelPrewarmMic: liveCancelPrewarmMic,
+      start: liveStartVoice,
+      stop: liveStopVoice,
+      toggle: liveToggleVoice,
+      resumeBlockedAudio: liveResumeBlockedAudio,
+      sendTextTurn: liveSendTextTurn,
+      launchBootstrapMission: liveLaunchBootstrapMission,
+      completeBootstrap: liveCompleteBootstrap,
+      sendBootstrapProgress: liveSendBootstrapProgress,
+      sendBootstrapStageCue: liveSendBootstrapStageCue,
+    }),
+    [
+      liveVoiceState,
+      livePrepareBootstrapAudio,
+      liveCancelBootstrapAudioPrep,
+      livePrewarmMic,
+      liveCancelPrewarmMic,
+      liveStartVoice,
+      liveStopVoice,
+      liveToggleVoice,
+      liveResumeBlockedAudio,
+      liveSendTextTurn,
+      liveLaunchBootstrapMission,
+      liveCompleteBootstrap,
+      liveSendBootstrapProgress,
+      liveSendBootstrapStageCue,
+    ],
+  );
+
   const storedSubtitleStyle = useLiveSubtitleStyle();
   const effectiveSubtitleStyle = controlledSubtitleStyle ?? storedSubtitleStyle;
   const isAbyssOrRevealing = bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing';
@@ -875,18 +1153,6 @@ export function SpiritOrbDock({
   const bootstrapDawnTriggeredRef = useRef(false);
   const bootstrapQuietPauseSentRef = useRef(false);
   const lastSentBootstrapReadyRef = useRef<boolean | null>(null);
-
-  const {
-    prepareBootstrapAudio: livePrepareBootstrapAudio,
-    cancelBootstrapAudioPrep: liveCancelBootstrapAudioPrep,
-    prewarmMic: livePrewarmMic,
-    start: liveStartVoice,
-    stop: liveStopVoice,
-    launchBootstrapMission: liveLaunchBootstrapMission,
-    completeBootstrap: liveCompleteBootstrap,
-    sendBootstrapProgress: liveSendBootstrapProgress,
-    sendBootstrapStageCue: liveSendBootstrapStageCue,
-  } = liveVoice;
 
   useImperativeHandle(
     dockHandleRef,
@@ -1093,44 +1359,28 @@ export function SpiritOrbDock({
   // Escape key collapses an optionally opened abyss typing box first in voice mode,
   // returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
   // or exits bootstrap cleanly while keeping live voice online once ready.
-  useEffect(() => {
-    if (!isBootstrapActive) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        if (
-          bootstrapPhase === 'abyss' &&
-          abyssComposerOpen &&
-          !liveVoice.silentMode &&
-          liveVoice.bootstrapSignal.micDeniedAt === null
-        ) {
-          capsuleInputRef.current?.blur();
-          setAbyssComposerOpen(false);
-          return;
-        }
-        const action = resolveBootstrapEscapeAction({
-          bootstrapPhase,
-          bootstrapRuntimeReady,
-        });
-        if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
-          onAbortVoiceBootstrapToOnboarding();
-          return;
-        }
-        onCompleteVoiceBootstrap?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    abyssComposerOpen,
-    bootstrapPhase,
-    bootstrapRuntimeReady,
-    isBootstrapActive,
-    liveVoice.bootstrapSignal.micDeniedAt,
-    liveVoice.silentMode,
-    onAbortVoiceBootstrapToOnboarding,
-    onCompleteVoiceBootstrap,
-  ]);
+  useEscapeLayer(isBootstrapActive, ESCAPE_LAYER_PRIORITY.VOICE_BOOTSTRAP, () => {
+    if (
+      bootstrapPhase === 'abyss' &&
+      abyssComposerOpen &&
+      !liveVoice.silentMode &&
+      liveVoice.bootstrapSignal.micDeniedAt === null
+    ) {
+      capsuleInputRef.current?.blur();
+      setAbyssComposerOpen(false);
+      return true;
+    }
+    const action = resolveBootstrapEscapeAction({
+      bootstrapPhase,
+      bootstrapRuntimeReady,
+    });
+    if (action === 'return_to_onboarding' && onAbortVoiceBootstrapToOnboarding) {
+      onAbortVoiceBootstrapToOnboarding();
+      return true;
+    }
+    onCompleteVoiceBootstrap?.();
+    return true;
+  });
 
   // Open & focus the unified bottom composer automatically only in silent abyss mode or when mic is denied
   useEffect(() => {
@@ -1165,11 +1415,39 @@ export function SpiritOrbDock({
   }, [autoStartVoiceSeq, liveStartVoice, liveVoice.active, suspendVoice, visible]);
 
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
+  const onLiveVoiceActiveChangeRef = useRef(onLiveVoiceActiveChange);
+  onLiveVoiceActiveChangeRef.current = onLiveVoiceActiveChange;
 
   useEffect(() => {
     onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
   }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
-  const effectiveVoiceLevel = controlledVoiceLevel ?? liveVoice.voiceLevel;
+
+  useEffect(
+    () => () => {
+      onLiveVoiceActiveChangeRef.current?.(false);
+    },
+    [],
+  );
+  const liveVoiceLevelChannel =
+    controlledVoiceLevel === undefined ? liveVoice.voiceLevelChannel : undefined;
+  const initialClusterVoiceLevel =
+    controlledVoiceLevel !== undefined
+      ? Number.isFinite(controlledVoiceLevel)
+        ? Math.max(0, Math.min(1, controlledVoiceLevel))
+        : 0
+      : liveVoice.voiceLevelChannel.current;
+
+  useEffect(() => {
+    if (!effectiveLiveVoiceActive || stage !== 'orb' || !liveVoiceLevelChannel) return;
+    const applyLevel = (level: number) => {
+      const el = orbClusterRef.current;
+      if (!el) return;
+      const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+      el.style.setProperty('--hi0-voice-level', clamped.toFixed(3));
+    };
+    applyLevel(liveVoiceLevelChannel.current);
+    return liveVoiceLevelChannel.subscribe(applyLevel);
+  }, [effectiveLiveVoiceActive, liveVoiceLevelChannel, stage]);
   const effectiveLiveVoiceStatus: LiveVoiceStatus =
     controlledLiveVoiceStatus ??
     (effectiveLiveVoiceActive && liveVoice.status === 'idle' ? 'listening' : liveVoice.status);
@@ -1761,6 +2039,23 @@ export function SpiritOrbDock({
     }
   }, [stage, visible]);
 
+  useEscapeLayer(
+    visible && !isOnboardingHero && (stage === 'capsule' || Boolean(ephemeralReply) || orbHovered),
+    ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK,
+    () => {
+      if (orbHovered) {
+        setOrbHovered(false);
+      }
+      if (ephemeralReply) {
+        setDismissedReplyKey(ephemeralReply.key);
+      }
+      if (stage === 'capsule') {
+        capsuleInputRef.current?.blur();
+        setStage('orb');
+      }
+    },
+  );
+
   // Global Cmd+K / Ctrl+K (and Cmd+J / Ctrl+J) toggle for unified single-layer composer
   useEffect(() => {
     if (!visible || isOnboardingHero) return;
@@ -1792,24 +2087,6 @@ export function SpiritOrbDock({
           if (prev === 'capsule' && !draft.trim() && pendingSnippets.length === 0) return 'orb';
           return 'capsule';
         });
-        return;
-      }
-      if (
-        ev.key === 'Escape' &&
-        !ev.defaultPrevented &&
-        (stage === 'capsule' || stage === 'panel' || Boolean(ephemeralReply) || orbHovered)
-      ) {
-        if (document.querySelector('[role="dialog"]')) return;
-        ev.preventDefault();
-        if (orbHovered) {
-          setOrbHovered(false);
-        }
-        if (ephemeralReply) {
-          setDismissedReplyKey(ephemeralReply.key);
-        }
-        if (stage === 'capsule' || stage === 'panel') {
-          setStage('orb');
-        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1818,13 +2095,10 @@ export function SpiritOrbDock({
     bootstrapPhase,
     configured,
     draft,
-    ephemeralReply,
     isOnboardingHero,
     onOpenAgentSettings,
-    orbHovered,
     pendingSnippets.length,
     setStage,
-    stage,
     visible,
   ]);
 
@@ -1841,27 +2115,6 @@ export function SpiritOrbDock({
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [setStage, stage]);
-
-  const uploadSingleWorkspaceInputFile = useCallback(async (file: File): Promise<string | null> => {
-    try {
-      const buf = await file.arrayBuffer();
-      const res = await hubFetch(
-        `/api/workspace/input?name=${encodeURIComponent(file.name || 'file')}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: buf,
-        },
-      );
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        file?: { path?: string };
-      } | null;
-      return res.ok && data?.ok && typeof data.file?.path === 'string' ? data.file.path : null;
-    } catch {
-      return null;
-    }
-  }, []);
 
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {
@@ -1918,7 +2171,7 @@ export function SpiritOrbDock({
         setStage('capsule');
       }
     },
-    [effectiveLiveVoiceActive, setStage, stage, uploadSingleWorkspaceInputFile],
+    [effectiveLiveVoiceActive, setStage, stage],
   );
 
   useEffect(() => {
@@ -2469,25 +2722,82 @@ export function SpiritOrbDock({
     return () => window.clearInterval(timer);
   }, [showOverheadThinkingPill]);
 
+  const voiceRuntimeBridgeNode = voiceRuntimeMounted
+    ? (() => {
+        const RegisteredBridge = getRegisteredLiveVoiceRuntimeBridge();
+        const Bridge = RegisteredBridge ?? LazyLiveVoiceRuntimeBridge;
+        const bridgeEl = (
+          <Bridge
+            sessionId={session?.id ?? null}
+            configured={configured}
+            onOpenAgentSettings={onOpenAgentSettings}
+            controllerRef={voiceControllerRef}
+            onStateChange={setLiveVoiceState}
+            onReady={handleVoiceBridgeReady}
+            visible={visible}
+            ambientProps={{
+              active: effectiveLiveVoiceActive && !isAbyssOrRevealing,
+              status: effectiveLiveVoiceStatus,
+              voiceLevel: controlledVoiceLevel,
+              voiceLevelChannel: liveVoiceLevelChannel,
+              originX: safePoint.x + (dragOffset?.x ?? 0),
+              originY:
+                bootstrapPhase === 'abyss'
+                  ? Math.round(viewport.height * 0.5)
+                  : safePoint.y + (dragOffset?.y ?? 0),
+              anchor: safePoint.anchor,
+              wakePulseSeq: voiceWakePulseSeq,
+              docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
+              usePortal: useSubtitlePortal,
+            }}
+            subtitleProps={
+              visible
+                ? {
+                    active: effectiveLiveVoiceActive,
+                    style: bootstrapSubtitleStyle,
+                    docTheme: isAbyssOrRevealing ? 'dark' : docTheme,
+                    wallpaperTone: isAbyssOrRevealing ? 'dark' : wallpaperTone,
+                    backdropOccluded: isAbyssOrRevealing ? false : effectiveBackdropOccluded,
+                    userCaption: effectiveUserCaption,
+                    assistantCaption: effectiveAssistantCaption,
+                    fallbackCaption: effectiveLiveCaption,
+                    topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
+                    orbAnchor: safePoint.anchor,
+                    extraBottomOffsetPx:
+                      showOverheadThinkingPill &&
+                      effectiveLiveVoiceActive &&
+                      safePoint.verticalZone === 'bottom'
+                        ? 40
+                        : 0,
+                    usePortal: useSubtitlePortal,
+                  }
+                : {
+                    active: effectiveLiveVoiceActive,
+                    style: effectiveSubtitleStyle,
+                    docTheme,
+                    wallpaperTone,
+                    backdropOccluded: effectiveBackdropOccluded,
+                    userCaption: effectiveUserCaption,
+                    assistantCaption: effectiveAssistantCaption,
+                    fallbackCaption: effectiveLiveCaption,
+                    topBannerVisible,
+                    orbAnchor: safePoint.anchor,
+                    usePortal: useSubtitlePortal,
+                  }
+            }
+          />
+        );
+        return RegisteredBridge ? bridgeEl : <Suspense fallback={null}>{bridgeEl}</Suspense>;
+      })()
+    : null;
+
   if (!visible) {
     if (!effectiveLiveVoiceActive) {
-      return null;
+      return voiceRuntimeBridgeNode;
     }
     return (
       <>
-        <LiveSubtitleOverlay
-          active={effectiveLiveVoiceActive}
-          style={effectiveSubtitleStyle}
-          docTheme={docTheme}
-          wallpaperTone={wallpaperTone}
-          backdropOccluded={effectiveBackdropOccluded}
-          userCaption={effectiveUserCaption}
-          assistantCaption={effectiveAssistantCaption}
-          fallbackCaption={effectiveLiveCaption}
-          topBannerVisible={topBannerVisible}
-          orbAnchor={safePoint.anchor}
-          usePortal={useSubtitlePortal}
-        />
+        {voiceRuntimeBridgeNode}
         <div
           className="hi0-voice-overlay-pill"
           role="status"
@@ -2716,13 +3026,30 @@ export function SpiritOrbDock({
             </ChromeButton>
           ) : null}
 
-          {configured ? (
-            <StageModelPopover
-              compact
-              placement={safePoint.verticalZone === 'bottom' ? 'top' : 'bottom'}
-              onManageProviders={onOpenAgentSettings}
-            />
-          ) : null}
+          {configured
+            ? (() => {
+                const RegisteredPopover = getRegisteredStageModelPopover();
+                const placement = safePoint.verticalZone === 'bottom' ? 'top' : 'bottom';
+                if (RegisteredPopover) {
+                  return (
+                    <RegisteredPopover
+                      compact
+                      placement={placement}
+                      onManageProviders={onOpenAgentSettings}
+                    />
+                  );
+                }
+                return (
+                  <Suspense fallback={null}>
+                    <LazyStageModelPopover
+                      compact
+                      placement={placement}
+                      onManageProviders={onOpenAgentSettings}
+                    />
+                  </Suspense>
+                );
+              })()
+            : null}
         </div>
 
         <div className="hi0-spirit-capsule__bar-right">
@@ -2758,42 +3085,8 @@ export function SpiritOrbDock({
 
   return (
     <>
-      {/* Full-Viewport Live Voice Wake Shockwaves & Living Screen-Edge Presence Aura (paused during dark abyss to avoid dual WebGL contention) */}
-      <LiveVoiceAmbientOverlay
-        active={effectiveLiveVoiceActive && !isAbyssOrRevealing}
-        status={effectiveLiveVoiceStatus}
-        voiceLevel={effectiveVoiceLevel}
-        originX={safePoint.x + (dragOffset?.x ?? 0)}
-        originY={
-          bootstrapPhase === 'abyss'
-            ? Math.round(viewport.height * 0.5)
-            : safePoint.y + (dragOffset?.y ?? 0)
-        }
-        anchor={safePoint.anchor}
-        wakePulseSeq={voiceWakePulseSeq}
-        docTheme={isAbyssOrRevealing ? 'dark' : docTheme}
-        usePortal={useSubtitlePortal}
-      />
-
-      {/* Independent Frameless Skydive-Style Large Live Subtitles (voice-stylable size, color & placement) */}
-      <LiveSubtitleOverlay
-        active={effectiveLiveVoiceActive}
-        style={bootstrapSubtitleStyle}
-        docTheme={isAbyssOrRevealing ? 'dark' : docTheme}
-        wallpaperTone={isAbyssOrRevealing ? 'dark' : wallpaperTone}
-        backdropOccluded={isAbyssOrRevealing ? false : effectiveBackdropOccluded}
-        userCaption={effectiveUserCaption}
-        assistantCaption={effectiveAssistantCaption}
-        fallbackCaption={effectiveLiveCaption}
-        topBannerVisible={isAbyssOrRevealing ? false : topBannerVisible}
-        orbAnchor={safePoint.anchor}
-        extraBottomOffsetPx={
-          showOverheadThinkingPill && effectiveLiveVoiceActive && safePoint.verticalZone === 'bottom'
-            ? 40
-            : 0
-        }
-        usePortal={useSubtitlePortal}
-      />
+      {/* Lazy Live Voice runtime + Full-Viewport Ambient Overlay & Independent Frameless Subtitles */}
+      {voiceRuntimeBridgeNode}
 
       {/* Act 2 (`abyss`) bottom controls: pure distraction-free voice stage by default (`[ ⌨ ]  进入桌面`), expanding on demand into the exact unified `.hi0-spirit-capsule` */}
       {(bootstrapPhase === 'abyss' || bootstrapPhase === 'revealing') && stage === 'orb' ? (
@@ -3366,7 +3659,7 @@ export function SpiritOrbDock({
                 data-voice-status={effectiveLiveVoiceActive ? effectiveLiveVoiceStatus : undefined}
                 style={
                   effectiveLiveVoiceActive
-                    ? ({ '--hi0-voice-level': effectiveVoiceLevel.toFixed(3) } as React.CSSProperties)
+                    ? ({ '--hi0-voice-level': initialClusterVoiceLevel.toFixed(3) } as React.CSSProperties)
                     : undefined
                 }
                 initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
@@ -3468,7 +3761,8 @@ export function SpiritOrbDock({
                     state={orbVisualState}
                     orbStyle={resolvedOrbStyle}
                     hovered={orbHovered}
-                    voiceLevel={effectiveVoiceLevel}
+                    voiceLevel={controlledVoiceLevel}
+                    voiceLevelChannel={liveVoiceLevelChannel}
                     liveVoiceActive={effectiveLiveVoiceActive}
                     voiceWakePulse={voiceWakePulseSeq}
                     backdropOccluded={effectiveBackdropOccluded}

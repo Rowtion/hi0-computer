@@ -235,4 +235,157 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     assert.equal(failedRes.status, 503);
     assert.equal(preWrappedAttempts, 2);
   });
+
+  it('bounds a 10-step Gemini visual turn to the default shared retention count (2) and preserves function_result ordering', async () => {
+    const registry = new GoogleToolImageRegistry(32);
+    for (let step = 1; step <= 10; step += 1) {
+      registry.record(`call_${step}`, [
+        { type: 'image', mimeType: 'image/png', data: `STEP_${step}_${TINY_PNG}` },
+      ]);
+    }
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-4-neon',
+        input: [
+          { type: 'user_input', content: [{ type: 'text', text: 'Run 10 visual steps' }] },
+          ...Array.from({ length: 10 }, (_, idx) => idx + 1).flatMap((n) => [
+            { type: 'function_call', id: `call_${n}`, name: 'hi0_execute', arguments: { step: n } },
+            {
+              type: 'function_result',
+              call_id: `call_${n}`,
+              name: 'hi0_execute',
+              result: { content: `{"step":${n}}` },
+              is_error: false,
+            },
+          ]),
+        ],
+      }),
+    });
+
+    const body = capturedBody as Record<string, unknown> | null;
+    assert.ok(body);
+    const items = body.input as Array<Record<string, unknown>>;
+
+    // All 10 function_result items remain in exact chronological order.
+    const functionResultIds = items
+      .filter((item) => item.type === 'function_result')
+      .map((item) => item.call_id);
+    assert.deepEqual(
+      functionResultIds,
+      Array.from({ length: 10 }, (_, idx) => `call_${idx + 1}`),
+    );
+
+    // Default retention injects only the 2 newest screenshot groups (call_9 and call_10).
+    const injectedBlocks = items.filter(
+      (item) =>
+        item.type === 'user_input' &&
+        Array.isArray(item.content) &&
+        item.content.some((part) => (part as { type?: string }).type === 'image'),
+    );
+    assert.equal(injectedBlocks.length, 2);
+    const injectedHeaders = injectedBlocks.map(
+      (blk) => (blk.content as Array<{ text?: string }>)[0]?.text ?? '',
+    );
+    assert.match(injectedHeaders[0], /call_9/);
+    assert.match(injectedHeaders[1], /call_10/);
+  });
+
+  it('enforces the total inline base64 byte budget while never dropping the newest tool-result screenshot', async () => {
+    const registry = new GoogleToolImageRegistry(16);
+    const olderData = 'A'.repeat(200);
+    const newestData = 'B'.repeat(500);
+    registry.record('call_old', [{ type: 'image', mimeType: 'image/png', data: olderData }]);
+    registry.record('call_new', [{ type: 'image', mimeType: 'image/png', data: newestData }]);
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      screenshotRetention: {
+        maxInlineToolScreenshots: 2,
+        maxInlineToolScreenshotBase64Bytes: 300,
+      },
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'gemini-4-neon',
+        input: [
+          { type: 'function_result', call_id: 'call_old', name: 'hi0_screenshot', result: { content: '1' } },
+          { type: 'function_result', call_id: 'call_new', name: 'hi0_screenshot', result: { content: '2' } },
+        ],
+      }),
+    });
+
+    const body = capturedBody as Record<string, unknown> | null;
+    assert.ok(body);
+    const items = body.input as Array<Record<string, unknown>>;
+    const injectedBlocks = items.filter(
+      (item) =>
+        item.type === 'user_input' &&
+        Array.isArray(item.content) &&
+        item.content.some((part) => (part as { type?: string }).type === 'image'),
+    );
+    // Even though newestData (500 bytes) > budget (300 bytes), call_new is always retained while call_old is pruned.
+    assert.equal(injectedBlocks.length, 1);
+    const parts = injectedBlocks[0].content as Array<{ type: string; text?: string; data?: string }>;
+    assert.match(parts[0]?.text ?? '', /call_new/);
+    assert.equal(parts[1]?.data, newestData);
+  });
+
+  it('forwards raw Uint8Array body untouched without calling JSON.parse when registry is empty and no model proxy rewrite is needed', async () => {
+    const registry = new GoogleToolImageRegistry();
+    const rawBody = new TextEncoder().encode(
+      JSON.stringify({ model: 'gemini-4-neon', input: [{ type: 'user_input', content: 'hello' }] }),
+    );
+
+    let forwardedBody: RequestInit['body'] | undefined;
+    const googleFetch = createGoogleInteractionsFetch({
+      registry,
+      resolveRequestedModel: () => 'gemini-4-neon',
+      upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+        forwardedBody = init?.body;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    const originalJsonParse = JSON.parse;
+    let jsonParseCalls = 0;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      jsonParseCalls += 1;
+      return originalJsonParse(...args);
+    }) as typeof JSON.parse;
+
+    try {
+      const res = await googleFetch(
+        'https://generativelanguage.googleapis.com/v1beta/interactions',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: rawBody,
+        },
+      );
+      assert.equal(res.status, 200);
+    } finally {
+      JSON.parse = originalJsonParse;
+    }
+
+    assert.equal(jsonParseCalls, 0);
+    assert.equal(forwardedBody, rawBody);
+  });
 });

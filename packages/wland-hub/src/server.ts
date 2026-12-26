@@ -13,6 +13,8 @@ import {
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
+  type RuntimeBootstrapReadiness,
+  type RuntimeVmReadiness,
 } from '@hi0/protocol';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -26,7 +28,12 @@ import {
 import { AppIconStore, isValidAppIconId } from './app-icons.js';
 import { MacAppUpdater } from './app-updater.js';
 import { AppleContainerInstaller } from './apple-container-installer.js';
-import { describeControlContext, InputArbiter } from './arbiter.js';
+import {
+  describeControlContext,
+  InputArbiter,
+  isExplicitPrivacyTakeoverActive,
+} from './arbiter.js';
+import { AudioMux } from './audio-mux.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
 import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
 import type { CftInstallerLike } from './cft-installer.js';
@@ -125,6 +132,7 @@ import {
   isPathEqualOrInside,
   normalizeComparablePath,
   openPathInHostFileManager,
+  resolvePlatformLogsDir,
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
@@ -196,8 +204,13 @@ import {
 } from './users.js';
 import {
   computeDynamicResourceQuota,
+  VmLifecycleError,
+  type CreateVmSnapshotOptions,
   type GuestAppInfo,
   type GuestPythonSpawnOptions,
+  type VmSnapshotInfo,
+  type VmSnapshotLimits,
+  type VmStatus,
 } from './vm-driver.js';
 import { WslRuntimeInstaller } from './wsl-runtime-installer.js';
 
@@ -247,7 +260,7 @@ export function isAllowedViewerApiRoute(
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {
     return true;
   }
-  if (pathname === '/api/browser/clear-data' || pathname === '/api/host-browser/clear-data') {
+  if (pathname === '/api/browser/clear-data') {
     return false;
   }
   if (pathname === '/api/browser' || pathname.startsWith('/api/browser/')) {
@@ -270,13 +283,21 @@ export function isAllowedViewerApiRoute(
   if (isRead && pathname === '/api/agent/stage') {
     return true;
   }
-  if (isRead && /^\/api\/managed\/(?:status|providers|events|sessions(?:\/[^/]+)?)$/.test(pathname)) {
+  if (
+    isRead &&
+    /^\/api\/managed\/(?:status|providers|events|queue|schedules|sessions(?:\/[^/]+(?:\/screenshots\/[^/]+)?)?)$/.test(
+      pathname,
+    )
+  ) {
     return true;
   }
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
     return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
   }
   if (m === 'POST' && pathname === '/api/workspace/input') {
+    return canControl;
+  }
+  if (m === 'GET' && pathname === '/api/clipboard') {
     return canControl;
   }
   if (isRead && (pathname === '/api/wallpaper' || pathname.startsWith('/api/wallpaper/'))) {
@@ -368,14 +389,26 @@ export type VmController = McpVmController & {
   guestArch?: GuestArch;
   isVmRunning?: () => Promise<boolean>;
   getCachedVmRunning?: () => boolean | undefined;
+  getCachedStatus?: (maxAgeMs?: number) => VmStatus | null;
   buildGuestPythonSpawnSpec?: (
     pythonArgs: readonly string[],
     options?: GuestPythonSpawnOptions,
   ) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   buildCodeModeSpawnSpec?: (runnerPyCode: string, cwd: string) => { command: string; args: string[]; env?: NodeJS.ProcessEnv };
   invalidateStatusCache?: () => void;
+  onStatusChange?: (listener: (status: VmStatus) => void) => () => void;
+  peekCachedStatus?: () => VmStatus | null;
   resetShellDispatcher?: () => void;
+  warmupShellDispatcher?: () => Promise<void>;
   closeShellDispatcher?: () => void;
+  isPaused?: () => boolean;
+  pause?: () => Promise<VmStatus>;
+  resume?: () => Promise<VmStatus>;
+  createSnapshot?: (options: CreateVmSnapshotOptions) => Promise<VmSnapshotInfo>;
+  listSnapshots?: () => Promise<VmSnapshotInfo[]>;
+  getSnapshotLimits?: () => Promise<VmSnapshotLimits>;
+  restoreSnapshot?: (snapshotId: string) => Promise<VmStatus>;
+  deleteSnapshot?: (snapshotId: string) => Promise<{ deleted: boolean; id: string }>;
   installWslEngine?: (opts?: { preDownloadedMsiPath?: string }) => Promise<{ ok: boolean; needsReboot: boolean; output: string }>;
 };
 
@@ -390,8 +423,10 @@ export interface HubServerOptions {
   agentDir?: string;
   workspaceDir?: string;
   hostHomeDir?: string;
+  logsDir?: string;
   usersStorePath?: string;
   upstreamDisplayWsUrl?: string;
+  upstreamAudioWsUrl?: string;
   initialControlState?: ControlState;
   initialControlLocked?: boolean;
   initialControllerClientId?: string;
@@ -688,9 +723,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       : Number.isFinite(envExternalAgentIdleYieldMs) && envExternalAgentIdleYieldMs > 0
         ? envExternalAgentIdleYieldMs
         : undefined;
-  // Ephemeral test servers (port: 0) must never default to the live container's 18080 display socket
+  // Ephemeral test servers (port: 0) must never default to the live container's 18080/18082 sockets
   const upstreamDisplayWsUrl =
     options.upstreamDisplayWsUrl ?? (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18080/ws');
+  const upstreamAudioWsUrl =
+    options.upstreamAudioWsUrl ??
+    (port === 0 ? 'ws://127.0.0.1:1/ws' : 'ws://127.0.0.1:18082/ws');
   const staticDir = options.staticDir ? resolve(options.staticDir) : null;
   const consoleBuildId = (() => {
     if (!staticDir) return null;
@@ -799,6 +837,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         client.send(payload);
       }
     }
+    if (event.type === 'session.state' && !isExplicitPrivacyTakeoverActive(arbiter)) {
+      managedAgentHostRef?.nudgeScheduler();
+    }
   }
 
   function broadcastActivityEvent(event: ActivityStreamEvent): void {
@@ -833,6 +874,112 @@ export async function createHubServer(options: HubServerOptions = {}) {
         : {}),
     };
   }
+
+  function extractVmReadiness(status: VmStatus): RuntimeVmReadiness {
+    const vmRunning = Boolean(status.vmRunning);
+    const waylandReady = Boolean(status.waylandReady);
+    const lifecycleState: RuntimeVmReadiness['lifecycleState'] =
+      status.lifecycleState === 'running' ||
+      status.lifecycleState === 'paused' ||
+      status.lifecycleState === 'stopped'
+        ? status.lifecycleState
+        : vmRunning
+          ? 'running'
+          : 'stopped';
+    return { vmRunning, waylandReady, lifecycleState };
+  }
+
+  function extractBootstrapReadiness(snap: RuntimeBootstrapSnapshot): RuntimeBootstrapReadiness {
+    return {
+      phase: snap.phase,
+      ready: Boolean(snap.ready),
+      percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
+      needsReboot: Boolean(snap.needsReboot),
+      error: snap.error ?? null,
+      errorCode: snap.errorCode ?? null,
+    };
+  }
+
+  function sameVmReadiness(a: RuntimeVmReadiness | null, b: RuntimeVmReadiness | null): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.vmRunning === b.vmRunning &&
+      a.waylandReady === b.waylandReady &&
+      a.lifecycleState === b.lifecycleState
+    );
+  }
+
+  function sameBootstrapReadiness(
+    a: RuntimeBootstrapReadiness | null,
+    b: RuntimeBootstrapReadiness | null,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.phase === b.phase &&
+      a.ready === b.ready &&
+      a.percent === b.percent &&
+      a.needsReboot === b.needsReboot &&
+      a.error === b.error &&
+      a.errorCode === b.errorCode
+    );
+  }
+
+  const initialCachedVmStatus = options.vm?.peekCachedStatus?.() ?? null;
+  let lastVmReadiness: RuntimeVmReadiness | null = initialCachedVmStatus
+    ? extractVmReadiness(initialCachedVmStatus)
+    : null;
+  let lastBootstrapReadiness: RuntimeBootstrapReadiness | null = options.bootstrap
+    ? extractBootstrapReadiness(options.bootstrap.getSnapshot())
+    : null;
+
+  function makeReadinessEvent(): Extract<HubServerEvent, { type: 'runtime.readiness' }> | null {
+    if (!lastVmReadiness) {
+      const cached = options.vm?.peekCachedStatus?.() ?? null;
+      if (cached) {
+        lastVmReadiness = extractVmReadiness(cached);
+      }
+    }
+    if (!lastBootstrapReadiness && options.bootstrap) {
+      lastBootstrapReadiness = extractBootstrapReadiness(options.bootstrap.getSnapshot());
+    }
+    if (!lastVmReadiness && !lastBootstrapReadiness) return null;
+    seq += 1;
+    return {
+      type: 'runtime.readiness',
+      seq,
+      ...(lastVmReadiness ? { vm: { ...lastVmReadiness } } : {}),
+      ...(lastBootstrapReadiness ? { bootstrap: { ...lastBootstrapReadiness } } : {}),
+    };
+  }
+
+  function pushVmReadiness(status: VmStatus): void {
+    const next = extractVmReadiness(status);
+    if (sameVmReadiness(lastVmReadiness, next)) return;
+    lastVmReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  function pushBootstrapReadiness(snap: RuntimeBootstrapSnapshot): void {
+    const next = extractBootstrapReadiness(snap);
+    if (sameBootstrapReadiness(lastBootstrapReadiness, next)) return;
+    lastBootstrapReadiness = next;
+    const event = makeReadinessEvent();
+    if (event) {
+      broadcastControlEvent(event);
+    }
+  }
+
+  const unsubVmStatus = options.vm?.onStatusChange?.((status) => {
+    pushVmReadiness(status);
+  });
+  const unsubBootstrap = options.bootstrap?.subscribe?.((snap) => {
+    pushBootstrapReadiness(snap);
+  });
 
   const shellRuns = new ShellRunRegistry({
     onEvent: (ev) => {
@@ -1292,10 +1439,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
     allowedDomains: systemPreferences.network.allowedDomains,
   });
 
+  let hostMcpRegistry: HostMcpRegistry | null = null;
+  let hostMcpRegistryHubUrl: string | null = null;
+
   function getHostMcpRegistry(): HostMcpRegistry {
     const hubBase = `http://${host}:${actualPort ?? port}`;
+    if (hostMcpRegistry && hostMcpRegistryHubUrl === hubBase) {
+      return hostMcpRegistry;
+    }
     const stdioScript = resolveStdioScriptPath();
-    return new HostMcpRegistry({
+    hostMcpRegistry = new HostMcpRegistry({
       homeDir: options.hostHomeDir,
       hubUrl: hubBase,
       stdioCommand: process.execPath,
@@ -1303,10 +1456,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
       getClientToken: (id) => osUsers.get(id)?.token,
       getClientLastSeenAt: (id) => osUsers.get(id)?.lastSeenAt ?? null,
     });
+    hostMcpRegistryHubUrl = hubBase;
+    return hostMcpRegistry;
   }
 
-  function syncOsUsersWithHostMcpClients(): ReturnType<HostMcpRegistry['listClients']> {
-    const clients = getHostMcpRegistry().listClients();
+  async function syncOsUsersWithHostMcpClients(): Promise<ReturnType<HostMcpRegistry['listClients']>> {
+    const clients = await getHostMcpRegistry().listClientsAsync();
     for (const c of clients) {
       if (c.configured || c.needsUpgrade) {
         if (!osUsers.get(c.userId)) {
@@ -2095,6 +2250,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     makeStateEvent,
     broadcastControlEvent,
     broadcastActivityEvent,
+    hasActivitySubscribers: () => activityClients.size > 0,
     onAgentCursor: (cursor) => {
       if (
         hostBrowserRoutes.isEnabled() &&
@@ -2144,7 +2300,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     codeModeDispatcher?.reset();
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
-    options.vm?.resetShellDispatcher?.();
+    void options.vm?.warmupShellDispatcher?.();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -2309,6 +2465,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       hubUrl: `http://${host}:${actualPort ?? port}`,
       homeDir: options.hostHomeDir,
     }),
+    logsDir: options.logsDir ?? resolvePlatformLogsDir({ homeDir: options.hostHomeDir }),
     egressProxy,
     spaceConfig,
     bootstrap: options.bootstrap,
@@ -2681,6 +2838,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
+  void geminiKeyVault.warmupAsync();
+  void providerSecretVault.warmupAsync();
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2882,7 +3041,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    // Public unauthenticated readiness/health probes (zero secrets)
+    // Public unauthenticated readiness/health probes (zero secrets, zero subprocess/network I/O)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const degradedSubsystems = getDegradedSubsystems();
       sendJson(res, 200, {
@@ -2891,6 +3050,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         degradedSubsystems,
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
+        spaceInitialized: Boolean(currentSpaceState.initialized),
+        control: arbiter.getSnapshot(),
+        vmWaylandReady:
+          (options.vm?.peekCachedStatus
+            ? options.vm.peekCachedStatus()
+            : options.vm?.getCachedStatus?.())?.waylandReady ?? false,
+        ...(options.bootstrap ? { bootstrap: options.bootstrap.getSnapshot() } : {}),
       });
       return;
     }
@@ -2915,6 +3081,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           };
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
+      }
+      if (options.vm) {
+        pushVmReadiness(vm);
       }
       const hbEnabled = hostBrowserRoutes.isEnabled();
       const hbStatus = hostBrowserInstance?.getStatus() ?? null;
@@ -2960,7 +3129,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       })();
       const degradedSubsystems = getDegradedSubsystems();
       const agentConfigured = Boolean(
-        managedAgentHostRef?.getStatus()?.configured ||
+        managedAgentHostRef?.isConfigured() ||
           osUsers.list().some((u) => u.role === 'agent' && u.enabled) ||
           recentMcpClients.size > 0,
       );
@@ -3096,7 +3265,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         hostPlatform,
         hostArch: process.arch,
         runtimeEngine,
-        runtimeImageFormat: runtimeEngine === 'wsl2' ? 'wsl-rootfs' : 'oci',
+        runtimeImageFormat: runtimeEngine === 'wsl2' ? 'wsl-vhdx' : 'oci',
         guestArch: vmStatus?.guestArch ?? getDefaultGuestArch(),
         needsReboot: false,
         containerCliInstalled: vmStatus ? true : null,
@@ -3386,6 +3555,203 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/session/pause') {
+      if (!options.vm?.pause) {
+        sendJson(res, 501, { ok: false, error: 'VM pause is not supported by this runtime' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        shellRuns.cancelAllRunning();
+        codeModeDispatcher?.reset();
+        const vm = await options.vm.pause();
+        cachedAppsSnapshot = null;
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        const status = err instanceof VmLifecycleError ? err.statusCode : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/session/resume') {
+      if (!options.vm?.resume) {
+        sendJson(res, 501, { ok: false, error: 'VM resume is not supported by this runtime' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = await options.vm.resume();
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, { ok: true, vm, control: arbiter.getSnapshot() });
+      } catch (err) {
+        const status = err instanceof VmLifecycleError ? err.statusCode : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/session/snapshots') {
+      if (!options.vm?.listSnapshots) {
+        sendJson(res, 501, { ok: false, error: 'VM snapshots are not supported by this runtime' });
+        return;
+      }
+      try {
+        const snapshots = await options.vm.listSnapshots();
+        const limits = options.vm.getSnapshotLimits
+          ? await options.vm.getSnapshotLimits()
+          : {
+              count: snapshots.length,
+              maxCount: 10,
+              totalBytes: snapshots.reduce((sum, s) => sum + s.sizeBytes, 0),
+              maxTotalBytes: 10 * 1024 * 1024 * 1024,
+              localMode: Boolean(options.vm.localMode),
+            };
+        sendJson(res, 200, { ok: true, snapshots, limits });
+      } catch (err) {
+        const status = err instanceof VmLifecycleError ? err.statusCode : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/session/snapshots') {
+      if (!options.vm?.createSnapshot) {
+        sendJson(res, 501, { ok: false, error: 'VM snapshots are not supported by this runtime' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const name = typeof body.name === 'string' ? body.name : '';
+        const includeWorkspace = Boolean(body.includeWorkspace);
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const snapshot = await options.vm.createSnapshot({ name, includeWorkspace });
+        const snapshots = options.vm.listSnapshots ? await options.vm.listSnapshots() : [snapshot];
+        const limits = options.vm.getSnapshotLimits ? await options.vm.getSnapshotLimits() : undefined;
+        sendJson(res, 201, {
+          ok: true,
+          snapshot,
+          snapshots,
+          ...(limits ? { limits } : {}),
+        });
+      } catch (err) {
+        const status =
+          err instanceof VmLifecycleError
+            ? err.statusCode
+            : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+              ? (err as { statusCode: number }).statusCode
+              : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
+    const snapshotRestoreMatch =
+      req.method === 'POST' ? /^\/api\/session\/snapshots\/([^/]+)\/restore$/.exec(url.pathname) : null;
+    if (snapshotRestoreMatch) {
+      if (!options.vm?.restoreSnapshot) {
+        sendJson(res, 501, { ok: false, error: 'VM snapshots are not supported by this runtime' });
+        return;
+      }
+      let snapshotId = '';
+      try {
+        snapshotId = decodeURIComponent(snapshotRestoreMatch[1]!);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SNAPSHOT_ID', error: 'Invalid snapshot identifier' });
+        return;
+      }
+      try {
+        options.bootstrap?.setVmReconfiguring?.(true);
+        const vm = await options.vm.restoreSnapshot(snapshotId);
+        cachedAppsSnapshot = null;
+        iconStore.clear();
+        appliedQuota = { ...systemPreferences.resourceQuota };
+        healGuestRelaysAfterVmRestart();
+        sendJson(res, 200, {
+          ok: true,
+          restoredSnapshotId: snapshotId,
+          vm,
+          control: arbiter.getSnapshot(),
+        });
+      } catch (err) {
+        const status = err instanceof VmLifecycleError ? err.statusCode : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      } finally {
+        options.bootstrap?.setVmReconfiguring?.(false);
+      }
+      return;
+    }
+
+    const snapshotDeleteMatch =
+      req.method === 'DELETE' ? /^\/api\/session\/snapshots\/([^/]+)$/.exec(url.pathname) : null;
+    if (snapshotDeleteMatch) {
+      if (!options.vm?.deleteSnapshot) {
+        sendJson(res, 501, { ok: false, error: 'VM snapshots are not supported by this runtime' });
+        return;
+      }
+      let snapshotId = '';
+      try {
+        snapshotId = decodeURIComponent(snapshotDeleteMatch[1]!);
+      } catch {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SNAPSHOT_ID', error: 'Invalid snapshot identifier' });
+        return;
+      }
+      try {
+        const result = await options.vm.deleteSnapshot(snapshotId);
+        const snapshots = options.vm.listSnapshots ? await options.vm.listSnapshots() : [];
+        const limits = options.vm.getSnapshotLimits ? await options.vm.getSnapshotLimits() : undefined;
+        sendJson(res, 200, {
+          ok: true,
+          ...result,
+          snapshots,
+          ...(limits ? { limits } : {}),
+        });
+      } catch (err) {
+        const status = err instanceof VmLifecycleError ? err.statusCode : 500;
+        const code = err instanceof VmLifecycleError ? err.code : undefined;
+        sendJson(res, status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: (err as Error).message,
+        });
+      }
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/mcp/tools') {
       sendJson(res, 200, { ok: true, mode: 'code', tools: activeMcpToolDefinitions });
       return;
@@ -3544,7 +3910,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/mcp/clients') {
-      const clients = syncOsUsersWithHostMcpClients();
+      const clients = await syncOsUsersWithHostMcpClients();
       sendJson(res, 200, {
         ok: true,
         clients,
@@ -3564,6 +3930,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
         const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
+        registry.invalidateCache(clientId as HostMcpClientId);
         let skillsInstalled: string[] = [];
         try {
           const skillRes = installHi0Skill({
@@ -3581,9 +3948,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: installed.client,
-          user,
+          user: toPublicOsUser(user),
           skillsInstalled,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -3817,6 +4184,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       try {
         const registry = getHostMcpRegistry();
         const removed = registry.uninstall(clientId as HostMcpClientId);
+        registry.invalidateCache(clientId as HostMcpClientId);
         const existingUser = osUsers.get(clientId);
         if (existingUser && existingUser.role === 'agent') {
           osUsers.remove(clientId);
@@ -3824,7 +4192,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 200, {
           ok: true,
           client: removed.client,
-          clients: registry.listClients(),
+          clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
       } catch (err) {
@@ -3933,15 +4301,16 @@ export async function createHubServer(options: HubServerOptions = {}) {
         try {
           syncedClientConfig = registry.syncClientTokenIfLocal(targetId, rotated.token);
         } catch {
-          // Non-fatal if client config file is read-only; listClients() will flag needsUpgrade
+          // Non-fatal if client config file is read-only; listClientsAsync() will flag needsUpgrade
         }
+        registry.invalidateCache(targetId);
       }
       sendJson(res, 200, {
         ok: true,
         user: rotated.user,
         token: rotated.token,
         syncedClientConfig,
-        clients: registry.listClients(),
+        clients: await registry.listClientsAsync(),
         users: osUsers.list(),
       });
       return;
@@ -4035,6 +4404,54 @@ export async function createHubServer(options: HubServerOptions = {}) {
         shellRuns: shellRuns.listRuns(),
       });
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/clipboard') {
+      const MAX_CLIPBOARD_BYTES = 1024 * 1024;
+      const sendClipboardJson = (status: number, payload: unknown): void => {
+        const body = JSON.stringify(payload);
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+        });
+        res.end(body);
+      };
+      if (hubAuth?.kind === 'viewer') {
+        const snap = arbiter.getSnapshot();
+        const isLocalPrivacyTakeover =
+          (snap.state === 'AWAITING_HUMAN' || snap.state === 'HUMAN_TAKEOVER') &&
+          !(typeof snap.controllerClientId === 'string' && snap.controllerClientId.startsWith('mcp-app:'));
+        if (isLocalPrivacyTakeover) {
+          sendClipboardJson(403, {
+            ok: false,
+            error: 'Guest clipboard is locked during owner privacy takeover',
+          });
+          return;
+        }
+      }
+      if (typeof options.vm?.getGuestClipboard !== 'function') {
+        sendClipboardJson(503, { ok: false, error: 'Guest clipboard is unavailable' });
+        return;
+      }
+      try {
+        const rawText = await options.vm.getGuestClipboard();
+        const text = typeof rawText === 'string' ? rawText : '';
+        if (Buffer.byteLength(text, 'utf8') > MAX_CLIPBOARD_BYTES) {
+          sendClipboardJson(413, {
+            ok: false,
+            error: 'Guest clipboard payload exceeds 1 MiB limit',
+          });
+          return;
+        }
+        sendClipboardJson(200, { ok: true, text });
+      } catch (err) {
+        sendClipboardJson(503, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to read guest clipboard',
+        });
+      }
       return;
     }
 
@@ -4415,11 +4832,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   const controlWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const displayWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+  const audioWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
+  const audioMux = new AudioMux({ upstreamWsUrl: upstreamAudioWsUrl });
+
   attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
   attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
+  attachServerErrorGuard(audioWss, { subsystem: 'hub-server', operation: 'wss.audio' });
   attachServerErrorGuard(activityWss, { subsystem: 'hub-server', operation: 'wss.activity' });
   attachServerErrorGuard(hostBrowserWss, { subsystem: 'hub-server', operation: 'wss.host-browser' });
 
@@ -4494,6 +4915,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { ...makeStateEvent(), consoleBuildId }
       : makeStateEvent();
     ws.send(JSON.stringify(initialControlState));
+    const initialReadiness = makeReadinessEvent();
+    if (initialReadiness && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(initialReadiness));
+    }
 
     ws.on('message', async (raw) => {
       let rawObj: unknown;
@@ -4756,6 +5181,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
       return;
     }
+    if (url.pathname === '/ws/audio') {
+      console.log(`[hi0-hub] WS upgrade /ws/audio origin=${String(req.headers.origin)}`);
+      audioWss.handleUpgrade(req, socket, head, (ws) => {
+        audioMux.attachViewer(ws);
+      });
+      return;
+    }
     if (url.pathname === '/ws/activity') {
       if (wsAuth.kind !== 'session') {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -4802,8 +5234,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     mcpRuntime.close();
     await devPortProxy.close().catch(() => undefined);
     displayMux.close();
+    audioMux.close();
     controlWss.close();
     displayWss.close();
+    audioWss.close();
     activityWss.close();
     hostBrowserWss.close();
     throw err;
@@ -4823,7 +5257,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   if (options.hostHomeDir || (port !== 0 && options.vm)) {
     try {
-      syncOsUsersWithHostMcpClients();
+      await syncOsUsersWithHostMcpClients();
     } catch {
       // Non-fatal if host home config cannot be inspected during startup
     }
@@ -4866,6 +5300,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
+  let startupVmKnownRunning = false;
   if (options.vm) {
     let gwEndpoint: ContainerEgressProxyEndpoint | null = null;
     try {
@@ -4881,58 +5316,97 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (gwEndpoint) {
       options.vm.setEgressProxyEndpoint?.(gwEndpoint);
     }
-    if (options.vm.applyNetworkEgressPolicy) {
-      const knownRunning =
-        options.initialVmRunning !== undefined
-          ? options.initialVmRunning
-          : options.vm.getCachedVmRunning?.();
-      let st: Awaited<ReturnType<VmController['status']>> | null = null;
-      if (knownRunning === undefined) {
-        try {
-          st = await options.vm.status();
-        } catch (err) {
-          recordDegradedStartup('options.vm.status', err);
-        }
+    const knownRunning =
+      options.initialVmRunning !== undefined
+        ? options.initialVmRunning
+        : options.vm.getCachedVmRunning?.();
+    let st: Awaited<ReturnType<VmController['status']>> | null = null;
+    if (options.vm.applyNetworkEgressPolicy && knownRunning === undefined) {
+      try {
+        st = await options.vm.status();
+      } catch (err) {
+        recordDegradedStartup('options.vm.status', err);
       }
-      if (knownRunning === true || st?.vmRunning === true) {
-        try {
-          const applyStatus = await applyAndRecordEgressPolicy({
-            mode: systemPreferences.network.mode,
-            allowedDomains: systemPreferences.network.allowedDomains,
-          });
-          if (!applyStatus.ok) {
-            const msg = recordDegradedStartup(
-              'applyAndRecordEgressPolicy',
-              applyStatus.error ?? 'Failed to apply network egress policy',
-            );
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: msg,
-            };
-          } else if (egressProxyStartupErrors.length > 0) {
-            lastEgressStatus = {
-              ...applyStatus,
-              ok: false,
-              error: egressProxyStartupErrors.join('; '),
-            };
-          }
-        } catch (err) {
-          const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+    }
+    startupVmKnownRunning =
+      options.vm.localMode === true ||
+      (!options.vm.isPaused?.() && (knownRunning === true || st?.vmRunning === true));
+    if (options.vm.applyNetworkEgressPolicy && (knownRunning === true || st?.vmRunning === true)) {
+      try {
+        const applyStatus = await applyAndRecordEgressPolicy({
+          mode: systemPreferences.network.mode,
+          allowedDomains: systemPreferences.network.allowedDomains,
+        });
+        if (!applyStatus.ok) {
+          const msg = recordDegradedStartup(
+            'applyAndRecordEgressPolicy',
+            applyStatus.error ?? 'Failed to apply network egress policy',
+          );
           lastEgressStatus = {
+            ...applyStatus,
             ok: false,
-            firewallActive: false,
-            mode: systemPreferences.network.mode,
-            allowedDomains: [...systemPreferences.network.allowedDomains],
             error: msg,
-            appliedAt: Date.now(),
+          };
+        } else if (egressProxyStartupErrors.length > 0) {
+          lastEgressStatus = {
+            ...applyStatus,
+            ok: false,
+            error: egressProxyStartupErrors.join('; '),
           };
         }
+      } catch (err) {
+        const msg = recordDegradedStartup('applyAndRecordEgressPolicy', err);
+        lastEgressStatus = {
+          ok: false,
+          firewallActive: false,
+          mode: systemPreferences.network.mode,
+          allowedDomains: [...systemPreferences.network.allowedDomains],
+          error: msg,
+          appliedAt: Date.now(),
+        };
       }
     }
   }
 
-  void getOrCreateCodeModeDispatcher()?.warmup();
+  const initialBootstrapSnapshot = options.bootstrap?.getSnapshot?.() ?? null;
+  const isVmPausedForWarmup = (snapshot?: RuntimeBootstrapSnapshot | null): boolean =>
+    Boolean(snapshot?.vmPaused) || Boolean(options.vm?.isPaused?.());
+
+  const shouldWarmupCodeModeImmediately =
+    !options.vm ||
+    options.vm.localMode === true ||
+    (!isVmPausedForWarmup(initialBootstrapSnapshot) &&
+      (startupVmKnownRunning ||
+        (initialBootstrapSnapshot?.phase === 'ready' && initialBootstrapSnapshot.ready === true)));
+
+  if (shouldWarmupCodeModeImmediately) {
+    void getOrCreateCodeModeDispatcher()?.warmup();
+  }
+
+  let unsubscribeBootstrapWarmup: (() => void) | null = null;
+  if (options.bootstrap && typeof options.bootstrap.subscribe === 'function') {
+    let lastReadyAndUnpaused = Boolean(
+      initialBootstrapSnapshot?.phase === 'ready' &&
+        initialBootstrapSnapshot.ready === true &&
+        !isVmPausedForWarmup(initialBootstrapSnapshot),
+    );
+    unsubscribeBootstrapWarmup = options.bootstrap.subscribe((snapshot) => {
+      const wasReadyAndUnpaused = lastReadyAndUnpaused;
+      const nowReadyAndUnpaused =
+        snapshot.phase === 'ready' &&
+        snapshot.ready === true &&
+        !isVmPausedForWarmup(snapshot);
+      lastReadyAndUnpaused = nowReadyAndUnpaused;
+      if (!wasReadyAndUnpaused && nowReadyAndUnpaused) {
+        void getOrCreateCodeModeDispatcher()?.warmup();
+        void options.vm?.warmupShellDispatcher?.();
+      }
+    });
+  }
+
+  if (startupVmKnownRunning) {
+    void options.vm?.warmupShellDispatcher?.();
+  }
 
   let closePromise: Promise<void> | null = null;
 
@@ -4954,6 +5428,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (!closePromise) {
         closePromise = runIsolatedTeardown(
           [
+            { name: 'readinessSubscriptions.dispose', run: () => { unsubVmStatus?.(); unsubBootstrap?.(); } },
             { name: 'timerManager.dispose', run: () => hubSharedCapabilities.timerManager.dispose() },
             { name: 'managedLiveWs.close', run: () => managedLiveWs.close() },
             { name: 'connectorSubsystem.close', run: () => connectorSubsystem.close() },
@@ -4963,6 +5438,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
+            {
+              name: 'bootstrapWarmup.unsubscribe',
+              run: () => {
+                unsubscribeBootstrapWarmup?.();
+                unsubscribeBootstrapWarmup = null;
+              },
+            },
             { name: 'abortActiveCodeModeRuns', run: () => abortActiveCodeModeRuns() },
             { name: 'codeModeDispatcher.close', run: () => codeModeDispatcher?.close() },
             { name: 'vm.closeShellDispatcher', run: () => options.vm?.closeShellDispatcher?.() },
@@ -5008,6 +5490,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
             },
             { name: 'controlWss.close', run: () => { controlWss.close(); } },
             { name: 'displayWss.close', run: () => { displayWss.close(); } },
+            { name: 'audioMux.close', run: () => { audioMux.close(); } },
+            { name: 'audioWss.close', run: () => { audioWss.close(); } },
             { name: 'activityWss.close', run: () => { activityWss.close(); } },
             { name: 'hostBrowserWss.close', run: () => { hostBrowserWss.close(); } },
             {

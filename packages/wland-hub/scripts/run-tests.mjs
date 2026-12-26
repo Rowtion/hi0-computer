@@ -73,7 +73,10 @@ function main() {
     process.exit(1);
   }
 
-  const result = spawnSync(process.execPath, args, {
+  const runtimeFlags =
+    typeof WebAssembly.Suspending !== 'function' ? ['--experimental-wasm-jspi'] : [];
+
+  const result = spawnSync(process.execPath, [...runtimeFlags, ...args], {
     cwd: pkgRoot,
     stdio: 'inherit',
   });

@@ -1,0 +1,1448 @@
+"""Consolidated root boot setup for the Hi0 container runtime.
+
+Runs once as PID 1 root via ``python3 -I`` before ``hi0-firewall.sh`` and
+capability-dropped session launch, replacing per-path shell fork loops and
+multiple cold-started Python helpers with a single precompiled module.
+"""
+
+from __future__ import annotations
+
+import base64
+import errno
+import glob
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+from collections.abc import Iterable
+from typing import Any
+
+GUI_UID = 1000
+GUI_GID = 1000
+LAUNCHER_UID = 1001
+LAUNCHER_GID = 1001
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_OPT_APP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_MOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+_ROOT_SYS_DIRS = (
+    "/opt/hi0-apps",
+    "/opt/hi0-apps/apt-cache",
+    "/opt/hi0-apps/apt-cache/partial",
+    "/opt/hi0-apps/opt",
+)
+
+_USER_MKDIR_DIRS = (
+    "/opt/hi0-apps/user",
+    "/opt/hi0-apps/user/bin",
+    "/opt/hi0-apps/user/apps",
+    "/opt/hi0-apps/user/applications",
+    "/opt/hi0-apps/user/icons",
+    "/opt/hi0-apps/user/npm-global/bin",
+    "/opt/hi0-apps/user/pnpm",
+    "/opt/hi0-apps/user/pipx",
+    "/opt/hi0-apps/user/python/bin",
+    "/opt/hi0-apps/user/R/library",
+    "/opt/hi0-apps/user/uv/tools",
+    "/opt/hi0-apps/user/uv/cache",
+    "/opt/hi0-apps/user/bun/bin",
+    "/opt/hi0-apps/user/cargo/bin",
+    "/opt/hi0-apps/user/rustup",
+    "/opt/hi0-apps/user/go/bin",
+    "/opt/hi0-apps/user/go/pkg/mod",
+    "/opt/hi0-apps/user/mise/shims",
+    "/opt/hi0-apps/user/mise/cache",
+    "/opt/hi0-apps/user/dotfiles/gh",
+    "/opt/hi0-apps/user/dotfiles/ssh",
+    "/opt/hi0-apps/user/dotfiles/kube",
+    "/opt/hi0-apps/user/dotfiles/aws",
+    "/opt/hi0-apps/user/agents/claude",
+    "/opt/hi0-apps/user/agents/codex",
+    "/opt/hi0-apps/user/agents/openclaw",
+    "/opt/hi0-apps/user/agents/opencode",
+    "/opt/hi0-apps/user/agents/antigravity",
+)
+
+_USER_SKELETON_CHOWN_DIRS = (
+    "/opt/hi0-apps/user",
+    "/opt/hi0-apps/user/bin",
+    "/opt/hi0-apps/user/apps",
+    "/opt/hi0-apps/user/applications",
+    "/opt/hi0-apps/user/icons",
+    "/opt/hi0-apps/user/npm-global",
+    "/opt/hi0-apps/user/npm-global/bin",
+    "/opt/hi0-apps/user/pnpm",
+    "/opt/hi0-apps/user/pipx",
+    "/opt/hi0-apps/user/python",
+    "/opt/hi0-apps/user/python/bin",
+    "/opt/hi0-apps/user/R",
+    "/opt/hi0-apps/user/R/library",
+    "/opt/hi0-apps/user/uv",
+    "/opt/hi0-apps/user/uv/tools",
+    "/opt/hi0-apps/user/uv/cache",
+    "/opt/hi0-apps/user/bun",
+    "/opt/hi0-apps/user/bun/bin",
+    "/opt/hi0-apps/user/cargo",
+    "/opt/hi0-apps/user/cargo/bin",
+    "/opt/hi0-apps/user/rustup",
+    "/opt/hi0-apps/user/go",
+    "/opt/hi0-apps/user/go/bin",
+    "/opt/hi0-apps/user/go/pkg",
+    "/opt/hi0-apps/user/go/pkg/mod",
+    "/opt/hi0-apps/user/mise",
+    "/opt/hi0-apps/user/mise/shims",
+    "/opt/hi0-apps/user/mise/cache",
+    "/opt/hi0-apps/user/agents",
+    "/opt/hi0-apps/user/agents/claude",
+    "/opt/hi0-apps/user/agents/codex",
+    "/opt/hi0-apps/user/agents/openclaw",
+    "/opt/hi0-apps/user/agents/opencode",
+    "/opt/hi0-apps/user/agents/antigravity",
+    "/opt/hi0-apps/user/dotfiles",
+    "/opt/hi0-apps/user/dotfiles/gh",
+    "/opt/hi0-apps/user/dotfiles/ssh",
+    "/opt/hi0-apps/user/dotfiles/kube",
+    "/opt/hi0-apps/user/dotfiles/aws",
+)
+
+_USER_RECURSIVE_MIGRATION_DIRS = (
+    "/opt/hi0-apps/user/bin",
+    "/opt/hi0-apps/user/apps",
+    "/opt/hi0-apps/user/applications",
+    "/opt/hi0-apps/user/icons",
+    "/opt/hi0-apps/user/npm-global",
+    "/opt/hi0-apps/user/pnpm",
+    "/opt/hi0-apps/user/pipx",
+    "/opt/hi0-apps/user/python",
+    "/opt/hi0-apps/user/R",
+    "/opt/hi0-apps/user/uv",
+    "/opt/hi0-apps/user/bun",
+    "/opt/hi0-apps/user/cargo",
+    "/opt/hi0-apps/user/rustup",
+    "/opt/hi0-apps/user/go",
+    "/opt/hi0-apps/user/mise",
+    "/opt/hi0-apps/user/dotfiles",
+    "/opt/hi0-apps/user/agents",
+)
+
+_USER_CHMOD_0755_DIRS = (
+    "/opt/hi0-apps/user",
+    "/opt/hi0-apps/user/bin",
+    "/opt/hi0-apps/user/apps",
+    "/opt/hi0-apps/user/applications",
+    "/opt/hi0-apps/user/icons",
+    "/opt/hi0-apps/user/python",
+    "/opt/hi0-apps/user/python/bin",
+    "/opt/hi0-apps/user/npm-global",
+    "/opt/hi0-apps/user/npm-global/bin",
+    "/opt/hi0-apps/user/pnpm",
+    "/opt/hi0-apps/user/pipx",
+    "/opt/hi0-apps/user/R",
+    "/opt/hi0-apps/user/R/library",
+    "/opt/hi0-apps/user/uv",
+    "/opt/hi0-apps/user/uv/tools",
+    "/opt/hi0-apps/user/uv/cache",
+    "/opt/hi0-apps/user/bun",
+    "/opt/hi0-apps/user/bun/bin",
+    "/opt/hi0-apps/user/cargo",
+    "/opt/hi0-apps/user/cargo/bin",
+    "/opt/hi0-apps/user/rustup",
+    "/opt/hi0-apps/user/go",
+    "/opt/hi0-apps/user/go/bin",
+    "/opt/hi0-apps/user/go/pkg",
+    "/opt/hi0-apps/user/go/pkg/mod",
+    "/opt/hi0-apps/user/mise",
+    "/opt/hi0-apps/user/mise/shims",
+    "/opt/hi0-apps/user/mise/cache",
+    "/opt/hi0-apps/user/dotfiles",
+)
+
+_USER_DOTFILES = (
+    "/opt/hi0-apps/user/dotfiles/gitconfig",
+    "/opt/hi0-apps/user/dotfiles/npmrc",
+    "/opt/hi0-apps/user/dotfiles/bash_history",
+)
+
+_PERSIST_DIR_LINKS = (
+    ("/workspace/downloads", "/home/guiuser/Downloads"),
+    ("/opt/hi0-apps/user/applications", "/home/guiuser/.local/share/applications"),
+    ("/opt/hi0-apps/user/icons", "/home/guiuser/.local/share/icons"),
+    ("/opt/hi0-apps/user/agents/claude", "/home/guiuser/.claude"),
+    ("/opt/hi0-apps/user/agents/codex", "/home/guiuser/.codex"),
+    ("/opt/hi0-apps/user/agents/openclaw", "/home/guiuser/.openclaw"),
+    ("/opt/hi0-apps/user/agents/opencode", "/home/guiuser/.config/opencode"),
+    ("/opt/hi0-apps/user/agents/antigravity", "/home/guiuser/.config/Antigravity"),
+    ("/opt/hi0-apps/user/dotfiles/gh", "/home/guiuser/.config/gh"),
+    ("/opt/hi0-apps/user/dotfiles/kube", "/home/guiuser/.kube"),
+    ("/opt/hi0-apps/user/dotfiles/aws", "/home/guiuser/.aws"),
+    ("/opt/hi0-apps/user/dotfiles/ssh", "/home/guiuser/.ssh"),
+)
+
+_PERSIST_FILE_LINKS = (
+    ("/opt/hi0-apps/user/dotfiles/gitconfig", "/home/guiuser/.gitconfig"),
+    ("/opt/hi0-apps/user/dotfiles/npmrc", "/home/guiuser/.npmrc"),
+)
+
+_STATE_DIRS = (
+    "/var/lib/hi0-state",
+    "/var/lib/hi0-state/browser-profile",
+    "/var/lib/hi0-state/config",
+    "/var/lib/hi0-state/config/chromium",
+    "/var/lib/hi0-state/config/gtk-3.0",
+    "/var/lib/hi0-state/config/gtk-4.0",
+    "/var/lib/hi0-state/config/foot",
+    "/var/lib/hi0-state/local-share",
+)
+
+_STATE_SEED_LINKS = (
+    ("/var/lib/hi0-state/browser-profile", "/var/lib/hi0-browser-profile"),
+    ("/var/lib/hi0-state/config/chromium", "/home/guiuser/.config/chromium"),
+    ("/var/lib/hi0-state/config/gtk-3.0", "/home/guiuser/.config/gtk-3.0"),
+    ("/var/lib/hi0-state/config/gtk-4.0", "/home/guiuser/.config/gtk-4.0"),
+    ("/var/lib/hi0-state/config/foot", "/home/guiuser/.config/foot"),
+    ("/var/lib/hi0-state/local-share", "/home/guiuser/.local/share/hi0-desktop"),
+)
+
+
+def _strip_trailing_slashes(path: str) -> str:
+    stripped = path.rstrip("/")
+    if not stripped:
+        return "/" if path.startswith("/") else ""
+    return stripped
+
+
+def resolve_parent_dir(path: str) -> str:
+    """Return parent directory of ``path`` handling trailing/repeated slashes."""
+    if not path:
+        return "."
+    cur = _strip_trailing_slashes(path)
+    if cur == "/":
+        return "/"
+    if "/" not in cur:
+        return "."
+    parent = cur.rsplit("/", 1)[0].rstrip("/")
+    return parent if parent else "/"
+
+
+def path_has_no_symlinks(path: str) -> bool:
+    """Return True only if ``path`` and all of its existing parent components are non-symlinks."""
+    if not path:
+        return True
+    cur = _strip_trailing_slashes(path)
+    if cur in ("/", "."):
+        return True
+    while cur and cur not in ("/", "."):
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                return False
+        if "/" not in cur:
+            break
+        nxt = cur.rsplit("/", 1)[0].rstrip("/")
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return True
+
+
+def _unlink_if_symlink(path: str) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _replace_symlink(src: str, dst: str) -> None:
+    try:
+        st = os.lstat(dst)
+    except FileNotFoundError:
+        try:
+            os.symlink(src, dst)
+        except OSError:
+            pass
+        return
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            if os.readlink(dst) == src:
+                return
+        except OSError:
+            pass
+    tmp = f"{dst}.hi0tmp.{os.getpid()}"
+    try:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        os.symlink(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def safe_mkdir(*paths: str) -> None:
+    """Create directories only when neither the leaf nor any parent is a symlink."""
+    for raw in paths:
+        p = _strip_trailing_slashes(raw)
+        if not p or p == "/":
+            continue
+        if not path_has_no_symlinks(p):
+            continue
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError:
+            pass
+
+
+def safe_chown(uid: int, gid: int, *paths: str) -> None:
+    """Change ownership without following symlinks when no component is a symlink."""
+    if os.geteuid() != 0:
+        return
+    for raw in paths:
+        p = _strip_trailing_slashes(raw)
+        if not p or not path_has_no_symlinks(p):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if st.st_uid == uid and st.st_gid == gid:
+            continue
+        try:
+            os.lchown(p, uid, gid)
+        except OSError:
+            pass
+
+
+def safe_chmod(mode: int, *paths: str) -> None:
+    """Change file/dir mode without following symlinks when no component is a symlink."""
+    for raw in paths:
+        p = _strip_trailing_slashes(raw)
+        if not p or not path_has_no_symlinks(p):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_IMODE(st.st_mode) == mode:
+            continue
+        try:
+            fd = os.open(p, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                try:
+                    st2 = os.lstat(p)
+                    if not stat.S_ISLNK(st2.st_mode):
+                        os.chmod(p, mode)
+                except OSError:
+                    pass
+            continue
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def safe_ensure_user_file(
+    mode: int, *paths: str, uid: int = GUI_UID, gid: int = GUI_GID
+) -> None:
+    """Create missing regular files atomically with O_NOFOLLOW or align existing ones."""
+    is_root = os.geteuid() == 0
+    for raw in paths:
+        p = _strip_trailing_slashes(raw)
+        if not p or not path_has_no_symlinks(p):
+            continue
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode)
+        except FileExistsError:
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if is_root and (st.st_uid != uid or st.st_gid != gid):
+                try:
+                    os.lchown(p, uid, gid)
+                except OSError:
+                    pass
+            if stat.S_IMODE(st.st_mode) != mode:
+                safe_chmod(mode, p)
+        except OSError:
+            continue
+        else:
+            try:
+                if is_root:
+                    os.fchown(fd, uid, gid)
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+
+def _chown_recursive_nofollow(root: str, uid: int, gid: int) -> None:
+    if os.geteuid() != 0:
+        return
+    p = _strip_trailing_slashes(root)
+    if not p or not path_has_no_symlinks(p):
+        return
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        os.lchown(p, uid, gid)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            try:
+                os.lchown(full, uid, gid)
+            except OSError:
+                pass
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            try:
+                os.lchown(full, uid, gid)
+            except OSError:
+                pass
+
+
+def link_persist_dir(
+    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+) -> None:
+    """Bind ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
+    dst_clean = _strip_trailing_slashes(dst)
+    parent = resolve_parent_dir(dst_clean)
+    if not path_has_no_symlinks(parent):
+        return
+    safe_mkdir(parent)
+    try:
+        st = os.lstat(dst_clean)
+    except FileNotFoundError:
+        try:
+            os.symlink(src, dst_clean)
+        except OSError:
+            pass
+    except OSError:
+        return
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            _replace_symlink(src, dst_clean)
+        elif stat.S_ISDIR(st.st_mode):
+            try:
+                if not os.listdir(dst_clean):
+                    os.rmdir(dst_clean)
+                    os.symlink(src, dst_clean)
+            except OSError:
+                pass
+    if os.geteuid() == 0:
+        try:
+            os.lchown(dst_clean, uid, gid)
+        except OSError:
+            pass
+
+
+def link_persist_file(
+    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+) -> None:
+    """Bind file ``dst`` -> ``src`` as a symlink, refusing symlinked parent dirs."""
+    dst_clean = _strip_trailing_slashes(dst)
+    parent = resolve_parent_dir(dst_clean)
+    if not path_has_no_symlinks(parent):
+        return
+    safe_mkdir(parent)
+    try:
+        st = os.lstat(dst_clean)
+    except FileNotFoundError:
+        try:
+            os.symlink(src, dst_clean)
+        except OSError:
+            pass
+    except OSError:
+        return
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            _replace_symlink(src, dst_clean)
+        elif stat.S_ISREG(st.st_mode) and st.st_size == 0:
+            try:
+                os.unlink(dst_clean)
+                os.symlink(src, dst_clean)
+            except OSError:
+                pass
+    if os.geteuid() == 0:
+        try:
+            os.lchown(dst_clean, uid, gid)
+        except OSError:
+            pass
+
+
+def seed_and_link_persist_dir(
+    src: str, dst: str, uid: int = GUI_UID, gid: int = GUI_GID
+) -> None:
+    """Seed empty persistent ``src`` from existing ``dst`` and bind ``dst`` -> ``src``."""
+    src_clean = _strip_trailing_slashes(src)
+    dst_clean = _strip_trailing_slashes(dst)
+    parent = resolve_parent_dir(dst_clean)
+    if not path_has_no_symlinks(src_clean) or not path_has_no_symlinks(parent):
+        return
+    safe_mkdir(src_clean, parent)
+    try:
+        st = os.lstat(dst_clean)
+    except FileNotFoundError:
+        try:
+            os.symlink(src_clean, dst_clean)
+        except OSError:
+            pass
+    except OSError:
+        return
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            _replace_symlink(src_clean, dst_clean)
+        elif stat.S_ISDIR(st.st_mode) and path_has_no_symlinks(dst_clean):
+            try:
+                if not os.listdir(src_clean) and os.listdir(dst_clean):
+                    shutil.copytree(
+                        dst_clean, src_clean, symlinks=True, dirs_exist_ok=True
+                    )
+                    _chown_recursive_nofollow(src_clean, uid, gid)
+                shutil.rmtree(dst_clean)
+                _replace_symlink(src_clean, dst_clean)
+            except OSError:
+                pass
+    if os.geteuid() == 0:
+        try:
+            os.lchown(dst_clean, uid, gid)
+        except OSError:
+            pass
+
+
+def ensure_gtk_bookmark(
+    bookmarks_path: str = "/home/guiuser/.config/gtk-3.0/bookmarks",
+    entry: str = "file:///host Host Workspace",
+    uid: int = GUI_UID,
+    gid: int = GUI_GID,
+) -> bool:
+    """Ensure ``entry`` exists in GTK bookmarks without following symlinks or calling ``su``."""
+    p = _strip_trailing_slashes(bookmarks_path)
+    parent = resolve_parent_dir(p)
+    try:
+        pst = os.lstat(parent)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(pst.st_mode) or not path_has_no_symlinks(p):
+        return False
+
+    existing = ""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            rfd = os.open(p, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError:
+            return False
+        try:
+            with os.fdopen(rfd, "r", encoding="utf-8", errors="ignore") as f:
+                existing = f.read()
+        except OSError:
+            return False
+        if entry in existing.splitlines():
+            return False
+
+    try:
+        wfd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o644)
+    except OSError:
+        return False
+    try:
+        prefix = "\n" if existing and not existing.endswith("\n") else ""
+        os.write(wfd, f"{prefix}{entry}\n".encode())
+        if os.geteuid() == 0:
+            os.fchown(wfd, uid, gid)
+        os.fchmod(wfd, 0o644)
+    except OSError:
+        return False
+    finally:
+        os.close(wfd)
+    return True
+
+
+def _migrate_legacy_gui_dotfiles() -> None:
+    legacy_root = "/opt/hi0-apps/user/gui-dotfiles"
+    new_root = "/opt/hi0-apps/user/dotfiles"
+    try:
+        lst = os.lstat(legacy_root)
+        nst = os.lstat(new_root)
+    except OSError:
+        return
+    if not (
+        stat.S_ISDIR(lst.st_mode)
+        and stat.S_ISDIR(nst.st_mode)
+        and path_has_no_symlinks(legacy_root)
+        and path_has_no_symlinks(new_root)
+    ):
+        return
+
+    for name in ("gitconfig", "npmrc"):
+        src = os.path.join(legacy_root, name)
+        dst = os.path.join(new_root, name)
+        if not path_has_no_symlinks(src) or not path_has_no_symlinks(dst):
+            continue
+        try:
+            src_st = os.lstat(src)
+        except OSError:
+            continue
+        if not stat.S_ISREG(src_st.st_mode) or src_st.st_size <= 0:
+            continue
+        try:
+            dst_st = os.lstat(dst)
+        except FileNotFoundError:
+            dst_st = None
+        except OSError:
+            continue
+        if dst_st is not None and (stat.S_ISLNK(dst_st.st_mode) or dst_st.st_size > 0):
+            continue
+        try:
+            rfd = os.open(src, os.O_RDONLY | _O_NOFOLLOW)
+            try:
+                with os.fdopen(rfd, "rb") as rf:
+                    data = rf.read()
+            except OSError:
+                continue
+            wfd = os.open(
+                dst,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW,
+                stat.S_IMODE(src_st.st_mode) or 0o600,
+            )
+            try:
+                os.write(wfd, data)
+                os.fchmod(wfd, stat.S_IMODE(src_st.st_mode) or 0o600)
+                if os.geteuid() == 0:
+                    os.fchown(wfd, src_st.st_uid, src_st.st_gid)
+            finally:
+                os.close(wfd)
+        except OSError:
+            pass
+
+    legacy_ssh = os.path.join(legacy_root, "ssh")
+    new_ssh = os.path.join(new_root, "ssh")
+    try:
+        lssh = os.lstat(legacy_ssh)
+        nssh = os.lstat(new_ssh)
+    except OSError:
+        return
+    if (
+        stat.S_ISDIR(lssh.st_mode)
+        and stat.S_ISDIR(nssh.st_mode)
+        and path_has_no_symlinks(legacy_ssh)
+        and path_has_no_symlinks(new_ssh)
+    ):
+        try:
+            if not os.listdir(new_ssh):
+                shutil.copytree(legacy_ssh, new_ssh, symlinks=True, dirs_exist_ok=True)
+                _chown_recursive_nofollow(new_ssh, GUI_UID, GUI_GID)
+        except OSError:
+            pass
+
+
+def setup_wsl_mounts() -> None:
+    """Mount explicitly authorized Windows host directories via drvfs in WSL2 mode."""
+    if os.environ.get("HI0_WSL_MODE") != "1":
+        return
+
+    shm_size = (os.environ.get("HI0_SHM_SIZE") or "").strip()
+    if shm_size and os.path.isdir("/dev/shm"):
+        subprocess.run(
+            ["mount", "-o", f"remount,size={shm_size}", "/dev/shm"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    ws_b64 = os.environ.get("HI0_MOUNT_WORKSPACE_B64") or ""
+    ws_raw = os.environ.get("HI0_MOUNT_WORKSPACE_WIN") or ""
+    if ws_b64 or ws_raw:
+        os.makedirs("/workspace", exist_ok=True)
+        ws_path = ""
+        if ws_b64:
+            try:
+                ws_path = base64.b64decode(ws_b64).decode("utf-8").strip()
+            except (ValueError, UnicodeDecodeError):
+                ws_path = ""
+        if not ws_path:
+            ws_path = ws_raw.strip()
+        if ws_path:
+            subprocess.run(
+                ["umount", "/workspace"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            res = subprocess.run(
+                [
+                    "mount",
+                    "-t",
+                    "drvfs",
+                    ws_path,
+                    "/workspace",
+                    "-o",
+                    "metadata,uid=1000,gid=1000,umask=022",
+                ],
+                check=False,
+            )
+            if res.returncode != 0:
+                fallback = subprocess.run(
+                    [
+                        "mount",
+                        "-t",
+                        "drvfs",
+                        ws_path,
+                        "/workspace",
+                        "-o",
+                        "uid=1000,gid=1000,umask=022",
+                    ],
+                    check=False,
+                )
+                if fallback.returncode != 0:
+                    raise SystemExit(fallback.returncode)
+
+    projects_b64 = os.environ.get("HI0_MOUNT_PROJECTS_B64") or ""
+    if projects_b64:
+        os.makedirs("/projects", exist_ok=True)
+        try:
+            raw = base64.b64decode(projects_b64).decode("utf-8")
+            items = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            items = []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                win_path = str(item.get("winPath") or "").strip()
+                mount_name = str(item.get("mountName") or "").strip()
+                read_only = bool(item.get("readOnly"))
+                if (
+                    not win_path
+                    or not mount_name
+                    or not _MOUNT_NAME_RE.match(mount_name)
+                ):
+                    continue
+                target = os.path.join("/projects", mount_name)
+                os.makedirs(target, exist_ok=True)
+                subprocess.run(
+                    ["umount", target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                suffix = ",ro" if read_only else ""
+                res = subprocess.run(
+                    [
+                        "mount",
+                        "-t",
+                        "drvfs",
+                        win_path,
+                        target,
+                        "-o",
+                        f"metadata,uid=1000,gid=1000,umask=022{suffix}",
+                    ],
+                    check=False,
+                )
+                if res.returncode != 0:
+                    subprocess.run(
+                        [
+                            "mount",
+                            "-t",
+                            "drvfs",
+                            win_path,
+                            target,
+                            "-o",
+                            f"uid=1000,gid=1000,umask=022{suffix}",
+                        ],
+                        check=False,
+                    )
+
+
+def setup_filesystem() -> None:
+    """Create persistent directories, align ownership/modes, migrate dotfiles, and bind symlinks."""
+    safe_mkdir(
+        "/run/hi0-gui",
+        "/host",
+        "/opt/hi0-apps",
+        "/workspace/input",
+        "/workspace/downloads",
+        "/workspace/out",
+    )
+    safe_chown(GUI_UID, GUI_GID, "/run/hi0-gui", "/host")
+    safe_chmod(0o700, "/run/hi0-gui")
+    safe_chmod(0o755, "/host")
+
+    # System/root-owned trees under /opt/hi0-apps: NEVER writable by guiuser
+    for sys_dir in _ROOT_SYS_DIRS:
+        _unlink_if_symlink(sys_dir)
+    safe_mkdir("/opt/hi0-apps/apt-cache/partial", "/opt/hi0-apps/opt")
+    safe_chown(0, 0, *_ROOT_SYS_DIRS)
+    safe_chmod(0o755, *_ROOT_SYS_DIRS)
+
+    # Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
+    _unlink_if_symlink("/opt/hi0-apps/user")
+    safe_mkdir(*_USER_MKDIR_DIRS)
+
+    _migrate_legacy_gui_dotfiles()
+    safe_ensure_user_file(0o600, *_USER_DOTFILES)
+
+    # Non-recursive ownership on skeleton dirs every boot; one-time recursive migration per stamp
+    safe_chown(GUI_UID, GUI_GID, *_USER_SKELETON_CHOWN_DIRS)
+
+    perms_stamp = "/opt/hi0-apps/.hi0-perms-v4"
+    if not os.path.isfile(perms_stamp):
+        for udir in _USER_RECURSIVE_MIGRATION_DIRS:
+            _chown_recursive_nofollow(udir, GUI_UID, GUI_GID)
+        _unlink_if_symlink(perms_stamp)
+        if path_has_no_symlinks(perms_stamp):
+            try:
+                fd = os.open(
+                    perms_stamp,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW,
+                    0o644,
+                )
+                try:
+                    os.write(fd, b"v4\n")
+                    if os.geteuid() == 0:
+                        os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o644)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+    # Re-link persisted static tarball apps from root-owned /opt/hi0-apps/opt/<appId> -> /opt/<appId>
+    opt_root = "/opt/hi0-apps/opt"
+    try:
+        entries = os.listdir(opt_root)
+    except OSError:
+        entries = []
+    for opt_name in entries:
+        if not _OPT_APP_NAME_RE.match(opt_name):
+            continue
+        opt_dir = os.path.join(opt_root, opt_name)
+        try:
+            st = os.lstat(opt_dir)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        dst = os.path.join("/opt", opt_name)
+        try:
+            dst_st = os.lstat(dst)
+        except FileNotFoundError:
+            _replace_symlink(opt_dir, dst)
+        except OSError:
+            continue
+        else:
+            if stat.S_ISLNK(dst_st.st_mode):
+                _replace_symlink(opt_dir, dst)
+
+    safe_chmod(
+        0o700,
+        "/run/hi0-gui",
+        "/opt/hi0-apps/user/agents",
+        "/opt/hi0-apps/user/dotfiles/ssh",
+    )
+    safe_chmod(0o600, *_USER_DOTFILES)
+    safe_chmod(0o755, *_USER_CHMOD_0755_DIRS)
+
+    for src, dst in _PERSIST_DIR_LINKS:
+        link_persist_dir(src, dst)
+    for src, dst in _PERSIST_FILE_LINKS:
+        link_persist_file(src, dst)
+
+    safe_mkdir("/home/guiuser/.local/bin")
+    local_dir = "/home/guiuser/.local"
+    try:
+        lst = os.lstat(local_dir)
+    except OSError:
+        lst = None
+    if (
+        lst is not None
+        and stat.S_ISDIR(lst.st_mode)
+        and path_has_no_symlinks(local_dir)
+    ):
+        if lst.st_uid != GUI_UID or lst.st_gid != GUI_GID:
+            _chown_recursive_nofollow(local_dir, GUI_UID, GUI_GID)
+        else:
+            safe_chown(
+                GUI_UID,
+                GUI_GID,
+                local_dir,
+                "/home/guiuser/.local/bin",
+                "/home/guiuser/.local/share",
+            )
+    safe_chmod(0o755, "/home/guiuser/.local", "/home/guiuser/.local/bin")
+
+    config_dir = "/home/guiuser/.config"
+    try:
+        cst = os.lstat(config_dir)
+    except OSError:
+        cst = None
+    if (
+        cst is not None
+        and stat.S_ISDIR(cst.st_mode)
+        and path_has_no_symlinks(config_dir)
+    ):
+        safe_mkdir("/home/guiuser/.config/gtk-3.0")
+        safe_chown(GUI_UID, GUI_GID, "/home/guiuser/.config/gtk-3.0")
+        ensure_gtk_bookmark("/home/guiuser/.config/gtk-3.0/bookmarks")
+        if cst.st_uid != GUI_UID or cst.st_gid != GUI_GID:
+            _chown_recursive_nofollow(config_dir, GUI_UID, GUI_GID)
+        else:
+            safe_chown(GUI_UID, GUI_GID, config_dir, "/home/guiuser/.config/gtk-3.0")
+
+    # Persistent host-backed user state (browser profiles & desktop configs)
+    _unlink_if_symlink("/var/lib/hi0-state")
+    safe_mkdir(*_STATE_DIRS)
+    safe_chown(GUI_UID, GUI_GID, *_STATE_DIRS)
+    safe_chmod(
+        0o755,
+        "/var/lib/hi0-state",
+        "/var/lib/hi0-state/config",
+        "/var/lib/hi0-state/config/chromium",
+        "/var/lib/hi0-state/config/gtk-3.0",
+        "/var/lib/hi0-state/config/gtk-4.0",
+        "/var/lib/hi0-state/config/foot",
+        "/var/lib/hi0-state/local-share",
+    )
+    safe_chmod(0o700, "/var/lib/hi0-state/browser-profile")
+
+    for src, dst in _STATE_SEED_LINKS:
+        seed_and_link_persist_dir(src, dst)
+
+    if os.path.isdir("/dev/shm"):
+        try:
+            os.chmod("/dev/shm", 0o1777)
+        except OSError:
+            pass
+
+
+def _parse_valid_gid(raw: int | str | None) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip()
+    if not text or not text.isdigit():
+        return None
+    val = int(text)
+    return val if val > 0 else None
+
+
+def ensure_host_groups(
+    gids: Iterable[int | str | None],
+    *,
+    username: str = "guiuser",
+    primary_gid: int = GUI_GID,
+) -> list[int]:
+    """Align supplementary groups for ``username`` skipping primary GID 1000 and duplicates."""
+    seen: set[int] = {primary_gid}
+    candidate_gids: list[int] = []
+    for raw in gids:
+        gid = _parse_valid_gid(raw)
+        if gid is None or gid in seen:
+            continue
+        seen.add(gid)
+        candidate_gids.append(gid)
+
+    if not candidate_gids:
+        return []
+
+    try:
+        current_gids = set(os.getgrouplist(username, primary_gid))
+    except (OSError, PermissionError):
+        current_gids = {primary_gid}
+
+    added: list[int] = []
+    for gid in candidate_gids:
+        if gid in current_gids:
+            continue
+        grp_name = ""
+        try:
+            grp_name = grp.getgrgid(gid).gr_name
+        except KeyError:
+            grp_name = f"hi0host_{gid}"
+            subprocess.run(
+                ["groupadd", "--gid", str(gid), grp_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            try:
+                grp_name = grp.getgrgid(gid).gr_name
+            except KeyError:
+                grp_name = ""
+        if grp_name:
+            res = subprocess.run(
+                ["usermod", "-aG", grp_name, username],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                current_gids.add(gid)
+                added.append(gid)
+    return added
+
+
+def _run_as_guiuser(cmd: list[str]) -> int:
+    if shutil.which("setpriv"):
+        full = [
+            "setpriv",
+            f"--reuid={GUI_UID}",
+            f"--regid={GUI_GID}",
+            "--init-groups",
+            "--",
+            *cmd,
+        ]
+    else:
+        full = ["runuser", "-u", "guiuser", "--", *cmd]
+    res = subprocess.run(
+        full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+    )
+    return res.returncode
+
+
+def _can_rw_dir(path: str) -> bool:
+    return (
+        _run_as_guiuser(
+            [
+                "/bin/sh",
+                "-c",
+                'test -r "$1" && test -w "$1" && test -x "$1"',
+                "--",
+                path,
+            ]
+        )
+        == 0
+    )
+
+
+def _can_rx_dir(path: str) -> bool:
+    return (
+        _run_as_guiuser(["/bin/sh", "-c", 'test -r "$1" && test -x "$1"', "--", path])
+        == 0
+    )
+
+
+def _is_safe_dir(path: str) -> bool:
+    if not path_has_no_symlinks(path):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def align_workspace_groups_and_permissions() -> None:
+    """Align host GIDs for workspace/dxg and verify guiuser access with a single batched check."""
+    candidate_gids: list[int | str | None] = [os.environ.get("HI0_HOST_GID")]
+    ws_dirs = ("/workspace/downloads", "/workspace/out", "/workspace/input")
+    ws_present = [False, False, False]
+    for idx, ws_dir in enumerate(ws_dirs):
+        if _is_safe_dir(ws_dir):
+            ws_present[idx] = True
+            try:
+                candidate_gids.append(os.lstat(ws_dir).st_gid)
+            except OSError:
+                pass
+    try:
+        dxg_st = os.lstat("/dev/dxg")
+        if stat.S_ISCHR(dxg_st.st_mode):
+            candidate_gids.append(dxg_st.st_gid)
+    except OSError:
+        pass
+
+    ensure_host_groups(candidate_gids)
+
+    ws_dl_ok, ws_out_ok, ws_in_ok = ws_present
+    if not (ws_dl_ok or ws_out_ok or ws_in_ok):
+        return
+
+    fast_script = (
+        'if [ "$1" = "1" ]; then test -r /workspace/downloads && test -w /workspace/downloads && test -x /workspace/downloads || exit 1; fi\n'
+        'if [ "$2" = "1" ]; then test -r /workspace/out && test -w /workspace/out && test -x /workspace/out || exit 1; fi\n'
+        'if [ "$3" = "1" ]; then test -r /workspace/input && test -x /workspace/input || exit 1; fi\n'
+    )
+    fast_rc = _run_as_guiuser(
+        [
+            "/bin/sh",
+            "-c",
+            fast_script,
+            "--",
+            "1" if ws_dl_ok else "0",
+            "1" if ws_out_ok else "0",
+            "1" if ws_in_ok else "0",
+        ]
+    )
+    if fast_rc == 0:
+        return
+
+    has_setfacl = bool(shutil.which("setfacl"))
+    for ws_dir, present in (
+        ("/workspace/downloads", ws_dl_ok),
+        ("/workspace/out", ws_out_ok),
+    ):
+        if not present or _can_rw_dir(ws_dir):
+            continue
+        try:
+            mode = stat.S_IMODE(os.lstat(ws_dir).st_mode)
+            os.chmod(ws_dir, mode | 0o070)
+        except OSError:
+            pass
+        if not _can_rw_dir(ws_dir):
+            try:
+                if os.geteuid() == 0:
+                    os.lchown(ws_dir, -1, GUI_GID)
+                os.chmod(ws_dir, 0o775)
+            except OSError:
+                pass
+        if not _can_rw_dir(ws_dir) and has_setfacl:
+            subprocess.run(
+                ["setfacl", "-m", "u:guiuser:rwx", ws_dir],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        if not _can_rw_dir(ws_dir):
+            try:
+                os.chmod(ws_dir, 0o777)
+            except OSError:
+                pass
+
+    if ws_in_ok and not _can_rx_dir("/workspace/input"):
+        try:
+            mode = stat.S_IMODE(os.lstat("/workspace/input").st_mode)
+            os.chmod("/workspace/input", mode | 0o050)
+        except OSError:
+            pass
+        if not _can_rx_dir("/workspace/input"):
+            try:
+                if os.geteuid() == 0:
+                    os.lchown("/workspace/input", -1, GUI_GID)
+                os.chmod("/workspace/input", 0o755)
+            except OSError:
+                pass
+
+
+def ensure_wsl_ldconfig(
+    wsl_lib: str = "/usr/lib/wsl/lib",
+    conf_file: str = "/etc/ld.so.conf.d/hi0-wsl-gpu.conf",
+    cache_file: str = "/etc/ld.so.cache",
+    ldconfig_cmd: list[str] | None = None,
+) -> bool:
+    """Update WSL2 ldconfig cache only when config/lib changed or cache is missing/empty."""
+    if not os.path.isdir(wsl_lib):
+        return False
+    expected_line = f"{wsl_lib}\n"
+    conf_changed = False
+    try:
+        with open(conf_file, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    if wsl_lib not in lines:
+        try:
+            os.makedirs(os.path.dirname(conf_file) or ".", exist_ok=True)
+            with open(conf_file, "w", encoding="utf-8") as f:
+                f.write(expected_line)
+            conf_changed = True
+        except OSError:
+            pass
+
+    needs_run = conf_changed
+    if not needs_run:
+        try:
+            cache_st = os.stat(cache_file)
+            if cache_st.st_size <= 0:
+                needs_run = True
+            else:
+                conf_mtime = os.stat(conf_file).st_mtime_ns
+                lib_mtime = os.stat(wsl_lib).st_mtime_ns
+                if (
+                    conf_mtime > cache_st.st_mtime_ns
+                    or lib_mtime > cache_st.st_mtime_ns
+                ):
+                    needs_run = True
+        except OSError:
+            needs_run = True
+
+    if needs_run:
+        subprocess.run(
+            ldconfig_cmd or ["ldconfig"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return True
+    return False
+
+
+def detect_gpu_and_write_json(
+    mode: str | None = None,
+    *,
+    gpu_dir: str = "/run/hi0-gui",
+    dxg_path: str = "/dev/dxg",
+    wsl_lib_dir: str = "/usr/lib/wsl/lib",
+) -> dict[str, Any]:
+    """Detect WSL2 vGPU/CUDA and atomically persist ``/run/hi0-gui/gpu.json``."""
+    norm_mode = mode if mode is not None else os.environ.get("HI0_GPU") or "auto"
+    norm_mode = norm_mode.strip().lower() or "auto"
+    has_dxg = os.path.exists(dxg_path)
+    wsl_lib = wsl_lib_dir if os.path.isdir(wsl_lib_dir) else None
+    has_d3d12_lib = bool(
+        wsl_lib and os.path.isfile(os.path.join(wsl_lib, "libd3d12.so"))
+    )
+    has_cuda_lib = bool(
+        wsl_lib
+        and (
+            os.path.isfile(os.path.join(wsl_lib, "libcuda.so"))
+            or os.path.isfile(os.path.join(wsl_lib, "libcuda.so.1"))
+        )
+    )
+    has_mesa_dri = bool(
+        glob.glob("/usr/lib/*/dri/libdril_dri.so")
+        or glob.glob("/usr/lib/*/dri/d3d12_dri.so")
+        or glob.glob("/usr/lib/*/libgallium-*.so")
+    )
+    gui_can_access = False
+    if has_dxg:
+        gui_can_access = (
+            _run_as_guiuser(
+                ["/bin/sh", "-c", 'test -r "$1" && test -w "$1"', "--", dxg_path]
+            )
+            == 0
+        )
+
+    adapter = None
+    available = has_dxg and has_d3d12_lib and has_mesa_dri and gui_can_access
+    reason: str | None = None
+    if norm_mode in ("software", "off", "0", "false"):
+        active = False
+        backend = "software"
+        reason = f"disabled by HI0_GPU={norm_mode}"
+    elif available:
+        active = True
+        backend = "d3d12"
+    else:
+        active = False
+        backend = "software"
+        if not has_dxg:
+            reason = "no /dev/dxg device"
+        elif not has_d3d12_lib:
+            reason = "missing /usr/lib/wsl/lib/libd3d12.so"
+        elif not has_mesa_dri:
+            reason = "missing Mesa Gallium DRI driver"
+        elif not gui_can_access:
+            reason = "guiuser lacks read/write access to /dev/dxg"
+
+    payload: dict[str, Any] = {
+        "mode": norm_mode,
+        "available": available,
+        "active": active,
+        "backend": backend,
+        "device": dxg_path if has_dxg else None,
+        "wslLibDir": wsl_lib,
+        "cudaAvailable": bool(has_dxg and has_cuda_lib and gui_can_access),
+        "adapter": adapter,
+        "reason": reason,
+    }
+
+    gpu_json = os.path.join(gpu_dir, "gpu.json")
+    if (
+        os.path.isdir(gpu_dir)
+        and not os.path.islink(gpu_dir)
+        and path_has_no_symlinks(gpu_dir)
+    ):
+        tmp_path = os.path.join(gpu_dir, f".gpu.json.{os.getpid()}.tmp")
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        fd = os.open(
+            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o644
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+            if os.geteuid() == 0:
+                os.lchown(tmp_path, GUI_UID, GUI_GID)
+            os.replace(tmp_path, gpu_json)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    return payload
+
+
+def _read_regular_no_symlink(path: str) -> str:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().strip()
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return ""
+    except OSError:
+        return ""
+
+
+def _ensure_hi0launcher_user() -> None:
+    try:
+        pwd.getpwnam("hi0launcher")
+        return
+    except KeyError:
+        pass
+    subprocess.run(
+        ["groupadd", "--gid", str(LAUNCHER_GID), "hi0launcher"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    subprocess.run(
+        [
+            "useradd",
+            "--uid",
+            str(LAUNCHER_UID),
+            "--gid",
+            str(LAUNCHER_GID),
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+            "hi0launcher",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def stage_launcher_token(
+    *,
+    secret_file: str = "/run/hi0-launcher-secrets/token",
+    stdin_token: str | None = None,
+    dest: str = "/run/hi0-launcher.token",
+    env_token: str | None = None,
+    launcher_dir: str = "/run/hi0-launcher",
+    ensure_user: bool = True,
+) -> bool:
+    """Isolate launcher token under UID 1001 with atomic O_NOFOLLOW 0600 write."""
+    if ensure_user:
+        _ensure_hi0launcher_user()
+    if launcher_dir:
+        safe_mkdir(launcher_dir)
+        safe_chown(GUI_UID, LAUNCHER_GID, launcher_dir)
+        safe_chmod(0o2750, launcher_dir)
+
+    stdin_val = (
+        stdin_token
+        if stdin_token is not None
+        else os.environ.get("_HI0_TOKEN_STDIN_VAL") or ""
+    ).strip()
+    env_val = (
+        env_token
+        if env_token is not None
+        else os.environ.get("HI0_LAUNCHER_TOKEN") or ""
+    ).strip()
+
+    token = (
+        _read_regular_no_symlink(secret_file)
+        or stdin_val
+        or _read_regular_no_symlink(dest)
+        or env_val
+    )
+
+    _unlink_if_symlink(dest)
+    if not token:
+        return False
+
+    tmp = f"{dest}.tmp.{os.getpid()}"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, (token + "\n").encode("utf-8"))
+        os.fchmod(fd, 0o600)
+        if os.geteuid() == 0:
+            os.fchown(fd, LAUNCHER_UID, LAUNCHER_GID)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+    os.replace(tmp, dest)
+    return True
+
+
+def main() -> None:
+    setup_wsl_mounts()
+    setup_filesystem()
+    align_workspace_groups_and_permissions()
+    ensure_wsl_ldconfig()
+    try:
+        detect_gpu_and_write_json()
+    except OSError:
+        pass
+    stage_launcher_token()
+
+
+if __name__ == "__main__":
+    main()

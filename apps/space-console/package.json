@@ -12,18 +12,18 @@
   },
   "dependencies": {
     "@hi0/protocol": "workspace:*",
-    "lucide-react": "1.47.0",
+    "lucide-react": "1.94.0",
     "motion": "13.4.0",
     "overlayscrollbars": "^2.17.1",
     "overlayscrollbars-react": "^0.5.8",
-    "radix-ui": "^1.7.0",
+    "radix-ui": "^1.9.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "simple-icons": "^16.39.0",
+    "simple-icons": "^16.41.0",
     "wland": "0.1.0-261208-e72f4c9"
   },
   "devDependencies": {
-    "@types/react": "^19.2.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.4",
     "typescript": "^5.9.3",

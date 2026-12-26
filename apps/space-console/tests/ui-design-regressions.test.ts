@@ -107,11 +107,17 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
     'cursor',
     'claude-code',
     'gemini-cli',
+    'windsurf',
+    'vscode',
+    'opencode',
   ]);
   assert.equal(BUILTIN_AGENT_META.cursor.name, 'Cursor');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].name, 'Gemini CLI');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].openTipKey, 'onboarding.agents.openTip.terminal');
   assert.equal(BUILTIN_AGENT_META['gemini-cli'].connectHintKey, 'onboarding.agents.connectHint.terminal');
+  assert.equal(BUILTIN_AGENT_META.windsurf.name, 'Windsurf');
+  assert.equal(BUILTIN_AGENT_META.vscode.name, 'VS Code');
+  assert.equal(BUILTIN_AGENT_META.opencode.name, 'OpenCode');
 
   const makeClient = (
     id: string,
@@ -132,6 +138,8 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   const rawSample = [
     makeClient('windsurf', true, false),
+    makeClient('vscode', true, false),
+    makeClient('opencode', true, false),
     makeClient('kiro', true, false),
     makeClient('gemini-cli', true, false),
     makeClient('claude-code', true, false),
@@ -145,7 +153,16 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   const ordered = selectOnboardingClients(sample);
   assert.deepEqual(
     ordered.map((c) => c.id),
-    ['antigravity', 'codex', 'claude-desktop', 'claude-code', 'gemini-cli'],
+    [
+      'antigravity',
+      'codex',
+      'claude-desktop',
+      'claude-code',
+      'gemini-cli',
+      'windsurf',
+      'vscode',
+      'opencode',
+    ],
   );
 
   // When only Gemini CLI is detected, onboarding exposes it in the connection checklist
@@ -159,7 +176,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
 
   // Non-Tier-1 clients are filtered out cleanly
   assert.deepEqual(
-    selectOnboardingClients(filterTier1Clients([makeClient('windsurf', true, false), makeClient('kiro', true, false)])),
+    selectOnboardingClients(filterTier1Clients([makeClient('kiro', true, false), makeClient('goose', true, false)])),
     [],
   );
 
@@ -1491,6 +1508,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     assert.ok(m, `tokens.css must define ${name}`);
     return Number(m[1]);
   };
+  const zVoiceAmbient = readTokenNum('--z-voice-ambient');
   const zIsland = readTokenNum('--z-island');
   const zIslandOpen = readTokenNum('--z-island-open');
   const zFsExit = readTokenNum('--z-fullscreen-exit');
@@ -1499,6 +1517,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zQuickLook = readTokenNum('--z-overlay-quicklook');
   const zSettings = readTokenNum('--z-overlay-settings');
   const zLauncher = readTokenNum('--z-overlay-launcher');
+  const zSubtitlesScrim = readTokenNum('--z-overlay-subtitles-scrim');
+  const zSubtitles = readTokenNum('--z-overlay-subtitles');
   const zHandoff = readTokenNum('--z-overlay-handoff');
   const zVoicePill = readTokenNum('--z-overlay-voice-pill');
   const zDialog = readTokenNum('--z-dialog');
@@ -1508,9 +1528,12 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const zPopoverPortal = readTokenNum('--z-overlay-popover-portal');
   const zWinCaptionControls = readTokenNum('--z-win-caption-controls');
 
+  assert.equal(zVoiceAmbient, 4255);
   assert.equal(zIsland, 4340);
   assert.equal(zIslandOpen, 4380);
   assert.equal(zFsExit, 4270);
+  assert.equal(zSubtitlesScrim, 4540);
+  assert.equal(zSubtitles, 4550);
   assert.equal(zVoicePill, 4560);
   assert.equal(zDialog, 5000);
   assert.equal(zToast, 5500);
@@ -1520,14 +1543,17 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.equal(zHandoff, 6150);
   assert.equal(zWinCaptionControls, 6200);
   assert.ok(
-    zFsExit < zActivity &&
+    zVoiceAmbient < zFsExit &&
+      zFsExit < zActivity &&
       zActivity < zMoodboard &&
       zMoodboard < zQuickLook &&
       zQuickLook < zIsland &&
       zIsland < zIslandOpen &&
       zIslandOpen < zSettings &&
       zSettings < zLauncher &&
-      zLauncher < zVoicePill &&
+      zLauncher < zSubtitlesScrim &&
+      zSubtitlesScrim < zSubtitles &&
+      zSubtitles < zVoicePill &&
       zVoicePill < zDialog &&
       zDialog < zToast &&
       zToast < zOnboarding &&
@@ -1535,7 +1561,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
       zErrorRecovery < zPopoverPortal &&
       zPopoverPortal < zHandoff &&
       zHandoff < zWinCaptionControls,
-    'z-index token scale must strictly order fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
+    'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
   // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
@@ -1621,12 +1647,24 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     settingsCss,
     /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
   );
-  const managedStageCss = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+  const liveVoiceOverlaysCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
     'utf8',
   );
   assert.match(
-    managedStageCss,
+    liveVoiceOverlaysCss,
+    /\.hi0-voice-ambient\s*\{[^}]*z-index:\s*var\(--z-voice-ambient,\s*4255\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(
+    liveVoiceOverlaysCss,
+    /\.hi0-live-subtitles__scrim\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles-scrim,\s*4540\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(
+    liveVoiceOverlaysCss,
+    /\.hi0-live-subtitles\s*\{[^}]*z-index:\s*var\(--z-overlay-subtitles,\s*4550\);[^}]*pointer-events:\s*none;/s,
+  );
+  assert.match(
+    liveVoiceOverlaysCss,
     /\.hi0-voice-overlay-pill\s*\{[^}]*z-index:\s*var\(--z-overlay-voice-pill,\s*4560\);/s,
   );
   const handoffCss = readFileSync(resolve(consoleRoot, 'src/security/handoff.css'), 'utf8');
@@ -2098,6 +2136,11 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
 });
 
 test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and AgentActivityDrawer Manage firewall shortcut', async () => {
+  const { loadI18nNamespace } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SettingsModal } = await import('../src/settings/SettingsModal');
   const { AgentActivityDrawer } = await import('../src/agent-island');
 
@@ -2581,6 +2624,11 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
 });
 
 test('SettingsModal exposes Personalization & Integrations drill-in rows (Appearance, Voice & Orb, Connectors, About) and shares SETTINGS_ROUTES with App.tsx', async () => {
+  const { loadI18nNamespace } = await import('../src/i18n');
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const { SETTINGS_ROUTES, isSettingsRouteId } = await import('@hi0/protocol');
   const { SettingsModal, resolveVisibleRoute } = await import('../src/settings/SettingsModal');
   const { CLIENT_LIVE_VOICE_IDS } = await import('../src/managed-agent/live-subtitle-style');
@@ -2751,4 +2799,68 @@ test('Act 1 abyss stage scopes dark surface tokens and orb Fresnel lighting with
   assert.match(darkScopeBlock[1], /--hi0-accent-on:\s*#FFFFFF;/);
   assert.ok(tokensCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'generated-tokens.css must scope dark .arc-ui tokens');
   assert.ok(arcFoundationCss.includes('[data-hi0-theme="dark"] .arc-ui'), 'arc/foundation.css must scope dark .arc-ui rules');
+});
+
+test('Live Voice overlay pill reserves bottom clearance for Quick Look and Activity overlays', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
+  const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
+
+  // 1. App wires onLiveVoiceActiveChange to SpiritOrbDock and syncs data-hi0-voice-pill only when orb is hidden
+  assert.match(
+    appSrc,
+    /<SpiritOrbDock[\s\S]*?visible=\{spiritOrbDockVisible\}[\s\S]*?onLiveVoiceActiveChange=\{setLiveVoiceActive\}/,
+    'App.tsx must pass onLiveVoiceActiveChange={setLiveVoiceActive} to SpiritOrbDock',
+  );
+  assert.match(
+    appSrc,
+    /const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;/,
+    'App.tsx must activate voice pill clearance only when Live Voice is active and SpiritOrbDock is hidden',
+  );
+  assert.ok(
+    appSrc.includes("document.documentElement.dataset.hi0VoicePill = 'active'"),
+    'App.tsx must set data-hi0-voice-pill="active" on documentElement when voicePillActive is true',
+  );
+  assert.ok(
+    appSrc.includes('delete document.documentElement.dataset.hi0VoicePill'),
+    'App.tsx must clear data-hi0-voice-pill when inactive or on unmount',
+  );
+
+  // 2. SpiritOrbDock clears liveVoiceActive on unmount (e.g., SurfaceErrorBoundary reset)
+  assert.match(
+    dockSrc,
+    /useEffect\(\s*\(\) => \(\) => \{\s*onLiveVoiceActiveChangeRef\.current\?\.\(false\);\s*\},\s*\[\],\s*\);/,
+    'SpiritOrbDock must notify onLiveVoiceActiveChange(false) on unmount',
+  );
+
+  // 3. tokens.css defines --hi0-voice-pill-clearance default 0px and active 48px
+  assert.match(
+    tokensCss,
+    /:root\s*\{[\s\S]*?--hi0-voice-pill-clearance:\s*0px;/,
+    'tokens.css must default --hi0-voice-pill-clearance to 0px on :root',
+  );
+  assert.match(
+    tokensCss,
+    /:root\[data-hi0-voice-pill='active'\]\s*\{\s*--hi0-voice-pill-clearance:\s*48px;\s*\}/,
+    "tokens.css must set --hi0-voice-pill-clearance: 48px on :root[data-hi0-voice-pill='active']",
+  );
+
+  // 4. Quick Look and Activity CSS reserve bottom clearance via --hi0-voice-pill-clearance
+  assert.match(
+    quickLookCss,
+    /\.hi0-ql-backdrop\s*\{[\s\S]*?padding:\s*28px 68px calc\(82px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
+    '.hi0-ql-backdrop must add --hi0-voice-pill-clearance to bottom padding',
+  );
+  assert.match(
+    quickLookCss,
+    /\.hi0-ql-toolbar\s*\{[\s\S]*?bottom:\s*calc\(22px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
+    '.hi0-ql-toolbar must add --hi0-voice-pill-clearance to bottom offset',
+  );
+  assert.match(
+    activityCss,
+    /\.hi0-act-fullscreen__body\s*\{[\s\S]*?padding:\s*0 12px calc\(12px \+ var\(--hi0-voice-pill-clearance, 0px\)\) 4px;/,
+    '.hi0-act-fullscreen__body must add --hi0-voice-pill-clearance to bottom padding',
+  );
 });

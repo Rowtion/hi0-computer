@@ -450,3 +450,35 @@ export function createRafCoalescer<T>(
 
   return { schedule, flush, cancel };
 }
+
+/**
+ * Return the previous viewport reference when dimensions are unchanged so React
+ * bails out of redundant state updates and downstream layout effects.
+ */
+export function resolveNextViewportSize(prev: ViewportSize, next: ViewportSize): ViewportSize {
+  return prev.width === next.width && prev.height === next.height ? prev : next;
+}
+
+interface StageBoundsTarget {
+  engine: {
+    setBounds(width: number, height: number, decoratedWidth: number, decoratedHeight: number): void;
+  };
+}
+
+/**
+ * Track the last applied (workW, decoratedWorkH) bounds per Wland instance in a WeakMap
+ * so redundant resize ticks skip duplicate synchronous engine.setBounds calls while
+ * reconnections with a fresh instance always apply initial bounds.
+ */
+export function createStageBoundsGuard<T extends StageBoundsTarget = StageBoundsTarget>() {
+  const lastAppliedBounds = new WeakMap<T, string>();
+  return (target: T, workW: number, decoratedWorkH: number): boolean => {
+    const boundsKey = `${workW}x${decoratedWorkH}`;
+    if (lastAppliedBounds.get(target) === boundsKey) {
+      return false;
+    }
+    target.engine.setBounds(workW, decoratedWorkH, workW, decoratedWorkH);
+    lastAppliedBounds.set(target, boundsKey);
+    return true;
+  };
+}

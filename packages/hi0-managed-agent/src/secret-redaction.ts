@@ -181,17 +181,29 @@ function buildSecretPatterns(
     },
     {
       pattern: new RegExp(
-        `(\\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret)\\s*[=:]\\s*['"]?)(?!${prefixSkip})([^\\s'"\`&;\\r\\n]{6,})`,
+        `(\\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|session[_-]?token|viewer[_-]?token|control[_-]?token)(?:["']?)\\s*[=:]\\s*['"]?)(?!${prefixSkip})([^\\s'"\`&,;}\\r\\n]{6,})`,
         'gi',
       ),
       replace: `$1${safePlaceholder}`,
     },
     {
       pattern: new RegExp(
-        `(\\b[A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY)[A-Z0-9_]*\\s*[:=]\\s*['"]?)(?!${prefixSkip})([^\\s'"\`&,;\\r\\n]{6,})`,
+        `(\\b[A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?KEY|SECRET(?:_?KEY)?|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY)[A-Z0-9_]*(?:["']?)\\s*[:=]\\s*['"]?)(?!${prefixSkip})([^\\s'"\`&,;}\\r\\n]{6,})`,
         'gi',
       ),
       replace: `$1${safePlaceholder}`,
+    },
+    // 14. Hub session cookies (hi0_session=...) and standalone Google OAuth tokens (ya29.*, 1//*)
+    {
+      pattern: new RegExp(
+        `(\\bhi0_session=)(?!${prefixSkip})([^\\s;,"']{8,})`,
+        'gi',
+      ),
+      replace: `$1${safePlaceholder}`,
+    },
+    {
+      pattern: /\b(?:ya29\.[A-Za-z0-9._-]{16,}|1\/\/[A-Za-z0-9._-]{24,})/g,
+      replace: safePlaceholder,
     },
   ];
 }
@@ -228,6 +240,18 @@ export function redactSecretText(text: string, options?: RedactSecretTextOptions
     out = out.replace(pattern, replace);
   }
   return out;
+}
+
+/**
+ * Redacts common secret shapes (PEM keys, env assignments, CLI flags, URL credentials,
+ * Bearer headers, and well-known API/JWT/cloud/chat token formats) before text enters
+ * live context snapshots, previews, or untrusted tool outputs.
+ */
+export function redactSecrets(text: string): string {
+  return redactSecretText(text, {
+    placeholder: '[REDACTED]',
+    privateKeyPlaceholder: '[REDACTED]',
+  });
 }
 
 /**

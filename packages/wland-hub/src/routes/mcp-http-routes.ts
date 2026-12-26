@@ -546,7 +546,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           : {};
 
       const sessionHeader = req.headers['mcp-session-id'];
-      let sessionId = typeof sessionHeader === 'string' ? sessionHeader.trim() : '';
+      const sessionId = typeof sessionHeader === 'string' ? sessionHeader.trim() : '';
       const logicalSessionId =
         (url.searchParams.get('sessionId') ?? '').trim() ||
         (typeof req.headers['x-hi0-session-id'] === 'string'
@@ -598,7 +598,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             ? deps.osUsers.claimAutoName?.(auth.user.id, selfReportedName)
             : null) ?? auth.user;
         deps.osUsers.touch(resolvedUser.id, false);
-        sessionId = sessionId || randomUUID();
+        const initializedSessionId = randomUUID();
         const clientName =
           (typeof info?.name === 'string' && info.name.trim()) ||
           explicitClient ||
@@ -614,7 +614,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
             deps.mcpApp?.revokeSession(oldestKey);
           }
         }
-        httpMcpSessions.set(sessionId, {
+        httpMcpSessions.set(initializedSessionId, {
           clientName,
           userId: resolvedUser.id,
           ...(logicalSessionId ? { logicalSessionId } : {}),
@@ -660,7 +660,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': Buffer.byteLength(payload),
-          'Mcp-Session-Id': sessionId,
+          'Mcp-Session-Id': initializedSessionId,
         });
         res.end(payload);
         return true;
@@ -708,19 +708,23 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
           : null) ?? auth.user;
       deps.osUsers.touch(authenticatedUser.id, false);
 
+      const isAdmin = Boolean(auth.trustedInternalAdmin || authenticatedUser.role === 'admin');
+      if (sessionMeta && sessionMeta.userId !== authenticatedUser.id && !isAdmin) {
+        deps.sendJson(res, 403, {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message:
+              method === 'notifications/cancelled'
+                ? 'Cannot cancel requests belonging to another user session.'
+                : 'Mcp-Session-Id belongs to another user session.',
+          },
+        });
+        return true;
+      }
+
       if (method === 'notifications/cancelled') {
-        const isAdmin = Boolean(auth.trustedInternalAdmin || authenticatedUser.role === 'admin');
-        if (sessionMeta && sessionMeta.userId !== authenticatedUser.id && !isAdmin) {
-          deps.sendJson(res, 403, {
-            jsonrpc: '2.0',
-            id,
-            error: {
-              code: -32001,
-              message: 'Cannot cancel requests belonging to another user session.',
-            },
-          });
-          return true;
-        }
         const reqId = params.requestId;
         if (reqId !== undefined && reqId !== null) {
           const targetUserId =

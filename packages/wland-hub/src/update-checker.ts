@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
 
 const require = createRequire(import.meta.url);
@@ -12,6 +13,53 @@ export const DEFAULT_RELEASES_API_URL =
   'https://api.github.com/repos/Rowtion/hi0-computer/releases?per_page=8';
 export const DEFAULT_RELEASES_PAGE_URL =
   'https://github.com/Rowtion/hi0-computer/releases/latest';
+
+/**
+ * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Supports multiple keys so clients can verify manifests across signing key rotations.
+ * Populate with the production public key matching `secrets.HI0_UPDATE_PUBLIC_KEY`.
+ * When populated (or when `HI0_UPDATE_PUBLIC_KEY` / `publicKey` is configured),
+ * update checks and `forAutoApply` downloads strictly fail closed on missing or invalid signatures.
+ */
+export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+
+function normalizePublicKeyList(
+  input: string | readonly string[] | null | undefined,
+): string[] {
+  if (!input) return [];
+  const rawList = typeof input === 'string' ? [input] : input;
+  const out: string[] = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
+    let matchedPem = false;
+    let m: RegExpExecArray | null;
+    while ((m = pemRe.exec(trimmed)) !== null) {
+      matchedPem = true;
+      out.push(m[0].trim());
+    }
+    const remainder = matchedPem ? trimmed.replace(pemRe, '') : trimmed;
+    for (const part of remainder.split(',')) {
+      const key = part.trim();
+      if (key) out.push(key);
+    }
+  }
+  return out;
+}
+
+export function hasConfiguredUpdatePublicKeys(
+  explicitKeys?: string | readonly string[] | null,
+): boolean {
+  if (explicitKeys !== undefined) {
+    return normalizePublicKeyList(explicitKeys).length > 0;
+  }
+  return (
+    normalizePublicKeyList(process.env.HI0_UPDATE_PUBLIC_KEY).length > 0 ||
+    normalizePublicKeyList(DEFAULT_UPDATE_PUBLIC_KEYS).length > 0
+  );
+}
 
 const ALLOWED_EXTERNAL_EXACT_HOSTS = new Set([
   'auth.openai.com',
@@ -151,6 +199,7 @@ interface GithubReleaseItem {
 }
 
 const CACHE_TTL_MS = 30 * 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 6000;
 let cachedResult: UpdateCheckResult | null = null;
 
 export function clearUpdateCheckCache() {
@@ -161,6 +210,7 @@ export function selectReleaseDownloadAsset(
   assets: readonly GithubReleaseAsset[] | undefined,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
+  linuxPackageFormat?: 'appimage' | 'tarball',
 ): GithubReleaseAsset | undefined {
   if (!Array.isArray(assets) || assets.length === 0) return undefined;
   const valid = assets.filter(
@@ -185,7 +235,37 @@ export function selectReleaseDownloadAsset(
       valid.find((a) => /\.dmg$/i.test(a.name))
     );
   }
-  return valid.find((a) => /\.(appimage|deb|tar\.gz)$/i.test(a.name));
+  const isArm64 = arch === 'arm64';
+  const archRe = isArm64 ? /(arm64|aarch64)/i : /(x64|amd64|x86_64)/i;
+  if (linuxPackageFormat === 'appimage') {
+    return (
+      valid.find((a) => archRe.test(a.name) && /\.appimage$/i.test(a.name)) ??
+      valid.find((a) => /\.appimage$/i.test(a.name) && !(!isArm64 && /(arm64|aarch64)/i.test(a.name)))
+    );
+  }
+  if (linuxPackageFormat === 'tarball') {
+    return (
+      valid.find((a) => archRe.test(a.name) && /\.(tar\.gz|tgz|tar)$/i.test(a.name)) ??
+      valid.find((a) => /\.(tar\.gz|tgz|tar)$/i.test(a.name) && !(!isArm64 && /(arm64|aarch64)/i.test(a.name)))
+    );
+  }
+  return (
+    valid.find((a) => archRe.test(a.name) && /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => archRe.test(a.name) && /\.(tar\.gz|tgz|tar)$/i.test(a.name)) ??
+    valid.find((a) => /\.appimage$/i.test(a.name)) ??
+    valid.find((a) => /\.(tar\.gz|tgz|tar)$/i.test(a.name))
+  );
+}
+
+function isUrlMatchingLinuxFormat(urlStr: string, format: 'appimage' | 'tarball'): boolean {
+  let pathname = urlStr.toLowerCase();
+  try {
+    pathname = new URL(urlStr).pathname.toLowerCase();
+  } catch {
+    // Use raw string fallback
+  }
+  if (format === 'appimage') return pathname.endsWith('.appimage');
+  return pathname.endsWith('.tar.gz') || pathname.endsWith('.tgz') || pathname.endsWith('.tar');
 }
 
 function parseManifestUpdateResult(
@@ -194,6 +274,7 @@ function parseManifestUpdateResult(
   now: number,
   platform: NodeJS.Platform,
   arch: string,
+  linuxPackageFormat?: 'appimage' | 'tarball',
 ): UpdateCheckResult | null {
   if (!manifest || typeof manifest.version !== 'string' || !parseSemver(manifest.version)) {
     return null;
@@ -205,13 +286,25 @@ function parseManifestUpdateResult(
       ? manifest.releaseUrl.trim()
       : DEFAULT_RELEASES_PAGE_URL;
   const platformKey = `${platform}-${arch}`;
+  const formatSpecificArtifact =
+    platform === 'linux' && linuxPackageFormat
+      ? (manifest.platforms?.[`${platformKey}-${linuxPackageFormat}`] ??
+        (linuxPackageFormat === 'tarball'
+          ? manifest.platforms?.[`${platformKey}-tar`]
+          : undefined))
+      : undefined;
   const artifact =
+    formatSpecificArtifact ??
     manifest.platforms?.[platformKey] ??
     (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined);
   const downloadUrl =
     typeof artifact?.url === 'string' && artifact.url.startsWith('https://')
       ? artifact.url.trim()
       : releaseUrl;
+  const isMismatchedLinuxFormat =
+    platform === 'linux' &&
+    Boolean(linuxPackageFormat) &&
+    (downloadUrl === releaseUrl || !isUrlMatchingLinuxFormat(downloadUrl, linuxPackageFormat!));
   const sha256 =
     typeof artifact?.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(artifact.sha256.trim())
       ? artifact.sha256.trim().toLowerCase()
@@ -231,7 +324,7 @@ function parseManifestUpdateResult(
     currentVersion,
     latestVersion,
     updateAvailable,
-    ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
+    ...(isUnsignedWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
     prerelease: Boolean(manifest.prerelease),
     releaseName:
       typeof manifest.releaseName === 'string' && manifest.releaseName.trim()
@@ -255,45 +348,58 @@ export async function checkForHi0Update(options: {
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
   arch?: string;
-  /** Optional Ed25519 public key (base64 raw/SPKI or PEM). Defaults to HI0_UPDATE_PUBLIC_KEY env when set. */
-  publicKey?: string | null;
+  /** Target Linux installation format (`appimage` or `tarball`) when resolving in-app update assets. */
+  linuxPackageFormat?: 'appimage' | 'tarball';
   /**
-   * Reject unsigned manifests when a publicKey is configured.
+   * Optional Ed25519 public key or list of pinned keys (base64 raw/SPKI or PEM).
+   * Falls back to `HI0_UPDATE_PUBLIC_KEY` env override when set, otherwise `DEFAULT_UPDATE_PUBLIC_KEYS`.
+   */
+  publicKey?: string | readonly string[] | null;
+  /**
+   * Reject unsigned manifests when a publicKey is configured (always `true` when `forAutoApply` is `true`).
    * Defaults to `true` whenever a public key is configured (fail-closed against signature-stripping downgrades).
    */
   requireSignature?: boolean;
   /**
    * Allow fallback to the unsigned GitHub Releases API when the signed manifest is unavailable.
-   * Defaults to `false` when `requireSignature` is true (or `forAutoApply` is true).
+   * Always `false` when `forAutoApply` is `true`; otherwise defaults to `!requireSignature`.
    */
   allowUnsignedFallback?: boolean;
-  /** When true (auto-download/auto-apply), disallows unsigned GitHub API fallback. */
+  /** When true (auto-download/auto-apply), requires a valid Ed25519 signature and disallows unsigned fallback. */
   forAutoApply?: boolean;
+  /** Per-request timeout in milliseconds for each outbound fetch (defaults to 6000 ms). */
+  requestTimeoutMs?: number;
 } = {}): Promise<UpdateCheckResult> {
   const currentVersion = (options.currentVersion ?? CURRENT_HI0_VERSION).trim().replace(/^v/i, '');
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  const configuredPublicKey =
+  const configuredPublicKeys: string[] =
     options.publicKey !== undefined
-      ? (options.publicKey?.trim() || null)
-      : (process.env.HI0_UPDATE_PUBLIC_KEY?.trim() || null);
+      ? normalizePublicKeyList(options.publicKey)
+      : (() => {
+          const envKeys = normalizePublicKeyList(process.env.HI0_UPDATE_PUBLIC_KEY);
+          return envKeys.length > 0 ? envKeys : normalizePublicKeyList(DEFAULT_UPDATE_PUBLIC_KEYS);
+        })();
+  const forAutoApply = Boolean(options.forAutoApply);
   const requireSignature =
     options.requireSignature !== undefined
       ? Boolean(options.requireSignature)
-      : Boolean(configuredPublicKey);
-  const allowUnsignedFallback =
-    options.allowUnsignedFallback !== undefined
+      : configuredPublicKeys.length > 0;
+  const allowUnsignedFallback = forAutoApply
+    ? false
+    : options.allowUnsignedFallback !== undefined
       ? Boolean(options.allowUnsignedFallback)
-      : !requireSignature && !options.forAutoApply;
+      : !requireSignature;
   const now = Date.now();
   if (
     !options.force &&
     !options.manifestUrl &&
     !options.apiUrl &&
     !options.fetchImpl &&
-    !options.publicKey &&
+    !options.linuxPackageFormat &&
+    options.publicKey === undefined &&
     !options.requireSignature &&
-    !options.forAutoApply &&
+    !forAutoApply &&
     options.allowUnsignedFallback === undefined &&
     cachedResult &&
     cachedResult.ok &&
@@ -303,107 +409,204 @@ export async function checkForHi0Update(options: {
     return cachedResult;
   }
 
-  const fetchFn = options.fetchImpl ?? fetch;
-  const manifestUrl = options.manifestUrl ?? (options.apiUrl ? null : DEFAULT_UPDATE_MANIFEST_URL);
+  const fetchFn = options.fetchImpl ?? proxyFetch;
+  const configuredMirrorManifestUrl = (() => {
+    const rawMirror = process.env.HI0_UPDATE_MIRROR_URL?.trim();
+    if (!rawMirror) return null;
+    try {
+      const parsed = new URL(rawMirror);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      parsed.pathname = `${basePath}/releases/latest.json`;
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  })();
+  const manifestUrls: string[] = options.manifestUrl
+    ? [options.manifestUrl]
+    : options.apiUrl
+      ? []
+      : configuredMirrorManifestUrl && configuredMirrorManifestUrl !== DEFAULT_UPDATE_MANIFEST_URL
+        ? [configuredMirrorManifestUrl, DEFAULT_UPDATE_MANIFEST_URL]
+        : [DEFAULT_UPDATE_MANIFEST_URL];
   const apiUrl = options.apiUrl ?? DEFAULT_RELEASES_API_URL;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
+  const requestTimeoutMs =
+    typeof options.requestTimeoutMs === 'number' &&
+    Number.isFinite(options.requestTimeoutMs) &&
+    options.requestTimeoutMs > 0
+      ? options.requestTimeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  const withRequestTimeout = async <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+    try {
+      return await run(controller.signal);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
 
   try {
     let raw: unknown = null;
     let lastHttpStatus: number | null = null;
+    let lastManifestAborted = false;
 
-    if (manifestUrl) {
+    for (const manifestUrl of manifestUrls) {
       try {
-        const mRes = await fetchFn(manifestUrl, {
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': `Hi0-Computer/${currentVersion}`,
-          },
-          signal: controller.signal,
-        });
-        if (mRes.ok) {
+        const manifestAttempt = await withRequestTimeout(async (signal) => {
+          const mRes = await fetchFn(manifestUrl, {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': `Hi0-Computer/${currentVersion}`,
+            },
+            signal,
+          });
+          if (!mRes.ok) {
+            return { ok: false as const, status: mRes.status };
+          }
           const mJson = (await mRes.json()) as unknown;
-          if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
-            const manifestObj = mJson as Hi0ReleaseManifest;
-            let signatureVerified = false;
-            if (configuredPublicKey) {
-              const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
-              if (hasSig || requireSignature) {
+          return { ok: true as const, json: mJson };
+        });
+
+        if (!manifestAttempt.ok) {
+          lastHttpStatus = manifestAttempt.status;
+          lastManifestAborted = false;
+          continue;
+        }
+
+        lastManifestAborted = false;
+        const mJson = manifestAttempt.json;
+        if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
+          const manifestObj = mJson as Hi0ReleaseManifest;
+          let signatureVerified = false;
+          const hasSig = typeof manifestObj.signature === 'string' && manifestObj.signature.trim().length > 0;
+          if (configuredPublicKeys.length > 0) {
+            if (hasSig || requireSignature) {
+              let lastReason = 'verification failed';
+              for (const key of configuredPublicKeys) {
                 const verification = verifyReleaseManifestSignature(
                   manifestObj as unknown as Record<string, unknown>,
-                  configuredPublicKey,
+                  key,
                 );
-                if (!verification.valid) {
-                  return {
-                    ok: false,
-                    currentVersion,
-                    latestVersion: null,
-                    updateAvailable: false,
-                    prerelease: false,
-                    releaseName: null,
-                    releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                    downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                    sha256: null,
-                    sizeBytes: null,
-                    signatureVerified: false,
-                    publishedAt: null,
-                    notes: null,
-                    checkedAt: now,
-                    error: `Release manifest signature rejected: ${verification.reason || 'verification failed'}`,
-                  };
+                if (verification.valid) {
+                  signatureVerified = true;
+                  break;
                 }
-                signatureVerified = true;
+                if (verification.reason) {
+                  lastReason = verification.reason;
+                }
+              }
+              if (!signatureVerified) {
+                return {
+                  ok: false,
+                  currentVersion,
+                  latestVersion: null,
+                  updateAvailable: false,
+                  prerelease: false,
+                  releaseName: null,
+                  releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+                  downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+                  sha256: null,
+                  sizeBytes: null,
+                  signatureVerified: false,
+                  publishedAt: null,
+                  notes: null,
+                  checkedAt: now,
+                  error: `Release manifest signature rejected: ${lastReason}`,
+                };
               }
             }
-            const parsed = parseManifestUpdateResult(
-              manifestObj,
+          } else if (requireSignature) {
+            return {
+              ok: false,
               currentVersion,
-              now,
-              platform,
-              arch,
-            );
-            if (parsed) {
-              parsed.signatureVerified = signatureVerified;
-              parsed.source = 'manifest';
-              if (
-                !options.manifestUrl &&
-                !options.apiUrl &&
-                !options.fetchImpl &&
-                !options.publicKey &&
-                !options.forAutoApply
-              ) {
-                cachedResult = parsed;
-              }
-              return parsed;
-            }
-          } else if (Array.isArray(mJson)) {
-            if (!allowUnsignedFallback) {
-              return {
-                ok: false,
-                currentVersion,
-                latestVersion: null,
-                updateAvailable: false,
-                prerelease: false,
-                releaseName: null,
-                releaseUrl: DEFAULT_RELEASES_PAGE_URL,
-                downloadUrl: DEFAULT_RELEASES_PAGE_URL,
-                sha256: null,
-                sizeBytes: null,
-                signatureVerified: false,
-                publishedAt: null,
-                notes: null,
-                checkedAt: now,
-                error: 'Signed release manifest required; unsigned GitHub API payload rejected',
-              };
-            }
-            raw = mJson;
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
+            };
           }
-        } else {
-          lastHttpStatus = mRes.status;
+          if (forAutoApply && configuredPublicKeys.length > 0 && !signatureVerified) {
+            return {
+              ok: false,
+              currentVersion,
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Release manifest signature verification required for automatic update',
+            };
+          }
+          const parsed = parseManifestUpdateResult(
+            manifestObj,
+            currentVersion,
+            now,
+            platform,
+            arch,
+            options.linuxPackageFormat,
+          );
+          if (parsed) {
+            parsed.signatureVerified = signatureVerified;
+            parsed.source = 'manifest';
+            if (
+              !options.manifestUrl &&
+              !options.apiUrl &&
+              !options.fetchImpl &&
+              !options.linuxPackageFormat &&
+              options.publicKey === undefined &&
+              !forAutoApply
+            ) {
+              cachedResult = parsed;
+            }
+            return parsed;
+          }
+        } else if (Array.isArray(mJson)) {
+          if (!allowUnsignedFallback) {
+            return {
+              ok: false,
+              currentVersion,
+              latestVersion: null,
+              updateAvailable: false,
+              prerelease: false,
+              releaseName: null,
+              releaseUrl: DEFAULT_RELEASES_PAGE_URL,
+              downloadUrl: DEFAULT_RELEASES_PAGE_URL,
+              sha256: null,
+              sizeBytes: null,
+              signatureVerified: false,
+              publishedAt: null,
+              notes: null,
+              checkedAt: now,
+              error: 'Signed release manifest required; unsigned GitHub API payload rejected',
+            };
+          }
+          raw = mJson;
+          break;
         }
-      } catch {
-        // Fall through to GitHub Releases API fallback (when allowed)
+      } catch (err) {
+        lastManifestAborted = (err as Error)?.name === 'AbortError';
+        // Move to next manifest candidate or GitHub Releases API fallback (when allowed)
       }
     }
 
@@ -424,17 +627,26 @@ export async function checkForHi0Update(options: {
           publishedAt: null,
           notes: null,
           checkedAt: now,
-          error: `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
+          error: lastManifestAborted
+            ? 'Timeout'
+            : `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
         };
       }
-      const res = await fetchFn(apiUrl, {
-        headers: {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': `Hi0-Computer/${currentVersion}`,
-        },
-        signal: controller.signal,
+      const apiAttempt = await withRequestTimeout(async (signal) => {
+        const res = await fetchFn(apiUrl, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'User-Agent': `Hi0-Computer/${currentVersion}`,
+          },
+          signal,
+        });
+        if (!res.ok) {
+          return { ok: false as const, status: res.status };
+        }
+        const json = (await res.json()) as unknown;
+        return { ok: true as const, json };
       });
-      if (!res.ok) {
+      if (!apiAttempt.ok) {
         return {
           ok: false,
           currentVersion,
@@ -449,10 +661,10 @@ export async function checkForHi0Update(options: {
           publishedAt: null,
           notes: null,
           checkedAt: now,
-          error: `GitHub API HTTP ${res.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
+          error: `GitHub API HTTP ${apiAttempt.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
         };
       }
-      raw = (await res.json()) as unknown;
+      raw = apiAttempt.json;
     }
 
     const list: GithubReleaseItem[] = Array.isArray(raw) ? raw : [];
@@ -487,8 +699,15 @@ export async function checkForHi0Update(options: {
       typeof latest.html_url === 'string' && latest.html_url.trim()
         ? latest.html_url.trim()
         : DEFAULT_RELEASES_PAGE_URL;
-    const matchedAsset = selectReleaseDownloadAsset(latest.assets, platform, arch);
+    const matchedAsset = selectReleaseDownloadAsset(
+      latest.assets,
+      platform,
+      arch,
+      options.linuxPackageFormat,
+    );
     const downloadUrl = matchedAsset?.browser_download_url ?? releaseUrl;
+    const isMismatchedLinuxAsset =
+      platform === 'linux' && Boolean(options.linuxPackageFormat) && !matchedAsset;
     const notesRaw = typeof latest.body === 'string' ? latest.body.trim() : '';
     const notes = notesRaw ? (notesRaw.length > 600 ? `${notesRaw.slice(0, 597)}...` : notesRaw) : null;
 
@@ -501,7 +720,7 @@ export async function checkForHi0Update(options: {
       currentVersion,
       latestVersion,
       updateAvailable,
-      ...(isUnsignedWindows ? { canSelfUpdate: false } : {}),
+      ...(isUnsignedWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
       releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
       releaseUrl,
@@ -533,7 +752,5 @@ export async function checkForHi0Update(options: {
       checkedAt: now,
       error: (err as Error)?.name === 'AbortError' ? 'Timeout' : (err as Error)?.message || 'Network error',
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }

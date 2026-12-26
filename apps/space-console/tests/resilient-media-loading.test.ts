@@ -122,11 +122,8 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   // Verify App.tsx, WlandStage.tsx, Hi0BrowserWindow.tsx, and NativeAppManager.tsx use ModalSuspenseFallback instead of fallback={null}
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<SpaceQuickLookOverlay/);
-  assert.doesNotMatch(
-    appSrc,
-    /const\s+SettingsModal\s*=\s*lazyWithReload/,
-    'SettingsModal must be statically imported so opening System Settings never flashes a loading spinner',
-  );
+  assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<SettingsModal/);
+  assert.match(appSrc, /void loadSettingsModalModule\(\)/);
   assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<Hi0Onboarding/);
   assert.doesNotMatch(appSrc, /<Suspense fallback=\{null\}>/);
 

@@ -158,6 +158,33 @@ test('resolveOnboardingFromServer requires agentConfigured when present and pres
     'skip',
   );
 
+  // Explicit persisted Skip for now (`agentConfigured: false, onboardingCompleted: true`) skips key gate when runtime is ready,
+  // while still reopening if container engine is missing or errored.
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: false,
+        onboardingCompleted: true,
+        bootstrap: { phase: 'ready', ready: true },
+      },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: false,
+        onboardingCompleted: true,
+        bootstrap: { phase: 'need_container_cli' },
+      },
+    }),
+    'open',
+  );
+
   // Even when onboardingCompleted is true, active engine recovery or error still surfaces recovery UI
   assert.equal(
     resolveOnboardingFromServer({

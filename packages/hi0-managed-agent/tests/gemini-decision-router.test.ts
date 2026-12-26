@@ -383,10 +383,10 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     assert.equal(escalatedSimple.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
     assert.equal(escalatedSimple.reason, 'tool_error_escalation');
 
-    // Subsequent turn uses cached working `gemini-decision-1` directly
+    // Subsequent non-trivial turn uses cached working `gemini-decision-1` directly
     await fallbackRouter.routeTurn({
       apiKey: 'test-google-key',
-      promptText: '你好',
+      promptText: '帮我整理一下这个项目的配置说明',
     });
     assert.equal(triedDecisionModels.length, 3);
     assert.equal(triedDecisionModels[2], GEMINI_DECISION_FALLBACK_MODEL);
@@ -407,7 +407,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const offlineContinue = await offlineRouter.routeTurn({
       sessionId: 'sess_offline',
       apiKey: 'test-google-key',
-      promptText: '继续',
+      promptText: '继续，把状态转移表的第二部分补齐',
     });
     assert.equal(offlineContinue.source, 'heuristic_fallback');
     assert.equal(offlineContinue.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
@@ -643,7 +643,7 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     const t0 = Date.now();
     const res1 = await router1.routeTurn({
       apiKey: 'test-google-key',
-      promptText: '你好',
+      promptText: '帮我看看这段日志是不是正常',
     });
     const elapsed1 = Date.now() - t0;
 
@@ -658,29 +658,48 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     );
 
     // Case 2: Slow 404 on primary (220ms) leaves < 120ms remaining -> skips fallback retry altogether
+    // AND persists `gemini-decision-1` immediately so the next turn skips `gemini-decision-2`.
     const attemptedModels2: string[] = [];
+    let shouldDelayPrimary = true;
     const router2 = new GeminiDecisionRouter({
       timeoutMs: 300,
       fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
         attemptedModels2.push(String(body.model));
-        await waitAbortable(220, init?.signal);
-        return new Response(
-          JSON.stringify({ error: { message: 'Model gemini-decision-2 is not found' } }),
-          { status: 404 },
-        );
+        if (body.model === GEMINI_DECISION_PRIMARY_MODEL) {
+          if (shouldDelayPrimary) {
+            await waitAbortable(220, init?.signal);
+          }
+          return new Response(
+            JSON.stringify({ error: { message: 'Model gemini-decision-2 is not found' } }),
+            { status: 404 },
+          );
+        }
+        return makeDecisionsResponse({ needs_frontier_model: [0.1, 0.9] });
       },
     });
 
     const res2 = await router2.routeTurn({
       apiKey: 'test-google-key',
-      promptText: '你好',
+      promptText: '帮我看看这段日志是不是正常',
     });
     assert.deepEqual(attemptedModels2, [GEMINI_DECISION_PRIMARY_MODEL]);
     assert.equal(res2.source, 'heuristic_fallback');
+
+    shouldDelayPrimary = false;
+    const res2Next = await router2.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '帮我看看这段日志是不是正常',
+    });
+    assert.deepEqual(attemptedModels2, [
+      GEMINI_DECISION_PRIMARY_MODEL,
+      GEMINI_DECISION_FALLBACK_MODEL,
+    ]);
+    assert.equal(res2Next.source, 'decisions_api');
+    assert.equal(res2Next.decisionModelUsed, GEMINI_DECISION_FALLBACK_MODEL);
   });
 
-  it('opens a short per-endpoint cooldown after repeated timeouts and resumes API calls after expiry without penalizing caller aborts', async () => {
+  it('opens a short per-endpoint cooldown after a single timeout and resumes API calls after expiry without penalizing caller aborts', async () => {
     let fakeNow = 1_700_000_000_000;
     let shouldStall = true;
     let fetchCalls = 0;
@@ -711,33 +730,29 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       },
     });
 
-    // Two consecutive timeouts open the 30s cooldown
+    // A single timeout immediately opens the 30s cooldown
     const fail1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 1' });
     assert.equal(fail1.source, 'heuristic_fallback');
     assert.equal(fetchCalls, 1);
 
-    const fail2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 2' });
-    assert.equal(fail2.source, 'heuristic_fallback');
-    assert.equal(fetchCalls, 2);
-
     // During cooldown window -> returns heuristic_fallback immediately with 0 network calls
     fakeNow += 10_000;
-    const cooled1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 3' });
+    const cooled1 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 2' });
     assert.equal(cooled1.source, 'heuristic_fallback');
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 1);
 
     fakeNow += 19_999;
-    const cooled2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 4' });
+    const cooled2 = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 3' });
     assert.equal(cooled2.source, 'heuristic_fallback');
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 1);
 
     // After 30s cooldown expires -> resumes calling /v1beta/decisions and resets health on success
     shouldStall = false;
     fakeNow += 2;
-    const recovered = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 5' });
+    const recovered = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 4' });
     assert.equal(recovered.source, 'decisions_api');
     assert.equal(recovered.targetModel, GOOGLE_ROUTED_FAST_MODEL);
-    assert.equal(fetchCalls, 3);
+    assert.equal(fetchCalls, 2);
 
     // Caller-initiated aborts must NOT trigger endpoint cooldown
     for (let i = 0; i < 3; i += 1) {
@@ -750,8 +765,202 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       });
       assert.equal(aborted.source, 'heuristic_fallback');
     }
-    const afterAborts = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 6' });
+    const afterAborts = await router.routeTurn({ apiKey: 'test-key', promptText: 'hi 5' });
     assert.equal(afterAborts.source, 'decisions_api');
-    assert.equal(fetchCalls, 4);
+    assert.equal(fetchCalls, 3);
+  });
+
+  it('bypasses /v1beta/decisions via local_fast_path for deterministic tool-error escalations, trivial prompts, explicit deep audits, and short frontier continuations', async () => {
+    let fetchCalls = 0;
+    const router = new GeminiDecisionRouter({
+      maxCarbonTurnsPerWindow: 2,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return makeDecisionsResponse({ needs_frontier_model: [0.55, 0.85] });
+      },
+    });
+
+    // 1. High-confidence trivial prompts with no images -> local_fast_path (0 HTTP calls)
+    for (const trivialPrompt of ['你好', 'hi', 'thanks!', '收到']) {
+      const decision = await router.routeTurn({
+        apiKey: 'test-google-key',
+        promptText: trivialPrompt,
+      });
+      assert.equal(decision.source, 'local_fast_path');
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FAST_MODEL);
+      assert.equal(decision.effort, 'low');
+      assert.equal(decision.reason, 'fast_default');
+      assert.ok(decision.latencyMs < 50);
+    }
+    assert.equal(fetchCalls, 0);
+
+    // Trivial text WITH an attached image must NOT bypass `/v1beta/decisions`
+    const trivialWithImage = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '你好',
+      imageCount: 1,
+    });
+    assert.equal(trivialWithImage.source, 'decisions_api');
+    assert.equal(fetchCalls, 1);
+
+    // 2. Short continuation on an active frontier session -> local_fast_path (0 additional HTTP calls)
+    router.recordTurnOutcome('sess_fast_path', {
+      userPrompt: '排查分布式锁竞态问题',
+      assistantReply: '已定位锁顺序问题，准备写修复补丁',
+      model: GOOGLE_ROUTED_FRONTIER_MODEL,
+      effort: 'medium',
+    });
+    for (const continuationPrompt of ['继续', 'continue', '下一步']) {
+      const decision = await router.routeTurn({
+        sessionId: 'sess_fast_path',
+        apiKey: 'test-google-key',
+        promptText: continuationPrompt,
+      });
+      assert.equal(decision.source, 'local_fast_path');
+      assert.equal(decision.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(decision.effort, 'medium');
+      assert.equal(decision.reason, 'session_continuation');
+    }
+    assert.equal(fetchCalls, 1);
+
+    // 3. Deterministic `consecutiveToolErrors >= 2` escalation from frontier tier -> local_fast_path (0 additional HTTP calls)
+    const escalatedCarbon = await router.routeTurn({
+      sessionId: 'sess_fast_path',
+      apiKey: 'test-google-key',
+      promptText: '再试一下这个构建脚本为什么失败',
+      consecutiveToolErrors: 2,
+    });
+    assert.equal(escalatedCarbon.source, 'local_fast_path');
+    assert.equal(escalatedCarbon.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(escalatedCarbon.reason, 'tool_error_escalation');
+    assert.equal(escalatedCarbon.escalatedFromErrorsOrCorrection, true);
+    assert.equal(escalatedCarbon.carbonCappedByFairUse, false);
+    assert.equal(fetchCalls, 1);
+
+    // 4. Explicit deep-audit prompt -> local_fast_path consuming 2nd carbon slot (0 additional HTTP calls)
+    const explicitDeep = await router.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: 'Please think deeply and perform an exhaustive security audit of auth.ts',
+    });
+    assert.equal(explicitDeep.source, 'local_fast_path');
+    assert.equal(explicitDeep.targetModel, GOOGLE_ROUTED_DEEP_MODEL);
+    assert.equal(explicitDeep.effort, 'high');
+    assert.equal(explicitDeep.reason, 'explicit_deep_audit');
+    assert.equal(router.getRemainingCarbonBudget(), 0);
+    assert.equal(fetchCalls, 1);
+
+    // 5. Deterministic `consecutiveToolErrors >= 2` when carbon budget is exhausted -> local_fast_path capped to Neon (0 additional HTTP calls)
+    const escalatedCapped = await router.routeTurn({
+      sessionId: 'sess_fast_path',
+      apiKey: 'test-google-key',
+      promptText: '再试一下这个构建脚本为什么失败',
+      consecutiveToolErrors: 3,
+    });
+    assert.equal(escalatedCapped.source, 'local_fast_path');
+    assert.equal(escalatedCapped.targetModel, GOOGLE_ROUTED_FRONTIER_MODEL);
+    assert.equal(escalatedCapped.reason, 'tool_error_escalation');
+    assert.equal(escalatedCapped.escalatedFromErrorsOrCorrection, true);
+    assert.equal(escalatedCapped.carbonCappedByFairUse, true);
+    assert.equal(fetchCalls, 1);
+  });
+
+  it('enforces the tighter 300ms default timeout on ambiguous prompts and emits accurate turn.started telemetry for fast-path and remote decisions', async () => {
+    // 1. Default timeout budget (~300ms) on stalling ambiguous prompt
+    const stallingRouter = new GeminiDecisionRouter({
+      fetchImpl: async (_url: string | URL | Request, init?: RequestInit) => {
+        await new Promise<void>((resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new Error('Aborted'));
+            return;
+          }
+          const timer = setTimeout(resolve, 5_000);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(new Error('Aborted'));
+            },
+            { once: true },
+          );
+        });
+        return makeDecisionsResponse({ needs_frontier_model: [0.1, 0.9] });
+      },
+    });
+    const startMs = Date.now();
+    const timedOut = await stallingRouter.routeTurn({
+      apiKey: 'test-google-key',
+      promptText: '帮我看看这段日志是不是正常',
+    });
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(timedOut.source, 'heuristic_fallback');
+    assert.ok(
+      elapsedMs < 650,
+      `Expected default 300ms timeout to abort well before old 800ms budget, got ${elapsedMs}ms`,
+    );
+
+    // 2. End-to-end ManagedFxDriver turn.started telemetry for local_fast_path vs decisions_api
+    let decisionCalls = 0;
+    const events: ManagedDriverEvent[] = [];
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        effortMode: 'auto_fast',
+        routingMode: 'official_google',
+        apiKey: 'test-official-key',
+      }),
+      onEvent: (ev) => events.push(ev),
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const rawText =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : '{}';
+        const body = JSON.parse(rawText) as Record<string, unknown>;
+        if (url.endsWith('/v1beta/decisions')) {
+          decisionCalls += 1;
+          return makeDecisionsResponse({
+            needs_frontier_model: [0.9, 0.92],
+            needs_deep_thinking_effort: [0.55, 0.85],
+          });
+        }
+        if (url.includes('/v1beta/interactions')) {
+          return makeGoogleInteractionsSseResponse(`Ack from ${String(body.model ?? '')}`);
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+
+    try {
+      // Turn 1: trivial greeting -> local_fast_path (0 decision API calls)
+      await (await driver.submitInput('sess_telemetry', '你好')).completion;
+      assert.equal(decisionCalls, 0);
+
+      // Turn 2: ambiguous/complex prompt -> decisions_api (1 decision API call)
+      await (await driver.submitInput('sess_telemetry', '帮我看看这段日志是不是正常')).completion;
+      assert.equal(decisionCalls, 1);
+
+      const turnStartedEvents = events.filter(
+        (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> =>
+          e.type === 'turn.started',
+      );
+      assert.equal(turnStartedEvents.length, 2);
+      assert.equal(turnStartedEvents[0].model, GOOGLE_ROUTED_FAST_MODEL);
+      assert.equal(turnStartedEvents[0].effort, 'low');
+      assert.equal(turnStartedEvents[0].routingSource, 'local_fast_path');
+      assert.equal(turnStartedEvents[0].routingReason, 'fast_default');
+
+      assert.equal(turnStartedEvents[1].model, GOOGLE_ROUTED_FRONTIER_MODEL);
+      assert.equal(turnStartedEvents[1].effort, 'medium');
+      assert.equal(turnStartedEvents[1].routingSource, 'decisions_api');
+      assert.equal(turnStartedEvents[1].routingReason, 'frontier_complexity');
+    } finally {
+      await driver.close();
+    }
   });
 });

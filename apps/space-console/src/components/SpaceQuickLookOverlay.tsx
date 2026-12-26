@@ -1,4 +1,4 @@
-import { forwardRef, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
 import {
   Check,
@@ -45,6 +45,7 @@ import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
   openQuickLookExternalUrl,
+  shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
 import './space-quick-look.css';
@@ -270,23 +271,21 @@ export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
 
 type SpaceQuickLookOverlayBodyProps = SpaceQuickLookOverlayProps & {
   normRel: string;
-} & Omit<HTMLMotionProps<'div'>, keyof SpaceQuickLookOverlayProps | 'normRel' | 'children'>;
+  ref?: Ref<HTMLDivElement>;
+} & Omit<HTMLMotionProps<'div'>, keyof SpaceQuickLookOverlayProps | 'normRel' | 'children' | 'ref'>;
 
-const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverlayBodyProps>(
-  function SpaceQuickLookOverlayBody(
-    {
-      normRel,
-      recentOutputs = [],
-      originRect = null,
-      canvasBackdrop = false,
-      onClose,
-      onSelectPath,
-      onOutputDeleted,
-      filePath: _filePath,
-      ...dialogProps
-    },
-    ref,
-  ) {
+function SpaceQuickLookOverlayBody({
+  normRel,
+  recentOutputs = [],
+  originRect = null,
+  canvasBackdrop = false,
+  onClose,
+  onSelectPath,
+  onOutputDeleted,
+  filePath: _filePath,
+  ref,
+  ...dialogProps
+}: SpaceQuickLookOverlayBodyProps) {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
   const hostOs = detectClientHostOs();
@@ -596,12 +595,8 @@ const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverl
     if (!activeMeta) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (deleteConfirmOpen) return;
-      const target = ev.target as HTMLElement | null;
-      const inTablist = Boolean(
-        target?.closest('[role="tablist"]') ||
-          document.activeElement?.closest('[role="tablist"]'),
-      );
-      if (inTablist) return;
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      if (shouldIgnoreQuickLookArrowKey(ev, document.activeElement)) return;
       if (ev.key === 'ArrowLeft' && canStepPrev && onSelectPath) {
         ev.preventDefault();
         onSelectPath(browsableList[currentIdx - 1].rel);
@@ -1547,4 +1542,4 @@ const SpaceQuickLookOverlayBody = forwardRef<HTMLDivElement, SpaceQuickLookOverl
           </Dialog>
     </m.div>
   );
-});
+}

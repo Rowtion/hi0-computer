@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { WallpaperLayer } from '../src/components/WallpaperLayer';
 import {
   CURATED_PHOTOS,
   WALLPAPER_PRESETS,
@@ -17,6 +20,7 @@ import {
   resolveWallpaperAmbientAccent,
   sampleRegionLuma,
   selectCacheEvictions,
+  selectWallpaper,
   selectionKey,
 } from '../src/wallpapers';
 
@@ -203,4 +207,37 @@ test('resolveWallpaperAmbientAccent harmonizes preset and photo accents across d
   );
   assert.match(warmDark, /^#[0-9a-f]{6}$/);
   assert.notEqual(warmDark, '#3888f0');
+});
+
+test('WallpaperLayer mounts static blurred layer only when overviewActive is true for image and CSS presets', async () => {
+  await selectWallpaper({ kind: 'preset', id: 'alpine-mist' });
+
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: false }),
+  );
+  assert.match(idleHtml, /class="hi0-wallpaper"/);
+  assert.doesNotMatch(
+    idleHtml,
+    /hi0-wallpaper__blur/,
+    'Blurred wallpaper layer must not be mounted at rest when overviewActive is false',
+  );
+
+  const overviewImageHtml = renderToStaticMarkup(
+    React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: true }),
+  );
+  assert.match(
+    overviewImageHtml,
+    /<div class="hi0-wallpaper__blur" data-visible="true"><img src="\/wallpapers\/alpine-mist\.webp"/,
+    'Blurred wallpaper layer must render active image wallpaper when overviewActive is true',
+  );
+
+  await selectWallpaper({ kind: 'preset', id: 'solid-dark' });
+  const overviewCssHtml = renderToStaticMarkup(
+    React.createElement(WallpaperLayer, { theme: 'dark', overviewActive: true }),
+  );
+  assert.match(
+    overviewCssHtml,
+    /<div class="hi0-wallpaper__blur" data-visible="true"><div class="hi0-wallpaper__layer" style="background:/,
+    'Blurred wallpaper layer must render active CSS preset wallpaper when overviewActive is true',
+  );
 });

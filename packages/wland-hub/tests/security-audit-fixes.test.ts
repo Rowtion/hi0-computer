@@ -195,6 +195,8 @@ test('RuntimeBootstrapManager fails if waylandReady is false and supports cnMirr
       cacheDir: dir,
       manifestUrl: 'https://dl.example/manifest.json',
       fetchFn: customFetch,
+      validateDownloadUrl: (url) =>
+        url.startsWith('https://primary.example/') || url.startsWith('https://cn-mirror.example/'),
       stallTimeoutMs: 120,
     });
     const snap2 = await mgr2.start({ cnMirror: true });

@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { listModels, type FxCustomProviderModel, type FxFetch } from 'libfx';
-import { refreshCredentials as refreshChatgptCredentials } from 'libfx/chatgpt';
-import { refreshCredentials as refreshGrokCredentials } from 'libfx/grok';
+import { ManagedOAuthRefreshCoordinator } from './oauth.js';
 import {
   MANAGED_CUSTOM_PROFILE_ID_REGEX,
   MANAGED_PROVIDER_PRESETS,
@@ -888,9 +887,14 @@ export interface ProbeProviderConnectionOptions {
   /** Execute Stage 2 real 1-token inference handshake against `model` (default `true`). */
   verifyInference?: boolean;
   oauthCredentials?: ManagedOAuthCredentials | null;
+  oauthCoordinator?: ManagedOAuthRefreshCoordinator;
   fetchImpl?: typeof fetch | FxFetch;
   timeoutMs?: number;
 }
+
+const standaloneProbeOAuthCoordinator = new ManagedOAuthRefreshCoordinator({
+  cacheCredentials: false,
+});
 
 export interface ProbeProviderConnectionResult {
   ok: boolean;
@@ -959,15 +963,28 @@ export async function probeProviderConnection(
       };
     }
     try {
-      const shouldRefresh =
-        Boolean(oauth.refreshToken) &&
-        typeof oauth.expiresAt === 'number' &&
-        oauth.expiresAt - Date.now() <= 5 * 60_000;
-      const refreshed = shouldRefresh
-        ? options.providerId === 'codex'
-          ? await refreshChatgptCredentials(oauth, options.fetchImpl ? { fetch: fetchFn } : {})
-          : await refreshGrokCredentials(oauth, options.fetchImpl ? { fetch: fetchFn } : {})
-        : undefined;
+      let refreshed: ManagedOAuthCredentials | undefined;
+      if (options.oauthCoordinator) {
+        const resolved = await options.oauthCoordinator.resolveCredentials(
+          options.providerId,
+          oauth,
+          {
+            ...(options.fetchImpl ? { fetchImpl: fetchFn } : {}),
+            timeoutMs,
+          },
+        );
+        if (resolved.refreshed) {
+          refreshed = resolved.credentials;
+        }
+      } else {
+        const shouldRefresh = standaloneProbeOAuthCoordinator.needsRefresh(oauth);
+        if (shouldRefresh) {
+          refreshed = await standaloneProbeOAuthCoordinator.refresh(options.providerId, oauth, {
+            ...(options.fetchImpl ? { fetchImpl: fetchFn } : {}),
+            timeoutMs,
+          });
+        }
+      }
       return {
         ok: true,
         providerId: options.providerId,
@@ -979,6 +996,13 @@ export async function probeProviderConnection(
         ...(refreshed ? { refreshedCredentials: refreshed } : {}),
       };
     } catch (err) {
+      const rawErr =
+        err instanceof Error
+          ? err.message
+          : 'OAuth credential refresh failed. Please sign in again.';
+      let safeErr = redactSecretText(rawErr);
+      if (oauth.accessToken) safeErr = safeErr.split(oauth.accessToken).join('[REDACTED]');
+      if (oauth.refreshToken) safeErr = safeErr.split(oauth.refreshToken).join('[REDACTED]');
       return {
         ok: false,
         providerId: options.providerId,
@@ -987,10 +1011,7 @@ export async function probeProviderConnection(
         modelInfos: fallbackInfos,
         latencyMs: Math.max(1, Date.now() - startedAt),
         stage: 'oauth',
-        error:
-          err instanceof Error
-            ? err.message
-            : 'OAuth credential refresh failed. Please sign in again.',
+        error: safeErr,
       };
     }
   }

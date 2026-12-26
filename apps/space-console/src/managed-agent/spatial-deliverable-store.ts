@@ -1,11 +1,11 @@
 import { useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import {
-  compileStreamingHi0Ui,
-  resolveInlineHi0UiScopeKey,
-  type Hi0UiDocument,
-} from './intelligent-ui-compiler';
-import type { LiveVoiceStageSource } from './useLiveDuplexVoice';
+  getRegisteredHi0UiCompiler,
+  type RegisteredHi0UiCompiler,
+} from './hi0-ui-compiler-registry';
+import type { Hi0UiDocument, StreamingHi0UiCompiler } from './intelligent-ui-compiler';
+import type { LiveVoiceStageSource } from './live-voice-preferences';
 
 const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
 const MAX_SPATIAL_DELIVERABLES = 6;
@@ -14,6 +14,14 @@ const SPATIAL_COMPILE_THROTTLE_MS = 64;
 export function makeSpatialDeliverableCardId(outputId: string): string {
   return `${SPATIAL_DELIVERABLE_CARD_ID}:${outputId}`;
 }
+
+type SpatialSynthesisPhase =
+  | 'generating'
+  | 'validating'
+  | 'repairing'
+  | 'revalidating';
+
+type SpatialSynthesisMilestone = 'markup' | 'styles' | 'logic';
 
 export interface SpatialDeliverableItem {
   outputId: string;
@@ -30,6 +38,10 @@ export interface SpatialDeliverableItem {
   synthesizing: boolean;
   streaming: boolean;
   final: boolean;
+  synthesisPhase?: SpatialSynthesisPhase;
+  synthesisMilestone?: SpatialSynthesisMilestone;
+  synthesisChars?: number;
+  synthesisAttempt?: number;
   sessionId: string | null;
   savedOutputPath?: string;
   sources: readonly LiveVoiceStageSource[];
@@ -94,7 +106,20 @@ let liveCanvasActivity: LiveCanvasActivityState = IDLE_LIVE_ACTIVITY;
 const dismissedOutputIds = new Set<string>();
 const pendingCompileTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastCompileAtByOutputId = new Map<string, number>();
+const streamingCompilersByOutputId = new Map<string, StreamingHi0UiCompiler>();
 const listeners = new Set<() => void>();
+
+function getOrCreateStreamingCompiler(
+  outputId: string,
+  compilerModule: RegisteredHi0UiCompiler,
+): StreamingHi0UiCompiler {
+  let compiler = streamingCompilersByOutputId.get(outputId);
+  if (!compiler) {
+    compiler = compilerModule.createStreamingHi0UiCompiler();
+    streamingCompilersByOutputId.set(outputId, compiler);
+  }
+  return compiler;
+}
 
 function clearPendingCompileTimer(outputId: string): void {
   const timer = pendingCompileTimers.get(outputId);
@@ -110,26 +135,67 @@ function clearAllPendingCompileTimers(): void {
   }
   pendingCompileTimers.clear();
   lastCompileAtByOutputId.clear();
+  streamingCompilersByOutputId.clear();
 }
 
-function flushDeferredDeliverableCompile(outputId: string): void {
+let compilerLoadPromise: Promise<void> | null = null;
+
+function ensureHi0UiCompilerLoaded(): ReturnType<typeof getRegisteredHi0UiCompiler> {
+  const existing = getRegisteredHi0UiCompiler();
+  if (existing) return existing;
+  if (!compilerLoadPromise) {
+    compilerLoadPromise = import('./intelligent-ui-compiler')
+      .then(() => {
+        compilerLoadPromise = null;
+        const outputIds = new Set<string>();
+        for (const item of activeDeliverables) {
+          if (item.kind === 'hi0-ui' && item.rawHi0UiCode) {
+            outputIds.add(item.outputId);
+          }
+        }
+        if (lastStashedDeliverable?.kind === 'hi0-ui' && lastStashedDeliverable.rawHi0UiCode) {
+          outputIds.add(lastStashedDeliverable.outputId);
+        }
+        for (const outputId of outputIds) {
+          flushDeferredDeliverableCompile(outputId, { includeFinal: true });
+        }
+      })
+      .catch(() => {
+        compilerLoadPromise = null;
+      });
+  }
+  return null;
+}
+
+function flushDeferredDeliverableCompile(
+  outputId: string,
+  opts?: { includeFinal?: boolean },
+): void {
   pendingCompileTimers.delete(outputId);
 
+  const compiler = ensureHi0UiCompilerLoaded();
+  if (!compiler) return;
+
   const compileItem = (current: SpatialDeliverableItem): SpatialDeliverableItem | null => {
-    if (current.final || current.kind !== 'hi0-ui' || !current.rawHi0UiCode) {
+    if ((!opts?.includeFinal && current.final) || current.kind !== 'hi0-ui' || !current.rawHi0UiCode) {
       return null;
     }
     const extracted = extractHi0UiCodeFromDeliverableText(current.rawText);
     const code = extracted.rawCode || current.rawHi0UiCode;
     if (!code) return null;
-    const fenceClosed = extracted.fenceClosed;
-    const compiled = compileStreamingHi0Ui(code, { fenceClosed });
-    lastCompileAtByOutputId.set(outputId, Date.now());
+    const fenceClosed = current.final || extracted.fenceClosed;
+    const compiled = getOrCreateStreamingCompiler(outputId, compiler).compile(code, { fenceClosed });
+    if (current.final) {
+      lastCompileAtByOutputId.delete(outputId);
+      streamingCompilersByOutputId.delete(outputId);
+    } else {
+      lastCompileAtByOutputId.set(outputId, Date.now());
+    }
     if (!compiled.ok || !compiled.document) {
       return null;
     }
     const resolvedTitle = current.title || compiled.document.title?.trim();
-    const scopeKey = resolveInlineHi0UiScopeKey(compiled.document, `spatial:${outputId}`);
+    const scopeKey = compiler.resolveInlineHi0UiScopeKey(compiled.document, `spatial:${outputId}`);
     return {
       ...current,
       ...(resolvedTitle ? { title: resolvedTitle } : {}),
@@ -137,7 +203,7 @@ function flushDeferredDeliverableCompile(outputId: string): void {
       rawHi0UiCode: code,
       document: compiled.document,
       synthesizing: false,
-      streaming: true,
+      streaming: !current.final || compiled.streaming,
       updatedAt: Date.now(),
     };
   };
@@ -417,6 +483,10 @@ export interface UpsertLiveDeliverableInput {
   html?: string;
   previewUrl?: string;
   status?: string;
+  phase?: SpatialSynthesisPhase;
+  milestone?: SpatialSynthesisMilestone;
+  charsReceived?: number;
+  attempt?: number;
   final: boolean;
   sessionId?: string | null;
   savedOutputPath?: string;
@@ -476,15 +546,47 @@ function buildUpdatedDeliverable(
 
   if (resolvedKind === 'html') {
     const resolvedHtml = trimmedHtml || prevForId?.html || '';
-    const resolvedPreviewUrl = trimmedPreviewUrl || prevForId?.previewUrl || '';
+    const htmlChanged = Boolean(trimmedHtml && trimmedHtml !== prevForId?.html);
+    const resolvedPreviewUrl =
+      trimmedPreviewUrl || (htmlChanged ? '' : prevForId?.previewUrl || '');
     const hasReadyHtml = Boolean(resolvedHtml || resolvedPreviewUrl);
     const isSynthesizingHtml =
-      input.status === 'synthesizing' || (!input.final && !hasReadyHtml);
+      input.status === 'synthesizing' ||
+      input.status === 'streaming' ||
+      (!input.final && !hasReadyHtml);
     if (!isSynthesizingHtml && !hasReadyHtml) {
       return null;
     }
     const resolvedTitle = input.title?.trim() || prevForId?.title;
-    const resolvedSavedPath = input.savedOutputPath?.trim() || prevForId?.savedOutputPath;
+    const resolvedSavedPath =
+      input.savedOutputPath?.trim() || (htmlChanged ? undefined : prevForId?.savedOutputPath);
+    const isFreshStart = input.status === 'synthesizing';
+    const nextPhase = input.final
+      ? undefined
+      : isFreshStart
+        ? input.phase
+        : (input.phase ?? prevForId?.synthesisPhase);
+    const nextMilestone = input.final
+      ? undefined
+      : isFreshStart
+        ? input.milestone
+        : input.phase && input.phase !== prevForId?.synthesisPhase
+          ? input.milestone
+          : (input.milestone ?? prevForId?.synthesisMilestone);
+    const nextChars = input.final
+      ? undefined
+      : isFreshStart
+        ? 0
+        : typeof input.charsReceived === 'number'
+          ? input.charsReceived
+          : prevForId?.synthesisChars;
+    const nextAttempt = input.final
+      ? undefined
+      : isFreshStart
+        ? 1
+        : typeof input.attempt === 'number'
+          ? input.attempt
+          : prevForId?.synthesisAttempt;
     return {
       outputId,
       scopeKey: prevForId?.scopeKey ?? `spatial:${outputId}`,
@@ -498,6 +600,10 @@ function buildUpdatedDeliverable(
       synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,
+      ...(nextPhase ? { synthesisPhase: nextPhase } : {}),
+      ...(nextMilestone ? { synthesisMilestone: nextMilestone } : {}),
+      ...(typeof nextChars === 'number' ? { synthesisChars: nextChars } : {}),
+      ...(typeof nextAttempt === 'number' ? { synthesisAttempt: nextAttempt } : {}),
       sessionId: input.sessionId ?? prevForId?.sessionId ?? null,
       ...(resolvedSavedPath ? { savedOutputPath: resolvedSavedPath } : {}),
       sources: [],
@@ -537,17 +643,21 @@ function buildUpdatedDeliverable(
 
     if (mustCompileNow || (rawCodeChanged && elapsed >= SPATIAL_COMPILE_THROTTLE_MS)) {
       clearPendingCompileTimer(outputId);
-      const compiled = compileStreamingHi0Ui(extracted.rawCode, {
-        fenceClosed: input.final || extracted.fenceClosed,
-      });
-      if (input.final) {
-        lastCompileAtByOutputId.delete(outputId);
-      } else {
-        lastCompileAtByOutputId.set(outputId, Date.now());
-      }
-      if (compiled.ok && compiled.document) {
-        compiledDoc = compiled.document;
-        isStreaming = !input.final || compiled.streaming;
+      const compiler = ensureHi0UiCompilerLoaded();
+      if (compiler) {
+        const compiled = getOrCreateStreamingCompiler(outputId, compiler).compile(extracted.rawCode, {
+          fenceClosed: input.final || extracted.fenceClosed,
+        });
+        if (input.final) {
+          lastCompileAtByOutputId.delete(outputId);
+          streamingCompilersByOutputId.delete(outputId);
+        } else {
+          lastCompileAtByOutputId.set(outputId, Date.now());
+        }
+        if (compiled.ok && compiled.document) {
+          compiledDoc = compiled.document;
+          isStreaming = !input.final || compiled.streaming;
+        }
       }
     } else if (rawCodeChanged) {
       deferredCompileDelayMs = Math.max(1, SPATIAL_COMPILE_THROTTLE_MS - elapsed);
@@ -555,6 +665,7 @@ function buildUpdatedDeliverable(
   } else if (input.final) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
   }
 
   if (deferredCompileDelayMs !== null) {
@@ -566,8 +677,9 @@ function buildUpdatedDeliverable(
     compiledDoc?.title?.trim() ||
     prevForId?.title;
 
-  const scopeKey = compiledDoc
-    ? resolveInlineHi0UiScopeKey(compiledDoc, `spatial:${outputId}`)
+  const activeCompiler = getRegisteredHi0UiCompiler();
+  const scopeKey = compiledDoc && activeCompiler
+    ? activeCompiler.resolveInlineHi0UiScopeKey(compiledDoc, `spatial:${outputId}`)
     : (prevForId?.scopeKey ?? `spatial:${outputId}`);
 
   const resolvedSources =
@@ -637,6 +749,7 @@ export function upsertSpatialDeliverableFromLiveOutput(
       if (evicted) {
         clearPendingCompileTimer(evicted.outputId);
         lastCompileAtByOutputId.delete(evicted.outputId);
+        streamingCompilersByOutputId.delete(evicted.outputId);
       }
     }
     activeDeliverables = next;
@@ -653,6 +766,10 @@ export function upsertSpatialDeliverableFromLiveOutput(
     prevForId.synthesizing !== nextDeliverable.synthesizing ||
     prevForId.streaming !== nextDeliverable.streaming ||
     prevForId.final !== nextDeliverable.final ||
+    prevForId.synthesisPhase !== nextDeliverable.synthesisPhase ||
+    prevForId.synthesisMilestone !== nextDeliverable.synthesisMilestone ||
+    prevForId.synthesisChars !== nextDeliverable.synthesisChars ||
+    prevForId.synthesisAttempt !== nextDeliverable.synthesisAttempt ||
     prevForId.sources !== nextDeliverable.sources ||
     prevForId.savedOutputPath !== nextDeliverable.savedOutputPath ||
     prevForId.startedAt !== nextDeliverable.startedAt;
@@ -716,6 +833,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   if (outputId) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
   }
   let changed = false;
   const remaining: SpatialDeliverableItem[] = [];
@@ -723,6 +841,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     if ((!outputId || item.outputId === outputId) && isUnfinishedSynthesizingDeliverable(item)) {
       clearPendingCompileTimer(item.outputId);
       lastCompileAtByOutputId.delete(item.outputId);
+      streamingCompilersByOutputId.delete(item.outputId);
       dismissedOutputIds.add(item.outputId);
       changed = true;
     } else {
@@ -741,6 +860,7 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
   ) {
     clearPendingCompileTimer(lastStashedDeliverable.outputId);
     lastCompileAtByOutputId.delete(lastStashedDeliverable.outputId);
+    streamingCompilersByOutputId.delete(lastStashedDeliverable.outputId);
     dismissedOutputIds.add(lastStashedDeliverable.outputId);
     updateStashedSnapshot(null, false);
     changed = true;
@@ -757,6 +877,7 @@ export function dismissSpatialDeliverable(outputId?: string): void {
   if (outputId) {
     clearPendingCompileTimer(outputId);
     lastCompileAtByOutputId.delete(outputId);
+    streamingCompilersByOutputId.delete(outputId);
     dismissedOutputIds.add(outputId);
     const idx = activeDeliverables.findIndex((item) => item.outputId === outputId);
     if (idx < 0) return;

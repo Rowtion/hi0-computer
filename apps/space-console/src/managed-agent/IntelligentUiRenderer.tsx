@@ -1,8 +1,7 @@
+import './intelligent-ui.css';
 import { ArrowUpRight, Check, Pin, Search } from 'lucide-react';
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useId,
   useMemo,
@@ -25,18 +24,26 @@ import {
   Switch,
 } from '../ui';
 import {
+  IntelligentUiActionProvider,
+  useIntelligentUiActions,
+  type Hi0UiHostActionHandlers,
+} from './intelligent-ui-actions';
+import { registerHi0UiRenderers } from './hi0-ui-compiler-registry';
+import {
   collectDefaultHi0UiState,
-  compileStreamingHi0Ui,
+  createStreamingHi0UiCompiler,
   evaluateHi0UiExpression,
   formatHi0UiNumber,
   getHi0UiScopeState,
   interpolateHi0UiPrompt,
   isValidHi0UiActionUrl,
+  normalizeHi0UiDocument,
   resolveInlineHi0UiScopeKey,
   setHi0UiScopeValue,
   snapshotHi0UiDocumentWithState,
   subscribeHi0UiScope,
   syncHi0UiScopeDefaults,
+  type StreamingHi0UiCompiler,
   type Hi0UiActionButtonNode,
   type Hi0UiBarChartNode,
   type Hi0UiCalloutNode,
@@ -65,40 +72,11 @@ import {
   type DesktopWidgetSlot,
 } from './useDesktopCustomization';
 
-export interface Hi0UiHostActionHandlers {
-  onSendPrompt?: (prompt: string) => void;
-  onLaunchApp?: (appId: string) => void;
-  onOpenOutputs?: () => void;
-  onOpenWallpapers?: () => void;
-  onOpenSettings?: () => void;
-  onOpenUrl?: (url: string) => void;
-  onHoverUrl?: (url: string | null) => void;
-  onPinToDesktop?: (
-    document: Hi0UiDocument,
-    widgetId: string,
-    slot: DesktopWidgetSlot,
-  ) => Promise<unknown> | void;
-}
-
-const IntelligentUiActionContext = createContext<Hi0UiHostActionHandlers | null>(null);
-
-export function IntelligentUiActionProvider({
-  handlers,
-  children,
-}: {
-  handlers: Hi0UiHostActionHandlers;
-  children: ReactNode;
-}) {
-  return (
-    <IntelligentUiActionContext.Provider value={handlers}>
-      {children}
-    </IntelligentUiActionContext.Provider>
-  );
-}
-
-export function useIntelligentUiActions(): Hi0UiHostActionHandlers | null {
-  return useContext(IntelligentUiActionContext);
-}
+export {
+  IntelligentUiActionProvider,
+  useIntelligentUiActions,
+  type Hi0UiHostActionHandlers,
+};
 
 export interface IntelligentUiRendererProps {
   document: Hi0UiDocument;
@@ -1970,6 +1948,7 @@ export function IntelligentUiMarkdownBlock({
   const hasCompiledNonEmptyRef = useRef<boolean>(rawCode.trim().length > 0);
   const lastBlockKeyRef = useRef<string>(blockKey);
   const lastValidDocRef = useRef<Hi0UiDocument | null>(null);
+  const compilerRef = useRef<StreamingHi0UiCompiler | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestRawCodeRef = useRef<string>(rawCode);
   latestRawCodeRef.current = rawCode;
@@ -1979,6 +1958,7 @@ export function IntelligentUiMarkdownBlock({
     hasCompiledNonEmptyRef.current = rawCode.trim().length > 0;
     lastCompileAtRef.current = rawCode.trim().length > 0 ? Date.now() : 0;
     lastValidDocRef.current = null;
+    compilerRef.current?.reset();
   }
 
   const isFirstNonEmpty = !hasCompiledNonEmptyRef.current && rawCode.trim().length > 0;
@@ -2044,14 +2024,22 @@ export function IntelligentUiMarkdownBlock({
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      compilerRef.current?.reset();
+      compilerRef.current = null;
     },
     [],
   );
 
-  const compiled = useMemo(
-    () => compileStreamingHi0Ui(effectiveRawCode, { fenceClosed }),
-    [effectiveRawCode, fenceClosed],
-  );
+  const compiled = useMemo(() => {
+    if (!compilerRef.current) {
+      compilerRef.current = createStreamingHi0UiCompiler();
+    }
+    const result = compilerRef.current.compile(effectiveRawCode, { fenceClosed });
+    if (fenceClosed) {
+      compilerRef.current.reset();
+    }
+    return result;
+  }, [effectiveRawCode, fenceClosed]);
 
   if (compiled.ok && compiled.document) {
     lastValidDocRef.current = compiled.document;
@@ -2096,3 +2084,42 @@ export function IntelligentUiMarkdownBlock({
     />
   );
 }
+
+export interface IntelligentUiDesktopWidgetProps {
+  rawUi: unknown;
+  widgetId: string;
+  titleOverride?: string;
+  subtitleOverride?: string;
+  badgeOverride?: string;
+  onAction?: Hi0UiHostActionHandlers;
+}
+
+export function IntelligentUiDesktopWidget({
+  rawUi,
+  widgetId,
+  titleOverride,
+  subtitleOverride,
+  badgeOverride,
+  onAction,
+}: IntelligentUiDesktopWidgetProps) {
+  const doc = useMemo(() => (rawUi ? normalizeHi0UiDocument(rawUi) : null), [rawUi]);
+  if (!doc) return null;
+  return (
+    <IntelligentUiRenderer
+      document={doc}
+      scopeKey={`desktop:${widgetId}`}
+      surface="desktop"
+      hidePinAction
+      titleOverride={titleOverride}
+      subtitleOverride={subtitleOverride}
+      badgeOverride={badgeOverride}
+      onAction={onAction}
+    />
+  );
+}
+
+registerHi0UiRenderers({
+  IntelligentUiRenderer,
+  IntelligentUiMarkdownBlock,
+  IntelligentUiDesktopWidget,
+});

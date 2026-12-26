@@ -2,6 +2,7 @@ import { Component, Fragment, type ErrorInfo, type ReactNode } from 'react';
 import { t, type MessageKey, type MessageVars } from '../i18n';
 import { isStaleChunkError, requestAppReload } from '../lib/lazy-with-reload';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { OverlayDragStrip } from './OverlayDragStrip';
 
 export interface SurfaceErrorBoundaryProps {
   /** Human-readable surface identifier for diagnostics and fallback heading. */
@@ -384,6 +385,7 @@ export class SurfaceErrorBoundary extends Component<
             background: 'rgba(17, 19, 24, 0.32)',
           }}
         >
+          <OverlayDragStrip zIndex={6051} />
           {card}
         </div>
       );

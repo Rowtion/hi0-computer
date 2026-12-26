@@ -30,10 +30,9 @@ export {
   formatDurationMs,
   type ActivityTimelineProps,
 } from './ActivityTimeline';
-export {
-  DynamicIslandConnectView,
-  type DynamicIslandConnectViewProps,
-  type IslandCustomAgentUser,
+export type {
+  DynamicIslandConnectViewProps,
+  IslandCustomAgentUser,
 } from './DynamicIslandConnectView';
 export {
   PhaseKindIcon,

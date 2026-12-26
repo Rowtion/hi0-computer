@@ -3,6 +3,12 @@ import {
   ensureResilientFetch,
   type ResilientFetchOptions,
 } from './resilient-fetch.js';
+import {
+  resolveScreenshotRetentionPolicy,
+  selectRetainedToolScreenshotGroups,
+  type ScreenshotRetentionPolicy,
+  type ToolScreenshotGroup,
+} from './screenshot-retention.js';
 
 export interface StoredGoogleToolImage {
   mimeType: string;
@@ -10,7 +16,6 @@ export interface StoredGoogleToolImage {
 }
 
 const DEFAULT_MAX_TRACKED_CALLS = 64;
-const DEFAULT_MAX_INLINE_TOOL_RESULTS = 4;
 
 /**
  * Built-in Google model IDs natively recognized as vision-capable by `libfx@0.0.21` WASM.
@@ -166,8 +171,10 @@ function itemAlreadyCarriesImage(item: unknown): boolean {
 export interface GoogleInteractionsFetchOptions {
   registry: GoogleToolImageRegistry;
   upstreamFetch?: typeof fetch | FxFetch;
-  /** Maximum newest tool-result image groups to attach inline per request (default 4). */
+  /** Maximum newest tool-result image groups to attach inline per request (default 2). */
   maxInlineToolResults?: number;
+  /** Optional shared screenshot retention policy (overrides `maxInlineToolResults` when specified). */
+  screenshotRetention?: ScreenshotRetentionPolicy;
   /**
    * Optional dynamic resolver for the user's selected Gemini model ID.
    * Restores `body.model` on the wire when non-built-in Gemini models were proxied
@@ -190,15 +197,32 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
     options.upstreamFetch,
     options.resilientFetch,
   );
-  const maxInline = Math.max(1, options.maxInlineToolResults ?? DEFAULT_MAX_INLINE_TOOL_RESULTS);
+  const retentionPolicy = resolveScreenshotRetentionPolicy({
+    maxInlineToolScreenshots:
+      options.screenshotRetention?.maxInlineToolScreenshots ?? options.maxInlineToolResults,
+    maxInlineToolScreenshotBase64Bytes:
+      options.screenshotRetention?.maxInlineToolScreenshotBase64Bytes,
+  });
 
   return async (input: string, init: RequestInit): Promise<Response> => {
     if (init?.method && init.method.toUpperCase() !== 'POST') {
       return upstream(input, init);
     }
     const rawUrl = extractRequestUrl(input);
+    if (!isGoogleInteractionsEndpoint(rawUrl)) {
+      return upstream(input, init);
+    }
+
+    const requestedModel = options.resolveRequestedModel?.()?.trim();
+    const mayRewriteModel = Boolean(
+      requestedModel && requestedModel !== LIBFX_GOOGLE_VISION_PROXY_MODEL,
+    );
+    if (options.registry.size === 0 && !mayRewriteModel) {
+      return upstream(input, init);
+    }
+
     const bodyText = readRequestBodyText(init?.body);
-    if (!isGoogleInteractionsEndpoint(rawUrl) || bodyText === null) {
+    if (bodyText === null) {
       return upstream(input, init);
     }
 
@@ -209,16 +233,13 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
       return upstream(input, init);
     }
 
-    const requestedModel = options.resolveRequestedModel?.()?.trim();
     const shouldRewriteModel = Boolean(
-      requestedModel &&
-        parsed.model === LIBFX_GOOGLE_VISION_PROXY_MODEL &&
-        requestedModel !== LIBFX_GOOGLE_VISION_PROXY_MODEL,
+      mayRewriteModel && parsed.model === LIBFX_GOOGLE_VISION_PROXY_MODEL,
     );
 
     const rawItems = parsed.input;
-    const eligibleIndices: number[] = [];
-    if (Array.isArray(rawItems)) {
+    const eligibleGroups: ToolScreenshotGroup[] = [];
+    if (Array.isArray(rawItems) && options.registry.size > 0) {
       for (let i = 0; i < rawItems.length; i += 1) {
         const item = rawItems[i];
         if (!item || typeof item !== 'object') continue;
@@ -229,17 +250,21 @@ export function createGoogleInteractionsFetch(options: GoogleInteractionsFetchOp
         if (itemAlreadyCarriesImage(item) || itemAlreadyCarriesImage(rawItems[i + 1])) {
           continue;
         }
-        eligibleIndices.push(i);
+        let base64Bytes = 0;
+        for (const im of imgs) {
+          base64Bytes += im.data.length;
+        }
+        eligibleGroups.push({ id: i, base64Bytes });
       }
     }
 
-    if (eligibleIndices.length === 0 && !shouldRewriteModel) {
+    if (eligibleGroups.length === 0 && !shouldRewriteModel) {
       return upstream(input, init);
     }
 
     let nextInput: unknown = rawItems;
-    if (Array.isArray(rawItems) && eligibleIndices.length > 0) {
-      const activeIndexSet = new Set<number>(eligibleIndices.slice(-maxInline));
+    if (Array.isArray(rawItems) && eligibleGroups.length > 0) {
+      const activeIndexSet = selectRetainedToolScreenshotGroups(eligibleGroups, retentionPolicy);
       const builtInput: unknown[] = [];
 
       for (let i = 0; i < rawItems.length; i += 1) {

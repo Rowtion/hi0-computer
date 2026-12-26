@@ -48,6 +48,30 @@ export function getDefaultBaseDataDir(options?: {
   return join(xdgData, 'hi0');
 }
 
+export function resolvePlatformLogsDir(options?: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  localAppData?: string;
+  xdgDataHome?: string;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  const home = options?.homeDir ?? homedir();
+  if (platform === 'darwin') {
+    return join(home, 'Library', 'Logs', 'Hi0');
+  }
+  if (platform === 'win32') {
+    const localAppData =
+      options?.localAppData ?? process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local');
+    const primary = join(localAppData, 'Hi0', 'logs');
+    if (existsSync(primary)) return primary;
+    const legacy = join(localAppData, 'Hi0Computer', 'logs');
+    if (existsSync(legacy)) return legacy;
+    return primary;
+  }
+  const xdgData = options?.xdgDataHome ?? process.env.XDG_DATA_HOME ?? join(home, '.local', 'share');
+  return join(xdgData, 'hi0-computer', 'logs');
+}
+
 export function buildHostToolEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -654,12 +678,15 @@ export function findExecutableOnPath(
   return null;
 }
 
-export function getAppSupportDir(home: string): string {
+export function getAppSupportDir(
+  home: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const isDefaultHome = home === homedir();
-  if (process.platform === 'darwin') {
+  if (platform === 'darwin') {
     return join(home, 'Library', 'Application Support');
   }
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     return (isDefaultHome && process.env.APPDATA) || join(home, 'AppData', 'Roaming');
   }
   return (isDefaultHome && process.env.XDG_CONFIG_HOME) || join(home, '.config');

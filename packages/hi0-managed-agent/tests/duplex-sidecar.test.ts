@@ -7,6 +7,9 @@ import {
   classifyRunningInputIntent,
   createSqliteDurability,
   formatLiveExecutionSnapshot,
+  GOOGLE_ROUTED_FAST_MODEL,
+  GOOGLE_ROUTED_FRONTIER_MODEL,
+  inferModelCapabilities,
   ManagedDuplexSidecar,
   ManagedFxDriver,
   ManagedSessionStore,
@@ -358,10 +361,28 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       events.push(ev);
     };
 
+    const liveActivityCalls: Array<{
+      sessionId: string;
+      activeToolName?: string;
+      includeRecentFiles?: boolean;
+    }> = [];
+
     const driver = new ManagedFxDriver({
       durability,
       resolveProviderConfig: () => providerConfig,
-      getLiveToolActivity: () => liveToolSnapshot,
+      getLiveToolActivity: (sid, activeToolName, opts) => {
+        liveActivityCalls.push({
+          sessionId: sid,
+          activeToolName,
+          includeRecentFiles: opts?.includeRecentFiles,
+        });
+        if (!liveToolSnapshot) return null;
+        if (opts?.includeRecentFiles) {
+          return Promise.resolve(liveToolSnapshot);
+        }
+        const { recentFiles: _ignored, ...withoutRecent } = liveToolSnapshot;
+        return withoutRecent;
+      },
       emitEvent: (sid, payload) => {
         emitToStore(sid, payload as unknown as Record<string, unknown>);
       },
@@ -406,12 +427,12 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
 
     const sidecar = new ManagedDuplexSidecar({
       resolveProviderConfig: () => providerConfig,
-      buildSnapshot: (sid) => ({
+      buildSnapshot: async (sid) => ({
         sessionId: sid,
         sessionTitle: store.getSession(sid)?.title,
         isRunning: driver.isSessionRunning(sid),
         recentMessages: store.listMessages(sid).slice(-6),
-        activeTurn: driver.getActiveTurnTelemetry(sid),
+        activeTurn: await driver.getActiveTurnTelemetry(sid),
       }),
       captureStageFrame: async () => ({
         mimeType: 'image/png',
@@ -479,6 +500,10 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.match(inspected.allText, /SCORE_1480/);
     assert.match(inspected.allText, /\/workspace\/out\/progress\.txt/);
     assert.match(inspected.allText, /target score is 2048/);
+    assert.ok(
+      liveActivityCalls.some((c) => c.includeRecentFiles === true),
+      'Sidecar getActiveTurnTelemetry must opt in with includeRecentFiles: true',
+    );
 
     // Verify SSE event ordering: sidecar.started -> sidecar.delta -> sidecar.completed arrived BEFORE tool.completed!
     const sidecarStartedIdx = events.findIndex(
@@ -556,6 +581,7 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     const port = (mockServer.address() as AddressInfo).port;
 
     const heartbeats: Array<Extract<ManagedDriverEvent, { type: 'turn.heartbeat' }>> = [];
+    const heartbeatLiveCalls: Array<{ includeRecentFiles?: boolean }> = [];
     const driver = new ManagedFxDriver({
       heartbeatIntervalMs: 65,
       resolveProviderConfig: () => ({
@@ -565,11 +591,14 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
         effortMode: 'low',
         apiKey: 'sk-hb-test',
       }),
-      getLiveToolActivity: () => ({
-        phaseTitle: 'Bundling workspace',
-        stdoutBytes: 256,
-        outputTail: 'dist/index.js 42kb\n',
-      }),
+      getLiveToolActivity: (_sid, _toolName, opts) => {
+        heartbeatLiveCalls.push({ includeRecentFiles: opts?.includeRecentFiles });
+        return {
+          phaseTitle: 'Bundling workspace',
+          stdoutBytes: 256,
+          outputTail: 'dist/index.js 42kb\n',
+        };
+      },
       onEvent: (ev) => {
         if (ev.type === 'turn.heartbeat') {
           heartbeats.push(ev);
@@ -609,6 +638,11 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
     assert.match(execHb.detail ?? '', /Bundling workspace/);
     assert.match(execHb.detail ?? '', /256 B stdout/);
     assert.match(execHb.detail ?? '', /dist\/index\.js 42kb/);
+    assert.ok(heartbeatLiveCalls.length > 0, 'Expected heartbeat to query getLiveToolActivity');
+    assert.ok(
+      heartbeatLiveCalls.every((c) => c.includeRecentFiles === false),
+      `Expected every heartbeat tick to pass includeRecentFiles: false, saw: ${JSON.stringify(heartbeatLiveCalls)}`,
+    );
 
     // Confirm zero leaked heartbeats after completion
     const countAfterCompletion = heartbeats.length;
@@ -930,5 +964,803 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
       await sidecar.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('emits sidecar.started before captureStageFrame resolves, overlaps ensureSidecarAgent with capture, and broadcasts sidecar.completed before onCompleted', async () => {
+    const timeline: string[] = [];
+    let captureResolved = false;
+    let releaseCapture!: () => void;
+    const captureGate = new Promise<void>((r) => {
+      releaseCapture = r;
+    });
+    let releaseOnCompleted!: () => void;
+    const onCompletedGate = new Promise<void>((r) => {
+      releaseOnCompleted = r;
+    });
+    let agentCreatedWhileCapturePending = false;
+    let capturedPromptPayload: unknown = null;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-parallel',
+      }),
+      buildSnapshot: (sessionId, opts) => {
+        assert.equal(
+          opts?.includeStageFrame,
+          false,
+          'askWhileRunning must request lightweight metadata snapshot without stage frame',
+        );
+        timeline.push('snapshot:meta');
+        return {
+          sessionId,
+          isRunning: true,
+          recentMessages: [],
+          activeTurn: {
+            turnId: 'turn_parallel_1',
+            sessionId,
+            messageId: 'mmsg_parallel_1',
+            startedAt: Date.now() - 1200,
+            promptText: 'Run benchmark',
+            phase: 'executing_tool',
+            elapsedMs: 1200,
+            accumulatedText: '',
+            accumulatedThought: '',
+            completedTools: [],
+          },
+        };
+      },
+      captureStageFrame: async () => {
+        timeline.push('capture:start');
+        await captureGate;
+        captureResolved = true;
+        timeline.push('capture:end');
+        return {
+          mimeType: 'image/png',
+          data: TINY_STAGE_PNG_BASE64,
+        };
+      },
+      emitEvent: (_sessionId, payload) => {
+        timeline.push(`event:${payload.type}`);
+        if (payload.type === 'sidecar.started') {
+          assert.equal(
+            captureResolved,
+            false,
+            'sidecar.started must emit before captureStageFrame resolves',
+          );
+          assert.equal(payload.activeTurnId, 'turn_parallel_1');
+        }
+        if (payload.type === 'sidecar.completed') {
+          assert.equal(
+            timeline.includes('onCompleted:start'),
+            false,
+            'sidecar.completed must emit before onCompleted runs',
+          );
+        }
+      },
+      onCompleted: async () => {
+        timeline.push('onCompleted:start');
+        await onCompletedGate;
+        timeline.push('onCompleted:end');
+      },
+      createAgent: () => {
+        timeline.push('agent:create');
+        if (timeline.includes('capture:start') && !captureResolved) {
+          agentCreatedWhileCapturePending = true;
+        }
+        return {
+          newSessionId: async () => 'eph_parallel_1',
+          session: () => ({
+            prompt: (payload: unknown) => {
+              capturedPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Parallel ok' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    const askPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_parallel',
+      question: 'What is on screen?',
+    });
+
+    // Wait until both captureStageFrame and createAgent have started concurrently
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      timeline.includes('event:sidecar.started'),
+      'sidecar.started should already be emitted while capture is pending',
+    );
+    assert.equal(
+      agentCreatedWhileCapturePending,
+      true,
+      'ensureSidecarAgent and captureStageFrame must execute concurrently',
+    );
+
+    releaseCapture();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      timeline.includes('event:sidecar.completed'),
+      'sidecar.completed should emit before onCompleted finishes',
+    );
+    assert.ok(
+      timeline.includes('onCompleted:start'),
+      'onCompleted should start after sidecar.completed',
+    );
+    assert.equal(
+      timeline.includes('onCompleted:end'),
+      false,
+      'onCompleted should still be awaiting its gate',
+    );
+
+    releaseOnCompleted();
+    const res = await askPromise;
+    assert.equal(res.ok, true);
+    assert.equal(res.answer, 'Parallel ok');
+    assert.ok(Array.isArray(capturedPromptPayload), 'Vision model prompt should include image block');
+    assert.equal(
+      (capturedPromptPayload as Array<{ type: string }>).some((b) => b.type === 'image'),
+      true,
+    );
+
+    const startedIdx = timeline.indexOf('event:sidecar.started');
+    const captureStartIdx = timeline.indexOf('capture:start');
+    const deltaIdx = timeline.indexOf('event:sidecar.delta');
+    const completedIdx = timeline.indexOf('event:sidecar.completed');
+    const onCompletedIdx = timeline.indexOf('onCompleted:start');
+    assert.ok(startedIdx >= 0 && startedIdx < captureStartIdx);
+    assert.ok(deltaIdx > startedIdx && completedIdx > deltaIdx);
+    assert.ok(onCompletedIdx > completedIdx);
+  });
+
+  it('skips captureStageFrame when inferModelCapabilities returns vision: false or includeStageFrame is false', async () => {
+    const nonVisionCaps = inferModelCapabilities('deepseek-v4-pro', 'deepseek');
+    assert.equal(nonVisionCaps.vision, false);
+
+    let captureCalls = 0;
+    let activeModel = 'deepseek-v4-pro';
+    let activeProvider: ManagedResolvedProviderConfig['providerId'] = 'deepseek';
+    let lastPromptPayload: unknown = null;
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: activeProvider,
+        model: activeModel,
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-nonvision',
+      }),
+      buildSnapshot: (sessionId, opts) => {
+        assert.equal(opts?.includeStageFrame, false);
+        return {
+          sessionId,
+          isRunning: true,
+          recentMessages: [],
+        };
+      },
+      captureStageFrame: async () => {
+        captureCalls += 1;
+        return {
+          mimeType: 'image/png',
+          data: TINY_STAGE_PNG_BASE64,
+        };
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_nv_${Date.now()}`,
+          session: () => ({
+            prompt: (payload: unknown) => {
+              lastPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Text only reply' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Non-vision model with default includeStageFrame (true) -> 0 capture calls
+    const res1 = await sidecar.askWhileRunning({
+      sessionId: 'sess_nv',
+      question: 'Status?',
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(captureCalls, 0, 'Non-vision model must never invoke captureStageFrame');
+    assert.equal(typeof lastPromptPayload, 'string', 'Non-vision prompt must be text-only');
+
+    // 2. Vision-capable model with explicit includeStageFrame: false -> 0 capture calls
+    activeProvider = 'openai';
+    activeModel = 'gpt-5.4';
+    const res2 = await sidecar.askWhileRunning({
+      sessionId: 'sess_nv',
+      question: 'Status without frame?',
+      includeStageFrame: false,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(captureCalls, 0, 'includeStageFrame: false must skip captureStageFrame');
+    assert.equal(typeof lastPromptPayload, 'string');
+  });
+
+  it('degrades cleanly to text-only snapshot when captureStageFrame times out, rejects, or throws', async () => {
+    let mode: 'hang' | 'reject' | 'throw' = 'hang';
+    let lastPromptPayload: unknown = null;
+    const emittedTypes: string[] = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      stageFrameCaptureTimeoutMs: 40,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-timeout',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      captureStageFrame: () => {
+        if (mode === 'hang') {
+          return new Promise(() => {
+            // Intentionally never resolves
+          });
+        }
+        if (mode === 'reject') {
+          return Promise.reject(new Error('capture IPC failed'));
+        }
+        throw new Error('synchronous capture crash');
+      },
+      emitEvent: (_sessionId, payload) => {
+        emittedTypes.push(payload.type);
+      },
+      createAgent: () =>
+        ({
+          newSessionId: async () => `eph_to_${Date.now()}`,
+          session: () => ({
+            prompt: (payload: unknown) => {
+              lastPromptPayload = payload;
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: 'Degraded cleanly' };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {},
+        }) as never,
+    });
+    cleanups.push(() => sidecar.close());
+
+    for (const nextMode of ['hang', 'reject', 'throw'] as const) {
+      mode = nextMode;
+      emittedTypes.length = 0;
+      lastPromptPayload = null;
+      const t0 = Date.now();
+      const res = await sidecar.askWhileRunning({
+        sessionId: `sess_${nextMode}`,
+        question: 'Are you still running?',
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.ok, true, `Expected ok: true for capture mode=${nextMode}`);
+      assert.equal(res.answer, 'Degraded cleanly');
+      assert.ok(elapsed < 500, `Expected bounded completion for mode=${nextMode}, took ${elapsed}ms`);
+      assert.equal(typeof lastPromptPayload, 'string', `Expected text-only prompt for mode=${nextMode}`);
+      assert.deepEqual(emittedTypes, ['sidecar.started', 'sidecar.delta', 'sidecar.completed']);
+    }
+  });
+
+  it('persists batched messages atomically via ManagedSessionStore.appendMessages', () => {
+    const store = new ManagedSessionStore();
+    const session = store.createSession({ title: 'Batch Persistence Test' });
+
+    const persisted = store.appendMessages([
+      {
+        id: 'mmsg_ask_u_q1',
+        sessionId: session.id,
+        role: 'user',
+        text: 'Question 1',
+        mode: 'ask',
+        sidecar: true,
+        queryId: 'q1',
+        updateSessionPreview: false,
+      },
+      {
+        id: 'mmsg_ask_a_q1',
+        sessionId: session.id,
+        role: 'assistant',
+        text: 'Answer 1',
+        mode: 'ask',
+        sidecar: true,
+        queryId: 'q1',
+        stopReason: 'sidecar',
+        updateSessionPreview: false,
+      },
+    ]);
+    assert.equal(persisted.length, 2);
+    assert.equal(persisted[0]?.role, 'user');
+    assert.equal(persisted[1]?.role, 'assistant');
+
+    const listed = store.listMessages(session.id);
+    assert.equal(listed.length, 2);
+    assert.equal(listed[0]?.id, 'mmsg_ask_u_q1');
+    assert.equal(listed[1]?.id, 'mmsg_ask_a_q1');
+
+    // Verify rollback on failure: duplicate ID in second element rolls back the first too
+    assert.throws(() => {
+      store.appendMessages([
+        {
+          id: 'mmsg_ask_u_q2',
+          sessionId: session.id,
+          role: 'user',
+          text: 'Question 2',
+          mode: 'ask',
+          sidecar: true,
+          queryId: 'q2',
+        },
+        {
+          id: 'mmsg_ask_a_q1', // duplicate primary key
+          sessionId: session.id,
+          role: 'assistant',
+          text: 'Duplicate',
+          mode: 'ask',
+          sidecar: true,
+          queryId: 'q2',
+        },
+      ]);
+    });
+    assert.equal(store.listMessages(session.id).length, 2);
+
+    store.close();
+  });
+
+  it('rotates fresh memory() durability per generation across session, byte, and idle budgets and closes retired agents', async () => {
+    let fakeNow = 1_000_000;
+    const createdAgents: Array<{
+      id: number;
+      durability: unknown;
+      closed: boolean;
+      closeCount: number;
+      sessions: number;
+    }> = [];
+
+    const largeBase64Screenshot = 'A'.repeat(4_096);
+    const largeHtmlOutput = `<!DOCTYPE html><html><body>${'x'.repeat(4_096)}</body></html>`;
+
+    const sidecar = new ManagedDuplexSidecar({
+      maxSessionsPerGeneration: 3,
+      maxBytesPerGeneration: 4_000,
+      idleReclaimMs: 60_000,
+      now: () => fakeNow,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-generation-rotation',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: (opts) => {
+        const record = {
+          id: createdAgents.length,
+          durability: opts.durability,
+          closed: false,
+          closeCount: 0,
+          sessions: 0,
+        };
+        createdAgents.push(record);
+        return {
+          newSessionId: async () => {
+            record.sessions += 1;
+            return `eph_gen_${record.id}_${record.sessions}`;
+          },
+          session: () => ({
+            prompt: (payload: unknown) => {
+              const isUi = typeof payload === 'string' && payload.includes('Build a chart');
+              const reply = isUi ? largeHtmlOutput : 'ok';
+              const iter = (async function* () {
+                yield { type: 'text_delta', delta: reply };
+              })();
+              return Object.assign(iter, {
+                result: Promise.resolve({ stopReason: 'end_turn' as const }),
+              });
+            },
+          }),
+          close: async () => {
+            record.closed = true;
+            record.closeCount += 1;
+          },
+        } as never;
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    // 1. Session-count rotation: 3 tiny asks exhaust maxSessionsPerGeneration=3 and close generation #0
+    for (let i = 0; i < 3; i += 1) {
+      const res = await sidecar.askWhileRunning({
+        sessionId: 'sess_stress',
+        question: `tiny q ${i}?`,
+        includeStageFrame: false,
+      });
+      assert.equal(res.ok, true);
+    }
+    assert.equal(createdAgents.length, 1);
+    assert.equal(createdAgents[0]!.sessions, 3);
+    assert.equal(
+      createdAgents[0]!.closed,
+      true,
+      'Generation #0 must close automatically once it reaches session limit and drains to 0 active queries',
+    );
+    assert.equal(createdAgents[0]!.closeCount, 1);
+
+    // 2. Payload-byte rotation with base64 screenshot: 1 call exceeds maxBytesPerGeneration=4000
+    const imgRes = await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'what is on screen?',
+      includeStageFrame: false,
+      images: [{ mimeType: 'image/png', data: largeBase64Screenshot }],
+    });
+    assert.equal(imgRes.ok, true);
+    assert.equal(createdAgents.length, 2);
+    assert.equal(
+      createdAgents[1]!.closed,
+      true,
+      'Generation #1 must close automatically after large base64 screenshot exceeds byte budget',
+    );
+    assert.equal(createdAgents[1]!.closeCount, 1);
+
+    // 3. Payload-byte rotation with synthesizeIntelligentUi output
+    const uiRes = await sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_stress',
+      goal: 'Build a chart',
+    });
+    assert.equal(uiRes.ok, true);
+    assert.equal(createdAgents.length, 3);
+    assert.equal(
+      createdAgents[2]!.closed,
+      true,
+      'Generation #2 must close automatically after large UI synthesis output exceeds byte budget',
+    );
+    assert.equal(createdAgents[2]!.closeCount, 1);
+
+    // 4. Idle reclamation rotation: 1 small ask stays open, advancing clock past idleReclaimMs rotates & closes it
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'small idle test?',
+      includeStageFrame: false,
+    });
+    assert.equal(createdAgents.length, 4);
+    assert.equal(createdAgents[3]!.closed, false, 'Under-budget generation stays warm while active');
+
+    fakeNow += 65_000;
+    await sidecar.askWhileRunning({
+      sessionId: 'sess_stress',
+      question: 'post-idle question?',
+      includeStageFrame: false,
+    });
+    assert.equal(createdAgents.length, 5);
+    assert.equal(
+      createdAgents[3]!.closed,
+      true,
+      'Idle generation #3 must rotate and close once idle reclamation window elapses',
+    );
+    assert.equal(createdAgents[3]!.closeCount, 1);
+    assert.equal(createdAgents[4]!.closed, false);
+
+    // Every generation must have received a distinct memory() durability backend instance
+    const uniqueDurabilities = new Set(createdAgents.map((a) => a.durability));
+    assert.equal(
+      uniqueDurabilities.size,
+      createdAgents.length,
+      'Each FxAgent generation must receive its own fresh memory() durability instance',
+    );
+    for (const a of createdAgents) {
+      assert.ok(a.durability, 'Each FxAgent generation must be configured with a durability backend');
+    }
+
+    await sidecar.close();
+    assert.equal(createdAgents[4]!.closed, true);
+    assert.equal(createdAgents[4]!.closeCount, 1);
+  });
+
+  it('prevents close() from racing with pending buildSnapshot or resolveProviderConfig to leak a new FxAgent', async () => {
+    let releaseSnapshot!: () => void;
+    let snapshotEntered!: () => void;
+    const snapshotEnteredPromise = new Promise<void>((r) => {
+      snapshotEntered = r;
+    });
+    const snapshotGate = new Promise<void>((r) => {
+      releaseSnapshot = r;
+    });
+
+    let releaseConfig!: () => void;
+    let configEntered!: () => void;
+    const configEnteredPromise = new Promise<void>((r) => {
+      configEntered = r;
+    });
+    const configGate = new Promise<void>((r) => {
+      releaseConfig = r;
+    });
+
+    let createAgentCalls = 0;
+
+    // Case 1: close() called while buildSnapshot is pending
+    const sidecarA = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5.4',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        effortMode: 'low',
+        apiKey: 'sk-test-close-race-a',
+      }),
+      buildSnapshot: async (sessionId) => {
+        snapshotEntered();
+        await snapshotGate;
+        return { sessionId, isRunning: true, recentMessages: [] };
+      },
+      createAgent: () => {
+        createAgentCalls += 1;
+        return {
+          newSessionId: async () => 'eph_never',
+          session: () => ({ prompt: () => { throw new Error('unexpected'); } }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    const pendingAskA = sidecarA.askWhileRunning({
+      sessionId: 'sess_race_a',
+      question: 'status?',
+      includeStageFrame: false,
+    });
+    await snapshotEnteredPromise;
+
+    const closeA = sidecarA.close();
+    releaseSnapshot();
+    await closeA;
+    await assert.rejects(() => pendingAskA, /closed|cancelled/i);
+    assert.equal(
+      createAgentCalls,
+      0,
+      'close() during pending buildSnapshot must never instantiate an FxAgent',
+    );
+
+    // Subsequent calls after close() must reject immediately without instantiating an agent
+    await assert.rejects(
+      () =>
+        sidecarA.askWhileRunning({
+          sessionId: 'sess_race_a',
+          question: 'after close?',
+          includeStageFrame: false,
+        }),
+      /closed/i,
+    );
+    assert.equal(createAgentCalls, 0);
+
+    // Case 2: close() called while resolveProviderConfig is pending (both ask & UI synthesis)
+    const sidecarB = new ManagedDuplexSidecar({
+      resolveProviderConfig: async () => {
+        configEntered();
+        await configGate;
+        return {
+          providerId: 'openai',
+          model: 'gpt-5.4',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          effortMode: 'low',
+          apiKey: 'sk-test-close-race-b',
+        };
+      },
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      createAgent: () => {
+        createAgentCalls += 1;
+        return {
+          newSessionId: async () => 'eph_never',
+          session: () => ({ prompt: () => { throw new Error('unexpected'); } }),
+          close: async () => {},
+        } as never;
+      },
+    });
+
+    const pendingUiB = sidecarB.synthesizeIntelligentUi({
+      sessionId: 'sess_race_b',
+      goal: 'Create dashboard',
+    });
+    await configEnteredPromise;
+
+    const closeB = sidecarB.close();
+    releaseConfig();
+    await closeB;
+    await assert.rejects(() => pendingUiB, /closed|cancelled/i);
+    assert.equal(
+      createAgentCalls,
+      0,
+      'close() during pending resolveProviderConfig must never instantiate an FxAgent',
+    );
+  });
+
+  it('routes HTML smoke-test repair to the frontier Gemini model even during concurrent fast Q&A traffic', async () => {
+    const brokenHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'draw();',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const fixedHtml = [
+      '<!DOCTYPE html><html><head><title>Board</title></head><body>',
+      '<canvas id="board"></canvas>',
+      '<script>',
+      'const grid = [];',
+      'function draw() { const ctx = document.getElementById("board").getContext("2d"); if (grid[0][0]) ctx.fillRect(0,0,1,1); }',
+      'function init() { grid.push([0]); draw(); }',
+      'init();',
+      '</script></body></html>',
+    ].join('\n');
+
+    const makeGoogleInteractionsSse = (text: string): Response => {
+      const interId = `inter_${Math.random().toString(36).slice(2, 10)}`;
+      const events = [
+        {
+          event_type: 'interaction.created',
+          interaction: { id: interId, status: 'in_progress' },
+        },
+        {
+          event_type: 'step.start',
+          index: 0,
+          step: { type: 'model_output', content: [] },
+        },
+        {
+          event_type: 'step.delta',
+          index: 0,
+          delta: { type: 'text', text },
+        },
+        {
+          event_type: 'step.stop',
+          index: 0,
+        },
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: interId,
+            status: 'completed',
+            usage: { total_input_tokens: 16, total_output_tokens: 16, total_tokens: 32 },
+          },
+        },
+      ];
+      const sseBody = events
+        .map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+        .join('');
+      return new Response(sseBody, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    };
+
+    let releaseQaFetch!: () => void;
+    let qaFetchStarted!: () => void;
+    let initialUiFetchStarted!: () => void;
+    const qaFetchStartedPromise = new Promise<void>((r) => {
+      qaFetchStarted = r;
+    });
+    const initialUiFetchStartedPromise = new Promise<void>((r) => {
+      initialUiFetchStarted = r;
+    });
+    const qaFetchGate = new Promise<void>((r) => {
+      releaseQaFetch = r;
+    });
+
+    const recordedRequests: Array<{ kind: 'qa' | 'initial_ui' | 'repair_ui'; model: string }> = [];
+
+    const sidecar = new ManagedDuplexSidecar({
+      resolveProviderConfig: () => ({
+        providerId: 'gemini',
+        model: 'gemini-4-neon',
+        routingMode: 'official_google',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyFakeConcurrentRepairKey_01',
+        effortMode: 'auto_fast',
+      }),
+      buildSnapshot: (sessionId) => ({
+        sessionId,
+        isRunning: true,
+        recentMessages: [],
+      }),
+      fetchImpl: async (_input: unknown, init?: { body?: unknown }) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const wireModel = String(body.model ?? '');
+        const serialized = JSON.stringify(body);
+
+        if (serialized.includes('<live_execution_snapshot>')) {
+          recordedRequests.push({ kind: 'qa', model: wireModel });
+          qaFetchStarted();
+          await qaFetchGate;
+          return makeGoogleInteractionsSse('Worker is compiling.');
+        }
+
+        if (serialized.includes('<startup_error>')) {
+          recordedRequests.push({ kind: 'repair_ui', model: wireModel });
+          releaseQaFetch();
+          return makeGoogleInteractionsSse(fixedHtml);
+        }
+
+        // Initial HTML synthesis waits until concurrent fast Q&A is in flight so
+        // activeGoogleWireModels holds GOOGLE_ROUTED_FAST_MODEL when smoke-test repair runs.
+        recordedRequests.push({ kind: 'initial_ui', model: wireModel });
+        initialUiFetchStarted();
+        await qaFetchStartedPromise;
+        return makeGoogleInteractionsSse(brokenHtml);
+      },
+    });
+    cleanups.push(() => sidecar.close());
+
+    const synthPromise = sidecar.synthesizeIntelligentUi({
+      sessionId: 'sess_concurrent_repair',
+      goal: 'Interactive playable board',
+      kind: 'app',
+      theme: 'dark',
+    });
+    await initialUiFetchStartedPromise;
+
+    const qaPromise = sidecar.askWhileRunning({
+      sessionId: 'sess_concurrent_repair',
+      question: 'What is happening right now?',
+      includeStageFrame: false,
+    });
+
+    const [synth] = await Promise.all([synthPromise, qaPromise]);
+    assert.equal(synth.ok, true);
+
+    const initialReq = recordedRequests.find((r) => r.kind === 'initial_ui');
+    const qaReq = recordedRequests.find((r) => r.kind === 'qa');
+    const repairReq = recordedRequests.find((r) => r.kind === 'repair_ui');
+
+    assert.ok(initialReq, 'Expected initial UI synthesis request');
+    assert.ok(qaReq, 'Expected concurrent Q&A request');
+    assert.ok(repairReq, 'Expected HTML smoke-test repair request');
+
+    assert.equal(
+      initialReq.model,
+      GOOGLE_ROUTED_FRONTIER_MODEL,
+      'Initial HTML synthesis must route to the frontier Gemini model',
+    );
+    assert.equal(
+      qaReq.model,
+      GOOGLE_ROUTED_FAST_MODEL,
+      'Concurrent Q&A must route to the fast Gemini model',
+    );
+    assert.equal(
+      repairReq.model,
+      GOOGLE_ROUTED_FRONTIER_MODEL,
+      'HTML smoke-test repair must stay routed to the frontier Gemini model during concurrent fast Q&A',
+    );
   });
 });

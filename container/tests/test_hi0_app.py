@@ -47,7 +47,7 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
             self.assertEqual(os.stat(res["desktopPath"]).st_mode & 0o777, 0o644)
             self.assertTrue(os.path.isfile(res["icon"]))
 
-            with open(res["wrapper"], "r", encoding="utf-8") as wf:
+            with open(res["wrapper"], encoding="utf-8") as wf:
                 wrapper_text = wf.read()
             self.assertIn("--no-sandbox", wrapper_text)
             self.assertIn("--ozone-platform=wayland", wrapper_text)
@@ -73,7 +73,7 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
             res = hi0_app.install_appimage(src, root=user_root)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["id"], "mytool")
-            with open(res["wrapper"], "r", encoding="utf-8") as wf:
+            with open(res["wrapper"], encoding="utf-8") as wf:
                 wrapper_text = wf.read()
             self.assertIn("APPIMAGE_EXTRACT_AND_RUN", wrapper_text)
             self.assertIn("--no-sandbox", wrapper_text)
@@ -95,7 +95,7 @@ class Hi0AppSlimRegistrarTests(unittest.TestCase):
             )
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["id"], "my-board")
-            with open(res["wrapper"], "r", encoding="utf-8") as wf:
+            with open(res["wrapper"], encoding="utf-8") as wf:
                 wrapper_text = wf.read()
             self.assertIn("python3", wrapper_text)
             self.assertIn(script, wrapper_text)

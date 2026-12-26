@@ -1,0 +1,291 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { LiveActivityHighlight } from '../src/types/activity';
+
+(globalThis as { React?: unknown }).React = React;
+
+const assetLoaderSource = `
+export async function load(url, context, nextLoad) {
+  if (/\\.(svg|png|webp|jpg|jpeg|ico)(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default ' + JSON.stringify(url) + ';',
+    };
+  }
+  if (/\\.css(\\?.*)?$/i.test(url)) {
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: 'export default {};',
+    };
+  }
+  return nextLoad(url, context);
+}
+`;
+register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const consoleRoot = resolve(__dirname, '..');
+
+interface Point2D {
+  x: number;
+  y: number;
+}
+
+/** Reference implementation matching the previous per-frame computePolylineProgress helper. */
+function computePolylineProgress(
+  pts: Point2D[],
+  progress: number,
+): { visible: Point2D[]; tip: Point2D } {
+  if (pts.length === 0) return { visible: [], tip: { x: 0, y: 0 } };
+  if (pts.length === 1 || progress <= 0) return { visible: [pts[0]], tip: pts[0] };
+  if (progress >= 1) return { visible: pts, tip: pts[pts.length - 1] };
+
+  const segLengths: number[] = [];
+  let totalLen = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const len = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    segLengths.push(len);
+    totalLen += len;
+  }
+  if (totalLen <= 0.001) return { visible: [pts[0]], tip: pts[pts.length - 1] };
+
+  const targetDist = totalLen * progress;
+  let acc = 0;
+  const visible: Point2D[] = [pts[0]];
+  for (let i = 0; i < segLengths.length; i += 1) {
+    const segLen = segLengths[i];
+    if (acc + segLen >= targetDist) {
+      const remain = targetDist - acc;
+      const frac = segLen > 0 ? remain / segLen : 1;
+      const a = pts[i];
+      const b = pts[i + 1];
+      const tip = {
+        x: a.x + (b.x - a.x) * frac,
+        y: a.y + (b.y - a.y) * frac,
+      };
+      visible.push(tip);
+      return { visible, tip };
+    }
+    acc += segLen;
+    visible.push(pts[i + 1]);
+  }
+  return { visible: pts, tip: pts[pts.length - 1] };
+}
+
+test('precomputePolyline and samplePrecomputedPolyline match computePolylineProgress at 0, midpoint, and 1', async () => {
+  const { precomputePolyline, samplePrecomputedPolyline } = await import(
+    '../src/components/AgentPointerOverlay'
+  );
+
+  const pts: Point2D[] = [
+    { x: 10, y: 20 },
+    { x: 110, y: 20 }, // length 100
+    { x: 110, y: 120 }, // length 100
+    { x: 190, y: 180 }, // length 100 (3-4-5 triangle * 20)
+  ];
+
+  const precomputed = precomputePolyline(pts);
+  assert.equal(precomputed.totalLength, 300);
+  assert.deepEqual(precomputed.segLengths, [100, 100, 100]);
+  assert.equal(precomputed.pointsAttr, '10.0,20.0 110.0,20.0 110.0,120.0 190.0,180.0');
+
+  for (const progress of [0, 0.5, 1]) {
+    const expected = computePolylineProgress(pts, progress);
+    const actual = samplePrecomputedPolyline(precomputed, progress);
+    assert.ok(
+      Math.abs(actual.tip.x - expected.tip.x) < 1e-6,
+      `tip.x mismatch at progress=${progress}: ${actual.tip.x} vs ${expected.tip.x}`,
+    );
+    assert.ok(
+      Math.abs(actual.tip.y - expected.tip.y) < 1e-6,
+      `tip.y mismatch at progress=${progress}: ${actual.tip.y} vs ${expected.tip.y}`,
+    );
+    const expectedDashOffset = precomputed.totalLength * (1 - progress);
+    assert.ok(
+      Math.abs(actual.dashOffset - expectedDashOffset) < 1e-6,
+      `dashOffset mismatch at progress=${progress}: ${actual.dashOffset} vs ${expectedDashOffset}`,
+    );
+  }
+});
+
+test('samplePrecomputedPolyline handles empty, single-point, and zero-length strokes safely', async () => {
+  const { precomputePolyline, samplePrecomputedPolyline } = await import(
+    '../src/components/AgentPointerOverlay'
+  );
+
+  const empty = precomputePolyline([]);
+  assert.deepEqual(samplePrecomputedPolyline(empty, 0.5), {
+    tip: { x: 0, y: 0 },
+    dashOffset: 0,
+  });
+
+  const single = precomputePolyline([{ x: 42, y: 84 }]);
+  assert.equal(single.pointsAttr, '');
+  for (const progress of [0, 0.5, 1]) {
+    assert.deepEqual(samplePrecomputedPolyline(single, progress), {
+      tip: { x: 42, y: 84 },
+      dashOffset: 0,
+    });
+  }
+
+  const zeroLength = precomputePolyline([
+    { x: 50, y: 60 },
+    { x: 50, y: 60 },
+    { x: 50.0002, y: 60 },
+  ]);
+  for (const progress of [0, 0.5, 1]) {
+    const sampled = samplePrecomputedPolyline(zeroLength, progress);
+    assert.equal(sampled.dashOffset, 0);
+    assert.deepEqual(sampled.tip, { x: 50.0002, y: 60 });
+  }
+});
+
+test('AgentPointerOverlay renders transform-based cursor positioning, highlights, ripples, and stroke dasharray', async () => {
+  const { AgentPointerOverlay } = await import('../src/components/AgentPointerOverlay');
+  const win = { x: 100, y: 50, width: 1000, height: 500 };
+
+  // 1. Element highlight with edge-aware pill flip
+  const elemHighlight: LiveActivityHighlight = {
+    actionId: 'act-elem',
+    space: 'viewport_logical',
+    kind: 'element',
+    x: 850,
+    y: 480,
+    width: 100,
+    height: 40,
+    summary: 'Click Submit',
+    userDisplayName: 'Agent',
+  };
+  const elemHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, { highlight: elemHighlight, win }),
+  );
+  assert.match(elemHtml, /class="hi0-action-highlight"/);
+  assert.match(
+    elemHtml,
+    /class="hi0-agent-cursor"[^>]*style="transform:translate3d\(80cqw, 90cqh, 0\)"/,
+  );
+  assert.doesNotMatch(
+    elemHtml,
+    /class="hi0-agent-cursor"[^>]*style="[^"]*(?:left|top):/,
+    'Cursor must be positioned via CSS transform rather than inline left/top',
+  );
+  assert.match(elemHtml, /data-flip-left="true"/);
+  assert.match(elemHtml, /data-flip-up="true"/);
+
+  // 2. Click ripple
+  const clickHighlight: LiveActivityHighlight = {
+    actionId: 'act-click',
+    space: 'viewport_logical',
+    kind: 'click',
+    x: 300,
+    y: 150,
+    width: 0,
+    height: 0,
+  };
+  const clickHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, { highlight: clickHighlight, win }),
+  );
+  assert.match(clickHtml, /class="hi0-agent-pointer-ripple"/);
+
+  // 3. Animated stroke uses precomputed full points + stroke-dasharray / stroke-dashoffset
+  const strokeHighlight: LiveActivityHighlight = {
+    actionId: 'act-stroke',
+    space: 'viewport_logical',
+    kind: 'stroke',
+    x: 100,
+    y: 50,
+    width: 200,
+    height: 100,
+    points: [
+      { x: 100, y: 50 },
+      { x: 200, y: 50 },
+      { x: 200, y: 150 },
+    ],
+  };
+  const strokeHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, { highlight: strokeHighlight, win }),
+  );
+  assert.match(strokeHtml, /points="0\.0,0\.0 100\.0,0\.0 100\.0,100\.0"/);
+  assert.match(strokeHtml, /stroke-dasharray="200"/);
+  assert.match(strokeHtml, /stroke-dashoffset="200"/);
+
+  // 4. Zero-length stroke sets stroke-dashoffset="0" and places cursor at final point
+  const zeroStrokeHighlight: LiveActivityHighlight = {
+    actionId: 'act-zero-stroke',
+    space: 'viewport_logical',
+    kind: 'stroke',
+    x: 200,
+    y: 100,
+    width: 0,
+    height: 0,
+    points: [
+      { x: 200, y: 100 },
+      { x: 200, y: 100 },
+    ],
+  };
+  const zeroStrokeHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, { highlight: zeroStrokeHighlight, win }),
+  );
+  assert.match(zeroStrokeHtml, /stroke-dashoffset="0"/);
+  assert.match(
+    zeroStrokeHtml,
+    /class="hi0-agent-cursor"[^>]*style="transform:translate3d\(10cqw, 10cqh, 0\)"/,
+  );
+});
+
+test('AgentPointerOverlay avoids per-frame setProgress state updates and uses transform CSS container units', () => {
+  const src = readFileSync(
+    resolve(consoleRoot, 'src/components/AgentPointerOverlay.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(
+    src,
+    /\bsetProgress\b/,
+    'AgentPointerOverlay must not call setProgress on requestAnimationFrame',
+  );
+  assert.match(
+    src,
+    /usePrefersReducedMotion/,
+    'AgentPointerOverlay must subscribe to prefers-reduced-motion via a stateful effect',
+  );
+  assert.match(
+    src,
+    /mql\.addEventListener\('change'/,
+    'Reduced motion hook must subscribe to MediaQueryList change events',
+  );
+  assert.match(
+    src,
+    /useMemo\([\s\S]*formatActivitySummary\(highlight,\s*locale\)/,
+    'formatActivitySummary and shortSummary must be memoized by highlight and locale',
+  );
+  assert.match(
+    src,
+    /translate3d\(\$\{xPct\}cqw, \$\{yPct\}cqh, 0\)/,
+    'Cursor positioning must use translate3d with cqw/cqh container units',
+  );
+
+  const css = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  assert.match(
+    css,
+    /\.hi0-agent-pointer-layer\s*\{[^}]*container-type:\s*size;/s,
+    '.hi0-agent-pointer-layer must declare container-type: size',
+  );
+  assert.match(
+    css,
+    /\.hi0-agent-cursor\s*\{[^}]*left:\s*0;[^}]*top:\s*0;[^}]*will-change:\s*transform;[^}]*transition:\s*transform\s+180ms/s,
+    '.hi0-agent-cursor must anchor at left: 0; top: 0 and transition transform',
+  );
+  assert.doesNotMatch(
+    css,
+    /\.hi0-agent-cursor\s*\{[^}]*will-change:\s*left,\s*top/s,
+    '.hi0-agent-cursor must not declare will-change: left, top',
+  );
+});

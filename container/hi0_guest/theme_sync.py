@@ -18,7 +18,7 @@ def _update_gtk_ini_dark(path: str, prefer_dark: bool) -> None:
     lines: list[str] = []
     if os.path.isfile(path):
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            with open(path, encoding="utf-8", errors="ignore") as f:
                 lines = f.read().splitlines()
         except OSError:
             lines = []
@@ -102,7 +102,7 @@ def _parse_foot_osc_palette(mode: str, home_dir: str) -> bytes:
     if not src:
         return b""
     try:
-        with open(src, "r", encoding="utf-8", errors="ignore") as f:
+        with open(src, encoding="utf-8", errors="ignore") as f:
             raw_lines = f.read().splitlines()
     except OSError:
         return b""
@@ -165,7 +165,6 @@ def _discover_foot_ptys() -> list[str]:
         try:
             with open(
                 os.path.join(proc_root, name, "comm"),
-                "r",
                 encoding="utf-8",
                 errors="ignore",
             ) as f:
@@ -183,7 +182,6 @@ def _discover_foot_ptys() -> list[str]:
         try:
             with open(
                 os.path.join(proc_root, name, "stat"),
-                "r",
                 encoding="utf-8",
                 errors="ignore",
             ) as f:

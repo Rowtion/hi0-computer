@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,6 +23,29 @@ export const APPLE_CONTAINER_KERNEL_ARCHIVE_SHA256 =
 export const APPLE_CONTAINER_KERNEL_BINARY_NAME = 'vmlinux-6.18.56-208-debug';
 export const APPLE_CONTAINER_KERNEL_BINARY_SHA256 =
   '98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511';
+
+const ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS = new Set([
+  'dl.hi0.app',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function isAllowedAppleContainerDownloadUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_APPLE_CONTAINER_DOWNLOAD_HOSTS.has(host)) return true;
+  if (host === 'github.com' && /^\/apple\/container\/releases\/download\//i.test(parsed.pathname)) {
+    return true;
+  }
+  return false;
+}
 
 export type AppleContainerInstallPhase =
   | 'idle'
@@ -55,6 +78,9 @@ export interface AppleContainerInstallerOptions {
   fetchFn?: typeof fetch;
   openPkgFn?: (pkgPath: string) => Promise<void>;
   stallTimeoutMs?: number;
+  minParallelBytes?: number;
+  chunkSizeBytes?: number;
+  parallelConcurrency?: number;
 }
 
 export interface AppleContainerKernelMirrorOptions {
@@ -95,6 +121,9 @@ export class AppleContainerInstaller {
   private readonly fetchFn: typeof fetch;
   private readonly openPkgFn: (pkgPath: string) => Promise<void>;
   private readonly stallTimeoutMs: number;
+  private readonly minParallelBytes: number;
+  private readonly chunkSizeBytes: number;
+  private readonly parallelConcurrency: number;
   private inFlight: Promise<AppleContainerInstallSnapshot> | null = null;
   private snapshot: AppleContainerInstallSnapshot;
 
@@ -109,6 +138,9 @@ export class AppleContainerInstaller {
     this.fetchFn = options.fetchFn ?? fetch;
     this.openPkgFn = options.openPkgFn ?? defaultOpenPkg;
     this.stallTimeoutMs = options.stallTimeoutMs ?? 30_000;
+    this.minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
+    this.chunkSizeBytes = options.chunkSizeBytes ?? 8 * 1024 * 1024;
+    this.parallelConcurrency = Math.max(1, options.parallelConcurrency ?? 6);
     this.snapshot = {
       phase: 'idle',
       version: this.version,
@@ -170,6 +202,13 @@ export class AppleContainerInstaller {
         expectedSizeBytes: this.expectedSizeBytes,
         fetchFn: this.fetchFn,
         stallTimeoutMs: this.stallTimeoutMs,
+        validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
+        maxRedirects: 5,
+        parallel: {
+          minParallelBytes: this.minParallelBytes,
+          chunkSizeBytes: this.chunkSizeBytes,
+          concurrency: this.parallelConcurrency,
+        },
         label: 'Apple Container installer',
         onSourceSelected: ({ url, totalBytes }) =>
           this.update({
@@ -240,15 +279,20 @@ export async function ensureAppleContainerKernelFromMirror(
   const workDir = mkdtempSync(join(tmpdir(), 'hi0-apple-kernel-'));
   try {
     const archivePath = join(workDir, APPLE_CONTAINER_KERNEL_ARCHIVE_FILENAME);
-    await downloadSingleStream({
+    const streamRes = await downloadSingleStream({
       url: mirrorUrl,
       destPath: archivePath,
       fetchFn,
       stallTimeoutMs: 30_000,
       signal: options.signal,
+      validateRedirectUrl: isAllowedAppleContainerDownloadUrl,
+      maxRedirects: 5,
     });
 
-    const archiveSha = await computeFileSha256(archivePath);
+    const archiveSha =
+      streamRes.sha256 && statSync(archivePath).size === streamRes.downloadedBytes
+        ? streamRes.sha256
+        : await computeFileSha256(archivePath);
     if (archiveSha !== expectedArchiveSha256) {
       throw new Error(
         `Kernel archive checksum mismatch (expected ${expectedArchiveSha256.slice(0, 12)}, got ${archiveSha.slice(0, 12)})`,

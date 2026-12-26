@@ -5,6 +5,7 @@ src = ["container"]
 
 [tool.ruff.lint]
 # Uses Ruff's default strict rule set across container/ without broad ignores.
+extend-select = ["UP015"]
 
 [tool.ruff.format]
 quote-style = "double"

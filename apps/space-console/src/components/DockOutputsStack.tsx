@@ -14,7 +14,7 @@ import { useI18n } from '../i18n';
 import { buildOutputThumbUrl, isImageOutputItem } from '../lib/outputs-model';
 import { OutputFileIcon } from './OutputFileIcon';
 import { OutputThumbnail } from './OutputThumbnail';
-import { RollingNumber } from '../agent-island';
+import { RollingNumber } from '../agent-island/MotionPrimitives';
 import { StatusBadge } from '../ui';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;

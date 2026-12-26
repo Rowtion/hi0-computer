@@ -91,7 +91,7 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   RUNTIME_DIR="$RESOURCES_DIR/runtime"
   mkdir -p "$RUNTIME_DIR/packages" "$RUNTIME_DIR/apps/space-console"
 
-  NODE_VERSION="${HI0_NODE_VERSION:-22.14.0}"
+  NODE_VERSION="${HI0_NODE_VERSION:-22.15.0}"
   NODE_SRC="${HI0_NODE_BIN:-}"
 
   is_standalone_node() {
@@ -137,6 +137,10 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
     fi
 
     case "$version" in
+      22.15.0)
+        printf '%s\n' "92eb58f54d172ed9dee320b8450f1390db629d4262c936d5c074b25a110fed02"
+        return 0
+        ;;
       22.14.0)
         printf '%s\n' "e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42"
         return 0
@@ -289,7 +293,7 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   # so first boot runs locally with zero secondary CDN downloads.
   BUNDLED_IMG_SRC_DIR="${HI0_BUNDLED_RUNTIME_IMAGE_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
   BUNDLED_IMG_FILE="${HI0_BUNDLED_RUNTIME_IMAGE_PATH:-}"
-  if [[ -z "$BUNDLED_IMG_FILE" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" ]]; then
+  if [[ -z "$BUNDLED_IMG_FILE" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.zst" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar" && ! -f "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" ]]; then
     if [[ "${HI0_AUTO_EXPORT_RUNTIME_IMAGE:-0}" == "1" ]]; then
       echo "Exporting local arm64 OCI runtime image for offline bundling..."
       HI0_RUNTIME_ARCH=arm64 HI0_EXPORT_FORMAT=oci HI0_RELEASE_OUT_DIR="$BUNDLED_IMG_SRC_DIR" \
@@ -311,6 +315,7 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   elif [[ -d "$BUNDLED_IMG_SRC_DIR" ]]; then
     FOUND_ARM64_ARCHIVE=""
     for cand in \
+      "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.zst" \
       "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar.gz" \
       "$BUNDLED_IMG_SRC_DIR/hi0-runtime-v1-arm64.tar"; do
       if [[ -f "$cand" ]]; then

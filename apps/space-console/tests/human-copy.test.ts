@@ -3,17 +3,19 @@ import { register } from 'node:module';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DEFAULT_LOCALE, getLocale, setLocale } from '../src/i18n';
+import { DEFAULT_LOCALE, getLocale, loadI18nNamespace, setLocale } from '../src/i18n';
+import {
+  formatRuntimeEnvironmentSummary,
+  presentDoctorCheck,
+} from '../src/lib/diagnostics-copy';
 import {
   buildApprovalTechnicalDetails,
   formatApprovalPreview,
   formatApprovalPreviewLines,
   formatConnectorActionTitle,
   formatConnectorName,
-  formatRuntimeEnvironmentSummary,
   formatTraceToolLabel,
   humanizeIdentifier,
-  presentDoctorCheck,
   type ApprovalPresentationInput,
 } from '../src/lib/human-copy';
 
@@ -147,7 +149,11 @@ test('formatTraceToolLabel maps known Spirit Orb tools to localized phrases and 
   assert.equal(formatTraceToolLabel('custom_ml_pipeline', 'zh-Hans'), 'Custom ml pipeline');
 });
 
-test('formatRuntimeEnvironmentSummary formats OS, architecture, and runtime cleanly in EN and ZH', () => {
+test('formatRuntimeEnvironmentSummary formats OS, architecture, and runtime cleanly in EN and ZH', async () => {
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   assert.equal(
     formatRuntimeEnvironmentSummary(
       { version: '0.4.0', platform: 'darwin', arch: 'arm64', runtimeKind: 'apple-container' },
@@ -178,7 +184,11 @@ test('formatRuntimeEnvironmentSummary formats OS, architecture, and runtime clea
   );
 });
 
-test('presentDoctorCheck maps known and unknown checks to plain copy, exposes direct settings navigation, and moves CLI/URLs to technicalDetails', () => {
+test('presentDoctorCheck maps known and unknown checks to plain copy, exposes direct settings navigation, and moves CLI/URLs to technicalDetails', async () => {
+  await Promise.all([
+    loadI18nNamespace('settings', 'en'),
+    loadI18nNamespace('settings', 'zh-Hans'),
+  ]);
   const nodePass = presentDoctorCheck(
     {
       id: 'node-version',

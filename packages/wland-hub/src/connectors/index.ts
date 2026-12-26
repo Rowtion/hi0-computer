@@ -455,8 +455,7 @@ export function createConnectorSubsystem(
 
     if (!options.onSlackInboundTask) {
       slack.setInboundTaskHandler(async (task) => {
-        const status = host.getStatus();
-        if (!status.configured) {
+        if (!host.isConfigured()) {
           await task.replyInThread(
             'Hi0 Managed Agent has no active model provider configured yet. Open Hi0 Settings -> Agent & Models to connect one.',
           );
@@ -489,8 +488,7 @@ export function createConnectorSubsystem(
 
     if (!options.onTelegramInboundTask) {
       telegram.setInboundTaskHandler(async (task) => {
-        const status = host.getStatus();
-        if (!status.configured) {
+        if (!host.isConfigured()) {
           await task.reply(
             'Hi0 Managed Agent has no active model provider configured yet. Open Hi0 Settings -> Agent & Models to connect one.',
           );

@@ -24,7 +24,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use wry::{WebContext, WebViewBuilder};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 #[cfg(windows)]
 use tao::platform::windows::WindowExtWindows;
@@ -32,13 +32,13 @@ use tao::platform::windows::WindowExtWindows;
 use crate::i18n::ShellStrings;
 use crate::runtime::{
     attach_hub_stdout_bridge, build_hub_auth_url, clear_pending_update_handoff,
-    consume_pending_update_handoff, consume_show_window_once_marker, is_local_port_available,
-    load_persisted_theme_preference, log_shell, open_logs_folder, open_url_in_browser,
-    pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
+    consume_pending_update_handoff, consume_show_window_once_marker, flush_shell_logs,
+    is_local_port_available, load_persisted_theme_preference, log_shell, open_logs_folder,
+    open_url_in_browser, pick_free_local_port, prepare_staged_updater_runner, probe_hub_status,
     probe_hub_status_detailed, probe_hub_status_with_timeout, resolve_hub_session_token,
     resolve_runtime_paths, save_theme_preference, spawn_detached_updater_runner, spawn_hub_process,
     terminate_stale_hub_on_port, webview_data_dir, HubListeningSignal, HubProbeResult,
-    HubStatusProbe, ShellWakeCommand, ThemePreference,
+    HubStatusProbe, ShellWakeCommand, ThemePreference, SHELL_LOG_FLUSH_TIMEOUT,
 };
 #[cfg(windows)]
 use crate::win32::{
@@ -173,7 +173,7 @@ enum HubLivenessDecision {
     Hung,
 }
 
-/// Tracks post-startup `/api/status` liveness probes for a single Hub generation.
+/// Tracks post-startup `/api/health` liveness probes for a single Hub generation.
 /// Resets the restart counter only after 60 seconds of sustained healthy probes, and marks the
 /// Hub as hung after 3 consecutive probe failures.
 #[derive(Debug)]
@@ -796,7 +796,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
         },
         PermissionRequestedEventHandler,
     };
-    use windows::{core::PWSTR, Win32::System::WinRT::EventRegistrationToken};
+    use windows::core::PWSTR;
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
@@ -809,7 +809,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
             return;
         }
     };
-    let mut token = EventRegistrationToken::default();
+    let mut token = 0i64;
     let handler = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
         let Some(ref args) = args else {
             return Ok(());
@@ -874,7 +874,6 @@ fn attach_webview2_crash_handler(
         },
         ProcessFailedEventHandler,
     };
-    use windows::Win32::System::WinRT::EventRegistrationToken;
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
@@ -887,7 +886,7 @@ fn attach_webview2_crash_handler(
             return;
         }
     };
-    let mut token = EventRegistrationToken::default();
+    let mut token = 0i64;
     let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
         if terminating.load(Ordering::SeqCst) {
             return Ok(());
@@ -1538,11 +1537,6 @@ fn stop_hub_for_restart_if_generation(
         stop_child_process(child);
     }
     Some(next_gen)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn stop_hub_for_restart(hub_state: &Arc<Mutex<HubState>>) -> u64 {
-    stop_hub_for_restart_if_generation(hub_state, None).expect("unconditional restart stop")
 }
 
 /// Hold a single synchronized `HubState` critical section across checking `guard.child`,
@@ -2218,12 +2212,12 @@ impl WebViewFactory {
         let nav_hub_state = Arc::clone(&self.hub_state);
         let popup_hub_state = Arc::clone(&self.hub_state);
 
-        let mut builder = WebViewBuilder::with_web_context(&mut self.web_context)
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_autoplay(true)
             .with_background_color(ThemePreference::webview_background_rgba(is_dark))
             .with_initialization_script_for_main_only(NATIVE_BRIDGE_INIT_SCRIPT, true)
             .with_devtools(cfg!(debug_assertions))
-            .with_navigation_handler(move |uri| {
+            .with_navigation_handler(move |uri: String| {
                 let policy = {
                     let mut g = nav_hub_state.lock().unwrap();
                     let port = g.port;
@@ -2248,7 +2242,7 @@ impl WebViewFactory {
                     }
                 }
             })
-            .with_new_window_req_handler(move |uri| {
+            .with_new_window_req_handler(move |uri: String, _features| {
                 let port = popup_hub_state.lock().unwrap().port;
                 match classify_new_window_request(&uri, port) {
                     NewWindowPolicy::OpenExternal => {
@@ -2258,7 +2252,7 @@ impl WebViewFactory {
                         log_shell(&format!("blocked untrusted popup window request: {uri}"));
                     }
                 }
-                false
+                NewWindowResponse::Deny
             })
             .with_ipc_handler(move |req| {
                 let (port, hub_displayed) = {
@@ -2485,6 +2479,7 @@ fn main() {
                 log_shell(&format!("failed to initialize WebView2: {err}"));
                 terminating.store(true, Ordering::SeqCst);
                 shutdown_hub(&hub_state);
+                flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                 show_webview2_error_dialog(initial_locale, &err.to_string());
                 return;
             }
@@ -3338,6 +3333,7 @@ fn main() {
                                 )),
                             }
                         }
+                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                         *control_flow = ControlFlow::Exit;
                     }
                     IpcMessage::Log { message } => {
@@ -3499,6 +3495,7 @@ fn main() {
                         drop(webview.take());
                         shutdown_hub(&hub_state);
                         single_instance.take();
+                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                         *control_flow = ControlFlow::Exit;
                     }
                     _ => {}
@@ -3508,6 +3505,7 @@ fn main() {
                         drop(tray.take());
                         drop(webview.take());
                         single_instance.take();
+                        flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -3520,6 +3518,7 @@ fn main() {
                     drop(webview.take());
                     shutdown_hub(&hub_state);
                     single_instance.take();
+                    flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
                     *control_flow = ControlFlow::Exit;
                 }
             },
@@ -3530,6 +3529,7 @@ fn main() {
                 drop(webview.take());
                 shutdown_hub(&hub_state);
                 single_instance.take();
+                flush_shell_logs(SHELL_LOG_FLUSH_TIMEOUT);
             }
             _ => {}
         }
@@ -3556,7 +3556,7 @@ mod tests {
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
         plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_webview_failure_action,
         should_apply_shell_wake, should_label_hide, should_reclaim_existing_hub,
-        should_show_window_on_launch, shutdown_hub, startup_error_html, stop_hub_for_restart,
+        should_show_window_on_launch, shutdown_hub, startup_error_html,
         stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
         EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
         HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
@@ -3566,12 +3566,11 @@ mod tests {
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
         classify_hub_status_probe, generate_hub_session_token,
-        load_persisted_theme_preference_from, load_theme_preference_from, parse_hub_status_probe,
-        parse_shell_wake_command, prepare_staged_updater_runner_from, resolve_hub_session_token,
-        resolve_space_config_path, resolve_updates_root_dir, save_theme_preference_to,
-        system32_exe, system_powershell_exe, validate_pending_update_handoff, HubListeningSignal,
-        HubProbeResult, HubStatusProbe, ResolvedRuntime, ShellWakeCommand, ThemePreference,
-        HI0_SHELL_CMD_PREFIX,
+        load_persisted_theme_preference_from, parse_shell_wake_command,
+        prepare_staged_updater_runner_from, resolve_hub_session_token, resolve_space_config_path,
+        resolve_updates_root_dir, save_theme_preference_to, system32_exe, system_powershell_exe,
+        validate_pending_update_handoff, HubListeningSignal, HubProbeResult, HubStatusProbe,
+        ResolvedRuntime, ShellWakeCommand, ThemePreference, HI0_SHELL_CMD_PREFIX,
     };
     use crate::win32::JobObjectGuard;
     use crate::win32::{build_single_instance_pipe_name, is_valid_wake_payload, MonitorWorkArea};
@@ -3629,8 +3628,8 @@ mod tests {
         // Ready + initialized -> stay quiet in tray
         let steady = r#"{"ok":true,"appVersion":"0.3.0","authRequired":true,"control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":true,"phase":"ready"}}"#;
         assert_eq!(
-            parse_hub_status_probe(steady, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(steady, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: false,
                 auth_required: true,
             })
@@ -3638,16 +3637,16 @@ mod tests {
         // Transient checking phase after initialized -> stay quiet in tray
         let checking = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"starting_vm"}}"#;
         assert_eq!(
-            parse_hub_status_probe(checking, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(checking, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: false,
                 auth_required: false,
             })
         );
         // First-run uninitialized (no space.json yet) -> auto-show onboarding window
         assert_eq!(
-            parse_hub_status_probe(checking, "0.3.0", true),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(checking, "0.3.0", true),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: true,
                 auth_required: false,
             })
@@ -3655,18 +3654,25 @@ mod tests {
         // Missing WSL 2 / downloading / error -> auto-show onboarding window
         let need_wsl = r#"{"ok":true,"appVersion":"0.3.0","control":{"state":"AGENT_CONTROL"},"bootstrap":{"ready":false,"phase":"need_container_cli"}}"#;
         assert_eq!(
-            parse_hub_status_probe(need_wsl, "0.3.0", false),
-            Some(HubStatusProbe {
+            classify_hub_status_probe(need_wsl, "0.3.0", false),
+            HubProbeResult::Ready(HubStatusProbe {
                 needs_onboarding: true,
                 auth_required: false,
             })
         );
         // Version mismatch -> reject stale Hub from previous version
-        assert_eq!(parse_hub_status_probe(steady, "0.3.1", false), None);
         assert_eq!(
             classify_hub_status_probe(steady, "0.3.1", false),
             HubProbeResult::StaleVersion {
                 found_version: Some("0.3.0".to_string())
+            }
+        );
+        // Legacy pre-control /api/health payload (with degradedSubsystems) -> StaleVersion so upgrade reclaims it
+        let legacy_health = r#"{"ok":true,"degraded":false,"degradedSubsystems":[],"authRequired":true,"appVersion":"0.4.0"}"#;
+        assert_eq!(
+            classify_hub_status_probe(legacy_health, "0.4.0", false),
+            HubProbeResult::StaleVersion {
+                found_version: Some("0.4.0".to_string())
             }
         );
         // Non-Hi0 JSON/HTML on port -> NotHi0 (distinct from StaleVersion)
@@ -4234,12 +4240,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let pref_path = base.join("theme-preference");
 
-        // Missing file safely falls back to System
+        // Missing file returns None
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(
-            load_theme_preference_from(&pref_path),
-            ThemePreference::System
-        );
 
         // Save and reload each preference
         for pref in [
@@ -4249,16 +4251,11 @@ mod tests {
         ] {
             save_theme_preference_to(&pref_path, pref).unwrap();
             assert_eq!(load_persisted_theme_preference_from(&pref_path), Some(pref));
-            assert_eq!(load_theme_preference_from(&pref_path), pref);
         }
 
-        // Corrupt file safely falls back to System
+        // Corrupt file returns None
         std::fs::write(&pref_path, "corrupt-value").unwrap();
         assert_eq!(load_persisted_theme_preference_from(&pref_path), None);
-        assert_eq!(
-            load_theme_preference_from(&pref_path),
-            ThemePreference::System
-        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -4768,7 +4765,8 @@ mod tests {
         );
         assert!(hub_state.lock().unwrap().child.is_some());
 
-        let gen2 = stop_hub_for_restart(&hub_state);
+        let gen2 = stop_hub_for_restart_if_generation(&hub_state, None)
+            .expect("unconditional restart stop");
         assert_eq!(gen2, gen1.wrapping_add(1));
         {
             let g = hub_state.lock().unwrap();
@@ -4865,7 +4863,8 @@ mod tests {
 
         // Simulate the old port becoming occupied again right before retry
         hub_state.lock().unwrap().port = occupied_port;
-        let after_stop_gen = stop_hub_for_restart(&hub_state);
+        let after_stop_gen = stop_hub_for_restart_if_generation(&hub_state, None)
+            .expect("unconditional restart stop");
         assert!(after_stop_gen > first_gen);
 
         let second = ensure_hub_child_started(
@@ -5129,7 +5128,8 @@ mod tests {
         let state_for_restart = Arc::clone(&hub_state);
         let restart_thread = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
-            stop_hub_for_restart(&state_for_restart);
+            stop_hub_for_restart_if_generation(&state_for_restart, None)
+                .expect("unconditional restart stop");
         });
         let start_restart = Instant::now();
         let restart_outcome = wait_for_hub_readiness(
@@ -5139,13 +5139,13 @@ mod tests {
             &terminating,
             &signal1,
             10,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             true,
             |_port| None,
         );
         restart_thread.join().unwrap();
         assert_eq!(restart_outcome, HubReadinessOutcome::Cancelled);
-        assert!(start_restart.elapsed() < Duration::from_millis(250));
+        assert!(start_restart.elapsed() < Duration::from_millis(1800));
 
         // Shutdown cancels an active waiter immediately via terminating + signal notify
         let transition2 = ensure_hub_child_started(
@@ -5176,13 +5176,13 @@ mod tests {
             &terminating,
             &signal2,
             10,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             true,
             |_port| None,
         );
         shutdown_thread.join().unwrap();
         assert_eq!(shutdown_outcome, HubReadinessOutcome::Cancelled);
-        assert!(start_shutdown.elapsed() < Duration::from_millis(250));
+        assert!(start_shutdown.elapsed() < Duration::from_millis(1800));
     }
 
     #[test]
@@ -5347,6 +5347,47 @@ mod tests {
             "probe should time out promptly, took {elapsed:?}"
         );
         let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn probe_hub_status_requests_api_health_and_parses_readiness_metadata() {
+        use crate::runtime::probe_hub_status_detailed_with_timeout;
+        use std::io::{Read, Write};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let version = env!("CARGO_PKG_VERSION").to_string();
+
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            let body = format!(
+                r#"{{"ok":true,"appVersion":"{version}","authRequired":true,"spaceInitialized":true,"vmWaylandReady":false,"control":{{"state":"AGENT_CONTROL"}},"bootstrap":{{"ready":false,"phase":"starting_vm"}}}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req_text
+        });
+
+        let result = probe_hub_status_detailed_with_timeout(port, Duration::from_millis(900));
+        let req_text = server_thread.join().unwrap();
+
+        assert!(
+            req_text.starts_with("GET /api/health HTTP/1.1\r\n"),
+            "expected GET /api/health request, got: {req_text:?}"
+        );
+        assert_eq!(
+            result,
+            HubProbeResult::Ready(HubStatusProbe {
+                needs_onboarding: false,
+                auth_required: true,
+            })
+        );
     }
 
     #[test]

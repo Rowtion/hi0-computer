@@ -321,7 +321,7 @@ test('isAllowedViewerApiRoute denies GET, POST, and DELETE /api/gemini/key regar
   }
 });
 
-test('GeminiKeyVault leaves loaded unlatched on helper timeout or exit code 1 and recovers on subsequent read', () => {
+test('GeminiKeyVault leaves loaded unlatched on helper timeout or exit code 1 and recovers asynchronously after backoff', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-vault-transient-read-'));
   const helperPath = join(root, 'flaky-helper.mjs');
   const statePath = join(root, 'state.json');
@@ -360,26 +360,40 @@ if (state.mode === 'timeout') {
       baseDataDir: join(root, 'data'),
       nativeHelperPath: helperPath,
       nativeBackend: 'windows-dpapi',
-      nativeHelperTimeoutMs: 500,
+      nativeHelperTimeoutMs: 600,
+      failureBackoffBaseMs: 40,
+      failureBackoffMaxMs: 80,
     });
 
-    // 1. Timeout on first read returns null without latching loaded = true
+    // 1. Timeout on first read returns null without latching loaded = true and arms backoff
     assert.equal(vault.getKey(), null);
+    assert.equal((JSON.parse(readFileSync(statePath, 'utf8')) as { calls: number }).calls, 1);
 
-    // 2. Exit code 1 on second read also returns null without latching loaded = true
+    // Inside backoff window, repeated reads serve from cache without spawning helper
+    assert.equal(vault.getKey(), null);
+    assert.equal((JSON.parse(readFileSync(statePath, 'utf8')) as { calls: number }).calls, 1);
+
+    // 2. After backoff expires, exit code 1 on async refresh also leaves loaded = false
+    await new Promise((r) => setTimeout(r, 55));
     writeFileSync(
       statePath,
       JSON.stringify({ mode: 'exit1', calls: 1, secret }),
       'utf8',
     );
+    await vault.refreshAsync();
     assert.equal(vault.getKey(), null);
+    assert.equal((JSON.parse(readFileSync(statePath, 'utf8')) as { calls: number }).calls, 2);
 
-    // 3. Once helper recovers, subsequent read succeeds and latches the saved key
+    // 3. Once helper recovers and backoff expires, next read schedules async refresh and latches the saved key
     writeFileSync(
       statePath,
       JSON.stringify({ mode: 'ok', calls: 2, secret }),
       'utf8',
     );
+    await new Promise((r) => setTimeout(r, 95));
+    // First read after backoff expiry triggers non-blocking refreshAsync() and returns cached null immediately
+    assert.equal(vault.getKey(), null);
+    await vault.refreshAsync();
     assert.equal(vault.getKey(), secret);
     assert.equal(vault.getStorageBackend(), 'windows-dpapi');
 
@@ -395,7 +409,7 @@ if (state.mode === 'timeout') {
   }
 });
 
-test('GeminiKeyVault retries after transient native helper read failures (exit code 1 and timeout) and caches definitive not-found (exit code 2)', () => {
+test('GeminiKeyVault backs off transient native helper read failures (exit code 1 and timeout), recovers asynchronously, and caches definitive not-found (exit code 2)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-vault-retry-test-'));
   const helperPath = join(root, 'mock-retry-helper.mjs');
   const statePath = join(root, 'state.json');
@@ -447,41 +461,54 @@ if (action === 'get') {
   };
 
   try {
-    // 1. Transient exit code 1 -> returns null without latching loaded, then recovers on exit 0
+    // 1. Transient exit code 1 -> suppresses retries during backoff, then recovers asynchronously after backoff expires
     writeFileSync(statePath, JSON.stringify({ mode: 'exit1' }));
     const vault1 = new GeminiKeyVault({
       baseDataDir: join(root, 'data1'),
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
       nativeHelperTimeoutMs: 2_000,
+      failureBackoffBaseMs: 40,
+      failureBackoffMaxMs: 80,
     });
     assert.equal(vault1.getKey(), null);
     assert.equal(vault1.getStatus().configured, false);
-    assert.equal(readGetCount(), 2, 'transient exit code 1 must not latch loaded');
+    assert.equal(readGetCount(), 1, 'reads within failure backoff window must not re-spawn helper');
 
     writeFileSync(statePath, JSON.stringify({ mode: 'found', secret }));
+    await new Promise((r) => setTimeout(r, 55));
+    // Triggers non-blocking background refresh
+    assert.equal(vault1.getKey(), null);
+    await vault1.refreshAsync();
     assert.equal(vault1.getKey(), secret);
     assert.equal(vault1.getStatus().configured, true);
     // Once found, loaded is latched so no further helper get calls occur
     const countAfterFound = readGetCount();
+    assert.equal(countAfterFound, 2);
     assert.equal(vault1.getKey(), secret);
     assert.equal(readGetCount(), countAfterFound);
 
-    // 2. Transient timeout -> returns null without latching loaded, then recovers on exit 0
+    // 2. Transient timeout -> suppresses retries during backoff, then recovers asynchronously after backoff expires
     writeFileSync(countPath, '');
     writeFileSync(statePath, JSON.stringify({ mode: 'timeout' }));
     const vault2 = new GeminiKeyVault({
       baseDataDir: join(root, 'data2'),
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
-      nativeHelperTimeoutMs: 400,
+      nativeHelperTimeoutMs: 600,
+      failureBackoffBaseMs: 40,
+      failureBackoffMaxMs: 80,
     });
     assert.equal(vault2.getKey(), null);
-    assert.equal(readGetCount(), 1);
+    assert.equal(vault2.getKey(), null);
+    assert.equal(readGetCount(), 1, 'timeout must arm failure backoff');
 
     writeFileSync(statePath, JSON.stringify({ mode: 'found', secret }));
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(vault2.getKey(), null);
+    await vault2.refreshAsync();
     assert.equal(vault2.getKey(), secret);
-    assert.equal(readGetCount(), 2, 'timeout must retry on subsequent getKey()');
+    assert.equal(readGetCount(), 2, 'timeout must recover asynchronously after backoff expiry');
 
     // 3. Definitive not-found (exit code 2) -> latches loaded = true so later calls do not re-invoke helper
     writeFileSync(countPath, '');
@@ -922,6 +949,100 @@ if (action === 'set') {
   } finally {
     console.warn = origWarn;
     await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault.warmupAsync deduplicates in-flight refreshes, suppresses blocking reads during outage, and preserves setKey over stale refresh', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-warmup-backoff-'));
+  const helperPath = join(root, 'slow-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const countPath = join(root, 'count.log');
+  const secret = 'AIzaSyWarmupRecoveredSecret12345678';
+  const writtenSecret = 'AIzaSyWrittenWhileWarmupInFlight9999';
+
+  writeFileSync(statePath, JSON.stringify({ mode: 'fail', delayMs: 80, secret }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, appendFileSync } from 'node:fs';
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  appendFileSync(${JSON.stringify(countPath)}, 'get\\n');
+  setTimeout(() => {
+    if (state.mode === 'ok') {
+      process.stdout.write(state.secret);
+      process.exit(0);
+    }
+    process.exit(1);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  readFileSync(0, 'utf8');
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readCount = (): number => {
+    try {
+      return readFileSync(countPath, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  try {
+    const vault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      failureBackoffBaseMs: 50,
+      failureBackoffMaxMs: 200,
+    });
+
+    // Concurrent warmupAsync() and refreshAsync() calls share one in-flight child process
+    const p1 = vault.warmupAsync();
+    const p2 = vault.refreshAsync();
+    // Synchronous reads while warmup is in flight return immediately without spawning execFileSync
+    const readStart = performance.now();
+    assert.equal(vault.getKey(), null);
+    assert.equal(vault.getStatus().configured, false);
+    assert.ok(performance.now() - readStart < 25, 'reads during in-flight warmup must be non-blocking');
+
+    await Promise.all([p1, p2]);
+    assert.equal(readCount(), 1, 'concurrent warmupAsync/refreshAsync must deduplicate to a single spawn');
+
+    // Repeated reads inside backoff window spawn zero helpers
+    for (let i = 0; i < 10; i++) {
+      assert.equal(vault.getKey(), null);
+    }
+    assert.equal(readCount(), 1, 'reads inside backoff window must not spawn helper');
+
+    // Recover helper and wait for backoff expiry -> next read schedules one async refresh
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 20, secret }), 'utf8');
+    await new Promise((r) => setTimeout(r, 65));
+    assert.equal(vault.getKey(), null);
+    await vault.refreshAsync();
+    assert.equal(vault.getKey(), secret);
+    assert.equal(readCount(), 2, 'recovery after backoff expiry must trigger one async refresh');
+
+    // Verify setKey() during an in-flight warmup is never overwritten when the stale refresh finishes
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 80, secret }), 'utf8');
+    const vault2 = new GeminiKeyVault({
+      baseDataDir: join(root, 'data2'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+    });
+    const staleWarmup = vault2.warmupAsync();
+    vault2.setKey(writtenSecret);
+    await staleWarmup;
+    assert.equal(vault2.getKey(), writtenSecret, 'stale in-flight warmup must not overwrite newer setKey()');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

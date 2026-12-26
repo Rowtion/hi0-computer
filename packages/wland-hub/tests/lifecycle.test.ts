@@ -597,3 +597,106 @@ test('startup failures in resolveContainerEgressEndpoint and options.vm.status a
     await hub.close();
   }
 });
+
+test('GET /api/health returns non-blocking readiness metadata without calling options.vm.status()', async () => {
+  let statusCalls = 0;
+  let cachedWaylandReady = false;
+  let releaseBlockedStatus: () => void = () => undefined;
+
+  const vm = createStubVm({
+    status: async () => {
+      statusCalls += 1;
+      // Simulate a cold-boot VM status probe that blocks until released
+      await new Promise<void>((resolve) => {
+        releaseBlockedStatus = resolve;
+      });
+      return {
+        runtime: 'wsl2',
+        vmName: 'hi0-computer',
+        image: 'hi0-runtime:v1',
+        guestArch: 'amd64',
+        vmRunning: false,
+        waylandReady: cachedWaylandReady,
+        firewallActive: false,
+        blockedCidrs: [],
+        workspaceDir: '/workspace',
+        apps: [],
+      };
+    },
+    getCachedStatus: () => {
+      throw new Error('GET /api/health must use side-effect-free peekCachedStatus() instead of getCachedStatus()');
+    },
+    peekCachedStatus: () => ({
+      runtime: 'wsl2',
+      vmName: 'hi0-computer',
+      image: 'hi0-runtime:v1',
+      guestArch: 'amd64',
+      vmRunning: cachedWaylandReady,
+      waylandReady: cachedWaylandReady,
+      firewallActive: false,
+      blockedCidrs: [],
+      workspaceDir: '/workspace',
+      apps: [],
+    }),
+  });
+
+  const bootstrapSnap = {
+    phase: 'starting_vm',
+    ready: false,
+    message: 'Starting runtime...',
+    progress: 40,
+  };
+  const fakeBootstrap = {
+    getSnapshot: () => ({ ...bootstrapSnap }),
+  } as unknown as NonNullable<Parameters<typeof createHubServer>[0]>['bootstrap'];
+
+  const hub = await createHubServer({
+    port: 0,
+    hostBrowser: null,
+    vm,
+    initialVmRunning: false,
+    bootstrap: fakeBootstrap,
+  });
+
+  try {
+    assert.equal(statusCalls, 0, 'startup with initialVmRunning must not call vm.status()');
+
+    const startedAt = Date.now();
+    const res1 = await fetch(`${hub.url}/api/health`);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(res1.status, 200);
+    assert.ok(elapsedMs < 500, `GET /api/health should respond immediately, took ${elapsedMs}ms`);
+    assert.equal(statusCalls, 0, 'GET /api/health must never call options.vm.status()');
+
+    const body1 = (await res1.json()) as {
+      ok: boolean;
+      appVersion: string;
+      authRequired: boolean;
+      spaceInitialized: boolean;
+      control: { state: string };
+      vmWaylandReady: boolean;
+      bootstrap: { phase: string; ready: boolean };
+    };
+    assert.equal(body1.ok, true);
+    assert.equal(typeof body1.appVersion, 'string');
+    assert.ok(body1.appVersion.length > 0);
+    assert.equal(body1.authRequired, true);
+    assert.equal(typeof body1.spaceInitialized, 'boolean');
+    assert.equal(typeof body1.control?.state, 'string');
+    assert.equal(body1.vmWaylandReady, false);
+    assert.equal(body1.bootstrap?.phase, 'starting_vm');
+    assert.equal(body1.bootstrap?.ready, false);
+
+    // Flip cached status waylandReady to true and verify /api/health reflects it without calling vm.status()
+    cachedWaylandReady = true;
+    const res2 = await fetch(`${hub.url}/api/health`);
+    assert.equal(res2.status, 200);
+    const body2 = (await res2.json()) as { vmWaylandReady: boolean };
+    assert.equal(body2.vmWaylandReady, true);
+    assert.equal(statusCalls, 0, 'GET /api/health must still never call options.vm.status()');
+  } finally {
+    releaseBlockedStatus?.();
+    await hub.close();
+  }
+});
+

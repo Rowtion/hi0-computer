@@ -294,7 +294,6 @@ test('Two-class host surface routing matrix (Class 1 embedded-first vs Class 2 s
 test('Hub E2E: /api/browser/clear-data enforces host session (403 for viewerToken) and two-class shell wake respects live embedded viewers', async () => {
   assert.equal(isAllowedViewerApiRoute('POST', '/api/browser/clear-data', true), false);
   assert.equal(isAllowedViewerApiRoute('POST', '/api/browser/clear-data', false), false);
-  assert.equal(isAllowedViewerApiRoute('POST', '/api/host-browser/clear-data', true), false);
 
   const root = mkdtempSync(join(tmpdir(), 'hi0-wake-e2e-'));
   const shellCommands: Array<Record<string, unknown>> = [];

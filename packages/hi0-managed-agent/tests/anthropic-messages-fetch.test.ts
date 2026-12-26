@@ -10,6 +10,7 @@ import {
   createAnthropicMessagesFetch,
   resolveAnthropicThinkingBudget,
   supportsAnthropicExtendedThinking,
+  translateOpenAIChatToAnthropicMessages,
 } from '../src/anthropic-messages-fetch.js';
 import {
   LlmFetchTimeoutError,
@@ -749,5 +750,631 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     assert.equal(attempts, 2);
     const body = (await res.json()) as { choices: Array<{ message: { content: string } }> };
     assert.equal(body.choices[0]?.message.content, 'recovered-anthropic');
+  });
+
+  it('bounds a 10-step visual turn to the configured inline tool-result screenshots while preserving tool_use_id, alternating roles, user images, and placeholders', () => {
+    const userImgData = `USERIMG_${'u'.repeat(120)}`;
+    const stepImageData = (step: number) => `STEP_${step}_${'x'.repeat(80)}`;
+
+    const messages: Array<Record<string, unknown>> = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Complete the 10-step desktop workflow.' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${userImgData}` } },
+        ],
+      },
+    ];
+
+    for (let step = 1; step <= 10; step += 1) {
+      messages.push({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: `toolu_step_${step}`,
+            type: 'function',
+            function: { name: 'hi0_screenshot', arguments: JSON.stringify({ step }) },
+          },
+        ],
+      });
+      // Include image-only tool results on odd steps to verify non-empty placeholder content.
+      messages.push({
+        role: 'tool',
+        tool_call_id: `toolu_step_${step}`,
+        content:
+          step % 2 === 1
+            ? [
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:image/png;base64,${stepImageData(step)}` },
+                },
+              ]
+            : [
+                { type: 'text', text: `step ${step} ok` },
+                {
+                  type: 'image_url',
+                  image_url: { url: `data:image/png;base64,${stepImageData(step)}` },
+                },
+              ],
+      });
+    }
+
+    const translated = translateOpenAIChatToAnthropicMessages({
+      model: 'claude-sonnet-5-5',
+      messages,
+    });
+
+    const outMessages = translated.body.messages as Array<{
+      role: 'user' | 'assistant';
+      content: Array<Record<string, unknown>>;
+    }>;
+
+    // Roles must strictly alternate starting with 'user'.
+    assert.equal(outMessages[0]?.role, 'user');
+    for (let i = 1; i < outMessages.length; i += 1) {
+      assert.notEqual(outMessages[i]?.role, outMessages[i - 1]?.role);
+    }
+
+    // User-authored image attachment is preserved at full original resolution.
+    const initialUserImages = outMessages[0].content.filter((b) => b.type === 'image');
+    assert.equal(initialUserImages.length, 1);
+    assert.equal(
+      (initialUserImages[0]?.source as { data?: string })?.data,
+      userImgData,
+    );
+
+    // Collect all tool_result blocks in chronological order.
+    const toolResults = outMessages.flatMap((m) =>
+      m.content.filter((b) => b.type === 'tool_result'),
+    );
+    assert.equal(toolResults.length, 10);
+
+    const toolResultsWithImages = toolResults.filter(
+      (tr) =>
+        Array.isArray(tr.content) &&
+        tr.content.some((part) => (part as { type?: string }).type === 'image'),
+    );
+    // Default retention keeps the 2 newest tool-result image groups (steps 9 and 10).
+    assert.equal(toolResultsWithImages.length, 2);
+    assert.deepEqual(
+      toolResultsWithImages.map((tr) => tr.tool_use_id),
+      ['toolu_step_9', 'toolu_step_10'],
+    );
+
+    // Steps 1..8 preserve tool_use_id, non-empty content, and carry an omitted placeholder.
+    for (let step = 1; step <= 8; step += 1) {
+      const tr = toolResults[step - 1];
+      assert.equal(tr.tool_use_id, `toolu_step_${step}`);
+      assert.ok(Array.isArray(tr.content) && tr.content.length > 0);
+      const parts = tr.content as Array<{ type: string; text?: string }>;
+      assert.equal(
+        parts.some((p) => p.type === 'image'),
+        false,
+      );
+      assert.equal(
+        parts.some((p) => p.type === 'text' && /omitted/i.test(p.text ?? '')),
+        true,
+      );
+    }
+
+    // Latest screenshot (step 10) retains full original base64 data.
+    const latestParts = toolResults[9].content as Array<{
+      type: string;
+      source?: { data?: string };
+    }>;
+    const latestImg = latestParts.find((p) => p.type === 'image');
+    assert.equal(latestImg?.source?.data, stepImageData(10));
+  });
+
+  it('enforces the total inline base64 byte budget while never dropping the newest tool-result screenshot', () => {
+    const olderBase64 = 'A'.repeat(200);
+    const newerBase64 = 'B'.repeat(500);
+
+    const buildTwoStepPayload = (img1: string, img2: string) => ({
+      model: 'claude-sonnet-5-5',
+      messages: [
+        { role: 'user', content: 'Inspect the screen' },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'toolu_1', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_1',
+          content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${img1}` } }],
+        },
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 'toolu_2', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+          ],
+        },
+        {
+          role: 'tool',
+          tool_call_id: 'toolu_2',
+          content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${img2}` } }],
+        },
+      ],
+    });
+
+    // Budget of 300 bytes is smaller than newerBase64 (500 bytes) alone:
+    // newest screenshot must STILL be retained, while older screenshot is pruned.
+    const translatedTight = translateOpenAIChatToAnthropicMessages(
+      buildTwoStepPayload(olderBase64, newerBase64),
+      {
+        screenshotRetention: {
+          maxInlineToolScreenshots: 2,
+          maxInlineToolScreenshotBase64Bytes: 300,
+        },
+      },
+    );
+    const tightToolResults = (
+      translatedTight.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    ).flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+
+    assert.equal(tightToolResults.length, 2);
+    const firstParts = tightToolResults[0].content as Array<{ type: string; text?: string }>;
+    const secondParts = tightToolResults[1].content as Array<{
+      type: string;
+      source?: { data?: string };
+    }>;
+    assert.equal(
+      firstParts.some((p) => p.type === 'image'),
+      false,
+    );
+    assert.equal(
+      firstParts.some((p) => p.type === 'text' && /omitted/i.test(p.text ?? '')),
+      true,
+    );
+    assert.equal(secondParts.find((p) => p.type === 'image')?.source?.data, newerBase64);
+
+    // Single-step visual turn exceeding byte budget still retains the single screenshot.
+    const translatedSingle = translateOpenAIChatToAnthropicMessages(
+      {
+        model: 'claude-sonnet-5-5',
+        messages: [
+          { role: 'user', content: 'Take one screenshot' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'toolu_only', type: 'function', function: { name: 'hi0_screenshot', arguments: '{}' } },
+            ],
+          },
+          {
+            role: 'tool',
+            tool_call_id: 'toolu_only',
+            content: [{ type: 'image', mimeType: 'image/png', data: newerBase64 }],
+          },
+        ],
+      },
+      {
+        screenshotRetention: {
+          maxInlineToolScreenshots: 1,
+          maxInlineToolScreenshotBase64Bytes: 100,
+        },
+      },
+    );
+    const singleToolResults = (
+      translatedSingle.body.messages as Array<{ content: Array<Record<string, unknown>> }>
+    ).flatMap((m) => m.content.filter((b) => b.type === 'tool_result'));
+    assert.equal(singleToolResults.length, 1);
+    const singleImg = (
+      singleToolResults[0].content as Array<{ type: string; source?: { data?: string } }>
+    ).find((p) => p.type === 'image');
+    assert.equal(singleImg?.source?.data, newerBase64);
+  });
+
+  it('rejects the stream reader, omits data: [DONE], and emits stream_truncated on EOF before message_stop during text streaming', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://user:secret-pass@api.anthropic.com/v1',
+      apiKey: 'sk-ant-secret-header',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const truncatedBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_trunc_text',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 10, output_tokens: 1 },
+                  },
+                })}\n\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: '' },
+                  })}\n\n` +
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: 'Partial answer before drop' },
+                  })}\n\n`,
+              ),
+            );
+            // Close upstream prematurely without content_block_stop or message_stop.
+            controller.close();
+          },
+        });
+        return new Response(truncatedBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch(
+      'https://user:secret-pass@api.anthropic.com/v1/chat/completions?api_key=sk-secret-query',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      },
+    );
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /message_stop/i);
+
+    const emitted = receivedChunks.join('');
+    assert.equal(emitted.includes('Partial answer before drop'), true);
+    assert.equal(emitted.includes('data: [DONE]'), false);
+    assert.equal(emitted.includes('"finish_reason":"stop"'), false);
+
+    const truncDiag = diagnostics.find((d) => d.type === 'stream_truncated');
+    assert.ok(truncDiag, 'Expected stream_truncated diagnostic');
+    assert.equal(truncDiag.url, 'https://api.anthropic.com/v1/messages');
+    assert.equal(truncDiag.sawMessageStop, false);
+    assert.equal(truncDiag.openBlockCount, 1);
+    const serializedDiag = JSON.stringify(diagnostics);
+    assert.equal(serializedDiag.includes('secret-pass'), false);
+    assert.equal(serializedDiag.includes('sk-secret-query'), false);
+    assert.equal(serializedDiag.includes('sk-ant-secret-header'), false);
+  });
+
+  it('rejects the stream reader, omits data: [DONE], and does not cache thinking signatures on EOF mid-input_json_delta', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let callCount = 0;
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async (_input: string | URL | Request, init?: RequestInit) => {
+        callCount += 1;
+        if (typeof init?.body === 'string') {
+          capturedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        }
+        if (callCount === 1) {
+          const truncatedToolBody = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_trunc_tool',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 15, output_tokens: 2 },
+                    },
+                  })}\n\n` +
+                    `event: content_block_start\ndata: ${JSON.stringify({
+                      type: 'content_block_start',
+                      index: 0,
+                      content_block: { type: 'thinking', thinking: '' },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 0,
+                      delta: { type: 'thinking_delta', thinking: 'Planning tool call' },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 0,
+                      delta: { type: 'signature_delta', signature: 'sig_uncommitted_truncated' },
+                    })}\n\n` +
+                    `event: content_block_stop\ndata: ${JSON.stringify({
+                      type: 'content_block_stop',
+                      index: 0,
+                    })}\n\n` +
+                    `event: content_block_start\ndata: ${JSON.stringify({
+                      type: 'content_block_start',
+                      index: 1,
+                      content_block: {
+                        type: 'tool_use',
+                        id: 'toolu_trunc_1',
+                        name: 'run_cmd',
+                        input: {},
+                      },
+                    })}\n\n` +
+                    `event: content_block_delta\ndata: ${JSON.stringify({
+                      type: 'content_block_delta',
+                      index: 1,
+                      delta: { type: 'input_json_delta', partial_json: '{"cmd":"ls' },
+                    })}\n\n`,
+                ),
+              );
+              // Drop connection mid-input_json_delta!
+              controller.close();
+            },
+          });
+          return new Response(truncatedToolBody, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+
+        // Second call verifies thinking signature was NOT cached from the truncated turn.
+        return new Response(
+          JSON.stringify({
+            id: 'msg_followup',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'ok' }],
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 5, output_tokens: 1 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'run ls' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /message_stop/i);
+
+    const emitted = receivedChunks.join('');
+    assert.equal(emitted.includes('data: [DONE]'), false);
+    assert.equal(emitted.includes('"finish_reason":"tool_calls"'), false);
+
+    const truncDiag = diagnostics.find((d) => d.type === 'stream_truncated');
+    assert.ok(truncDiag, 'Expected stream_truncated diagnostic');
+    assert.equal(truncDiag.sawMessageStop, false);
+    assert.equal(truncDiag.openBlockCount, 1);
+
+    // Send a follow-up request referencing toolu_trunc_1 and verify sig_uncommitted_truncated is not replayed.
+    await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: false,
+        messages: [
+          { role: 'user', content: 'run ls' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'toolu_trunc_1',
+                type: 'function',
+                function: { name: 'run_cmd', arguments: '{}' },
+              },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'toolu_trunc_1', content: 'err' },
+        ],
+      }),
+    });
+    assert.equal(
+      JSON.stringify(capturedBodies[1] ?? {}).includes('sig_uncommitted_truncated'),
+      false,
+    );
+  });
+
+  it('emits json_parse_error diagnostic and rejects the stream reader on malformed JSON SSE data frame', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let upstreamCancelled = false;
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const corruptBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: message_start\ndata: ${JSON.stringify({
+                  type: 'message_start',
+                  message: {
+                    id: 'msg_corrupt_1',
+                    type: 'message',
+                    role: 'assistant',
+                    model: 'claude-sonnet-5-5',
+                    content: [],
+                    stop_reason: null,
+                    usage: { input_tokens: 5, output_tokens: 1 },
+                  },
+                })}\n\n` +
+                  `event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"broken\n\n`,
+              ),
+            );
+          },
+          cancel() {
+            upstreamCancelled = true;
+          },
+        });
+        return new Response(corruptBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const receivedChunks: string[] = [];
+
+    await assert.rejects(async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        receivedChunks.push(decoder.decode(value, { stream: true }));
+      }
+    }, /Invalid JSON/i);
+
+    assert.equal(receivedChunks.join('').includes('data: [DONE]'), false);
+    assert.equal(upstreamCancelled, true);
+    const parseDiag = diagnostics.find((d) => d.type === 'json_parse_error');
+    assert.ok(parseDiag, 'Expected json_parse_error diagnostic');
+    assert.equal(parseDiag.status, 200);
+    assert.equal(parseDiag.url, 'https://api.anthropic.com/v1/messages');
+  });
+
+  it('preserves valid SSE ping events, comments, empty keepalives, and [DONE] markers without errors', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const encoder = new TextEncoder();
+
+    const bridgeFetch = createAnthropicMessagesFetch({
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant-test',
+      resilientFetch: {
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+      upstreamFetch: async () => {
+        const healthyBody = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `: keep-alive comment\n\n` +
+                  `event: ping\ndata: {"type":"ping"}\n\n` +
+                  `event: message_start\ndata: ${JSON.stringify({
+                    type: 'message_start',
+                    message: {
+                      id: 'msg_keepalive_ok',
+                      type: 'message',
+                      role: 'assistant',
+                      model: 'claude-sonnet-5-5',
+                      content: [],
+                      stop_reason: null,
+                      usage: { input_tokens: 5, output_tokens: 1 },
+                    },
+                  })}\n\n` +
+                  `\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({
+                    type: 'content_block_start',
+                    index: 0,
+                    content_block: { type: 'text', text: '' },
+                  })}\n\n` +
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: 'Healthy!' },
+                  })}\n\n` +
+                  `event: content_block_stop\ndata: ${JSON.stringify({
+                    type: 'content_block_stop',
+                    index: 0,
+                  })}\n\n` +
+                  `event: message_delta\ndata: ${JSON.stringify({
+                    type: 'message_delta',
+                    delta: { stop_reason: 'end_turn' },
+                    usage: { output_tokens: 2 },
+                  })}\n\n` +
+                  `event: message_stop\ndata: {"type":"message_stop"}\n\n` +
+                  `data: [DONE]\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(healthyBody, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        });
+      },
+    });
+
+    const res = await bridgeFetch('https://api.anthropic.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const fullText = await res.text();
+    assert.equal(fullText.includes('Healthy!'), true);
+    assert.equal(fullText.includes('"finish_reason":"stop"'), true);
+    assert.equal(fullText.includes('data: [DONE]'), true);
+    assert.equal(diagnostics.length, 0);
   });
 });

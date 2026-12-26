@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -547,6 +548,92 @@ test('GET /api/system/doctor requires Hub auth and returns all five runDoctor ch
     );
     // Ensure Hub auth token is never leaked in DoctorReport
     assert.equal(JSON.stringify(report).includes(hub.sessionToken), false);
+  } finally {
+    await hub.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/system/support-bundle requires auth, redacts secrets from logs, and handles missing logs', async () => {
+  const home = makeTempHome();
+  const baseDataDir = join(home, 'data');
+  const logsDir = join(home, 'logs');
+  mkdirSync(baseDataDir, { recursive: true });
+  mkdirSync(logsDir, { recursive: true });
+
+  const secretOpenAi = 'sk-proj-1234567890abcdefghijklmnopqrstuvwxyz';
+  const secretGithub = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234';
+  const secretBearer = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456';
+
+  writeFileSync(
+    join(logsDir, 'hi0-hub.log'),
+    [
+      '2026-12-24T00:00:00Z [hub] started',
+      `2026-12-24T00:00:01Z [hub] OPENAI_API_KEY=${secretOpenAi}`,
+      `2026-12-24T00:00:02Z [hub] Authorization: Bearer ${secretBearer}`,
+      `2026-12-24T00:00:03Z [hub] token=${secretGithub}`,
+    ].join('\n'),
+    'utf8',
+  );
+  // Intentionally omit hi0-shell.log to verify missing-log fallback
+
+  const hub = await createHubServer({
+    port: 0,
+    host: '127.0.0.1',
+    baseDataDir,
+    hostHomeDir: home,
+    logsDir,
+  });
+
+  try {
+    // 1. Unauthenticated requests must be rejected
+    const unauthRes = await fetch(`${hub.url}/api/system/support-bundle`);
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Authenticated request returns downloadable redacted JSON bundle
+    const authRes = await fetch(`${hub.url}/api/system/support-bundle`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(authRes.status, 200);
+    assert.match(authRes.headers.get('content-type') ?? '', /^application\/json/i);
+    assert.match(
+      authRes.headers.get('content-disposition') ?? '',
+      /attachment;\s*filename="hi0-support-bundle-.*\.json"/i,
+    );
+
+    const rawBody = await authRes.text();
+    assert.equal(rawBody.includes(secretOpenAi), false, 'OpenAI key must be redacted');
+    assert.equal(rawBody.includes(secretGithub), false, 'GitHub token must be redacted');
+    assert.equal(rawBody.includes(secretBearer), false, 'Bearer JWT must be redacted');
+    assert.equal(rawBody.includes(hub.sessionToken), false, 'Hub session token must not leak');
+
+    const bundle = JSON.parse(rawBody) as {
+      ok: boolean;
+      schemaVersion: number;
+      generatedAt: string;
+      redacted: boolean;
+      doctor: { checks: Array<{ id: string }> };
+      logs: Record<
+        string,
+        { file: string; available: boolean; tail: string | null; note?: string }
+      >;
+    };
+
+    assert.equal(bundle.ok, true);
+    assert.equal(bundle.schemaVersion, 1);
+    assert.equal(bundle.redacted, true);
+    assert.ok(Array.isArray(bundle.doctor.checks));
+    assert.equal(bundle.doctor.checks.length, 5);
+
+    // hi0-hub.log should be present and redacted
+    assert.equal(bundle.logs['hi0-hub.log']?.available, true);
+    assert.match(bundle.logs['hi0-hub.log']?.tail ?? '', /\[hub\] started/);
+    assert.match(bundle.logs['hi0-hub.log']?.tail ?? '', /\[redacted\]/i);
+
+    // Missing hi0-shell.log should fall back gracefully with an unavailable note
+    assert.equal(bundle.logs['hi0-shell.log']?.available, false);
+    assert.equal(bundle.logs['hi0-shell.log']?.tail, null);
+    assert.match(bundle.logs['hi0-shell.log']?.note ?? '', /not found|unavailable/i);
   } finally {
     await hub.close();
     rmSync(home, { recursive: true, force: true });

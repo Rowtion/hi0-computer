@@ -4,6 +4,7 @@ import {
   type ActivitySummaryI18n,
   type ControlState,
   type HubServerEvent,
+  type RuntimeBootstrapReadiness,
   type SettingsRouteId,
 } from '@hi0/protocol';
 import type { WindowEntry, Wland } from 'wland/client';
@@ -38,17 +39,15 @@ import {
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
-import { DesktopWindowsCard } from './components/DesktopWindowsCard';
 import { DockOutputsStack } from './components/DockOutputsStack';
 import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
-import { SpaceIdleHome } from './components/SpaceIdleHome';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { DesktopEntryLayer } from './managed-agent/DesktopEntryLayer';
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
-import { ActivitySidebar } from './managed-agent/ActivitySidebar';
 import {
+  applyServerScheduledTasksSnapshot,
   resetActivitySidebarStoreForTest,
   selectActivityTaskCards,
   setActivitySidebarOpen,
@@ -60,7 +59,7 @@ import {
 import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
-} from './managed-agent/IntelligentUiRenderer';
+} from './managed-agent/intelligent-ui-actions';
 import {
   SpiritOrbDock,
   type SpiritOrbDockHandle,
@@ -74,14 +73,18 @@ import {
 import {
   writePersistedLiveVoiceModel,
   writePersistedLiveVoiceVolume,
-} from './managed-agent/useLiveDuplexVoice';
+} from './managed-agent/live-voice-preferences';
 import {
   dismissSpatialDeliverable,
   subscribeSpatialDeliverableCancel,
   upsertSpatialDeliverableFromLiveOutput,
 } from './managed-agent/spatial-deliverable-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
-import { useManagedAgent } from './managed-agent/useManagedAgent';
+import {
+  getManagedAgentShellSnapshot,
+  useManagedAgentActions,
+  useManagedAgentShell,
+} from './managed-agent/useManagedAgent';
 import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
@@ -103,12 +106,11 @@ import {
   SystemSettingsIcon,
 } from './AppIcon';
 import {
-  AgentActivityDrawer,
   DesktopToastLayer,
-  countNeedsYouDecisions,
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
-} from './agent-island';
+} from './agent-island/DesktopToastLayer';
+import { countNeedsYouDecisions } from './agent-island/NeedsYouTray';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
   BlockedAgentNotice,
@@ -152,10 +154,77 @@ import {
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
-import { SettingsModal } from './settings/SettingsModal';
-
+let settingsModalLoadPromise: Promise<{
+  default: typeof import('./settings/SettingsModal').SettingsModal;
+}> | null = null;
+const loadSettingsModalModule = () => {
+  if (!settingsModalLoadPromise) {
+    settingsModalLoadPromise = Promise.all([
+      import('./settings/SettingsModal'),
+      loadI18nNamespace('settings'),
+    ])
+      .then(([m]) => ({ default: m.SettingsModal }))
+      .catch((err) => {
+        settingsModalLoadPromise = null;
+        throw err;
+      });
+  }
+  return settingsModalLoadPromise;
+};
+const SettingsModal = lazyWithReload(loadSettingsModalModule);
+let activitySidebarLoadPromise: Promise<{
+  default: typeof import('./managed-agent/ActivitySidebar').ActivitySidebar;
+}> | null = null;
+const loadActivitySidebarModule = () => {
+  if (!activitySidebarLoadPromise) {
+    activitySidebarLoadPromise = import('./managed-agent/ActivitySidebar')
+      .then((m) => ({ default: m.ActivitySidebar }))
+      .catch((err) => {
+        activitySidebarLoadPromise = null;
+        throw err;
+      });
+  }
+  return activitySidebarLoadPromise;
+};
+const ActivitySidebar = lazyWithReload(loadActivitySidebarModule);
+let desktopWindowsCardLoadPromise: Promise<{
+  default: typeof import('./components/DesktopWindowsCard').DesktopWindowsCard;
+}> | null = null;
+const loadDesktopWindowsCardModule = () => {
+  if (!desktopWindowsCardLoadPromise) {
+    desktopWindowsCardLoadPromise = import('./components/DesktopWindowsCard')
+      .then((m) => ({ default: m.DesktopWindowsCard }))
+      .catch((err) => {
+        desktopWindowsCardLoadPromise = null;
+        throw err;
+      });
+  }
+  return desktopWindowsCardLoadPromise;
+};
+const DesktopWindowsCard = lazyWithReload(loadDesktopWindowsCardModule);
+const SpaceIdleHome = lazyWithReload(() =>
+  import('./components/SpaceIdleHome').then((m) => ({ default: m.SpaceIdleHome })),
+);
+let agentActivityDrawerLoadPromise: Promise<{
+  default: typeof import('./agent-island/AgentActivityDrawer').AgentActivityDrawer;
+}> | null = null;
+const loadAgentActivityDrawerModule = () => {
+  if (!agentActivityDrawerLoadPromise) {
+    agentActivityDrawerLoadPromise = import('./agent-island/AgentActivityDrawer')
+      .then((m) => ({ default: m.AgentActivityDrawer }))
+      .catch((err) => {
+        agentActivityDrawerLoadPromise = null;
+        throw err;
+      });
+  }
+  return agentActivityDrawerLoadPromise;
+};
+const AgentActivityDrawer = lazyWithReload(loadAgentActivityDrawerModule);
 const Hi0Onboarding = lazyWithReload(() =>
-  import('./onboarding/Hi0Onboarding').then((m) => ({ default: m.Hi0Onboarding })),
+  Promise.all([
+    import('./onboarding/Hi0Onboarding'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.Hi0Onboarding })),
 );
 const SpaceQuickLookOverlay = lazyWithReload(() =>
   import('./components/SpaceQuickLookOverlay').then((m) => ({ default: m.SpaceQuickLookOverlay })),
@@ -176,7 +245,7 @@ import {
   isPinnedDockApp,
   type GuestAppInfo,
 } from './app-catalog';
-import { applyHostSuggestedLocale, formatTime, setLocale, t as i18nT, useI18n } from './i18n';
+import { applyHostSuggestedLocale, formatTime, loadI18nNamespace, setLocale, t as i18nT, useI18n } from './i18n';
 import { useActionFeedback, type DesktopToastInput } from './lib/action-feedback';
 import { formatUserError } from './lib/error-format';
 import {
@@ -204,6 +273,7 @@ import {
   useApprovalsStore,
 } from './stores/approvals-store';
 import {
+  applyHubReadinessPatch,
   getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
@@ -422,6 +492,7 @@ export function App() {
 
   // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
   const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
+  const [liveVoiceActive, setLiveVoiceActive] = useState(false);
   const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
     ready: boolean;
     percent: number;
@@ -525,8 +596,11 @@ export function App() {
   const approvalsState = useApprovalsStore();
 
   const [hubOffline, setHubOffline] = useState(false);
+  const [controlWsOpen, setControlWsOpen] = useState(false);
   const [retryingOffline, setRetryingOffline] = useState(false);
   const hubOfflineRef = useRef(false);
+  const latestBootstrapReadinessRef = useRef<RuntimeBootstrapReadiness | null>(null);
+  const abyssBootstrapPushHandlerRef = useRef<((bootstrap: RuntimeBootstrapReadiness) => void) | null>(null);
   const lastHumanInputAtRef = useRef<number>(Date.now());
   const [retryingBootstrap, setRetryingBootstrap] = useState(false);
 
@@ -914,6 +988,8 @@ export function App() {
   );
   const [resetting, setResetting] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
@@ -924,8 +1000,9 @@ export function App() {
   const customAgentUsers = mcpClientsSnap.customUsers;
   const mcpClientsLoaded = mcpClientsSnap.loaded;
 
-  // Built-in Managed Agent store + SSE stream + Spirit Orb & Desktop Widget Customization
-  const managedAgent = useManagedAgent(!embedMode);
+  // Built-in Managed Agent shell slice (excludes high-frequency streaming/sidecar slices) + stable actions
+  const managedAgent = useManagedAgentShell(!embedMode);
+  const managedActions = useManagedAgentActions();
   const desktopCustom = useDesktopCustomization(!embedMode);
   const [autoStartVoiceSeq, setAutoStartVoiceSeq] = useState(0);
   const [browserCanvasSummary, setBrowserCanvasSummary] = useState<ActiveBrowserCanvasSummary>({
@@ -982,6 +1059,21 @@ export function App() {
       wlandRef.current?.input.blur();
     }
   }, [activitySidebarOpen]);
+
+  useEffect(() => {
+    if (!managedAgent.loaded) return;
+    applyServerScheduledTasksSnapshot(managedAgent.schedules);
+  }, [managedAgent.loaded, managedAgent.schedules]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadActivitySidebarModule();
+      void loadAgentActivityDrawerModule();
+      void loadDesktopWindowsCardModule();
+      void loadSettingsModalModule();
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, []);
   const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
   const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
@@ -1168,6 +1260,7 @@ export function App() {
         return appendViewerTokenToUrl(`${protocol}://${window.location.host}/ws/control${controlQuery}`);
       },
       onOpen: () => {
+        setControlWsOpen(true);
         if (hubOfflineRef.current) {
           hubOfflineRef.current = false;
           setHubOffline(false);
@@ -1230,6 +1323,15 @@ export function App() {
               setActionHighlight(null);
             } else {
               setBlockedNotice(null);
+            }
+          } else if (msg.type === 'runtime.readiness') {
+            applyHubReadinessPatch({
+              vm: msg.vm,
+              bootstrap: msg.bootstrap,
+            });
+            if (msg.bootstrap) {
+              latestBootstrapReadinessRef.current = msg.bootstrap;
+              abyssBootstrapPushHandlerRef.current?.(msg.bootstrap);
             }
           } else if (msg.type === 'action.intent') {
             setAgentActivity({
@@ -1360,6 +1462,10 @@ export function App() {
                 kind?: unknown;
                 title?: unknown;
                 status?: unknown;
+                phase?: unknown;
+                milestone?: unknown;
+                charsReceived?: unknown;
+                attempt?: unknown;
                 delta?: unknown;
                 text?: unknown;
                 html?: unknown;
@@ -1391,6 +1497,19 @@ export function App() {
                           item !== null,
                       )
                   : undefined;
+                const phase =
+                  deliv.phase === 'generating' ||
+                  deliv.phase === 'validating' ||
+                  deliv.phase === 'repairing' ||
+                  deliv.phase === 'revalidating'
+                    ? deliv.phase
+                    : undefined;
+                const milestone =
+                  deliv.milestone === 'markup' ||
+                  deliv.milestone === 'styles' ||
+                  deliv.milestone === 'logic'
+                    ? deliv.milestone
+                    : undefined;
                 upsertSpatialDeliverableFromLiveOutput({
                   outputId,
                   kind:
@@ -1407,6 +1526,12 @@ export function App() {
                   deliv.status === 'completed'
                     ? { status: deliv.status }
                     : {}),
+                  ...(phase ? { phase } : {}),
+                  ...(milestone ? { milestone } : {}),
+                  ...(typeof deliv.charsReceived === 'number'
+                    ? { charsReceived: deliv.charsReceived }
+                    : {}),
+                  ...(typeof deliv.attempt === 'number' ? { attempt: deliv.attempt } : {}),
                   ...(typeof deliv.delta === 'string' ? { delta: deliv.delta } : {}),
                   ...(typeof deliv.text === 'string' ? { text: deliv.text } : {}),
                   ...(typeof deliv.html === 'string' ? { html: deliv.html } : {}),
@@ -1434,6 +1559,7 @@ export function App() {
       },
       onClose: () => {
         if (cancelled) return;
+        setControlWsOpen(false);
         void hubFetch('/api/health', { cache: 'no-store', timeoutMs: 3_000 })
           .then((r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1490,6 +1616,7 @@ export function App() {
 
     return () => {
       cancelled = true;
+      setControlWsOpen(false);
       unsubDeliverableCancel();
       unsubViewerToken();
       if (highlightTimerRef.current !== null) {
@@ -1805,13 +1932,14 @@ export function App() {
   }, [sendControl, consoleClientId, notifyWarning, t]);
 
   const handlePauseAgent = useCallback(() => {
+    const shellSnap = getManagedAgentShellSnapshot();
     const managedRunning =
-      managedAgent.activeSession?.status === 'running' ||
-      managedAgent.activeSession?.status === 'waiting_question' ||
-      managedAgent.stageSession?.status === 'running' ||
-      managedAgent.stageSession?.status === 'waiting_question';
+      shellSnap.activeSession?.status === 'running' ||
+      shellSnap.activeSession?.status === 'waiting_question' ||
+      shellSnap.stageSession?.status === 'running' ||
+      shellSnap.stageSession?.status === 'waiting_question';
     if (managedRunning) {
-      void managedAgent.cancel();
+      void managedActions.cancel();
     }
     const hasRunningExternalMcp = getActivityEntriesSnapshot().some(
       (entry) => entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
@@ -1846,7 +1974,7 @@ export function App() {
         }
       })();
     }
-  }, [consoleClientId, handleTakeover, managedAgent, notifyWarning, sendControl, t]);
+  }, [consoleClientId, handleTakeover, managedActions, notifyWarning, sendControl, t]);
 
   const handleResumeAgent = useCallback(() => {
     const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
@@ -2306,6 +2434,84 @@ export function App() {
       setCustomWallpaperUrl(prevWallpaperUrl);
       syncCustomWallpaper(prevWallpaperUrl);
       notifyWarning(t('feedback.wallpaperRemoveFailed'), t('desktop.error.serviceUnavailable'));
+    }
+  }
+
+  async function handlePauseVm() {
+    setPausing(true);
+    try {
+      const res = await hubFetch('/api/session/pause', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `pause-err-${Date.now()}`,
+          title: t('settings.general.pauseFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
+      await refreshStatus();
+      pushDesktopToast({
+        id: `pause-ok-${Date.now()}`,
+        title: t('settings.general.pauseSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `pause-net-err-${Date.now()}`,
+        title: t('settings.general.pauseFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } finally {
+      setPausing(false);
+    }
+  }
+
+  async function handleResumeVm() {
+    setResuming(true);
+    try {
+      const res = await hubFetch('/api/session/resume', { method: 'POST' });
+      const data = (await res.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        pushDesktopToast({
+          id: `resume-err-${Date.now()}`,
+          title: t('settings.general.resumeFailed'),
+          body: data.error ?? t('desktop.error.serviceUnavailable'),
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
+        return;
+      }
+      setWindows([]);
+      await refreshStatus();
+      pushDesktopToast({
+        id: `resume-ok-${Date.now()}`,
+        title: t('settings.general.resumeSuccess'),
+        tone: 'info',
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      pushDesktopToast({
+        id: `resume-net-err-${Date.now()}`,
+        title: t('settings.general.resumeFailed'),
+        body: t('desktop.error.serviceUnavailable'),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -2941,7 +3147,7 @@ export function App() {
   const intelligentUiActions = useMemo<Hi0UiHostActionHandlers>(
     () => ({
       onSendPrompt: (prompt) => {
-        void managedAgent.sendPrompt(prompt);
+        void managedActions.sendPrompt(prompt);
       },
       onLaunchApp: (rawAppId) => {
         const key = rawAppId.trim().toLowerCase();
@@ -2968,7 +3174,7 @@ export function App() {
         setHoveredStageUrl(url);
       },
     }),
-    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedAgent, openNativeApp, openSettingsAt, requestOrbStage],
+    [apps, handleDockAppClick, handleOpenExternalUrl, launchApp, managedActions, openNativeApp, openSettingsAt, requestOrbStage],
   );
 
   const filteredLauncherApps = useMemo(() => {
@@ -3049,10 +3255,12 @@ export function App() {
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
 
-  // Poll real runtime readiness while in Act 1 (`abyss`) so SpiritOrbDock can render the 1px SVG
-  // progress arc, strictly gate Act 2 dawn reveal on real `runtimeReady === true` (with 1 auto-retry
-  // on transient VM error and zero redundant App re-renders when state is unchanged), and route late
-  // WSL2/runtime failures back to Hi0Onboarding recovery UI.
+  // Track real runtime readiness while in Act 1 (`abyss`) via pushed `/ws/control` readiness
+  // events (with `/api/system/bootstrap` HTTP polling as fallback when disconnected) so
+  // SpiritOrbDock can render the 1px SVG progress arc, strictly gate Act 2 dawn reveal on real
+  // `runtimeReady === true` (with 1 auto-retry on transient VM error and zero redundant App
+  // re-renders when state is unchanged), and route late WSL2/runtime failures back to
+  // Hi0Onboarding recovery UI.
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
@@ -3063,6 +3271,44 @@ export function App() {
     }
     let cancelled = false;
     let retriedErrorOnce = false;
+    const applyBootstrapUpdate = (data: {
+      bootstrap: {
+        ready?: boolean;
+        phase?: string;
+        percent?: number;
+        needsReboot?: boolean;
+        error?: string | null;
+      };
+    }) => {
+      if (cancelled) return;
+      if (data.bootstrap.phase === 'error' && !data.bootstrap.needsReboot && !retriedErrorOnce) {
+        retriedErrorOnce = true;
+        void hubFetch('/api/system/bootstrap/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ forceRetry: true }),
+        }).catch(() => null);
+        return;
+      }
+      const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
+      if (outcome.kind === 'recover') {
+        cancelled = true;
+        handleAbortVoiceBootstrapToOnboarding();
+        return;
+      }
+      setVoiceBootstrapRuntime((prev) =>
+        prev.ready === outcome.ready && prev.percent === outcome.percent
+          ? prev
+          : { ready: outcome.ready, percent: outcome.percent },
+      );
+    };
+    const handleBootstrapPush = (bootstrap: RuntimeBootstrapReadiness) => {
+      applyBootstrapUpdate({ bootstrap });
+    };
+    abyssBootstrapPushHandlerRef.current = handleBootstrapPush;
+    if (latestBootstrapReadinessRef.current) {
+      handleBootstrapPush(latestBootstrapReadinessRef.current);
+    }
     const poll = async () => {
       try {
         const res = await hubFetch('/api/system/bootstrap');
@@ -3078,43 +3324,27 @@ export function App() {
           };
         } | null;
         if (cancelled || !data?.ok || !data.bootstrap) return;
-        if (
-          data.bootstrap.phase === 'error' &&
-          !data.bootstrap.needsReboot &&
-          !retriedErrorOnce
-        ) {
-          retriedErrorOnce = true;
-          void hubFetch('/api/system/bootstrap/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ forceRetry: true }),
-          }).catch(() => null);
-          return;
-        }
-        const outcome = evaluateAbyssBootstrapPoll(data.bootstrap);
-        if (outcome.kind === 'recover') {
-          cancelled = true;
-          handleAbortVoiceBootstrapToOnboarding();
-          return;
-        }
-        setVoiceBootstrapRuntime((prev) =>
-          prev.ready === outcome.ready && prev.percent === outcome.percent
-            ? prev
-            : { ready: outcome.ready, percent: outcome.percent },
-        );
+        applyBootstrapUpdate({ bootstrap: data.bootstrap });
       } catch {
         // Retry next interval
       }
     };
-    void poll();
+    if (!controlWsOpen || !latestBootstrapReadinessRef.current) {
+      void poll();
+    }
+    const fallbackPollMs = controlWsOpen ? 4_000 : 900;
     const timer = window.setInterval(() => {
       void poll();
-    }, 900);
+    }, fallbackPollMs);
     return () => {
       cancelled = true;
+      if (abyssBootstrapPushHandlerRef.current === handleBootstrapPush) {
+        abyssBootstrapPushHandlerRef.current = null;
+      }
       window.clearInterval(timer);
     };
   }, [
+    controlWsOpen,
     handleAbortVoiceBootstrapToOnboarding,
     voiceBootstrapPhase,
     voiceBootstrapRuntime.ready,
@@ -3175,9 +3405,9 @@ export function App() {
       );
       void refreshMcpClients();
       void refreshStatus();
-      void managedAgent.refreshStatus();
+      void managedActions.refreshStatus();
     },
-    [managedAgent, refreshStatus, setOsOnboardingOpen, waylandReady],
+    [managedActions, refreshStatus, setOsOnboardingOpen, waylandReady],
   );
 
   const handleReplayVoiceBootstrap = useCallback(() => {
@@ -3198,11 +3428,11 @@ export function App() {
       const launchedViaLiveWs =
         spiritOrbDockRef.current?.launchBootstrapMission(prompt, label) ?? false;
       if (!launchedViaLiveWs) {
-        void managedAgent.sendPrompt(prompt, 'prompt');
+        void managedActions.sendPrompt(prompt, 'prompt');
       }
       handleCompleteVoiceBootstrap();
     },
-    [handleCompleteVoiceBootstrap, managedAgent],
+    [handleCompleteVoiceBootstrap, managedActions],
   );
 
   const agentActive = controlState === 'AGENT_CONTROL';
@@ -3262,6 +3492,24 @@ export function App() {
     !folderApprovalVisible &&
     (!Boolean(fullscreenWindow) || dockPeek);
 
+  const spiritOrbDockVisible =
+    managedStageBarVisible ||
+    voiceBootstrapPhase !== 'inactive' ||
+    (setupModalOpen && onboardingHeroSlot !== null);
+  const voicePillActive = liveVoiceActive && !spiritOrbDockVisible;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (voicePillActive) {
+      document.documentElement.dataset.hi0VoicePill = 'active';
+    } else {
+      delete document.documentElement.dataset.hi0VoicePill;
+    }
+    return () => {
+      delete document.documentElement.dataset.hi0VoicePill;
+    };
+  }, [voicePillActive]);
+
   const idleHomeVisible = false;
 
   const liveStreamVisible =
@@ -3280,44 +3528,7 @@ export function App() {
   );
 
   const managedIsRunning = managedAgent.stageSession?.status === 'running';
-  const managedRunningTool = useMemo(() => {
-    const tools = managedAgent.stageStreaming?.tools ?? [];
-    for (let i = tools.length - 1; i >= 0; i -= 1) {
-      if (tools[i]?.status === 'running') return tools[i];
-    }
-    return null;
-  }, [managedAgent.stageStreaming?.tools]);
-
   const managedHeartbeat = managedAgent.stageHeartbeat;
-  const managedStatusSummary = useMemo(() => {
-    if (!managedIsRunning) return null;
-    if (managedRunningTool) {
-      const hbDetail =
-        managedHeartbeat?.phase === 'executing_tool' && managedHeartbeat.detail
-          ? managedHeartbeat.detail
-          : null;
-      const tail = managedLiveTail[0] || hbDetail;
-      return `${managedRunningTool.toolName}${tail ? ` · ${tail}` : ''}`;
-    }
-    if (managedHeartbeat) {
-      if (managedHeartbeat.activeToolName) {
-        return `${managedHeartbeat.activeToolName}${managedHeartbeat.detail ? ` · ${managedHeartbeat.detail}` : ''}`;
-      }
-      if (managedHeartbeat.detail) {
-        return managedHeartbeat.detail;
-      }
-    }
-    const thought = managedAgent.stageStreaming?.thought?.replace(/\s+/g, ' ').trim();
-    if (thought) return thought.slice(-64);
-    return t('managed.stage.thinking');
-  }, [
-    managedAgent.stageStreaming?.thought,
-    managedHeartbeat,
-    managedIsRunning,
-    managedLiveTail,
-    managedRunningTool,
-    t,
-  ]);
 
   const managedPendingQuestion =
     managedAgent.stageSession?.pendingQuestion ??
@@ -3337,8 +3548,13 @@ export function App() {
   } | null>(null);
   const prevManagedRunningRef = useRef<boolean>(false);
 
+  const stageSessionMessages =
+    managedAgent.stageSession && 'messages' in managedAgent.stageSession
+      ? managedAgent.stageSession.messages
+      : null;
+
   const latestManagedUserPrompt = useMemo(() => {
-    const msgs = managedAgent.stageSession?.messages ?? [];
+    const msgs = stageSessionMessages ?? [];
     for (let i = msgs.length - 1; i >= 0; i -= 1) {
       const m = msgs[i];
       if (m && m.role === 'user' && m.text.trim()) {
@@ -3346,7 +3562,7 @@ export function App() {
       }
     }
     return '';
-  }, [managedAgent.stageSession?.messages]);
+  }, [stageSessionMessages]);
 
   useEffect(() => {
     const wasRunning = prevManagedRunningRef.current;
@@ -3396,7 +3612,7 @@ export function App() {
   ]);
 
   const latestManagedAssistantSummary = useMemo(() => {
-    const msgs = managedAgent.stageSession?.messages ?? [];
+    const msgs = stageSessionMessages ?? [];
     for (let i = msgs.length - 1; i >= 0; i -= 1) {
       const m = msgs[i];
       if (!m || !m.text.trim()) continue;
@@ -3407,14 +3623,13 @@ export function App() {
       }
     }
     return null;
-  }, [managedAgent.stageSession?.messages]);
+  }, [stageSessionMessages]);
 
   const activityTaskCards = useMemo(
     () =>
       selectActivityTaskCards({
         sessions: managedAgent.sessions,
         sessionDetails: managedAgent.sessionDetails,
-        streamingBySession: managedAgent.streamingBySession,
         heartbeatsBySession: managedAgent.heartbeatsBySession,
         liveHierarchies,
         activityEntries,
@@ -3432,7 +3647,6 @@ export function App() {
       managedAgent.heartbeatsBySession,
       managedAgent.sessionDetails,
       managedAgent.sessions,
-      managedAgent.streamingBySession,
       recentOutputs,
       scheduledTasks,
       t,
@@ -3445,39 +3659,24 @@ export function App() {
         setActivitySidebarOpen(false);
       }
       if (card.sessionId) {
-        managedAgent.reopenStageSession(card.sessionId);
+        managedActions.reopenStageSession(card.sessionId);
         requestOrbStage('capsule', '');
       } else {
-        void managedAgent.createNewSession();
+        void managedActions.createNewSession();
         requestOrbStage(
           'capsule',
           `${t('activitySidebar.askTaskPromptPrefix', { title: card.title })} `,
         );
       }
     },
-    [managedAgent, requestOrbStage, t],
+    [managedActions, requestOrbStage, t],
   );
 
   const handleRunScheduledTask = useCallback(
     (item: ActivityScheduledTaskItem) => {
-      void hubFetch(`/api/managed/schedules/${encodeURIComponent(item.id)}/run`, {
-        method: 'POST',
-      })
-        .then(async (res) => {
-          if (res.ok) {
-            const data = (await res.json()) as { ok?: boolean; sessionId?: string };
-            if (data?.ok && data.sessionId) {
-              void managedAgent.refreshStatus();
-              return;
-            }
-          }
-          void managedAgent.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
-        })
-        .catch(() => {
-          void managedAgent.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
-        });
+      void managedActions.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
     },
-    [managedAgent],
+    [managedActions],
   );
 
   const handleModifyScheduleInChat = useCallback(
@@ -3527,10 +3726,9 @@ export function App() {
     }
     return {
       runId: taskWindowState.runId,
+      sessionId: managedAgent.stageSession?.id ?? null,
       title: taskWindowState.title,
       running: managedIsRunning,
-      statusSummary: managedStatusSummary,
-      liveThought: managedAgent.stageStreaming?.thought ?? null,
       finalSummary: latestManagedAssistantSummary,
       startedAt: taskWindowState.startedAt,
       finishedAt: taskWindowState.finishedAt,
@@ -3541,7 +3739,7 @@ export function App() {
       recentOutputs,
       pendingQuestion: managedPendingQuestion,
       onAnswerQuestion: (requestId, answers, action) =>
-        managedAgent.answerQuestion(
+        managedActions.answerQuestion(
           requestId,
           answers,
           action,
@@ -3560,7 +3758,7 @@ export function App() {
       onDismissBlocked: () => setBlockedNotice(null),
       onHandback: handleHandback,
       onUnlockHuman: handleUnlockHuman,
-      onStop: () => void managedAgent.cancel(),
+      onStop: () => void managedActions.cancel(),
       onOpenOutput: (path) => void handleOpenWorkspaceOutput(path),
       onMinimize: () => {
         setTaskWindowState((prev) => (prev ? { ...prev, visible: false, minimized: true } : prev));
@@ -3589,10 +3787,10 @@ export function App() {
     handleUnlockHuman,
     latestManagedAssistantSummary,
     liveHierarchies,
-    managedAgent,
+    managedActions,
+    managedAgent.stageSession?.id,
     managedIsRunning,
     managedPendingQuestion,
-    managedStatusSummary,
     recentOutputs,
     setupModalOpen,
     takeoverReason,
@@ -3963,7 +4161,7 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} />
+      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
       <div className="hi0-wallpaper-scrim" aria-hidden="true" />
 
       <div
@@ -4020,60 +4218,66 @@ export function App() {
               onLaunchApp={(app) => handleDockAppClick(app)}
             />
 
-            <ActivitySidebar
-              visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
-              receded={
-                voiceBootstrapPhase === 'abyss' ||
-                browserCanvasSummary.overviewActive ||
-                activityFullscreenOpen ||
-                launcherOpen ||
-                Boolean(fullscreenWindow)
-              }
-              open={activitySidebarOpen}
-              onOpenChange={setActivitySidebarOpen}
-              requestedFocus={activityRequestedFocus}
-              cards={activityTaskCards}
-              scheduledTasks={scheduledTasks}
-              sessionDetails={managedAgent.sessionDetails}
-              controlState={controlState}
-              controlLocked={controlLocked}
-              takeoverReason={takeoverReason}
-              blockedNotice={blockedNotice}
-              onDismissBlocked={handleDrawerDismissBlocked}
-              onHandback={handleHandback}
-              onUnlockHuman={handleUnlockHuman}
-              onAnswerQuestion={(requestId, answers, action, sessionId) =>
-                managedAgent.answerQuestion(
-                  requestId,
-                  answers,
-                  action,
-                  sessionId ?? managedPendingQuestion?.sessionId,
-                )
-              }
-              onAskAboutTask={handleAskAboutTask}
-              onRunScheduledTask={handleRunScheduledTask}
-              onModifyScheduleInChat={handleModifyScheduleInChat}
-              onOpenOutputItem={(relPath, siblings, originRect) => {
-                markOutputsSeen();
-                openQuickLook(relPath, siblings, originRect);
-              }}
-            />
+            {managedStageBarVisible || voiceBootstrapPhase !== 'inactive' ? (
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                <ActivitySidebar
+                  visible={managedStageBarVisible || voiceBootstrapPhase !== 'inactive'}
+                  receded={
+                    voiceBootstrapPhase === 'abyss' ||
+                    browserCanvasSummary.overviewActive ||
+                    activityFullscreenOpen ||
+                    launcherOpen ||
+                    Boolean(fullscreenWindow)
+                  }
+                  open={activitySidebarOpen}
+                  onOpenChange={setActivitySidebarOpen}
+                  requestedFocus={activityRequestedFocus}
+                  cards={activityTaskCards}
+                  scheduledTasks={scheduledTasks}
+                  sessionDetails={managedAgent.sessionDetails}
+                  controlState={controlState}
+                  controlLocked={controlLocked}
+                  takeoverReason={takeoverReason}
+                  blockedNotice={blockedNotice}
+                  onDismissBlocked={handleDrawerDismissBlocked}
+                  onHandback={handleHandback}
+                  onUnlockHuman={handleUnlockHuman}
+                  onAnswerQuestion={(requestId, answers, action, sessionId) =>
+                    managedActions.answerQuestion(
+                      requestId,
+                      answers,
+                      action,
+                      sessionId ?? managedPendingQuestion?.sessionId,
+                    )
+                  }
+                  onAskAboutTask={handleAskAboutTask}
+                  onRunScheduledTask={handleRunScheduledTask}
+                  onModifyScheduleInChat={handleModifyScheduleInChat}
+                  onOpenOutputItem={(relPath, siblings, originRect) => {
+                    markOutputsSeen();
+                    openQuickLook(relPath, siblings, originRect);
+                  }}
+                />
+              </Suspense>
+            ) : null}
 
-            <DesktopWindowsCard
-              visible={
-                !browserCanvasSummary.stageVisible &&
-                browserCanvasSummary.stageItems.length > 0 &&
-                voiceBootstrapPhase !== 'abyss'
-              }
-              receded={
-                activityFullscreenOpen ||
-                launcherOpen ||
-                Boolean(fullscreenWindow)
-              }
-              items={browserCanvasSummary.stageItems}
-              onRestoreItem={(item) => browserCanvasSummary.restoreStageItem(item)}
-              onCloseItem={(item) => browserCanvasSummary.closeStageItem(item)}
-            />
+            {!browserCanvasSummary.stageVisible &&
+            browserCanvasSummary.stageItems.length > 0 &&
+            voiceBootstrapPhase !== 'abyss' ? (
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                <DesktopWindowsCard
+                  visible
+                  receded={
+                    activityFullscreenOpen ||
+                    launcherOpen ||
+                    Boolean(fullscreenWindow)
+                  }
+                  items={browserCanvasSummary.stageItems}
+                  onRestoreItem={(item) => browserCanvasSummary.restoreStageItem(item)}
+                  onCloseItem={(item) => browserCanvasSummary.closeStageItem(item)}
+                />
+              </Suspense>
+            ) : null}
 
             <DesktopWidgetLayer
               widgets={desktopCustom.widgets}
@@ -4092,7 +4296,7 @@ export function App() {
               onMoveWidgetSlot={(id, slot) => void desktopCustom.moveWidgetSlot(id, slot)}
               onClearWidgets={() => void desktopCustom.clearWidgets()}
               onSendPrompt={(prompt) => {
-                void managedAgent.sendPrompt(prompt);
+                void managedActions.sendPrompt(prompt);
               }}
               onLaunchBrowser={() => {
                 const browserApp = apps.find((a) => a.id === 'chromium');
@@ -4131,6 +4335,7 @@ export function App() {
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
       <WlandStage
         waylandReady={waylandReady}
+        vmLifecycleState={hubStatus.vmLifecycleState}
         systemWaking={
           !setupModalOpen &&
           isWaylandSystemWaking({
@@ -4163,6 +4368,7 @@ export function App() {
         spatialTaskWindow={spatialTaskWindowData}
         onFilesUploaded={handleSpaceFilesUploaded}
         onWindowsChange={handleStageWindowsChange}
+        spiritOrbVoiceActive={liveVoiceActive}
       />
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
@@ -4276,9 +4482,10 @@ export function App() {
         showDragStrip={!fullscreenWindow && !setupModalOpen}
       />
 
-      {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
-        <>
-          <AgentActivityDrawer
+      <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+        {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
+          <>
+            <AgentActivityDrawer
             embedMode={embedMode}
             ambientHidden={ambientDynamicIslandHidden}
             suppressed={voiceBootstrapPhase === 'abyss'}
@@ -4299,11 +4506,13 @@ export function App() {
             customAgentUsers={customAgentUsers}
             onAgentChanged={handleDrawerAgentChanged}
             managedRunning={managedIsRunning}
-            managedStatusSummary={managedStatusSummary}
-            onStopManaged={() => void managedAgent.cancel()}
+            managedSessionId={managedAgent.stageSession?.id ?? null}
+            managedHeartbeat={managedHeartbeat}
+            managedLiveTail={managedLiveTail}
+            onStopManaged={() => void managedActions.cancel()}
             pendingQuestion={managedPendingQuestion}
             onAnswerQuestion={(requestId, answers, action) =>
-              managedAgent.answerQuestion(
+              managedActions.answerQuestion(
                 requestId,
                 answers,
                 action,
@@ -4326,12 +4535,13 @@ export function App() {
             onLockHuman={handleLockHuman}
             onUnlockHuman={handleUnlockHuman}
             onPauseAgent={handlePauseAgent}
-            onResumeAgent={handleResumeAgent}
-            onOpenOutput={handleDrawerOpenOutput}
-            onExpandWindow={handleDrawerExpandWindow}
-          />
-        </>
-      ) : null}
+              onResumeAgent={handleResumeAgent}
+              onOpenOutput={handleDrawerOpenOutput}
+              onExpandWindow={handleDrawerExpandWindow}
+            />
+          </>
+        ) : null}
+      </Suspense>
       {!setupModalOpen ? (
         <DesktopToastLayer
           toasts={toasts}
@@ -4348,66 +4558,69 @@ export function App() {
       ) : null}
 
       {/* Idle Space Home — quiet workspace entry card when zero windows are open */}
-      <SpaceIdleHome
-        visible={idleHomeVisible}
-        embedMode={embedMode}
-        connectedAgents={idleConnectedAgents}
-        mcpClientsLoaded={agentStatusLoaded}
-        latestRun={
-          liveHierarchies[0]
-            ? {
-                title:
-                  liveHierarchies[0].traceTitle?.trim() ||
-                  liveHierarchies[0].turnTitle?.trim() ||
-                  liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
-                  t('activity.defaultRunTitle'),
-                stepCount: liveHierarchies[0].stepCount,
-                status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
-              }
-            : activityEntries[0]
-              ? {
-                  title:
-                    activityEntries[0].traceTitle?.trim() ||
-                    formatActivitySummary(activityEntries[0], locale),
-                  stepCount: activityEntries.length,
-                  status: activityEntries[0].status === 'running' ? 'running' : 'ok',
-                }
-              : managedAgent.sessions[0]
+      {idleHomeVisible ? (
+        <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+          <SpaceIdleHome
+            visible={idleHomeVisible}
+            embedMode={embedMode}
+            connectedAgents={idleConnectedAgents}
+            mcpClientsLoaded={agentStatusLoaded}
+            latestRun={
+              liveHierarchies[0]
                 ? {
                     title:
-                      managedAgent.sessions[0].title.trim() ||
-                      t('managed.reopenSessionFallback'),
-                    status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
+                      liveHierarchies[0].traceTitle?.trim() ||
+                      liveHierarchies[0].turnTitle?.trim() ||
+                      liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
+                      t('activity.defaultRunTitle'),
+                    stepCount: liveHierarchies[0].stepCount,
+                    status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
                   }
-                : null
-        }
-        managedConfigured={managedAgent.configured}
-        managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
-        managedLatestSession={managedAgent.sessions[0] ?? null}
-        managedSending={managedAgent.sending}
-        onSubmitManagedPrompt={(text) =>
-          void managedAgent.sendPrompt(text, 'prompt', { forceNewSession: true })
-        }
-        onOpenAgentSettings={() => openSettingsAt('agent')}
-        onReopenManagedSession={(sessionId) => {
-          setActivityDrawerOpen(false);
-          setLauncherOpen(false);
-          managedAgent.reopenStageSession(sessionId);
-          requestOrbStage('capsule');
-        }}
-        onOpenActivity={() => {
-          requestOpenActivitySidebar(null);
-        }}
-        onOpenMcpSettings={openDynamicIslandConnect}
-        onOpenServiceUrl={(url) => {
-          if (hostBrowserOpenRef.current) {
-            void hostBrowserOpenRef.current(url);
-          } else {
-            void handleOpenExternalUrl(url);
-          }
-        }}
-      />
-
+                : activityEntries[0]
+                  ? {
+                      title:
+                        activityEntries[0].traceTitle?.trim() ||
+                        formatActivitySummary(activityEntries[0], locale),
+                      stepCount: activityEntries.length,
+                      status: activityEntries[0].status === 'running' ? 'running' : 'ok',
+                    }
+                  : managedAgent.sessions[0]
+                    ? {
+                        title:
+                          managedAgent.sessions[0].title.trim() ||
+                          t('managed.reopenSessionFallback'),
+                        status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
+                      }
+                    : null
+            }
+            managedConfigured={managedAgent.configured}
+            managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
+            managedLatestSession={managedAgent.sessions[0] ?? null}
+            managedSending={managedAgent.sending}
+            onSubmitManagedPrompt={(text) =>
+              void managedActions.sendPrompt(text, 'prompt', { forceNewSession: true })
+            }
+            onOpenAgentSettings={() => openSettingsAt('agent')}
+            onReopenManagedSession={(sessionId) => {
+              setActivityDrawerOpen(false);
+              setLauncherOpen(false);
+              managedActions.reopenStageSession(sessionId);
+              requestOrbStage('capsule');
+            }}
+            onOpenActivity={() => {
+              requestOpenActivitySidebar(null);
+            }}
+            onOpenMcpSettings={openDynamicIslandConnect}
+            onOpenServiceUrl={(url) => {
+              if (hostBrowserOpenRef.current) {
+                void hostBrowserOpenRef.current(url);
+              } else {
+                void handleOpenExternalUrl(url);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
       {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
       <StageLiveStreamStrip
         entry={runningActivityEntry}
@@ -4988,84 +5201,95 @@ export function App() {
           resetKey={settingsRequestedRoute?.seq ?? 0}
           onClose={() => setSettingsOpen(false)}
         >
-          <SettingsModal
-            open={settingsOpen}
-            onOpenChange={setSettingsOpen}
-            requestedRoute={settingsRequestedRoute}
-            theme={theme}
-            themePreference={themePreference}
-            onThemeChange={handleUserThemePreferenceChange}
-            onThemePreferenceChange={handleUserThemePreferenceChange}
-            customWallpaperUrl={customWallpaperUrl}
-            uploadingWallpaper={uploadingWallpaper}
-            onUploadWallpaper={(file) => void handleWallpaperFile(file)}
-            onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
-            restarting={restarting}
-            onRestartVm={() => void handleRestartVm()}
-            resetting={resetting}
-            onResetVm={() => void handleResetVm()}
-            workspaceDir={workspaceDir}
-            egressMode={hubStatus.egressMode}
-            onAgentChanged={() => {
-              void refreshMcpClients();
-              void managedAgent.refreshStatus();
-            }}
-            onOpenMcpConnect={() => {
-              setSettingsOpen(false);
-              openDynamicIslandConnect();
-            }}
-            onOpenOnboarding={openOnboardingSetup}
-            onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
-            onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
-            onChangeSpaceDir={() => void handleChangeSpaceDir()}
-            initialUpdateInfo={updateInfo}
-            onUpdateInfoChange={setUpdateInfo}
-            onUninstalled={({ removedRuntime, removedAppData }) => {
-              setSettingsOpen(false);
-              autoConnectPromptedRef.current = false;
-              void refreshMcpClients();
-              if (removedRuntime || removedAppData) {
-                if (removedAppData) {
-                  resetActivitySidebarStoreForTest();
-                }
-                try {
-                  localStorage.removeItem('hi0.onboarding.v1.done');
-                  sessionStorage.removeItem('hi0.stage.sessionId');
-                  sessionStorage.removeItem('hi0.browser.minimized');
-                } catch {
-                  // Ignore storage errors
-                }
-                setHubWorkspaceDir('');
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <SettingsModal
+              open={settingsOpen}
+              onOpenChange={setSettingsOpen}
+              requestedRoute={settingsRequestedRoute}
+              theme={theme}
+              themePreference={themePreference}
+              onThemeChange={handleUserThemePreferenceChange}
+              onThemePreferenceChange={handleUserThemePreferenceChange}
+              customWallpaperUrl={customWallpaperUrl}
+              uploadingWallpaper={uploadingWallpaper}
+              onUploadWallpaper={(file) => void handleWallpaperFile(file)}
+              onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
+              restarting={restarting}
+              onRestartVm={() => void handleRestartVm()}
+              pausing={pausing}
+              resuming={resuming}
+              vmLifecycleState={hubStatus.vmLifecycleState}
+              onPauseVm={() => void handlePauseVm()}
+              onResumeVm={() => void handleResumeVm()}
+              onSnapshotRestored={() => {
                 setWindows([]);
-                setOnboardingDefaultDir('');
-                setOnboardingStepReq((prev) => ({
-                  step: 'login',
-                  seq: prev.seq + 1,
-                  reconfigure: false,
-                }));
-                setOsOnboardingOpen(true);
-                void hubFetch('/api/space')
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then(
-                    (
-                      data: {
-                        ok?: boolean;
-                        defaultSpaceDir?: string;
-                        spaceDir?: string;
-                        space?: { defaultSpaceDir?: string };
-                      } | null,
-                    ) => {
-                      const nextDir =
-                        data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
-                      if (data?.ok && nextDir) {
-                        setOnboardingDefaultDir(nextDir);
-                      }
-                    },
-                  )
-                  .catch(() => null);
-              }
-            }}
-          />
+                void refreshStatus();
+              }}
+              resetting={resetting}
+              onResetVm={() => void handleResetVm()}
+              workspaceDir={workspaceDir}
+              egressMode={hubStatus.egressMode}
+              onAgentChanged={() => {
+                void refreshMcpClients();
+                void managedActions.refreshStatus();
+              }}
+              onOpenMcpConnect={() => {
+                setSettingsOpen(false);
+                openDynamicIslandConnect();
+              }}
+              onOpenOnboarding={openOnboardingSetup}
+              onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
+              onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
+              onChangeSpaceDir={() => void handleChangeSpaceDir()}
+              initialUpdateInfo={updateInfo}
+              onUpdateInfoChange={setUpdateInfo}
+              onUninstalled={({ removedRuntime, removedAppData }) => {
+                setSettingsOpen(false);
+                autoConnectPromptedRef.current = false;
+                void refreshMcpClients();
+                if (removedRuntime || removedAppData) {
+                  if (removedAppData) {
+                    resetActivitySidebarStoreForTest();
+                  }
+                  try {
+                    localStorage.removeItem('hi0.onboarding.v1.done');
+                    sessionStorage.removeItem('hi0.stage.sessionId');
+                    sessionStorage.removeItem('hi0.browser.minimized');
+                  } catch {
+                    // Ignore storage errors
+                  }
+                  setHubWorkspaceDir('');
+                  setWindows([]);
+                  setOnboardingDefaultDir('');
+                  setOnboardingStepReq((prev) => ({
+                    step: 'login',
+                    seq: prev.seq + 1,
+                    reconfigure: false,
+                  }));
+                  setOsOnboardingOpen(true);
+                  void hubFetch('/api/space')
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then(
+                      (
+                        data: {
+                          ok?: boolean;
+                          defaultSpaceDir?: string;
+                          spaceDir?: string;
+                          space?: { defaultSpaceDir?: string };
+                        } | null,
+                      ) => {
+                        const nextDir =
+                          data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
+                        if (data?.ok && nextDir) {
+                          setOnboardingDefaultDir(nextDir);
+                        }
+                      },
+                    )
+                    .catch(() => null);
+                }
+              }}
+            />
+          </Suspense>
         </SurfaceErrorBoundary>
       ) : null}
 
@@ -5079,7 +5303,7 @@ export function App() {
             setOnboardingDefaultDir(null);
             setOsOnboardingOpen(false);
             void refreshStatus();
-            void managedAgent.refreshStatus();
+            void managedActions.refreshStatus();
           }}
         >
           <Suspense fallback={<ModalSuspenseFallback />}>
@@ -5100,7 +5324,7 @@ export function App() {
               }}
               onAgentChanged={() => {
                 void refreshMcpClients();
-                return managedAgent.refreshStatus();
+                return managedActions.refreshStatus();
               }}
               onComplete={() => {
                 try {
@@ -5108,13 +5332,28 @@ export function App() {
                 } catch {
                   // Ignore
                 }
+                void hubFetch('/api/space/voice-bootstrap/complete', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ completedAt: new Date().toISOString() }),
+                }).catch(() => null);
+                if (typeof window !== 'undefined') {
+                  const cleaned = stripOnboardingQueryParam(window.location.href);
+                  if (cleaned) {
+                    try {
+                      window.history.replaceState(window.history.state, '', cleaned);
+                    } catch {
+                      // Ignore history API restrictions
+                    }
+                  }
+                }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
                 setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
                 setOsOnboardingOpen(false);
                 void refreshMcpClients();
                 void refreshStatus();
-                void managedAgent.refreshStatus();
+                void managedActions.refreshStatus();
               }}
               onPrepareVoiceBootstrap={(opts) => {
                 spiritOrbDockRef.current?.prepareBootstrapAudio(opts);
@@ -5136,14 +5375,14 @@ export function App() {
                 setOsOnboardingOpen(false);
                 void refreshMcpClients();
                 void refreshStatus();
-                void managedAgent.refreshStatus();
+                void managedActions.refreshStatus();
                 setAutoStartVoiceSeq((prev) => prev + 1);
               }}
               onClose={() => {
                 setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
                 setOsOnboardingOpen(false);
                 void refreshStatus();
-                void managedAgent.refreshStatus();
+                void managedActions.refreshStatus();
               }}
             />
           </Suspense>
@@ -5208,11 +5447,8 @@ export function App() {
     {/* Sculptural WebGL Spirit Orb (Root stacking context so Act 1 hero orb elevates cleanly above Onboarding Portal and glides in-place into Act 2 & Desktop) */}
     <SurfaceErrorBoundary surfaceName="Spirit Orb" resetKey={managedAgent.stageSession?.id ?? null}>
       <SpiritOrbDock
-        visible={
-          managedStageBarVisible ||
-          voiceBootstrapPhase !== 'inactive' ||
-          (setupModalOpen && onboardingHeroSlot !== null)
-        }
+        visible={spiritOrbDockVisible}
+        onLiveVoiceActiveChange={setLiveVoiceActive}
         onboardingHeroSlot={
           setupModalOpen && voiceBootstrapPhase === 'inactive' ? onboardingHeroSlot : null
         }
@@ -5245,26 +5481,26 @@ export function App() {
         suppressOverheadThinkingPill={Boolean(spatialTaskWindowData)}
         orbStyle={desktopCustom.orbStyle}
         session={managedAgent.stageSession}
-        streaming={managedAgent.stageStreaming}
         heartbeat={managedAgent.stageHeartbeat}
-        sidecarStream={managedAgent.stageSidecar}
         requestedStage={orbRequestedStage}
         autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
-        onDismissSidecar={(queryId) => managedAgent.dismissSidecar(queryId)}
+        onDismissSidecar={(queryId) => managedActions.dismissSidecar(queryId)}
         lastError={managedAgent.lastError}
         liveActivityTail={managedLiveTail}
         pendingDecisionsCount={stageNeedsYouCount}
-        onSendPrompt={(text, mode, opts) => managedAgent.sendPrompt(text, mode, opts)}
-        onCancel={() => managedAgent.cancel()}
+        onSendPrompt={(text, mode, opts) => managedActions.sendPrompt(text, mode, opts)}
+        onCancel={() => managedActions.cancel()}
         onAnswerQuestion={(requestId, answers, action) =>
-          managedAgent.answerQuestion(requestId, answers, action)
+          managedActions.answerQuestion(requestId, answers, action)
         }
-        onCreateNewSession={() => managedAgent.createNewSession()}
+        onCreateNewSession={() => managedActions.createNewSession()}
         onOpenFullActivitySession={(sessionId) => {
           requestOpenActivitySidebar(`managed:${sessionId}`);
         }}
-        onOpenAgentSettings={() => openSettingsAt('agent')}
+        onOpenAgentSettings={() =>
+          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
+        }
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
     </SurfaceErrorBoundary>

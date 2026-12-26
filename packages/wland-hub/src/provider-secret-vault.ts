@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -48,6 +48,10 @@ interface ProviderSecretVaultOptions {
   nativeBackend?: 'macos-keychain' | 'windows-dpapi';
   /** Optional timeout override in milliseconds for native OS vault helper invocations (default 5000ms, 15000ms for Windows DPAPI). */
   nativeHelperTimeoutMs?: number;
+  /** Optional initial exponential backoff delay in milliseconds after a failed native helper read (default 5000ms). */
+  failureBackoffBaseMs?: number;
+  /** Optional maximum exponential backoff delay in milliseconds after repeated failed native helper reads (default 60000ms). */
+  failureBackoffMaxMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
 }
@@ -58,16 +62,19 @@ type NativeHelperReadResult =
   | { status: 'error' };
 
 interface ExecFileSyncError extends Error {
-  code?: string | number;
+  code?: string | number | null;
   status?: number | null;
   signal?: NodeJS.Signals | null;
   stderr?: string | Buffer | null;
+  killed?: boolean;
 }
 
 const VAULT_ACCOUNT_NAME = 'provider-secrets-v1';
 const VAULT_AAD = Buffer.from('hi0-provider-secrets-vault:v1', 'utf8');
 const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
 const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+const DEFAULT_FAILURE_BACKOFF_BASE_MS = 5_000;
+const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 
 function safeChmod(targetPath: string, mode: number): void {
   if (process.platform === 'win32') return;
@@ -182,6 +189,8 @@ export class ProviderSecretVault {
   private readonly nativeHelperPath: string | null;
   private readonly nativeBackend: 'macos-keychain' | 'windows-dpapi' | null;
   private readonly nativeHelperTimeoutMs: number;
+  private readonly failureBackoffBaseMs: number;
+  private readonly failureBackoffMaxMs: number;
   private storageBackend: GeminiSecretStorageBackend;
   private readonly geminiKeyVault?: GeminiKeyVault;
   private readonly masterKeyOverride?: Buffer;
@@ -190,6 +199,10 @@ export class ProviderSecretVault {
   private apiKeys = new Map<string, string>();
   private oauthTokens = new Map<string, ProviderOAuthSecretPair>();
   private loaded = false;
+  private nextRetryAtMs = 0;
+  private consecutiveReadFailures = 0;
+  private inFlightRefresh: Promise<void> | null = null;
+  private stateGeneration = 0;
 
   constructor(options: ProviderSecretVaultOptions = {}) {
     this.baseDataDir = options.baseDataDir ? resolve(options.baseDataDir) : null;
@@ -220,10 +233,28 @@ export class ProviderSecretVault {
         ? options.nativeHelperTimeoutMs
         : defaultTimeoutMs,
     );
+    this.failureBackoffBaseMs = Math.max(
+      0,
+      typeof options.failureBackoffBaseMs === 'number' &&
+        Number.isFinite(options.failureBackoffBaseMs)
+        ? options.failureBackoffBaseMs
+        : DEFAULT_FAILURE_BACKOFF_BASE_MS,
+    );
+    this.failureBackoffMaxMs = Math.max(
+      this.failureBackoffBaseMs,
+      typeof options.failureBackoffMaxMs === 'number' &&
+        Number.isFinite(options.failureBackoffMaxMs)
+        ? options.failureBackoffMaxMs
+        : DEFAULT_FAILURE_BACKOFF_MAX_MS,
+    );
   }
 
   getStorageBackend(): GeminiSecretStorageBackend {
     return this.storageBackend;
+  }
+
+  isLoaded(): boolean {
+    return this.loaded && (!this.geminiKeyVault || this.geminiKeyVault.isLoaded());
   }
 
   private getOrCreateMasterKey(): Buffer {
@@ -339,6 +370,65 @@ export class ProviderSecretVault {
     }
   }
 
+  private readFromNativeHelperAsync(): Promise<NativeHelperReadResult> {
+    if (!this.nativeHelperPath) return Promise.resolve({ status: 'not-found' });
+    const helperPath = this.nativeHelperPath;
+    const args = this.buildHelperArgs('get');
+    return new Promise<NativeHelperReadResult>((resolveResult) => {
+      const child = execFile(
+        helperPath,
+        args,
+        {
+          encoding: 'utf8',
+          timeout: this.nativeHelperTimeoutMs,
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          if (!err) {
+            const trimmed = (stdout ?? '').trim();
+            resolveResult(
+              trimmed.length > 0 ? { status: 'found', payload: trimmed } : { status: 'not-found' },
+            );
+            return;
+          }
+          const e = err as ExecFileSyncError;
+          const exitCode =
+            typeof e.code === 'number'
+              ? e.code
+              : typeof e.status === 'number'
+                ? e.status
+                : undefined;
+          const isTimedOut = Boolean(e.killed) || e.code === 'ETIMEDOUT';
+          if (exitCode === 2 && !e.signal && !isTimedOut) {
+            resolveResult({ status: 'not-found' });
+            return;
+          }
+          const diagErr: ExecFileSyncError = Object.assign(new Error(e.message), {
+            code: isTimedOut ? 'ETIMEDOUT' : e.code,
+            status: exitCode ?? null,
+            signal: e.signal ?? null,
+            stderr: stderr ?? e.stderr ?? null,
+          });
+          this.logVaultDiagnostic('read', diagErr);
+          resolveResult({ status: 'error' });
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+
+  private clearFailureBackoff(): void {
+    this.consecutiveReadFailures = 0;
+    this.nextRetryAtMs = 0;
+  }
+
+  private recordReadFailure(): void {
+    this.consecutiveReadFailures += 1;
+    const exponent = Math.min(this.consecutiveReadFailures - 1, 10);
+    const delayMs = Math.min(this.failureBackoffMaxMs, this.failureBackoffBaseMs * 2 ** exponent);
+    this.nextRetryAtMs = Date.now() + delayMs;
+  }
+
   private writeToNativeHelper(serializedPayload: string): void {
     if (!this.nativeHelperPath) return;
     try {
@@ -434,55 +524,119 @@ export class ProviderSecretVault {
     });
   }
 
+  private applyNativeReadResult(
+    nativeResult: NativeHelperReadResult,
+    options: { forMutation?: boolean } = {},
+  ): void {
+    if (nativeResult.status === 'found') {
+      try {
+        this.applyLoadedJson(nativeResult.payload);
+      } catch (err) {
+        this.logVaultDiagnostic('read', err);
+        this.recordReadFailure();
+        if (options.forMutation) {
+          throw new GeminiVaultError(
+            'VAULT_WRITE_FAILED',
+            'Existing provider credential vault data could not be decoded safely.',
+          );
+        }
+        this.apiKeys = new Map();
+        this.oauthTokens = new Map();
+        return;
+      }
+      this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
+      this.loaded = true;
+      this.clearFailureBackoff();
+      return;
+    }
+
+    if (nativeResult.status === 'not-found') {
+      const legacyJson =
+        this.nativeBackend === 'windows-dpapi' ? this.readFromEnvelope() : null;
+      try {
+        this.applyLoadedJson(legacyJson);
+      } catch {
+        this.applyLoadedJson(null);
+      }
+      this.storageBackend = legacyJson
+        ? 'encrypted-vault'
+        : (this.nativeBackend ?? 'macos-keychain');
+      this.loaded = true;
+      this.clearFailureBackoff();
+      return;
+    }
+
+    // Transient native helper error / timeout / locked keychain:
+    // NEVER latch `this.loaded = true`, and fail closed before mutating so an empty map
+    // can never overwrite `provider-secrets-v1` and wipe other providers' credentials.
+    this.recordReadFailure();
+    if (options.forMutation) {
+      throw new GeminiVaultError(
+        'VAULT_UNAVAILABLE',
+        'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
+      );
+    }
+  }
+
+  /**
+   * Non-blocking asynchronous vault refresh using `execFile`.
+   * Deduplicates concurrent callers via a single in-flight promise.
+   */
+  refreshAsync(): Promise<void> {
+    if (this.loaded) {
+      return Promise.resolve();
+    }
+    if (!this.nativeHelperPath) {
+      this.ensureLoaded();
+      return Promise.resolve();
+    }
+    if (this.inFlightRefresh) {
+      return this.inFlightRefresh;
+    }
+    const generation = this.stateGeneration;
+    const promise = this.readFromNativeHelperAsync()
+      .then((nativeResult) => {
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        this.applyNativeReadResult(nativeResult);
+      })
+      .finally(() => {
+        if (this.inFlightRefresh === promise) {
+          this.inFlightRefresh = null;
+        }
+      });
+    this.inFlightRefresh = promise;
+    return promise;
+  }
+
+  /**
+   * Starts non-blocking vault preloading (intended for hub startup).
+   * Never rejects; transient native helper failures arm read backoff.
+   */
+  warmupAsync(): Promise<void> {
+    return this.refreshAsync().catch(() => {});
+  }
+
   private ensureLoaded(options: { forMutation?: boolean } = {}): void {
     if (this.loaded) return;
 
     if (this.nativeHelperPath) {
-      const nativeResult = this.readFromNativeHelper();
-      if (nativeResult.status === 'found') {
-        try {
-          this.applyLoadedJson(nativeResult.payload);
-        } catch (err) {
-          this.logVaultDiagnostic('read', err);
-          if (options.forMutation) {
-            throw new GeminiVaultError(
-              'VAULT_WRITE_FAILED',
-              'Existing provider credential vault data could not be decoded safely.',
-            );
-          }
-          this.apiKeys = new Map();
-          this.oauthTokens = new Map();
+      if (!options.forMutation) {
+        if (this.inFlightRefresh) {
           return;
         }
-        this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
-        this.loaded = true;
-        return;
-      }
-
-      if (nativeResult.status === 'not-found') {
-        const legacyJson =
-          this.nativeBackend === 'windows-dpapi' ? this.readFromEnvelope() : null;
-        try {
-          this.applyLoadedJson(legacyJson);
-        } catch {
-          this.applyLoadedJson(null);
+        if (this.consecutiveReadFailures > 0) {
+          if (Date.now() < this.nextRetryAtMs) {
+            return;
+          }
+          void this.refreshAsync();
+          return;
         }
-        this.storageBackend = legacyJson
-          ? 'encrypted-vault'
-          : (this.nativeBackend ?? 'macos-keychain');
-        this.loaded = true;
-        return;
       }
 
-      // Transient native helper error / timeout / locked keychain:
-      // NEVER latch `this.loaded = true`, and fail closed before mutating so an empty map
-      // can never overwrite `provider-secrets-v1` and wipe other providers' credentials.
-      if (options.forMutation) {
-        throw new GeminiVaultError(
-          'VAULT_UNAVAILABLE',
-          'The system credential vault is temporarily unavailable. Unlock your system keychain or retry in a moment.',
-        );
-      }
+      const nativeResult = this.readFromNativeHelper();
+      this.applyNativeReadResult(nativeResult, options);
       return;
     }
 
@@ -503,6 +657,8 @@ export class ProviderSecretVault {
       }
       this.removeEnvelopeFile();
       this.lastPersistedSerialized = null;
+      this.stateGeneration += 1;
+      this.clearFailureBackoff();
       return;
     }
 
@@ -541,6 +697,8 @@ export class ProviderSecretVault {
       }
     }
     this.lastPersistedSerialized = serialized;
+    this.stateGeneration += 1;
+    this.clearFailureBackoff();
   }
 
   getApiKey(providerId: ManagedProviderId): string | null {
@@ -658,6 +816,7 @@ export class ProviderSecretVault {
   toProviderSecretStore(): ProviderSecretStore {
     return {
       isPersistent: this.storageBackend !== 'memory',
+      isReady: () => this.isLoaded(),
       handles: () => true,
       get: (providerId) => this.getApiKey(providerId),
       set: (providerId, secret) => {
