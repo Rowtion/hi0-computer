@@ -187,9 +187,14 @@ export function PixelStatusMatrix({
       };
     }
 
+    const isDocumentHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
     let rafId = 0;
     const start = performance.now();
     const tick = (now: number) => {
+      rafId = 0;
+      if (isDocumentHidden()) return;
       const t = (now - start) / 1000;
       for (let y = 0; y < grid; y += 1) {
         for (let x = 0; x < grid; x += 1) {
@@ -199,11 +204,35 @@ export function PixelStatusMatrix({
         }
       }
       drawGrid(trail);
-      rafId = requestAnimationFrame(tick);
+      if (!isDocumentHidden()) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
 
-    rafId = requestAnimationFrame(tick);
+    const onVisibilityChange = () => {
+      if (isDocumentHidden()) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+      if (!rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    if (!isDocumentHidden()) {
+      rafId = requestAnimationFrame(tick);
+    }
     return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       if (rafId) cancelAnimationFrame(rafId);
       themeObserver?.disconnect();
     };

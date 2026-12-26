@@ -919,6 +919,8 @@ export function useLiveDuplexVoice(
   const lastReportedLevelRef = useRef<number>(0);
   const lastReportedLevelAtRef = useRef<number>(0);
   const meterRafRef = useRef<number>(0);
+  const meterHiddenTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const meterVisibilityCleanupRef = useRef<(() => void) | null>(null);
   const startEpochRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
   const liveOutputBatcherRef = useRef<LiveOutputFrameBatcher | null>(null);
@@ -1321,6 +1323,14 @@ export function useLiveDuplexVoice(
       if (meterRafRef.current) {
         cancelAnimationFrame(meterRafRef.current);
         meterRafRef.current = 0;
+      }
+      if (meterHiddenTimerRef.current !== null) {
+        clearInterval(meterHiddenTimerRef.current);
+        meterHiddenTimerRef.current = null;
+      }
+      if (meterVisibilityCleanupRef.current) {
+        meterVisibilityCleanupRef.current();
+        meterVisibilityCleanupRef.current = null;
       }
       liveOutputBatcherRef.current?.cancel();
       if (audioDiagRef.current.tickTimer) {
@@ -1843,28 +1853,76 @@ export function useLiveDuplexVoice(
       const ensureVocalMeterStarted = () => {
         if (meterLoopStarted || startEpochRef.current !== myEpoch || !mountedRef.current) return;
         meterLoopStarted = true;
+
+        const HIDDEN_WEBRTC_SPEECH_POLL_MS = 100;
+        const isDocumentHidden = () =>
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+        const updateWebRtcRemoteSpeech = (speakerRms: number) => {
+          const now = Date.now();
+          if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
+            lastRemoteSpeechAtRef.current = now;
+            if (!remoteSpeakingRef.current) {
+              remoteSpeakingRef.current = true;
+              handlePlaybackActiveTransition(true);
+            }
+          } else if (
+            remoteSpeakingRef.current &&
+            now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
+          ) {
+            remoteSpeakingRef.current = false;
+            handlePlaybackActiveTransition(false);
+          }
+        };
+
+        const stopHiddenTimer = () => {
+          if (meterHiddenTimerRef.current !== null) {
+            clearInterval(meterHiddenTimerRef.current);
+            meterHiddenTimerRef.current = null;
+          }
+        };
+
+        const ensureHiddenWebRtcTimer = () => {
+          if (meterHiddenTimerRef.current !== null) return;
+          meterHiddenTimerRef.current = setInterval(() => {
+            if (startEpochRef.current !== myEpoch || !mountedRef.current) {
+              stopHiddenTimer();
+              return;
+            }
+            if (!isDocumentHidden()) {
+              stopHiddenTimer();
+              if (!meterRafRef.current) {
+                meterRafRef.current = window.requestAnimationFrame(tickMeter);
+              }
+              return;
+            }
+            if (transportModeRef.current !== 'webrtc') {
+              stopHiddenTimer();
+              return;
+            }
+            const speakerRms = sampleCurrentSpeakerRms();
+            updateWebRtcRemoteSpeech(speakerRms);
+          }, HIDDEN_WEBRTC_SPEECH_POLL_MS);
+        };
+
         const tickMeter = () => {
+          meterRafRef.current = 0;
           if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          if (isDocumentHidden()) {
+            if (transportModeRef.current === 'webrtc') {
+              ensureHiddenWebRtcTimer();
+            } else {
+              stopHiddenTimer();
+            }
+            return;
+          }
           const speakerRms = sampleCurrentSpeakerRms();
 
           if (transportModeRef.current === 'webrtc') {
             if (webrtcPreRollBridgeRef.current) {
               micRmsRef.current = webrtcPreRollBridgeRef.current.sampleMicRms();
             }
-            const now = Date.now();
-            if (speakerRms >= WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD) {
-              lastRemoteSpeechAtRef.current = now;
-              if (!remoteSpeakingRef.current) {
-                remoteSpeakingRef.current = true;
-                handlePlaybackActiveTransition(true);
-              }
-            } else if (
-              remoteSpeakingRef.current &&
-              now - lastRemoteSpeechAtRef.current >= WEBRTC_REMOTE_SPEECH_HANGOVER_MS
-            ) {
-              remoteSpeakingRef.current = false;
-              handlePlaybackActiveTransition(false);
-            }
+            updateWebRtcRemoteSpeech(speakerRms);
           }
 
           const combinedRms = Math.max(micRmsRef.current, speakerRms);
@@ -1886,9 +1944,43 @@ export function useLiveDuplexVoice(
             lastReportedLevelAtRef.current = nowMs;
             voiceLevelChannel.set(quantized);
           }
-          meterRafRef.current = window.requestAnimationFrame(tickMeter);
+          if (!isDocumentHidden()) {
+            meterRafRef.current = window.requestAnimationFrame(tickMeter);
+          }
         };
-        meterRafRef.current = window.requestAnimationFrame(tickMeter);
+
+        const syncMeterLoopToVisibility = () => {
+          if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
+          if (isDocumentHidden()) {
+            if (meterRafRef.current) {
+              cancelAnimationFrame(meterRafRef.current);
+              meterRafRef.current = 0;
+            }
+            if (transportModeRef.current === 'webrtc') {
+              ensureHiddenWebRtcTimer();
+            } else {
+              stopHiddenTimer();
+            }
+          } else {
+            stopHiddenTimer();
+            if (!meterRafRef.current) {
+              meterRafRef.current = window.requestAnimationFrame(tickMeter);
+            }
+          }
+        };
+
+        if (meterVisibilityCleanupRef.current) {
+          meterVisibilityCleanupRef.current();
+          meterVisibilityCleanupRef.current = null;
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', syncMeterLoopToVisibility);
+          meterVisibilityCleanupRef.current = () => {
+            document.removeEventListener('visibilitychange', syncMeterLoopToVisibility);
+          };
+        }
+
+        syncMeterLoopToVisibility();
       };
 
       const supervisor = new LiveTransportSupervisor({

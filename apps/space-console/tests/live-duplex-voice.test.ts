@@ -5440,3 +5440,416 @@ test('useLiveDuplexVoice early retry before getUserMedia synchronizes websocket 
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice pauses vocal meter rAF while hidden, preserves WebRTC remote speech detection via fallback timer, and cleans up on stop while hidden', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')?.value;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  try {
+    let visibilityState: 'visible' | 'hidden' = 'visible';
+    const visibilityListeners = new Set<() => void>();
+    const setVisibility = (next: 'visible' | 'hidden') => {
+      visibilityState = next;
+      for (const listener of [...visibilityListeners]) {
+        listener();
+      }
+    };
+
+    let remoteSampleAmplitude = 0;
+    let speakerSampleCalls = 0;
+    let nextRafId = 1;
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    let cancelledRafCount = 0;
+    const voiceLevels: number[] = [];
+
+    class FakeWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeWebSocket.CONNECTING;
+      binaryType = 'arraybuffer';
+      url: string;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+      send() {
+        return undefined;
+      }
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+      simulateJsonMessage(payload: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(payload) });
+      }
+    }
+    const sockets: FakeWebSocket[] = [];
+
+    class FakeAudioContext {
+      state: AudioContextState = 'running';
+      sampleRate = 48_000;
+      currentTime = 0;
+      destination = {};
+      audioWorklet = undefined;
+      async resume() {
+        this.state = 'running';
+      }
+      async close() {
+        this.state = 'closed';
+      }
+      createMediaStreamSource() {
+        return { connect: () => undefined, disconnect: () => undefined };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.5,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          getFloatTimeDomainData: (buf: Float32Array) => {
+            speakerSampleCalls += 1;
+            buf.fill(remoteSampleAmplitude);
+          },
+          getByteTimeDomainData: (buf: Uint8Array) => {
+            buf.fill(128);
+          },
+        };
+      }
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            linearRampToValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createScriptProcessor() {
+        return {
+          onaudioprocess: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createMediaStreamDestination() {
+        return {
+          stream: { getTracks: () => [], getAudioTracks: () => [] },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+          copyToChannel: (src: Float32Array) => data.set(src.subarray(0, length)),
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: { setValueAtTime: () => undefined, exponentialRampToValueAtTime: () => undefined },
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    const peerConnections: FakeRTCPeerConnection[] = [];
+    class FakeRTCPeerConnection {
+      connectionState = 'connected';
+      iceConnectionState = 'connected';
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      sctp = { maxMessageSize: 65_536 };
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      ondatachannel: ((ev: RTCDataChannelEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      constructor() {
+        peerConnections.push(this);
+      }
+      addTrack() {
+        return {};
+      }
+      addTransceiver() {
+        return {};
+      }
+      createDataChannel(label: string) {
+        return {
+          label,
+          readyState: 'open',
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: () => undefined,
+          close: () => undefined,
+        };
+      }
+      async createOffer() {
+        return { type: 'offer' as const, sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' };
+      }
+      async setLocalDescription(desc: RTCSessionDescriptionInit) {
+        this.localDescription = desc;
+      }
+      async setRemoteDescription(desc: RTCSessionDescriptionInit) {
+        this.remoteDescription = desc;
+      }
+      close() {
+        this.connectionState = 'closed';
+        this.iceConnectionState = 'closed';
+      }
+    }
+
+    const fakeDoc = {
+      get visibilityState() {
+        return visibilityState;
+      },
+      addEventListener: (event: string, listener: () => void) => {
+        if (event === 'visibilitychange') visibilityListeners.add(listener);
+      },
+      removeEventListener: (event: string, listener: () => void) => {
+        if (event === 'visibilitychange') visibilityListeners.delete(listener);
+      },
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = (id: number) => {
+      if (pendingRafs.delete(id)) {
+        cancelledRafCount += 1;
+      }
+    };
+    const fakeRequestRaf = (cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      pendingRafs.set(id, cb);
+      return id;
+    };
+
+    const storage = new Map<string, string>();
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = FakeRTCPeerConnection;
+    (globalThis as { document?: unknown }).document = fakeDoc;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=webrtc' },
+      localStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => storage.set(k, v),
+        removeItem: (k: string) => storage.delete(k),
+      },
+      AudioContext: FakeAudioContext,
+      requestAnimationFrame: fakeRequestRaf,
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+
+    const mockTrack = {
+      kind: 'audio',
+      enabled: true,
+      readyState: 'live',
+      onended: null as (() => void) | null,
+      stop: () => {
+        mockTrack.readyState = 'ended';
+      },
+    };
+    const mockMicStream = {
+      getTracks: () => [mockTrack],
+      getAudioTracks: () => [mockTrack],
+    } as unknown as MediaStream;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => mockMicStream,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({ sessionId: 'msess_vis_pause', configured: true });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'useLiveDuplexVoice harness must capture hook result');
+    const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+    activeHooks.push(hook);
+
+    const unsubscribeLevels = hook.voiceLevelChannel.subscribe((level) => {
+      voiceLevels.push(level);
+    });
+
+    const startPromise = hook.start();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sockets.length, 1);
+    sockets[0]!.simulateOpen();
+    await startPromise;
+
+    // Attach a remote WebRTC audio track so webrtcSinkRef analyser is active
+    assert.equal(peerConnections.length, 1);
+    const remoteStream = {
+      getTracks: () => [{ kind: 'audio', stop: () => undefined }],
+      getAudioTracks: () => [{ kind: 'audio', stop: () => undefined }],
+    } as unknown as MediaStream;
+    peerConnections[0]!.ontrack?.({
+      track: { kind: 'audio' },
+      streams: [remoteStream],
+    } as unknown as RTCTrackEvent);
+
+    // 1. Visible: vocal meter rAF is scheduled and emits voice levels
+    assert.equal(pendingRafs.size, 1, 'Vocal meter must schedule rAF while visible');
+    assert.equal(visibilityListeners.size, 1, 'Must register visibilitychange listener');
+
+    // Transition to hidden: rAF must be cancelled and no voiceLevelChannel updates emitted
+    setVisibility('hidden');
+    assert.equal(pendingRafs.size, 0, 'Pending vocal meter rAF must be cancelled when hidden');
+    assert.ok(cancelledRafCount >= 1, 'cancelAnimationFrame must be called when hidden');
+
+    const levelsBeforeHiddenSpeech = voiceLevels.length;
+    const samplesBeforeHidden = speakerSampleCalls;
+    remoteSampleAmplitude = 0.25;
+
+    // Wait for the 100ms hidden WebRTC fallback timer to fire at least once
+    await new Promise((r) => setTimeout(r, 240));
+    assert.ok(
+      speakerSampleCalls > samplesBeforeHidden,
+      'Hidden WebRTC fallback timer must continue polling sampleCurrentSpeakerRms()',
+    );
+    assert.equal(
+      pendingRafs.size,
+      0,
+      'No rAF callbacks may be scheduled while document is hidden',
+    );
+    assert.equal(
+      voiceLevels.length,
+      levelsBeforeHiddenSpeech,
+      'voiceLevelChannel.set must be skipped while document is hidden',
+    );
+
+    // Drop remote speech to silence and wait past WEBRTC_REMOTE_SPEECH_HANGOVER_MS (360ms)
+    remoteSampleAmplitude = 0;
+    const samplesBeforeSilence = speakerSampleCalls;
+    await new Promise((r) => setTimeout(r, 460));
+    assert.ok(
+      speakerSampleCalls > samplesBeforeSilence,
+      'Hidden WebRTC fallback timer must continue polling through hangover window',
+    );
+
+    // 2. Return to visible: fallback timer stops and rAF resumes
+    setVisibility('visible');
+    assert.equal(pendingRafs.size, 1, 'Vocal meter rAF must resume when visible');
+    const samplesRightAfterVisible = speakerSampleCalls;
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      speakerSampleCalls,
+      samplesRightAfterVisible,
+      'Hidden fallback interval must be cleared once document becomes visible',
+    );
+
+    // Run one visible rAF tick with speech amplitude to confirm voiceLevelChannel resumes
+    remoteSampleAmplitude = 0.3;
+    const [[firstRafId, firstRafCb]] = [...pendingRafs.entries()];
+    pendingRafs.delete(firstRafId);
+    firstRafCb(performance.now() + 60);
+    assert.ok(
+      voiceLevels.length > levelsBeforeHiddenSpeech,
+      'voiceLevelChannel must resume receiving updates after returning to visible',
+    );
+
+    // 3. Hide again and stop session while hidden: clears fallback timer and visibility listener
+    setVisibility('hidden');
+    assert.equal(pendingRafs.size, 0);
+    hook.stop();
+    unsubscribeLevels();
+    assert.equal(
+      visibilityListeners.size,
+      0,
+      'visibilitychange listener must be removed on teardown',
+    );
+    const samplesAfterStop = speakerSampleCalls;
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(
+      speakerSampleCalls,
+      samplesAfterStop,
+      'Hidden fallback timer must be cleared when session stops while hidden',
+    );
+    setVisibility('visible');
+    assert.equal(
+      pendingRafs.size,
+      0,
+      'No rAF may be scheduled after teardown even when visibility changes',
+    );
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
