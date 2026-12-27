@@ -1,5 +1,5 @@
-/* Floating Shibumi Artifacts Library OS Window
- * Adapts to V3 · Light (obsidian precision + subtle rim) and V3 · Paper (warm handmade washi sheet).
+/* Hi0 Material Design 3 Artifacts Library Window
+ * Automatically adapts to Light & Dark theme via canonical --md-sys-color-* roles.
  * Strictly SSOT tokens, zero raw color literals, zero px border-radius, zero backdrop-filter.
  */
 
@@ -10,43 +10,23 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 56px 76px 104px;
+  padding: 56px 84px 104px;
   background: transparent;
 }
 
 .hi0-artlib-window {
-  --artlib-bg: var(--shibumi-light-card-bg);
-  --artlib-surface: var(--shibumi-light-card-surface);
-  --artlib-sunken: var(--shibumi-light-card-sunken);
-  --artlib-border: var(--shibumi-light-card-border);
-  --artlib-ink: var(--shibumi-light-ink);
-  --artlib-muted: var(--shibumi-light-ink-muted);
-  --artlib-shadow: var(--shibumi-light-card-shadow);
-  --artlib-radius: var(--shibumi-light-card-radius);
-
   position: relative;
   width: min(980px, 100%);
   max-height: min(680px, calc(100vh - 160px));
   display: flex;
   flex-direction: column;
-  border-radius: var(--artlib-radius);
-  background: var(--artlib-bg);
-  border: 1px solid var(--artlib-border);
-  box-shadow: var(--artlib-shadow);
-  color: var(--artlib-ink);
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+  color: var(--md-sys-color-on-surface);
   overflow: hidden;
-  animation: hi0-artlib-in 190ms var(--ease-standard) both;
-}
-
-.hi0-artlib-window[data-shell-form='paper'] {
-  --artlib-bg: var(--shibumi-paper-stock-card);
-  --artlib-surface: var(--shibumi-paper-stock);
-  --artlib-sunken: var(--shibumi-paper-stock-sunken);
-  --artlib-border: var(--shibumi-paper-border);
-  --artlib-ink: var(--shibumi-paper-ink);
-  --artlib-muted: var(--shibumi-paper-ink-muted);
-  --artlib-shadow: var(--shibumi-paper-card-shadow);
-  --artlib-radius: var(--shibumi-paper-radius);
+  animation: hi0-artlib-in 200ms var(--md-sys-motion-easing-emphasized-decelerate) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -71,8 +51,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 13px 18px;
-  border-bottom: 1px solid var(--artlib-border);
+  padding: 14px 18px 13px 20px;
+  border-bottom: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 68%, transparent);
   flex-shrink: 0;
 }
 
@@ -84,11 +64,10 @@
 }
 
 .hi0-artlib-crumb {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-display);
+  font-size: 12px;
   font-weight: 500;
-  letter-spacing: 0.08em;
-  color: var(--artlib-muted);
+  color: var(--md-sys-color-on-surface-variant);
   flex-shrink: 0;
 }
 
@@ -99,10 +78,10 @@
 
 .hi0-artlib-title {
   margin: 0;
-  font-size: 13.5px;
+  font-family: var(--font-display);
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--artlib-ink);
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-artlib-filters {
@@ -111,43 +90,30 @@
   gap: 2px;
   margin-left: 6px;
   padding: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--artlib-sunken);
-  border: 1px solid var(--artlib-border);
-}
-
-.hi0-artlib-window[data-shell-form='paper'] .hi0-artlib-filters {
-  border-radius: var(--shibumi-stamp-radius);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 65%, transparent);
 }
 
 .hi0-artlib-filter-btn {
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  font-size: 11.5px;
+  padding: 4px 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  font-size: 12px;
   font-weight: 500;
-  color: var(--artlib-muted);
+  color: var(--md-sys-color-on-surface-variant);
   background: transparent;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-artlib-window[data-shell-form='paper'] .hi0-artlib-filter-btn {
-  border-radius: var(--shibumi-paper-radius);
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-artlib-filter-btn:hover {
-  color: var(--artlib-ink);
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-artlib-filter-btn[data-active='true'] {
-  background: var(--artlib-surface);
-  color: var(--artlib-ink);
-}
-
-.hi0-artlib-window[data-shell-form='paper'] .hi0-artlib-filter-btn[data-active='true'] {
-  background: var(--shibumi-paper-stamp);
-  color: var(--shibumi-paper-stamp-ink);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 .hi0-artlib-header__right {
@@ -158,15 +124,15 @@
 
 .hi0-artlib-search {
   position: relative;
-  width: 210px;
+  width: 220px;
   display: flex;
   align-items: center;
 }
 
 .hi0-artlib-search__icon {
   position: absolute;
-  left: 10px;
-  color: var(--artlib-muted);
+  left: 11px;
+  color: var(--md-sys-color-on-surface-variant);
   pointer-events: none;
   z-index: 2;
 }
@@ -176,32 +142,33 @@
 }
 
 .hi0-artlib-search input {
-  padding-left: 28px;
-  height: 30px;
-  font-size: 12px;
-  background: var(--artlib-sunken);
-  border-color: var(--artlib-border);
-  color: var(--artlib-ink);
+  padding-left: 30px;
+  height: 32px;
+  font-size: 12.5px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  border-color: transparent;
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-artlib-close {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-pill);
-  color: var(--artlib-muted);
+  border-radius: var(--md-sys-shape-corner-full);
+  color: var(--md-sys-color-on-surface-variant);
   background: transparent;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-artlib-close:hover {
-  background: var(--artlib-sunken);
-  color: var(--artlib-ink);
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-artlib-body {
@@ -214,8 +181,8 @@
 .hi0-artlib-empty {
   padding: 64px 24px;
   text-align: center;
-  font-size: 13px;
-  color: var(--artlib-muted);
+  font-size: 13.5px;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 .hi0-artlib-grid {
@@ -233,21 +200,19 @@
 .hi0-artlib-card {
   display: flex;
   flex-direction: column;
-  border-radius: var(--radius-md);
-  background: var(--artlib-surface);
-  border: 1px solid var(--artlib-border);
+  border-radius: var(--md-sys-shape-corner-lg);
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 68%, transparent);
   overflow: hidden;
   transition:
-    border-color var(--duration-fast) var(--ease-standard),
-    transform var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-artlib-window[data-shell-form='paper'] .hi0-artlib-card {
-  border-radius: var(--shibumi-stamp-radius);
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-artlib-card:hover {
-  border-color: var(--hi0-border);
+  border-color: var(--md-sys-color-outline);
+  box-shadow: var(--md-sys-elevation-1);
   transform: translate3d(0, -1.5px, 0);
 }
 
@@ -261,27 +226,22 @@
   border-radius: 0;
 }
 
-/* Curated recessed stage mat so both bright charts and dark canvases feel framed */
 .hi0-artlib-thumb-mat {
   width: 100%;
   padding: 8px 8px 0;
-  background: var(--artlib-surface);
+  background: var(--md-sys-color-surface-container);
 }
 
 .hi0-artlib-thumb {
   width: 100%;
   aspect-ratio: 16 / 10;
-  background: var(--artlib-sunken);
-  border: 1px solid var(--artlib-border);
-  border-radius: var(--radius-xs);
+  background: var(--md-sys-color-surface-container-highest);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-radius: var(--md-sys-shape-corner-sm);
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.hi0-artlib-window[data-shell-form='paper'] .hi0-artlib-thumb {
-  border-radius: var(--shibumi-paper-radius);
 }
 
 .hi0-artlib-thumb img {
@@ -292,7 +252,7 @@
 }
 
 .hi0-artlib-thumb__fallback {
-  color: var(--artlib-muted);
+  color: var(--md-sys-color-on-surface-variant);
   opacity: 0.55;
 }
 
@@ -312,19 +272,28 @@
 
 .hi0-artlib-card__title {
   margin: 0;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: var(--artlib-ink);
+  color: var(--md-sys-color-on-surface);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.hi0-artlib-card__ver {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--artlib-muted);
+.hi0-artlib-card__time {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
   flex-shrink: 0;
+}
+
+.hi0-artlib-card__desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hi0-artlib-card__footer {
@@ -332,28 +301,30 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 12px 10px;
-}
-
-.hi0-artlib-card__time {
-  font-size: 11px;
-  color: var(--artlib-muted);
+  padding: 6px 12px 10px;
 }
 
 .hi0-artlib-share-btn {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--artlib-border);
-  background: var(--artlib-sunken);
-  color: var(--hi0-accent-text);
-  font-size: 11px;
-  font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  transition: background-color var(--duration-fast) var(--ease-standard);
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--md-sys-shape-corner-full);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-primary-container);
+  background: var(--md-sys-color-primary-container);
+  border: 0;
+  transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-artlib-share-btn:hover {
-  background: var(--hi0-control-hover);
+  opacity: 0.88;
+}
+
+.hi0-artlib-version {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+  margin-left: auto;
 }

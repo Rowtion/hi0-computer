@@ -58,9 +58,6 @@
     "apps/space-console/src/components/ShellWindowChrome.tsx": {
       "rawButtons": 1
     },
-    "apps/space-console/src/components/SpaceIdleHome.tsx": {
-      "rawButtons": 4
-    },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
       "rawButtons": 8,
       "tsxColors": 1
@@ -98,10 +95,6 @@
       "hardcodedColors": 178,
       "pixelRadii": 39
     },
-    "apps/space-console/src/managed-agent/DesktopEntryLayer.tsx": {
-      "rawButtons": 7,
-      "tsxColors": 9
-    },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
       "rawButtons": 5,
       "tsxColors": 4
@@ -121,10 +114,6 @@
     },
     "apps/space-console/src/managed-agent/ZeroSpiritOrb.tsx": {
       "tsxColors": 2
-    },
-    "apps/space-console/src/managed-agent/desktop-entries.css": {
-      "hardcodedColors": 47,
-      "pixelRadii": 11
     },
     "apps/space-console/src/managed-agent/intelligent-ui.css": {
       "pixelRadii": 18

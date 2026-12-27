@@ -236,44 +236,6 @@ test('Fullscreen exit zone reveals pill on :focus-within and App wires dock togg
   assert.match(appSrc, /hi0-dock__item-menu/);
 });
 
-test('PlacementMenu supports 2D arrow-key roving focus, Home/End, and semantic ARIA roles', async () => {
-  const { getNextPlacementMenuIndex, PlacementMenu } = await import(
-    '../src/managed-agent/PlacementMenu'
-  );
-
-  // 2-column grid with 5 items (4 corners + 1 full-width reset)
-  assert.equal(getNextPlacementMenuIndex(5, 0, 'ArrowRight', 2), 1);
-  assert.equal(getNextPlacementMenuIndex(5, 0, 'ArrowLeft', 2), 4);
-  assert.equal(getNextPlacementMenuIndex(5, 0, 'ArrowDown', 2), 2);
-  assert.equal(getNextPlacementMenuIndex(5, 2, 'ArrowDown', 2), 4);
-  assert.equal(getNextPlacementMenuIndex(5, 4, 'ArrowDown', 2), 0);
-  assert.equal(getNextPlacementMenuIndex(5, 4, 'ArrowUp', 2), 2);
-  assert.equal(getNextPlacementMenuIndex(5, 0, 'ArrowUp', 2), 4);
-  assert.equal(getNextPlacementMenuIndex(5, 2, 'Home', 2), 0);
-  assert.equal(getNextPlacementMenuIndex(5, 0, 'End', 2), 4);
-  assert.equal(getNextPlacementMenuIndex(0, 0, 'ArrowDown', 2), -1);
-
-  const html = renderToStaticMarkup(
-    React.createElement(PlacementMenu, {
-      id: 'test-placement-menu',
-      open: true,
-      onOpenChange: () => {},
-      ariaLabel: 'Move card',
-      columns: 2,
-      items: [
-        { id: 'tl', label: 'Top Left', checked: true, dataSlot: 'top-left', onSelect: () => {} },
-        { id: 'tr', label: 'Top Right', checked: false, dataSlot: 'top-right', onSelect: () => {} },
-        { id: 'reset', label: 'Reset Position', fullWidth: true, dataAction: 'reset', onSelect: () => {} },
-      ],
-    }),
-  );
-  assert.match(html, /role="menu"/);
-  assert.match(html, /aria-label="Move card"/);
-  assert.match(html, /role="menuitemradio"[^>]*aria-checked="true"/);
-  assert.match(html, /role="menuitemradio"[^>]*aria-checked="false"/);
-  assert.match(html, /role="menuitem"[^>]*data-action="reset"/);
-});
-
 test('IntelligentUiRenderer renders keyboard-focusable semantic links for table rows with __sourceUrl', async () => {
   const { setLocale } = await import('../src/i18n');
   const { IntelligentUiRenderer } = await import('../src/managed-agent/IntelligentUiRenderer');
@@ -357,58 +319,6 @@ test('SpiritOrbDock exposes keyboard-accessible edge-anchor picker and resolves 
   );
   assert.doesNotMatch(orbHtml, /data-satellite="settings"/);
   assert.match(orbHtml, /data-satellite="keyboard"/);
-});
-
-test('DesktopEntryLayer exposes corner preset placement helpers and move buttons on both desktop cards', async () => {
-  const { setLocale } = await import('../src/i18n');
-  const {
-    DEFAULT_DESKTOP_CARDS_LAYOUT,
-    DesktopEntryLayer,
-    computeDesktopCardPresetPosition,
-    resolveDesktopCardPresetLayout,
-  } = await import('../src/managed-agent/DesktopEntryLayer');
-
-  await setLocale('en', { persist: false, syncStorage: false });
-
-  const vp = { w: 1440, h: 900 };
-  const sizes = {
-    tasks: { w: 296, h: 214 },
-    apps: { w: 296, h: 132 },
-  };
-  const topRight = computeDesktopCardPresetPosition('top-right', sizes.tasks, vp);
-  assert.equal(topRight.x, 1440 - 296 - 26);
-  assert.equal(topRight.y, 52);
-
-  const bottomRight = computeDesktopCardPresetPosition('bottom-right', sizes.apps, vp);
-  assert.equal(bottomRight.x, 1440 - 296 - 26);
-  assert.equal(bottomRight.y, 900 - 132 - 92);
-
-  const moved = resolveDesktopCardPresetLayout(
-    DEFAULT_DESKTOP_CARDS_LAYOUT,
-    'apps',
-    'top-left',
-    sizes,
-    vp,
-  );
-  // Apps moved to top-left; tasks must shift without overlapping
-  assert.equal(moved.apps.x, 26);
-  assert.equal(moved.apps.y, 52);
-  assert.ok(moved.tasks.y >= moved.apps.y + sizes.apps.h + 12);
-
-  const html = renderToStaticMarkup(
-    React.createElement(DesktopEntryLayer, {
-      visible: true,
-      wallpaperTone: 'dark',
-      sessions: [],
-      outputs: [],
-      unseenOutputsCount: 0,
-      apps: [],
-      onOpenTaskHistory: () => undefined,
-      onOpenLaunchpad: () => undefined,
-    }),
-  );
-  assert.match(html, /class="hi0-dcard__move-btn"[^>]*data-action="move-card-position"[^>]*data-card-id="tasks"[^>]*aria-haspopup="menu"/);
-  assert.match(html, /class="hi0-dcard__move-btn"[^>]*data-action="move-card-position"[^>]*data-card-id="apps"[^>]*aria-haspopup="menu"/);
 });
 
 test('window-actions computePresetWindowRect respects 320x220 minimums and buildWindowActionMenuItems includes resize presets', async () => {

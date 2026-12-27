@@ -1,52 +1,35 @@
-/* Floating Shibumi Companion OS Sheet
- * Crisp matte surface, concentric inset composer, zero backdrop-filter, zero raw colors.
+/* Hi0 Material Design 3 Floating Companion Sheet
+ * Automatically adapts to Light & Dark theme via canonical --md-sys-color-* roles.
+ * Zero raw color literals, zero px border-radius, zero backdrop-filter blur.
  */
 
 .hi0-companion-sheet {
-  --sheet-bg: var(--shibumi-light-card-bg);
-  --sheet-sunken: var(--shibumi-light-card-sunken);
-  --sheet-border: var(--shibumi-light-card-border);
-  --sheet-ink: var(--shibumi-light-ink);
-  --sheet-muted: var(--shibumi-light-ink-muted);
-  --sheet-shadow: var(--shibumi-light-card-shadow);
-  --sheet-radius: var(--shibumi-light-card-radius);
-
   position: fixed;
   top: 16px;
   right: 16px;
   bottom: 16px;
   z-index: 4245;
-  width: min(388px, calc(100vw - 88px));
+  width: min(392px, calc(100vw - 96px));
   display: flex;
   flex-direction: column;
-  border-radius: var(--sheet-radius);
-  background: var(--sheet-bg);
-  border: 1px solid var(--sheet-border);
-  box-shadow: var(--sheet-shadow);
-  color: var(--sheet-ink);
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+  color: var(--md-sys-color-on-surface);
   overflow: hidden;
   transform: translate3d(calc(100% + 28px), 0, 0);
   opacity: 0;
   pointer-events: none;
   transition:
-    transform 220ms var(--ease-standard),
-    opacity 160ms var(--ease-standard);
+    transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-companion-sheet[data-dock-side='left'] {
   right: auto;
   left: 16px;
   transform: translate3d(calc(-100% - 28px), 0, 0);
-}
-
-.hi0-companion-sheet[data-shell-form='paper'] {
-  --sheet-bg: var(--shibumi-paper-stock-card);
-  --sheet-sunken: var(--shibumi-paper-stock-sunken);
-  --sheet-border: var(--shibumi-paper-border);
-  --sheet-ink: var(--shibumi-paper-ink);
-  --sheet-muted: var(--shibumi-paper-ink-muted);
-  --sheet-shadow: var(--shibumi-paper-card-shadow);
-  --sheet-radius: var(--shibumi-paper-radius);
 }
 
 .hi0-companion-sheet[data-open='true'] {
@@ -67,8 +50,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 14px 11px 16px;
-  border-bottom: 1px solid var(--sheet-border);
+  padding: 14px 14px 12px 18px;
+  border-bottom: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 68%, transparent);
   flex-shrink: 0;
 }
 
@@ -80,49 +63,47 @@
 }
 
 .hi0-companion-sheet__brand {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-display);
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.1em;
-  color: var(--sheet-ink);
+  color: var(--md-sys-color-on-surface);
   flex-shrink: 0;
 }
 
 .hi0-companion-sheet__sep {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--sheet-muted);
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
   opacity: 0.45;
   flex-shrink: 0;
 }
 
 .hi0-companion-sheet__context {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
-  color: var(--sheet-muted);
+  color: var(--md-sys-color-on-surface-variant);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .hi0-companion-sheet__close {
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-pill);
-  color: var(--sheet-muted);
+  border-radius: var(--md-sys-shape-corner-full);
+  color: var(--md-sys-color-on-surface-variant);
   background: transparent;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-companion-sheet__close:hover {
-  background: var(--hi0-control-hover);
-  color: var(--sheet-ink);
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-companion-sheet__body {
@@ -142,52 +123,22 @@
   overflow-y: auto;
 }
 
-/* Concentric inset composer inside both V3 · Light and V3 · Paper sheets */
+/* Concentric M3 tonal composer container */
 .hi0-companion-sheet .hi0-msess__composer {
   margin: 0;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--sheet-sunken);
-  border: 1px solid var(--sheet-border);
+  border-radius: var(--md-sys-shape-corner-lg);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
   box-shadow: none;
 }
 
 .hi0-companion-sheet .hi0-msess__composer:focus-within {
-  border-color: var(--hi0-border);
+  border-color: var(--md-sys-color-primary);
   box-shadow: none;
 }
 
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer {
-  border-radius: var(--shibumi-stamp-radius);
-}
-
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer textarea,
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer input {
-  color: var(--shibumi-paper-ink);
-}
-
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer textarea::placeholder {
-  color: var(--shibumi-paper-ink-muted);
-}
-
-.hi0-companion-sheet[data-shell-form='paper']
-  .hi0-msess__composer
-  .arc-ui
-  button[data-variant='primary'],
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer button[type='submit'] {
-  background: var(--shibumi-paper-stamp);
-  color: var(--shibumi-paper-stamp-ink);
-  border-color: var(--shibumi-paper-stamp);
-}
-
-.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer button:disabled {
-  opacity: 0.45;
-  color: var(--shibumi-paper-ink);
-  background: transparent;
-  border-color: var(--shibumi-paper-border);
-}
-
-/* Calm, restrained empty state inside compactCompanion stream */
+/* Calm empty state inside compactCompanion stream */
 .hi0-msess__companion-empty {
   flex: 1;
   display: flex;
@@ -201,16 +152,16 @@
 
 .hi0-msess__companion-empty-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 500;
-  color: var(--sheet-ink, var(--hi0-ink-strong));
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-msess__companion-empty-hint {
   margin: 0;
   max-width: 268px;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.55;
   text-wrap: balance;
-  color: var(--sheet-muted, var(--hi0-ink-secondary));
+  color: var(--md-sys-color-on-surface-variant);
 }

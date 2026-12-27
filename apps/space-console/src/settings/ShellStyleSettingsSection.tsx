@@ -18,62 +18,31 @@ function isShellStyleCustomized(style: Hi0ShellStyleSpec): boolean {
 }
 
 /**
- * Architectural miniature schematic translated directly from HANCORE-linux/Shibumi-Shell
- * (`LightPreview.js` + `BarStylePreviewCard.qml`): both V3 · Light and V3 · Paper share the
- * same dark/tonal screen wireframe so the two bar forms compare cleanly side-by-side.
+ * Miniature Material Design 3 Navigation Rail schematic preview.
+ * Strictly uses canonical `--md-sys-color-*` roles so light & dark themes stay native.
  */
-function ShibumiSchematicPreview({
+function M3RailSchematicPreview({
   form,
   edge,
   layout,
 }: {
-  form: 'light' | 'paper';
+  form: 'material' | 'outlined';
   edge: 'left' | 'right';
-  layout: 'split' | 'floating' | 'merged';
+  layout: 'floating' | 'docked' | 'split';
 }) {
   const isRight = edge === 'right';
-  // Screen frame: x=10..174 (w=164), y=4..100 (h=96)
-  const railCx = isRight ? 164 : 20;
+  const railX = isRight ? 156 : 16;
+  const railCx = railX + 6;
   const winX = isRight ? 18 : 34;
   const winW = 132;
   const leftWinW = 74;
   const rightWinX = winX + leftWinW + 6;
   const rightWinW = winW - leftWinW - 6;
 
-  // Vertical bead positions adapt live to split / floating / merged
-  const paperSegments: ReadonlyArray<[number, number]> =
-    layout === 'merged'
-      ? [[10, 84]]
-      : layout === 'floating'
-        ? [
-            [16, 28],
-            [48, 17],
-            [70, 17],
-          ]
-        : [
-            [10, 28],
-            [42, 17],
-            [74, 18],
-          ];
-
-  const lightSegments: ReadonlyArray<[number, number]> =
-    layout === 'merged'
-      ? [[10, 84]]
-      : layout === 'floating'
-        ? [
-            [14, 9],
-            [26, 24],
-            [53, 15],
-            [72, 12],
-            [86, 8],
-          ]
-        : [
-            [9, 9],
-            [21, 24],
-            [48, 15],
-            [72, 12],
-            [86, 8],
-          ];
+  const railClass =
+    form === 'outlined'
+      ? 'hi0-shellset__svg-rail hi0-shellset__svg-rail--outlined'
+      : 'hi0-shellset__svg-rail hi0-shellset__svg-rail--material';
 
   return (
     <svg
@@ -82,160 +51,66 @@ function ShibumiSchematicPreview({
       fill="none"
       aria-hidden="true"
     >
-      {/* Miniature desktop monitor frame */}
-      <rect
-        x="10"
-        y="4"
-        width="164"
-        height="96"
-        rx="5"
-        className="hi0-shellset__svg-frame"
-      />
+      {/* Miniature desktop frame */}
+      <rect x="10" y="4" width="164" height="96" rx="6" className="hi0-shellset__svg-frame" />
 
-      {/* Two subtle tiled OS window outlines (matching LightPreview.js) */}
-      <rect
-        x={winX}
-        y="12"
-        width={leftWinW}
-        height="80"
-        rx="3"
-        className="hi0-shellset__svg-win"
-      />
-      <rect
-        x={rightWinX}
-        y="12"
-        width={rightWinW}
-        height="80"
-        rx="3"
-        className="hi0-shellset__svg-win"
-      />
+      {/* Subtle desktop canvas hints */}
+      <rect x={winX} y="14" width={leftWinW} height="76" rx="4" className="hi0-shellset__svg-win" />
+      <rect x={rightWinX} y="14" width={rightWinW} height="76" rx="4" className="hi0-shellset__svg-win" />
 
-      {form === 'paper' ? (
-        <>
-          {/* Vertical silk cord threading the washi strips */}
-          <line
-            x1={railCx}
-            y1="4"
-            x2={railCx}
-            y2="92"
-            className="hi0-shellset__svg-cord"
+      {layout === 'docked' ? (
+        <g>
+          <rect
+            x={isRight ? 160 : 10}
+            y="4"
+            width="14"
+            height="96"
+            rx="0"
+            className={railClass}
           />
-          {paperSegments.map(([sy, sh], idx) => (
-            <g key={idx}>
-              <rect
-                x={railCx - 5.5}
-                y={sy}
-                width="11"
-                height={sh}
-                rx="1.2"
-                className="hi0-shellset__svg-paper-strip"
-              />
-              {/* Top punched eyelet */}
-              <circle cx={railCx} cy={sy + 2.6} r="1.1" className="hi0-shellset__svg-eyelet" />
-              {idx === 0 ? (
-                <>
-                  {/* Brand seal + active hanko ink stamp */}
-                  <rect
-                    x={railCx - 3.4}
-                    y={sy + 6}
-                    width="6.8"
-                    height="5.6"
-                    rx="1"
-                    className="hi0-shellset__svg-paper-stamp"
-                  />
-                  {/* Inactive kanji/numeral ink strokes */}
-                  <line
-                    x1={railCx - 2.6}
-                    y1={sy + 15.5}
-                    x2={railCx + 2.6}
-                    y2={sy + 15.5}
-                    className="hi0-shellset__svg-paper-mark"
-                  />
-                  <line
-                    x1={railCx - 2.6}
-                    y1={sy + 20.5}
-                    x2={railCx + 2.6}
-                    y2={sy + 20.5}
-                    className="hi0-shellset__svg-paper-mark"
-                  />
-                </>
-              ) : (
-                <>
-                  <line
-                    x1={railCx - 2.5}
-                    y1={sy + sh * 0.48}
-                    x2={railCx + 2.5}
-                    y2={sy + sh * 0.48}
-                    className="hi0-shellset__svg-paper-mark"
-                  />
-                  <line
-                    x1={railCx - 2.5}
-                    y1={sy + sh * 0.74}
-                    x2={railCx + 2.5}
-                    y2={sy + sh * 0.74}
-                    className="hi0-shellset__svg-paper-mark"
-                  />
-                </>
-              )}
-            </g>
-          ))}
-        </>
+          <rect
+            x={(isRight ? 167 : 17) - 3.5}
+            y="11"
+            width="7"
+            height="7"
+            rx="2.2"
+            className="hi0-shellset__svg-fab"
+          />
+          <rect
+            x={(isRight ? 167 : 17) - 4.2}
+            y="24"
+            width="8.4"
+            height="5.2"
+            rx="2.6"
+            className="hi0-shellset__svg-active-pill"
+          />
+          <circle cx={isRight ? 167 : 17} cy="37" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={isRight ? 167 : 17} cy="45" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={isRight ? 167 : 17} cy="90" r="1.6" className="hi0-shellset__svg-dot" />
+        </g>
+      ) : layout === 'split' ? (
+        <g>
+          <rect x={railX} y="16" width="12" height="32" rx="6" className={railClass} />
+          <rect x={railCx - 3.4} y="20" width="6.8" height="6.8" rx="2" className="hi0-shellset__svg-fab" />
+          <rect x={railCx - 3.8} y="31" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
+          <circle cx={railCx} cy="41.5" r="1.4" className="hi0-shellset__svg-dot" />
+
+          <rect x={railX} y="54" width="12" height="34" rx="6" className={railClass} />
+          <circle cx={railCx} cy="62" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="71" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="80" r="1.5" className="hi0-shellset__svg-dot" />
+        </g>
       ) : (
-        <>
-          {/* V3 · Light: top emblem circle + tall workspaces pill + space strip + bottom system beads */}
-          {lightSegments.map(([sy, sh], idx) => (
-            <g key={idx}>
-              <rect
-                x={railCx - 4.5}
-                y={sy}
-                width="9"
-                height={sh}
-                rx="4.5"
-                className="hi0-shellset__svg-light-capsule"
-              />
-              {layout !== 'merged' && idx === 0 ? (
-                <circle
-                  cx={railCx}
-                  cy={sy + sh / 2}
-                  r="2.4"
-                  className="hi0-shellset__svg-light-stroke-active"
-                />
-              ) : (layout === 'merged' && idx === 0) || idx === 1 ? (
-                <>
-                  {/* Glowing active vertical stroke + subtle inactive dots */}
-                  <line
-                    x1={railCx}
-                    y1={sy + 4.5}
-                    x2={railCx}
-                    y2={sy + 11}
-                    className="hi0-shellset__svg-light-stroke-active"
-                  />
-                  <line
-                    x1={railCx}
-                    y1={sy + 15}
-                    x2={railCx}
-                    y2={sy + 16.5}
-                    className="hi0-shellset__svg-light-stroke-dim"
-                  />
-                  <line
-                    x1={railCx}
-                    y1={sy + 19.5}
-                    x2={railCx}
-                    y2={sy + 21}
-                    className="hi0-shellset__svg-light-stroke-dim"
-                  />
-                </>
-              ) : (
-                <circle
-                  cx={railCx}
-                  cy={sy + sh / 2}
-                  r="1.9"
-                  className="hi0-shellset__svg-light-ring"
-                />
-              )}
-            </g>
-          ))}
-        </>
+        <g>
+          <rect x={railX} y="18" width="12" height="68" rx="6" className={railClass} />
+          <rect x={railCx - 3.4} y="22.5" width="6.8" height="6.8" rx="2" className="hi0-shellset__svg-fab" />
+          <rect x={railCx - 3.8} y="33.5" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
+          <line x1={railCx - 3} y1="44" x2={railCx + 3} y2="44" className="hi0-shellset__svg-sep" />
+          <circle cx={railCx} cy="51.5" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="60" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="68.5" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="78" r="1.5" className="hi0-shellset__svg-dot" />
+        </g>
       )}
     </svg>
   );
@@ -270,12 +145,12 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
         ) : null}
       </div>
 
-      {/* Form cards: V3 · Light vs V3 · Paper (modeled on Shibumi BarStylePreviewCard) */}
+      {/* Surface cards: Material Design 3 Elevated vs Outlined */}
       <div className="hi0-shellset__forms">
         {(
           [
-            ['light', 'settings.shellStyle.formLight', 'settings.shellStyle.formLightDesc'],
-            ['paper', 'settings.shellStyle.formPaper', 'settings.shellStyle.formPaperDesc'],
+            ['material', 'settings.shellStyle.formMaterial', 'settings.shellStyle.formMaterialDesc'],
+            ['outlined', 'settings.shellStyle.formOutlined', 'settings.shellStyle.formOutlinedDesc'],
           ] as const
         ).map(([form, titleKey, descKey]) => {
           const selected = style.form === form;
@@ -289,11 +164,7 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
               onClick={() => patch({ form })}
             >
               <span className="hi0-shellset__preview-stage" aria-hidden="true">
-                <ShibumiSchematicPreview
-                  form={form}
-                  edge={style.edge}
-                  layout={style.layout}
-                />
+                <M3RailSchematicPreview form={form} edge={style.edge} layout={style.layout} />
               </span>
               <span className="hi0-shellset__form-footer">
                 <span className="hi0-shellset__form-meta">
@@ -311,7 +182,7 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
         })}
       </div>
 
-      {/* Compact control rows: Edge, Layout, Markers */}
+      {/* Compact M3 control rows: Edge, Layout, Markers */}
       <div className="hi0-macset__group hi0-shellset__controls">
         <div className="hi0-macset__row">
           <span className="hi0-macset__row-title">{t('settings.shellStyle.edgeLabel')}</span>
@@ -337,9 +208,9 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
           <div className="hi0-shellset__pills">
             {(
               [
-                ['split', 'settings.shellStyle.layoutSplit'],
                 ['floating', 'settings.shellStyle.layoutFloating'],
-                ['merged', 'settings.shellStyle.layoutMerged'],
+                ['docked', 'settings.shellStyle.layoutDocked'],
+                ['split', 'settings.shellStyle.layoutSplit'],
               ] as const
             ).map(([layout, labelKey]) => (
               <ToggleButton
@@ -362,7 +233,7 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
               [
                 ['numeral', 'settings.shellStyle.markersNumeral'],
                 ['kanji', 'settings.shellStyle.markersKanji'],
-                ['stroke', 'settings.shellStyle.markersStroke'],
+                ['dot', 'settings.shellStyle.markersDot'],
               ] as const
             ).map(([markers, labelKey]) => (
               <ToggleButton

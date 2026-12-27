@@ -285,11 +285,11 @@
 }
 
 .hi0-desktop-root[data-shell-edge='left'] .hi0-wallpaper-credit {
-  left: 58px;
+  left: 16px;
 }
 
 .hi0-desktop-root[data-shell-edge='right'] .hi0-desktop-menu-btn {
-  right: 58px;
+  right: 84px;
 }
 
 .hi0-live-stage {
@@ -918,21 +918,20 @@
 }
 
 .hi0-desktop-menu-btn {
-  color-scheme: dark;
   position: fixed;
-  right: 14px;
+  right: 16px;
   bottom: 18px;
   z-index: 4210;
-  width: 32px;
-  min-width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  min-height: 36px;
   padding: 0;
   border-radius: var(--md-sys-shape-corner-full);
-  border: 1px solid var(--shibumi-light-plate-border);
-  background: var(--shibumi-light-plate-grad);
-  color: var(--shibumi-light-ink-muted);
-  box-shadow: var(--shibumi-light-shadow);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 76%, transparent);
+  background: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-2);
   display: inline-grid;
   place-items: center;
   cursor: pointer;
@@ -944,17 +943,10 @@
     transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
-.hi0-desktop-root[data-shell-form='paper'] .hi0-desktop-menu-btn {
-  border-radius: var(--shibumi-paper-radius);
-  border-color: var(--shibumi-paper-border);
-  background: var(--shibumi-paper-stock);
-  color: var(--shibumi-paper-ink-muted);
-  box-shadow: var(--shibumi-paper-shadow);
-}
-
 .hi0-desktop-menu-btn:hover:not(:disabled),
 .hi0-desktop-menu-btn:focus-visible:not(:disabled) {
-  background: var(--md-sys-color-surface-container-highest);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
 }
 
 .hi0-desktop-menu-btn:active:not(:disabled) {

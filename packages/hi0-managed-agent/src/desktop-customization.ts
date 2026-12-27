@@ -113,10 +113,31 @@ const VALID_WIDGET_TONES = new Set<DesktopWidgetTone>(['auto', 'dark', 'light'])
 const MAX_WIDGETS = 12;
 const MAX_FEED_ITEMS = 12;
 
-const VALID_SHELL_FORMS = new Set<Hi0ShellForm>(['light', 'paper']);
+const VALID_SHELL_FORMS = new Set<Hi0ShellForm>(['material', 'outlined']);
 const VALID_SHELL_EDGES = new Set<Hi0ShellEdge>(['left', 'right']);
-const VALID_SHELL_LAYOUTS = new Set<Hi0ShellLayout>(['split', 'floating', 'merged']);
-const VALID_SHELL_MARKERS = new Set<Hi0ShellMarkerStyle>(['numeral', 'kanji', 'stroke']);
+const VALID_SHELL_LAYOUTS = new Set<Hi0ShellLayout>(['floating', 'docked', 'split']);
+const VALID_SHELL_MARKERS = new Set<Hi0ShellMarkerStyle>(['numeral', 'kanji', 'dot']);
+
+function coerceLegacyShellForm(raw: unknown): Hi0ShellForm | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_FORMS.has(raw as Hi0ShellForm)) return raw as Hi0ShellForm;
+  if (raw === 'light' || raw === 'paper') return 'material';
+  return null;
+}
+
+function coerceLegacyShellLayout(raw: unknown): Hi0ShellLayout | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_LAYOUTS.has(raw as Hi0ShellLayout)) return raw as Hi0ShellLayout;
+  if (raw === 'merged') return 'docked';
+  return null;
+}
+
+function coerceLegacyShellMarkers(raw: unknown): Hi0ShellMarkerStyle | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_MARKERS.has(raw as Hi0ShellMarkerStyle)) return raw as Hi0ShellMarkerStyle;
+  if (raw === 'stroke') return 'dot';
+  return null;
+}
 
 export function normalizeShellStyle(
   patch?: Hi0ShellStyleInput | null,
@@ -128,25 +149,16 @@ export function normalizeShellStyle(
       ...(previous.tokens ? { tokens: { ...previous.tokens } } : {}),
     };
   }
-  const form: Hi0ShellForm =
-    typeof patch.form === 'string' && VALID_SHELL_FORMS.has(patch.form as Hi0ShellForm)
-      ? (patch.form as Hi0ShellForm)
-      : previous.form;
+  const form: Hi0ShellForm = coerceLegacyShellForm(patch.form) ?? previous.form;
   const edge: Hi0ShellEdge =
     typeof patch.edge === 'string' && VALID_SHELL_EDGES.has(patch.edge as Hi0ShellEdge)
       ? (patch.edge as Hi0ShellEdge)
       : previous.edge;
-  const layout: Hi0ShellLayout =
-    typeof patch.layout === 'string' && VALID_SHELL_LAYOUTS.has(patch.layout as Hi0ShellLayout)
-      ? (patch.layout as Hi0ShellLayout)
-      : previous.layout;
-  const markers: Hi0ShellMarkerStyle =
-    typeof patch.markers === 'string' && VALID_SHELL_MARKERS.has(patch.markers as Hi0ShellMarkerStyle)
-      ? (patch.markers as Hi0ShellMarkerStyle)
-      : previous.markers;
+  const layout: Hi0ShellLayout = coerceLegacyShellLayout(patch.layout) ?? previous.layout;
+  const markers: Hi0ShellMarkerStyle = coerceLegacyShellMarkers(patch.markers) ?? previous.markers;
   const railWidthPx =
     typeof patch.railWidthPx === 'number' && Number.isFinite(patch.railWidthPx)
-      ? Math.round(Math.max(30, Math.min(64, patch.railWidthPx)))
+      ? Math.round(Math.max(48, Math.min(72, patch.railWidthPx)))
       : previous.railWidthPx;
 
   let nextTokens: Hi0ShellStyleTokens | undefined = previous.tokens
@@ -792,12 +804,12 @@ export function createDesktopCustomizationTools(
             'reset_shell_style',
           ],
           description:
-            'Action to perform on the Desktop Widget Layer or Shibumi OS Shell Rail (`set_shell_style` / `reset_shell_style` customizes form light|paper, edge left|right, layout split|floating|merged, markers numeral|kanji|stroke, tokens, and scopedCss).',
+            'Action to perform on the Desktop Widget Layer or Hi0 Material Design 3 Navigation Rail (`set_shell_style` / `reset_shell_style` customizes form material|outlined, edge left|right, layout floating|docked|split, markers numeral|kanji|dot, tokens, and scopedCss).',
         },
         shellStyle: {
           type: 'object',
           description:
-            'For `set_shell_style`: { form?: "light"|"paper", edge?: "left"|"right", layout?: "split"|"floating"|"merged", markers?: "numeral"|"kanji"|"stroke", railWidthPx?: number, tokens?: { plate?, plateHover?, ink?, muted?, border?, rim?, cord?, accent? }, scopedCss?: string }.',
+            'For `set_shell_style`: { form?: "material"|"outlined", edge?: "left"|"right", layout?: "floating"|"docked"|"split", markers?: "numeral"|"kanji"|"dot", railWidthPx?: number, tokens?: { plate?, plateHover?, ink?, muted?, border?, rim?, accent? }, scopedCss?: string }.',
         },
         id: {
           type: 'string',

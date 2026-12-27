@@ -66,7 +66,7 @@ function makeExternalDesktop(
   };
 }
 
-test('Hi0ShellRail renders Shibumi grouped beads (emblem + desktops + space + system + control), persistent 3 task slots, SVG light rims, zero vertical clock, zero IDE toggle, and isolates running vs finished close actions', async () => {
+test('Hi0ShellRail renders Material Design 3 Floating Navigation Rail (FAB + real desktops + space utilities + settings), zero placeholder slots, zero vertical clock, zero IDE toggle, and isolates running vs finished close actions', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
   const runningTask = makeTaskDesktop({
     id: 'task_run',
@@ -95,7 +95,6 @@ test('Hi0ShellRail renders Shibumi grouped beads (emblem + desktops + space + sy
       externalDesktops: [extClaude],
       artifactSessionIds: new Set<string>(['task_done']),
       artifactsLibraryOpen: false,
-      vmReady: true,
       onSelectDesktop: () => undefined,
       onCloseTaskDesktop: () => undefined,
       onToggleArtifactsLibrary: () => undefined,
@@ -103,32 +102,27 @@ test('Hi0ShellRail renders Shibumi grouped beads (emblem + desktops + space + sy
     }),
   );
 
-  // Cohesive V3 · Light architectural beads: emblem, desktops, space, system, control
-  const beadMatches = html.match(/data-bead="[^"]+"/g) ?? [];
-  assert.deepEqual(beadMatches, [
-    'data-bead="emblem"',
-    'data-bead="desktops"',
-    'data-bead="space"',
-    'data-bead="system"',
-    'data-bead="control"',
-  ]);
+  // Material Design 3 Floating Rail with real sections: desktops, space, settings
+  assert.match(html, /data-shell-form="material"/);
+  assert.match(html, /data-shell-layout="floating"/);
+  assert.match(html, /data-rail-card="main"/);
+  assert.match(html, /data-rail-action="new-task"/);
 
-  // Workspaces capsule renders Home (0), Task 1, Task 2, persistent empty Slot 3, and External Agent Claude Code
+  // Renders ONLY real desktops (Home, Task 1, Task 2, External Claude) — ZERO fake empty slots
   assert.match(html, /data-desktop-id="home"/);
   assert.match(html, /data-desktop-id="task_run"/);
   assert.match(html, /data-desktop-id="task_done"/);
-  assert.match(html, /data-desktop-slot="3"[^>]*data-desktop-empty="true"/);
+  assert.doesNotMatch(html, /data-desktop-empty="true"/);
   assert.match(html, /data-desktop-id="ext:claude-code"/);
   assert.match(html, /data-external-client="claude-code"/);
 
-  // Space & System OS controls present + SVG island.frag perimeter light rims
+  // Real Space & Settings controls (ZERO fake hardware telemetry buttons)
   assert.match(html, /data-rail-action="artifacts-library"/);
   assert.match(html, /data-rail-action="files"/);
   assert.match(html, /data-rail-action="launchpad"/);
-  assert.match(html, /data-rail-action="system"/);
-  assert.match(html, /data-rail-action="network"/);
   assert.match(html, /data-rail-action="control-center"/);
-  assert.match(html, /hi0-shell-rail__rim-svg/);
+  assert.doesNotMatch(html, /data-rail-action="system"/);
+  assert.doesNotMatch(html, /data-rail-action="network"/);
 
   // No vertical clock, no IDE right-sidebar toggle, no hover tooltip bubbles
   assert.doesNotMatch(html, /role="tooltip"/);
@@ -136,18 +130,18 @@ test('Hi0ShellRail renders Shibumi grouped beads (emblem + desktops + space + sy
   assert.doesNotMatch(html, /data-rail-clock/);
 
   // Close micro-button appears ONLY on finished desktop (task_done), NOT on running desktop (task_run)
-  const closeButtons = html.match(/class="[^"]*hi0-shell-rail__close/g) ?? [];
+  const closeButtons = html.match(/class="[^"]*hi0-m3-rail__close/g) ?? [];
   assert.equal(closeButtons.length, 1);
 });
 
-test('Hi0ShellRail supports V3 Paper form, right edge, merged layout, kanji markers, and defense-in-depth scopedCss sanitization', async () => {
+test('Hi0ShellRail supports Outlined form, right edge, split layout, kanji markers, and defense-in-depth scopedCss sanitization', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
   const customStyle: Hi0ShellStyleSpec = {
-    form: 'paper',
+    form: 'outlined',
     edge: 'right',
-    layout: 'merged',
+    layout: 'split',
     markers: 'kanji',
-    railWidthPx: 48,
+    railWidthPx: 64,
     scopedCss:
       '@import url("https://evil.test/x.css"); [data-hi0-shell] { backdrop-filter: blur(20px); opacity: 0.96; }',
   };
@@ -171,11 +165,12 @@ test('Hi0ShellRail supports V3 Paper form, right edge, merged layout, kanji mark
     }),
   );
 
-  assert.match(html, /data-shell-form="paper"/);
+  assert.match(html, /data-shell-form="outlined"/);
   assert.match(html, /data-shell-edge="right"/);
-  assert.match(html, /data-shell-layout="merged"/);
+  assert.match(html, /data-shell-layout="split"/);
   assert.match(html, /data-shell-markers="kanji"/);
-  assert.match(html, /hi0-shell-rail__merged-column/);
+  assert.match(html, /data-rail-card="desktops"/);
+  assert.match(html, /data-rail-card="utilities"/);
   assert.match(html, />一</);
   assert.match(html, />二</);
   assert.doesNotMatch(html, /@import/i);
@@ -271,7 +266,7 @@ test('RightCompanionDrawer renders whisper-quiet right handle when closed and si
   );
   assert.doesNotMatch(openHtml, /data-companion-handle="true"/);
   assert.match(openHtml, /data-open="true"/);
-  assert.match(openHtml, />HI0</);
+  assert.match(openHtml, />Hi0</);
   assert.match(openHtml, /桌面 1 · Q3 Revenue Dashboard/);
 });
 
@@ -312,7 +307,7 @@ test('Pure-OS architectural invariants: non-hijacking stage focus, per-desktop W
   }
 });
 
-test('ShellStyleSettingsSection renders V3 Light and V3 Paper visual cards plus Edge, Layout, and Markers controls', async () => {
+test('ShellStyleSettingsSection renders Material Tonal and Outlined visual cards plus Edge, Layout, and Markers controls', async () => {
   const { loadI18nNamespace } = await import('../src/i18n');
   await loadI18nNamespace('settings');
   const { ShellStyleSettingsSection } = await import(
@@ -320,7 +315,7 @@ test('ShellStyleSettingsSection renders V3 Light and V3 Paper visual cards plus 
   );
   const html = renderToStaticMarkup(React.createElement(ShellStyleSettingsSection));
   assert.match(html, /data-shell-style-settings="true"/);
-  assert.match(html, /data-shell-form-option="light"/);
-  assert.match(html, /data-shell-form-option="paper"/);
-  assert.match(html, /V3/);
+  assert.match(html, /data-shell-form-option="material"/);
+  assert.match(html, /data-shell-form-option="outlined"/);
+  assert.doesNotMatch(html, /shibumi|V3/i);
 });

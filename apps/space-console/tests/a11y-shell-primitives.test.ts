@@ -431,7 +431,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
   };
 
   const auditedFiles = [
-    'src/managed-agent/DesktopEntryLayer.tsx',
+    'src/managed-agent/Hi0ShellRail.tsx',
     'src/onboarding/OnboardingByokBrainForm.tsx',
     'src/managed-agent/ManagedSessionDetailView.tsx',
     'src/settings/AgentModelsSettingsSection.tsx',
@@ -450,15 +450,6 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
       `Expected 0 accessible-name violations in ${rel}, got: ${JSON.stringify(violations)}`,
     );
   }
-
-  const desktopEntrySrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
-    'utf8',
-  );
-  assert.match(
-    desktopEntrySrc,
-    /data-action="open-launchpad"[\s\S]{0,160}managed\.desktopCard\.openAppsAria/,
-  );
 
   const byokSrc = readFileSync(
     resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'),

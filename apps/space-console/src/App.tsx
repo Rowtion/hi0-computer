@@ -221,9 +221,6 @@ const loadDesktopWindowsCardModule = () => {
   return desktopWindowsCardLoadPromise;
 };
 const DesktopWindowsCard = lazyWithReload(loadDesktopWindowsCardModule);
-const DesktopEntryLayer = lazyWithReload(() =>
-  import('./managed-agent/DesktopEntryLayer').then((m) => ({ default: m.DesktopEntryLayer })),
-);
 const DesktopWidgetLayer = lazyWithReload(() =>
   import('./managed-agent/DesktopWidgetLayer').then((m) => ({ default: m.DesktopWidgetLayer })),
 );
@@ -232,9 +229,6 @@ const DockOutputsStack = lazyWithReload(() =>
 );
 const SystemContextMenu = lazyWithReload(() =>
   import('./SystemContextMenu').then((m) => ({ default: m.SystemContextMenu })),
-);
-const SpaceIdleHome = lazyWithReload(() =>
-  import('./components/SpaceIdleHome').then((m) => ({ default: m.SpaceIdleHome })),
 );
 let agentActivityDrawerLoadPromise: Promise<{
   default: typeof import('./agent-island/AgentActivityDrawer').AgentActivityDrawer;
@@ -3270,7 +3264,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -3327,7 +3321,7 @@ export function App() {
         const targetEl = active ?? (ev.target instanceof HTMLElement ? ev.target : null);
         if (
           targetEl?.closest(
-            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-idle-home__panel, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
           )
         ) {
           return;
@@ -3709,31 +3703,6 @@ export function App() {
   const agentStageMode =
     (controlState === 'AGENT_CONTROL' || controlState === 'AWAITING_HUMAN') && !setupModalOpen;
 
-  const idleConnectedAgents = useMemo(() => {
-    const list: Array<{ id: string; name: string }> = [];
-    if (managedAgent.configured) {
-      const modelLabel = (managedAgent.config.model || managedAgent.config.activeProvider).trim();
-      list.push({ id: 'hi0-managed', name: `Hi0 (${modelLabel})` });
-    }
-    for (const client of hostMcpClients) {
-      if (client.connected) {
-        list.push({ id: client.id, name: client.name });
-      }
-    }
-    for (const custom of customAgentUsers) {
-      if (custom.connected) {
-        list.push({ id: custom.id, name: custom.displayName });
-      }
-    }
-    return list;
-  }, [
-    managedAgent.configured,
-    managedAgent.config.model,
-    managedAgent.config.activeProvider,
-    hostMcpClients,
-    customAgentUsers,
-  ]);
-
   const activityFullscreenOpen = Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized);
   const managedStageBarVisible =
     !embedMode &&
@@ -3763,8 +3732,6 @@ export function App() {
       delete document.documentElement.dataset.hi0VoicePill;
     };
   }, [voicePillActive]);
-
-  const idleHomeVisible = false;
 
   const liveStreamVisible =
     agentActive &&
@@ -4123,7 +4090,7 @@ export function App() {
   const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
 
   // Retire separate top Dynamic Island special case for external MCP agents — they now appear
-  // cleanly on their own Virtual Desktops on the Left Shibumi Spine (`ext:<client>`).
+  // cleanly on their own Virtual Desktops on the Material Design 3 Navigation Rail (`ext:<client>`).
   const ambientDynamicIslandHidden = !embedMode;
 
   const openTaskDesktops = useMemo(() => {
@@ -4678,48 +4645,9 @@ export function App() {
         ) : null}
         {!setupModalOpen && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
 
-        {/* Layer 0.5: Hark Floating Activity Stream & Wallpaper Widgets (Apps entry retired into bottom-right menu) */}
+        {/* Layer 0.5: Hi0 Material Design 3 Navigation Rail, Companion Sheet & Artifacts Library */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
           <>
-            <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
-              <DesktopEntryLayer
-                visible={false}
-                showTasksCard={false}
-                receded={
-                  voiceBootstrapPhase === 'abyss' ||
-                  browserCanvasSummary.overviewActive ||
-                  activityFullscreenOpen ||
-                  launcherOpen ||
-                  Boolean(fullscreenWindow) ||
-                  windows.some((w) => !w.minimized && w.maximized)
-                }
-                wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
-                wallpaperKey={shownWallpaper ? `${shownWallpaper.url ?? ''}:${shownWallpaper.css ?? ''}:${theme}` : theme}
-                sessions={managedAgent.sessions}
-                liveHierarchies={liveHierarchies}
-                outputs={recentOutputs}
-                unseenOutputsCount={unseenOutputsCount}
-                apps={
-                  browserCanvasSummary.tabCount > 0
-                    ? apps.map((a) => (a.id === 'chromium' ? { ...a, running: true } : a))
-                    : apps
-                }
-                onOpenTaskHistory={(sessionId) => {
-                  markOutputsSeen();
-                  requestOpenActivitySidebar(sessionId ? `managed:${sessionId}` : null);
-                }}
-                onOpenOutputItem={(relPath, siblings, originRect) => {
-                  markOutputsSeen();
-                  openQuickLook(relPath, siblings, originRect);
-                }}
-                onOpenLaunchpad={() => {
-                  setActivityDrawerOpen(false);
-                  setLauncherOpen(true);
-                }}
-                onLaunchApp={(app) => handleDockAppClick(app)}
-              />
-            </Suspense>
-
             {!embedMode && voiceBootstrapPhase === 'inactive' ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0ShellRail
@@ -4739,7 +4667,6 @@ export function App() {
                   filesOpen={activityFullscreenOpen}
                   launchpadOpen={launcherOpen}
                   settingsOpen={settingsOpen}
-                  vmReady={waylandReady}
                   onSelectDesktop={handleSelectDesktop}
                   onCloseTaskDesktop={handleCloseTaskDesktop}
                   onStartNewDesktop={() => {
@@ -4755,8 +4682,6 @@ export function App() {
                     setActivityDrawerOpen(false);
                     setLauncherOpen((v) => !v);
                   }}
-                  onOpenSystem={() => openSettingsAt('general')}
-                  onOpenNetwork={() => openSettingsAt('network')}
                   onOpenControlCenter={() => setSettingsOpen((v) => !v)}
                 />
               </Suspense>
@@ -4810,7 +4735,6 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
-                  shellForm={desktopCustom.shellStyle.form}
                   artifacts={artifactsList}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
@@ -4841,7 +4765,6 @@ export function App() {
                   visible={!embedMode && voiceBootstrapPhase === 'inactive'}
                   open={companionDrawerOpen}
                   hideHandle
-                  shellForm={desktopCustom.shellStyle.form}
                   shellEdge={desktopCustom.shellStyle.edge}
                   contextLabel={companionContextLabel}
                   configured={managedAgent.configured}
@@ -5201,70 +5124,6 @@ export function App() {
         </div>
       ) : null}
 
-      {/* Idle Space Home — quiet workspace entry card when zero windows are open */}
-      {idleHomeVisible ? (
-        <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
-          <SpaceIdleHome
-            visible={idleHomeVisible}
-            embedMode={embedMode}
-            connectedAgents={idleConnectedAgents}
-            mcpClientsLoaded={agentStatusLoaded}
-            latestRun={
-              liveHierarchies[0]
-                ? {
-                    title:
-                      liveHierarchies[0].traceTitle?.trim() ||
-                      liveHierarchies[0].turnTitle?.trim() ||
-                      liveHierarchies[0].phases[liveHierarchies[0].phases.length - 1]?.title ||
-                      t('activity.defaultRunTitle'),
-                    stepCount: liveHierarchies[0].stepCount,
-                    status: liveHierarchies[0].turnStatus === 'running' ? 'running' : 'ok',
-                  }
-                : activityEntries[0]
-                  ? {
-                      title:
-                        activityEntries[0].traceTitle?.trim() ||
-                        formatActivitySummary(activityEntries[0], locale),
-                      stepCount: activityEntries.length,
-                      status: activityEntries[0].status === 'running' ? 'running' : 'ok',
-                    }
-                  : managedAgent.sessions[0]
-                    ? {
-                        title:
-                          managedAgent.sessions[0].title.trim() ||
-                          t('managed.reopenSessionFallback'),
-                        status: managedAgent.sessions[0].status === 'running' ? 'running' : 'ok',
-                      }
-                    : null
-            }
-            managedConfigured={managedAgent.configured}
-            managedModelLabel={managedAgent.config.model || managedAgent.config.activeProvider}
-            managedLatestSession={managedAgent.sessions[0] ?? null}
-            managedSending={managedAgent.sending}
-            onSubmitManagedPrompt={(text) =>
-              void managedActions.sendPrompt(text, 'prompt', { forceNewSession: true })
-            }
-            onOpenAgentSettings={() => openSettingsAt('agent')}
-            onReopenManagedSession={(sessionId) => {
-              setActivityDrawerOpen(false);
-              setLauncherOpen(false);
-              managedActions.reopenStageSession(sessionId);
-              requestOrbStage('capsule');
-            }}
-            onOpenActivity={() => {
-              requestOpenActivitySidebar(null);
-            }}
-            onOpenMcpSettings={openDynamicIslandConnect}
-            onOpenServiceUrl={(url) => {
-              if (hostBrowserOpenRef.current) {
-                void hostBrowserOpenRef.current(url);
-              } else {
-                void handleOpenExternalUrl(url);
-              }
-            }}
-          />
-        </Suspense>
-      ) : null}
       {/* Live T3 Execution Tail Strip during Code Mode / shell streaming */}
       <StageLiveStreamStrip
         entry={runningActivityEntry}
@@ -5340,8 +5199,6 @@ export function App() {
         !onboardingChecking ? (
           <ChromeButton
             className="hi0-desktop-menu-btn arc-ui"
-            data-hi0-scope="dark-obsidian"
-            data-hi0-theme="dark"
             data-open={
               contextMenu?.ariaLabel === t('desktop.menu.openAria') &&
               Boolean(contextMenu?.triggerEl?.classList.contains('hi0-desktop-menu-btn'))
@@ -5379,10 +5236,9 @@ export function App() {
         ) : null
       ) : null}
 
-      {/* Layer 3: Legacy Bottom Dock (Retired on desktop in favor of Form 1 Spotlight Command Capsule; kept only for MCP embed fallback) */}
-      {!setupModalOpen ? (() => {
+      {/* Layer 3: Compact Bottom Dock (strictly mounted in MCP embed mode; never rendered on desktop) */}
+      {embedMode && !setupModalOpen ? (() => {
         const dockHidden =
-          !embedMode ||
           agentStageMode ||
           managedStageBarVisible ||
           (Boolean(fullscreenWindow) && !dockPeek);

@@ -107,14 +107,15 @@ test('DesktopCustomizationStore starts clean on Day 0, persists orb_appearance &
   }
 });
 
-test('DesktopCustomizationStore persists Shibumi shellStyle, sanitizes scopedCss, resets cleanly, and normalizes bilingual voice control patches', async () => {
+test('DesktopCustomizationStore persists Material Design 3 shellStyle, migrates legacy values, sanitizes scopedCss, resets cleanly, and normalizes bilingual voice control patches', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-shell-style-'));
   try {
     const store = new DesktopCustomizationStore({ resolveRootDir: () => dir });
-    assert.equal(store.getState().shellStyle.form, 'light');
+    assert.equal(store.getState().shellStyle.form, 'material');
     assert.equal(store.getState().shellStyle.edge, 'left');
-    assert.equal(store.getState().shellStyle.layout, 'split');
-    assert.equal(store.getState().shellStyle.markers, 'stroke');
+    assert.equal(store.getState().shellStyle.layout, 'floating');
+    assert.equal(store.getState().shellStyle.markers, 'numeral');
+    assert.equal(store.getState().shellStyle.railWidthPx, 56);
 
     const tools = createDesktopCustomizationTools(store);
     const deskTool = tools.find((t) => t.name === 'desktop_customize')!;
@@ -123,11 +124,11 @@ test('DesktopCustomizationStore persists Shibumi shellStyle, sanitizes scopedCss
       {
         action: 'set_shell_style',
         shellStyle: {
-          form: 'paper',
+          form: 'outlined',
           edge: 'right',
-          layout: 'merged',
+          layout: 'docked',
           markers: 'kanji',
-          railWidthPx: 46,
+          railWidthPx: 64,
           scopedCss:
             '@import url("https://evil.test/x.css"); [data-hi0-shell] { backdrop-filter: blur(18px); display: none; position: fixed; opacity: 0.94; }',
         },
@@ -137,29 +138,30 @@ test('DesktopCustomizationStore persists Shibumi shellStyle, sanitizes scopedCss
 
     const reloaded = new DesktopCustomizationStore({ resolveRootDir: () => dir });
     const style = reloaded.getState().shellStyle;
-    assert.equal(style.form, 'paper');
+    assert.equal(style.form, 'outlined');
     assert.equal(style.edge, 'right');
-    assert.equal(style.layout, 'merged');
+    assert.equal(style.layout, 'docked');
     assert.equal(style.markers, 'kanji');
-    assert.equal(style.railWidthPx, 46);
+    assert.equal(style.railWidthPx, 64);
     assert.doesNotMatch(style.scopedCss ?? '', /@import|evil\.test|backdrop-filter|display\s*:\s*none|position\s*:\s*fixed/i);
 
     await deskTool.execute({ action: 'reset_shell_style' }, DUMMY_CTX);
-    assert.equal(store.getState().shellStyle.form, 'light');
+    assert.equal(store.getState().shellStyle.form, 'material');
     assert.equal(store.getState().shellStyle.edge, 'left');
-    assert.equal(store.getState().shellStyle.markers, 'stroke');
+    assert.equal(store.getState().shellStyle.layout, 'floating');
+    assert.equal(store.getState().shellStyle.markers, 'numeral');
 
     // Bilingual natural phrasing in hi0_system_settings / Live Voice configure_system
     const zhPatch = normalizeHi0SystemControlPatch({
-      shellForm: '和纸书签',
+      shellForm: '线框',
       shellEdge: '右侧',
-      shellLayout: '整条合并',
+      shellLayout: '贴边通栏',
       shellMarkers: '汉字',
     });
     assert.deepEqual(zhPatch, {
-      shellForm: 'paper',
+      shellForm: 'outlined',
       shellEdge: 'right',
-      shellLayout: 'merged',
+      shellLayout: 'docked',
       shellMarkers: 'kanji',
     });
 

@@ -1,691 +1,433 @@
-/* Hi0 Shibumi V3 Programmable OS Shell Rail
- * Modeled faithfully on HANCORE-linux/Shibumi-Shell (VisualTokens.qml, island.frag, sheet.frag, Paper.js, BarWidget.qml).
- * Strictly SSOT tokens, zero raw color literals, zero px border-radius, zero backdrop-filter.
+/* Hi0 Material Design 3 Expressive Navigation Rail
+ * Built strictly on Hi0 M3 canonical color roles (--md-sys-color-*), shape tokens (--md-sys-shape-*),
+ * state layers, and elevation shadows. Automatically adapts to Light & Dark themes.
+ * Zero raw color literals, zero px border-radius, zero backdrop-filter blur.
  */
 
-.hi0-shell-rail {
-  --hi0-shell-rail-width: 32px;
-  --hi0-shell-rail-bg: var(--shibumi-light-plate-grad);
-  --hi0-shell-rail-border: var(--shibumi-light-capsule-border);
-  --hi0-shell-rail-ink: var(--shibumi-light-ink);
-  --hi0-shell-rail-ink-muted: var(--shibumi-light-ink-muted);
-  --hi0-shell-rail-ink-dim: var(--shibumi-light-ink-dim);
-  --hi0-shell-rail-hot: var(--shibumi-light-hot);
-  --hi0-shell-rail-glow: var(--shibumi-light-glow);
-  --hi0-shell-rail-shadow: var(--shibumi-light-shadow);
-  --hi0-shell-bead-radius: var(--shibumi-light-radius);
-  --hi0-shell-rail-cord: var(--shibumi-paper-cord);
+.hi0-m3-rail {
+  --hi0-shell-rail-width: 56px;
+  --hi0-shell-rail-bg: var(--md-sys-color-surface-container-low);
+  --hi0-shell-rail-border: color-mix(in oklab, var(--md-sys-color-outline-variant) 76%, transparent);
+  --hi0-shell-rail-ink: var(--md-sys-color-on-surface);
+  --hi0-shell-rail-ink-muted: var(--md-sys-color-on-surface-variant);
+  --hi0-shell-rail-accent: var(--md-sys-color-primary);
+  --hi0-shell-rail-shadow: var(--md-sys-elevation-3);
 
   position: fixed;
-  top: 12px;
-  bottom: 12px;
-  left: 10px;
+  top: 50%;
+  left: 14px;
   z-index: 4240;
   width: var(--hi0-shell-rail-width);
+  max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: space-between;
+  gap: 10px;
+  transform: translate3d(0, -50%, 0);
   pointer-events: none;
   user-select: none;
   transition:
-    opacity var(--duration-normal) var(--ease-standard),
-    transform var(--duration-normal) var(--ease-standard);
+    opacity var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
 }
 
-.hi0-shell-rail[data-shell-edge='right'] {
+.hi0-m3-rail[data-shell-edge='right'] {
   left: auto;
-  right: 10px;
+  right: 14px;
 }
 
-.hi0-shell-rail[data-receded='true'] {
+.hi0-m3-rail[data-receded='true'] {
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(-12px, 0, 0);
+  transform: translate3d(-16px, -50%, 0);
 }
 
-.hi0-shell-rail[data-shell-edge='right'][data-receded='true'] {
-  transform: translate3d(12px, 0, 0);
+.hi0-m3-rail[data-shell-edge='right'][data-receded='true'] {
+  transform: translate3d(16px, -50%, 0);
 }
 
-/* Grouped top & bottom architectural clusters (tight 8px cadence, serene open middle over wallpaper) */
-.hi0-shell-rail__group {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
+/* Outlined M3 variant: flat crisp surface with subtle outline-variant stroke */
+.hi0-m3-rail[data-shell-form='outlined'] {
+  --hi0-shell-rail-bg: var(--md-sys-color-surface);
+  --hi0-shell-rail-border: var(--md-sys-color-outline-variant);
+  --hi0-shell-rail-shadow: var(--md-sys-elevation-1);
 }
 
-/* Layout: Floating concentrates top & bottom clusters near vertical center */
-.hi0-shell-rail[data-shell-layout='floating'] {
-  justify-content: center;
-  gap: 14px;
-}
-
-/* Layout: Merged unites the rail into one continuous slender column */
-.hi0-shell-rail[data-shell-layout='merged'] {
-  justify-content: flex-start;
-}
-
-/* ── V3 · Paper ("Strips on a thread" — sheet.frag + Paper.js) ── */
-.hi0-shell-rail[data-shell-form='paper'] {
-  --hi0-shell-rail-width: 34px;
-  --hi0-shell-rail-bg: var(--shibumi-paper-stock);
-  --hi0-shell-rail-border: var(--shibumi-paper-border);
-  --hi0-shell-rail-ink: var(--shibumi-paper-ink);
-  --hi0-shell-rail-ink-muted: var(--shibumi-paper-ink-muted);
-  --hi0-shell-rail-ink-dim: var(--shibumi-paper-ink-dim);
-  --hi0-shell-rail-shadow: var(--shibumi-paper-shadow);
-  --hi0-shell-bead-radius: var(--shibumi-paper-radius);
-  top: 10px;
-  bottom: 12px;
-}
-
-/* Continuous dusty rose-terracotta silk cord descending from top edge behind every washi slip */
-.hi0-shell-rail__cord-svg {
-  position: absolute;
-  top: -12px;
-  bottom: 8px;
+/* Docked full-height M3 Navigation Rail variant */
+.hi0-m3-rail[data-shell-layout='docked'] {
+  top: 0;
+  bottom: 0;
   left: 0;
-  width: 100%;
-  height: calc(100% + 4px);
-  pointer-events: none;
-  z-index: 0;
-  overflow: visible;
+  max-height: 100vh;
+  transform: none;
 }
 
-.hi0-shell-rail__cord-shadow {
-  stroke: var(--shibumi-paper-cord-shadow);
-  stroke-width: 2.2;
-  stroke-linecap: round;
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] {
+  left: auto;
+  right: 0;
 }
 
-.hi0-shell-rail__cord-line {
-  stroke: var(--hi0-shell-rail-cord);
-  stroke-width: 1.55;
-  stroke-linecap: round;
+.hi0-m3-rail[data-shell-layout='docked'][data-receded='true'] {
+  transform: translate3d(-100%, 0, 0);
 }
 
-.hi0-shell-rail__paper-fiber {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  color: var(--shibumi-paper-ink);
-  pointer-events: none;
-  z-index: 0;
-  border-radius: inherit;
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'][data-receded='true'] {
+  transform: translate3d(100%, 0, 0);
 }
 
-/* Top punched circular eyelet + vertical front cord stitch on every V3 · Paper slip */
-.hi0-shell-rail__paper-binding {
-  position: relative;
-  width: 100%;
-  height: 14px;
-  display: block;
-  flex-shrink: 0;
-  pointer-events: none;
-  z-index: 2;
+@media (prefers-reduced-motion: reduce) {
+  .hi0-m3-rail {
+    transition: opacity 120ms linear;
+  }
 }
 
-.hi0-shell-rail__paper-stitch {
-  position: absolute;
-  top: -1px;
-  left: 50%;
-  width: 1.6px;
-  height: 8px;
-  transform: translateX(-50%);
-  background: var(--hi0-shell-rail-cord);
-  border-radius: var(--radius-pill);
-  z-index: 2;
-}
-
-.hi0-shell-rail__paper-eyelet {
-  position: absolute;
-  top: 5px;
-  left: 50%;
-  width: 4.5px;
-  height: 4.5px;
-  transform: translateX(-50%);
-  border-radius: var(--radius-pill);
-  background: var(--shibumi-paper-eyelet);
-  z-index: 1;
-}
-
-/* Top deep-jade hanko brand seal (零) inside V3 · Paper top slip */
-.hi0-shell-rail__paper-seal {
-  position: relative;
-  z-index: 2;
-  width: 24px;
-  height: 24px;
-  margin: 0 0 4px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 0;
-  border-radius: var(--shibumi-stamp-radius);
-  background: var(--shibumi-paper-stamp);
-  color: var(--shibumi-paper-stamp-ink);
-  font-family: var(--font-ui);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1;
-  transition: opacity var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-shell-rail__paper-seal:hover {
-  opacity: 0.92;
-}
-
-/* ── Individual Sculpted Capsules (V3 · Light) & Punched Washi Slips (V3 · Paper) ── */
-.hi0-shell-rail__bead {
-  position: relative;
-  z-index: 1;
+/* ── Floating / Docked Surface Container ── */
+.hi0-m3-rail__surface {
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  border-radius: var(--hi0-shell-bead-radius);
+  padding: 10px 6px;
+  gap: 6px;
+  border-radius: var(--md-sys-shape-corner-xl-increased);
   background: var(--hi0-shell-rail-bg);
-  box-shadow:
-    0 0 0 0.5px var(--hi0-shell-rail-border),
-    var(--hi0-shell-rail-shadow);
+  border: 1px solid var(--hi0-shell-rail-border);
+  box-shadow: var(--hi0-shell-rail-shadow);
   pointer-events: auto;
   box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: visible;
+  scrollbar-width: none;
 }
 
-/* Exact V3 · Light capsule paddings matching LightCapsuleRim geometry */
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead--circle {
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  justify-content: center;
-  border-radius: var(--radius-pill);
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead--desktops {
-  padding: 10px 0;
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead--space {
-  padding: 7px 0;
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead--system {
-  padding: 6px 0;
-}
-
-/* SVG 2px-inset perimeter light ring (exact island.frag translation) */
-.hi0-shell-rail__rim-svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 1;
-  overflow: visible;
-}
-
-.hi0-shell-rail__rim-track {
-  fill: none;
-  stroke: var(--shibumi-light-ring-track);
-  stroke-width: 1.85;
-  transition: stroke var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-shell-rail__rim-lit {
-  fill: none;
-  stroke-width: 1.9;
-  stroke-linecap: round;
-  transition: opacity var(--duration-normal) var(--ease-standard);
-}
-
-.hi0-shell-rail__rim-lit--solid {
-  stroke: var(--shibumi-light-ring-bright);
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead:hover .hi0-shell-rail__rim-track {
-  stroke: var(--shibumi-light-stroke-occupied);
-}
-
-/* V3 · Paper tactile edge sheen + crisp paper strip padding */
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__bead {
-  padding: 0 0 6px;
-  box-shadow:
-    inset -1px 0 0 var(--shibumi-paper-sheen),
-    0 0 0 0.5px var(--hi0-shell-rail-border),
-    var(--hi0-shell-rail-shadow);
-}
-
-.hi0-shell-rail[data-shell-form='paper'][data-shell-edge='right'] .hi0-shell-rail__bead {
-  box-shadow:
-    inset 1px 0 0 var(--shibumi-paper-sheen),
-    0 0 0 0.5px var(--hi0-shell-rail-border),
-    var(--hi0-shell-rail-shadow);
-}
-
-/* Merged column shell */
-.hi0-shell-rail__merged-column {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 6px 0;
-  border-radius: var(--hi0-shell-bead-radius);
-  background: var(--hi0-shell-rail-bg);
-  box-shadow:
-    0 0 0 0.5px var(--hi0-shell-rail-border),
-    var(--hi0-shell-rail-shadow);
-  pointer-events: auto;
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__merged-column {
-  box-shadow:
-    inset 0 0 0 1.8px var(--shibumi-light-ring-track),
-    0 0 0 0.5px var(--hi0-shell-rail-border),
-    var(--hi0-shell-rail-shadow);
-}
-
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__merged-column {
-  padding: 0 0 6px;
-}
-
-.hi0-shell-rail__merged-column .hi0-shell-rail__bead {
-  background: transparent;
-  box-shadow: none;
-  padding: 0;
-  min-height: 0;
-}
-
-.hi0-shell-rail__merged-column .hi0-shell-rail__bead .hi0-shell-rail__paper-binding,
-.hi0-shell-rail__merged-column .hi0-shell-rail__bead .hi0-shell-rail__paper-fiber {
+.hi0-m3-rail__surface::-webkit-scrollbar {
   display: none;
 }
 
-.hi0-shell-rail__merged-sep {
-  width: 14px;
-  height: 1px;
-  margin: 5px 0;
-  background: var(--shibumi-light-ring-track);
-  opacity: 0.7;
+.hi0-m3-rail[data-shell-layout='docked'] .hi0-m3-rail__surface {
+  height: 100%;
+  padding: 16px 6px 14px;
+  justify-content: space-between;
+  border-radius: var(--md-sys-shape-corner-none);
+  border-top: 0;
+  border-bottom: 0;
+  border-left: 0;
+  box-shadow: none;
 }
 
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__merged-sep {
-  background: var(--shibumi-paper-border);
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] .hi0-m3-rail__surface {
+  border-right: 0;
+  border-left: 1px solid var(--hi0-shell-rail-border);
 }
 
-/* ── Desktop Slots + Gliding Stamp ── */
-.hi0-shell-rail__primary-stack {
-  position: relative;
+.hi0-m3-rail__upper,
+.hi0-m3-rail__lower {
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  z-index: 2;
+  gap: 6px;
 }
 
-.hi0-shell-rail[data-shell-form='light']:not([data-shell-markers='stroke'])
-  .hi0-shell-rail__primary-stack {
-  gap: 2px;
-}
-
-.hi0-shell-rail__utility-stack {
-  position: relative;
-  z-index: 2;
+.hi0-m3-rail__group {
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
+  gap: 4px;
 }
 
-.hi0-shell-rail__external-stack {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  z-index: 2;
-}
-
-/* Traditional sliding deep-jade hanko stamp in V3 · Paper (24×24, 3px radius, 210ms) */
-.hi0-shell-rail__paper-stamp {
-  position: absolute;
-  top: 0;
-  left: 50%;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--shibumi-stamp-radius);
-  background: var(--shibumi-paper-stamp);
-  pointer-events: none;
-  z-index: 0;
-  transition: transform 210ms var(--ease-standard);
-}
-
-.hi0-shell-rail__divider {
-  width: 14px;
-  height: 1px;
-  margin: 5px 0;
-  background: var(--shibumi-light-ring-track);
-  opacity: 0.75;
-  z-index: 2;
-}
-
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__divider {
-  background: var(--shibumi-paper-border);
-}
-
-.hi0-shell-rail__slot-wrap {
-  position: relative;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 2;
-}
-
-.hi0-shell-rail__item {
-  position: relative;
-  z-index: 2;
-  width: 24px;
-  height: 24px;
+/* ── M3 Small Squircle FAB (+) at Top of Navigation Rail ── */
+.hi0-m3-rail__fab {
+  width: 40px;
+  height: 40px;
+  margin-bottom: 4px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-pill);
+  border-radius: var(--md-sys-shape-corner-lg);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border: 0;
+  box-shadow: var(--md-sys-elevation-1);
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-rail__fab:hover {
+  background: color-mix(
+    in oklab,
+    var(--md-sys-color-primary-container) 92%,
+    var(--md-sys-color-on-primary-container) 8%
+  );
+  box-shadow: var(--md-sys-elevation-2);
+}
+
+.hi0-m3-rail__fab:active {
+  transform: scale(0.95);
+}
+
+.hi0-m3-rail__fab:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--md-sys-color-primary);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
+/* ── M3 Tonal Dividers ── */
+.hi0-m3-rail__divider {
+  width: 24px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--md-sys-color-outline-variant);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.hi0-m3-rail__subdivider {
+  width: 16px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--md-sys-color-outline-variant);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+/* ── M3 Destination Pills (44x32 canonical active indicator pill) ── */
+.hi0-m3-rail__slot {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-m3-rail__dest {
+  position: relative;
+  width: 44px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
   border: 0;
   color: var(--hi0-shell-rail-ink-muted);
   font-family: var(--font-ui);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
-    opacity var(--duration-fast) var(--ease-standard);
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
-/* Top Emblem & Bottom Control Circles (32×32) */
-.hi0-shell-rail__item--emblem,
-.hi0-shell-rail__item--circle {
-  width: 32px;
-  height: 32px;
-}
-
-.hi0-shell-rail__item--emblem {
-  color: var(--shibumi-light-ink);
-}
-
-/* Utility icons stacked cleanly at 28px pitch */
-.hi0-shell-rail__item--utility {
-  width: 100%;
-  height: 28px;
-  border-radius: var(--shibumi-paper-radius);
-}
-
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--utility {
-  color: var(--shibumi-paper-ink);
-}
-
-/* V3 · Light Stroke mode deterministic slot heights (30px active stroke, 18px calm dot) */
-.hi0-shell-rail[data-shell-form='light'][data-shell-markers='stroke']
-  .hi0-shell-rail__item--desktop {
-  width: 100%;
-  height: 18px;
-}
-
-.hi0-shell-rail[data-shell-form='light'][data-shell-markers='stroke']
-  .hi0-shell-rail__item--desktop[data-active='true'] {
-  height: 30px;
-}
-
-/* V3 · Paper workspace rows (26px pitch matching Paper.js) */
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop {
-  width: 100%;
-  height: 26px;
-  border-radius: var(--shibumi-paper-radius);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop[data-desktop-empty='true'] {
-  color: var(--shibumi-paper-ink-dim);
-}
-
-.hi0-shell-rail__item--external {
-  width: 26px;
-  height: 26px;
-}
-
-.hi0-shell-rail__item:hover {
+.hi0-m3-rail__dest:hover {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
   color: var(--hi0-shell-rail-ink);
 }
 
-.hi0-shell-rail__item[data-active='true'] {
-  color: var(--hi0-shell-rail-hot);
+.hi0-m3-rail__dest:active {
+  transform: scale(0.95);
+}
+
+.hi0-m3-rail__dest:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--md-sys-color-primary);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
+/* Canonical Material Design 3 Active Indicator Pill */
+.hi0-m3-rail__dest[data-active='true'] {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   font-weight: 600;
 }
 
-/* Quiet hover-focus dimming in V3 · Light (SignTokens.low) */
-.hi0-shell-rail[data-shell-form='light']
-  .hi0-shell-rail__primary-stack:hover
-  .hi0-shell-rail__item:not(:hover):not([data-active='true']) {
-  opacity: 0.52;
+.hi0-m3-rail__dest[data-active='true']:hover {
+  background: color-mix(
+    in oklab,
+    var(--md-sys-color-secondary-container) 92%,
+    var(--md-sys-color-on-secondary-container) 8%
+  );
+  color: var(--md-sys-color-on-secondary-container);
 }
 
-/* V3 · Paper active glyph flips crisply to warm ivory over the gliding deep-jade stamp */
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop[data-active='true'] {
-  color: var(--shibumi-paper-stamp-ink);
-}
-
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--utility[data-active='true'],
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--external[data-active='true'] {
-  color: var(--shibumi-paper-stamp-ink);
-  background: var(--shibumi-paper-stamp);
-  width: 24px;
-  height: 24px;
-  margin: 2px 0;
-  border-radius: var(--shibumi-stamp-radius);
-}
-
-.hi0-shell-rail__glyph {
+.hi0-m3-rail__marker {
   position: relative;
   z-index: 1;
   letter-spacing: -0.01em;
 }
 
-/* Signature V3 · Light "Strokes of light" marker (3.5×19px luminous vertical pill vs 3.5px crisp dot) */
-.hi0-shell-rail__stroke-glyph {
-  display: block;
-  width: 3.5px;
-  height: 3.5px;
-  border-radius: var(--radius-pill);
-  background: var(--shibumi-light-stroke-empty);
-  transition:
-    height 200ms var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard),
-    box-shadow var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-shell-rail__stroke-glyph[data-occupied='true'] {
-  background: var(--shibumi-light-stroke-occupied);
-}
-
-.hi0-shell-rail__stroke-glyph[data-status='running'] {
-  background: var(--hi0-accent);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .hi0-shell-rail__stroke-glyph[data-status='running'] {
-    animation: hi0-shell-dot-pulse 1.8s ease-in-out infinite;
-  }
-}
-
-.hi0-shell-rail__stroke-glyph[data-status='delivered'] {
-  background: var(--hi0-success);
-}
-
-.hi0-shell-rail__stroke-glyph[data-status='waiting_human'],
-.hi0-shell-rail__stroke-glyph[data-status='waiting_question'] {
-  background: var(--hi0-warning);
-}
-
-.hi0-shell-rail__stroke-glyph[data-status='error'] {
-  background: var(--hi0-danger);
-}
-
-.hi0-shell-rail__item:hover .hi0-shell-rail__stroke-glyph {
+.hi0-m3-rail__marker-dot {
+  width: 7px;
   height: 7px;
-  background: var(--shibumi-light-ink);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: currentColor;
+  opacity: 0.72;
+  transition:
+    width var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
-.hi0-shell-rail__item[data-active='true'] .hi0-shell-rail__stroke-glyph {
-  width: 3.5px;
-  height: 19px;
-  background: var(--shibumi-light-stroke-active);
-  box-shadow: var(--shibumi-light-glow);
+.hi0-m3-rail__dest[data-active='true'] .hi0-m3-rail__marker-dot {
+  width: 14px;
+  opacity: 1;
 }
 
-/* Compact live status dot for glyph/paper/external items */
-.hi0-shell-rail__dot {
+/* Compact M3 Status Badge Dot on Task / External Desktops */
+.hi0-m3-rail__status-dot {
   position: absolute;
-  right: 4px;
-  bottom: 3px;
-  width: 4.5px;
-  height: 4.5px;
-  border-radius: var(--radius-pill);
-  background: var(--hi0-ink-tertiary);
+  right: 7px;
+  bottom: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-outline);
+  box-shadow: 0 0 0 1.5px var(--hi0-shell-rail-bg);
   pointer-events: none;
-  z-index: 2;
 }
 
-.hi0-shell-rail__dot[data-status='running'] {
-  background: var(--hi0-accent);
+.hi0-m3-rail__dest[data-active='true'] .hi0-m3-rail__status-dot {
+  box-shadow: 0 0 0 1.5px var(--md-sys-color-secondary-container);
+}
+
+.hi0-m3-rail__status-dot[data-status='running'] {
+  background: var(--md-sys-color-primary);
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .hi0-shell-rail__dot[data-status='running'] {
-    animation: hi0-shell-dot-pulse 1.8s ease-in-out infinite;
+  .hi0-m3-rail__status-dot[data-status='running'] {
+    animation: hi0-m3-rail-pulse 1.8s ease-in-out infinite;
   }
 }
 
-.hi0-shell-rail__dot[data-status='delivered'] {
-  background: var(--hi0-success);
+.hi0-m3-rail__status-dot[data-status='delivered'] {
+  background: var(--md-sys-color-tertiary);
 }
 
-.hi0-shell-rail__dot[data-status='waiting_human'],
-.hi0-shell-rail__dot[data-status='waiting_question'] {
+.hi0-m3-rail__status-dot[data-status='waiting_human'],
+.hi0-m3-rail__status-dot[data-status='waiting_question'] {
   background: var(--hi0-warning);
 }
 
-.hi0-shell-rail__dot[data-status='error'] {
-  background: var(--hi0-danger);
+.hi0-m3-rail__status-dot[data-status='error'] {
+  background: var(--md-sys-color-error);
 }
 
-.hi0-shell-rail__dot[data-status='external'] {
-  background: var(--hi0-ext-dot-color, var(--hi0-accent));
+.hi0-m3-rail__status-dot[data-status='external'] {
+  background: var(--hi0-ext-dot-color, var(--md-sys-color-primary));
 }
 
-@keyframes hi0-shell-dot-pulse {
+@keyframes hi0-m3-rail-pulse {
   0%,
   100% {
     opacity: 1;
     transform: scale(1);
   }
   50% {
-    opacity: 0.42;
+    opacity: 0.45;
     transform: scale(0.8);
   }
 }
 
-/* Hover close micro-button sits cleanly off the inner side of the slender rail */
-.hi0-shell-rail__close {
+/* Hover / focus-within close micro-chip for completed task desktops */
+.hi0-m3-rail__close {
   position: absolute;
   top: 50%;
-  left: calc(100% + 5px);
+  left: calc(100% + 4px);
   transform: translateY(-50%);
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius-pill);
-  background: var(--hi0-shell-rail-bg);
-  border: 1px solid var(--hi0-shell-rail-border);
-  color: var(--hi0-shell-rail-ink-muted);
-  box-shadow: var(--hi0-shell-rail-shadow);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-1);
   opacity: 0;
   pointer-events: none;
-  transition: opacity var(--duration-fast) var(--ease-standard);
+  transition:
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
-.hi0-shell-rail[data-shell-edge='right'] .hi0-shell-rail__close {
+.hi0-m3-rail[data-shell-edge='right'] .hi0-m3-rail__close {
   left: auto;
-  right: calc(100% + 5px);
+  right: calc(100% + 4px);
 }
 
-.hi0-shell-rail__slot-wrap:hover .hi0-shell-rail__close,
-.hi0-shell-rail__slot-wrap:focus-within .hi0-shell-rail__close {
+.hi0-m3-rail__slot:hover .hi0-m3-rail__close,
+.hi0-m3-rail__slot:focus-within .hi0-m3-rail__close {
   opacity: 1;
   pointer-events: auto;
 }
 
-.hi0-shell-rail__close:hover {
-  color: var(--hi0-shell-rail-ink);
+@media (hover: none) {
+  .hi0-m3-rail__close {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
-/* Whisper-quiet edge handle for the floating Companion OS Sheet (auto-docks opposite rail) */
+.hi0-m3-rail__close:hover {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border-color: transparent;
+}
+
+/* Subtle M3 edge handle for the floating Companion Sheet (auto-docks opposite rail) */
 .hi0-companion-handle {
   position: fixed;
-  right: 4px;
+  right: 6px;
   top: 50%;
   transform: translate3d(0, -50%, 0);
   z-index: 4235;
-  width: 14px;
+  width: 16px;
   height: 72px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   background: transparent;
-  border-radius: var(--radius-pill);
-  opacity: 0.4;
+  border-radius: var(--md-sys-shape-corner-full);
+  opacity: 0.45;
   transition:
-    opacity var(--duration-fast) var(--ease-standard),
-    transform var(--duration-fast) var(--ease-standard);
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-desktop-root[data-shell-edge='right'] .hi0-companion-handle {
   right: auto;
-  left: 4px;
+  left: 6px;
 }
 
 .hi0-companion-handle:hover,
 .hi0-companion-handle:focus-visible {
-  opacity: 0.95;
+  opacity: 1;
 }
 
 .hi0-companion-handle__pill {
-  width: 3px;
-  height: 40px;
-  border-radius: var(--radius-pill);
-  background: var(--shibumi-light-ink-muted);
-  box-shadow: var(--shibumi-light-shadow);
+  width: 4px;
+  height: 36px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-1);
   transition:
-    width var(--duration-fast) var(--ease-standard),
-    height var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard);
+    width var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    height var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-companion-handle:hover .hi0-companion-handle__pill {
-  width: 3.5px;
-  height: 52px;
-  background: var(--shibumi-light-hot);
+  width: 4px;
+  height: 48px;
+  background: var(--md-sys-color-primary);
 }

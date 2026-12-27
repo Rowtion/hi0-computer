@@ -296,44 +296,8 @@ test('syncInertSubtree reflects inert/aria-hidden and ejects trapped focus to fa
   }
 });
 
-test('DesktopEntryLayer and DesktopWidgetLayer apply InertLayer attributes when receded', async () => {
-  const { DesktopEntryLayer } = await import('../src/managed-agent/DesktopEntryLayer');
+test('DesktopWidgetLayer applies InertLayer attributes when receded', async () => {
   const { DesktopWidgetLayer } = await import('../src/managed-agent/DesktopWidgetLayer');
-
-  const recededDesktopHtml = renderToStaticMarkup(
-    React.createElement(DesktopEntryLayer, {
-      visible: true,
-      receded: true,
-      wallpaperTone: 'dark',
-      sessions: [],
-      outputs: [],
-      unseenOutputsCount: 0,
-      apps: [],
-      onOpenTaskHistory: () => undefined,
-      onOpenLaunchpad: () => undefined,
-    }),
-  );
-  assert.match(
-    recededDesktopHtml,
-    /<nav\b[^>]*class="hi0-dentry-layer"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
-  );
-
-  const activeDesktopHtml = renderToStaticMarkup(
-    React.createElement(DesktopEntryLayer, {
-      visible: true,
-      receded: false,
-      wallpaperTone: 'dark',
-      sessions: [],
-      outputs: [],
-      unseenOutputsCount: 0,
-      apps: [],
-      onOpenTaskHistory: () => undefined,
-      onOpenLaunchpad: () => undefined,
-    }),
-  );
-  assert.match(activeDesktopHtml, /<nav\b[^>]*class="hi0-dentry-layer"/);
-  assert.doesNotMatch(activeDesktopHtml, /<nav\b[^>]*\binert\b/);
-  assert.doesNotMatch(activeDesktopHtml, /<nav\b[^>]*aria-hidden="true"/);
 
   const widgetProps = {
     widgets: [

@@ -1091,65 +1091,10 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   assert.match(vpSrc, /resolveHostBrowserDisplayDims\(/);
 });
 
-test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activity, slim Dock, and macOS fullscreen toolbar fix', async () => {
-  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
+test('v0.3.5 UI polish: StageLiveStreamStrip, full-screen Activity, slim Dock, and macOS fullscreen toolbar fix', async () => {
   const { StageLiveStreamStrip, extractLiveTailLines } = await import(
     '../src/components/StageLiveStreamStrip'
   );
-
-  // SpaceIdleHome hides completely when visible=false and renders workspace status + latest run without duplicate quick-action buttons or recent output cards
-  const hiddenHome = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: false,
-      embedMode: false,
-      connectedAgents: [],
-      mcpClientsLoaded: true,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.equal(hiddenHome, '');
-
-  const visibleHome = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [{ id: 'antigravity', name: 'Antigravity' }],
-      mcpClientsLoaded: true,
-      latestRun: {
-        title: 'Refactored shell navigation',
-        stepCount: 4,
-        status: 'ok',
-      },
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.match(visibleHome, /hi0-idle-home__panel/);
-  assert.match(visibleHome, /Antigravity/);
-  assert.match(visibleHome, /Refactored shell navigation/);
-  assert.match(visibleHome, /Open Activity/);
-  assert.doesNotMatch(visibleHome, /hi0-idle-home__actions/);
-  assert.doesNotMatch(visibleHome, /hi0-idle-home__outputs/);
-
-  // Embed mode hides host MCP agent controls inside SpaceIdleHome
-  const embedHome = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: true,
-      connectedAgents: [{ id: 'claude-code', name: 'Claude Code' }],
-      mcpClientsLoaded: true,
-      latestRun: { title: 'Embedded run', stepCount: 2, status: 'ok' },
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.doesNotMatch(embedHome, /Claude Code/);
-  assert.doesNotMatch(embedHome, /Connect Agent/);
-  assert.match(embedHome, /Embedded run/);
 
   // Expanded Dynamic Island is stream-only (no tablist, no Outputs tab, no 12-item outputs list) with expand action
   const { AgentActivityDrawer } = await import('../src/agent-island');
@@ -1295,8 +1240,6 @@ test('v0.3.5 UI polish: SpaceIdleHome, StageLiveStreamStrip, full-screen Activit
   // Full-screen Activity CSS, slim Dock dimensions, and macOS native fullscreen white-strip fix
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   assert.match(consoleCss, /\.hi0-dock__item\s*\{[^}]*width:\s*36px;/s);
-  const idleCss = readFileSync(resolve(consoleRoot, 'src/components/space-idle-home.css'), 'utf8');
-  assert.doesNotMatch(idleCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
   const streamCss = readFileSync(resolve(consoleRoot, 'src/components/stage-live-stream.css'), 'utf8');
   assert.doesNotMatch(streamCss, /backdrop-filter\s*:\s*[^;]*blur\(/i);
   assert.match(streamCss, /z-index:\s*4245;/);
@@ -1398,15 +1341,6 @@ test('WCAG 2.2 SC 2.5.8: --hi0-target-min 24px token and hit-area expansion cove
     /\.hi0-live-stream__expand\s*\{[^}]*min-width:\s*var\(--hi0-target-min,\s*24px\);[^}]*min-height:\s*var\(--hi0-target-min,\s*24px\);/s,
   );
   assert.match(liveStreamCss, /\.hi0-live-stream__expand:focus-visible/);
-
-  const idleHomeCss = readFileSync(
-    resolve(consoleRoot, 'src/components/space-idle-home.css'),
-    'utf8',
-  );
-  assert.match(
-    idleHomeCss,
-    /\.hi0-idle-home__activity-link\s*\{[^}]*min-width:\s*var\(--hi0-target-min(?:,\s*24px)?\);[^}]*min-height:\s*var\(--hi0-target-min(?:,\s*24px)?\);/s,
-  );
 });
 
 test('WCAG 2.2 SC 2.5.8: shared .hi0-icon-hit-24 utility and 24px hit targets cover dock, widgets, gallery, model picker, and session detail icon buttons', () => {

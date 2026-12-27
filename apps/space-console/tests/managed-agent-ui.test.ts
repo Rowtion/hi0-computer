@@ -809,7 +809,6 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     loadI18nNamespace('settings', 'en'),
     loadI18nNamespace('settings', 'zh-Hans'),
   ]);
-  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
   const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
@@ -822,58 +821,6 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
 
   resetManagedAgentStoreForTest();
   await setLocale('en', { persist: false, syncStorage: false });
-
-  // 1. SpaceIdleHome unconfigured shows clean status label on left + EXACTLY ONE Configure Model CTA on right
-  const idleUnconfHtml = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [],
-      mcpClientsLoaded: true,
-      managedConfigured: false,
-      onOpenAgentSettings: () => undefined,
-      onSubmitManagedPrompt: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.match(idleUnconfHtml, /No model configured/);
-  assert.equal(
-    (idleUnconfHtml.match(/Configure Model/g) ?? []).length,
-    1,
-    'Unconfigured SpaceIdleHome must render exactly ONE Configure Model button (zero duplicate buttons)',
-  );
-
-  // 2. SpaceIdleHome configured renders StageModelPopover trigger pill + latest session quick reopen pill
-  const idleConfHtml = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [],
-      mcpClientsLoaded: true,
-      managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-5-5',
-      managedLatestSession: {
-        id: 'sess_prev',
-        agentId: 'default-operator',
-        title: 'Quarterly Revenue Chart',
-        status: 'idle',
-        provider: 'anthropic',
-        model: 'claude-sonnet-5-5',
-        createdAt: 1000,
-        updatedAt: 2000,
-      },
-      onOpenAgentSettings: () => undefined,
-      onSubmitManagedPrompt: () => undefined,
-      onReopenManagedSession: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.doesNotMatch(idleConfHtml, /data-action="stage-model-trigger"/);
-  assert.match(idleConfHtml, /Resume: Quarterly Revenue Chart/);
 
   // 3. StageModelPopover open popover lists multi-provider grouped models, latency badge, Effort selector, and Manage Providers CTA
   const multiProviderConfig = {
@@ -1472,32 +1419,6 @@ test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt a
   assert.equal(createBodies[0]?.title, undefined);
 });
 
-test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP Connect CTA when configured', async () => {
-  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
-
-  const html = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-5-5)' }],
-      mcpClientsLoaded: true,
-      managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-5-5',
-      managedLatestSession: null,
-      managedSending: false,
-      onSubmitManagedPrompt: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onReopenManagedSession: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-
-  assert.match(html, /Hi0 \(claude-sonnet-5-5\)/);
-  assert.match(html, /Connect Agent/);
-});
-
 test('ProviderBrandIcon renders authentic SVG brand marks for every builtin provider and custom relay without 2-letter text monograms', async () => {
   const { ProviderBrandIcon } = await import('../src/managed-agent/ProviderBrandIcon');
   const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
@@ -1555,7 +1476,7 @@ test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and
   assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
+  assert.match(appSrc, /\{embedMode && !setupModalOpen \?[\s\S]{0,400}className="hi0-dock"/);
 });
 
 test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty and grows Linux-ricing widgets when populated', async () => {

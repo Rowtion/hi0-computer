@@ -828,13 +828,9 @@ function readCssPxProp(css: string, selector: string, prop: string): number {
   return Number(propMatch[1]);
 }
 
-test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill and default desktop cards', () => {
+test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill and left navigation rail', () => {
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
-    'utf8',
-  );
-  const entryLayerSrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
     'utf8',
   );
 
@@ -847,21 +843,12 @@ test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill an
     `Expected .hi0-dwidget-slot--top-right top (${topRightTop}px) to leave >= 12px gap below .hi0-dwidget-reset-pill (${resetPillTop + resetPillHeight}px)`,
   );
 
-  const cardWidthMatch = entryLayerSrc.match(/const\s+CARD_WIDTH\s*=\s*(\d+)\s*;/);
-  const appsXMatch = entryLayerSrc.match(/apps:\s*\{\s*x:\s*(\d+)\s*,/);
-  assert.ok(cardWidthMatch && appsXMatch, 'Expected CARD_WIDTH and default apps card x in DesktopEntryLayer.tsx');
-  const defaultCardRight = Number(appsXMatch[1]) + Number(cardWidthMatch[1]);
-
   const topLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--top-left', 'left');
   const middleLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--middle-left', 'left');
   const bottomLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--bottom-left', 'left');
   assert.equal(topLeft, 332);
   assert.equal(middleLeft, 332);
   assert.equal(bottomLeft, 332);
-  assert.ok(
-    middleLeft > defaultCardRight && bottomLeft > defaultCardRight,
-    `Expected left widget slots (${middleLeft}px, ${bottomLeft}px) to clear default cards ending at ${defaultCardRight}px`,
-  );
 });
 
 test('DesktopWidgetLayer observes data-theme switches for tone=auto custom-html widgets while keeping explicit dark/light tones unchanged', async (t) => {

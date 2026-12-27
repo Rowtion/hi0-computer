@@ -209,78 +209,8 @@ function renderDarkObsidianScopeVars(darkTheme, obsidian) {
   ].join('\n');
 }
 
-function renderShibumiTokens(shibumi) {
-  if (!shibumi) return '';
-  const { light, paper, preview } = shibumi;
-  const lines = [
-    `  /* Shibumi V3 Shell Material Tokens (SSOT — independent of light/dark wallpaper theme) */`,
-    ...(light
-      ? [
-          `  --shibumi-light-plate: ${light.plate};`,
-          `  --shibumi-light-plate-grad: ${light.plateGrad};`,
-          `  --shibumi-light-plate-border: ${light.plateBorder};`,
-          `  --shibumi-light-capsule-border: ${light.capsuleBorder};`,
-          `  --shibumi-light-ring-track: ${light.ringTrack};`,
-          `  --shibumi-light-ring-bright: ${light.ringBright};`,
-          `  --shibumi-light-stroke-active: ${light.strokeActive};`,
-          `  --shibumi-light-stroke-occupied: ${light.strokeOccupied};`,
-          `  --shibumi-light-stroke-empty: ${light.strokeEmpty};`,
-          `  --shibumi-light-track: ${light.track};`,
-          `  --shibumi-light-track-lit: ${light.trackLit};`,
-          `  --shibumi-light-ink: ${light.ink};`,
-          `  --shibumi-light-ink-muted: ${light.inkMuted};`,
-          `  --shibumi-light-ink-dim: ${light.inkDim};`,
-          `  --shibumi-light-active-fill: ${light.activeFill};`,
-          `  --shibumi-light-hot: ${light.hot};`,
-          `  --shibumi-light-glow: ${light.glow};`,
-          `  --shibumi-light-shadow: ${light.shadow};`,
-          `  --shibumi-light-radius: ${light.radius};`,
-          `  --shibumi-light-card-bg: ${light.cardBg};`,
-          `  --shibumi-light-card-surface: ${light.cardSurface};`,
-          `  --shibumi-light-card-sunken: ${light.cardSunken};`,
-          `  --shibumi-light-card-border: ${light.cardBorder};`,
-          `  --shibumi-light-card-rim-left: ${light.cardRimLeft};`,
-          `  --shibumi-light-card-rim-right: ${light.cardRimRight};`,
-          `  --shibumi-light-card-shadow: ${light.cardShadow};`,
-          `  --shibumi-light-card-radius: ${light.cardRadius};`,
-        ]
-      : []),
-    ...(paper
-      ? [
-          `  --shibumi-paper-stock: ${paper.stock};`,
-          `  --shibumi-paper-stock-card: ${paper.stockCard};`,
-          `  --shibumi-paper-stock-sunken: ${paper.stockSunken};`,
-          `  --shibumi-paper-border: ${paper.border};`,
-          `  --shibumi-paper-sheen: ${paper.sheen};`,
-          `  --shibumi-paper-ink: ${paper.ink};`,
-          `  --shibumi-paper-ink-muted: ${paper.inkMuted};`,
-          `  --shibumi-paper-ink-dim: ${paper.inkDim};`,
-          `  --shibumi-paper-stamp: ${paper.stamp};`,
-          `  --shibumi-paper-stamp-ink: ${paper.stampInk};`,
-          `  --shibumi-paper-cord: ${paper.cord};`,
-          `  --shibumi-paper-cord-shadow: ${paper.cordShadow};`,
-          `  --shibumi-paper-eyelet: ${paper.eyelet};`,
-          `  --shibumi-paper-shadow: ${paper.shadow};`,
-          `  --shibumi-paper-card-shadow: ${paper.cardShadow};`,
-          `  --shibumi-paper-radius: ${paper.radius};`,
-          `  --shibumi-stamp-radius: ${paper.stampRadius};`,
-        ]
-      : []),
-    ...(preview
-      ? [
-          `  --shibumi-preview-frame-bg: ${preview.frameBg};`,
-          `  --shibumi-preview-frame-border: ${preview.frameBorder};`,
-          `  --shibumi-preview-win-border: ${preview.winBorder};`,
-          `  --shibumi-preview-capsule-bg: ${preview.capsuleBg};`,
-          `  --shibumi-preview-capsule-border: ${preview.capsuleBorder};`,
-        ]
-      : []),
-  ];
-  return `\n${lines.join('\n')}\n`;
-}
-
 function buildConsoleTokensCss() {
-  const { typography, space, radius, control, layout, motion, signature, focus, m3, themes, scopes, shibumi } = tokens;
+  const { typography, space, radius, control, layout, motion, signature, focus, m3, themes, scopes } = tokens;
   const localeBlocks = Object.entries(typography.locales || {})
     .map(
       ([lang, fonts]) => `:root:lang(${lang}) {
@@ -384,7 +314,7 @@ function buildConsoleTokensCss() {
 
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};
-${renderShibumiTokens(shibumi)}
+
 ${renderThemeVars(themes.light, 'light')}
 }
 

@@ -219,10 +219,10 @@ export interface DesktopWidgetItem<TUi = unknown> {
 export const MAX_CUSTOM_HTML_CHARS = 24_000;
 export const MAX_SHELL_SCOPED_CSS_CHARS = 8_000;
 
-export type Hi0ShellForm = 'light' | 'paper';
+export type Hi0ShellForm = 'material' | 'outlined';
 export type Hi0ShellEdge = 'left' | 'right';
-export type Hi0ShellLayout = 'split' | 'floating' | 'merged';
-export type Hi0ShellMarkerStyle = 'numeral' | 'kanji' | 'stroke';
+export type Hi0ShellLayout = 'floating' | 'docked' | 'split';
+export type Hi0ShellMarkerStyle = 'numeral' | 'kanji' | 'dot';
 
 export interface Hi0ShellStyleTokens {
   plate?: string;
@@ -250,15 +250,15 @@ export type Hi0ShellStyleInput = Partial<Omit<Hi0ShellStyleSpec, 'tokens'>> & {
 };
 
 export const DEFAULT_SHELL_STYLE: Hi0ShellStyleSpec = {
-  form: 'light',
+  form: 'material',
   edge: 'left',
-  layout: 'split',
-  markers: 'stroke',
-  railWidthPx: 34,
+  layout: 'floating',
+  markers: 'numeral',
+  railWidthPx: 56,
 };
 
 /**
- * Sanitizes Agent-authored scoped CSS for the Shibumi Shell rail so custom styles cannot
+ * Sanitizes Agent-authored scoped CSS for the Hi0 Shell Navigation Rail so custom styles cannot
  * load external URLs, break out of `<style>`, hide interactive chrome, or hijack positioning.
  */
 export function sanitizeShellScopedCss(raw: string): string {

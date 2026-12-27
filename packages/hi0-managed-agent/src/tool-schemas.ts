@@ -150,29 +150,30 @@ export function buildHi0SystemSettingsParametersSchema(
         },
         shellForm: {
           type: 'string',
-          enum: ['light', 'paper'],
+          enum: ['material', 'outlined'],
           description:
-            'Shibumi shell rail visual form, independent of wallpaper theme: "light" (V3 · Light strokes on dark plate) or "paper" (V3 · Paper warm washi strips on a thread).',
+            'Material Design 3 shell navigation rail surface style: "material" (elevated tonal surface-container) or "outlined" (crisp outlined surface).',
         },
         shellEdge: {
           type: 'string',
           enum: ['left', 'right'],
-          description: 'Screen edge where the Shibumi shell rail docks ("left" or "right").',
+          description: 'Screen edge where the Hi0 navigation rail docks ("left" or "right").',
         },
         shellLayout: {
           type: 'string',
-          enum: ['split', 'floating', 'merged'],
-          description: 'Shibumi shell rail bead arrangement ("split", "floating", or "merged").',
+          enum: ['floating', 'docked', 'split'],
+          description:
+            'Navigation rail layout ("floating" = M3 rounded floating capsule rail, "docked" = full-height edge rail, "split" = separated desktop and utility capsules).',
         },
         shellMarkers: {
           type: 'string',
-          enum: ['numeral', 'kanji', 'stroke'],
+          enum: ['numeral', 'kanji', 'dot'],
           description:
-            'Virtual desktop slot marker style ("numeral" = 1/2/3, "kanji" = 一/二/三, "stroke" = minimal vertical light stroke).',
+            'Virtual desktop slot marker style ("numeral" = 1/2/3, "kanji" = 一/二/三, "dot" = minimal geometric indicator).',
         },
         shellReset: {
           type: 'boolean',
-          description: 'Set true to reset the Shibumi shell rail back to default V3 · Light styling.',
+          description: 'Set true to reset the navigation rail back to default Material Design 3 styling.',
         },
         openSettings: {
           type: 'string',

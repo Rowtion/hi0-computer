@@ -437,7 +437,7 @@ export async function executeHi0SystemControl(
     }
   }
 
-  // 5b. Shibumi Shell Rail style
+  // 5b. Material Design 3 Shell Navigation Rail style
   if (
     (patch.shellReset ||
       patch.shellForm ||
@@ -476,7 +476,7 @@ export function createHi0SystemSettingsTool(
   return {
     name: 'hi0_system_settings',
     description:
-      'Inspect or directly update Hi0 Computer system settings (spoken voice persona, live on-screen subtitles size/color/placement/visibility, light/dark theme, desktop wallpaper, UI language, Spirit Orb preset, Shibumi shell rail form/edge/layout/markers, or opening a Settings tab). Always use this instead of telling the user to open System Settings manually.',
+      'Inspect or directly update Hi0 Computer system settings (spoken voice persona, live on-screen subtitles size/color/placement/visibility, light/dark theme, desktop wallpaper, UI language, Spirit Orb preset, Material Design 3 navigation rail form/edge/layout/markers, or opening a Settings tab). Always use this instead of telling the user to open System Settings manually.',
     inputSchema: buildHi0SystemSettingsParametersSchema({ additionalProperties: true }),
     idempotent: false,
     writes: true,

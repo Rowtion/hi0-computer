@@ -628,32 +628,13 @@ test('ActivitySidebar renders left dark-locked Hark sidebar without Gemini hero 
   assert.match(emptyOpenHtml, />No activity yet</);
 });
 
-test('App.tsx retires static desktop Tasks card, shifts default Apps card to top-right away from left Hark sidebar, and compiles locked dark-obsidian M3 tokens & DESIGN.md', async () => {
-  const { DesktopEntryLayer } = await import('../src/managed-agent/DesktopEntryLayer');
-
+test('App.tsx retires zombie DesktopEntryLayer and compiles canonical M3 tokens & DESIGN.md', async () => {
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /<DesktopEntryLayer[\s\S]*?visible=\{false\}[\s\S]*?showTasksCard=\{false\}/);
+  assert.doesNotMatch(appSrc, /<DesktopEntryLayer\b/);
+  assert.match(appSrc, /<Hi0ShellRail\b/);
   assert.match(appSrc, /id:\s*'launch-chromium'/);
   assert.match(appSrc, /id:\s*'launch-terminal'/);
   assert.match(appSrc, /<ActivitySidebar\b/);
-
-  // DesktopEntryLayer with showTasksCard={false} omits `data-card-id="tasks"` and defaults `apps` to top-right (958, 52 on 1280x820) so the left Hark sidebar region stays clear
-  const appsOnlyHtml = renderToStaticMarkup(
-    React.createElement(DesktopEntryLayer, {
-      visible: true,
-      showTasksCard: false,
-      wallpaperTone: 'dark',
-      sessions: [],
-      outputs: [],
-      unseenOutputsCount: 0,
-      apps: [],
-      onOpenTaskHistory: () => undefined,
-      onOpenLaunchpad: () => undefined,
-    }),
-  );
-  assert.doesNotMatch(appsOnlyHtml, /data-card-id="tasks"/);
-  assert.match(appsOnlyHtml, /data-card-id="apps"/);
-  assert.match(appsOnlyHtml, /left:958px;top:52px/);
 
   // Verify canonical DESIGN.md and 49 M3 `--md-sys-color-*` tokens + locked dark-obsidian `.arc-ui` cascade
   const designMd = readFileSync(

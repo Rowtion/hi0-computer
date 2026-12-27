@@ -12,7 +12,6 @@ import './artifacts-library-window.css';
 
 export interface ArtifactsLibraryWindowProps {
   open: boolean;
-  shellForm?: 'light' | 'paper';
   artifacts: readonly ArtifactSummaryItem[];
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
@@ -31,7 +30,6 @@ function formatShortUpdated(ts: number, locale: string): string {
 
 export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   open,
-  shellForm = 'light',
   artifacts,
   onClose,
   onOpenArtifact,
@@ -61,8 +59,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
 
   if (!open) return null;
 
-  const isPaper = shellForm === 'paper';
-
   return (
     <div
       className="hi0-artlib-backdrop"
@@ -73,9 +69,6 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     >
       <section
         className="hi0-artlib-window"
-        data-shell-form={shellForm}
-        data-hi0-theme={isPaper ? 'light' : 'dark'}
-        data-hi0-scope={isPaper ? undefined : 'dark-obsidian'}
         aria-label={t('artifactsLibrary.title' as never)}
         onClick={(ev) => ev.stopPropagation()}
       >

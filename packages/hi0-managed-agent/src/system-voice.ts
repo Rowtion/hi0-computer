@@ -216,10 +216,10 @@ export interface Hi0SystemControlPatch {
   orbEyeColor?: string;
   orbSilhouette?: AgentOrbSilhouette;
   orbEyeStyle?: AgentOrbEyeStyle;
-  shellForm?: 'light' | 'paper';
+  shellForm?: 'material' | 'outlined';
   shellEdge?: 'left' | 'right';
-  shellLayout?: 'split' | 'floating' | 'merged';
-  shellMarkers?: 'numeral' | 'kanji' | 'stroke';
+  shellLayout?: 'floating' | 'docked' | 'split';
+  shellMarkers?: 'numeral' | 'kanji' | 'dot';
   shellReset?: boolean;
   openSettings?: Hi0SettingsRouteTarget;
 }
@@ -560,11 +560,11 @@ export function normalizeHi0SystemControlPatch(
           .toLowerCase()
       : '';
   if (rawShellForm) {
-    if (/paper|washi|和纸|纸|书签|纸条/.test(rawShellForm)) {
-      patch.shellForm = 'paper';
+    if (/outlined|outline|border|描边|线框|扁平/.test(rawShellForm)) {
+      patch.shellForm = 'outlined';
       hasField = true;
-    } else if (/light|obsidian|stroke|光刻|暗板|默认|暗色/.test(rawShellForm)) {
-      patch.shellForm = 'light';
+    } else if (/material|m3|tonal|surface|默认|质感|标准/.test(rawShellForm)) {
+      patch.shellForm = 'material';
       hasField = true;
     }
   }
@@ -592,13 +592,13 @@ export function normalizeHi0SystemControlPatch(
           .toLowerCase()
       : '';
   if (rawShellLayout) {
-    if (/merged|merge|一体|合并|整条/.test(rawShellLayout)) {
-      patch.shellLayout = 'merged';
+    if (/docked|dock|merged|merge|贴边|通栏|一体|合并|整条/.test(rawShellLayout)) {
+      patch.shellLayout = 'docked';
       hasField = true;
     } else if (/floating|float|胶囊|悬浮/.test(rawShellLayout)) {
       patch.shellLayout = 'floating';
       hasField = true;
-    } else if (/split|分立|三珠|分散/.test(rawShellLayout)) {
+    } else if (/split|分段|分立|分散/.test(rawShellLayout)) {
       patch.shellLayout = 'split';
       hasField = true;
     }
@@ -614,8 +614,8 @@ export function normalizeHi0SystemControlPatch(
     if (/kanji|chinese|hanzi|汉字|中文|大写/.test(rawShellMarkers)) {
       patch.shellMarkers = 'kanji';
       hasField = true;
-    } else if (/stroke|line|bar|光刻|竖线|线条/.test(rawShellMarkers)) {
-      patch.shellMarkers = 'stroke';
+    } else if (/dot|stroke|minimal|圆点|极简|点/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'dot';
       hasField = true;
     } else if (/numeral|number|digit|数字|阿拉伯/.test(rawShellMarkers)) {
       patch.shellMarkers = 'numeral';

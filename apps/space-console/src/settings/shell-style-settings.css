@@ -1,6 +1,5 @@
-/* Shibumi Programmable Shell Rail Style Settings (Appearance Section)
- * Modeled directly on HANCORE-linux/Shibumi-Shell BarStylePreviewCard.qml + LightPreview.js.
- * Strictly SSOT tokens, zero raw color literals, zero px border-radius.
+/* Hi0 Material Design 3 Navigation Rail Style Settings (Appearance Section)
+ * Strictly SSOT --md-sys-color-* tokens, zero raw color literals, zero px border-radius.
  */
 
 .hi0-shellset {
@@ -28,14 +27,14 @@
   align-items: stretch;
   gap: 8px;
   padding: 10px 10px 9px;
-  border-radius: var(--radius-md);
+  border-radius: var(--md-sys-shape-corner-md);
   border: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container);
   color: var(--md-sys-color-on-surface);
   text-align: left;
   transition:
-    border-color var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard);
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-shellset__form-card:hover {
@@ -64,69 +63,46 @@
 }
 
 .hi0-shellset__svg-frame {
-  fill: var(--shibumi-preview-frame-bg);
-  stroke: var(--shibumi-preview-frame-border);
+  fill: var(--md-sys-color-surface-container-lowest);
+  stroke: var(--md-sys-color-outline-variant);
   stroke-width: 1;
 }
 
 .hi0-shellset__svg-win {
-  fill: var(--shibumi-preview-frame-bg);
-  stroke: var(--shibumi-preview-win-border);
-  stroke-width: 0.9;
-}
-
-/* V3 · Light schematic strokes */
-.hi0-shellset__svg-light-capsule {
-  fill: var(--shibumi-preview-capsule-bg);
-  stroke: var(--shibumi-preview-capsule-border);
-  stroke-width: 0.9;
-}
-
-.hi0-shellset__svg-light-stroke-active {
-  stroke: var(--md-sys-color-primary);
-  stroke-width: 2.2;
-  stroke-linecap: round;
-}
-
-.hi0-shellset__svg-light-stroke-dim {
-  stroke: var(--md-sys-color-on-surface-variant);
-  stroke-width: 2;
-  stroke-linecap: round;
-  opacity: 0.55;
-}
-
-.hi0-shellset__svg-light-ring {
-  fill: none;
-  stroke: var(--md-sys-color-on-surface-variant);
-  stroke-width: 1.1;
-  opacity: 0.72;
-}
-
-/* V3 · Paper schematic strips on terracotta silk thread */
-.hi0-shellset__svg-cord {
-  stroke: var(--shibumi-paper-cord);
-  stroke-width: 1.2;
-}
-
-.hi0-shellset__svg-paper-strip {
-  fill: var(--shibumi-paper-stock);
-  stroke: var(--shibumi-paper-border);
+  fill: var(--md-sys-color-surface-container);
+  stroke: var(--md-sys-color-outline-variant);
   stroke-width: 0.7;
+  opacity: 0.75;
 }
 
-.hi0-shellset__svg-eyelet {
-  fill: var(--shibumi-paper-eyelet);
+.hi0-shellset__svg-rail--material {
+  fill: var(--md-sys-color-surface-container-high);
+  stroke: var(--md-sys-color-outline-variant);
+  stroke-width: 0.85;
 }
 
-.hi0-shellset__svg-paper-stamp {
-  fill: var(--shibumi-paper-stamp);
+.hi0-shellset__svg-rail--outlined {
+  fill: var(--md-sys-color-surface);
+  stroke: var(--md-sys-color-outline);
+  stroke-width: 1;
 }
 
-.hi0-shellset__svg-paper-mark {
-  stroke: var(--shibumi-paper-ink);
-  stroke-width: 1.1;
-  stroke-linecap: round;
-  opacity: 0.65;
+.hi0-shellset__svg-fab {
+  fill: var(--md-sys-color-primary-container);
+}
+
+.hi0-shellset__svg-active-pill {
+  fill: var(--md-sys-color-secondary-container);
+}
+
+.hi0-shellset__svg-dot {
+  fill: var(--md-sys-color-on-surface-variant);
+  opacity: 0.7;
+}
+
+.hi0-shellset__svg-sep {
+  stroke: var(--md-sys-color-outline-variant);
+  stroke-width: 0.9;
 }
 
 .hi0-shellset__form-footer {
@@ -157,10 +133,10 @@
 .hi0-shellset__form-dot {
   width: 6px;
   height: 6px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--md-sys-shape-corner-full);
   flex-shrink: 0;
   background: transparent;
-  transition: background-color var(--duration-fast) var(--ease-standard);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-shellset__form-dot[data-selected='true'] {
@@ -176,16 +152,16 @@
 .hi0-shellset__pill {
   height: 26px;
   padding: 0 10px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--md-sys-shape-corner-full);
   border: 1px solid var(--md-sys-color-outline-variant);
   background: transparent;
   color: var(--md-sys-color-on-surface-variant);
   font-size: 12px;
   font-weight: 500;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .hi0-shellset__pill:hover {
