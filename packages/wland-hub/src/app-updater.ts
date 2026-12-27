@@ -35,6 +35,8 @@ export const EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS: readonly RegExp[] = [
   /\bCN=Rowtion\b/i,
 ];
 export const HI0_GITHUB_RELEASES_URL = 'https://github.com/Rowtion/hi0-computer/releases';
+const WINDOWS_PORTABLE_MARKER_FILE = 'hi0-portable.marker';
+const WINDOWS_INNO_UNINSTALLER_FILE = 'unins000.exe';
 
 const ALLOWED_UPDATE_INITIAL_HOSTS = new Set(['dl.hi0.app']);
 const ALLOWED_UPDATE_REDIRECT_HOSTS = new Set([
@@ -272,7 +274,12 @@ export function isValidSelfUpdateTargetApp(
     return existsSync(join(normalized, 'Contents', 'Info.plist'));
   }
   if (platform === 'win32') {
-    return existsSync(join(normalized, 'Hi0.exe')) && existsSync(join(normalized, 'runtime'));
+    return (
+      existsSync(join(normalized, 'Hi0.exe')) &&
+      existsSync(join(normalized, 'runtime')) &&
+      existsSync(join(normalized, WINDOWS_INNO_UNINSTALLER_FILE)) &&
+      !existsSync(join(normalized, WINDOWS_PORTABLE_MARKER_FILE))
+    );
   }
   if (platform === 'linux') {
     // Reject distribution-managed or system-owned locations rather than prompting for root elevation
@@ -675,6 +682,11 @@ export class MacAppUpdater {
       // Ignore stat errors
     }
     return undefined;
+  }
+
+  getWindowsTargetFormat(): 'installer' | 'portable' | undefined {
+    if (this.platform !== 'win32') return undefined;
+    return isValidSelfUpdateTargetApp(this.targetAppPath, 'win32') ? 'installer' : 'portable';
   }
 
   canSelfUpdate(): boolean {
