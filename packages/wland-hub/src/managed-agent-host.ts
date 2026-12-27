@@ -53,43 +53,45 @@ import {
   type SharedCapabilityRegistry,
   type UiSynthesisProgressEvent,
 } from '@hi0/managed-agent';
-import type {
-  HubServerEvent,
-  ManagedAgentStatusResponse,
-  ManagedAskResponse,
-  ManagedCatalogResponse,
-  ManagedCustomProfileId,
-  ManagedCustomProfileUpsert,
-  ManagedCustomRelayProfile,
-  ManagedEffortMode,
-  ManagedInputMode,
-  ManagedMessage,
-  ManagedModelInfo,
-  ManagedProviderId,
-  ManagedProviderModelsResponse,
-  ManagedProviderPreset,
-  ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
-  ManagedQueuedTask,
-  ManagedQueuedTaskStatus,
-  ManagedQueueSnapshot,
-  ManagedQuestionItem,
-  ManagedQuestionRequest,
-  ManagedRelayProtocol,
-  ManagedSessionBudget,
-  ManagedSessionDetail,
-  ManagedSessionEvent,
-  ManagedSessionKind,
-  ManagedSessionStatus,
-  ManagedSessionSummary,
-  ManagedTaskPriority,
-  ManagedTaskSchedule,
-  ManagedTaskScheduleStatus,
-  ManagedTaskScheduleType,
-  ManagedToolTrace,
-  ManagedTurnUsage,
-  McpToolName,
-  ToolResponse,
+import {
+  MAX_CONCURRENT_TASK_DESKTOPS,
+  type HubServerEvent,
+  type ManagedAgentStatusResponse,
+  type ManagedAskResponse,
+  type ManagedCatalogResponse,
+  type ManagedCustomProfileId,
+  type ManagedCustomProfileUpsert,
+  type ManagedCustomRelayProfile,
+  type ManagedDesktopDigestItem,
+  type ManagedEffortMode,
+  type ManagedInputMode,
+  type ManagedMessage,
+  type ManagedModelInfo,
+  type ManagedProviderId,
+  type ManagedProviderModelsResponse,
+  type ManagedProviderPreset,
+  type ManagedProviderPublicConfig,
+  type ManagedProviderTestStage,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
+  type ManagedQueueSnapshot,
+  type ManagedQuestionItem,
+  type ManagedQuestionRequest,
+  type ManagedRelayProtocol,
+  type ManagedSessionBudget,
+  type ManagedSessionDetail,
+  type ManagedSessionEvent,
+  type ManagedSessionKind,
+  type ManagedSessionStatus,
+  type ManagedSessionSummary,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
+  type ManagedToolTrace,
+  type ManagedTurnUsage,
+  type McpToolName,
+  type ToolResponse,
 } from '@hi0/protocol';
 import {
   ManagedTaskScheduler,
@@ -474,6 +476,7 @@ export interface ManagedAgentBackendFactoryContext {
   getSpaceDir: () => string | undefined;
   getUiLanguage?: () => string | null | undefined;
   getLinkedProjectPaths?: () => string[];
+  getActiveDesktopDigests?: () => ManagedDesktopDigestItem[];
   getLiveToolActivity?: (
     sessionId: string,
     activeToolName?: string,
@@ -617,6 +620,33 @@ export interface ManagedAgentHostDeps {
     final: boolean;
     timestamp: number;
   }) => void;
+  /** Lists persisted Artifacts so Virtual Desktop digests can link deliverables to their owning desktop. */
+  listArtifacts?: () => Array<{
+    id: string;
+    title: string;
+    sessionId?: string;
+    latestVersion: number;
+    publicUrl?: string | null;
+    updatedAt: number;
+  }>;
+  /** Lists recently connected external MCP agent clients so they appear as External Agent Virtual Desktops. */
+  listRecentMcpClients?: () => Array<{
+    client: string;
+    userId?: string;
+    displayName?: string;
+    color?: string;
+    lastSeenAt: number;
+  }>;
+  /** Invoked when a Virtual Task Desktop finishes cleanly so Live Voice can give a 1-sentence report without hijacking view. */
+  onTaskDesktopCompleted?: (info: {
+    sessionId: string;
+    desktopSlot?: number | null;
+    title: string;
+    summary: string;
+    artifactId?: string;
+    artifactTitle?: string;
+    artifactPublicUrl?: string | null;
+  }) => void;
   backend?:
     | ManagedAgentBackend
     | ((ctx: ManagedAgentBackendFactoryContext) => ManagedAgentBackend);
@@ -693,6 +723,30 @@ export interface ManagedAgentHost {
   listOpenTaskDesktops(limit?: number): ManagedSessionSummary[];
   closeDesktopSession(sessionId: string): ManagedSessionSummary | null;
   reopenDesktopSession(sessionId: string): ManagedSessionSummary | null;
+  listDesktopDigests(): ManagedDesktopDigestItem[];
+  getDesktopsSnapshot(): {
+    ok: true;
+    mainSession: ManagedSessionSummary;
+    taskDesktops: ManagedSessionSummary[];
+    externalDesktops: ManagedDesktopDigestItem[];
+    digests: ManagedDesktopDigestItem[];
+    maxConcurrentTaskDesktops: number;
+  };
+  interact(input: {
+    text: string;
+    activeSessionId?: string | null;
+    channel?: 'orb' | 'drawer';
+    images?: readonly ManagedPromptImageInput[];
+    mode?: ManagedInputMode;
+    priority?: ManagedTaskPriority;
+    forceNewDesktop?: boolean;
+  }): Promise<
+    ManagedSubmitInputResult & {
+      routedTo: 'main' | 'new_task_desktop' | 'active_task_desktop';
+      desktopSessionId: string;
+      createdDesktop: boolean;
+    }
+  >;
   createSession(input?: {
     title?: string;
     agentId?: string;
@@ -978,6 +1032,10 @@ function createDefaultInMemoryBackend(
     status: ManagedSessionStatus;
     provider: ManagedProviderId;
     model: string;
+    sessionKind?: ManagedSessionKind;
+    desktopSlot?: number | null;
+    parentSessionId?: string | null;
+    desktopClosedAt?: number | null;
     lastMessagePreview?: string;
     pendingQuestion: ManagedQuestionRequest | null;
     usage?: ManagedTurnUsage;
@@ -1274,6 +1332,10 @@ function createDefaultInMemoryBackend(
       status: rec.status,
       provider: rec.provider,
       model: rec.model,
+      ...(rec.sessionKind ? { sessionKind: rec.sessionKind } : {}),
+      ...(rec.desktopSlot !== undefined ? { desktopSlot: rec.desktopSlot } : {}),
+      ...(rec.parentSessionId ? { parentSessionId: rec.parentSessionId } : {}),
+      ...(rec.desktopClosedAt ? { desktopClosedAt: rec.desktopClosedAt } : {}),
       ...(rec.lastMessagePreview
         ? { lastMessagePreview: scrubInMemoryText(rec.lastMessagePreview) }
         : {}),
@@ -1983,6 +2045,51 @@ function createDefaultInMemoryBackend(
       const latest = Array.from(sessions.values()).sort((a, b) => b.updatedAt - a.updatedAt)[0];
       return latest ? toSummary(latest) : null;
     },
+    getOrCreateMainSession() {
+      for (const rec of sessions.values()) {
+        if (rec.sessionKind === 'main') {
+          return toDetail(rec);
+        }
+      }
+      return this.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+    },
+    listOpenTaskDesktops(limit = 20) {
+      return Array.from(sessions.values())
+        .filter((s) => s.sessionKind !== 'main' && !s.desktopClosedAt && (s.desktopSlot ?? 0) > 0)
+        .sort((a, b) => (a.desktopSlot ?? 999) - (b.desktopSlot ?? 999) || a.createdAt - b.createdAt)
+        .slice(0, Math.max(1, Math.min(100, limit)))
+        .map(toSummary);
+    },
+    closeDesktopSession(sessionId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return null;
+      rec.desktopClosedAt = Date.now();
+      rec.updatedAt = Date.now();
+      const summary = toSummary(rec);
+      emitEvent({ sessionId, type: 'session.updated', session: summary });
+      return summary;
+    },
+    reopenDesktopSession(sessionId) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return null;
+      if (rec.sessionKind !== 'main') {
+        rec.desktopClosedAt = null;
+        if (!rec.desktopSlot || rec.desktopSlot <= 0) {
+          const used = new Set(
+            Array.from(sessions.values())
+              .filter((s) => s.sessionKind !== 'main' && !s.desktopClosedAt && (s.desktopSlot ?? 0) > 0)
+              .map((s) => s.desktopSlot!),
+          );
+          let slot = 1;
+          while (used.has(slot)) slot += 1;
+          rec.desktopSlot = slot;
+        }
+      }
+      rec.updatedAt = Date.now();
+      const summary = toSummary(rec);
+      emitEvent({ sessionId, type: 'session.updated', session: summary });
+      return summary;
+    },
     createSession(input) {
       const provider =
         input?.provider && isValidManagedProviderId(input.provider)
@@ -1993,6 +2100,23 @@ function createDefaultInMemoryBackend(
       // Always mint wrun_<hex> session IDs compatible with libfx/durable-world
       const id = `wrun_${randomBytes(12).toString('hex')}`;
       const scrubbedTitle = input?.title ? scrubInMemoryText(input.title.trim()) : '';
+      const sessionKind: ManagedSessionKind = input?.sessionKind === 'main' ? 'main' : 'task';
+      let desktopSlot: number | null =
+        input?.desktopSlot !== undefined
+          ? input.desktopSlot
+          : sessionKind === 'main'
+            ? 0
+            : null;
+      if (sessionKind === 'task' && desktopSlot === null) {
+        const used = new Set(
+          Array.from(sessions.values())
+            .filter((s) => s.sessionKind !== 'main' && !s.desktopClosedAt && (s.desktopSlot ?? 0) > 0)
+            .map((s) => s.desktopSlot!),
+        );
+        let slot = 1;
+        while (used.has(slot)) slot += 1;
+        desktopSlot = slot;
+      }
       const maxSteps =
         typeof input?.budget?.maxSteps === 'number' &&
         Number.isFinite(input.budget.maxSteps) &&
@@ -2008,10 +2132,13 @@ function createDefaultInMemoryBackend(
       const rec: InternalSessionRecord = {
         id,
         agentId: input?.agentId?.trim() || DEFAULT_AGENT_ID,
-        title: scrubbedTitle || 'New Session',
+        title: scrubbedTitle || (sessionKind === 'main' ? 'Hi0' : 'New Session'),
         status: 'idle',
         provider,
         model: input?.model?.trim() || curCfg.model,
+        sessionKind,
+        desktopSlot,
+        ...(input?.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
         pendingQuestion: null,
         stepCount: 0,
         ...(maxSteps !== undefined || maxSpendUsd !== undefined
@@ -4172,6 +4299,34 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       deps.settleExternalAgentIdle();
     }
     schedulerRef?.onTurnFinished(info);
+
+    // Notify proactive completion listeners (e.g. Live Voice) when a Virtual Task Desktop finishes cleanly
+    if (deps.onTaskDesktopCompleted && backendRef) {
+      try {
+        const sess = backendRef.getSession(info.sessionId);
+        if (sess && sess.sessionKind === 'task' && sess.status === 'idle') {
+          const artifacts = deps.listArtifacts?.() ?? [];
+          const linkedArtifact = artifacts
+            .filter((a) => a.sessionId === sess.id)
+            .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+          deps.onTaskDesktopCompleted({
+            sessionId: sess.id,
+            desktopSlot: sess.desktopSlot ?? null,
+            title: sess.title,
+            summary: sess.lastMessagePreview || sess.title,
+            ...(linkedArtifact
+              ? {
+                  artifactId: linkedArtifact.id,
+                  artifactTitle: linkedArtifact.title,
+                  artifactPublicUrl: linkedArtifact.publicUrl ?? null,
+                }
+              : {}),
+          });
+        }
+      } catch {
+        // Best-effort proactive digest notification
+      }
+    }
   }
 
   const MAX_RECENT_SCAN_ENTRIES = 600;
@@ -4341,6 +4496,117 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     return null;
   }
 
+  const EXTERNAL_DESKTOP_ACTIVE_WINDOW_MS = 15 * 60_000;
+  const EXPLICIT_NEW_TASK_RE =
+    /(?:^(?:另外|再开|新开|同时|顺便|开一个|另开)|(?:另外帮我|再帮我开|新开一个桌面|开个新任务|in\s+parallel|also\s+(?:build|create|make|research|open|write)|new\s+(?:task|desktop)))/i;
+  const HEAVY_TASK_MISSION_RE =
+    /(?:帮我做|做一个|做个|写一个|写个|生成|调研|搜索|查一下今天|看一下今天|浏览|打开|访问|分析|对比|规划|开发|搭建|重构|修复|部署|画一个|做份|做一份|看板|网页|网站|应用|小游戏|五子棋|象棋|图表|报告|幻灯片|PPT|仪表盘|爬虫|脚本|\b(?:build|create|generate|make\s+(?:a|an|me)|research|browse|open\s+https?:|visit|scrape|analyze|compare|implement|develop|refactor|debug|deploy|dashboard|artifact|webapp|website|game|chart|report|slides?|spreadsheet)\b|https?:\/\/)/i;
+  const CROSS_DESKTOP_STATUS_RE =
+    /(?:进度|做到哪|到哪一步|干嘛呢|在做什么|完成了吗|做好了吗|别的任务|刚才那个|其他桌面|what(?:'s|\s+is)\s+(?:running|the\s+status|the\s+progress)|how(?:'s|\s+is)\s+.*going|other\s+(?:task|desktop))/i;
+
+  function buildDesktopDigests(): ManagedDesktopDigestItem[] {
+    const digests: ManagedDesktopDigestItem[] = [];
+    const artifacts = deps.listArtifacts?.() ?? [];
+    const artifactBySession = new Map<
+      string,
+      { id: string; title: string; latestVersion: number; publicUrl?: string | null; updatedAt: number }
+    >();
+    for (const art of artifacts) {
+      if (!art.sessionId) continue;
+      const prev = artifactBySession.get(art.sessionId);
+      if (!prev || art.updatedAt > prev.updatedAt) {
+        artifactBySession.set(art.sessionId, art);
+      }
+    }
+
+    const openTasks = backendRef?.listOpenTaskDesktops
+      ? backendRef.listOpenTaskDesktops(12)
+      : (backendRef?.listSessions(24) ?? []).filter(
+          (s) => s.sessionKind !== 'main' && !s.desktopClosedAt && (s.desktopSlot ?? 0) > 0,
+        );
+
+    for (const sess of openTasks) {
+      const runningEntry = deps.activityLog.find(
+        (e) => e.status === 'running' && e.sessionId === sess.id,
+      );
+      const art = artifactBySession.get(sess.id);
+      const isQueued =
+        sess.status === 'idle' &&
+        Boolean(
+          schedulerBackendRef
+            ?.listQueuedTasks({ statuses: ['queued'] })
+            .some((t) => t.sessionId === sess.id),
+        );
+      const status: ManagedDesktopDigestItem['status'] =
+        sess.status === 'running'
+          ? 'running'
+          : sess.status === 'waiting_human'
+            ? 'waiting_human'
+            : sess.status === 'waiting_question'
+              ? 'waiting_question'
+              : sess.status === 'error'
+                ? 'error'
+                : sess.status === 'cancelled'
+                  ? 'cancelled'
+                  : isQueued
+                    ? 'queued'
+                    : art || sess.lastMessagePreview
+                      ? 'delivered'
+                      : 'idle';
+      digests.push({
+        desktopKind: 'hi0_task',
+        sessionId: sess.id,
+        desktopSlot: sess.desktopSlot ?? null,
+        title: sess.title,
+        status,
+        ...(runningEntry?.phaseTitle || runningEntry?.summary
+          ? { phase: runningEntry.phaseTitle || runningEntry.summary }
+          : {}),
+        ...(sess.lastMessagePreview ? { summary: sess.lastMessagePreview } : {}),
+        ...(art
+          ? {
+              artifactId: art.id,
+              artifactTitle: art.title,
+              publicUrl: art.publicUrl ?? null,
+            }
+          : {}),
+        updatedAt: sess.updatedAt,
+      });
+    }
+
+    const now = Date.now();
+    const recentClients = deps.listRecentMcpClients?.() ?? [];
+    for (const ext of recentClients) {
+      const cleanClient = ext.client?.trim();
+      if (!cleanClient || cleanClient === BUILTIN_CLIENT_NAME) continue;
+      const activeEntry = deps.activityLog.find(
+        (e) => e.status === 'running' && e.client === cleanClient,
+      );
+      if (!activeEntry && now - ext.lastSeenAt > EXTERNAL_DESKTOP_ACTIVE_WINDOW_MS) {
+        continue;
+      }
+      const lastEntry =
+        activeEntry ?? deps.activityLog.find((e) => e.client === cleanClient);
+      digests.push({
+        desktopKind: 'external_agent',
+        sessionId: `ext:${cleanClient}`,
+        desktopSlot: null,
+        title: ext.displayName || cleanClient,
+        status: activeEntry ? 'running' : 'idle',
+        client: cleanClient,
+        displayName: ext.displayName || cleanClient,
+        ...(ext.color ? { color: ext.color } : {}),
+        ...(activeEntry?.phaseTitle || activeEntry?.summary
+          ? { phase: activeEntry.phaseTitle || activeEntry.summary }
+          : {}),
+        ...(lastEntry?.summary ? { summary: lastEntry.summary } : {}),
+        updatedAt: Math.max(ext.lastSeenAt, lastEntry?.startedAt ?? 0),
+      });
+    }
+
+    return digests;
+  }
+
   const factoryCtx: ManagedAgentBackendFactoryContext = {
     tools: hybridTools,
     baseDataDir: deps.baseDataDir,
@@ -4348,6 +4614,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     getUiLanguage: deps.getUiLanguage,
     getLinkedProjectPaths: () =>
       deps.getEffectiveSpaceRoots().map((folder) => `/projects/${folder.mountName}`),
+    getActiveDesktopDigests: buildDesktopDigests,
     getLiveToolActivity,
     captureStageFrame,
     onTurnStarted,
@@ -4543,6 +4810,112 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     reopenDesktopSession(sessionId) {
       return backend.reopenDesktopSession ? backend.reopenDesktopSession(sessionId) : null;
+    },
+    listDesktopDigests() {
+      return buildDesktopDigests();
+    },
+    getDesktopsSnapshot() {
+      const mainSession = this.getOrCreateMainSession();
+      const taskDesktops = this.listOpenTaskDesktops(12);
+      const digests = buildDesktopDigests();
+      const externalDesktops = digests.filter((d) => d.desktopKind === 'external_agent');
+      const maxConcurrent =
+        backend.getMaxConcurrentTaskDesktops?.() ?? MAX_CONCURRENT_TASK_DESKTOPS;
+      return {
+        ok: true,
+        mainSession,
+        taskDesktops,
+        externalDesktops,
+        digests,
+        maxConcurrentTaskDesktops: maxConcurrent,
+      };
+    },
+    async interact(input) {
+      const cleanText = input.text.trim();
+      const channel = input.channel ?? 'orb';
+      const hasImages = Boolean(input.images && input.images.length > 0);
+      const mainSession = this.getOrCreateMainSession();
+      const activeSession =
+        input.activeSessionId && input.activeSessionId !== 'home'
+          ? backend.getSession(input.activeSessionId)
+          : null;
+      const isViewingTaskDesktop = Boolean(
+        activeSession && activeSession.sessionKind !== 'main',
+      );
+      const wantsNewTask =
+        input.forceNewDesktop === true ||
+        EXPLICIT_NEW_TASK_RE.test(cleanText) ||
+        (!isViewingTaskDesktop && (hasImages || HEAVY_TASK_MISSION_RE.test(cleanText)));
+
+      // 1. Spawn a brand-new isolated Virtual Task Desktop for heavy / parallel missions
+      if (wantsNewTask && input.mode !== 'ask') {
+        const title = formatManagedTurnTitle(cleanText, 'New Task');
+        const created = backend.createSession({
+          title,
+          sessionKind: 'task',
+          parentSessionId: mainSession.id,
+        });
+        const res = await this.submitInput(created.id, input.text, {
+          mode: input.mode ?? 'prompt',
+          ...(input.images ? { images: input.images } : {}),
+          ...(input.priority ? { priority: input.priority } : {}),
+        });
+        return {
+          ...res,
+          routedTo: 'new_task_desktop',
+          desktopSessionId: created.id,
+          createdDesktop: true,
+        };
+      }
+
+      // 2. Contextual interaction on an active Virtual Task Desktop (drawer or orb)
+      if (isViewingTaskDesktop && activeSession) {
+        const isBusy =
+          activeSession.status === 'running' ||
+          activeSession.status === 'waiting_question' ||
+          activeSession.status === 'waiting_human';
+        const effectiveMode: ManagedInputMode =
+          input.mode && input.mode !== 'auto'
+            ? input.mode
+            : isBusy
+              ? classifyRunningInputIntent(cleanText)
+              : channel === 'orb' && CROSS_DESKTOP_STATUS_RE.test(cleanText)
+                ? 'ask'
+                : 'auto';
+        const res = await this.submitInput(activeSession.id, input.text, {
+          mode: effectiveMode,
+          autoRouteAsk: true,
+          ...(input.images ? { images: input.images } : {}),
+          ...(input.priority ? { priority: input.priority } : {}),
+        });
+        return {
+          ...res,
+          routedTo: 'active_task_desktop',
+          desktopSessionId: activeSession.id,
+          createdDesktop: false,
+        };
+      }
+
+      // 3. Fast / ephemeral query on Desktop 0 (`main` persistent session — never spawns task clutter)
+      const hasOpenRunningTasks = buildDesktopDigests().some((d) => d.status === 'running');
+      const mainMode: ManagedInputMode =
+        input.mode && input.mode !== 'auto'
+          ? input.mode
+          : hasOpenRunningTasks && CROSS_DESKTOP_STATUS_RE.test(cleanText)
+            ? 'ask'
+            : 'auto';
+      const res = await this.submitInput(mainSession.id, input.text, {
+        mode: mainMode,
+        autoRouteAsk: true,
+        ...(input.images ? { images: input.images } : {}),
+        ...(input.priority ? { priority: input.priority } : {}),
+      });
+      return {
+        ...res,
+        routedTo: 'main',
+        desktopSessionId: mainSession.id,
+        createdDesktop: false,
+      };
     },
     createSession(input) {
       return backend.createSession(input);

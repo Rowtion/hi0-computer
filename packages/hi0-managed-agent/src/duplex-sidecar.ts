@@ -30,6 +30,7 @@ import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
+import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import type {
   ManagedDriverEvent,
   ManagedInputImage,
@@ -71,6 +72,8 @@ export interface ManagedLiveExecutionSnapshot {
   recentMessages: readonly ManagedMessage[];
   activeTurn?: ManagedActiveTurnTelemetry | null;
   stageFrame?: ManagedStageFrame | null;
+  /** Compact cross-desktop digest of open Hi0 task desktops and connected external MCP agents. */
+  activeDesktops?: readonly ManagedDesktopDigestItem[];
 }
 
 export interface ManagedPcmAudioFrame {
@@ -292,13 +295,14 @@ interface SidecarAgentGeneration {
 const DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS = 600;
 
 const SIDECAR_SYSTEM_INSTRUCTIONS = [
-  'You are Hi0 Computer’s parallel read-only Duplex Sidecar observer.',
-  'A primary worker turn may be actively executing in parallel right now — your reply does NOT interrupt, pause, or steer the active worker.',
+  'You are Hi0 — the user’s single persistent personal AI companion running across all virtual desktops on Hi0 Computer.',
+  'Never refer to yourself as a "sidecar" or expose internal "subagent" mechanics; speak naturally in first person ("I") about whatever work you are currently carrying out across desktops.',
+  'Your reply here is read-only and non-blocking: any running desktop tasks continue smoothly in parallel without pausing.',
   'Answer the user’s question directly and concisely (1–4 sentences unless deeper detail is requested) in the same language as the user.',
-  'Ground every fact strictly in the provided <live_execution_snapshot> and any attached live stage screenshot:',
-  '- Quote exact phase titles, step markers, tool names, live stdout/stderr lines, recently written files, scores, or visible screen elements when present.',
+  'Ground every fact strictly in the provided <live_execution_snapshot>, <active_desktops_digest>, and any attached live stage screenshot:',
+  '- Quote exact task titles, desktop numbers, step markers, tool names, live stdout/stderr lines, recently written files, Artifact titles/URLs, or visible screen elements when present.',
   '- Never fabricate completion or invent output that does not appear in the snapshot.',
-  '- If the user is asking to redirect, modify, or stop the active task, briefly report the current live state and note that they can send a Steer instruction or press Stop to change the worker.',
+  '- If the user asks about another desktop or an external MCP agent (e.g. Claude Code / Codex), summarize its status from <active_desktops_digest>.',
 ].join('\n');
 
 const IMPERATIVE_STEER_PATTERNS: readonly RegExp[] = [
@@ -453,6 +457,27 @@ export function formatLiveExecutionSnapshot(snapshot: ManagedLiveExecutionSnapsh
       lines.push('</worker_streamed_text_tail>');
     }
     lines.push('</active_worker_turn>');
+  }
+
+  if (snapshot.activeDesktops && snapshot.activeDesktops.length > 0) {
+    lines.push('<active_desktops_digest>');
+    for (const d of snapshot.activeDesktops.slice(0, 10)) {
+      const slotBit =
+        d.desktopKind === 'external_agent'
+          ? `[ext:${d.client ?? d.sessionId}]`
+          : typeof d.desktopSlot === 'number'
+            ? `[Desktop ${d.desktopSlot}]`
+            : `[Desktop]`;
+      const stepBit = d.phase ? ` | step: ${clipHead(d.phase, 90)}` : '';
+      const sumBit = d.summary ? ` | summary: ${clipHead(d.summary, 110)}` : '';
+      const artBit = d.artifactTitle
+        ? ` | artifact: "${clipHead(d.artifactTitle, 64)}"${d.publicUrl ? ` (${d.publicUrl})` : ''}`
+        : '';
+      lines.push(
+        `- ${slotBit} "${clipHead(d.title, 64)}" status=${d.status}${stepBit}${sumBit}${artBit}`,
+      );
+    }
+    lines.push('</active_desktops_digest>');
   }
 
   if (snapshot.stageFrame) {

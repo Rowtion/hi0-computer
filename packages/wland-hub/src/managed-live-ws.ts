@@ -890,54 +890,33 @@ export function createManagedLiveWebSocketController(
         ? preferredModeParam
         : 'auto';
 
-    // Resolve or auto-create target Managed Session:
-    // - Keep `requestedSessionId` ONLY when it is actively running (`running` / `waiting_*`)
-    //   or already a clean untouched empty `idle` session (`messages.length === 0`).
-    // - Otherwise (previous session is `idle` with old turns, `cancelled`, or `error`),
-    //   attach to a currently running session if `sessionId` wasn't specified, or reuse/create
-    //   a clean `'Live Voice'` session so stale prior conversations never bleed in.
+    // Single persistent Hi0 persona: anchor Live Voice on the durable Desktop 0 `main` session
+    // (or the explicitly requested active task desktop) so voice never spawns ghost "Live Voice"
+    // rows or loses memory, while heavy delegated missions spawn clean `sessionKind: 'task'` desktops.
     let ephemeralLiveSessionId: string | null = null;
-    const resolveCleanOrIdleEmptySessionId = (): string => {
-      const listed = deps.host.listSessions(10);
-      const emptyIdle = listed.sessions.find((s) => {
-        if (s.status !== 'idle') return false;
-        const detail = deps.host.getSession(s.id);
-        return Boolean(detail && detail.messages.length === 0);
-      });
-      const resolvedId = emptyIdle
-        ? emptyIdle.id
-        : deps.host.createSession({ title: 'Live Voice' }).id;
-      ephemeralLiveSessionId = resolvedId;
-      return resolvedId;
+    const resolveMainVoiceSessionId = (): string => {
+      const mainSess = deps.host.getOrCreateMainSession();
+      return mainSess.id;
     };
 
     const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';
     let activeSessionId = '';
     if (bootstrapMode) {
-      // During first-boot voice awakening, keep an ephemeral virtual session ID so zero ghost
-      // "Live Voice" rows ever appear in Task History until a real mission is dispatched.
       activeSessionId = `bootstrap_${randomUUID().slice(0, 8)}`;
     } else if (requestedSessionId) {
       const requestedSession = deps.host.getSession(requestedSessionId);
       if (
         requestedSession &&
-        (isSessionBusyStatus(requestedSession.status) ||
+        (requestedSession.sessionKind === 'main' ||
+          isSessionBusyStatus(requestedSession.status) ||
           (requestedSession.status === 'idle' && requestedSession.messages.length === 0))
       ) {
         activeSessionId = requestedSession.id;
       } else {
-        activeSessionId = resolveCleanOrIdleEmptySessionId();
+        activeSessionId = resolveMainVoiceSessionId();
       }
     } else {
-      const listed = deps.host.listSessions(10);
-      const activeCandidate = listed.activeSessionId
-        ? deps.host.getSession(listed.activeSessionId)
-        : null;
-      const busySession =
-        activeCandidate && isSessionBusyStatus(activeCandidate.status)
-          ? activeCandidate
-          : listed.sessions.find((s) => isSessionBusyStatus(s.status));
-      activeSessionId = busySession ? busySession.id : resolveCleanOrIdleEmptySessionId();
+      activeSessionId = resolveMainVoiceSessionId();
     }
 
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
@@ -2884,28 +2863,19 @@ export function createManagedLiveWebSocketController(
         };
       }
       const cleanInstruction = instruction.trim();
+      const mainSession = deps.host.getOrCreateMainSession();
       let currentSession = deps.host.getSession(activeSessionId);
-      if (!currentSession) {
-        currentSession = deps.host.createSession({
-          title: cleanInstruction.slice(0, 48) || 'Live Voice',
-        });
-        activeSessionId = currentSession.id;
-        transport.setSessionId(activeSessionId);
-        void bindBridgeToSession(clientBridge, activeSessionId);
-        sendClientJson({
-          type: 'session.switched',
-          sessionId: activeSessionId,
-        });
-      }
-      const sessionBusy = isSessionBusyStatus(currentSession.status);
-      // Only steer when a turn is genuinely running/waiting; if the session is `idle`,
-      // `cancelled`, or `error`, ALWAYS dispatch a real prompt turn via `submitInput`.
-      const shouldSteer = sessionBusy && mode !== 'prompt';
+      const isMainOrMissing = !currentSession || currentSession.sessionKind === 'main';
+      const sessionBusy = Boolean(currentSession && isSessionBusyStatus(currentSession.status));
+
+      // Only steer when we are already focused on an actively running Virtual Task Desktop
+      // and the caller did not explicitly request a fresh mission (`mode === 'prompt'`).
+      const shouldSteer = !isMainOrMissing && sessionBusy && mode !== 'prompt';
 
       // Fire `libfx` Managed Session execution asynchronously without awaiting full turn completion
       // so the voice model receives immediate confirmation (< 50ms) and keeps speaking naturally!
-      if (shouldSteer) {
-        const targetSessionId = activeSessionId;
+      if (shouldSteer && currentSession) {
+        const targetSessionId = currentSession.id;
         void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
           const safeErr = redactSecretText(
             err instanceof Error ? err.message : String(err),
@@ -2925,9 +2895,32 @@ export function createManagedLiveWebSocketController(
         };
       }
 
-      const dispatchSessionId = activeSessionId;
+      // Spawn a dedicated isolated Virtual Task Desktop for new heavy voice missions
+      // when anchored on Desktop 0 (`main`) or when `mode === 'prompt'` explicitly requests one.
+      // When already focused on a specific Task Desktop (even cancelled/error/idle) with `mode !== 'prompt'`,
+      // resume that Task Desktop in place so retries and refinements stay on the same desktop.
+      const shouldSpawnNewDesktop = isMainOrMissing || mode === 'prompt';
+      if (shouldSpawnNewDesktop) {
+        const spawned = deps.host.createSession({
+          title: cleanInstruction.slice(0, 48) || 'New Task',
+          sessionKind: 'task',
+          parentSessionId: mainSession.id,
+        });
+        currentSession = spawned;
+        activeSessionId = spawned.id;
+        transport.setSessionId(activeSessionId);
+        void bindBridgeToSession(clientBridge, activeSessionId);
+        sendClientJson({
+          type: 'desktop.spawned',
+          sessionId: spawned.id,
+          desktopSlot: spawned.desktopSlot ?? null,
+          title: spawned.title,
+        });
+      }
+
+      const dispatchSessionId = currentSession!.id;
       const recoverOnCancelledOrError =
-        currentSession.status === 'cancelled' || currentSession.status === 'error';
+        currentSession!.status === 'cancelled' || currentSession!.status === 'error';
 
       void deps.host
         .submitInput(dispatchSessionId, cleanInstruction, { mode: 'prompt' })
@@ -2938,7 +2931,11 @@ export function createManagedLiveWebSocketController(
             activeSessionId === dispatchSessionId
           ) {
             try {
-              const fresh = deps.host.createSession({ title: 'Live Voice' });
+              const fresh = deps.host.createSession({
+                title: cleanInstruction.slice(0, 48) || 'New Task',
+                sessionKind: 'task',
+                parentSessionId: mainSession.id,
+              });
               if (cleanedUp || activeSessionId !== dispatchSessionId) {
                 return;
               }
@@ -2946,8 +2943,10 @@ export function createManagedLiveWebSocketController(
               transport.setSessionId(activeSessionId);
               void bindBridgeToSession(clientBridge, activeSessionId);
               sendClientJson({
-                type: 'session.switched',
-                sessionId: activeSessionId,
+                type: 'desktop.spawned',
+                sessionId: fresh.id,
+                desktopSlot: fresh.desktopSlot ?? null,
+                title: fresh.title,
               });
               await deps.host.submitInput(fresh.id, cleanInstruction, { mode: 'prompt' });
               return;

@@ -278,8 +278,9 @@ export interface ManagedDesktopDigestItem {
   sessionId: string;
   desktopSlot: number | null;
   title: string;
-  status: ManagedSessionStatus | 'queued';
+  status: ManagedSessionStatus | 'queued' | 'delivered';
   phase?: string;
+  summary?: string;
   artifactId?: string | null;
   artifactTitle?: string | null;
   publicUrl?: string | null;

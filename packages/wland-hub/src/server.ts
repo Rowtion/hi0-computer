@@ -3076,11 +3076,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       if (!managedAgentHostRef.getStatus().configured) {
         return { ok: false, error: 'Please configure an AI model provider in Hi0 Settings first.' };
       }
-      const existing = managedAgentHostRef.listSessions(1).sessions[0];
-      // Personal Agent single-stream contract: route Artifact refinements into the user's continuous
-      // main session (running immediately when idle, or queuing cleanly via submitInput when busy).
+      const artifactMeta = artifactService.store.get(artifactId);
+      const linkedSession = artifactMeta?.sessionId
+        ? managedAgentHostRef.getSession(artifactMeta.sessionId)
+        : null;
+      if (linkedSession && linkedSession.desktopClosedAt) {
+        managedAgentHostRef.reopenDesktopSession(linkedSession.id);
+      }
+      const mainSession = managedAgentHostRef.getOrCreateMainSession();
       const session =
-        existing ?? managedAgentHostRef.createSession({ title: `Refine Artifact ${artifactId}` });
+        linkedSession ??
+        managedAgentHostRef.createSession({
+          title: artifactMeta?.title || `Refine Artifact ${artifactId}`,
+          sessionKind: 'task',
+          parentSessionId: mainSession.id,
+        });
       const anchorLines = anchor
         ? [
             anchor.selector ? `- CSS selector: \`${anchor.selector}\`` : '',
@@ -3140,6 +3150,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
         seq,
         ...payload,
       });
+    },
+    listArtifacts: () =>
+      artifactService.list().map((a) => ({
+        id: a.id,
+        title: a.title,
+        sessionId: a.sessionId,
+        latestVersion: artifactService.store.getLatestVersion(a)?.n ?? 1,
+        publicUrl: artifactService.publicShare.getState(a.id)?.url ?? null,
+        updatedAt: a.updatedAt,
+      })),
+    listRecentMcpClients: () => {
+      const usersById = new Map(osUsers.list().map((u) => [u.id, u]));
+      return listRecentClients().map((c) => {
+        const u = usersById.get(c.name);
+        return {
+          client: c.name,
+          userId: u?.id,
+          displayName: u?.displayName ?? c.name,
+          color: u?.color,
+          lastSeenAt: c.lastSeenAt,
+        };
+      });
+    },
+    onTaskDesktopCompleted: (info) => {
+      const slotLabel = info.desktopSlot ? `桌面 ${info.desktopSlot}` : '后台桌面';
+      const artifactNote = info.artifactTitle
+        ? `，已交付作品「${info.artifactTitle}」`
+        : '';
+      managedLiveWsRef?.notifyActiveSessions(
+        `[Task Desktop Completed] ${slotLabel}「${info.title}」已完成${artifactNote}。请用极简的一句话主动向用户汇报完成情况，不要长篇大论，不要切换用户当前正在看的桌面。`,
+      );
     },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
     fetchImpl: proxyFetch,

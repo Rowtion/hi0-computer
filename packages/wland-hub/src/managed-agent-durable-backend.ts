@@ -731,14 +731,36 @@ export function createDurableManagedAgentBackend(
       pinnedUserContextBySession.set(sessionId, cached);
     }
     const compactionHandoffBlock = formatCompactionHandoffBlock(fxCtx?.compactionSummary);
+    const activeDesktops =
+      sess?.sessionKind === 'main' ? (factoryCtx.getActiveDesktopDigests?.() ?? []) : [];
+    const desktopDigestNote =
+      activeDesktops.length > 0
+        ? [
+            'Current active Virtual Desktops you are coordinating right now (speak as one unified Hi0, never mention "subagents"):',
+            ...activeDesktops.slice(0, 8).map((d) => {
+              const tag =
+                d.desktopKind === 'external_agent'
+                  ? `[External ${d.client ?? d.title}]`
+                  : `[Desktop ${d.desktopSlot ?? '?'}]`;
+              const detail = [d.status, d.phase, d.artifactTitle ? `Artifact: ${d.artifactTitle}` : '']
+                .filter(Boolean)
+                .join(' · ');
+              return `- ${tag} ${d.title}: ${detail}`;
+            }),
+          ].join('\n')
+        : '';
+    const extraParts = [
+      blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
+        ? blueprint.systemPrompt
+        : '',
+      desktopDigestNote,
+    ].filter(Boolean);
     return composeManagedAgentInstructions({
       workspaceRoot: '/workspace',
       linkedProjectPaths: linked,
       ...(cached.block ? { userContextBlock: cached.block } : {}),
       ...(compactionHandoffBlock ? { compactionHandoffBlock } : {}),
-      ...(blueprint && !blueprint.isBuiltin && blueprint.systemPrompt.trim()
-        ? { extraInstructions: blueprint.systemPrompt }
-        : {}),
+      ...(extraParts.length > 0 ? { extraInstructions: extraParts.join('\n\n') } : {}),
     });
   };
 
@@ -941,6 +963,7 @@ export function createDurableManagedAgentBackend(
       snapOpts?.includeRecentMessages !== false ? store.listRecentMessages(sessionId, 6) : [];
     const isRunning = fxDriver.isSessionRunning(sessionId);
     const activeTurn = await fxDriver.getActiveTurnTelemetry(sessionId);
+    const activeDesktops = factoryCtx.getActiveDesktopDigests?.() ?? [];
     return {
       sessionId,
       ...(sess?.title ? { sessionTitle: sess.title } : {}),
@@ -948,6 +971,7 @@ export function createDurableManagedAgentBackend(
       recentMessages,
       activeTurn,
       stageFrame: null,
+      ...(activeDesktops.length > 0 ? { activeDesktops } : {}),
     };
   };
 
