@@ -1,6 +1,7 @@
 import './managed-stage.css';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
+  AlertTriangle,
   Check,
   ExternalLink,
   FileText,
@@ -232,6 +233,27 @@ export function shouldOrbClickToggleVoice(opts: {
   if (opts.nowMs < opts.guardUntilMs) return false;
   if (opts.documentHidden && !opts.liveVoiceActive) return false;
   return true;
+}
+
+/**
+ * Decouples resting-orb default click preference (`orbDefaultInteraction === 'text'`)
+ * from explicit Live Voice controls (panel mic button and voice alert retry).
+ */
+export function resolveOrbPrimaryAction(opts: {
+  effectiveLiveVoiceActive: boolean;
+  isBootstrapActive: boolean;
+  configured: boolean;
+  orbDefaultInteraction: 'voice' | 'text';
+}): 'capsule' | 'toggle-voice' {
+  if (
+    !opts.effectiveLiveVoiceActive &&
+    !opts.isBootstrapActive &&
+    opts.configured &&
+    opts.orbDefaultInteraction === 'text'
+  ) {
+    return 'capsule';
+  }
+  return 'toggle-voice';
 }
 
 /**
@@ -1548,10 +1570,6 @@ export function SpiritOrbDock({
       onOpenAgentSettings();
       return;
     }
-    if (!effectiveLiveVoiceActive && orbDefaultInteraction === 'text') {
-      setStage('capsule');
-      return;
-    }
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;
@@ -1567,6 +1585,26 @@ export function SpiritOrbDock({
     locale,
     onOpenAgentSettings,
     onToggleLiveVoice,
+  ]);
+
+  const handleOrbPrimaryAction = useCallback(() => {
+    if (
+      resolveOrbPrimaryAction({
+        effectiveLiveVoiceActive,
+        isBootstrapActive,
+        configured,
+        orbDefaultInteraction,
+      }) === 'capsule'
+    ) {
+      setStage('capsule');
+      return;
+    }
+    handleToggleVoice();
+  }, [
+    configured,
+    effectiveLiveVoiceActive,
+    handleToggleVoice,
+    isBootstrapActive,
     orbDefaultInteraction,
     setStage,
   ]);
@@ -2589,7 +2627,17 @@ export function SpiritOrbDock({
     ev.currentTarget.setPointerCapture(ev.pointerId);
     // Pre-acquire macOS CoreAudio mic stream on pointerdown (~150-250ms before click release)
     // so opening syllables spoken right after clicking are never clipped; cancelled immediately on drag.
-    if (!effectiveLiveVoiceActive && configured && !onToggleLiveVoice) {
+    if (
+      !effectiveLiveVoiceActive &&
+      configured &&
+      !onToggleLiveVoice &&
+      resolveOrbPrimaryAction({
+        effectiveLiveVoiceActive,
+        isBootstrapActive,
+        configured,
+        orbDefaultInteraction,
+      }) === 'toggle-voice'
+    ) {
       liveVoice.prewarmMic();
     }
     dragStateRef.current = {
@@ -2627,7 +2675,7 @@ export function SpiritOrbDock({
       handledOrbClickByPointerRef.current = true;
       setDragOffset(null);
       if (Date.now() >= orbVoiceGuardUntilRef.current) {
-        handleToggleVoice();
+        handleOrbPrimaryAction();
       }
       return;
     }
@@ -2680,7 +2728,80 @@ export function SpiritOrbDock({
     ) {
       return;
     }
-    handleToggleVoice();
+    handleOrbPrimaryAction();
+  };
+
+  const renderVoiceErrorAlert = (variant: 'floating' | 'panel') => {
+    if (effectiveLiveVoiceActive || !visibleVoiceError || dragOffset) {
+      return null;
+    }
+
+    if (variant === 'panel') {
+      return (
+        <div className="hi0-spirit-panel__voice-alert" role="alert">
+          <div className="hi0-spirit-panel__voice-alert-copy">
+            <AlertTriangle
+              size={14}
+              className="hi0-spirit-panel__voice-alert-icon"
+              aria-hidden="true"
+            />
+            <span className="hi0-spirit-panel__voice-alert-text">{visibleVoiceError}</span>
+          </div>
+          <div className="hi0-spirit-panel__voice-alert-actions">{renderVoiceErrorActions()}</div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        className="hi0-spirit-dock__voice-alert"
+        data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
+        data-halign={safePoint.horizontalAlign}
+        role="alert"
+      >
+        <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
+        {renderVoiceErrorActions()}
+      </div>
+    );
+
+    function renderVoiceErrorActions() {
+      return liveVoice.errorCode === 'gemini_api_key_required' ? (
+        <ChromeButton
+          type="button"
+          className="hi0-spirit-live-caption__cta"
+          onClick={onOpenAgentSettings}
+        >
+          {t('managed.voice.configureKey')}
+        </ChromeButton>
+      ) : (
+        <>
+          <ChromeButton
+            type="button"
+            className="hi0-spirit-live-caption__cta"
+            onClick={handleToggleVoice}
+          >
+            {t('managed.voice.retry')}
+          </ChromeButton>
+          {isBootstrapActive && onCompleteVoiceBootstrap ? (
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={onCompleteVoiceBootstrap}
+            >
+              {t('onboarding.voice.continueToDesktop')}
+            </ChromeButton>
+          ) : null}
+          <ChromeButton
+            type="button"
+            className="hi0-spirit-live-caption__mute"
+            aria-label={t('common.close')}
+            onClick={() => setDismissedVoiceError(visibleVoiceError)}
+          >
+            <X size={12} aria-hidden="true" />
+          </ChromeButton>
+        </>
+      );
+    }
   };
 
   const showOverheadSidecarCard =
@@ -3227,52 +3348,7 @@ export function SpiritOrbDock({
         ) : null}
 
         {/* Hardware mic/key error toast ONLY when voice connection failed (zero clutter during normal voice/idle) */}
-        {stage === 'orb' && !effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
-          <div
-            className="hi0-spirit-dock__voice-alert"
-            data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
-            data-halign={safePoint.horizontalAlign}
-            role="alert"
-          >
-            <span className="hi0-spirit-dock__voice-alert-text">{visibleVoiceError}</span>
-            {liveVoice.errorCode === 'gemini_api_key_required' ? (
-              <ChromeButton
-                type="button"
-                className="hi0-spirit-live-caption__cta"
-                onClick={onOpenAgentSettings}
-              >
-                {t('managed.voice.configureKey')}
-              </ChromeButton>
-            ) : (
-              <>
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__cta"
-                  onClick={handleToggleVoice}
-                >
-                  {t('managed.voice.retry')}
-                </ChromeButton>
-                {isBootstrapActive && onCompleteVoiceBootstrap ? (
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-live-caption__cta"
-                    onClick={onCompleteVoiceBootstrap}
-                  >
-                    {t('onboarding.voice.continueToDesktop')}
-                  </ChromeButton>
-                ) : null}
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__mute"
-                  aria-label={t('common.close')}
-                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
-                >
-                  <X size={12} aria-hidden="true" />
-                </ChromeButton>
-              </>
-            )}
-          </div>
-        ) : null}
+        {stage === 'orb' || stage === 'capsule' ? renderVoiceErrorAlert('floating') : null}
 
         {/* Weightless Overhead Stack: Ephemeral Single-Turn Reply, Thinking Pill, Sidecar Q&A, Staged Attachments & Sent Bubble */}
         {showOverheadSidecarCard ||
@@ -3953,6 +4029,8 @@ export function SpiritOrbDock({
                     </ChromeButton>
                   </div>
                 </header>
+
+                {renderVoiceErrorAlert('panel')}
 
                 <div ref={bodyScrollRef} className="hi0-spirit-panel__body">
                   {messages.length === 0 && !isRunning && panelSidecarEntries.length === 0 ? (

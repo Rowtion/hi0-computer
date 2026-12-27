@@ -3534,3 +3534,172 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('SpiritOrbDock decouples resting-orb text-default routing from explicit Live Voice controls and renders voice errors in orb, capsule, and panel stages', async () => {
+  const { SpiritOrbDock, resolveOrbPrimaryAction } = await import(
+    '../src/managed-agent/SpiritOrbDock'
+  );
+
+  // 1. Resting-orb primary action routes to text capsule only when configured, idle, not bootstrapping, and text-default
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'capsule',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'voice',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: true,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+    'First-boot voice awakening must not collapse into text capsule',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: true,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+    'Active Live Voice must toggle off rather than redirect to capsule',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: false,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+    'Unconfigured orb must route through handleToggleVoice -> onOpenAgentSettings',
+  );
+
+  // 2. Verify source wiring: handleToggleVoice has no text-default redirect, resting-orb handlers call handleOrbPrimaryAction,
+  // and explicit voice controls (panel mic + Retry Voice) stay on handleToggleVoice.
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const toggleStart = dockSrc.indexOf('const handleToggleVoice = useCallback(');
+  const primaryStart = dockSrc.indexOf('const handleOrbPrimaryAction = useCallback(');
+  assert.ok(toggleStart >= 0 && primaryStart > toggleStart);
+  const toggleBody = dockSrc.slice(toggleStart, primaryStart);
+  assert.doesNotMatch(
+    toggleBody,
+    /orbDefaultInteraction === 'text'/,
+    'handleToggleVoice must not redirect to text capsule in text-default mode',
+  );
+  assert.match(
+    toggleBody,
+    /setDismissedVoiceError\(null\)/,
+    'handleToggleVoice must clear dismissedVoiceError on explicit retry/toggle',
+  );
+  const pointerUpIdx = dockSrc.indexOf('const handleOrbPointerUp =');
+  const orbClickIdx = dockSrc.indexOf('const handleOrbClick =');
+  assert.ok(pointerUpIdx >= 0 && orbClickIdx > pointerUpIdx);
+  assert.match(
+    dockSrc.slice(pointerUpIdx, pointerUpIdx + 650),
+    /handleOrbPrimaryAction\(\)/,
+    'handleOrbPointerUp must call handleOrbPrimaryAction',
+  );
+  assert.match(
+    dockSrc.slice(orbClickIdx, orbClickIdx + 750),
+    /handleOrbPrimaryAction\(\)/,
+    'handleOrbClick must call handleOrbPrimaryAction',
+  );
+
+  // 3. Voice error alert renders with recovery actions across orb, capsule, and panel stages, and hides when voice is active
+  const baseProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: false,
+    liveVoiceError:
+      'Microphone access was denied. Enable microphone permission in system settings and try again.',
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+  };
+
+  for (const stage of ['orb', 'capsule'] as const) {
+    const html = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+      }),
+    );
+    assert.match(
+      html,
+      /class="hi0-spirit-dock__voice-alert"[^>]*role="alert"/,
+      `Expected floating voice alert in ${stage} stage`,
+    );
+    assert.match(html, /Microphone access was denied/);
+    assert.match(html, /Retry Voice/);
+    assert.match(html, /aria-label="Close"/);
+  }
+
+  const panelErrorHtml = renderToStaticMarkup(
+    React.createElement(SpiritOrbDock, {
+      ...baseProps,
+      initialStage: 'panel',
+    }),
+  );
+  assert.match(
+    panelErrorHtml,
+    /class="hi0-spirit-panel__voice-alert" role="alert"/,
+    'Expected inline panel voice alert in panel stage',
+  );
+  assert.doesNotMatch(
+    panelErrorHtml,
+    /class="hi0-spirit-dock__voice-alert"/,
+    'Panel stage should render inline strip rather than floating pill',
+  );
+  assert.match(panelErrorHtml, /Microphone access was denied/);
+  assert.match(panelErrorHtml, /Retry Voice/);
+  assert.match(panelErrorHtml, /aria-label="Close"/);
+  // Inline banner must appear directly after .hi0-spirit-panel__header and before .hi0-spirit-panel__body
+  const headerEndIdx = panelErrorHtml.indexOf('</header>');
+  const alertIdx = panelErrorHtml.indexOf('hi0-spirit-panel__voice-alert');
+  const bodyIdx = panelErrorHtml.indexOf('hi0-spirit-panel__body');
+  assert.ok(
+    headerEndIdx > 0 && alertIdx > headerEndIdx && bodyIdx > alertIdx,
+    'Inline voice alert must sit between panel header and scrollable body',
+  );
+
+  // When Live Voice becomes active, the voice error banner hides immediately in all stages
+  for (const stage of ['orb', 'capsule', 'panel'] as const) {
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+        liveVoiceActive: true,
+      }),
+    );
+    assert.doesNotMatch(
+      activeHtml,
+      /hi0-spirit-(?:dock|panel)__voice-alert/,
+      `Voice error alert must hide when liveVoiceActive is true in ${stage} stage`,
+    );
+  }
+});
+

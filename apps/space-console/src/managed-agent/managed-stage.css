@@ -1524,6 +1524,50 @@
   color: var(--hi0-ink-strong);
 }
 
+.hi0-spirit-panel__voice-alert {
+  flex-shrink: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px 9px 14px;
+  background: color-mix(in srgb, var(--hi0-danger) 10%, var(--hi0-card));
+  border-bottom: 1px solid color-mix(in srgb, var(--hi0-danger) 30%, var(--hi0-border-strong));
+  color: var(--hi0-danger);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.hi0-spirit-panel__voice-alert-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hi0-spirit-panel__voice-alert-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-panel__voice-alert-text {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.hi0-spirit-panel__voice-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .hi0-spirit-panel__body {
   flex: 1;
   min-height: 0;
