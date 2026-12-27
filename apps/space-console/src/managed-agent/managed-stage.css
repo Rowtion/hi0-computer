@@ -748,6 +748,34 @@
 .hi0-spirit-shell {
   pointer-events: auto;
   position: relative;
+  display: grid;
+  place-items: end center;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.hi0-spirit-dock[data-halign='left'] .hi0-spirit-shell {
+  justify-items: start;
+}
+
+.hi0-spirit-dock[data-halign='right'] .hi0-spirit-shell {
+  justify-items: end;
+}
+
+.hi0-spirit-dock[data-vzone='top'] .hi0-spirit-shell {
+  align-items: start;
+}
+
+.hi0-spirit-shell > .hi0-spirit-orb-cluster,
+.hi0-spirit-shell > .hi0-spirit-capsule {
+  grid-area: 1 / 1;
+}
+
+.hi0-spirit-shell--orb > .hi0-spirit-capsule,
+.hi0-spirit-shell--capsule > .hi0-spirit-orb-cluster {
+  pointer-events: none;
 }
 
 /* ── Single-Orb First-Boot Abyss Veil & In-Place 4-Act Transform (Zero Duplicate Orb, Zero Blur) ── */
@@ -1045,8 +1073,8 @@
 }
 
 .hi0-spirit-shell--orb {
-  width: 62px;
-  height: 62px;
+  min-width: 62px;
+  min-height: 62px;
   background: transparent;
   border: 0;
   box-shadow: none;
@@ -1332,45 +1360,16 @@
 /* Unified Single-Layer Antigravity-Style Floating Composer Card (Zero Box-in-Box, Zero Zombie Panel) */
 .hi0-spirit-shell--capsule {
   color-scheme: dark;
-  width: min(520px, calc(100vw - 32px));
+  min-width: min(520px, calc(100vw - 32px));
   min-height: 48px;
   background: transparent;
   border: 0;
   box-shadow: none;
   overflow: visible;
-  display: flex;
-  align-items: stretch;
-}
-
-/* Keep exiting capsule at full width while outer shell transitions to 62px orb so text never slices vertically */
-.hi0-spirit-shell--orb > .hi0-spirit-capsule {
-  position: absolute;
-  left: 50%;
-  bottom: 0;
-  transform: translateX(-50%);
-  width: min(520px, calc(100vw - 32px));
-  pointer-events: none;
-}
-
-.hi0-spirit-dock[data-halign='left'] .hi0-spirit-shell--orb > .hi0-spirit-capsule {
-  left: 0;
-  right: auto;
-  transform: none;
-}
-
-.hi0-spirit-dock[data-halign='right'] .hi0-spirit-shell--orb > .hi0-spirit-capsule {
-  left: auto;
-  right: 0;
-  transform: none;
-}
-
-.hi0-spirit-dock[data-vzone='top'] .hi0-spirit-shell--orb > .hi0-spirit-capsule {
-  top: 0;
-  bottom: auto;
 }
 
 .hi0-spirit-capsule {
-  width: 100%;
+  width: min(520px, calc(100vw - 32px));
   min-height: 46px;
   padding: var(--space-3) var(--space-3) var(--space-2);
   border-radius: var(--md-sys-shape-corner-xl);

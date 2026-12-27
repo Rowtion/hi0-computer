@@ -3169,21 +3169,24 @@ export function SpiritOrbDock({
     !pendingFiles.some((f) => f.uploading) &&
     (draft.trim().length > 0 || readyAttachmentCount > 0);
 
+  const shellTransformOrigin = `${safePoint.horizontalAlign} ${safePoint.verticalZone === 'top' ? 'top' : 'bottom'}`;
+
   const renderNativeCapsuleForm = () => (
     <m.form
       key="spirit-capsule"
       className="hi0-spirit-capsule hi0-spirit-capsule--m3 arc-ui"
       data-hi0-scope="dark-obsidian"
       data-hi0-theme="dark"
+      style={{ transformOrigin: shellTransformOrigin }}
       onSubmit={handleSubmit}
-      initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 4 }}
+      initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.94, y: 6 }}
       animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
       exit={
         reducedMotion
           ? { opacity: 0, transition: { duration: 0.08 } }
-          : { opacity: 0, scale: 0.96, y: 4, transition: { duration: 0.09, ease: [0.4, 0, 1, 1] } }
+          : { opacity: 0, scale: 0.94, y: 6, transition: { duration: 0.12, ease: [0.4, 0, 1, 1] } }
       }
-      transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
     >
       <div className="hi0-spirit-capsule__well">
         {configured ? (
@@ -3952,7 +3955,7 @@ export function SpiritOrbDock({
               : undefined
           }
         >
-          <AnimatePresence mode="wait" initial={false}>
+          <AnimatePresence initial={false}>
             {stage === 'orb' ? (
               <m.div
                 ref={orbClusterRef}
@@ -3963,17 +3966,20 @@ export function SpiritOrbDock({
                 data-voice-status={effectiveLiveVoiceActive ? effectiveLiveVoiceStatus : undefined}
                 style={
                   effectiveLiveVoiceActive
-                    ? ({ '--hi0-voice-level': initialClusterVoiceLevel.toFixed(3) } as React.CSSProperties)
-                    : undefined
+                    ? ({
+                        '--hi0-voice-level': initialClusterVoiceLevel.toFixed(3),
+                        transformOrigin: shellTransformOrigin,
+                      } as React.CSSProperties)
+                    : { transformOrigin: shellTransformOrigin }
                 }
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92 }}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
                 animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
                 exit={
                   reducedMotion
                     ? { opacity: 0, transition: { duration: 0.08 } }
-                    : { opacity: 0, scale: 0.92, transition: { duration: 0.09, ease: [0.4, 0, 1, 1] } }
+                    : { opacity: 0, scale: 0.88, transition: { duration: 0.12, ease: [0.4, 0, 1, 1] } }
                 }
-                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >
