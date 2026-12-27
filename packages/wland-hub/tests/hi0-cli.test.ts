@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   installHi0Skill,
+  makeDefaultCliExecFn,
   parseCliArgs,
   resolveBundledSkillSourceDir,
   runCli,
@@ -639,4 +640,194 @@ test('GET /api/system/support-bundle requires auth, redacts secrets from logs, a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('runDoctor skips wsl.exe when WSL precheck reports absent runtime, and uses modern or legacy binary when present', async () => {
+  const home = makeTempHome();
+  try {
+    const failingFetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+
+    // 1. Absent WSL 2 -> vm_wsl2_unavailable with ZERO wsl.exe calls
+    const absentCalls: Array<{ file: string; args: string[] }> = [];
+    const absentReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: false,
+      }),
+      execFn: async (file, args) => {
+        absentCalls.push({ file, args });
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    });
+    const absentVm = absentReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(absentVm);
+    assert.equal(absentVm.status, 'fail');
+    assert.equal(absentVm.code, 'vm_wsl2_unavailable');
+    assert.equal(absentCalls.length, 0, 'wsl.exe must not be invoked when precheck reports absent WSL 2');
+
+    // 2. Modern WSL 2 detected with explicit %ProgramFiles%\WSL\wsl.exe path -> invokes resolved binary
+    const modernWslPath = 'C:\\Program Files\\WSL\\wsl.exe';
+    const modernCalls: Array<{ file: string; args: string[] }> = [];
+    const modernReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+        modernWslExePath: modernWslPath,
+      }),
+      execFn: async (file, args) => {
+        modernCalls.push({ file, args });
+        if (args[0] === '--status') {
+          return { ok: true, stdout: 'Default Version: 2', stderr: '' };
+        }
+        return { ok: true, stdout: 'Hi0Computer\n', stderr: '' };
+      },
+    });
+    const modernVm = modernReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(modernVm);
+    assert.equal(modernVm.status, 'pass');
+    assert.equal(modernVm.code, 'vm_wsl2_ready');
+    assert.deepEqual(
+      modernCalls.map((c) => c.file),
+      [modernWslPath, modernWslPath],
+    );
+
+    // 3. Legacy Windows 10 kernel -> invokes bare wsl.exe
+    const legacyCalls: Array<{ file: string; args: string[] }> = [];
+    const legacyReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execFn: async (file, args) => {
+        legacyCalls.push({ file, args });
+        if (args[0] === '--status') {
+          return { ok: true, stdout: 'Default Version: 2', stderr: '' };
+        }
+        return { ok: true, stdout: 'Ubuntu\n', stderr: '' };
+      },
+    });
+    const legacyVm = legacyReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(legacyVm);
+    assert.equal(legacyVm.status, 'warn');
+    assert.equal(legacyVm.code, 'vm_wsl2_distro_missing');
+    assert.deepEqual(
+      legacyCalls.map((c) => c.file),
+      ['wsl.exe', 'wsl.exe'],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor and makeDefaultCliExecFn decode UTF-16LE WSL errors (with and without BOM) without NUL bytes', async () => {
+  const home = makeTempHome();
+  try {
+    const failingFetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+
+    const seenOpts: Array<{
+      file: string;
+      encoding: unknown;
+      wslUtf8: unknown;
+      windowsHide: unknown;
+    }> = [];
+
+    // 1. UTF-16LE with BOM on stderr (localized Chinese + error code)
+    const bomErrExec = makeDefaultCliExecFn('win32', {}, async (file, _args, options) => {
+      seenOpts.push({
+        file,
+        encoding: options?.encoding,
+        wslUtf8: options?.env?.WSL_UTF8,
+        windowsHide: options?.windowsHide,
+      });
+      const err = Object.assign(new Error('raw utf8 garbled'), {
+        code: 1,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('请启用虚拟机平台功能 (0x80370102)\r\n', 'utf16le'),
+        ]),
+      });
+      throw err;
+    });
+
+    const bomReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+        modernWslExePath: 'C:\\Program Files\\WSL\\wsl.exe',
+      }),
+      execFn: bomErrExec,
+    });
+    const bomVm = bomReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(bomVm);
+    assert.equal(bomVm.status, 'fail');
+    assert.equal(bomVm.code, 'vm_wsl2_unavailable');
+    assert.equal(bomVm.detail, '请启用虚拟机平台功能 (0x80370102)');
+    assert.equal(bomVm.detail.includes('\u0000'), false);
+    assert.equal(seenOpts[0]?.file, 'C:\\Program Files\\WSL\\wsl.exe');
+    assert.equal(seenOpts[0]?.encoding, 'buffer');
+    assert.equal(seenOpts[0]?.wslUtf8, '1');
+    assert.equal(seenOpts[0]?.windowsHide, true);
+
+    // 2. BOM-less UTF-16LE on stdout (some wsl.exe errors print to stdout)
+    const bomlessErrExec = makeDefaultCliExecFn('win32', {}, async () => {
+      const err = Object.assign(new Error('raw utf8 garbled'), {
+        code: 1,
+        stdout: Buffer.from('WSL 2 requires an update to its kernel component.\r\n', 'utf16le'),
+        stderr: Buffer.alloc(0),
+      });
+      throw err;
+    });
+
+    const bomlessReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execFn: bomlessErrExec,
+    });
+    const bomlessVm = bomlessReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(bomlessVm);
+    assert.equal(bomlessVm.status, 'fail');
+    assert.equal(bomlessVm.code, 'vm_wsl2_unavailable');
+    assert.equal(bomlessVm.detail, 'WSL 2 requires an update to its kernel component.');
+    assert.equal(bomlessVm.detail.includes('\u0000'), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 
