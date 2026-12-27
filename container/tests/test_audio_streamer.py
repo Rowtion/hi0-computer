@@ -932,6 +932,339 @@ class AudioStreamerTests(unittest.TestCase):
                 audio_streamer._parse_args(bad_argv)
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_immediate_eof_applies_bounded_exponential_backoff_and_resets_after_valid_frame(
+        self,
+    ) -> None:
+        attempt_times: list[float] = []
+        attempt_reached = {i: threading.Event() for i in range(1, 6)}
+        stop_after_five = threading.Event()
+
+        class _ScriptedEofCapture:
+            def __init__(self, attempt: int) -> None:
+                self._attempt = attempt
+                self._yielded_frame = False
+                self._stop = threading.Event()
+
+            def interrupt(self) -> None:
+                self._stop.set()
+
+            def read(self, size: int) -> bytes:
+                if self._stop.is_set():
+                    return b""
+                # Attempts 1-3: immediate EOF (no valid frames)
+                if self._attempt <= 3:
+                    return b""
+                # Attempt 4: yield one valid PCM frame, then EOF (should reset backoff)
+                if self._attempt == 4:
+                    if not self._yielded_frame:
+                        self._yielded_frame = True
+                        return b"\x01\x02" * (size // 2)
+                    return b""
+                # Attempt 5+: wait until interrupted/stopped
+                stop_after_five.wait(timeout=2.0)
+                return b""
+
+            def close(self) -> None:
+                self._stop.set()
+
+        def _make_capture() -> _ScriptedEofCapture:
+            attempt_times.append(time.monotonic())
+            idx = len(attempt_times)
+            if idx in attempt_reached:
+                attempt_reached[idx].set()
+            return _ScriptedEofCapture(idx)
+
+        streamer = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_FakeEncoder,
+            capture_factory=_make_capture,
+            sink_setup_max_wait_sec=0.0,
+            capture_retry_backoff_initial_sec=0.05,
+            capture_retry_backoff_max_sec=0.12,
+        )
+        accept_thread = streamer.start_background()
+        try:
+            sock, ws_buf = _ws_connect(streamer.bound_port)
+            try:
+                sock.settimeout(3.0)
+                opcode, _ = _ws_read_frame(sock, ws_buf)
+                self.assertEqual(opcode, 0x01)
+
+                self.assertTrue(attempt_reached[5].wait(timeout=3.0))
+                gap_1_2 = attempt_times[1] - attempt_times[0]
+                gap_2_3 = attempt_times[2] - attempt_times[1]
+                gap_3_4 = attempt_times[3] - attempt_times[2]
+                gap_4_5 = attempt_times[4] - attempt_times[3]
+
+                # Backoff sequence: 0.05s -> 0.10s -> 0.12s (capped) -> valid frame resets to 0.05s
+                self.assertGreaterEqual(gap_1_2, 0.04)
+                self.assertGreaterEqual(gap_2_3, 0.08)
+                self.assertGreaterEqual(gap_3_4, 0.10)
+                self.assertLess(gap_3_4, 0.25)
+                self.assertGreaterEqual(gap_4_5, 0.04)
+                self.assertLess(gap_4_5, 0.10)
+            finally:
+                stop_after_five.set()
+                sock.close()
+        finally:
+            stop_after_five.set()
+            streamer.request_shutdown()
+            accept_thread.join(timeout=2.0)
+
+        # Client disconnecting during retry backoff must exit backoff cleanly without respawning
+        disconnect_attempts = 0
+        first_eof_seen = threading.Event()
+
+        class _ImmediateEofCapture:
+            def read(self, _size: int) -> bytes:
+                first_eof_seen.set()
+                return b""
+
+            def close(self) -> None:
+                return None
+
+        def _make_eof_capture() -> _ImmediateEofCapture:
+            nonlocal disconnect_attempts
+            disconnect_attempts += 1
+            return _ImmediateEofCapture()
+
+        streamer2 = audio_streamer.DesktopAudioStreamer(
+            host="127.0.0.1",
+            port=0,
+            encoder_factory=_FakeEncoder,
+            capture_factory=_make_eof_capture,
+            sink_setup_max_wait_sec=0.0,
+            capture_retry_backoff_initial_sec=0.5,
+            capture_retry_backoff_max_sec=1.0,
+        )
+        accept_thread2 = streamer2.start_background()
+        try:
+            sock2, ws_buf2 = _ws_connect(streamer2.bound_port)
+            sock2.settimeout(3.0)
+            op2, _ = _ws_read_frame(sock2, ws_buf2)
+            self.assertEqual(op2, 0x01)
+            self.assertTrue(first_eof_seen.wait(timeout=2.0))
+            sock2.close()
+            time.sleep(0.2)
+            self.assertEqual(disconnect_attempts, 1)
+            self.assertFalse(streamer2.is_capturing)
+        finally:
+            streamer2.request_shutdown()
+            accept_thread2.join(timeout=2.0)
+
+    def test_default_sink_ensured_resets_after_unexpected_eof(self) -> None:
+        sink_calls = 0
+        second_capture_started = threading.Event()
+        stop_second = threading.Event()
+        capture_attempts = 0
+
+        def _ensure_sink(_sink_name: str) -> bool:
+            nonlocal sink_calls
+            sink_calls += 1
+            return True
+
+        class _EofThenHoldCapture:
+            def __init__(self, attempt: int) -> None:
+                self._attempt = attempt
+                self._stop = threading.Event()
+
+            def interrupt(self) -> None:
+                self._stop.set()
+
+            def read(self, _size: int) -> bytes:
+                if self._attempt == 1:
+                    return b""
+                second_capture_started.set()
+                stop_second.wait(timeout=2.0)
+                return b""
+
+            def close(self) -> None:
+                self._stop.set()
+
+        def _make_capture() -> _EofThenHoldCapture:
+            nonlocal capture_attempts
+            capture_attempts += 1
+            return _EofThenHoldCapture(capture_attempts)
+
+        with mock.patch.object(
+            audio_streamer, "ensure_default_virtual_sink", side_effect=_ensure_sink
+        ):
+            streamer = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                encoder_factory=_FakeEncoder,
+                capture_factory=_make_capture,
+                sink_setup_max_wait_sec=1.0,
+                sink_setup_retry_sec=0.02,
+                capture_retry_backoff_initial_sec=0.02,
+                capture_retry_backoff_max_sec=0.05,
+            )
+            accept_thread = streamer.start_background()
+            try:
+                assert streamer._sink_init_thread is not None
+                streamer._sink_init_thread.join(timeout=1.0)
+                self.assertTrue(streamer._default_sink_ensured.is_set())
+                self.assertEqual(sink_calls, 1)
+
+                sock, ws_buf = _ws_connect(streamer.bound_port)
+                try:
+                    sock.settimeout(3.0)
+                    op, _ = _ws_read_frame(sock, ws_buf)
+                    self.assertEqual(op, 0x01)
+                    self.assertTrue(second_capture_started.wait(timeout=2.0))
+                    # Unexpected EOF on capture #1 cleared _default_sink_ensured and re-ran setup before capture #2
+                    self.assertGreaterEqual(sink_calls, 2)
+                    self.assertTrue(streamer._default_sink_ensured.is_set())
+                finally:
+                    stop_second.set()
+                    sock.close()
+            finally:
+                stop_second.set()
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+
+    def test_signal_shutdown_does_not_deadlock_while_holding_active_capture_lock(
+        self,
+    ) -> None:
+        import signal as sig_mod
+
+        created: list[audio_streamer.DesktopAudioStreamer] = []
+        signal_delivered = threading.Event()
+        test_case = self
+
+        class _HookedStreamer(audio_streamer.DesktopAudioStreamer):
+            def __init__(self, **kwargs: object) -> None:
+                super().__init__(
+                    host=str(kwargs.get("host", "127.0.0.1")),
+                    port=0,
+                    sink_name=str(kwargs.get("sink_name", "test_sink")),
+                    encoder_factory=_FakeEncoder,
+                    sink_setup_max_wait_sec=0.0,
+                )
+                created.append(self)
+
+            def run(self) -> int:
+                orig_wait = self._stop_event.wait
+                triggered = False
+
+                def _wait_and_signal(timeout: float | None = None) -> bool:
+                    nonlocal triggered
+                    if not triggered:
+                        triggered = True
+                        # Hold non-reentrant _active_capture_lock on the main thread when SIGTERM arrives
+                        with self._active_capture_lock:
+                            os.kill(os.getpid(), sig_mod.SIGTERM)
+                            test_case.assertTrue(self._stop_event.is_set())
+                            signal_delivered.set()
+                        return True
+                    return orig_wait(timeout)
+
+                with mock.patch.object(
+                    self._stop_event, "wait", side_effect=_wait_and_signal
+                ):
+                    return super().run()
+
+        prev_handlers = {
+            s: sig_mod.getsignal(s)
+            for s in (sig_mod.SIGTERM, sig_mod.SIGINT, sig_mod.SIGHUP)
+        }
+        try:
+            with (
+                mock.patch.object(
+                    audio_streamer, "DesktopAudioStreamer", _HookedStreamer
+                ),
+                mock.patch.object(
+                    audio_streamer, "ensure_default_virtual_sink", return_value=False
+                ),
+            ):
+                rc = audio_streamer.main(["--host", "127.0.0.1", "--port", "0"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(signal_delivered.is_set())
+            self.assertEqual(len(created), 1)
+            self.assertTrue(created[0]._stop_event.is_set())
+            assert created[0]._capture_thread is not None
+            self.assertFalse(created[0]._capture_thread.is_alive())
+        finally:
+            for s, h in prev_handlers.items():
+                sig_mod.signal(s, h)
+
+    def test_pipewire_capture_interrupt_and_safe_descriptor_teardown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_pw_cat = os.path.join(tmpdir, "fake-pw-cat-ignore-term")
+            with open(fake_pw_cat, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import signal, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "time.sleep(10)\n"
+                )
+            os.chmod(fake_pw_cat, 0o755)
+
+            stream = audio_streamer.PipeWireCaptureStream(
+                pw_cat_bin=fake_pw_cat,
+                read_timeout=2.0,
+            )
+            read_result: list[bytes] = []
+            read_errors: list[BaseException] = []
+            read_started = threading.Event()
+            stdout_closed_after_interrupt: list[bool] = []
+
+            def _reader() -> None:
+                read_started.set()
+                try:
+                    read_result.append(stream.read(3840))
+                except BaseException as exc:  # noqa: BLE001
+                    read_errors.append(exc)
+                finally:
+                    stream.close()
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+            self.assertTrue(read_started.wait(timeout=1.0))
+            time.sleep(0.08)
+
+            t0 = time.monotonic()
+            stream.interrupt()
+            assert stream._proc.stdout is not None
+            stdout_closed_after_interrupt.append(stream._proc.stdout.closed)
+            reader_thread.join(timeout=3.0)
+            elapsed = time.monotonic() - t0
+
+            self.assertFalse(reader_thread.is_alive())
+            self.assertEqual(read_errors, [])
+            self.assertEqual(read_result, [b""])
+            # interrupt() must not close proc.stdout from the external thread
+            self.assertEqual(stdout_closed_after_interrupt, [False])
+            # Reader thread's finally block escalated to SIGKILL and closed proc.stdout
+            self.assertIsNotNone(stream._proc.poll())
+            self.assertTrue(stream._proc.stdout.closed)
+            # Interrupted promptly (did not wait for 2.0s read_timeout + 10s sleep)
+            self.assertLess(elapsed, 2.0)
+
+        # Verify request_shutdown() leaves _server_sock ownership to _accept_loop
+        with mock.patch.object(
+            audio_streamer, "ensure_default_virtual_sink", return_value=False
+        ):
+            streamer = audio_streamer.DesktopAudioStreamer(
+                host="127.0.0.1",
+                port=0,
+                sink_setup_max_wait_sec=0.0,
+            )
+            accept_thread = streamer.start_background()
+            srv_sock = streamer._server_sock
+            assert srv_sock is not None
+            try:
+                # request_shutdown() must not synchronously close srv_sock while _accept_loop selects on it
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+                self.assertFalse(accept_thread.is_alive())
+                self.assertEqual(srv_sock.fileno(), -1)
+                self.assertIsNone(streamer._server_sock)
+            finally:
+                streamer.request_shutdown()
+                accept_thread.join(timeout=2.0)
+
     def test_no_heavy_eager_imports(self) -> None:
         code = (
             "import json, sys\n"
