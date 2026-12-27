@@ -514,6 +514,20 @@ function resolveInstalledSkillDirs(homeDir: string): string[] {
   });
 }
 
+function isManagedHi0Image(imageRef: string): boolean {
+  const trimmed = imageRef.trim();
+  if (!trimmed) return false;
+  const lastSlash = trimmed.lastIndexOf('/');
+  const leaf = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+  return /^(?:hi0-runtime|hi0-snapshot|hi0-rollback)(?:[:@]|$)/i.test(leaf);
+}
+
+function hasExplicitImageTagOrDigest(name: string): boolean {
+  const lastSlash = name.lastIndexOf('/');
+  const leaf = lastSlash >= 0 ? name.slice(lastSlash + 1) : name;
+  return leaf.includes(':') || leaf.includes('@');
+}
+
 function parseAppleContainerIds(listStdout: string, vmName: string): string[] {
   const ids = new Set<string>();
   const targetLower = vmName.toLowerCase();
@@ -526,7 +540,7 @@ function parseAppleContainerIds(listStdout: string, vmName: string): string[] {
     if (
       id.toLowerCase() === targetLower ||
       id.toLowerCase() === 'hi0-computer' ||
-      /hi0-runtime/i.test(image)
+      isManagedHi0Image(image)
     ) {
       ids.add(id);
     }
@@ -538,12 +552,17 @@ function parseAppleContainerImages(imageLsStdout: string): string[] {
   const refs = new Set<string>();
   for (const line of imageLsStdout.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed || /^NAME\s+/i.test(trimmed)) continue;
+    if (!trimmed || /^NAME(?:\s+|$)/i.test(trimmed)) continue;
     const cols = trimmed.split(/\s+/);
     const name = cols[0] ?? '';
     const tag = cols[1] ?? '';
-    if (!/hi0-runtime/i.test(name)) continue;
-    refs.add(tag && tag !== '<none>' ? `${name}:${tag}` : name);
+    const ref = hasExplicitImageTagOrDigest(name)
+      ? name.replace(/:<none>$/i, '')
+      : tag && tag !== '<none>'
+        ? `${name}:${tag}`
+        : name;
+    if (!isManagedHi0Image(ref)) continue;
+    refs.add(ref);
   }
   return Array.from(refs);
 }
@@ -824,7 +843,7 @@ export async function executeUninstall(
       }
 
       if (plan.images.length === 0) {
-        steps.push({ id: 'runtime-images', status: 'skipped', detail: 'No hi0-runtime images found' });
+        steps.push({ id: 'runtime-images', status: 'skipped', detail: 'No Hi0 images found' });
       } else if (dryRun) {
         steps.push({
           id: 'runtime-images',
