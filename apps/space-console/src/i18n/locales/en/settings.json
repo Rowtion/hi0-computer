@@ -673,7 +673,7 @@
   "settings.shellStyle.layoutMerged": "Merged",
   "settings.shellStyle.markersLabel": "Markers",
   "settings.shellStyle.markersNumeral": "1 2 3",
-  "settings.shellStyle.markersKanji": "一 二 三",
+  "settings.shellStyle.markersKanji": "Kanji",
   "settings.shellStyle.markersStroke": "Stroke",
   "settings.shellStyle.resetButton": "Reset Default"
 }

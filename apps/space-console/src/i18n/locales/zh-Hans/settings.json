@@ -660,9 +660,9 @@
   "settings.about.rowDescUnified": "软件更新、环境诊断、开源许可与文档反馈",
   "settings.shellStyle.sectionTitle": "侧边栏样式",
   "settings.shellStyle.subtitle": "独立于浅色/深色壁纸，也可直接让 Hi0 帮你改样式",
-  "settings.shellStyle.formLight": "V3 · Light",
+  "settings.shellStyle.formLight": "光刻暗板 · V3",
   "settings.shellStyle.formLightDesc": "暗色光刻与微光切边",
-  "settings.shellStyle.formPaper": "V3 · Paper",
+  "settings.shellStyle.formPaper": "和纸书签 · V3",
   "settings.shellStyle.formPaperDesc": "和纸书签与丝线串联",
   "settings.shellStyle.edgeLabel": "停靠位置",
   "settings.shellStyle.edgeLeft": "左侧",
@@ -672,8 +672,8 @@
   "settings.shellStyle.layoutFloating": "悬浮胶囊",
   "settings.shellStyle.layoutMerged": "整条合并",
   "settings.shellStyle.markersLabel": "桌面序号",
-  "settings.shellStyle.markersNumeral": "1 2 3",
-  "settings.shellStyle.markersKanji": "一 二 三",
+  "settings.shellStyle.markersNumeral": "数字 1 2 3",
+  "settings.shellStyle.markersKanji": "汉字 一 二 三",
   "settings.shellStyle.markersStroke": "光刻竖线",
   "settings.shellStyle.resetButton": "恢复默认"
 }

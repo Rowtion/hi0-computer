@@ -895,8 +895,15 @@ export function createManagedLiveWebSocketController(
     // rows or loses memory, while heavy delegated missions spawn clean `sessionKind: 'task'` desktops.
     let ephemeralLiveSessionId: string | null = null;
     const resolveMainVoiceSessionId = (): string => {
-      const mainSess = deps.host.getOrCreateMainSession();
-      return mainSess.id;
+      if (typeof deps.host.getOrCreateMainSession === 'function') {
+        const mainSess = deps.host.getOrCreateMainSession();
+        return mainSess.id;
+      }
+      if (!ephemeralLiveSessionId) {
+        const created = deps.host.createSession({ title: 'Hi0', sessionKind: 'main' });
+        ephemeralLiveSessionId = created.id;
+      }
+      return ephemeralLiveSessionId;
     };
 
     const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';

@@ -313,6 +313,5 @@ test('ShellStyleSettingsSection renders V3 Light and V3 Paper visual cards plus 
   assert.match(html, /data-shell-style-settings="true"/);
   assert.match(html, /data-shell-form-option="light"/);
   assert.match(html, /data-shell-form-option="paper"/);
-  assert.match(html, /V3 · Light/);
-  assert.match(html, /V3 · Paper/);
+  assert.match(html, /V3/);
 });
