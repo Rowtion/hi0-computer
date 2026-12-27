@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -146,6 +147,23 @@ async function waitFor<T>(fn: () => Promise<T>, predicate: (v: T) => boolean, ti
     await new Promise((r) => setTimeout(r, 25));
   }
   return fn();
+}
+
+async function allocateFreePort(): Promise<number> {
+  return await new Promise<number>((res, rej) => {
+    const srv = createNetServer();
+    srv.unref();
+    srv.on('error', rej);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr !== 'object') {
+        srv.close(() => rej(new Error('Failed to allocate ephemeral port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? rej(err) : res(port)));
+    });
+  });
 }
 
 test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding offsets', () => {
@@ -380,12 +398,13 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
 `;
 
   const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-scroll-pad-test-'));
+  const vitePort = await allocateFreePort();
   const vite = await createViteServer({
     root: consoleRoot,
     cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-scroll-pad'),
     logLevel: 'silent',
     server: {
-      port: 42000 + Math.floor(Math.random() * 5000),
+      port: vitePort,
       strictPort: false,
       host: '127.0.0.1',
     },
@@ -426,7 +445,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    const cdpPort = 40200 + Math.floor(Math.random() * 1000);
+    const cdpPort = await allocateFreePort();
     chrome = spawn(
       chromeBin,
       [
@@ -713,20 +732,41 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
 
     // Negative control for ActivityTimeline MacScrollArea: clearing scroll-padding-block-end must cause sticky footer overlap
     await cdp.eval(`document.getElementById('switch-timeline').click()`);
-    await waitFor(
-      () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-hier__phase-btn'))`),
+    const negTimelineReady = await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `Boolean(document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]') && document.querySelector('.hi0-hier__phase-btn'))`,
+        ),
       Boolean,
     );
+    assert.equal(negTimelineReady, true, 'ActivityTimeline inside MacScrollArea should remount for negative control');
     await cdp.eval(`document.querySelector('.hi0-hier__phase-btn')?.click()`);
-    await waitFor(
-      () => cdp!.eval<number>(`document.querySelectorAll('.hi0-hier__copy-btn').length`),
-      (n) => n >= 6,
+    const negTimelineMetrics = await waitFor(
+      () =>
+        cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; hasFooter: boolean }>(`(() => {
+          const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+          const footer = document.querySelector('.hi0-hier__footer');
+          const copyCount = document.querySelectorAll('.hi0-hier__copy-btn').length;
+          const fileCount = document.querySelectorAll('.hi0-hier__l4-file').length;
+          return {
+            padEnd: vp ? parseFloat(getComputedStyle(vp).scrollPaddingBlockEnd) || 0 : 0,
+            copyCount,
+            fileCount,
+            overflows: Boolean(vp && vp.scrollHeight > vp.clientHeight),
+            hasFooter: Boolean(footer),
+          };
+        })()`),
+      (m) => m.copyCount >= 6 && m.fileCount >= 6 && m.overflows && m.hasFooter && m.padEnd >= 52,
+    );
+    assert.ok(
+      negTimelineMetrics.overflows && negTimelineMetrics.hasFooter,
+      'ActivityTimeline negative control must overflow with sticky footer mounted',
     );
     const timelineNegativeOverlap = await cdp.eval<number>(`(() => {
       const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
       const footer = document.querySelector('.hi0-hier__footer');
       const btns = Array.from(document.querySelectorAll('.hi0-hier__copy-btn, .hi0-hier__l4-file'));
-      vp.style.scrollPaddingBlockEnd = '0px';
+      vp.style.setProperty('scroll-padding-block-end', '0px', 'important');
       vp.scrollTop = 0;
       let maxOverlap = 0;
       for (const btn of btns) {
@@ -749,15 +789,32 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     }
     cdp?.close();
     if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise<void>((res) => {
-        chrome!.once('exit', () => res());
-        setTimeout(res, 1000);
+      await new Promise<void>((resolveExit) => {
+        const timer = setTimeout(() => {
+          if (chrome && chrome.exitCode === null) {
+            try {
+              chrome.kill('SIGKILL');
+            } catch {
+              // Ignore kill errors
+            }
+          }
+          resolveExit();
+        }, 1500);
+        chrome!.once('exit', () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+        try {
+          chrome!.kill('SIGTERM');
+        } catch {
+          clearTimeout(timer);
+          resolveExit();
+        }
       });
     }
     await vite.close();
     try {
-      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     } catch {
       // Ignore transient Chrome profile directory cleanup race on exit
     }
