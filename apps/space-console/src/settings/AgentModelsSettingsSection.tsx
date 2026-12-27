@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
-import { Alert, Badge, Button, Input, SegmentedControl } from '../ui';
+import { Alert, Badge, Button, PasswordField, SegmentedControl } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
 import type { OnboardingSetupStep } from '../onboarding/Hi0Onboarding';
@@ -115,6 +115,7 @@ export function AgentModelsSettingsSection({
   const [removingVoiceKey, setRemovingVoiceKey] = useState(false);
   const [confirmRemoveVoice, setConfirmRemoveVoice] = useState(false);
   const [voiceFeedbackError, setVoiceFeedbackError] = useState<string | null>(null);
+  const voiceKeyInputRef = useRef<HTMLInputElement>(null);
 
   const effortValue: 'auto_fast' | 'medium' | 'high' =
     managed.config.effortMode === 'medium' || managed.config.effortMode === 'high'
@@ -240,8 +241,13 @@ export function AgentModelsSettingsSection({
   };
 
   const handleSaveVoiceKey = async () => {
+    if (savingVoiceKey) return;
     const trimmed = voiceKeyDraft.trim();
-    if (!trimmed || savingVoiceKey) return;
+    if (!trimmed) {
+      setVoiceFeedbackError(t('settings.agent.voiceKeyRequired'));
+      voiceKeyInputRef.current?.focus();
+      return;
+    }
     setSavingVoiceKey(true);
     setVoiceFeedbackError(null);
     try {
@@ -269,6 +275,7 @@ export function AgentModelsSettingsSection({
         } else {
           setVoiceFeedbackError(data.error || t('onboarding.os.voiceSaveError'));
         }
+        voiceKeyInputRef.current?.focus();
         return;
       }
       setVoiceKeyDraft('');
@@ -278,6 +285,7 @@ export function AgentModelsSettingsSection({
       onChanged?.();
     } catch {
       setVoiceFeedbackError(t('onboarding.os.voiceErrNetwork'));
+      voiceKeyInputRef.current?.focus();
     } finally {
       setSavingVoiceKey(false);
     }
@@ -485,41 +493,56 @@ export function AgentModelsSettingsSection({
           </div>
 
           {geminiVoiceReady && voiceKeyEditorOpen ? (
-            <div className="hi0-agset-compact__voice-editor" data-voice-key-editor="true">
+            <form
+              className="hi0-agset-compact__voice-editor"
+              data-voice-key-editor="true"
+              noValidate
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                void handleSaveVoiceKey();
+              }}
+            >
               <div className="hi0-agset-compact__voice-editor-bar">
                 <div className="hi0-agset-compact__voice-input">
-                  <Input
-                    type="password"
-                    label={t('settings.agent.voiceUpdateKeyAction')}
-                    hideLabel
+                  <PasswordField
+                    ref={voiceKeyInputRef}
+                    label={t('settings.agent.voiceKeyLabel')}
+                    description={t('settings.agent.voiceKeyHint')}
+                    error={voiceFeedbackError ?? undefined}
+                    required
                     value={voiceKeyDraft}
                     placeholder={t('settings.agent.voiceKeyPlaceholder')}
+                    revealAriaLabel={t('settings.agent.revealKeyAria')}
+                    concealAriaLabel={t('settings.agent.concealKeyAria')}
                     autoComplete="off"
                     spellCheck={false}
-                    onChange={(ev) => setVoiceKeyDraft(ev.currentTarget.value)}
+                    onChange={(ev) => {
+                      setVoiceKeyDraft(ev.currentTarget.value);
+                      if (voiceFeedbackError) {
+                        setVoiceFeedbackError(null);
+                      }
+                    }}
                     onKeyDown={(ev) => {
-                      if (ev.key === 'Enter' && voiceKeyDraft.trim()) {
-                        ev.preventDefault();
-                        void handleSaveVoiceKey();
-                      } else if (ev.key === 'Escape') {
+                      if (ev.key === 'Escape') {
                         ev.preventDefault();
                         setVoiceKeyEditorOpen(false);
                         setVoiceKeyDraft('');
+                        setVoiceFeedbackError(null);
                       }
                     }}
                   />
                 </div>
                 <Button
+                  type="submit"
                   size="sm"
                   variant="primary"
                   data-action="save-gemini-voice-key"
-                  disabled={!voiceKeyDraft.trim()}
                   loading={savingVoiceKey}
-                  onClick={() => void handleSaveVoiceKey()}
                 >
                   <span>{t('settings.agent.voiceSaveKeyAction')}</span>
                 </Button>
                 <Button
+                  type="button"
                   size="sm"
                   variant="ghost"
                   disabled={savingVoiceKey}
@@ -532,8 +555,7 @@ export function AgentModelsSettingsSection({
                   <span>{t('common.cancel')}</span>
                 </Button>
               </div>
-              {voiceFeedbackError ? <Alert tone="danger" title={voiceFeedbackError} /> : null}
-            </div>
+            </form>
           ) : null}
 
           {geminiVoiceReady && confirmRemoveVoice ? (
