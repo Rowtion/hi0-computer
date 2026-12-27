@@ -262,7 +262,7 @@ test('RightCompanionDrawer renders whisper-quiet right handle when closed and si
   );
   assert.doesNotMatch(openHtml, /data-companion-handle="true"/);
   assert.match(openHtml, /data-open="true"/);
-  assert.match(openHtml, />Hi0</);
+  assert.match(openHtml, />HI0</);
   assert.match(openHtml, /桌面 1 · Q3 Revenue Dashboard/);
 });
 

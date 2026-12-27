@@ -285,15 +285,11 @@
 }
 
 .hi0-desktop-root[data-shell-edge='left'] .hi0-wallpaper-credit {
-  left: 70px;
+  left: 58px;
 }
 
 .hi0-desktop-root[data-shell-edge='right'] .hi0-desktop-menu-btn {
-  right: 70px;
-}
-
-.hi0-desktop-root[data-shell-edge='right'] .hi0-companion-handle {
-  right: 66px;
+  right: 58px;
 }
 
 .hi0-live-stage {
@@ -924,19 +920,19 @@
 .hi0-desktop-menu-btn {
   color-scheme: dark;
   position: fixed;
-  right: var(--space-4);
-  bottom: var(--space-4);
+  right: 14px;
+  bottom: 18px;
   z-index: 4210;
-  width: 38px;
-  min-width: 38px;
-  height: 38px;
-  min-height: 38px;
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  min-height: 32px;
   padding: 0;
   border-radius: var(--md-sys-shape-corner-full);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-on-surface);
-  box-shadow: var(--md-sys-elevation-2);
+  border: 1px solid var(--shibumi-light-plate-border);
+  background: var(--shibumi-light-plate-grad);
+  color: var(--shibumi-light-ink-muted);
+  box-shadow: var(--shibumi-light-shadow);
   display: inline-grid;
   place-items: center;
   cursor: pointer;
@@ -946,6 +942,14 @@
     color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
     border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
     transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-desktop-root[data-shell-form='paper'] .hi0-desktop-menu-btn {
+  border-radius: var(--shibumi-paper-radius);
+  border-color: var(--shibumi-paper-border);
+  background: var(--shibumi-paper-stock);
+  color: var(--shibumi-paper-ink-muted);
+  box-shadow: var(--shibumi-paper-shadow);
 }
 
 .hi0-desktop-menu-btn:hover:not(:disabled),

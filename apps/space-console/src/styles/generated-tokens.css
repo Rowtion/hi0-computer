@@ -89,6 +89,50 @@
   --hi0-focus-ring-width: 2px;
   --hi0-focus-ring-offset: 2px;
 
+  /* Shibumi V3 Shell Material Tokens (SSOT — independent of light/dark wallpaper theme) */
+  --shibumi-light-plate: #0E1116;
+  --shibumi-light-plate-grad: linear-gradient(180deg, #13171E 0%, #0C0F14 100%);
+  --shibumi-light-plate-border: rgba(226, 236, 248, 0.16);
+  --shibumi-light-track: rgba(226, 236, 248, 0.15);
+  --shibumi-light-track-lit: rgba(232, 242, 255, 0.62);
+  --shibumi-light-ink: #EAEFF5;
+  --shibumi-light-ink-muted: rgba(234, 239, 245, 0.56);
+  --shibumi-light-ink-dim: rgba(234, 239, 245, 0.28);
+  --shibumi-light-hot: #FFFFFF;
+  --shibumi-light-glow: 0 0 8px rgba(214, 232, 255, 0.65), 0 0 2px rgba(255, 255, 255, 0.9);
+  --shibumi-light-shadow: 0 3px 12px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.44);
+  --shibumi-light-radius: 16px;
+  --shibumi-light-card-bg: linear-gradient(180deg, #141820 0%, #0E1117 100%);
+  --shibumi-light-card-surface: #161B24;
+  --shibumi-light-card-sunken: #0B0E13;
+  --shibumi-light-card-border: rgba(226, 236, 248, 0.13);
+  --shibumi-light-card-rim-left: linear-gradient(90deg, rgba(226, 240, 255, 0.16) 0%, rgba(226, 240, 255, 0) 34px);
+  --shibumi-light-card-rim-right: linear-gradient(270deg, rgba(226, 240, 255, 0.16) 0%, rgba(226, 240, 255, 0) 34px);
+  --shibumi-light-card-shadow: 0 22px 54px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.36);
+  --shibumi-light-card-radius: 14px;
+  --shibumi-paper-stock: #EFECE3;
+  --shibumi-paper-stock-card: #F3F0E7;
+  --shibumi-paper-stock-sunken: #E6E2D7;
+  --shibumi-paper-border: rgba(35, 50, 46, 0.24);
+  --shibumi-paper-sheen: rgba(255, 255, 255, 0.68);
+  --shibumi-paper-ink: #23322E;
+  --shibumi-paper-ink-muted: rgba(35, 50, 46, 0.56);
+  --shibumi-paper-ink-dim: rgba(35, 50, 46, 0.28);
+  --shibumi-paper-stamp: #23322E;
+  --shibumi-paper-stamp-ink: #F3F0E7;
+  --shibumi-paper-cord: #8E5246;
+  --shibumi-paper-cord-shadow: rgba(0, 0, 0, 0.33);
+  --shibumi-paper-eyelet: #1C2522;
+  --shibumi-paper-shadow: -1.5px 3.5px 10px rgba(18, 26, 23, 0.28), 0 1px 2px rgba(18, 26, 23, 0.22);
+  --shibumi-paper-card-shadow: 0 18px 46px rgba(18, 26, 23, 0.30), 0 3px 10px rgba(18, 26, 23, 0.18);
+  --shibumi-paper-radius: 2px;
+  --shibumi-stamp-radius: 3px;
+  --shibumi-preview-frame-bg: rgba(234, 239, 245, 0.04);
+  --shibumi-preview-frame-border: rgba(234, 239, 245, 0.26);
+  --shibumi-preview-win-border: rgba(234, 239, 245, 0.16);
+  --shibumi-preview-capsule-bg: rgba(234, 239, 245, 0.12);
+  --shibumi-preview-capsule-border: rgba(234, 239, 245, 0.34);
+
   color-scheme: light;
   /* Hi0 Canonical Semantic Tokens (light) */
   --hi0-canvas: #F9F9FA;

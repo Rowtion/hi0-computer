@@ -1,97 +1,229 @@
-/* Floating Right Companion OS Sheet
- * Strictly zero backdrop-filter, zero hardcoded colors, compositor-only slide motion.
+/* Floating Shibumi Companion OS Sheet
+ * Modeled on HANCORE-linux/Shibumi-Shell LightCard.qml + rim.frag + sheet.frag.
+ * Strictly SSOT tokens, zero raw color literals, zero px border-radius, zero backdrop-filter.
  */
 
 .hi0-companion-sheet {
+  --sheet-bg: var(--shibumi-light-card-bg);
+  --sheet-border: var(--shibumi-light-card-border);
+  --sheet-ink: var(--shibumi-light-ink);
+  --sheet-muted: var(--shibumi-light-ink-muted);
+  --sheet-shadow: var(--shibumi-light-card-shadow);
+  --sheet-radius: var(--shibumi-light-card-radius);
+  --sheet-rim: var(--shibumi-light-card-rim-left);
+
   position: fixed;
-  top: 14px;
-  right: 14px;
-  bottom: 14px;
-  width: min(404px, calc(100vw - 86px));
+  top: 16px;
+  right: 16px;
+  bottom: 16px;
   z-index: 4245;
+  width: min(388px, calc(100vw - 88px));
   display: flex;
   flex-direction: column;
-  background: var(--hi0-overlay);
-  border: 1px solid var(--hi0-border-subtle);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--hi0-shadow-float);
+  border-radius: var(--sheet-radius);
+  background: var(--sheet-bg);
+  border: 1px solid var(--sheet-border);
+  box-shadow: var(--sheet-shadow);
+  color: var(--sheet-ink);
   overflow: hidden;
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
+  transform: translate3d(calc(100% + 28px), 0, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 230ms var(--ease-standard),
+    opacity 160ms var(--ease-standard);
 }
 
-@media (prefers-reduced-motion: no-preference) {
+.hi0-companion-sheet[data-dock-side='left'] {
+  right: auto;
+  left: 16px;
+  --sheet-rim: var(--shibumi-light-card-rim-right);
+  transform: translate3d(calc(-100% - 28px), 0, 0);
+}
+
+.hi0-companion-sheet[data-shell-form='paper'] {
+  --sheet-bg: var(--shibumi-paper-stock-card);
+  --sheet-border: var(--shibumi-paper-border);
+  --sheet-ink: var(--shibumi-paper-ink);
+  --sheet-muted: var(--shibumi-paper-ink-muted);
+  --sheet-shadow: var(--shibumi-paper-card-shadow);
+  --sheet-radius: var(--shibumi-paper-radius);
+}
+
+/* Signature Shibumi rim.frag luminous inner edge sheen on V3 · Light floating cards */
+.hi0-companion-sheet[data-shell-form='light']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--sheet-rim);
+  opacity: 0.72;
+  z-index: 0;
+}
+
+.hi0-companion-sheet[data-open='true'] {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
   .hi0-companion-sheet {
-    transition:
-      transform var(--duration-normal) var(--ease-standard),
-      opacity var(--duration-normal) var(--ease-standard);
+    transition: opacity 120ms linear;
+    transform: none;
   }
 }
 
-.hi0-companion-sheet[data-open='false'] {
-  transform: translate3d(calc(100% + 24px), 0, 0);
-  opacity: 0;
-  pointer-events: none;
-}
-
 .hi0-companion-sheet__header {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 14px;
-  border-bottom: 1px solid var(--hi0-border-subtle);
-  background: var(--hi0-chrome);
+  padding: 12px 14px 11px 16px;
+  border-bottom: 1px solid var(--sheet-border);
   flex-shrink: 0;
 }
 
 .hi0-companion-sheet__identity {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
 }
 
 .hi0-companion-sheet__brand {
-  font-family: var(--font-display);
-  font-size: var(--text-control);
-  font-weight: 700;
-  color: var(--hi0-ink-strong);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--sheet-ink);
+  flex-shrink: 0;
+}
+
+.hi0-companion-sheet__sep {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--sheet-muted);
+  opacity: 0.45;
   flex-shrink: 0;
 }
 
 .hi0-companion-sheet__context {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-secondary);
-  font-size: var(--text-eyebrow);
+  font-size: 12px;
   font-weight: 500;
+  color: var(--sheet-muted);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .hi0-companion-sheet__close {
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-pill);
+  width: 26px;
+  height: 26px;
+  padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--hi0-ink-secondary);
-  flex-shrink: 0;
+  border-radius: var(--radius-pill);
+  color: var(--sheet-muted);
+  background: transparent;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
 }
 
 .hi0-companion-sheet__close:hover {
   background: var(--hi0-control-hover);
-  color: var(--hi0-ink-strong);
+  color: var(--sheet-ink);
 }
 
 .hi0-companion-sheet__body {
-  flex: 1 1 auto;
+  position: relative;
+  z-index: 1;
+  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.hi0-companion-sheet__body > .hi0-msess {
+  height: 100%;
+  background: transparent;
+}
+
+/* Harmonize embedded composer surface & send button with V3 · Paper handmade stock */
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer {
+  background: var(--shibumi-paper-stock-sunken);
+  border-color: var(--shibumi-paper-border);
+  border-radius: var(--shibumi-stamp-radius);
+  margin: 0 12px 12px;
+}
+
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer textarea,
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer input {
+  color: var(--shibumi-paper-ink);
+}
+
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer textarea::placeholder {
+  color: var(--shibumi-paper-ink-muted);
+}
+
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer .arc-ui button[data-variant='primary'],
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer button[type='submit'] {
+  background: var(--shibumi-paper-stamp);
+  color: var(--shibumi-paper-stamp-ink);
+  border-color: var(--shibumi-paper-stamp);
+}
+
+.hi0-companion-sheet[data-shell-form='paper'] .hi0-msess__composer button:disabled {
+  opacity: 0.45;
+  color: var(--shibumi-paper-ink);
+  background: transparent;
+  border-color: var(--shibumi-paper-border);
+}
+
+/* Calm empty-state composition inside compactCompanion stream */
+.hi0-msess__companion-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 32px 28px 48px;
+  gap: 8px;
+}
+
+.hi0-msess__companion-empty-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--sheet-border, var(--hi0-border-subtle));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--sheet-muted, var(--hi0-ink-secondary));
+  margin-bottom: 4px;
+}
+
+.hi0-msess__companion-empty-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--sheet-ink, var(--hi0-ink-strong));
+}
+
+.hi0-msess__companion-empty-hint {
+  margin: 0;
+  max-width: 240px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--sheet-muted, var(--hi0-ink-secondary));
 }

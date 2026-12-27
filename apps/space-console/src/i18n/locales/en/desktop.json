@@ -770,6 +770,8 @@
   "companionDrawer.aria": "Hi0 companion conversation drawer",
   "companionDrawer.handleAria": "Open companion chat (⌘\\)",
   "companionDrawer.closeAria": "Close companion chat",
+  "companionDrawer.emptyTitle": "Ask Hi0 anything",
+  "companionDrawer.emptyHint": "Type here or tap the Spirit Orb below to talk about this desktop or start a new task.",
   "companionDrawer.homeContext": "Home Desktop",
   "companionDrawer.desktopContext": "Desktop {{slot}} · {{title}}",
   "companionDrawer.externalContext": "External · {{name}}",

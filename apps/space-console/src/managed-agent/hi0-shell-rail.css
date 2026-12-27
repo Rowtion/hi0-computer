@@ -1,25 +1,25 @@
-/* Hi0 Shibumi Programmable OS Shell Rail
- * Pure-blooded OS spine floating directly over the full-bleed WallpaperLayer.
- * Strictly zero backdrop-filter, zero hardcoded color literals, zero px border-radius.
+/* Hi0 Shibumi V3 Programmable OS Shell Rail
+ * Modeled faithfully on HANCORE-linux/Shibumi-Shell (VisualTokens.qml, island.frag, sheet.frag, Paper.js, BarWidget.qml).
+ * Strictly SSOT tokens, zero raw color literals, zero px border-radius, zero backdrop-filter.
  */
 
 .hi0-shell-rail {
-  --hi0-shell-rail-bg: var(--hi0-card);
-  --hi0-shell-rail-border: var(--hi0-border-subtle);
-  --hi0-shell-rail-border-strong: var(--hi0-border);
-  --hi0-shell-rail-ink: var(--hi0-ink-strong);
-  --hi0-shell-rail-ink-muted: var(--hi0-ink-secondary);
-  --hi0-shell-rail-accent: var(--hi0-accent);
-  --hi0-shell-rail-accent-text: var(--hi0-accent-text);
-  --hi0-shell-rail-accent-soft: var(--hi0-accent-soft);
-  --hi0-shell-rail-width: 46px;
-  --hi0-shell-bead-radius: var(--radius-xl);
-  --hi0-shell-bead-gap: 10px;
-  --hi0-shell-item-radius: var(--radius-md);
+  --hi0-shell-rail-width: 32px;
+  --hi0-shell-rail-bg: var(--shibumi-light-plate-grad);
+  --hi0-shell-rail-border: var(--shibumi-light-plate-border);
+  --hi0-shell-rail-track: var(--shibumi-light-track);
+  --hi0-shell-rail-track-lit: var(--shibumi-light-track-lit);
+  --hi0-shell-rail-ink: var(--shibumi-light-ink);
+  --hi0-shell-rail-ink-muted: var(--shibumi-light-ink-muted);
+  --hi0-shell-rail-hot: var(--shibumi-light-hot);
+  --hi0-shell-rail-glow: var(--shibumi-light-glow);
+  --hi0-shell-rail-shadow: var(--shibumi-light-shadow);
+  --hi0-shell-bead-radius: var(--shibumi-light-radius);
+  --hi0-shell-rail-cord: var(--shibumi-paper-cord);
 
   position: fixed;
-  top: 16px;
-  bottom: 16px;
+  top: 18px;
+  bottom: 18px;
   left: 14px;
   z-index: 4240;
   width: var(--hi0-shell-rail-width);
@@ -42,64 +42,132 @@
 .hi0-shell-rail[data-receded='true'] {
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(-14px, 0, 0);
+  transform: translate3d(-12px, 0, 0);
 }
 
 .hi0-shell-rail[data-shell-edge='right'][data-receded='true'] {
-  transform: translate3d(14px, 0, 0);
+  transform: translate3d(12px, 0, 0);
 }
 
-/* V3 · Paper — warm ivory washi strips suspended on a crisp vertical thread (always light paper, independent of wallpaper theme) */
-.hi0-shell-rail[data-shell-form='paper'] {
-  --hi0-shell-bead-radius: 0;
-  --hi0-shell-item-radius: 0;
-  --hi0-shell-rail-bg: color-mix(in srgb, var(--hi0-card) 94%, var(--hi0-warning) 6%);
-  --hi0-shell-rail-border: var(--hi0-border-strong);
-  --hi0-shell-rail-ink: var(--hi0-ink-strong);
-  --hi0-shell-rail-ink-muted: var(--hi0-ink-secondary);
+/* Layout: Floating concentrates the 3 beads cleanly centered along the screen edge */
+.hi0-shell-rail[data-shell-layout='floating'] {
+  justify-content: center;
+  gap: 12px;
 }
 
-.hi0-shell-rail[data-shell-form='paper']::before {
-  content: '';
-  position: absolute;
-  top: 6px;
-  bottom: 6px;
-  left: 50%;
-  width: 1px;
-  transform: translateX(-50%);
-  background: var(--hi0-ink-tertiary);
-  opacity: 0.55;
-  pointer-events: none;
-  z-index: 0;
-}
-
-/* Merged layout unites all beads into a single continuous OS dock column */
+/* Layout: Merged unites the 3 sections into one slender continuous column */
 .hi0-shell-rail[data-shell-layout='merged'] {
   justify-content: flex-start;
 }
 
-.hi0-shell-rail__merged-column {
-  position: relative;
-  z-index: 1;
+/* ── V3 · Paper ("Strips on a thread" — sheet.frag + Paper.js) ── */
+.hi0-shell-rail[data-shell-form='paper'] {
+  --hi0-shell-rail-width: 34px;
+  --hi0-shell-rail-bg: var(--shibumi-paper-stock);
+  --hi0-shell-rail-border: var(--shibumi-paper-border);
+  --hi0-shell-rail-ink: var(--shibumi-paper-ink);
+  --hi0-shell-rail-ink-muted: var(--shibumi-paper-ink-muted);
+  --hi0-shell-rail-shadow: var(--shibumi-paper-shadow);
+  --hi0-shell-bead-radius: var(--shibumi-paper-radius);
+}
+
+/* Continuous silk cord running top-to-bottom behind paper strips */
+.hi0-shell-rail__cord-svg {
+  position: absolute;
+  top: -18px;
+  bottom: 10px;
+  left: 0;
+  width: 100%;
+  height: calc(100% + 10px);
+  pointer-events: none;
+  z-index: 0;
+  overflow: visible;
+}
+
+.hi0-shell-rail__cord-shadow {
+  stroke: var(--shibumi-paper-cord-shadow);
+  stroke-width: 2.1;
+  stroke-linecap: round;
+}
+
+.hi0-shell-rail__cord-line {
+  stroke: var(--hi0-shell-rail-cord);
+  stroke-width: 1.45;
+  stroke-linecap: round;
+}
+
+.hi0-shell-rail__paper-fiber {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 0;
-  background: var(--hi0-shell-rail-bg);
-  border: 1px solid var(--hi0-shell-rail-border);
-  border-radius: var(--hi0-shell-bead-radius);
-  box-shadow: var(--hi0-shadow-raised);
-  pointer-events: auto;
+  color: var(--shibumi-paper-ink);
+  pointer-events: none;
+  z-index: 0;
+  border-radius: inherit;
 }
 
-.hi0-shell-rail[data-shell-layout='floating'] {
-  justify-content: center;
-  gap: var(--hi0-shell-bead-gap);
+/* Top punched eyelet + hanging loop stitch on every V3 · Paper strip */
+.hi0-shell-rail__paper-binding {
+  position: relative;
+  width: 100%;
+  height: 11px;
+  display: block;
+  flex-shrink: 0;
+  pointer-events: none;
+  z-index: 2;
 }
 
+.hi0-shell-rail__top-loop {
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  width: 20px;
+  height: 15px;
+  transform: translateX(-50%);
+  overflow: visible;
+}
+
+.hi0-shell-rail__cord-loop-shadow {
+  fill: none;
+  stroke: var(--shibumi-paper-cord-shadow);
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  transform: translate(0.8px, 0.6px);
+}
+
+.hi0-shell-rail__cord-loop {
+  fill: none;
+  stroke: var(--hi0-shell-rail-cord);
+  stroke-width: 1.45;
+  stroke-linecap: round;
+}
+
+.hi0-shell-rail__paper-stitch {
+  position: absolute;
+  top: -2px;
+  left: 50%;
+  width: 1.5px;
+  height: 8px;
+  transform: translateX(-50%);
+  background: var(--hi0-shell-rail-cord);
+  border-radius: var(--radius-pill);
+  z-index: 2;
+}
+
+.hi0-shell-rail__paper-eyelet {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 4.5px;
+  height: 4.5px;
+  transform: translateX(-50%);
+  border-radius: var(--radius-pill);
+  background: var(--shibumi-paper-eyelet);
+  z-index: 1;
+}
+
+/* ── Individual Sculpted Beads (V3 · Light capsules / V3 · Paper strips) ── */
 .hi0-shell-rail__bead {
   position: relative;
   z-index: 1;
@@ -107,125 +175,291 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 5px 4px;
+  padding: 6px 0;
+  border-radius: var(--hi0-shell-bead-radius);
   background: var(--hi0-shell-rail-bg);
   border: 1px solid var(--hi0-shell-rail-border);
+  box-shadow: var(--hi0-shell-rail-shadow);
+  pointer-events: auto;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail__bead--solo {
+  padding: 0;
+  height: 32px;
+  justify-content: center;
+}
+
+/* V3 · Light signature recessed 1px inner light-rail track (island.frag d+2px ring) */
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead::after {
+  content: '';
+  position: absolute;
+  inset: 2.5px;
+  border-radius: inherit;
+  border: 1px solid var(--hi0-shell-rail-track);
+  pointer-events: none;
+  transition: border-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead:hover::after,
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead[data-active='true']::after {
+  border-color: var(--hi0-shell-rail-track-lit);
+}
+
+/* V3 · Paper tactile edge sheen + crisp paper strip padding */
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__bead {
+  padding: 0 0 5px;
+  box-shadow:
+    inset -1px 0 0 var(--shibumi-paper-sheen),
+    var(--hi0-shell-rail-shadow);
+}
+
+.hi0-shell-rail[data-shell-form='paper'][data-shell-edge='right'] .hi0-shell-rail__bead {
+  box-shadow:
+    inset 1px 0 0 var(--shibumi-paper-sheen),
+    var(--hi0-shell-rail-shadow);
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__bead--solo {
+  height: auto;
+  padding: 0 0 6px;
+}
+
+/* Merged column shell */
+.hi0-shell-rail__merged-column {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0;
   border-radius: var(--hi0-shell-bead-radius);
-  box-shadow: var(--hi0-shadow-raised);
+  background: var(--hi0-shell-rail-bg);
+  border: 1px solid var(--hi0-shell-rail-border);
+  box-shadow: var(--hi0-shell-rail-shadow);
   pointer-events: auto;
 }
 
-.hi0-shell-rail[data-shell-layout='merged'] .hi0-shell-rail__bead {
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__merged-column::after {
+  content: '';
+  position: absolute;
+  inset: 2.5px;
+  border-radius: inherit;
+  border: 1px solid var(--hi0-shell-rail-track);
+  pointer-events: none;
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__merged-column {
+  padding: 0 0 6px;
+}
+
+.hi0-shell-rail__merged-column .hi0-shell-rail__bead {
   background: transparent;
-  border: 0;
+  border: none;
   box-shadow: none;
-  padding: 2px 4px;
+  padding: 0;
+  height: auto;
+}
+
+.hi0-shell-rail__merged-column .hi0-shell-rail__bead::after,
+.hi0-shell-rail__merged-column .hi0-shell-rail__bead .hi0-shell-rail__paper-binding,
+.hi0-shell-rail__merged-column .hi0-shell-rail__bead .hi0-shell-rail__paper-fiber {
+  display: none;
+}
+
+.hi0-shell-rail__merged-sep {
+  width: 14px;
+  height: 1px;
+  margin: 5px 0;
+  background: var(--hi0-shell-rail-border);
+  opacity: 0.7;
+}
+
+/* ── Desktop Slots + Gliding Stamp ── */
+.hi0-shell-rail__primary-stack {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  z-index: 1;
+}
+
+.hi0-shell-rail__external-stack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  z-index: 1;
+}
+
+/* Traditional sliding hanko ink stamp in V3 · Paper (22x22, 3px radius, 210ms OutCubic) */
+.hi0-shell-rail__paper-stamp {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--shibumi-stamp-radius);
+  background: var(--shibumi-paper-stamp);
+  pointer-events: none;
+  z-index: 0;
+  transition: transform 210ms var(--ease-standard);
 }
 
 .hi0-shell-rail__divider {
-  width: 22px;
+  width: 14px;
   height: 1px;
-  margin: 2px 0;
-  background: var(--hi0-border);
-  opacity: 0.32;
+  margin: 5px 0;
+  background: var(--hi0-shell-rail-border);
+  opacity: 0.65;
+  z-index: 1;
 }
 
 .hi0-shell-rail__slot-wrap {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
+  z-index: 1;
 }
 
 .hi0-shell-rail__item {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 28px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--hi0-shell-item-radius);
-  color: var(--hi0-shell-rail-ink-muted);
+  border-radius: var(--radius-pill);
   background: transparent;
   border: 1px solid transparent;
+  color: var(--hi0-shell-rail-ink-muted);
   font-family: var(--font-ui);
-  font-size: var(--text-control);
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
   transition:
-    background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop {
+  width: 100%;
+  height: 28px;
+  border-radius: var(--shibumi-paper-radius);
+  font-size: 12.5px;
+}
+
+.hi0-shell-rail__item--solo {
+  width: 30px;
+  height: 30px;
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--solo {
+  width: 100%;
+  height: 24px;
 }
 
 .hi0-shell-rail__item:hover {
-  background: var(--hi0-control-hover);
   color: var(--hi0-shell-rail-ink);
 }
 
 .hi0-shell-rail__item[data-active='true'] {
-  background: var(--hi0-shell-rail-accent-soft);
-  color: var(--hi0-shell-rail-accent-text);
-  border-color: color-mix(in srgb, var(--hi0-shell-rail-accent) 34%, transparent);
+  color: var(--hi0-shell-rail-hot);
+  font-weight: 600;
 }
 
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item[data-active='true'] {
-  background: var(--hi0-ink-strong);
-  color: var(--hi0-card);
-  border-color: var(--hi0-ink-strong);
+/* Quiet hover-focus dimming in V3 · Light (SignTokens.low) */
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__primary-stack:hover .hi0-shell-rail__item:not(:hover):not([data-active='true']) {
+  opacity: 0.45;
 }
 
-/* Active edge light stroke */
-.hi0-shell-rail__item[data-active='true']::before {
+/* V3 · Light numeral/kanji active luminous hairline tick (zero clunky blue boxes!) */
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__item--desktop[data-active='true']::before {
   content: '';
   position: absolute;
-  left: -5px;
-  top: 9px;
-  bottom: 9px;
-  width: 2.5px;
+  left: 0;
+  top: 50%;
+  width: 2px;
+  height: 12px;
+  transform: translateY(-50%);
   border-radius: var(--radius-pill);
-  background: var(--hi0-shell-rail-accent);
+  background: var(--hi0-shell-rail-hot);
+  box-shadow: var(--hi0-shell-rail-glow);
 }
 
-.hi0-shell-rail[data-shell-edge='right'] .hi0-shell-rail__item[data-active='true']::before {
+.hi0-shell-rail[data-shell-form='light'][data-shell-edge='right']
+  .hi0-shell-rail__item--desktop[data-active='true']::before {
   left: auto;
-  right: -5px;
+  right: 0;
 }
 
-.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item[data-active='true']::before {
+.hi0-shell-rail[data-shell-form='light'][data-shell-markers='stroke']
+  .hi0-shell-rail__item--desktop[data-active='true']::before {
   display: none;
 }
 
+/* V3 · Paper active glyph flips crisply to warm ivory over the gliding dark stamp */
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop[data-active='true'] {
+  color: var(--shibumi-paper-stamp-ink);
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--solo[data-active='true'],
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--external[data-active='true'] {
+  color: var(--shibumi-paper-stamp-ink);
+  background: var(--shibumi-paper-stamp);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--shibumi-stamp-radius);
+}
+
+.hi0-shell-rail__glyph {
+  position: relative;
+  z-index: 1;
+  letter-spacing: -0.01em;
+}
+
+/* Signature V3 · Light "Strokes of light" marker (3px glowing vertical stroke vs 3x5px dot) */
 .hi0-shell-rail__stroke-glyph {
   display: block;
   width: 3px;
-  height: 14px;
+  height: 5px;
   border-radius: var(--radius-pill);
-  background: currentColor;
-  opacity: 0.55;
-  transition: height var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard);
+  background: var(--shibumi-light-ink-muted);
+  transition:
+    height 200ms var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail__item:hover .hi0-shell-rail__stroke-glyph {
+  height: 8px;
+  background: var(--shibumi-light-ink);
 }
 
 .hi0-shell-rail__item[data-active='true'] .hi0-shell-rail__stroke-glyph {
-  height: 20px;
-  opacity: 1;
+  height: 18px;
+  background: var(--shibumi-light-hot);
+  box-shadow: var(--shibumi-light-glow);
 }
 
-/* Semantic live status dot on virtual desktop bead */
+/* Compact live status dot */
 .hi0-shell-rail__dot {
   position: absolute;
   right: 4px;
-  bottom: 4px;
-  width: 6px;
-  height: 6px;
+  bottom: 3px;
+  width: 4.5px;
+  height: 4.5px;
   border-radius: var(--radius-pill);
-  border: 1.5px solid var(--hi0-shell-rail-bg);
   background: var(--hi0-ink-tertiary);
   pointer-events: none;
+  z-index: 2;
 }
 
 .hi0-shell-rail__dot[data-status='running'] {
@@ -262,29 +496,36 @@
     transform: scale(1);
   }
   50% {
-    opacity: 0.45;
-    transform: scale(0.84);
+    opacity: 0.42;
+    transform: scale(0.8);
   }
 }
 
-/* Hover close micro-button on finished task desktops */
+/* Hover close micro-button sits cleanly off the inner side of the slender rail */
 .hi0-shell-rail__close {
   position: absolute;
-  top: -3px;
-  right: -3px;
-  width: 15px;
-  height: 15px;
+  top: 50%;
+  left: calc(100% + 5px);
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-pill);
-  background: var(--hi0-overlay);
-  border: 1px solid var(--hi0-border);
-  color: var(--hi0-ink-secondary);
+  background: var(--hi0-shell-rail-bg);
+  border: 1px solid var(--hi0-shell-rail-border);
+  color: var(--hi0-shell-rail-ink-muted);
+  box-shadow: var(--hi0-shell-rail-shadow);
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail[data-shell-edge='right'] .hi0-shell-rail__close {
+  left: auto;
+  right: calc(100% + 5px);
 }
 
 .hi0-shell-rail__slot-wrap:hover .hi0-shell-rail__close,
@@ -294,11 +535,10 @@
 }
 
 .hi0-shell-rail__close:hover {
-  color: var(--hi0-ink-strong);
-  background: var(--hi0-control-hover);
+  color: var(--hi0-shell-rail-ink);
 }
 
-/* Whisper-quiet 3px right-edge handle for the floating Right Companion OS Sheet */
+/* Whisper-quiet edge handle for the floating Companion OS Sheet (auto-docks opposite rail) */
 .hi0-companion-handle {
   position: fixed;
   right: 4px;
@@ -306,29 +546,35 @@
   transform: translate3d(0, -50%, 0);
   z-index: 4235;
   width: 14px;
-  height: 76px;
+  height: 72px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   background: transparent;
   border-radius: var(--radius-pill);
-  opacity: 0.45;
+  opacity: 0.4;
   transition:
     opacity var(--duration-fast) var(--ease-standard),
     transform var(--duration-fast) var(--ease-standard);
 }
 
+.hi0-desktop-root[data-shell-edge='right'] .hi0-companion-handle {
+  right: auto;
+  left: 4px;
+}
+
 .hi0-companion-handle:hover,
 .hi0-companion-handle:focus-visible {
-  opacity: 1;
+  opacity: 0.95;
 }
 
 .hi0-companion-handle__pill {
   width: 3px;
-  height: 44px;
+  height: 40px;
   border-radius: var(--radius-pill);
-  background: var(--hi0-ink-secondary);
+  background: var(--shibumi-light-ink-muted);
+  box-shadow: var(--shibumi-light-shadow);
   transition:
     width var(--duration-fast) var(--ease-standard),
     height var(--duration-fast) var(--ease-standard),
@@ -336,7 +582,7 @@
 }
 
 .hi0-companion-handle:hover .hi0-companion-handle__pill {
-  width: 4px;
-  height: 56px;
-  background: var(--hi0-ink-strong);
+  width: 3.5px;
+  height: 52px;
+  background: var(--shibumi-light-hot);
 }

@@ -4621,6 +4621,7 @@ export function App() {
     <div
       className="hi0-desktop-root"
       data-shell-edge={desktopCustom.shellStyle.edge}
+      data-shell-form={desktopCustom.shellStyle.form}
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
@@ -4785,6 +4786,7 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
+                  shellForm={desktopCustom.shellStyle.form}
                   artifacts={artifactsList}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
@@ -4815,6 +4817,8 @@ export function App() {
                   visible={!embedMode && voiceBootstrapPhase === 'inactive'}
                   open={companionDrawerOpen}
                   hideHandle
+                  shellForm={desktopCustom.shellStyle.form}
+                  shellEdge={desktopCustom.shellStyle.edge}
                   contextLabel={companionContextLabel}
                   configured={managedAgent.configured}
                   session={companionSession}

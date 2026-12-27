@@ -26,6 +26,8 @@ export interface RightCompanionDrawerProps {
   visible: boolean;
   open: boolean;
   hideHandle?: boolean;
+  shellForm?: 'light' | 'paper';
+  shellEdge?: 'left' | 'right';
   contextLabel: string;
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
@@ -67,6 +69,8 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   visible,
   open,
   hideHandle = false,
+  shellForm = 'light',
+  shellEdge = 'left',
   contextLabel,
   configured,
   session,
@@ -95,6 +99,10 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
 
   if (!visible) return null;
 
+  const isPaper = shellForm === 'paper';
+  // Dock companion sheet on the opposite screen edge from the Shibumi rail so they never collide.
+  const dockSide = shellEdge === 'right' ? 'left' : 'right';
+
   return (
     <>
       {!open && !hideHandle ? (
@@ -113,12 +121,19 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
         className="hi0-companion-sheet"
         data-companion-drawer="true"
         data-open={open ? 'true' : 'false'}
+        data-shell-form={shellForm}
+        data-dock-side={dockSide}
+        data-hi0-theme={isPaper ? 'light' : 'dark'}
+        data-hi0-scope={isPaper ? undefined : 'dark-obsidian'}
         aria-label={t('companionDrawer.aria' as never)}
         aria-hidden={!open}
       >
         <header className="hi0-companion-sheet__header">
           <div className="hi0-companion-sheet__identity">
-            <span className="hi0-companion-sheet__brand">Hi0</span>
+            <span className="hi0-companion-sheet__brand">HI0</span>
+            <span className="hi0-companion-sheet__sep" aria-hidden="true">
+              /
+            </span>
             <span className="hi0-companion-sheet__context">{contextLabel}</span>
           </div>
           <ChromeButton
@@ -126,7 +141,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
             aria-label={t('companionDrawer.closeAria' as never)}
             onClick={() => onOpenChange(false)}
           >
-            <X size={15} strokeWidth={2} aria-hidden="true" />
+            <X size={14} strokeWidth={2} aria-hidden="true" />
           </ChromeButton>
         </header>
 

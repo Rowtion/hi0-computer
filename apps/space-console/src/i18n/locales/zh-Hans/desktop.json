@@ -770,6 +770,8 @@
   "companionDrawer.aria": "Hi0 伴读对话抽屉",
   "companionDrawer.handleAria": "打开伴读对话 (⌘\\)",
   "companionDrawer.closeAria": "收起伴读对话",
+  "companionDrawer.emptyTitle": "随时对话 Hi0",
+  "companionDrawer.emptyHint": "关于当前桌面或任何新任务，可直接输入或点击底部灵球开口交流。",
   "companionDrawer.homeContext": "主桌面",
   "companionDrawer.desktopContext": "桌面 {{slot}} · {{title}}",
   "companionDrawer.externalContext": "外部桌面 · {{name}}",

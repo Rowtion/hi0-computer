@@ -1106,6 +1106,20 @@ export function ManagedSessionDetailView({
       ) : null}
 
       <div className="hi0-msess__stream">
+        {compactCompanion && messages.length === 0 && !streaming && !session.pendingQuestion ? (
+          <div className="hi0-msess__companion-empty">
+            <span className="hi0-msess__companion-empty-mark" aria-hidden="true">
+              0
+            </span>
+            <p className="hi0-msess__companion-empty-title">
+              {t('companionDrawer.emptyTitle' as never)}
+            </p>
+            <p className="hi0-msess__companion-empty-hint">
+              {t('companionDrawer.emptyHint' as never)}
+            </p>
+          </div>
+        ) : null}
+
         {messages.map((msg) => (
           <ManagedHistoryTurnItem
             key={msg.id}

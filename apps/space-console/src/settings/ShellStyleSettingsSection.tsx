@@ -17,6 +17,195 @@ function isShellStyleCustomized(style: Hi0ShellStyleSpec): boolean {
   );
 }
 
+/**
+ * Architectural miniature schematic translated directly from HANCORE-linux/Shibumi-Shell
+ * (`LightPreview.js` + `BarStylePreviewCard.qml`): both V3 · Light and V3 · Paper share the
+ * same dark/tonal screen wireframe so the two bar forms compare cleanly side-by-side.
+ */
+function ShibumiSchematicPreview({
+  form,
+  edge,
+  layout,
+}: {
+  form: 'light' | 'paper';
+  edge: 'left' | 'right';
+  layout: 'split' | 'floating' | 'merged';
+}) {
+  const isRight = edge === 'right';
+  // Screen frame: x=10..174 (w=164), y=4..100 (h=96)
+  const railCx = isRight ? 164 : 20;
+  const winX = isRight ? 18 : 34;
+  const winW = 132;
+  const leftWinW = 74;
+  const rightWinX = winX + leftWinW + 6;
+  const rightWinW = winW - leftWinW - 6;
+
+  // Vertical bead positions adapt live to split / floating / merged
+  const segments: ReadonlyArray<[number, number]> =
+    layout === 'merged'
+      ? [[10, 84]]
+      : layout === 'floating'
+        ? [
+            [20, 30],
+            [56, 13],
+            [74, 13],
+          ]
+        : [
+            [10, 30],
+            [46, 14],
+            [80, 14],
+          ];
+
+  return (
+    <svg
+      className="hi0-shellset__svg"
+      viewBox="0 0 184 104"
+      fill="none"
+      aria-hidden="true"
+    >
+      {/* Miniature desktop monitor frame */}
+      <rect
+        x="10"
+        y="4"
+        width="164"
+        height="96"
+        rx="5"
+        className="hi0-shellset__svg-frame"
+      />
+
+      {/* Two subtle tiled OS window outlines (matching LightPreview.js) */}
+      <rect
+        x={winX}
+        y="12"
+        width={leftWinW}
+        height="80"
+        rx="3"
+        className="hi0-shellset__svg-win"
+      />
+      <rect
+        x={rightWinX}
+        y="12"
+        width={rightWinW}
+        height="80"
+        rx="3"
+        className="hi0-shellset__svg-win"
+      />
+
+      {form === 'paper' ? (
+        <>
+          {/* Vertical silk cord threading the washi strips */}
+          <line
+            x1={railCx}
+            y1="4"
+            x2={railCx}
+            y2="96"
+            className="hi0-shellset__svg-cord"
+          />
+          {segments.map(([sy, sh], idx) => (
+            <g key={idx}>
+              <rect
+                x={railCx - 5.5}
+                y={sy}
+                width="11"
+                height={sh}
+                rx="1.2"
+                className="hi0-shellset__svg-paper-strip"
+              />
+              {/* Top punched eyelet */}
+              <circle cx={railCx} cy={sy + 2.6} r="1.1" className="hi0-shellset__svg-eyelet" />
+              {idx === 0 ? (
+                <>
+                  {/* Active hanko ink stamp */}
+                  <rect
+                    x={railCx - 3.4}
+                    y={sy + 6.5}
+                    width="6.8"
+                    height="6.2"
+                    rx="1"
+                    className="hi0-shellset__svg-paper-stamp"
+                  />
+                  {/* Inactive kanji/numeral ink strokes */}
+                  <line
+                    x1={railCx - 2.6}
+                    y1={sy + 17}
+                    x2={railCx + 2.6}
+                    y2={sy + 17}
+                    className="hi0-shellset__svg-paper-mark"
+                  />
+                  <line
+                    x1={railCx - 2.6}
+                    y1={sy + 22.5}
+                    x2={railCx + 2.6}
+                    y2={sy + 22.5}
+                    className="hi0-shellset__svg-paper-mark"
+                  />
+                </>
+              ) : (
+                <line
+                  x1={railCx - 2.5}
+                  y1={sy + sh * 0.62}
+                  x2={railCx + 2.5}
+                  y2={sy + sh * 0.62}
+                  className="hi0-shellset__svg-paper-mark"
+                />
+              )}
+            </g>
+          ))}
+        </>
+      ) : (
+        <>
+          {/* V3 · Light: slender dark rounded capsules with luminous vertical stroke */}
+          {segments.map(([sy, sh], idx) => (
+            <g key={idx}>
+              <rect
+                x={railCx - 4.5}
+                y={sy}
+                width="9"
+                height={sh}
+                rx="4.5"
+                className="hi0-shellset__svg-light-capsule"
+              />
+              {idx === 0 ? (
+                <>
+                  {/* Glowing active vertical stroke + subtle inactive ticks */}
+                  <line
+                    x1={railCx}
+                    y1={sy + 5.5}
+                    x2={railCx}
+                    y2={sy + 13}
+                    className="hi0-shellset__svg-light-stroke-active"
+                  />
+                  <line
+                    x1={railCx}
+                    y1={sy + 17.5}
+                    x2={railCx}
+                    y2={sy + 20}
+                    className="hi0-shellset__svg-light-stroke-dim"
+                  />
+                  <line
+                    x1={railCx}
+                    y1={sy + 23.5}
+                    x2={railCx}
+                    y2={sy + 25.5}
+                    className="hi0-shellset__svg-light-stroke-dim"
+                  />
+                </>
+              ) : (
+                <circle
+                  cx={railCx}
+                  cy={sy + sh / 2}
+                  r="2.1"
+                  className="hi0-shellset__svg-light-ring"
+                />
+              )}
+            </g>
+          ))}
+        </>
+      )}
+    </svg>
+  );
+}
+
 export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection() {
   const { t } = useI18n();
   const desktopCustom = useDesktopCustomization();
@@ -46,74 +235,45 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
         ) : null}
       </div>
 
-      {/* Form cards: V3 · Light vs V3 · Paper (independent of wallpaper light/dark theme) */}
+      {/* Form cards: V3 · Light vs V3 · Paper (modeled on Shibumi BarStylePreviewCard) */}
       <div className="hi0-shellset__forms">
-        <ToggleButton
-          pressed={style.form === 'light'}
-          className="hi0-shellset__form-card"
-          data-selected={style.form === 'light' ? 'true' : undefined}
-          data-shell-form-option="light"
-          onClick={() => patch({ form: 'light' })}
-        >
-          <span
-            className="hi0-shellset__preview hi0-shellset__preview--light"
-            data-hi0-theme="dark"
-            data-hi0-scope="dark-obsidian"
-            aria-hidden="true"
-          >
-            <span className="hi0-shellset__preview-rail">
-              <span className="hi0-shellset__preview-bead hi0-shellset__preview-bead--top">
-                <span className="hi0-shellset__preview-dot hi0-shellset__preview-dot--active" />
-                <span className="hi0-shellset__preview-dot" />
-                <span className="hi0-shellset__preview-dot" />
+        {(
+          [
+            ['light', 'settings.shellStyle.formLight', 'settings.shellStyle.formLightDesc'],
+            ['paper', 'settings.shellStyle.formPaper', 'settings.shellStyle.formPaperDesc'],
+          ] as const
+        ).map(([form, titleKey, descKey]) => {
+          const selected = style.form === form;
+          return (
+            <ToggleButton
+              key={form}
+              pressed={selected}
+              className="hi0-shellset__form-card"
+              data-selected={selected ? 'true' : undefined}
+              data-shell-form-option={form}
+              onClick={() => patch({ form })}
+            >
+              <span className="hi0-shellset__preview-stage" aria-hidden="true">
+                <ShibumiSchematicPreview
+                  form={form}
+                  edge={style.edge}
+                  layout={style.layout}
+                />
               </span>
-              <span className="hi0-shellset__preview-bead" />
-              <span className="hi0-shellset__preview-bead" />
-            </span>
-            <span className="hi0-shellset__preview-canvas">
-              <span className="hi0-shellset__preview-win" />
-            </span>
-          </span>
-          <span className="hi0-shellset__form-meta">
-            <span className="hi0-shellset__form-title">{t('settings.shellStyle.formLight')}</span>
-            <span className="hi0-shellset__form-desc">
-              {t('settings.shellStyle.formLightDesc')}
-            </span>
-          </span>
-        </ToggleButton>
-
-        <ToggleButton
-          pressed={style.form === 'paper'}
-          className="hi0-shellset__form-card"
-          data-selected={style.form === 'paper' ? 'true' : undefined}
-          data-shell-form-option="paper"
-          onClick={() => patch({ form: 'paper' })}
-        >
-          <span
-            className="hi0-shellset__preview hi0-shellset__preview--paper"
-            data-hi0-theme="light"
-            aria-hidden="true"
-          >
-            <span className="hi0-shellset__preview-rail hi0-shellset__preview-rail--paper">
-              <span className="hi0-shellset__preview-bead hi0-shellset__preview-bead--top">
-                <span className="hi0-shellset__preview-dot hi0-shellset__preview-dot--active" />
-                <span className="hi0-shellset__preview-dot" />
-                <span className="hi0-shellset__preview-dot" />
+              <span className="hi0-shellset__form-footer">
+                <span className="hi0-shellset__form-meta">
+                  <span className="hi0-shellset__form-title">{t(titleKey)}</span>
+                  <span className="hi0-shellset__form-desc">{t(descKey)}</span>
+                </span>
+                <span
+                  className="hi0-shellset__form-dot"
+                  data-selected={selected ? 'true' : undefined}
+                  aria-hidden="true"
+                />
               </span>
-              <span className="hi0-shellset__preview-bead" />
-              <span className="hi0-shellset__preview-bead" />
-            </span>
-            <span className="hi0-shellset__preview-canvas">
-              <span className="hi0-shellset__preview-win" />
-            </span>
-          </span>
-          <span className="hi0-shellset__form-meta">
-            <span className="hi0-shellset__form-title">{t('settings.shellStyle.formPaper')}</span>
-            <span className="hi0-shellset__form-desc">
-              {t('settings.shellStyle.formPaperDesc')}
-            </span>
-          </span>
-        </ToggleButton>
+            </ToggleButton>
+          );
+        })}
       </div>
 
       {/* Compact control rows: Edge, Layout, Markers */}
