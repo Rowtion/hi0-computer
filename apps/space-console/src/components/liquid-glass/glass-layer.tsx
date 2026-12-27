@@ -539,6 +539,68 @@ function useGlassAccessibilityFallback(): boolean {
   return fallback
 }
 
+export interface GlassPointerBindingOptions {
+  target: Pick<HTMLElement, 'addEventListener' | 'removeEventListener'>
+  swell: boolean
+  isDisabled: () => boolean
+  getPressed: () => boolean
+  setPressed: (value: boolean) => void
+  getHovered: () => boolean
+  setHovered: (value: boolean) => void
+  onWake: () => void
+  onDirty: () => void
+}
+
+export function attachGlassPointerListeners({
+  target,
+  swell,
+  isDisabled,
+  getPressed,
+  setPressed,
+  getHovered,
+  setHovered,
+  onWake,
+  onDirty,
+}: GlassPointerBindingOptions): () => void {
+  if (!swell) return () => {}
+
+  const onDown = () => {
+    if (!swell || isDisabled()) return
+    setPressed(true)
+    onWake()
+  }
+  const onUp = () => {
+    if (!getPressed()) return
+    setPressed(false)
+    onWake()
+  }
+  const onEnter = (e: PointerEvent) => {
+    if (!swell || e.pointerType !== 'mouse' || isDisabled()) return
+    setHovered(true)
+    onDirty()
+  }
+  const onLeave = () => {
+    if (!getPressed() && !getHovered()) return
+    setPressed(false)
+    setHovered(false)
+    onDirty()
+  }
+
+  target.addEventListener('pointerdown', onDown)
+  target.addEventListener('pointerup', onUp)
+  target.addEventListener('pointercancel', onUp)
+  target.addEventListener('pointerenter', onEnter)
+  target.addEventListener('pointerleave', onLeave)
+
+  return () => {
+    target.removeEventListener('pointerdown', onDown)
+    target.removeEventListener('pointerup', onUp)
+    target.removeEventListener('pointercancel', onUp)
+    target.removeEventListener('pointerenter', onEnter)
+    target.removeEventListener('pointerleave', onLeave)
+  }
+}
+
 export function GlassLayer({
   material = 'clear',
   droplet = 'none',
@@ -1271,32 +1333,23 @@ export function GlassLayer({
       dirty()
     })
     const unlit = () => lightOf.delete(host)
-    const onDown = () => {
-      if (!swell || isDisabled()) return
-      pressed = true
-      engine.wake()
-    }
-    const onUp = () => {
-      pressed = false
-      engine.wake()
-    }
-    const onEnter = (e: PointerEvent) => {
-      if (!swell || e.pointerType !== 'mouse' || isDisabled()) return
-      hovered = true
-      dirty()
-    }
-    const onLeave = () => {
-      pressed = false
-      hovered = false
-      dirty()
-    }
     const target: HTMLElement = (trigger ? host.closest<HTMLElement>(trigger) : null) ?? host
     if (target !== host) view.pressArea = target
-    target.addEventListener('pointerdown', onDown)
-    target.addEventListener('pointerup', onUp)
-    target.addEventListener('pointercancel', onUp)
-    target.addEventListener('pointerenter', onEnter)
-    target.addEventListener('pointerleave', onLeave)
+    const detachPointerListeners = attachGlassPointerListeners({
+      target,
+      swell,
+      isDisabled,
+      getPressed: () => pressed,
+      setPressed: (value) => {
+        pressed = value
+      },
+      getHovered: () => hovered,
+      setHovered: (value) => {
+        hovered = value
+      },
+      onWake: () => engine.wake(),
+      onDirty: dirty,
+    })
     const io = new IntersectionObserver(([entry]) => {
       view.visible = entry.isIntersecting
       dirty()
@@ -1345,11 +1398,7 @@ export function GlassLayer({
       host.removeEventListener('glass-measure', dirty)
       mo.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
-      target.removeEventListener('pointerdown', onDown)
-      target.removeEventListener('pointerup', onUp)
-      target.removeEventListener('pointercancel', onUp)
-      target.removeEventListener('pointerenter', onEnter)
-      target.removeEventListener('pointerleave', onLeave)
+      detachPointerListeners()
       delete host.dataset.glassReady
       delete host.dataset.glassTone
       host.style.removeProperty('--glass-bend')
