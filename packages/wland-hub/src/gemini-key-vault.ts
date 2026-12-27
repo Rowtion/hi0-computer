@@ -10,7 +10,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { maskApiKey, type ProviderSecretStore } from '@hi0/managed-agent';
+import {
+  extractModelInfosFromPayload,
+  maskApiKey,
+  type ProviderSecretStore,
+} from '@hi0/managed-agent';
 import { redactSecretText } from './redaction.js';
 
 export type GeminiSecretStorageBackend =
@@ -38,6 +42,7 @@ export type GeminiKeyValidationResult =
       ok: true;
       latencyMs: number;
       modelsCount: number;
+      discoveredModels: string[];
     }
   | {
       ok: false;
@@ -224,10 +229,17 @@ export async function validateGeminiApiKey(
     if (res.ok) {
       const payload = (await res.json().catch(() => ({}))) as { models?: unknown[] };
       const modelsCount = Array.isArray(payload?.models) ? payload.models.length : 0;
+      const discoveredModels = extractModelInfosFromPayload(
+        payload,
+        'gemini',
+        undefined,
+        'live',
+      ).map((info) => info.id);
       return {
         ok: true,
         latencyMs,
         modelsCount,
+        discoveredModels,
       };
     }
 

@@ -267,6 +267,20 @@ function frontendModelRank(modelId: string, presetOrder: readonly string[]): num
   return 100;
 }
 
+function isSyntheticGoogleAutoId(modelId: string): boolean {
+  const low = modelId.trim().toLowerCase();
+  return low === 'auto' || low === 'hi0-auto' || low === 'hi0-google-auto' || low === 'gemini-auto';
+}
+
+function hasModernGoogleStackLiveId(ids: Iterable<string>): boolean {
+  for (const id of ids) {
+    if (/^(?:gemini-helium|gemini-4-[a-z0-9-]+)\b/i.test(id.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function mergeProviderModelInfos(sources: {
   liveInfos?: readonly ManagedModelInfo[];
   liveIds?: readonly string[];
@@ -302,18 +316,35 @@ export function mergeProviderModelInfos(sources: {
     byId.set(id, merged);
   };
 
-  for (const item of sources.presetInfos ?? []) {
-    upsert(item, item.source ?? 'catalog');
-  }
-  for (const id of sources.presetIds ?? []) {
-    upsert({ id }, 'preset');
-  }
   for (const item of sources.liveInfos ?? []) {
     upsert(item, 'live');
   }
   for (const id of sources.liveIds ?? []) {
     upsert({ id, source: 'live' }, 'live');
   }
+  const hasLiveDiscovery = byId.size > 0;
+  const liveHasModernGoogleStack = hasLiveDiscovery && hasModernGoogleStackLiveId(byId.keys());
+
+  if (!hasLiveDiscovery) {
+    for (const item of sources.presetInfos ?? []) {
+      upsert(item, item.source ?? 'catalog');
+    }
+    for (const id of sources.presetIds ?? []) {
+      upsert({ id }, 'preset');
+    }
+  } else if (liveHasModernGoogleStack) {
+    for (const item of sources.presetInfos ?? []) {
+      if (isSyntheticGoogleAutoId(item.id)) {
+        upsert(item, item.source ?? 'catalog');
+      }
+    }
+    for (const id of sources.presetIds ?? []) {
+      if (isSyntheticGoogleAutoId(id)) {
+        upsert({ id }, 'preset');
+      }
+    }
+  }
+
   for (const item of sources.entryInfos ?? []) {
     upsert(item, item.source ?? 'live');
   }

@@ -182,6 +182,7 @@ export function buildLibfxAgentOptionsAndSignature(
     const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
       model,
       GOOGLE_ROUTED_FAST_MODEL,
+      config.discoveredModels,
     );
     const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
     const googleFetch = createGoogleInteractionsFetch({

@@ -1987,4 +1987,65 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     assert.ok(receivedUserPrompts.includes('Focus on summary after step 2'));
     assert.ok(receivedUserPrompts.includes('Also include bullet points'));
   });
+
+  it('falls back from model auto to best discovered public Gemini model when key lacks modern Google stack', async () => {
+    const decisionRequests: string[] = [];
+    const interactionModels: string[] = [];
+    const events: ManagedDriverEvent[] = [];
+
+    const driver = new ManagedFxDriver({
+      resolveProviderConfig: async (): Promise<ManagedResolvedProviderConfig> => ({
+        providerId: 'gemini',
+        model: 'auto',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'AIzaSyPublicKeyOnly123456',
+        effortMode: 'auto_fast',
+        routingMode: 'official_google',
+        discoveredModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+      }),
+      onEvent: (ev) => events.push(ev),
+      fetchImpl: async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const rawText =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : '{}';
+        const body = JSON.parse(rawText) as Record<string, unknown>;
+        if (url.endsWith('/v1beta/decisions')) {
+          decisionRequests.push(url);
+          return new Response('{}', { status: 404 });
+        }
+        if (url.includes('/v1beta/interactions')) {
+          const requestedModel = String(body.model ?? '');
+          interactionModels.push(requestedModel);
+          const sse = [
+            `event: interaction.created\ndata: ${JSON.stringify({ event_type: 'interaction.created', interaction: { id: 'inter_pub_1', status: 'in_progress' } })}\n\n`,
+            `event: step.start\ndata: ${JSON.stringify({ event_type: 'step.start', index: 0, step: { type: 'model_output', content: [] } })}\n\n`,
+            `event: step.delta\ndata: ${JSON.stringify({ event_type: 'step.delta', index: 0, delta: { type: 'text', text: `Public reply from ${requestedModel}` } })}\n\n`,
+            `event: step.stop\ndata: ${JSON.stringify({ event_type: 'step.stop', index: 0 })}\n\n`,
+            `event: interaction.completed\ndata: ${JSON.stringify({ event_type: 'interaction.completed', interaction: { id: 'inter_pub_1', status: 'completed', usage: { total_input_tokens: 10, total_output_tokens: 5, total_tokens: 15 } } })}\n\n`,
+          ].join('');
+          return new Response(sse, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+    cleanups.push(() => driver.close());
+
+    const res = await (await driver.submitInput('sess_public_gemini', 'Summarize this file')).completion;
+    assert.equal(res.stopReason, 'end_turn');
+    assert.equal(decisionRequests.length, 0, 'Public Gemini key must not call /v1beta/decisions');
+    assert.deepEqual(interactionModels, ['gemini-2.5-pro']);
+    const turnStarted = events.find(
+      (e): e is Extract<ManagedDriverEvent, { type: 'turn.started' }> => e.type === 'turn.started',
+    );
+    assert.equal(turnStarted?.model, 'gemini-2.5-pro');
+  });
 });

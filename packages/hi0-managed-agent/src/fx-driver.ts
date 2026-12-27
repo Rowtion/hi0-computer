@@ -509,7 +509,13 @@ export class ManagedFxDriver {
     }
     const rawConfigured =
       this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : fallbackModel;
-    return resolveEffectiveGoogleFallbackModel(rawConfigured, GOOGLE_ROUTED_FAST_MODEL);
+    const discoveredModels =
+      this.latestConfig?.providerId === 'gemini' ? this.latestConfig.discoveredModels : undefined;
+    return resolveEffectiveGoogleFallbackModel(
+      rawConfigured,
+      GOOGLE_ROUTED_FAST_MODEL,
+      discoveredModels,
+    );
   }
 
   getEffortPolicy(): AdaptiveEffortPolicy {
@@ -1675,7 +1681,11 @@ export class ManagedFxDriver {
       useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
 
       activeModel = isNativeGoogle
-        ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+        ? resolveEffectiveGoogleFallbackModel(
+            config.model,
+            GOOGLE_ROUTED_FAST_MODEL,
+            config.discoveredModels,
+          )
         : config.model.trim() || preset.defaultModel;
 
       const agentAndSessionPromise = (async () => {
