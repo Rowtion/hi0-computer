@@ -882,6 +882,7 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
   const installDir = join(root, 'Program Files', 'Hi0');
   mkdirSync(join(installDir, 'runtime'), { recursive: true });
   writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
+  writeFileSync(join(installDir, 'unins000.exe'), 'MZ_UNINS');
 
   const installerBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0x90)]);
   const installerSha = sha256Hex(installerBytes);
@@ -1269,6 +1270,154 @@ test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', (
       chmodSync(roStageDir, 0o755);
     } catch {
       // Ignore
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows portable installs disable /api/system/update-check self-update, return releaseUrl, and reject /api/system/update-download with HTTP 400', async () => {
+  const prevSubject = process.env.HI0_WINDOWS_SIGNER_SUBJECT;
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-portable-http-'));
+  const portableDir = join(root, 'Hi0-portable');
+  const innoDir = join(root, 'Program Files', 'Hi0');
+  mkdirSync(join(portableDir, 'runtime'), { recursive: true });
+  writeFileSync(join(portableDir, 'Hi0.exe'), 'MZ_DUMMY');
+  writeFileSync(join(portableDir, 'hi0-portable.marker'), 'portable');
+  mkdirSync(join(innoDir, 'runtime'), { recursive: true });
+  writeFileSync(join(innoDir, 'Hi0.exe'), 'MZ_DUMMY');
+  writeFileSync(join(innoDir, 'unins000.exe'), 'MZ_UNINS');
+
+  const releaseUrl = 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.6.0';
+  const setupUrl = 'https://dl.hi0.app/releases/v0.6.0/Hi0-0.6.0-win-x64-setup.exe';
+  const kp = generateUpdateSigningKeyPair();
+  const signedManifest = signReleaseManifest(
+    {
+      version: '0.6.0',
+      releaseName: 'Hi0 v0.6.0',
+      releaseUrl,
+      platforms: {
+        'win32-x64': {
+          url: setupUrl,
+          sha256: 'd'.repeat(64),
+          sizeBytes: 90_000_000,
+        },
+      },
+    },
+    kp.privateKeyPem,
+  );
+  const mockManifestFetch = (async () =>
+    new Response(JSON.stringify(signedManifest), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as unknown as typeof fetch;
+
+  try {
+    process.env.HI0_WINDOWS_SIGNER_SUBJECT = 'CN=Hi0 Computer';
+    clearUpdateCheckCache();
+
+    // 1. Portable Windows install (even when HI0_APP_BUNDLE_PATH is forced externally and signer is set)
+    let portableDownloadStarted = false;
+    const portableUpdater = new MacAppUpdater({
+      cacheDir: join(root, 'cache-portable'),
+      targetAppPath: portableDir,
+      shellPid: 8888,
+      platform: 'win32',
+      expectedWindowsSignerSubject: 'CN=Hi0 Computer',
+    });
+    portableUpdater.startDownload = () => {
+      portableDownloadStarted = true;
+      throw new Error('startDownload must not be called on portable Windows installs');
+    };
+    const hubPortable = await createHubServer({
+      port: 0,
+      appUpdater: portableUpdater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.5.0',
+          platform: 'win32',
+          arch: 'x64',
+          publicKey: kp.publicKeyBase64,
+          fetchImpl: mockManifestFetch,
+        }),
+    });
+    try {
+      const checkRes = await fetch(`http://127.0.0.1:${hubPortable.port}/api/system/update-check?force=1`, {
+        headers: { 'X-Hi0-Session-Token': hubPortable.sessionToken },
+      });
+      assert.equal(checkRes.status, 200);
+      const checkJson = (await checkRes.json()) as {
+        ok: boolean;
+        updateAvailable: boolean;
+        canSelfUpdate: boolean;
+        releaseUrl: string;
+        downloadUrl: string;
+        sha256: string | null;
+      };
+      assert.equal(checkJson.ok, true);
+      assert.equal(checkJson.updateAvailable, true);
+      assert.equal(checkJson.canSelfUpdate, false);
+      assert.equal(checkJson.downloadUrl, releaseUrl);
+      assert.equal(checkJson.sha256, null);
+
+      const dlRes = await fetch(`http://127.0.0.1:${hubPortable.port}/api/system/update-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Hi0-Session-Token': hubPortable.sessionToken,
+        },
+        body: '{}',
+      });
+      assert.equal(dlRes.status, 400);
+      assert.equal(portableDownloadStarted, false);
+    } finally {
+      await hubPortable.close();
+    }
+
+    // 2. Standard signed Inno Setup install still returns canSelfUpdate: true and setup.exe downloadUrl
+    const innoUpdater = new MacAppUpdater({
+      cacheDir: join(root, 'cache-inno'),
+      targetAppPath: innoDir,
+      shellPid: 8889,
+      platform: 'win32',
+      expectedWindowsSignerSubject: 'CN=Hi0 Computer',
+    });
+    const hubInno = await createHubServer({
+      port: 0,
+      appUpdater: innoUpdater,
+      checkForUpdate: (opts) =>
+        checkForHi0Update({
+          ...opts,
+          currentVersion: '0.5.0',
+          platform: 'win32',
+          arch: 'x64',
+          publicKey: kp.publicKeyBase64,
+          fetchImpl: mockManifestFetch,
+        }),
+    });
+    try {
+      const checkRes = await fetch(`http://127.0.0.1:${hubInno.port}/api/system/update-check?force=1`, {
+        headers: { 'X-Hi0-Session-Token': hubInno.sessionToken },
+      });
+      assert.equal(checkRes.status, 200);
+      const checkJson = (await checkRes.json()) as {
+        ok: boolean;
+        updateAvailable: boolean;
+        canSelfUpdate: boolean;
+        downloadUrl: string;
+      };
+      assert.equal(checkJson.ok, true);
+      assert.equal(checkJson.updateAvailable, true);
+      assert.equal(checkJson.canSelfUpdate, true);
+      assert.equal(checkJson.downloadUrl, setupUrl);
+    } finally {
+      await hubInno.close();
+    }
+  } finally {
+    if (prevSubject === undefined) {
+      delete process.env.HI0_WINDOWS_SIGNER_SUBJECT;
+    } else {
+      process.env.HI0_WINDOWS_SIGNER_SUBJECT = prevSubject;
     }
     rmSync(root, { recursive: true, force: true });
   }

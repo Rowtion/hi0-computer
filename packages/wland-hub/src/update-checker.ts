@@ -275,6 +275,7 @@ function parseManifestUpdateResult(
   platform: NodeJS.Platform,
   arch: string,
   linuxPackageFormat?: 'appimage' | 'tarball',
+  windowsPackageFormat?: 'installer' | 'portable',
 ): UpdateCheckResult | null {
   if (!manifest || typeof manifest.version !== 'string' || !parseSemver(manifest.version)) {
     return null;
@@ -285,6 +286,7 @@ function parseManifestUpdateResult(
     typeof manifest.releaseUrl === 'string' && manifest.releaseUrl.trim()
       ? manifest.releaseUrl.trim()
       : DEFAULT_RELEASES_PAGE_URL;
+  const isPortableWindows = platform === 'win32' && windowsPackageFormat === 'portable';
   const platformKey = `${platform}-${arch}`;
   const formatSpecificArtifact =
     platform === 'linux' && linuxPackageFormat
@@ -293,10 +295,11 @@ function parseManifestUpdateResult(
           ? manifest.platforms?.[`${platformKey}-tar`]
           : undefined))
       : undefined;
-  const artifact =
-    formatSpecificArtifact ??
-    manifest.platforms?.[platformKey] ??
-    (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined);
+  const artifact = isPortableWindows
+    ? undefined
+    : (formatSpecificArtifact ??
+      manifest.platforms?.[platformKey] ??
+      (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined));
   const downloadUrl =
     typeof artifact?.url === 'string' && artifact.url.startsWith('https://')
       ? artifact.url.trim()
@@ -324,7 +327,7 @@ function parseManifestUpdateResult(
     currentVersion,
     latestVersion,
     updateAvailable,
-    ...(isUnsignedWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
+    ...(isUnsignedWindows || isPortableWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
     prerelease: Boolean(manifest.prerelease),
     releaseName:
       typeof manifest.releaseName === 'string' && manifest.releaseName.trim()
@@ -350,6 +353,8 @@ export async function checkForHi0Update(options: {
   arch?: string;
   /** Target Linux installation format (`appimage` or `tarball`) when resolving in-app update assets. */
   linuxPackageFormat?: 'appimage' | 'tarball';
+  /** Target Windows installation format (`installer` or `portable`); portable builds fall back to `releaseUrl`. */
+  windowsPackageFormat?: 'installer' | 'portable';
   /**
    * Optional Ed25519 public key or list of pinned keys (base64 raw/SPKI or PEM).
    * Falls back to `HI0_UPDATE_PUBLIC_KEY` env override when set, otherwise `DEFAULT_UPDATE_PUBLIC_KEYS`.
@@ -397,6 +402,7 @@ export async function checkForHi0Update(options: {
     !options.apiUrl &&
     !options.fetchImpl &&
     !options.linuxPackageFormat &&
+    options.windowsPackageFormat !== 'portable' &&
     options.publicKey === undefined &&
     !options.requireSignature &&
     !forAutoApply &&
@@ -565,6 +571,7 @@ export async function checkForHi0Update(options: {
             platform,
             arch,
             options.linuxPackageFormat,
+            options.windowsPackageFormat,
           );
           if (parsed) {
             parsed.signatureVerified = signatureVerified;
@@ -574,6 +581,7 @@ export async function checkForHi0Update(options: {
               !options.apiUrl &&
               !options.fetchImpl &&
               !options.linuxPackageFormat &&
+              options.windowsPackageFormat !== 'portable' &&
               options.publicKey === undefined &&
               !forAutoApply
             ) {
@@ -699,12 +707,15 @@ export async function checkForHi0Update(options: {
       typeof latest.html_url === 'string' && latest.html_url.trim()
         ? latest.html_url.trim()
         : DEFAULT_RELEASES_PAGE_URL;
-    const matchedAsset = selectReleaseDownloadAsset(
-      latest.assets,
-      platform,
-      arch,
-      options.linuxPackageFormat,
-    );
+    const isPortableWindows = platform === 'win32' && options.windowsPackageFormat === 'portable';
+    const matchedAsset = isPortableWindows
+      ? undefined
+      : selectReleaseDownloadAsset(
+          latest.assets,
+          platform,
+          arch,
+          options.linuxPackageFormat,
+        );
     const downloadUrl = matchedAsset?.browser_download_url ?? releaseUrl;
     const isMismatchedLinuxAsset =
       platform === 'linux' && Boolean(options.linuxPackageFormat) && !matchedAsset;
@@ -720,7 +731,7 @@ export async function checkForHi0Update(options: {
       currentVersion,
       latestVersion,
       updateAvailable,
-      ...(isUnsignedWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
+      ...(isUnsignedWindows || isPortableWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
       releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
       releaseUrl,
@@ -733,7 +744,9 @@ export async function checkForHi0Update(options: {
       notes,
       checkedAt: now,
     };
-    if (!options.manifestUrl && !options.apiUrl && !options.fetchImpl) cachedResult = result;
+    if (!options.manifestUrl && !options.apiUrl && !options.fetchImpl && options.windowsPackageFormat !== 'portable') {
+      cachedResult = result;
+    }
     return result;
   } catch (err) {
     return {

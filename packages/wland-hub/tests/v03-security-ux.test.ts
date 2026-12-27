@@ -899,6 +899,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     const installDir = join(tmpDir, 'install');
     mkdirSync(join(installDir, 'runtime'), { recursive: true });
     writeFileSync(join(installDir, 'Hi0.exe'), 'MZ-stub');
+    writeFileSync(join(installDir, 'unins000.exe'), 'MZ-unins');
     const fakeExe = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(1024, 0x90)]);
     const exeSha = createHash('sha256').update(fakeExe).digest('hex');
 

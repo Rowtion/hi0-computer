@@ -558,11 +558,19 @@ $PortableZip = Join-Path $DistDir "Hi0-$Version-win-$Arch-portable.zip"
 if (Test-Path $PortableZip) {
   Remove-Item -Force $PortableZip
 }
-$TarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
-if ($TarExe -and $TarExe.Source) {
-  Invoke-NativeCommand -FilePath $TarExe.Source -ArgumentList @('-a', '-c', '-f', $PortableZip, '-C', $StageDir, '.') -Description 'tar.exe portable ZIP creation'
-} else {
-  Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $PortableZip -CompressionLevel Optimal
+$PortableMarker = Join-Path $StageDir 'hi0-portable.marker'
+Set-Content -Path $PortableMarker -Value 'portable' -NoNewline -Encoding ASCII
+try {
+  $TarExe = Get-Command tar.exe -ErrorAction SilentlyContinue
+  if ($TarExe -and $TarExe.Source) {
+    Invoke-NativeCommand -FilePath $TarExe.Source -ArgumentList @('-a', '-c', '-f', $PortableZip, '-C', $StageDir, '.') -Description 'tar.exe portable ZIP creation'
+  } else {
+    Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $PortableZip -CompressionLevel Optimal
+  }
+} finally {
+  if (Test-Path $PortableMarker) {
+    Remove-Item -Force $PortableMarker
+  }
 }
 Write-Information "Built portable archive: $PortableZip"
 $ProducedArtifacts = @($PortableZip)

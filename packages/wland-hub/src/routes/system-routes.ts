@@ -923,7 +923,13 @@ export function createSystemRouteHandler(deps: {
         return true;
       }
       const linuxPackageFormat = deps.appUpdater.getLinuxTargetFormat?.();
-      const result = await checkForHi0Update({ force, linuxPackageFormat });
+      const windowsPackageFormat = deps.appUpdater.getWindowsTargetFormat?.();
+      const checkFn = deps.checkForUpdate ?? checkForHi0Update;
+      const result = await checkFn({
+        force,
+        ...(linuxPackageFormat ? { linuxPackageFormat } : {}),
+        ...(windowsPackageFormat === 'portable' ? { windowsPackageFormat } : {}),
+      });
       deps.sendJson(res, 200, {
         ...result,
         canSelfUpdate: deps.appUpdater.canSelfUpdate() && result.canSelfUpdate !== false,

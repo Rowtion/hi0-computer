@@ -432,3 +432,113 @@ test('checkForHi0Update fails closed without mirror failover on forged signature
     }
   }
 });
+
+test('checkForHi0Update returns releaseUrl and canSelfUpdate=false for Windows portable builds while keeping setup.exe for Inno Setup installs', async () => {
+  const prevSubject = process.env.HI0_WINDOWS_SIGNER_SUBJECT;
+  const kp = generateUpdateSigningKeyPair();
+  const releaseUrl = 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.6.0';
+  const setupUrl = 'https://dl.hi0.app/releases/v0.6.0/Hi0-0.6.0-win-x64-setup.exe';
+  const signedManifest = signReleaseManifest(
+    {
+      version: '0.6.0',
+      releaseName: 'Hi0 v0.6.0',
+      releaseUrl,
+      platforms: {
+        'win32-x64': {
+          url: setupUrl,
+          sha256: 'e'.repeat(64),
+          sizeBytes: 85_000_000,
+        },
+      },
+    },
+    kp.privateKeyPem,
+  );
+
+  try {
+    process.env.HI0_WINDOWS_SIGNER_SUBJECT = 'CN=Hi0 Computer';
+    clearUpdateCheckCache();
+
+    const manifestFetch = (async () =>
+      new Response(JSON.stringify(signedManifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    const portableManifestRes = await checkForHi0Update({
+      currentVersion: '0.5.0',
+      force: true,
+      platform: 'win32',
+      arch: 'x64',
+      windowsPackageFormat: 'portable',
+      publicKey: kp.publicKeyBase64,
+      fetchImpl: manifestFetch,
+    });
+    assert.equal(portableManifestRes.ok, true);
+    assert.equal(portableManifestRes.updateAvailable, true);
+    assert.equal(portableManifestRes.canSelfUpdate, false);
+    assert.equal(portableManifestRes.downloadUrl, releaseUrl);
+    assert.equal(portableManifestRes.sha256, null);
+    assert.equal(portableManifestRes.sizeBytes, null);
+
+    const installerManifestRes = await checkForHi0Update({
+      currentVersion: '0.5.0',
+      force: true,
+      platform: 'win32',
+      arch: 'x64',
+      windowsPackageFormat: 'installer',
+      publicKey: kp.publicKeyBase64,
+      fetchImpl: manifestFetch,
+    });
+    assert.equal(installerManifestRes.ok, true);
+    assert.equal(installerManifestRes.updateAvailable, true);
+    assert.notEqual(installerManifestRes.canSelfUpdate, false);
+    assert.equal(installerManifestRes.downloadUrl, setupUrl);
+    assert.equal(installerManifestRes.sha256, 'e'.repeat(64));
+    assert.equal(installerManifestRes.sizeBytes, 85_000_000);
+
+    // Also verify GitHub Releases API fallback returns releaseUrl (not setup.exe) for portable Windows
+    const githubFallbackFetch = (async (input: string | URL | Request) => {
+      if (String(input).includes('latest.json')) {
+        return new Response('unavailable', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'v0.6.0',
+            name: 'Hi0 v0.6.0',
+            draft: false,
+            html_url: releaseUrl,
+            assets: [
+              {
+                name: 'Hi0-0.6.0-win-x64-setup.exe',
+                browser_download_url: setupUrl,
+              },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const portableApiRes = await checkForHi0Update({
+      currentVersion: '0.5.0',
+      force: true,
+      platform: 'win32',
+      arch: 'x64',
+      windowsPackageFormat: 'portable',
+      requireSignature: false,
+      allowUnsignedFallback: true,
+      fetchImpl: githubFallbackFetch,
+    });
+    assert.equal(portableApiRes.ok, true);
+    assert.equal(portableApiRes.source, 'github-api');
+    assert.equal(portableApiRes.canSelfUpdate, false);
+    assert.equal(portableApiRes.downloadUrl, releaseUrl);
+  } finally {
+    if (prevSubject === undefined) {
+      delete process.env.HI0_WINDOWS_SIGNER_SUBJECT;
+    } else {
+      process.env.HI0_WINDOWS_SIGNER_SUBJECT = prevSubject;
+    }
+  }
+});

@@ -791,8 +791,29 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
   writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
 
   try {
-    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
+    // Legacy portable folder (Hi0.exe + runtime without unins000.exe) is rejected
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), false);
     assert.equal(isValidSelfUpdateTargetApp(dir, 'win32'), false);
+
+    // Adding unins000.exe marks a standard Inno Setup installation
+    writeFileSync(join(installDir, 'unins000.exe'), 'MZ_UNINS');
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
+
+    // Presence of hi0-portable.marker disables self-update even if unins000.exe exists
+    const portableMarker = join(installDir, 'hi0-portable.marker');
+    writeFileSync(portableMarker, 'portable');
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), false);
+    const portableUpdater = new MacAppUpdater({
+      cacheDir,
+      targetAppPath: installDir,
+      shellPid: 4321,
+      platform: 'win32',
+      verifyWindowsAuthenticode: false,
+    });
+    assert.equal(portableUpdater.canSelfUpdate(), false);
+    assert.equal(portableUpdater.getWindowsTargetFormat(), 'portable');
+    rmSync(portableMarker, { force: true });
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
 
     // Unsigned Windows builds without configured signer subject/thumbprint return canSelfUpdate=false
     const unsignedUpdater = new MacAppUpdater({
