@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { maskApiKey, type ProviderSecretStore } from '@hi0/managed-agent';
+import { proxyFetch } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 
 export type GeminiSecretStorageBackend =
@@ -200,7 +201,7 @@ export async function validateGeminiApiKey(
     };
   }
 
-  const fetchFn = options.fetchImpl ?? fetch;
+  const fetchFn = options.fetchImpl ?? proxyFetch;
   const base = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE).replace(/\/+$/, '');
   const endpoint = base.endsWith('/v1beta') ? `${base}/models` : `${base}/v1beta/models`;
   const timeoutMs = Math.max(1000, options.timeoutMs ?? VALIDATION_TIMEOUT_MS);
