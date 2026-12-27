@@ -2696,6 +2696,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getOrbStyle: () => desktopBridgeRef?.getDesktopCustomization().orbStyle ?? null,
     updateOrbStyle: (patch) =>
       desktopBridgeRef?.updateDesktopCustomization({ orbStyle: patch }).orbStyle ?? null,
+    getShellStyle: () => desktopBridgeRef?.getDesktopCustomization().shellStyle ?? null,
+    updateShellStyle: ({ reset, ...shellPatch }) =>
+      desktopBridgeRef?.updateDesktopCustomization({
+        ...(reset ? { resetShellStyle: true } : {}),
+        ...(Object.keys(shellPatch).length > 0 ? { shellStyle: shellPatch } : {}),
+      }).shellStyle ?? null,
     openSettingsRoute: (route, source) => {
       seq += 1;
       broadcastControlEvent({

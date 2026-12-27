@@ -244,6 +244,16 @@ export function useDesktopCustomization(enabled = true) {
     [],
   );
 
+  const updateShellStyle = useCallback(
+    (patch: Partial<Hi0ShellStyleSpec>) => patchDesktopCustomization({ shellStyle: patch }),
+    [],
+  );
+
+  const resetShellStyle = useCallback(
+    () => patchDesktopCustomization({ resetShellStyle: true }),
+    [],
+  );
+
   const removeWidget = useCallback(
     (id: string) => patchDesktopCustomization({ removeWidgetId: id }),
     [],
@@ -269,6 +279,8 @@ export function useDesktopCustomization(enabled = true) {
   return {
     ...snap,
     updateOrbStyle,
+    updateShellStyle,
+    resetShellStyle,
     removeWidget,
     clearWidgets,
     updateWidget,

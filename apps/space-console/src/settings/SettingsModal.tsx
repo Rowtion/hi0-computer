@@ -82,6 +82,9 @@ const ConnectorsSettingsSection = lazyWithReload(() =>
 const DiagnosticsSettingsSection = lazyWithReload(() =>
   import('./DiagnosticsSettingsSection').then((m) => ({ default: m.DiagnosticsSettingsSection })),
 );
+const ShellStyleSettingsSection = lazyWithReload(() =>
+  import('./ShellStyleSettingsSection').then((m) => ({ default: m.ShellStyleSettingsSection })),
+);
 
 const HI0_OS_VERSION = '0.4.0';
 
@@ -1727,6 +1730,10 @@ export function SettingsModal({
                           </RadioGroup.Root>
                         </div>
                       </section>
+
+                      <Suspense fallback={null}>
+                        <ShellStyleSettingsSection />
+                      </Suspense>
 
                       <WallpaperSettingsSection
                         active={open && currentRoute === 'appearance'}

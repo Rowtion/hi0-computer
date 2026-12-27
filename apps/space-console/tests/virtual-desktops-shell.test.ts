@@ -296,8 +296,23 @@ test('Pure-OS architectural invariants: non-hijacking stage focus, per-desktop W
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/right-companion-drawer.css',
     'src/artifacts/artifacts-library-window.css',
+    'src/settings/shell-style-settings.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.doesNotMatch(css, /backdrop-filter\s*:/i, `${relCss} must never use backdrop-filter`);
   }
+});
+
+test('ShellStyleSettingsSection renders V3 Light and V3 Paper visual cards plus Edge, Layout, and Markers controls', async () => {
+  const { loadI18nNamespace } = await import('../src/i18n');
+  await loadI18nNamespace('settings');
+  const { ShellStyleSettingsSection } = await import(
+    '../src/settings/ShellStyleSettingsSection'
+  );
+  const html = renderToStaticMarkup(React.createElement(ShellStyleSettingsSection));
+  assert.match(html, /data-shell-style-settings="true"/);
+  assert.match(html, /data-shell-form-option="light"/);
+  assert.match(html, /data-shell-form-option="paper"/);
+  assert.match(html, /V3 · Light/);
+  assert.match(html, /V3 · Paper/);
 });

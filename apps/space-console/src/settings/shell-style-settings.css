@@ -1,0 +1,187 @@
+/* Shibumi Programmable Shell Rail Style Settings (Appearance Section)
+ * Strictly token-driven, zero raw color literals, zero px border-radius.
+ */
+
+.hi0-shellset {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hi0-shellset__subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-shellset__forms {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hi0-shellset__form-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  text-align: left;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shellset__form-card:hover {
+  border-color: var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.hi0-shellset__form-card[data-selected='true'] {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.hi0-shellset__preview {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  height: 68px;
+  padding: 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface);
+  overflow: hidden;
+}
+
+.hi0-shellset__preview-rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  width: 14px;
+  flex-shrink: 0;
+}
+
+.hi0-shellset__preview-rail--paper::before {
+  content: '';
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--md-sys-color-outline);
+}
+
+.hi0-shellset__preview-bead {
+  position: relative;
+  z-index: 1;
+  width: 12px;
+  height: 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface-container-highest);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.hi0-shellset__preview-bead--top {
+  height: 26px;
+  padding: 3px 0;
+}
+
+.hi0-shellset__preview--paper .hi0-shellset__preview-bead {
+  border-radius: var(--radius-xs);
+  background: var(--hi0-card);
+  border-color: var(--hi0-border);
+}
+
+.hi0-shellset__preview-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--md-sys-color-outline);
+}
+
+.hi0-shellset__preview-dot--active {
+  background: var(--md-sys-color-primary);
+}
+
+.hi0-shellset__preview-canvas {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container-low);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+}
+
+.hi0-shellset__preview-win {
+  width: 78%;
+  height: 100%;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface-container);
+}
+
+.hi0-shellset__form-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hi0-shellset__form-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-shellset__form-desc {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-shellset__pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hi0-shellset__pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shellset__pill:hover {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-shellset__pill[data-active='true'] {
+  background: var(--md-sys-color-secondary-container);
+  border-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-secondary-container);
+}

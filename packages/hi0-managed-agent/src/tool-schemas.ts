@@ -148,6 +148,32 @@ export function buildHi0SystemSettingsParametersSchema(
           enum: [...ORB_EYE_STYLES],
           description: 'Spirit Orb eye expression.',
         },
+        shellForm: {
+          type: 'string',
+          enum: ['light', 'paper'],
+          description:
+            'Shibumi shell rail visual form, independent of wallpaper theme: "light" (V3 · Light strokes on dark plate) or "paper" (V3 · Paper warm washi strips on a thread).',
+        },
+        shellEdge: {
+          type: 'string',
+          enum: ['left', 'right'],
+          description: 'Screen edge where the Shibumi shell rail docks ("left" or "right").',
+        },
+        shellLayout: {
+          type: 'string',
+          enum: ['split', 'floating', 'merged'],
+          description: 'Shibumi shell rail bead arrangement ("split", "floating", or "merged").',
+        },
+        shellMarkers: {
+          type: 'string',
+          enum: ['numeral', 'kanji', 'stroke'],
+          description:
+            'Virtual desktop slot marker style ("numeral" = 1/2/3, "kanji" = 一/二/三, "stroke" = minimal vertical light stroke).',
+        },
+        shellReset: {
+          type: 'boolean',
+          description: 'Set true to reset the Shibumi shell rail back to default V3 · Light styling.',
+        },
         openSettings: {
           type: 'string',
           enum: [...SETTINGS_OPEN_TARGETS],

@@ -216,6 +216,11 @@ export interface Hi0SystemControlPatch {
   orbEyeColor?: string;
   orbSilhouette?: AgentOrbSilhouette;
   orbEyeStyle?: AgentOrbEyeStyle;
+  shellForm?: 'light' | 'paper';
+  shellEdge?: 'left' | 'right';
+  shellLayout?: 'split' | 'floating' | 'merged';
+  shellMarkers?: 'numeral' | 'kanji' | 'stroke';
+  shellReset?: boolean;
   openSettings?: Hi0SettingsRouteTarget;
 }
 
@@ -545,6 +550,81 @@ export function normalizeHi0SystemControlPatch(
     VALID_ORB_EYES.has(args.orbEyeStyle.trim().toLowerCase() as AgentOrbEyeStyle)
   ) {
     patch.orbEyeStyle = args.orbEyeStyle.trim().toLowerCase() as AgentOrbEyeStyle;
+    hasField = true;
+  }
+
+  const rawShellForm =
+    typeof (args.shellForm ?? args.railForm ?? args.barForm) === 'string'
+      ? String(args.shellForm ?? args.railForm ?? args.barForm)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellForm) {
+    if (/paper|washi|和纸|纸|书签|纸条/.test(rawShellForm)) {
+      patch.shellForm = 'paper';
+      hasField = true;
+    } else if (/light|obsidian|stroke|光刻|暗板|默认|暗色/.test(rawShellForm)) {
+      patch.shellForm = 'light';
+      hasField = true;
+    }
+  }
+
+  const rawShellEdge =
+    typeof (args.shellEdge ?? args.railEdge ?? args.barEdge) === 'string'
+      ? String(args.shellEdge ?? args.railEdge ?? args.barEdge)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellEdge) {
+    if (/right|右/.test(rawShellEdge)) {
+      patch.shellEdge = 'right';
+      hasField = true;
+    } else if (/left|左/.test(rawShellEdge)) {
+      patch.shellEdge = 'left';
+      hasField = true;
+    }
+  }
+
+  const rawShellLayout =
+    typeof (args.shellLayout ?? args.railLayout ?? args.barLayout) === 'string'
+      ? String(args.shellLayout ?? args.railLayout ?? args.barLayout)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellLayout) {
+    if (/merged|merge|一体|合并|整条/.test(rawShellLayout)) {
+      patch.shellLayout = 'merged';
+      hasField = true;
+    } else if (/floating|float|胶囊|悬浮/.test(rawShellLayout)) {
+      patch.shellLayout = 'floating';
+      hasField = true;
+    } else if (/split|分立|三珠|分散/.test(rawShellLayout)) {
+      patch.shellLayout = 'split';
+      hasField = true;
+    }
+  }
+
+  const rawShellMarkers =
+    typeof (args.shellMarkers ?? args.railMarkers) === 'string'
+      ? String(args.shellMarkers ?? args.railMarkers)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellMarkers) {
+    if (/kanji|chinese|hanzi|汉字|中文|大写/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'kanji';
+      hasField = true;
+    } else if (/stroke|line|bar|光刻|竖线|线条/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'stroke';
+      hasField = true;
+    } else if (/numeral|number|digit|数字|阿拉伯/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'numeral';
+      hasField = true;
+    }
+  }
+
+  if (args.shellReset === true || args.resetShellStyle === true) {
+    patch.shellReset = true;
     hasField = true;
   }
 
