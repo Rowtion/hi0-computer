@@ -47,10 +47,18 @@ import { createVmDriver, resolveVmRuntimeKind } from '../src/vm-driver-factory.j
 import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
+  defaultExecWsl as sharedDefaultExecWsl,
+  detectWindowsWslRuntime as sharedDetectWindowsWslRuntime,
+  execWslCommand,
+  isWslBinaryPath,
+  resolveModernWslBinary,
+} from '../src/wsl-runtime-probe.js';
+import {
   buildWslElevationLauncherCommand,
   buildWslInstallPowerShellScript,
   classifyWslElevationLaunchFailure,
   defaultExecWsl,
+  detectWindowsWslRuntime,
   evaluateWslInstallOutcome,
   parseWslInstallScriptResult,
   resolveWindowsSystem32Path,
@@ -3190,4 +3198,62 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+});
+
+test('wsl-runtime-probe exports are shared with wsl-vm-driver and resolve modern WSL binaries + decode UTF-16LE', async () => {
+  assert.equal(defaultExecWsl, sharedDefaultExecWsl);
+  assert.equal(detectWindowsWslRuntime, sharedDetectWindowsWslRuntime);
+
+  assert.equal(isWslBinaryPath('wsl.exe'), true);
+  assert.equal(isWslBinaryPath('C:\\Program Files\\WSL\\wsl.exe'), true);
+  assert.equal(isWslBinaryPath('/mnt/c/Program Files/WSL/wsl.exe'), true);
+  assert.equal(isWslBinaryPath('docker'), false);
+
+  const tmpPf = mkdtempSync(join(tmpdir(), 'hi0-pf-wsl-'));
+  try {
+    // Missing WSL dir -> falls back to bare wsl.exe
+    assert.equal(resolveModernWslBinary({ ProgramFiles: tmpPf }), 'wsl.exe');
+
+    // Present wsl.exe + wslservice.exe -> resolves full path
+    const wslDir = join(tmpPf, 'WSL');
+    mkdirSync(wslDir, { recursive: true });
+    writeFileSync(join(wslDir, 'wsl.exe'), '', 'utf8');
+    writeFileSync(join(wslDir, 'wslservice.exe'), '', 'utf8');
+    assert.equal(resolveModernWslBinary({ ProgramFiles: tmpPf }), join(wslDir, 'wsl.exe'));
+  } finally {
+    rmSync(tmpPf, { recursive: true, force: true });
+  }
+
+  // execWslCommand decodes BOM-less UTF-16LE stderr on failure and forces WSL_UTF8=1 + buffer + windowsHide
+  let seenEnv: NodeJS.ProcessEnv | undefined;
+  let seenEncoding: unknown;
+  let seenWindowsHide: unknown;
+  await assert.rejects(
+    () =>
+      execWslCommand('C:\\Program Files\\WSL\\wsl.exe', ['--status'], {
+        timeoutMs: 3_000,
+        env: { CUSTOM_KEY: '1' },
+        execFileFn: async (_file, _args, options) => {
+          seenEnv = options?.env;
+          seenEncoding = options?.encoding;
+          seenWindowsHide = options?.windowsHide;
+          throw Object.assign(new Error('garbled'), {
+            code: 1,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.from('Catastrophic failure (0x8000ffff)\r\n', 'utf16le'),
+          });
+        },
+      }),
+    (err: unknown) => {
+      const e = err as Error & { stderr?: string; code?: number };
+      assert.equal(e.message, 'Catastrophic failure (0x8000ffff)');
+      assert.equal(e.stderr, 'Catastrophic failure (0x8000ffff)\n');
+      assert.equal(e.code, 1);
+      return true;
+    },
+  );
+  assert.equal(seenEnv?.WSL_UTF8, '1');
+  assert.equal(seenEnv?.CUSTOM_KEY, '1');
+  assert.equal(seenEncoding, 'buffer');
+  assert.equal(seenWindowsHide, true);
 });

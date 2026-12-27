@@ -12,18 +12,22 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { release, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, win32 } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import {
   decodeWslOutput,
-  execHostCommand,
   getDefaultGuestArch,
-  type HostCommandError,
   killProcessTree,
   normalizeWindowsDrivePath,
 } from './platform.js';
+import {
+  defaultExecWsl,
+  detectWindowsWslRuntime,
+  type WindowsWslRuntimePrecheck,
+  type WslRuntimePrecheckFn,
+} from './wsl-runtime-probe.js';
 import {
   BaseHttpGuestVmDriver,
   createZstdDecompressorStream,
@@ -50,11 +54,11 @@ export type WslExecFn = (
   signal?: AbortSignal,
 ) => Promise<{ stdout: string; stderr: string }>;
 
-export interface WindowsWslRuntimePrecheck {
-  hasModernWsl: boolean;
-  hasLegacyWin10Kernel: boolean;
-  modernWslExePath?: string;
-}
+export {
+  defaultExecWsl,
+  detectWindowsWslRuntime,
+  type WindowsWslRuntimePrecheck,
+};
 
 export interface WslVmDriverOptions extends VmDriverOptions {
   /** WSL2 distro name (defaults to 'Hi0Computer'). */
@@ -66,7 +70,7 @@ export interface WslVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
   execWsl?: WslExecFn;
   /** Optional zero-popup Windows WSL runtime pre-check override for unit testing. */
-  precheckWslRuntime?: () => Promise<WindowsWslRuntimePrecheck>;
+  precheckWslRuntime?: WslRuntimePrecheckFn;
   /** Optional spawn override for launching the background guest entrypoint. */
   spawnWsl?: (command: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
 }
@@ -98,66 +102,6 @@ function isVhdxGzipArchivePath(filePath: string): boolean {
 
 function isVhdxRawArchivePath(filePath: string): boolean {
   return /\.vhdx(?:\.part)?$/i.test(filePath);
-}
-
-export async function defaultExecWsl(
-  wslBin: string,
-  args: string[],
-  timeoutMs = 60_000,
-  signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string }> {
-  try {
-    const { stdout, stderr } = await execHostCommand(wslBin, args, {
-      env: { ...process.env, WSL_UTF8: '1' },
-      timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-      encoding: 'buffer',
-      windowsHide: true,
-      signal,
-    });
-    return {
-      stdout: decodeWslOutput(stdout),
-      stderr: decodeWslOutput(stderr),
-    };
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) {
-      throw err;
-    }
-    const hostErr = err as HostCommandError | undefined;
-    if (hostErr?.timedOut) {
-      const wrapped = new Error(
-        `wsl.exe timed out after ${timeoutMs}ms (${args.join(' ')})`,
-      ) as HostCommandError;
-      wrapped.code = hostErr.code ?? 'ETIMEDOUT';
-      wrapped.killed = hostErr.killed ?? true;
-      wrapped.timedOut = true;
-      wrapped.stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
-      wrapped.stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
-      throw wrapped;
-    }
-    if (hostErr && (hostErr.stdout !== undefined || hostErr.stderr !== undefined)) {
-      const stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
-      const stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
-      const wrapped = new Error(
-        stderr.trim() ||
-          stdout.trim() ||
-          `wsl.exe exited with code ${hostErr.code ?? 1} (${args.join(' ')})`,
-      ) as Error & {
-        stdout?: string;
-        stderr?: string;
-        code?: number | string | null;
-        signal?: NodeJS.Signals | null;
-      };
-      wrapped.stdout = stdout;
-      wrapped.stderr = stderr;
-      wrapped.code = hostErr.code ?? 1;
-      if (hostErr.signal !== undefined) {
-        wrapped.signal = hostErr.signal;
-      }
-      throw wrapped;
-    }
-    throw err;
-  }
 }
 
 export function resolveWindowsSystem32Path(
@@ -199,80 +143,6 @@ export function classifyWslElevationLaunchFailure(launchOutcome: {
     output: '未能获取管理员授权，请重新运行 Hi0 安装程序完成一键配置。',
   };
 }
-
-function queryWindowsRegistryKeyExists(keyPath: string, timeoutMs = 4_000): Promise<boolean> {
-  return new Promise((resolvePromise) => {
-    const child = spawn(resolveWindowsSystem32Path('reg.exe'), ['query', keyPath], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-      windowsHide: true,
-    });
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      killProcessTree(child);
-      resolvePromise(false);
-    }, timeoutMs);
-    child.on('error', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(false);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(code === 0);
-    });
-  });
-}
-
-/**
- * Inspect whether modern WSL2 (`WslService` MSI/MSIX) or legacy Windows 10 WSL2 kernel
- * is installed WITHOUT spawning `wsl.exe`.
- *
- * Why: on Windows 11 24H2/25H2, calling `C:\Windows\System32\wsl.exe --status` when DISM
- * enabled the inbox WSL feature but modern WSL 2 MSI/MSIX is not yet installed causes
- * `wsl.exe` itself to pop up a visible elevated Windows Terminal window saying
- * "Press any key to install Windows Subsystem for Linux" (bypassing `windowsHide: true`).
- */
-export async function detectWindowsWslRuntime(): Promise<WindowsWslRuntimePrecheck> {
-  if (process.platform !== 'win32') {
-    return { hasModernWsl: true, hasLegacyWin10Kernel: false };
-  }
-  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
-  const modernDir = join(programFiles, 'WSL');
-  const modernSvc = join(modernDir, 'wslservice.exe');
-  const modernExe = join(modernDir, 'wsl.exe');
-  if (existsSync(modernSvc)) {
-    return {
-      hasModernWsl: true,
-      hasLegacyWin10Kernel: false,
-      modernWslExePath: existsSync(modernExe) ? modernExe : undefined,
-    };
-  }
-  const hasWslServiceReg = await queryWindowsRegistryKeyExists(
-    'HKLM\\SYSTEM\\CurrentControlSet\\Services\\WslService',
-  );
-  if (hasWslServiceReg) {
-    return {
-      hasModernWsl: true,
-      hasLegacyWin10Kernel: false,
-      modernWslExePath: existsSync(modernExe) ? modernExe : undefined,
-    };
-  }
-  // Legacy Windows 10 (< build 22000) inbox WSL2 kernel (`wsl_update_x64.msi`)
-  const buildMatch = release().match(/^\d+\.\d+\.(\d+)/);
-  const osBuild = buildMatch ? Number(buildMatch[1]) : 0;
-  const legacyKernel = resolveWindowsSystem32Path(['lxss', 'tools', 'kernel']);
-  const hasLegacyWin10Kernel = osBuild > 0 && osBuild < 22000 && existsSync(legacyKernel);
-  return {
-    hasModernWsl: false,
-    hasLegacyWin10Kernel,
-  };
-}
-
 function parseWslDistroList(raw: string): string[] {
   return raw
     .split(/\r?\n/)

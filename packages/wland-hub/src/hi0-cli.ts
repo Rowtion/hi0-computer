@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -14,7 +13,6 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { DEFAULT_HI0_HUB_PORT, DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
 import {
   HOST_MCP_CLIENT_IDS,
@@ -23,7 +21,13 @@ import {
   type HostMcpClientId,
   type HostMcpClientStatus,
 } from './host-mcp.js';
-import { getDefaultBaseDataDir, type VmRuntimeKind } from './platform.js';
+import {
+  buildHostToolEnv,
+  decodeWslOutput,
+  execHostCommand,
+  getDefaultBaseDataDir,
+  type VmRuntimeKind,
+} from './platform.js';
 import { OsUserManager } from './users.js';
 import {
   executeUninstall,
@@ -39,8 +43,14 @@ import {
   signReleaseManifest,
 } from './update-signature.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
-
-const execFileAsync = promisify(execFile);
+import {
+  detectWindowsWslRuntime,
+  execWslCommand,
+  isWslBinaryPath,
+  resolveModernWslBinary,
+  type WslHostExecFileFn,
+  type WslRuntimePrecheckFn,
+} from './wsl-runtime-probe.js';
 
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
 
@@ -121,6 +131,7 @@ export interface Hi0CliDeps {
     signal?: AbortSignal,
   ) => Promise<ExecResult>;
   signal?: AbortSignal;
+  precheckWslRuntimeFn?: WslRuntimePrecheckFn;
   baseDataDir?: string;
   workspaceDir?: string | null;
   appBundlePath?: string | null;
@@ -130,27 +141,73 @@ export interface Hi0CliDeps {
 
 const DEFAULT_HUB_URL = DEFAULT_HI0_HUB_URL;
 
-function defaultExecFn(
-  file: string,
-  args: string[],
-  timeoutMs = 5_000,
-  signal?: AbortSignal,
-): Promise<ExecResult> {
-  return execFileAsync(file, args, { timeout: timeoutMs, windowsHide: true, signal })
-    .then(({ stdout, stderr }) => ({
-      ok: true,
-      stdout: String(stdout ?? '').trim(),
-      stderr: String(stderr ?? '').trim(),
-    }))
-    .catch((err: unknown) => {
-      const e = err as { stdout?: string; stderr?: string; message?: string; code?: string };
+export function makeDefaultCliExecFn(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  execFileFn: WslHostExecFileFn = execHostCommand,
+): (file: string, args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<ExecResult> {
+  const toolEnv = buildHostToolEnv(env, platform);
+  return async (file, args, timeoutMs = 5_000, signal?: AbortSignal): Promise<ExecResult> => {
+    const isWsl = platform === 'win32' && isWslBinaryPath(file);
+    const resolvedFile =
+      isWsl && file.trim().toLowerCase() === 'wsl.exe' ? resolveModernWslBinary(env) : file;
+
+    if (isWsl) {
+      try {
+        const { stdout, stderr } = await execWslCommand(resolvedFile, args, {
+          timeoutMs,
+          signal,
+          env: toolEnv,
+          execFileFn,
+        });
+        return {
+          ok: true,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+        };
+      } catch (err: unknown) {
+        const e = err as {
+          stdout?: Buffer | string;
+          stderr?: Buffer | string;
+          message?: string;
+          code?: string | number | null;
+        };
+        const stdout = decodeWslOutput(e?.stdout ?? '').trim();
+        const stderr = decodeWslOutput(e?.stderr ?? '').trim();
+        return {
+          ok: false,
+          stdout,
+          stderr,
+          error:
+            e?.code === 'ENOENT'
+              ? `${resolvedFile} not found in PATH`
+              : decodeWslOutput(e?.message ?? String(err)).trim(),
+        };
+      }
+    }
+
+    try {
+      const { stdout, stderr } = await execFileFn(resolvedFile, args, {
+        timeout: timeoutMs,
+        env: toolEnv,
+        windowsHide: true,
+        signal,
+      });
+      return {
+        ok: true,
+        stdout: String(stdout ?? '').trim(),
+        stderr: String(stderr ?? '').trim(),
+      };
+    } catch (err: unknown) {
+      const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string; code?: string };
       return {
         ok: false,
         stdout: String(e?.stdout ?? '').trim(),
         stderr: String(e?.stderr ?? '').trim(),
-        error: e?.code === 'ENOENT' ? `${file} not found in PATH` : (e?.message ?? String(err)),
+        error: e?.code === 'ENOENT' ? `${resolvedFile} not found in PATH` : (e?.message ?? String(err)),
       };
-    });
+    }
+  };
 }
 
 export function normalizeHubUrl(raw?: string): string {
@@ -380,8 +437,15 @@ async function checkVmRuntime(
     timeoutMs?: number,
     signal?: AbortSignal,
   ) => Promise<ExecResult>,
-  signal?: AbortSignal,
+  options: {
+    platform: NodeJS.Platform;
+    env: NodeJS.ProcessEnv;
+    hasCustomExecFn: boolean;
+    precheckWslRuntimeFn?: WslRuntimePrecheckFn;
+    signal?: AbortSignal;
+  },
 ): Promise<DoctorCheckItem> {
+  const signal = options.signal;
   const abortedItem = (label: string, runtime: string): DoctorCheckItem => ({
     id: 'vm-runtime',
     label,
@@ -444,22 +508,49 @@ async function checkVmRuntime(
 
   if (runtimeKind === 'wsl2') {
     if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
-    const st = await execFn('wsl.exe', ['--status'], 5_000, signal);
+    let wslBin = 'wsl.exe';
+    if (options.precheckWslRuntimeFn || (options.platform === 'win32' && !options.hasCustomExecFn)) {
+      const precheck = await (options.precheckWslRuntimeFn
+        ? options.precheckWslRuntimeFn()
+        : detectWindowsWslRuntime(options.env));
+      if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
+      if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
+        return {
+          id: 'vm-runtime',
+          label: 'VM Runtime (WSL 2)',
+          status: 'fail',
+          detail: 'WSL 2 runtime is not installed',
+          advice: 'Run `wsl --install` or launch Hi0 Computer on Windows for guided WSL 2 setup.',
+          code: 'vm_wsl2_unavailable',
+          params: { runtime: 'WSL 2' },
+        };
+      }
+      if (precheck.modernWslExePath) {
+        wslBin = precheck.modernWslExePath;
+      }
+    }
+
+    const st = await execFn(wslBin, ['--status'], 5_000, signal);
     if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
     if (!st.ok) {
+      const detail =
+        decodeWslOutput(st.error || '').trim() ||
+        decodeWslOutput(st.stderr || '').trim() ||
+        decodeWslOutput(st.stdout || '').trim() ||
+        'WSL 2 not available';
       return {
         id: 'vm-runtime',
         label: 'VM Runtime (WSL 2)',
         status: 'fail',
-        detail: st.error || 'WSL 2 not available',
+        detail,
         advice: 'Run `wsl --install` or launch Hi0 Computer on Windows for guided WSL 2 setup.',
         code: 'vm_wsl2_unavailable',
         params: { runtime: 'WSL 2' },
       };
     }
-    const list = await execFn('wsl.exe', ['-l', '-q'], 5_000, signal);
+    const list = await execFn(wslBin, ['-l', '-q'], 5_000, signal);
     if (signal?.aborted) return abortedItem('VM Runtime (WSL 2)', 'WSL 2');
-    const hasDistro = list.ok && /(?:hi0-computer|hi0computer)/i.test(list.stdout.replace(/\0/g, ''));
+    const hasDistro = list.ok && /(?:hi0-computer|hi0computer)/i.test(decodeWslOutput(list.stdout));
     return hasDistro
       ? {
           id: 'vm-runtime',
@@ -619,7 +710,7 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
   const env = deps.env ?? process.env;
   const hubUrl = normalizeHubUrl(deps.hubUrl ?? env.HI0_HUB_URL);
   const fetchFn = deps.fetchFn ?? fetch;
-  const execFn = deps.execFn ?? defaultExecFn;
+  const execFn = deps.execFn ?? makeDefaultCliExecFn(platform, env);
   const checkExists = deps.pathExists ?? existsSync;
   const runtimeKind = resolveVmRuntimeKind({
     runtime: env.HI0_VM_RUNTIME,
@@ -653,7 +744,13 @@ export async function runDoctor(deps: Hi0CliDeps = {}): Promise<DoctorReport> {
 
   // 2. VM runtime + 3. Hub health (parallel)
   const [vmCheck, hubCheck] = await Promise.all([
-    checkVmRuntime(runtimeKind, execFn, signal),
+    checkVmRuntime(runtimeKind, execFn, {
+      platform,
+      env,
+      hasCustomExecFn: Boolean(deps.execFn),
+      precheckWslRuntimeFn: deps.precheckWslRuntimeFn,
+      signal,
+    }),
     checkHubStatus(hubUrl, fetchFn, signal),
   ]);
   if (signal?.aborted) {
@@ -1479,6 +1576,7 @@ export async function runCli(
       appBundlePath: mergedDeps.appBundlePath,
       shellPid: mergedDeps.shellPid,
       execFn: mergedDeps.execFn,
+      precheckWslRuntimeFn: mergedDeps.precheckWslRuntimeFn,
       spawnDetachedCleanupFn: mergedDeps.spawnDetachedCleanupFn,
     };
     const uninstallOptions: UninstallOptions = {
