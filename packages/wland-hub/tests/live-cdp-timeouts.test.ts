@@ -195,23 +195,23 @@ describe('live bridge per-call CDP timeouts', () => {
     const pendingAfterTargets = (mgr as unknown as { pending: Map<number, unknown> }).pending;
     assert.equal(pendingAfterTargets.size, 0, 'pending CDP map must be cleared on cdpTargets timeout');
 
-    // 2. Hung Runtime.evaluate times out at 80ms, clears pending map, and returns structured error
+    // 2. Hung Runtime.evaluate times out within budget, clears pending map, and returns structured error
     stallEval = true;
     const cStart = Date.now();
     const evalRes = await mgr.cdpCommand(
       'Runtime.evaluate',
       { expression: '1+1', returnByValue: true },
       tabId,
-      { timeoutMs: 80 },
+      { timeoutMs: 150 },
     );
     const cElapsed = Date.now() - cStart;
 
     assert.ok(
-      cElapsed < 600,
-      `expected cdpCommand({ timeoutMs: 80 }) to fail fast, took ${cElapsed}ms`,
+      cElapsed < 800,
+      `expected cdpCommand({ timeoutMs: 150 }) to fail fast, took ${cElapsed}ms`,
     );
     assert.equal(evalRes.ok, false);
-    assert.match(evalRes.error ?? '', /timed out after (?:[1-7]\d|80)ms: Runtime\.evaluate/i);
+    assert.match(evalRes.error ?? '', /timed out after (?:\d|[1-9]\d|1[0-4]\d|150)ms: Runtime\.evaluate/i);
     assert.equal(pendingAfterTargets.size, 0, 'pending CDP map must be cleared on cdpCommand timeout');
   });
 

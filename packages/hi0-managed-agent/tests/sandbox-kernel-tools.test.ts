@@ -759,7 +759,17 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     let callStep = 0;
     const mockFetch = async (_url: string, init: RequestInit): Promise<Response> => {
       callStep += 1;
-      const bodyObj = JSON.parse(String(init.body ?? '{}')) as {
+      const rawBody =
+        typeof init.body === 'string'
+          ? init.body
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                'utf8',
+              )
+            : init.body instanceof ArrayBuffer
+              ? Buffer.from(init.body).toString('utf8')
+              : String(init.body ?? '{}');
+      const bodyObj = JSON.parse(rawBody || '{}') as {
         messages?: Array<Record<string, unknown>>;
       };
 

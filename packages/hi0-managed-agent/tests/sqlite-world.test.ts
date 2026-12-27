@@ -241,7 +241,7 @@ test('SqliteDurableWorld events, in-band writer fence, UTF-8 & binary streams, a
     assert.deepEqual(receivedAttempts, [1, 2]);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -256,7 +256,17 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
   let callNumber = 0;
   const mockFetch: FxFetch = async (url, init) => {
     assert.equal(url, 'https://mock-provider.hi0.invalid/v1/chat/completions');
-    const body = JSON.parse(String(init.body ?? '{}')) as {
+    const rawBody =
+      typeof init.body === 'string'
+        ? init.body
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+              'utf8',
+            )
+          : init.body instanceof ArrayBuffer
+            ? Buffer.from(init.body).toString('utf8')
+            : String(init.body ?? '{}');
+    const body = JSON.parse(rawBody || '{}') as {
       messages: Array<Record<string, unknown>>;
     };
     capturedRequests.push(body);
@@ -315,11 +325,15 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
   } as const;
 
   let sessionId = '';
+  let world1: SqliteDurableWorld | null = null;
+  let agent1: ReturnType<typeof createFxAgent> | null = null;
+  let world2: SqliteDurableWorld | null = null;
+  let agent2: ReturnType<typeof createFxAgent> | null = null;
 
   try {
     // Boot 1: Create session, execute tool call + assistant reply
-    const world1 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_1' });
-    const agent1 = createFxAgent({
+    world1 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_1' });
+    agent1 = createFxAgent({
       ...sharedAgentConfig,
       durability: createSqliteDurability(world1),
     });
@@ -345,11 +359,13 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
     assert.ok(turn1Events.includes('tool_end'));
 
     await agent1.close();
+    agent1 = null;
     await world1.close();
+    world1 = null;
 
     // Boot 2: Reopen on the SAME SQLite WAL file with a new bootId
-    const world2 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_2' });
-    const agent2 = createFxAgent({
+    world2 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_2' });
+    agent2 = createFxAgent({
       ...sharedAgentConfig,
       durability: createSqliteDurability(world2),
     });
@@ -391,9 +407,15 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
     assert.ok(thirdReqSerialized.includes('image/png'));
 
     await agent2.close();
+    agent2 = null;
     await world2.close();
+    world2 = null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await agent2?.close().catch(() => undefined);
+    await world2?.close().catch(() => undefined);
+    await agent1?.close().catch(() => undefined);
+    await world1?.close().catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -496,7 +518,7 @@ test('Simulated process crash lease takeover (bootId change) immediately frees o
     await agent.close();
     await recoveredWorld.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -927,7 +949,7 @@ test('SqliteDurableWorld batches stream writes and flushes buffered chunks befor
     );
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1018,7 +1040,7 @@ test('SqliteDurableWorld delivers 100 live token chunks immediately from memory 
     assert.equal(prepareCount, 0, 'Expected getStreamInfo and getStreamChunks to use pre-compiled statements');
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1101,7 +1123,7 @@ test('SqliteDurableWorld reconciles getStream cursors (startIndex=0 and negative
     assert.deepEqual(tailChunks, ['c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1270,7 +1292,7 @@ test('SqliteDurableWorld flushes pending stream chunks synchronously on run comp
     assert.equal(savepointCount, 0, `Expected zero SAVEPOINT calls during listEvents, got ${savepointCount}`);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1328,7 +1350,7 @@ test('SqliteDurableWorld preserves cross-connection stream tailing via streamPol
   } finally {
     await readerWorld.close();
     await writerWorld.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 

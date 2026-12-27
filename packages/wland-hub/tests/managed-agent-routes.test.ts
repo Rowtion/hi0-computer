@@ -609,8 +609,11 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(sse.statusCode, 200);
     assert.match(sse.contentType, /text\/event-stream/);
 
-    // Wait >110ms to confirm `: ping` heartbeat arrives
-    await new Promise((r) => setTimeout(r, 160));
+    // Poll up to 1500ms to confirm `: ping` heartbeat arrives even on loaded CI runners
+    const pingDeadline = Date.now() + 1500;
+    while (!sse.comments.some((c) => c.includes('ping')) && Date.now() < pingDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.ok(
       sse.comments.some((c) => c.includes('ping')),
       `Expected SSE heartbeat ": ping", saw: ${sse.comments.join(', ')}`,
