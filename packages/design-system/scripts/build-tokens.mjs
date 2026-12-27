@@ -50,6 +50,7 @@ function renderThemeVars(t, mode) {
     `  --hi0-control-hover: ${t.surface.controlHover};`,
     `  --hi0-control-active: ${t.surface.controlActive};`,
     `  --hi0-overlay: ${t.surface.overlay};`,
+    `  --hi0-photo-scrim: ${t.surface.photoScrim};`,
     `  --hi0-ink: ${t.ink.primary};`,
     `  --hi0-ink-strong: ${t.ink.strong};`,
     `  --hi0-ink-secondary: ${t.ink.secondary};`,
@@ -66,8 +67,10 @@ function renderThemeVars(t, mode) {
     `  --hi0-focus-ring: ${t.focus.ring};`,
     `  --hi0-success: ${t.signal.success};`,
     `  --hi0-success-soft: ${t.signal.successSoft};`,
+    `  --hi0-success-on: ${t.signal.successOn};`,
     `  --hi0-warning: ${t.signal.warning};`,
     `  --hi0-warning-soft: ${t.signal.warningSoft};`,
+    `  --hi0-warning-on: ${t.signal.warningOn};`,
     `  --hi0-danger: ${t.signal.danger};`,
     `  --hi0-danger-soft: ${t.signal.dangerSoft};`,
     `  --hi0-shadow-resting: ${t.shadow.resting};`,
@@ -181,8 +184,10 @@ function renderDarkObsidianScopeVars(darkTheme, obsidian) {
     `  --hi0-danger-soft: ${darkTheme.signal.dangerSoft};`,
     `  --hi0-warning: ${darkTheme.signal.warning};`,
     `  --hi0-warning-soft: ${darkTheme.signal.warningSoft};`,
+    `  --hi0-warning-on: ${darkTheme.signal.warningOn};`,
     `  --hi0-success: ${darkTheme.signal.success};`,
     `  --hi0-success-soft: ${darkTheme.signal.successSoft};`,
+    `  --hi0-success-on: ${darkTheme.signal.successOn};`,
   ].join('\n');
 }
 
@@ -288,7 +293,7 @@ ${renderThemeVars(themes.dark, 'dark')}
 ${renderThemeVars(themes.light, 'light')}
 }
 
-${scopes?.darkObsidian ? `[data-hi0-scope="dark-obsidian"] {\n${renderDarkObsidianScopeVars(themes.dark, scopes.darkObsidian)}\n}\n\n` : ''}.arc-ui {
+${scopes?.darkObsidian ? `[data-hi0-scope="dark-obsidian"] {\n${renderDarkObsidianScopeVars(themes.dark, scopes.darkObsidian)}\n}\n\n:root[data-theme="light"] [data-hi0-scope="dark-obsidian"],\n[data-hi0-theme="light"] [data-hi0-scope="dark-obsidian"] {\n${renderThemeVars(themes.light, 'light')}\n}\n\n` : ''}.arc-ui {
 ${renderArcBridgeVars(themes.light, 'light')}
 }
 

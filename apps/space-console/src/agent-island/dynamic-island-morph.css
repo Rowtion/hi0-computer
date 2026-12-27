@@ -782,23 +782,11 @@
   color: var(--hi0-ink);
 
   --hi0-card: #f5f6f8;
-  --hi0-overlay: #ffffff;
-  --hi0-sunken: #efeff2;
   --hi0-control-hover: rgba(17, 19, 24, 0.06);
-  --hi0-ink: #1c1f26;
-  --hi0-ink-strong: #111318;
-  --hi0-ink-secondary: #525866;
-  --hi0-ink-tertiary: #616775;
   --hi0-border-subtle: rgba(17, 19, 24, 0.06);
   --hi0-border: rgba(17, 19, 24, 0.09);
   --hi0-border-strong: rgba(17, 19, 24, 0.14);
-  --hi0-accent: #1868c4;
-  --hi0-accent-text: #1868c4;
   --hi0-accent-soft: rgba(24, 104, 196, 0.11);
-  --hi0-danger: #c93838;
-  --hi0-danger-soft: rgba(201, 56, 56, 0.11);
-  --hi0-warning: #b5660a;
-  --hi0-success: #16803f;
 }
 
 :root[data-theme='light'] .hi0-di-shell[data-state='working'] {
@@ -1364,9 +1352,9 @@
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: #22c55e;
+  background: var(--hi0-success);
   border: 2.5px solid #0c0f14;
-  color: #ffffff;
+  color: var(--hi0-success-on);
   display: grid;
   place-items: center;
   transform: scale(0);
@@ -1385,7 +1373,7 @@
 
 .hi0-di-orb-badge--upgrade {
   background: var(--hi0-warning);
-  color: var(--hi0-accent-on);
+  color: var(--hi0-warning-on);
 }
 
 .hi0-di-orb-item[data-upgrade='true'] .hi0-di-orb-circle {

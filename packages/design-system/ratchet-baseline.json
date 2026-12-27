@@ -32,11 +32,13 @@
     },
     "apps/space-console/src/agent-island/activity-hierarchy.css": {
       "hardcodedColors": 78,
-      "pixelRadii": 19
+      "pixelRadii": 19,
+      "lowOpacities": 3
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 264,
-      "pixelRadii": 5
+      "hardcodedColors": 250,
+      "pixelRadii": 5,
+      "lowOpacities": 3
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
@@ -80,7 +82,14 @@
     },
     "apps/space-console/src/components/hi0-browser.css": {
       "hardcodedColors": 65,
-      "pixelRadii": 56
+      "pixelRadii": 56,
+      "lowOpacities": 9
+    },
+    "apps/space-console/src/components/modal-suspense-fallback.css": {
+      "lowOpacities": 1
+    },
+    "apps/space-console/src/components/output-thumbnail.css": {
+      "lowOpacities": 1
     },
     "apps/space-console/src/components/space-idle-home.css": {
       "hardcodedColors": 25,
@@ -88,7 +97,8 @@
     },
     "apps/space-console/src/components/space-quick-look.css": {
       "hardcodedColors": 94,
-      "pixelRadii": 11
+      "pixelRadii": 11,
+      "lowOpacities": 1
     },
     "apps/space-console/src/components/stage-live-stream.css": {
       "hardcodedColors": 24,
@@ -99,8 +109,9 @@
       "pixelRadii": 2
     },
     "apps/space-console/src/console.css": {
-      "hardcodedColors": 219,
-      "pixelRadii": 48
+      "hardcodedColors": 214,
+      "pixelRadii": 48,
+      "lowOpacities": 10
     },
     "apps/space-console/src/managed-agent/AgentAvatar.tsx": {
       "tsxColors": 9
@@ -131,21 +142,26 @@
     },
     "apps/space-console/src/managed-agent/desktop-entries.css": {
       "hardcodedColors": 47,
-      "pixelRadii": 11
+      "pixelRadii": 11,
+      "lowOpacities": 3
     },
     "apps/space-console/src/managed-agent/intelligent-ui.css": {
-      "pixelRadii": 18
+      "pixelRadii": 18,
+      "lowOpacities": 1
     },
     "apps/space-console/src/managed-agent/live-voice-overlays.css": {
       "hardcodedColors": 22,
-      "pixelRadii": 16
+      "pixelRadii": 16,
+      "lowOpacities": 1
     },
     "apps/space-console/src/managed-agent/managed-session-view.css": {
-      "pixelRadii": 16
+      "pixelRadii": 16,
+      "lowOpacities": 2
     },
     "apps/space-console/src/managed-agent/managed-stage.css": {
       "hardcodedColors": 31,
-      "pixelRadii": 49
+      "pixelRadii": 49,
+      "lowOpacities": 6
     },
     "apps/space-console/src/native-apps/Hi0ActivityApp.tsx": {
       "rawButtons": 10,
@@ -161,12 +177,14 @@
       "tsxColors": 1
     },
     "apps/space-console/src/native-apps/hi0-activity.css": {
-      "hardcodedColors": 118,
-      "pixelRadii": 16
+      "hardcodedColors": 117,
+      "pixelRadii": 16,
+      "lowOpacities": 6
     },
     "apps/space-console/src/native-apps/outputs-gallery.css": {
       "hardcodedColors": 53,
-      "pixelRadii": 12
+      "pixelRadii": 12,
+      "lowOpacities": 2
     },
     "apps/space-console/src/onboarding/Hi0Onboarding.tsx": {
       "rawInputs": 1,
@@ -180,7 +198,11 @@
     },
     "apps/space-console/src/onboarding/onboarding.css": {
       "hardcodedColors": 149,
-      "pixelRadii": 51
+      "pixelRadii": 51,
+      "lowOpacities": 10
+    },
+    "apps/space-console/src/security/handoff.css": {
+      "lowOpacities": 1
     },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {
       "rawButtons": 3
@@ -208,8 +230,9 @@
       "pixelRadii": 28
     },
     "apps/space-console/src/settings/settings-macos.css": {
-      "hardcodedColors": 112,
-      "pixelRadii": 45
+      "hardcodedColors": 111,
+      "pixelRadii": 45,
+      "lowOpacities": 8
     },
     "apps/space-console/src/styles/global.css": {
       "pixelRadii": 1

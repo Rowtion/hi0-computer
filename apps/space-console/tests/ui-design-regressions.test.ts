@@ -642,12 +642,23 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
   // Strictly matte (glassBlur: 0px)
   assert.doesNotMatch(diCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
 
-  // Light-mode shell defines --hi0-accent-text: #1868c4 (>= 4.5:1 on white shell & #f5f6f8 card)
+  // Light-mode shell inherits canonical --hi0-accent-text (#1459AC) via generated-tokens.css (>= 4.5:1 on white shell & #f5f6f8 card)
   const lightShellBlock = diCss.match(/:root\[data-theme='light'\]\s+\.hi0-di-shell\s*\{([^}]*)\}/);
   assert.ok(lightShellBlock, 'Cloud Dynamic Island must define :root[data-theme="light"] .hi0-di-shell');
-  assert.match(lightShellBlock[1], /--hi0-accent-text:\s*#1868c4\s*;/i);
-  assert.ok(contrastRatio('#1868c4', '#ffffff') >= 4.5);
-  assert.ok(contrastRatio('#1868c4', '#f5f6f8') >= 4.5);
+  const generatedTokensCss = readFileSync(
+    resolve(consoleRoot, 'src/styles/generated-tokens.css'),
+    'utf8',
+  );
+  const lightObsidianBlock = generatedTokensCss.match(
+    /:root\[data-theme="light"\]\s+\[data-hi0-scope="dark-obsidian"\][^{]*\{([^}]*)\}/,
+  );
+  assert.ok(
+    lightObsidianBlock,
+    'generated-tokens.css must reset [data-hi0-scope="dark-obsidian"] under light theme',
+  );
+  assert.match(lightObsidianBlock[1], /--hi0-accent-text:\s*#1459ac\s*;/i);
+  assert.ok(contrastRatio('#1459AC', '#ffffff') >= 4.5);
+  assert.ok(contrastRatio('#1459AC', '#f5f6f8') >= 4.5);
 
   // Light-mode alert selector matches both [data-state='alert'] and [data-state='blocked']
   assert.match(

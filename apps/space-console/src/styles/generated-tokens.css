@@ -77,6 +77,7 @@
   --hi0-control-hover: #EAEAEF;
   --hi0-control-active: #E1E1E8;
   --hi0-overlay: #FFFFFF;
+  --hi0-photo-scrim: rgba(0, 0, 0, 0.58);
   --hi0-ink: #1C1F26;
   --hi0-ink-strong: #111318;
   --hi0-ink-secondary: #525866;
@@ -87,14 +88,16 @@
   --hi0-rim: rgba(255, 255, 255, 0.92);
   --hi0-accent: #1868C4;
   --hi0-accent-hover: #1459AC;
-  --hi0-accent-text: #1868C4;
+  --hi0-accent-text: #1459AC;
   --hi0-accent-soft: #EDF4FE;
   --hi0-accent-on: #FFFFFF;
   --hi0-focus-ring: #1868C4;
   --hi0-success: #126E35;
   --hi0-success-soft: rgba(22, 128, 63, 0.11);
+  --hi0-success-on: #FFFFFF;
   --hi0-warning: #914F06;
   --hi0-warning-soft: rgba(166, 93, 8, 0.12);
+  --hi0-warning-on: #FFFFFF;
   --hi0-danger: #B52C2C;
   --hi0-danger-soft: rgba(201, 56, 56, 0.11);
   --hi0-shadow-resting: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(17, 19, 24, 0.035), 0 10px 28px rgba(17, 19, 24, 0.045);
@@ -147,6 +150,7 @@
   --hi0-control-hover: #181F2B;
   --hi0-control-active: #1F2837;
   --hi0-overlay: #0B0E13;
+  --hi0-photo-scrim: rgba(0, 0, 0, 0.58);
   --hi0-ink: #EAF0F7;
   --hi0-ink-strong: #FFFFFF;
   --hi0-ink-secondary: #92A2B4;
@@ -163,8 +167,10 @@
   --hi0-focus-ring: #2474DB;
   --hi0-success: #2BC268;
   --hi0-success-soft: rgba(43, 194, 104, 0.14);
+  --hi0-success-on: #05070A;
   --hi0-warning: #F2A63B;
   --hi0-warning-soft: rgba(242, 166, 59, 0.14);
+  --hi0-warning-on: #05070A;
   --hi0-danger: #F06A6A;
   --hi0-danger-soft: rgba(240, 106, 106, 0.14);
   --hi0-shadow-resting: inset 0 1px 0 rgba(196, 226, 248, 0.11), 0 8px 24px rgba(0, 0, 0, 0.72), 0 20px 52px rgba(0, 0, 0, 0.82);
@@ -218,6 +224,7 @@
   --hi0-control-hover: #181F2B;
   --hi0-control-active: #1F2837;
   --hi0-overlay: #0B0E13;
+  --hi0-photo-scrim: rgba(0, 0, 0, 0.58);
   --hi0-ink: #EAF0F7;
   --hi0-ink-strong: #FFFFFF;
   --hi0-ink-secondary: #92A2B4;
@@ -234,8 +241,10 @@
   --hi0-focus-ring: #2474DB;
   --hi0-success: #2BC268;
   --hi0-success-soft: rgba(43, 194, 104, 0.14);
+  --hi0-success-on: #05070A;
   --hi0-warning: #F2A63B;
   --hi0-warning-soft: rgba(242, 166, 59, 0.14);
+  --hi0-warning-on: #05070A;
   --hi0-danger: #F06A6A;
   --hi0-danger-soft: rgba(240, 106, 106, 0.14);
   --hi0-shadow-resting: inset 0 1px 0 rgba(196, 226, 248, 0.11), 0 8px 24px rgba(0, 0, 0, 0.72), 0 20px 52px rgba(0, 0, 0, 0.82);
@@ -288,6 +297,7 @@
   --hi0-control-hover: #EAEAEF;
   --hi0-control-active: #E1E1E8;
   --hi0-overlay: #FFFFFF;
+  --hi0-photo-scrim: rgba(0, 0, 0, 0.58);
   --hi0-ink: #1C1F26;
   --hi0-ink-strong: #111318;
   --hi0-ink-secondary: #525866;
@@ -298,14 +308,16 @@
   --hi0-rim: rgba(255, 255, 255, 0.92);
   --hi0-accent: #1868C4;
   --hi0-accent-hover: #1459AC;
-  --hi0-accent-text: #1868C4;
+  --hi0-accent-text: #1459AC;
   --hi0-accent-soft: #EDF4FE;
   --hi0-accent-on: #FFFFFF;
   --hi0-focus-ring: #1868C4;
   --hi0-success: #126E35;
   --hi0-success-soft: rgba(22, 128, 63, 0.11);
+  --hi0-success-on: #FFFFFF;
   --hi0-warning: #914F06;
   --hi0-warning-soft: rgba(166, 93, 8, 0.12);
+  --hi0-warning-on: #FFFFFF;
   --hi0-danger: #B52C2C;
   --hi0-danger-soft: rgba(201, 56, 56, 0.11);
   --hi0-shadow-resting: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(17, 19, 24, 0.035), 0 10px 28px rgba(17, 19, 24, 0.045);
@@ -371,8 +383,83 @@
   --hi0-danger-soft: rgba(240, 106, 106, 0.14);
   --hi0-warning: #F2A63B;
   --hi0-warning-soft: rgba(242, 166, 59, 0.14);
+  --hi0-warning-on: #05070A;
   --hi0-success: #2BC268;
   --hi0-success-soft: rgba(43, 194, 104, 0.14);
+  --hi0-success-on: #05070A;
+}
+
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"],
+[data-hi0-theme="light"] [data-hi0-scope="dark-obsidian"] {
+  color-scheme: light;
+  /* Hi0 Canonical Semantic Tokens (light) */
+  --hi0-canvas: #F9F9FA;
+  --hi0-chrome: #F4F4F6;
+  --hi0-sidebar: #F5F5F7;
+  --hi0-sunken: #EFEFF2;
+  --hi0-card: #FFFFFF;
+  --hi0-control: #FFFFFF;
+  --hi0-control-hover: #EAEAEF;
+  --hi0-control-active: #E1E1E8;
+  --hi0-overlay: #FFFFFF;
+  --hi0-photo-scrim: rgba(0, 0, 0, 0.58);
+  --hi0-ink: #1C1F26;
+  --hi0-ink-strong: #111318;
+  --hi0-ink-secondary: #525866;
+  --hi0-ink-tertiary: #585E6C;
+  --hi0-border-subtle: rgba(17, 19, 24, 0.045);
+  --hi0-border: rgba(17, 19, 24, 0.46);
+  --hi0-border-strong: rgba(17, 19, 24, 0.64);
+  --hi0-rim: rgba(255, 255, 255, 0.92);
+  --hi0-accent: #1868C4;
+  --hi0-accent-hover: #1459AC;
+  --hi0-accent-text: #1459AC;
+  --hi0-accent-soft: #EDF4FE;
+  --hi0-accent-on: #FFFFFF;
+  --hi0-focus-ring: #1868C4;
+  --hi0-success: #126E35;
+  --hi0-success-soft: rgba(22, 128, 63, 0.11);
+  --hi0-success-on: #FFFFFF;
+  --hi0-warning: #914F06;
+  --hi0-warning-soft: rgba(166, 93, 8, 0.12);
+  --hi0-warning-on: #FFFFFF;
+  --hi0-danger: #B52C2C;
+  --hi0-danger-soft: rgba(201, 56, 56, 0.11);
+  --hi0-shadow-resting: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(17, 19, 24, 0.035), 0 10px 28px rgba(17, 19, 24, 0.045);
+  --hi0-shadow-raised: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
+  --hi0-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 12px 28px rgba(17, 19, 24, 0.07), 0 32px 72px rgba(17, 19, 24, 0.10);
+  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */
+  --hi0-icon-neutral: #555B68;
+  --hi0-icon-terminal: #1C1F26;
+  --hi0-icon-fill-opacity: 0.15;
+  /* Warning Handoff & Approval Banner Tokens (light) */
+  --hi0-handoff-bar-bg: #FFFBF2;
+  --hi0-handoff-bar-ink: #451A03;
+  --hi0-handoff-bar-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 0 0 1px rgb(217 119 6 / 34%), 0 6px 20px rgb(180 83 9 / 11%), 0 20px 48px rgb(17 19 24 / 10%);
+  --hi0-handoff-icon: #B45309;
+  --hi0-handoff-target-bg: rgb(217 119 6 / 10%);
+  --hi0-handoff-target-border: rgb(217 119 6 / 26%);
+  --hi0-handoff-target-ink: #92400E;
+  --hi0-handoff-orb-bg: #FFFBF2;
+  --hi0-handoff-orb-ink: #B45309;
+  --hi0-handoff-orb-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 0 0 1px rgb(217 119 6 / 34%), 0 6px 18px rgb(180 83 9 / 11%), 0 12px 28px rgb(17 19 24 / 8%);
+  --hi0-handoff-orb-hover-bg: #FEF3C7;
+  --hi0-handoff-orb-hover-ink: #78350F;
+  --hi0-handoff-orb-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 90%), inset 0 0 0 1px rgb(180 83 9 / 48%), 0 8px 20px rgb(180 83 9 / 16%);
+  --hi0-handoff-orb-focus-shadow: inset 0 0 0 1.5px #B45309, 0 6px 18px rgb(180 83 9 / 16%);
+  --hi0-handoff-secondary-bg: #FFFFFF;
+  --hi0-handoff-secondary-ink: #475569;
+  --hi0-handoff-secondary-shadow: inset 0 1px 0 rgb(255 255 255 / 95%), inset 0 0 0 1px rgb(100 116 139 / 26%), 0 6px 18px rgb(17 19 24 / 8%);
+  --hi0-handoff-secondary-hover-bg: #FEF2F2;
+  --hi0-handoff-secondary-hover-ink: #991B1B;
+  --hi0-handoff-secondary-hover-shadow: inset 0 1px 0 rgb(255 255 255 / 90%), inset 0 0 0 1px rgb(220 38 38 / 38%), 0 8px 20px rgb(220 38 38 / 12%);
+  --hi0-handoff-secondary-focus-shadow: inset 0 0 0 1.5px #DC2626, 0 6px 18px rgb(220 38 38 / 12%);
+  --hi0-handoff-timer-warn-bg: rgb(234 88 12 / 14%);
+  --hi0-handoff-timer-warn-border: rgb(234 88 12 / 42%);
+  --hi0-handoff-timer-warn-ink: #9A3412;
+  --hi0-handoff-timer-expired-bg: rgb(220 38 38 / 12%);
+  --hi0-handoff-timer-expired-border: rgb(220 38 38 / 38%);
+  --hi0-handoff-timer-expired-ink: #991B1B;
 }
 
 .arc-ui {

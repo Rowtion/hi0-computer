@@ -1171,7 +1171,8 @@
 }
 
 .hi0-act-step__console-hint {
-  opacity: 0.42;
+  opacity: 1;
+  color: var(--hi0-icon-neutral);
   transition:
     opacity 120ms ease,
     color 120ms ease;
@@ -1179,13 +1180,8 @@
 
 .hi0-act-step__row:hover .hi0-act-step__console-hint,
 .hi0-act-step__console-hint[data-open='true'] {
-  opacity: 0.95;
+  opacity: 1;
   color: var(--hi0-ink-strong);
-}
-
-:root[data-theme='dark'] .hi0-act-step__row:hover .hi0-act-step__console-hint,
-:root[data-theme='dark'] .hi0-act-step__console-hint[data-open='true'] {
-  color: #ffffff;
 }
 
 .hi0-act-step__error {

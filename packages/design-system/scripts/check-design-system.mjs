@@ -129,6 +129,7 @@ const RATCHET_METRICS = [
   'tsxColors',
   'hardcodedColors',
   'pixelRadii',
+  'lowOpacities',
 ];
 
 const RAW_BUTTON_RE = /<button\b/g;
@@ -141,6 +142,20 @@ const CSS_HEX_COLOR_RE = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/
 const CSS_FUNC_COLOR_RE = /\b(?:rgba?|hsla?)\s*\(/gi;
 const CSS_PIXEL_RADIUS_RE =
   /\bborder-(?:(?:top|bottom)-(?:left|right)-)?radius\s*:[^;{}]*\b[1-9]\d*(?:\.\d+)?px\b/gi;
+const CSS_OPACITY_DECL_RE = /(?<![-\w])opacity\s*:\s*([^;{}]+)/gi;
+
+function countLowOpacities(strippedCss) {
+  let count = 0;
+  for (const match of strippedCss.matchAll(CSS_OPACITY_DECL_RE)) {
+    const raw = match[1].replace(/\s*!important\s*$/i, '').trim();
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(raw)) continue;
+    const value = raw.endsWith('%') ? Number(raw.slice(0, -1)) / 100 : Number(raw);
+    if (!Number.isNaN(value) && value > 0 && value < 0.7) {
+      count++;
+    }
+  }
+  return count;
+}
 
 const TSX_COLOR_EXEMPT_PATHS = new Set([
   'apps/space-console/src/AppIcon.tsx',
@@ -200,9 +215,11 @@ export function auditConsoleRatchet(repoRoot = defaultRepoRoot) {
     const funcCount = (stripped.match(CSS_FUNC_COLOR_RE) || []).length;
     const hardcodedColors = hexCount + funcCount;
     const pixelRadii = (stripped.match(CSS_PIXEL_RADIUS_RE) || []).length;
+    const lowOpacities = countLowOpacities(stripped);
     const entry = {};
     if (hardcodedColors > 0) entry.hardcodedColors = hardcodedColors;
     if (pixelRadii > 0) entry.pixelRadii = pixelRadii;
+    if (lowOpacities > 0) entry.lowOpacities = lowOpacities;
     if (Object.keys(entry).length > 0) {
       files[relPath] = entry;
     }
@@ -301,6 +318,69 @@ export function findAccentForegroundViolations(css) {
     const value = trimmed.slice(colonIdx + 1).trim();
     if (PRIMARY_ALLOWED_ACCENT_RE.test(value)) return;
     if (!DISALLOWED_ACCENT_RE.test(value)) return;
+
+    const leadingWs = raw.length - raw.trimStart().length;
+    const declOffset = startIndex + leadingWs;
+    const line = cleaned.slice(0, declOffset).split('\n').length;
+    const selector = stack
+      .filter((b) => !b.isAtRule)
+      .map((b) => b.header.replace(/\s+/g, ' '))
+      .join(' > ');
+    violations.push({ line, selector: selector || '<root>', property: prop, value });
+  };
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < cleaned.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === '{' && parenDepth === 0) {
+      const header = cleaned.slice(tokenStart, i).trim();
+      stack.push({ header, isAtRule: header.startsWith('@') });
+      tokenStart = i + 1;
+    } else if (ch === '}' && parenDepth === 0) {
+      inspectDeclaration(cleaned.slice(tokenStart, i), tokenStart);
+      stack.pop();
+      tokenStart = i + 1;
+    } else if (ch === ';' && parenDepth === 0) {
+      inspectDeclaration(cleaned.slice(tokenStart, i), tokenStart);
+      tokenStart = i + 1;
+    }
+  }
+
+  return violations;
+}
+
+const DISALLOWED_TOKEN_OVERRIDE_RE = /^--hi0-(?:warning|success|danger|ink(?:-[a-z0-9-]+)?)$/;
+
+export function findTokenOverrideViolations(css) {
+  const cleaned = stripCssCommentsPreserveLines(css);
+  const violations = [];
+  const stack = [];
+  let tokenStart = 0;
+  let parenDepth = 0;
+  let quote = null;
+
+  const inspectDeclaration = (raw, startIndex) => {
+    if (stack.length === 0) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx === -1) return;
+    const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
+    if (!DISALLOWED_TOKEN_OVERRIDE_RE.test(prop)) return;
+    const value = trimmed.slice(colonIdx + 1).trim();
 
     const leadingWs = raw.length - raw.trimStart().length;
     const declOffset = startIndex + leadingWs;
@@ -572,17 +652,21 @@ export function runDesignSystemChecks(opts = {}) {
       ['accent.text on surface.card', accentText, t.surface.card, 4.5],
       ['accent.text on surface.sunken', accentText, t.surface.sunken, 4.5],
       ['accent.text on surface.control', accentText, t.surface.control, 4.5],
+      ['accent.text on surface.controlActive', accentText, t.surface.controlActive, 4.5],
       ['accent.text on accent.soft over surface.card', accentText, t.accent.soft, 4.5, t.surface.card],
       ['accent.text on accent.soft over surface.canvas', accentText, t.accent.soft, 4.5, t.surface.canvas],
       ['signal.warning on surface.card', t.signal.warning, t.surface.card, 4.5],
       ['signal.warning on signal.warningSoft over surface.card', t.signal.warning, t.signal.warningSoft, 4.5, t.surface.card],
       ['signal.warning on signal.warningSoft over surface.canvas', t.signal.warning, t.signal.warningSoft, 4.5, t.surface.canvas],
+      ['signal.warningOn on signal.warning', t.signal.warningOn, t.signal.warning, 4.5],
       ['signal.danger on surface.card', t.signal.danger, t.surface.card, 4.5],
       ['signal.danger on signal.dangerSoft over surface.card', t.signal.danger, t.signal.dangerSoft, 4.5, t.surface.card],
       ['signal.danger on signal.dangerSoft over surface.canvas', t.signal.danger, t.signal.dangerSoft, 4.5, t.surface.canvas],
       ['signal.success on surface.card', t.signal.success, t.surface.card, 4.5],
       ['signal.success on signal.successSoft over surface.card', t.signal.success, t.signal.successSoft, 4.5, t.surface.card],
       ['signal.success on signal.successSoft over surface.canvas', t.signal.success, t.signal.successSoft, 4.5, t.surface.canvas],
+      ['signal.successOn on signal.success', t.signal.successOn, t.signal.success, 4.5],
+      ['#FFFFFF on surface.photoScrim over #FFFFFF', '#FFFFFF', t.surface.photoScrim, 4.5, '#FFFFFF'],
       ['terminal.foreground on terminal.background', t.terminal.foreground, t.terminal.background, 7.0],
       // WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) — Non-text UI contrast (Techniques G195, G207, G209)
       ['focus.ring on surface.canvas', t.focus.ring, t.surface.canvas, 3.0],
@@ -849,6 +933,7 @@ export function runDesignSystemChecks(opts = {}) {
   }
 
   // 7b. Enforce dark-capable foreground CSS declarations use --hi0-accent-text (not fill-only --hi0-accent)
+  // and forbid local redeclarations of --hi0-warning, --hi0-success, --hi0-danger, and --hi0-ink-* outside generated-tokens.css
   for (const full of walkFiles(consoleSrcRoot, ['.css'])) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
     const css = readFileSync(full, 'utf8');
@@ -856,6 +941,13 @@ export function runDesignSystemChecks(opts = {}) {
       failures.push(
         `[ACCENT CONTRAST] ${relPath}:${v.line} (${v.selector}) uses fill-only --hi0-accent on "${v.property}: ${v.value}". Use var(--hi0-accent-text) for dark-capable foreground text/icons.`,
       );
+    }
+    if (relPath !== 'apps/space-console/src/styles/generated-tokens.css') {
+      for (const v of findTokenOverrideViolations(css)) {
+        failures.push(
+          `[TOKEN OVERRIDE] ${relPath}:${v.line} (${v.selector}) locally redeclares "${v.property}: ${v.value}". Use canonical tokens from generated-tokens.css instead.`,
+        );
+      }
     }
   }
 

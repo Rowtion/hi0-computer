@@ -593,7 +593,11 @@
 }
 
 .hi0-window[data-focused='false'] .hi0-win-ghost {
-  color: rgb(225 232 242 / 0.36);
+  color: var(--hi0-ink-tertiary);
+}
+
+.hi0-window[data-focused='false'] .hi0-win-ghost:not(.hi0-win-ghost--close):hover {
+  color: var(--hi0-ink-strong);
 }
 
 .hi0-win-ghost:hover {
@@ -620,7 +624,11 @@
 }
 
 :root[data-theme='light'] .hi0-window[data-focused='false'] .hi0-win-ghost {
-  color: rgb(32 36 42 / 0.34);
+  color: var(--hi0-ink-tertiary);
+}
+
+:root[data-theme='light'] .hi0-window[data-focused='false'] .hi0-win-ghost:not(.hi0-win-ghost--close):hover {
+  color: var(--hi0-ink-strong);
 }
 
 :root[data-theme='light'] .hi0-win-ghost:hover {
@@ -2262,7 +2270,8 @@
 }
 
 .hi0-runcard__chip[data-empty='true'] {
-  opacity: 0.42;
+  opacity: 1;
+  color: var(--hi0-ink-tertiary);
 }
 
 .hi0-runcard__chip {
@@ -2306,7 +2315,8 @@
   padding: 20px 12px;
   text-align: center;
   font-size: 12px;
-  opacity: 0.6;
+  color: var(--hi0-ink-tertiary);
+  opacity: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2433,9 +2443,9 @@
 }
 
 :root[data-theme='light'] .hi0-os-perm-chip[data-on='true'] {
-  background: rgb(59 118 246 / 0.14);
-  border-color: rgb(59 118 246 / 0.36);
-  color: #2563eb;
+  background: var(--hi0-accent-soft);
+  border-color: color-mix(in srgb, var(--hi0-accent-text) 36%, transparent);
+  color: var(--hi0-accent-text);
 }
 
 .hi0-os-user-sec__token {

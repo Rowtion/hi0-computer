@@ -508,3 +508,109 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
     `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
   );
 });
+
+test('tokens.json verifies light accent.text on surface.controlActive, signal on-colors, and photoScrim contrast', () => {
+  const tokens = JSON.parse(readFileSync(resolve(pkgRoot, 'tokens.json'), 'utf8'));
+  const lightAccentOnActive = contrastRatio(
+    tokens.themes.light.accent.text,
+    tokens.themes.light.surface.controlActive,
+  );
+  assert.ok(
+    lightAccentOnActive >= 5.2 && lightAccentOnActive < 5.35,
+    `Expected light accent.text (#1459AC) on surface.controlActive (#E1E1E8) ~5.28:1, got ${lightAccentOnActive.toFixed(2)}:1`,
+  );
+
+  for (const mode of ['light', 'dark']) {
+    const t = tokens.themes[mode];
+    assert.ok(
+      contrastRatio(t.signal.successOn, t.signal.success) >= 4.5,
+      `[${mode}] signal.successOn on signal.success must be >= 4.5:1`,
+    );
+    assert.ok(
+      contrastRatio(t.signal.warningOn, t.signal.warning) >= 4.5,
+      `[${mode}] signal.warningOn on signal.warning must be >= 4.5:1`,
+    );
+    assert.ok(
+      contrastRatio('#FFFFFF', t.surface.photoScrim, '#FFFFFF') >= 4.5,
+      `[${mode}] #FFFFFF on surface.photoScrim over #FFFFFF must be >= 4.5:1`,
+    );
+  }
+});
+
+test('check-design-system.mjs flags local --hi0-* signal/ink overrides and ratchets opacity below 0.7', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { auditConsoleRatchet, findTokenOverrideViolations, runDesignSystemChecks } = await import(
+    '../scripts/check-design-system.mjs'
+  );
+
+  const directViolations = findTokenOverrideViolations(
+    [
+      '.shell { --hi0-warning: #b5660a; --hi0-success: #16803f; --hi0-danger: #c93838; }',
+      '.shell { --hi0-ink: #1c1f26; --hi0-ink-tertiary: #616775; --hi0-card: #f5f6f8; }',
+      '/* .ignored { --hi0-warning: #000000; } */',
+    ].join('\n'),
+  );
+  assert.equal(directViolations.length, 5);
+  assert.deepEqual(
+    directViolations.map((v) => v.property),
+    ['--hi0-warning', '--hi0-success', '--hi0-danger', '--hi0-ink', '--hi0-ink-tertiary'],
+  );
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-token-override-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, Select, Textarea, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    writeFileSync(
+      join(srcDir, 'bad-overrides.css'),
+      [
+        '.bad-shell { --hi0-warning: #b5660a; }',
+        '.dim-label { opacity: 0.42; }',
+        '.hidden-badge { opacity: 0; }',
+        '.visible-label { opacity: 0.75; }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const audited = auditConsoleRatchet(tmpRepo);
+    assert.equal(audited['apps/space-console/src/bad-overrides.css']?.lowOpacities, 1);
+
+    const { failures } = runDesignSystemChecks({
+      repoRoot: tmpRepo,
+      pkgRoot,
+      ratchetBaseline: {},
+    });
+    assert.ok(
+      failures.some((f) => f.includes('[TOKEN OVERRIDE]') && f.includes('--hi0-warning')),
+      `Expected [TOKEN OVERRIDE] for --hi0-warning, got: ${failures.join('\n')}`,
+    );
+    assert.ok(
+      failures.some((f) => f.includes('[RATCHET EXCEEDED]') && f.includes('(lowOpacities)')),
+      `Expected [RATCHET EXCEEDED] (lowOpacities), got: ${failures.join('\n')}`,
+    );
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});

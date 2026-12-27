@@ -1196,7 +1196,7 @@
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgb(0 0 0 / 0.28);
+  background: var(--hi0-photo-scrim);
   color: #ffffff;
   filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.55));
 }
