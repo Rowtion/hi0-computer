@@ -3592,7 +3592,7 @@ export function createManagedLiveWebSocketController(
             code: 'attach_failed',
             error: safeErr,
           });
-          await teardownClient();
+          await teardownClient({ code: 1011, reason: safeErr });
         }
         return;
       }

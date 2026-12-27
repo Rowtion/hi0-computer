@@ -7605,4 +7605,127 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
+
+  it('attach_failed sends live.error JSON frame before closing client WebSocket with code 1011', async (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-attach-failed-1011-'));
+  const workspaceDir = join(baseDir, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+  const closers: Array<() => Promise<void>> = [];
+
+  t.after(async () => {
+    for (const close of closers.reverse()) {
+      await close().catch(() => undefined);
+    }
+    rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  // Upstream server that rejects every WebSocket upgrade with 503 so transport.attach() fails
+  const upstreamHttp = createServer();
+  upstreamHttp.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+  closers.push(
+    () => new Promise<void>((resolve) => upstreamHttp.close(() => resolve())),
+  );
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: baseDir,
+    workspaceDir,
+    initialControlLocked: false,
+    hostBrowser: null,
+  });
+  closers.push(() => hub.close());
+
+  await hub.managedAgentHost.updateProviderConfig({
+    provider: 'gemini',
+    apiKey: 'AIzaSyAttachFailed1011TestKey',
+    baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+    setActive: true,
+  });
+
+  const session = hub.managedAgentHost.createSession({ title: 'Attach Failed 1011 Test' });
+
+  const testHttp = createServer();
+  await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+  const port = (testHttp.address() as AddressInfo).port;
+
+  const ctrl = createManagedLiveWebSocketController({
+    host: hub.managedAgentHost,
+    getServerPort: () => port,
+    authenticateRequest: () => ({ kind: 'session', canControl: true }),
+    arbiter: hub.arbiter,
+  });
+  testHttp.on('upgrade', (req, socket, head) => {
+    ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+  });
+  closers.push(async () => {
+    await ctrl.close();
+    await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+  });
+
+  const events: Array<
+    | { kind: 'message'; payload: Record<string, unknown> }
+    | { kind: 'close'; code: number; reason: string }
+  > = [];
+
+  const clientWs = new WebSocket(
+    `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(session.id)}&transport=websocket&model=gemini-live-1`,
+    { headers: { Origin: `http://127.0.0.1:${port}` } },
+  );
+  closers.push(async () => {
+    if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+      clientWs.close();
+    }
+  });
+
+  clientWs.on('message', (raw, isBinary) => {
+    if (isBinary) return;
+    events.push({
+      kind: 'message',
+      payload: JSON.parse(raw.toString('utf8')) as Record<string, unknown>,
+    });
+  });
+  clientWs.on('close', (code, reasonBuf) => {
+    events.push({
+      kind: 'close',
+      code,
+      reason: reasonBuf.toString('utf8'),
+    });
+  });
+
+  await waitForCondition(
+    () => events.some((e) => e.kind === 'close'),
+    5_000,
+    'clientWs closed after attach_failed',
+  );
+
+  const errorEventIdx = events.findIndex(
+    (e) =>
+      e.kind === 'message' &&
+      e.payload.type === 'live.error' &&
+      e.payload.code === 'attach_failed',
+  );
+  const closeEventIdx = events.findIndex((e) => e.kind === 'close');
+
+  assert.ok(errorEventIdx >= 0, 'Expected live.error with code attach_failed before close');
+  assert.ok(
+    errorEventIdx < closeEventIdx,
+    'live.error (attach_failed) JSON frame must arrive before the WebSocket close frame',
+  );
+
+  const closeEvent = events[closeEventIdx] as { kind: 'close'; code: number; reason: string };
+  assert.equal(
+    closeEvent.code,
+    1011,
+    'attach_failed must close client WebSocket with code 1011 (not 1000) so clients can retry',
+  );
+  assert.ok(
+    closeEvent.reason.length > 0,
+    'attach_failed close frame should include the error reason',
+  );
+  });
 });

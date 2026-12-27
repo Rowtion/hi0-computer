@@ -857,6 +857,7 @@ export function useLiveDuplexVoice(
   const wsRef = useRef<WebSocket | null>(null);
   const transportSupervisorRef = useRef<LiveTransportSupervisor | null>(null);
   const wsReadinessRef = useRef<WebSocketReadinessTracker | null>(null);
+  const lastLiveErrorRef = useRef<{ code: string; message: string } | null>(null);
   const upstreamReadyRef = useRef<boolean>(false);
   const transportModeRef = useRef<LiveVoiceTransportMode>('webrtc');
 
@@ -1311,6 +1312,7 @@ export function useLiveDuplexVoice(
         wsReadinessRef.current.markTerminalFailure();
         wsReadinessRef.current = null;
       }
+      lastLiveErrorRef.current = null;
       cancelPrewarmMic();
       if (closingAudioCtxRef.current) {
         clearTimeout(closingAudioCtxRef.current.timer);
@@ -2282,6 +2284,7 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.ready': {
+            lastLiveErrorRef.current = null;
             upstreamReadyRef.current = true;
             supervisor.markLiveReady();
             const confirmedTransport: LiveVoiceTransportMode =
@@ -2698,21 +2701,31 @@ export function useLiveDuplexVoice(
                 : 'Live Duplex Voice encountered an error.';
             if (isFatalLiveErrorCode(code)) {
               supervisor.markFatalError(code);
+              releaseAllResources();
+              abortUnfinishedSpatialDeliverable();
+              setLiveCanvasActivity({ phase: 'idle' });
+              setStatus('error');
+              voiceLevelChannel.set(0);
+              setActiveTransport(null);
+              setErrorCode(code);
+              setError(errText);
+              if (code === 'gemini_api_key_required' && !configured) {
+                onOpenAgentSettings?.();
+              }
+              return;
             }
-            releaseAllResources();
-            abortUnfinishedSpatialDeliverable();
-            setLiveCanvasActivity({ phase: 'idle' });
-            setStatus('error');
-            voiceLevelChannel.set(0);
-            setActiveTransport(null);
-            setErrorCode(code);
-            setError(errText);
-            if (code === 'gemini_api_key_required' && !configured) {
-              onOpenAgentSettings?.();
-            }
+            // Non-fatal Hub error (e.g. upstream_error, attach_failed): keep supervisor and
+            // nextWs.onclose attached so the subsequent abnormal close (1011) drives bounded retry.
+            lastLiveErrorRef.current = { code, message: errText };
             return;
           }
           case 'live.closed': {
+            const closeKind = typeof msg.closeKind === 'string' ? msg.closeKind : 'clean';
+            if (closeKind === 'abnormal') {
+              // Preserve supervisor and nextWs.onclose so the following Hub close frame (1011)
+              // triggers LiveTransportSupervisor.handleWebSocketDisconnect().
+              return;
+            }
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
             setLiveCanvasActivity({ phase: 'idle' });
@@ -2736,10 +2749,13 @@ export function useLiveDuplexVoice(
             return;
           }
           wsRef.current = null;
-          const closeReason = ev.reason || `Live voice disconnected (${ev.code})`;
+          const lastLiveError = lastLiveErrorRef.current;
+          const closeReason =
+            lastLiveError?.message || ev.reason || `Live voice disconnected (${ev.code})`;
           const outcome = supervisor.handleWebSocketDisconnect({
             code: ev.code,
             reason: closeReason,
+            ...(lastLiveError?.code ? { errorCode: lastLiveError.code } : {}),
           });
           if (outcome === 'retrying') {
             wsReadiness.markRetrying(attempt);
