@@ -960,6 +960,10 @@
   padding-right: 432px;
 }
 
+.hi0-art-workbench-backdrop[data-top-strip-visible="true"] {
+  padding-top: 68px;
+}
+
 :root[data-theme="dark"] .hi0-art-workbench-backdrop {
   background: color-mix(in oklab, var(--md-sys-color-scrim) 34%, transparent);
 }

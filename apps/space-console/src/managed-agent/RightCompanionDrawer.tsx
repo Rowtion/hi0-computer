@@ -6,6 +6,7 @@ import { ModalSuspenseFallback } from '../components/ModalSuspenseFallback';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { ChromeButton } from '../ui';
+import type { LinkedTaskDesktopCardInfo } from './ManagedSessionDetailView';
 import type {
   ManagedInputMode,
   ManagedSessionBudget,
@@ -28,14 +29,26 @@ export interface RightCompanionDrawerProps {
   hideHandle?: boolean;
   shellEdge?: 'left' | 'right';
   contextLabel: string;
+  activeDesktopId?: 'home' | string;
+  activeContextRunning?: boolean;
+  focusInputSeq?: number;
+  prefillDraft?: { text: string; seq: number } | null;
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
+  linkedDesktopsById?: ReadonlyMap<string, LinkedTaskDesktopCardInfo>;
+  runningUnlinkedDesktops?: readonly LinkedTaskDesktopCardInfo[];
   taskOutputs?: readonly LiveWorkspaceOutput[];
   outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
   onOpenChange: (open: boolean) => void;
+  onOpenLinkedDesktop?: (sessionId: string) => void;
+  onOpenLinkedArtifact?: (
+    artifactId: string,
+    meta?: { title?: string; previewUrl?: string | null },
+  ) => void;
+  onCancelLinkedSession?: (sessionId: string) => void;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
   onOpenOutput?: (
@@ -64,20 +77,34 @@ export interface RightCompanionDrawerProps {
   onOpenAgentSettings?: () => void;
 }
 
+/**
+ * Single Persistent IM Conversation Venue for Hi0.
+ * Voice (bottom Spirit Orb) = face-to-face conversation;
+ * This Right IM Sheet = the single persistent text messaging venue sharing the exact same long-lived session.
+ */
 export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   visible,
   open,
   hideHandle = false,
   shellEdge = 'left',
   contextLabel,
+  activeDesktopId = 'home',
+  activeContextRunning = false,
+  focusInputSeq = 0,
+  prefillDraft = null,
   configured,
   session,
   streaming,
+  linkedDesktopsById,
+  runningUnlinkedDesktops,
   taskOutputs,
   outputsByRel,
   sending,
   lastError,
   onOpenChange,
+  onOpenLinkedDesktop,
+  onOpenLinkedArtifact,
+  onCancelLinkedSession,
   onCreateSession,
   onDeleteSession,
   onOpenOutput,
@@ -97,7 +124,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
 
   if (!visible) return null;
 
-  // Dock companion sheet on the opposite screen edge from the M3 rail so they never collide.
+  // Dock IM sheet on the opposite screen edge from the M3 rail so they never collide.
   const dockSide = shellEdge === 'right' ? 'left' : 'right';
 
   return (
@@ -126,9 +153,18 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
           <div className="hi0-companion-sheet__identity">
             <span className="hi0-companion-sheet__brand">Hi0</span>
             <span className="hi0-companion-sheet__sep" aria-hidden="true">
-              /
+              ·
             </span>
-            <span className="hi0-companion-sheet__context">{contextLabel}</span>
+            <span
+              className="hi0-companion-sheet__context-chip"
+              data-running={activeContextRunning ? 'true' : undefined}
+              title={contextLabel}
+            >
+              {activeContextRunning ? (
+                <span className="hi0-companion-sheet__context-dot" aria-hidden="true" />
+              ) : null}
+              <span className="hi0-companion-sheet__context">{contextLabel}</span>
+            </span>
           </div>
           <ChromeButton
             className="hi0-companion-sheet__close"
@@ -146,11 +182,19 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
                 configured={configured}
                 session={session}
                 streaming={streaming}
+                activeDesktopId={activeDesktopId}
+                linkedDesktopsById={linkedDesktopsById}
+                runningUnlinkedDesktops={runningUnlinkedDesktops}
+                focusInputSeq={focusInputSeq}
+                prefillDraft={prefillDraft}
                 taskOutputs={taskOutputs}
                 outputsByRel={outputsByRel}
                 sending={sending}
                 lastError={lastError}
                 compactCompanion
+                onOpenLinkedDesktop={onOpenLinkedDesktop}
+                onOpenLinkedArtifact={onOpenLinkedArtifact}
+                onCancelLinkedSession={onCancelLinkedSession}
                 onCreateSession={onCreateSession}
                 onDeleteSession={onDeleteSession}
                 onOpenOutput={onOpenOutput}

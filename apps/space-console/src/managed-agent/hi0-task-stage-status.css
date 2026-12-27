@@ -1,0 +1,181 @@
+/* Calm Material Design 3 Task Desktop Execution Status Card
+ * Displayed centered in the visible stage ONLY while a Task Desktop is running with no visible window yet.
+ * Zero raw color literals, zero px border-radius, zero backdrop-filter blur.
+ */
+
+.hi0-task-stage-host {
+  position: fixed;
+  inset: 72px 84px 104px 84px;
+  z-index: 4215;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition:
+    left var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    right var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.hi0-task-stage-host[data-companion-open='true'][data-companion-side='right'] {
+  right: 424px;
+}
+
+.hi0-task-stage-host[data-companion-open='true'][data-companion-side='left'] {
+  left: 424px;
+}
+
+.hi0-task-stage-card {
+  pointer-events: auto;
+  position: relative;
+  width: min(440px, 100%);
+  padding: 20px 22px 18px;
+  border-radius: var(--md-sys-shape-corner-xl);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 78%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+.hi0-task-stage-card__bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: color-mix(in oklab, var(--md-sys-color-primary) 16%, transparent);
+  overflow: hidden;
+}
+
+.hi0-task-stage-card__bar-fill {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-task-stage-card__bar-fill {
+    animation: hi0-task-stage-indeterminate 1.8s var(--md-sys-motion-easing-standard) infinite;
+  }
+}
+
+@keyframes hi0-task-stage-indeterminate {
+  0% {
+    transform: translate3d(-110%, 0, 0);
+  }
+  100% {
+    transform: translate3d(320%, 0, 0);
+  }
+}
+
+.hi0-task-stage-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hi0-task-stage-card__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.hi0-task-stage-card__pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-primary);
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-task-stage-card__pulse-dot {
+    animation: hi0-task-stage-dot-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes hi0-task-stage-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.8);
+  }
+}
+
+.hi0-task-stage-card__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--md-sys-color-on-surface);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hi0-task-stage-card__clock {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+  flex-shrink: 0;
+}
+
+.hi0-task-stage-card__phase {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-primary);
+  line-height: 1.45;
+}
+
+.hi0-task-stage-card__snippet {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.hi0-task-stage-card__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.hi0-task-stage-card__meta {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .hi0-task-stage-host[data-companion-open='true'][data-companion-side='right'],
+  .hi0-task-stage-host[data-companion-open='true'][data-companion-side='left'] {
+    left: 24px;
+    right: 24px;
+  }
+}

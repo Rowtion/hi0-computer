@@ -703,6 +703,12 @@ export interface SpiritOrbDockProps {
   artifactStageKey?: string | null;
   /** When true, suppresses the overhead thinking pill because the full Task Window is open on canvas. */
   suppressOverheadThinkingPill?: boolean;
+  /** When provided, converges text interaction strictly to the Right IM Venue instead of morphing the Voice Orb into a duplicate bottom text capsule or showing top text-mode subtitles. */
+  onOpenTextVenue?: (prefillDraft?: string) => void;
+  /** True while the Right IM Venue panel is open (shifts voice subtitles cleanly clear of the panel). */
+  companionOpen?: boolean;
+  /** Screen edge where the Right IM Venue panel is docked (`'right'` by default). */
+  companionSide?: 'left' | 'right';
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming?: ManagedStreamingTurnState | null;
@@ -777,6 +783,9 @@ export function SpiritOrbDock({
   backdropOccluded = false,
   artifactStageKey = null,
   suppressOverheadThinkingPill = false,
+  onOpenTextVenue,
+  companionOpen = false,
+  companionSide = 'right',
   orbStyle,
   session,
   streaming: streamingProp,
@@ -975,6 +984,10 @@ export function SpiritOrbDock({
     if (!requestedStage || requestedStage.seq === lastRequestedSeqRef.current) return;
     lastRequestedSeqRef.current = requestedStage.seq;
     const nextStage = normalizeStageInput(requestedStage.stage);
+    if (nextStage === 'capsule' && onOpenTextVenue && bootstrapPhase === 'inactive') {
+      onOpenTextVenue(requestedStage.prefillDraft);
+      return;
+    }
     setStage(nextStage);
     if (requestedStage.prefillDraft !== undefined) {
       setDraft(requestedStage.prefillDraft);
@@ -989,7 +1002,7 @@ export function SpiritOrbDock({
         });
       }
     }
-  }, [focusCapsuleInput, requestedStage, setStage]);
+  }, [bootstrapPhase, focusCapsuleInput, onOpenTextVenue, requestedStage, setStage]);
 
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
     typeof document !== 'undefined' &&
@@ -1711,6 +1724,10 @@ export function SpiritOrbDock({
         orbDefaultInteraction,
       }) === 'capsule'
     ) {
+      if (onOpenTextVenue && !isBootstrapActive) {
+        onOpenTextVenue();
+        return;
+      }
       setStage('capsule');
       return;
     }
@@ -1720,6 +1737,7 @@ export function SpiritOrbDock({
     effectiveLiveVoiceActive,
     handleToggleVoice,
     isBootstrapActive,
+    onOpenTextVenue,
     orbDefaultInteraction,
     setStage,
   ]);
@@ -2309,6 +2327,10 @@ export function SpiritOrbDock({
           });
           return;
         }
+        if (onOpenTextVenue) {
+          onOpenTextVenue();
+          return;
+        }
         setStage((prev) => {
           if (prev === 'orb') return 'capsule';
           if (prev === 'capsule' && !draft.trim() && pendingSnippets.length === 0) return 'orb';
@@ -2323,6 +2345,7 @@ export function SpiritOrbDock({
     configured,
     draft,
     isOnboardingHero,
+    onOpenTextVenue,
     onOpenAgentSettings,
     pendingSnippets.length,
     setStage,
@@ -2984,6 +3007,8 @@ export function SpiritOrbDock({
                 ...controlledSubtitleOverrides,
                 topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
                 orbAnchor: safePoint.anchor,
+                companionOpen: isAbyssOrRevealing ? false : companionOpen,
+                companionSide,
                 extraBottomOffsetPx:
                   showOverheadThinkingPill &&
                   effectiveLiveVoiceActive &&
@@ -3001,6 +3026,8 @@ export function SpiritOrbDock({
                 ...controlledSubtitleOverrides,
                 topBannerVisible,
                 orbAnchor: safePoint.anchor,
+                companionOpen,
+                companionSide,
                 usePortal: useSubtitlePortal,
               }
         }
@@ -3009,6 +3036,11 @@ export function SpiritOrbDock({
   ) : null;
 
   const activeTextReceipt = useMemo(() => {
+    // When converged text interaction lives in the Right IM Venue, NEVER pop a floating truncated
+    // top text banner over the desktop or drawer — text replies live cleanly in the IM stream.
+    if (onOpenTextVenue) {
+      return null;
+    }
     if (showOverheadSidecarCard && latestSidecar) {
       const isErr = latestSidecar.status === 'failed';
       const raw = isErr
@@ -3045,7 +3077,7 @@ export function SpiritOrbDock({
       };
     }
     return null;
-  }, [ephemeralReply, latestSidecar, onDismissSidecar, showOverheadSidecarCard, t]);
+  }, [ephemeralReply, latestSidecar, onDismissSidecar, onOpenTextVenue, showOverheadSidecarCard, t]);
 
   if (!visible) {
     return voiceRuntimeBridgeNode;
@@ -4109,6 +4141,10 @@ export function SpiritOrbDock({
                         onPointerDown={(ev) => ev.stopPropagation()}
                         onClick={(ev) => {
                           ev.stopPropagation();
+                          if (onOpenTextVenue) {
+                            onOpenTextVenue();
+                            return;
+                          }
                           setStage('capsule');
                         }}
                       >

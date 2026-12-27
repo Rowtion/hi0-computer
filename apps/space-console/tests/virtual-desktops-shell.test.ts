@@ -66,75 +66,36 @@ function makeExternalDesktop(
   };
 }
 
-test('Hi0ShellRail renders Material Design 3 Floating Navigation Rail (FAB + real desktops + space utilities + settings), zero placeholder slots, zero vertical clock, zero IDE toggle, and isolates running vs finished close actions', async () => {
+test('Hi0ShellRail renders pure fixed Material Design 3 System Rail (Artifacts, Files, Apps, Settings) with zero placeholder slots or dynamic clutter', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
-  const runningTask = makeTaskDesktop({
-    id: 'task_run',
-    title: 'Running Research',
-    status: 'running',
-    desktopSlot: 1,
-  });
-  const doneTask = makeTaskDesktop({
-    id: 'task_done',
-    title: 'Delivered Artifact',
-    status: 'idle',
-    desktopSlot: 2,
-  });
-  const extClaude = makeExternalDesktop({
-    sessionId: 'ext:claude-code',
-    client: 'claude-code',
-    displayName: 'Claude Code',
-  });
 
   const html = renderToStaticMarkup(
     React.createElement(Hi0ShellRail, {
       visible: true,
       shellStyle: DEFAULT_SHELL_STYLE,
-      activeDesktopId: 'home',
-      taskDesktops: [runningTask, doneTask],
-      externalDesktops: [extClaude],
-      artifactSessionIds: new Set<string>(['task_done']),
       artifactsLibraryOpen: false,
-      onSelectDesktop: () => undefined,
-      onCloseTaskDesktop: () => undefined,
       onToggleArtifactsLibrary: () => undefined,
       onOpenControlCenter: () => undefined,
     }),
   );
 
-  // Material Design 3 Floating Rail with real sections: desktops, space, settings (no redundant + FAB)
+  // Material Design 3 Floating System Rail
   assert.match(html, /data-shell-form="material"/);
   assert.match(html, /data-shell-layout="floating"/);
-  assert.match(html, /data-rail-card="main"/);
   assert.doesNotMatch(html, /data-rail-action="new-task"/);
 
-  // Renders ONLY real desktops (Home, Task 1, Task 2, External Claude) — ZERO fake empty slots
-  assert.match(html, /data-desktop-id="home"/);
-  assert.match(html, /data-desktop-id="task_run"/);
-  assert.match(html, /data-desktop-id="task_done"/);
-  assert.doesNotMatch(html, /data-desktop-empty="true"/);
-  assert.match(html, /data-desktop-id="ext:claude-code"/);
-  assert.match(html, /data-external-client="claude-code"/);
-
-  // Real Space & Settings controls (ZERO fake hardware telemetry buttons)
+  // Fixed OS destinations only (Artifacts, Files, Apps, Settings)
   assert.match(html, /data-rail-action="artifacts-library"/);
   assert.match(html, /data-rail-action="files"/);
   assert.match(html, /data-rail-action="launchpad"/);
   assert.match(html, /data-rail-action="control-center"/);
   assert.doesNotMatch(html, /data-rail-action="system"/);
   assert.doesNotMatch(html, /data-rail-action="network"/);
-
-  // No vertical clock, no IDE right-sidebar toggle, no hover tooltip bubbles
   assert.doesNotMatch(html, /role="tooltip"/);
-  assert.doesNotMatch(html, /data-rail-action="companion"/);
   assert.doesNotMatch(html, /data-rail-clock/);
-
-  // Close micro-button appears ONLY on finished desktop (task_done), NOT on running desktop (task_run)
-  const closeButtons = html.match(/class="[^"]*hi0-m3-rail__close/g) ?? [];
-  assert.equal(closeButtons.length, 1);
 });
 
-test('Hi0ShellRail supports Outlined form, right edge, split layout, kanji markers, and defense-in-depth scopedCss sanitization', async () => {
+test('Hi0ShellRail supports Outlined form, right edge, split layout, and defense-in-depth scopedCss sanitization', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
   const customStyle: Hi0ShellStyleSpec = {
     form: 'outlined',
@@ -150,16 +111,7 @@ test('Hi0ShellRail supports Outlined form, right edge, split layout, kanji marke
     React.createElement(Hi0ShellRail, {
       visible: true,
       shellStyle: customStyle,
-      activeDesktopId: 'task_2',
-      taskDesktops: [
-        makeTaskDesktop({ id: 'task_1', desktopSlot: 1 }),
-        makeTaskDesktop({ id: 'task_2', desktopSlot: 2 }),
-      ],
-      externalDesktops: [],
-      artifactSessionIds: new Set<string>(),
       artifactsLibraryOpen: true,
-      onSelectDesktop: () => undefined,
-      onCloseTaskDesktop: () => undefined,
       onToggleArtifactsLibrary: () => undefined,
       onOpenControlCenter: () => undefined,
     }),
@@ -168,14 +120,114 @@ test('Hi0ShellRail supports Outlined form, right edge, split layout, kanji marke
   assert.match(html, /data-shell-form="outlined"/);
   assert.match(html, /data-shell-edge="right"/);
   assert.match(html, /data-shell-layout="split"/);
-  assert.match(html, /data-shell-markers="kanji"/);
-  assert.match(html, /data-rail-card="desktops"/);
-  assert.match(html, /data-rail-card="utilities"/);
-  assert.match(html, />一</);
-  assert.match(html, />二</);
   assert.doesNotMatch(html, /@import/i);
   assert.doesNotMatch(html, /backdrop-filter/i);
   assert.doesNotMatch(html, /evil\.test/i);
+});
+
+test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable task & external agent tabs with close buttons only on finished tasks', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.equal(idleHtml, '', 'Top workspace strip must stay hidden when idle on Home Desktop 0');
+
+  const runningTask = makeTaskDesktop({
+    id: 'task_run',
+    title: '暗夜幸存者',
+    status: 'running',
+    desktopSlot: 1,
+  });
+  const doneTask = makeTaskDesktop({
+    id: 'task_done',
+    title: 'HN 调研看板',
+    status: 'idle',
+    desktopSlot: 2,
+  });
+  const extClaude = makeExternalDesktop({
+    sessionId: 'ext:claude-code',
+    client: 'claude-code',
+    displayName: 'Claude Code',
+  });
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      companionOpen: true,
+      companionSide: 'right',
+      activeDesktopId: 'task_run',
+      taskDesktops: [runningTask, doneTask],
+      externalDesktops: [extClaude],
+      artifactSessionIds: new Set<string>(['task_done']),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+
+  assert.match(activeHtml, /data-workspace-strip="true"/);
+  assert.match(activeHtml, /data-companion-open="true"/);
+  assert.match(activeHtml, /data-desktop-id="home"/);
+  assert.match(activeHtml, /data-desktop-id="task_run"/);
+  assert.match(activeHtml, /暗夜幸存者/);
+  assert.match(activeHtml, /data-desktop-id="task_done"/);
+  assert.match(activeHtml, /HN 调研看板/);
+  assert.match(activeHtml, /data-desktop-id="ext:claude-code"/);
+  assert.match(activeHtml, /Claude Code/);
+
+  // Close button appears ONLY on finished desktop (task_done), NOT on running desktop (task_run)
+  const closeButtons = activeHtml.match(/class="[^"]*hi0-workspace-strip__close/g) ?? [];
+  assert.equal(closeButtons.length, 1);
+});
+
+test('Hi0TaskStageStatus renders live execution feedback only while a task desktop is running', async () => {
+  const { Hi0TaskStageStatus } = await import('../src/managed-agent/Hi0TaskStageStatus');
+  const runningSess = makeTaskDesktop({
+    id: 'task_run',
+    title: '暗夜幸存者',
+    status: 'running',
+    desktopSlot: 1,
+  });
+  const runningHtml = renderToStaticMarkup(
+    React.createElement(Hi0TaskStageStatus, {
+      visible: true,
+      companionOpen: true,
+      companionSide: 'right',
+      session: runningSess,
+      streaming: {
+        sessionId: 'task_run',
+        text: '',
+        thought: '**Architecting survivor game** Designing 6 weapons',
+        tools: [],
+        startedAt: Date.now() - 12_000,
+        lastError: null,
+      },
+      heartbeat: null,
+      onCancel: () => undefined,
+    }),
+  );
+  assert.match(runningHtml, /data-task-stage-status="true"/);
+  assert.match(runningHtml, /暗夜幸存者/);
+  assert.match(runningHtml, /Architecting survivor game/);
+
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(Hi0TaskStageStatus, {
+      visible: true,
+      session: makeTaskDesktop({ id: 'task_done', status: 'idle' }),
+      streaming: null,
+      heartbeat: null,
+      onCancel: () => undefined,
+    }),
+  );
+  assert.equal(idleHtml, '');
 });
 
 test('ArtifactsLibraryWindow renders floating OS window with filter pills, search input, and hi0.app share pill', async () => {
@@ -298,6 +350,8 @@ test('Pure-OS architectural invariants: non-hijacking stage focus, per-desktop W
   // Zero backdrop-filter: blur in any new Pure-OS stylesheet
   for (const relCss of [
     'src/managed-agent/hi0-shell-rail.css',
+    'src/managed-agent/hi0-workspace-strip.css',
+    'src/managed-agent/hi0-task-stage-status.css',
     'src/managed-agent/right-companion-drawer.css',
     'src/artifacts/artifacts-library-window.css',
     'src/settings/shell-style-settings.css',

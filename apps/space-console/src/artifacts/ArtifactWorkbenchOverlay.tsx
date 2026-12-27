@@ -31,6 +31,7 @@ export interface ArtifactWorkbenchOverlayProps {
   initialTitle?: string;
   initialPreviewUrl?: string | null;
   companionOpen?: boolean;
+  topStripVisible?: boolean;
   stageToggle?: {
     hasStage: boolean;
     onShowStage: () => void;
@@ -50,6 +51,7 @@ export function ArtifactWorkbenchOverlay({
   initialTitle,
   initialPreviewUrl = null,
   companionOpen = false,
+  topStripVisible = false,
   stageToggle,
   onClose,
 }: ArtifactWorkbenchOverlayProps) {
@@ -177,6 +179,7 @@ export function ArtifactWorkbenchOverlay({
       data-artifact-workbench="true"
       data-artifact-id={artifactId}
       data-companion-open={companionOpen ? 'true' : undefined}
+      data-top-strip-visible={topStripVisible ? 'true' : undefined}
       role="region"
       aria-label={title}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}

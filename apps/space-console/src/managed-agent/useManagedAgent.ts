@@ -757,6 +757,9 @@ export function applyManagedEventToSnapshot(
         clearSessionHeartbeat();
       }
       patchSummary(ev.session);
+      if (ev.appendedMessage) {
+        appendMessageToDetail(ev.appendedMessage);
+      }
       break;
     }
 
@@ -3891,6 +3894,7 @@ async function interactWithManagedHi0(
       error?: string;
       routedTo?: 'main' | 'new_task_desktop' | 'active_task_desktop';
       desktopSessionId?: string;
+      mainSessionId?: string;
       createdDesktop?: boolean;
       session?: ManagedSessionDetail | ManagedSessionSummary;
     } | null;
@@ -3903,6 +3907,8 @@ async function interactWithManagedHi0(
       return null;
     }
     const desktopId = data.desktopSessionId;
+    const resolvedMainId =
+      data.mainSessionId || (data.routedTo === 'main' ? desktopId : null);
     const sess = data.session ?? null;
     const sessDetail =
       sess && Array.isArray((sess as ManagedSessionDetail).messages)
@@ -3912,7 +3918,7 @@ async function interactWithManagedHi0(
       ...prev,
       sending: false,
       lastError: null,
-      ...(data.routedTo === 'main' ? { mainSessionId: desktopId } : {}),
+      ...(resolvedMainId ? { mainSessionId: resolvedMainId } : {}),
       ...(sess ? { sessions: upsertSessionSummary(prev.sessions, sess) } : {}),
       ...(sessDetail
         ? { sessionDetails: { ...prev.sessionDetails, [sessDetail.id]: sessDetail } }
@@ -3923,6 +3929,9 @@ async function interactWithManagedHi0(
     writePersistedStageSessionId(desktopId);
     if (sess && !sessDetail) {
       void fetchManagedSessionDetail(sess.id, fetchImpl);
+    }
+    if (resolvedMainId && resolvedMainId !== sessDetail?.id) {
+      void fetchManagedSessionDetail(resolvedMainId, fetchImpl);
     }
     return {
       routedTo: data.routedTo ?? 'main',

@@ -33,6 +33,8 @@ export interface LiveSubtitleOverlayProps {
     | 'bottom-center'
     | 'bottom-right';
   extraBottomOffsetPx?: number;
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
   usePortal?: boolean;
 }
 
@@ -79,6 +81,8 @@ export function LiveSubtitleOverlay({
   topBannerVisible = false,
   orbAnchor = 'bottom-center',
   extraBottomOffsetPx = 0,
+  companionOpen = false,
+  companionSide = 'right',
   usePortal = true,
 }: LiveSubtitleOverlayProps) {
   const { t } = useI18n();
@@ -371,6 +375,8 @@ export function LiveSubtitleOverlay({
       className="hi0-live-subtitles"
       data-placement={effectivePlacement}
       data-occluded={occludedCompact ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
       data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
       data-custom-color={style.color !== 'auto' ? 'true' : undefined}
       role="region"

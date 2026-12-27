@@ -1741,11 +1741,13 @@ export function createDurableManagedAgentBackend(
       const cleanText = redactSecretText(input.text).trim();
       if (!cleanText) return;
       const workerBusy = fxDriver.isSessionRunning(sessionId);
-      store.appendMessage({
+      const appended = store.appendMessage({
         id: `mmsg_live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         role: input.role,
         text: cleanText,
+        ...(input.linkedSessionId ? { linkedSessionId: input.linkedSessionId } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
         updateSessionPreview: !workerBusy,
       });
       const rawTitleHint =
@@ -1759,18 +1761,22 @@ export function createDurableManagedAgentBackend(
         /^(?:what|huh|hmm|mhm|uh|um|oh|ah|eh|hi|hey|hello|ok|okay|yes|no|yeah|yep|nope|wait|test|嗯|嗯嗯|啊|呃|哦|啥|喂|嗨|嘿|你好|在吗)[。，,！？!?、.…~～\s]*$/i.test(
           candidateTitle,
         );
+      let updatedSummary = store.getSession(sessionId) ?? existing;
       if (
         candidateTitle &&
         !isTrivialVoiceTitle &&
+        existing.sessionKind !== 'main' &&
         (existing.title === 'Live Voice' || existing.title === 'New Session' || !existing.title.trim())
       ) {
-        store.renameSession(sessionId, candidateTitle);
-      } else {
-        store.updateSession(sessionId, {
-          status: existing.status,
-          emitEvent: true,
-        });
+        updatedSummary = store.renameSession(sessionId, candidateTitle) ?? updatedSummary;
       }
+      store.appendEvent({
+        type: 'session.updated',
+        sessionId,
+        session: updatedSummary,
+        appendedMessage: appended,
+        timestamp: appended.createdAt,
+      });
     },
 
     getUserContextBlock(fallbackLocale?: string | null): string {

@@ -926,6 +926,16 @@ export function createManagedLiveWebSocketController(
       activeSessionId = resolveMainVoiceSessionId();
     }
 
+    // Voice chat is the face-to-face channel of the same single persistent `main` conversation.
+    // Even after Live Voice delegates a heavy task to a parallel Task Desktop (`activeSessionId = spawned.id`),
+    // keep appending spoken transcripts to the persistent `main` session (unless a caller explicitly bound a specific sessionId).
+    const explicitVoiceTranscriptSessionId =
+      !bootstrapMode && requestedSessionId && activeSessionId === requestedSessionId
+        ? requestedSessionId
+        : null;
+    const resolveVoiceTranscriptSessionId = (): string =>
+      explicitVoiceTranscriptSessionId ?? resolveMainVoiceSessionId();
+
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
     if (!creds?.apiKey) {
       sendGuardedWsPayload(
@@ -3051,9 +3061,10 @@ export function createManagedLiveWebSocketController(
         ) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
-            deps.host.appendLiveMessage?.(activeSessionId, {
+            deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'assistant',
               text: finalSpoken,
+              channel: 'voice',
             });
           } catch {
             // Non-fatal
@@ -3404,10 +3415,11 @@ export function createManagedLiveWebSocketController(
               lastPersistedUserTranscript = trimmedTranscript;
               if (canPersistLiveTranscript()) {
                 try {
-                  deps.host.appendLiveMessage?.(activeSessionId, {
+                  deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
                     role: 'user',
                     text: trimmedTranscript,
                     titleHint: trimmedTranscript.slice(0, 48),
+                    channel: 'voice',
                   });
                 } catch {
                   // Non-fatal
@@ -3473,9 +3485,10 @@ export function createManagedLiveWebSocketController(
             ) {
               lastPersistedAssistantTranscript = cleanFull;
               try {
-                deps.host.appendLiveMessage?.(activeSessionId, {
+                deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
                   role: 'assistant',
                   text: cleanFull,
+                  channel: 'voice',
                 });
               } catch {
                 // Non-fatal
@@ -3733,10 +3746,11 @@ export function createManagedLiveWebSocketController(
         if (trimmed !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
           lastPersistedUserTranscript = trimmed;
           try {
-            deps.host.appendLiveMessage?.(activeSessionId, {
+            deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
               text: trimmed,
               titleHint: trimmed.slice(0, 48),
+              channel: 'voice',
             });
           } catch {
             // Non-fatal
@@ -4199,10 +4213,11 @@ export function createManagedLiveWebSocketController(
         if (cleanText !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
           lastPersistedUserTranscript = cleanText;
           try {
-            deps.host.appendLiveMessage?.(activeSessionId, {
+            deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
               text: cleanText,
               titleHint: cleanText.slice(0, 48),
+              channel: 'voice',
             });
           } catch {
             // Non-fatal

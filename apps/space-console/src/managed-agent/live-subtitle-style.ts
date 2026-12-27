@@ -60,13 +60,13 @@ export function resolveSubtitleDisplayPalette(
     ? docTheme
     : context?.wallpaperTone ?? docTheme;
 
-  // Refined cinema drop-shadow (Netflix / Apple TV+ style — crisp, whisper-thin, ZERO chunky stroke)
+  // Refined cinema drop-shadow (crisp legibility without wide milky blur halos that can look muddy or box-clipped)
   const cinemaDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 14px rgb(0 0 0 / 0.2)';
+    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 12px rgb(0 0 0 / 0.2)';
   const occludedDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 12px rgb(0 0 0 / 0.24)';
-  const airLightLift = '0 1px 10px rgb(255 255 255 / 0.46)';
-  const occludedLightLift = '0 1px 8px rgb(255 255 255 / 0.6)';
+    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 10px rgb(0 0 0 / 0.22)';
+  const airLightLift = '0 1px 4px rgb(255 255 255 / 0.62)';
+  const occludedLightLift = '0 1px 4px rgb(255 255 255 / 0.56)';
 
   if (!style.color || style.color === 'auto') {
     if (surfaceTone === 'dark') {

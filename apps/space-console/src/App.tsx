@@ -45,9 +45,9 @@ import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
-import {
-  useManagedSessionStreaming,
-} from './managed-agent/useManagedAgent';
+import type { LinkedTaskDesktopCardInfo } from './managed-agent/ManagedSessionDetailView';
+import { resolveLiveTaskPhaseLabel } from './managed-agent/task-stage-phase';
+import { useManagedSessionStreaming } from './managed-agent/useManagedAgent';
 import {
   applyServerScheduledTasksSnapshot,
   extractLatestThoughtHeading,
@@ -189,6 +189,16 @@ const ArtifactsLibraryWindow = lazyWithReload(() =>
 const Hi0ShellRail = lazyWithReload(() =>
   import('./managed-agent/Hi0ShellRail').then((m) => ({
     default: m.Hi0ShellRail,
+  })),
+);
+const Hi0WorkspaceStrip = lazyWithReload(() =>
+  import('./managed-agent/Hi0WorkspaceStrip').then((m) => ({
+    default: m.Hi0WorkspaceStrip,
+  })),
+);
+const Hi0TaskStageStatus = lazyWithReload(() =>
+  import('./managed-agent/Hi0TaskStageStatus').then((m) => ({
+    default: m.Hi0TaskStageStatus,
   })),
 );
 let rightCompanionDrawerLoadPromise: Promise<{
@@ -881,6 +891,21 @@ export function App() {
   const [desktopViewMode, setDesktopViewMode] = useState<'artifact' | 'stage'>('artifact');
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
   const [companionDrawerOpen, setCompanionDrawerOpen] = useState(false);
+  const [imFocusInputSeq, setImFocusInputSeq] = useState(0);
+  const [imPrefillDraft, setImPrefillDraft] = useState<{ text: string; seq: number } | null>(null);
+  const autoOpenedArtifactVersionKeysRef = useRef<Set<string>>(new Set());
+  const prevActiveTaskStatusRef = useRef<{ id: string | null; status: string | null }>({
+    id: null,
+    status: null,
+  });
+
+  const openTextVenue = useCallback((prefill?: string) => {
+    setCompanionDrawerOpen(true);
+    setImFocusInputSeq((n) => n + 1);
+    if (prefill !== undefined) {
+      setImPrefillDraft((prev) => ({ text: prefill, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  }, []);
 
   const resolveHighlightDesktopKey = useCallback((hl: LiveActivityHighlight): string => {
     if (hl.sessionId && hl.sessionId.trim()) return hl.sessionId.trim();
@@ -3264,7 +3289,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-task-stage-card, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -3321,7 +3346,7 @@ export function App() {
         const targetEl = active ?? (ev.target instanceof HTMLElement ? ev.target : null);
         if (
           targetEl?.closest(
-            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-task-stage-card, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
           )
         ) {
           return;
@@ -4142,34 +4167,95 @@ export function App() {
     return map;
   }, [artifactsList]);
 
+  const artifactTitlesBySessionId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [sid, art] of artifactBySessionId.entries()) {
+      if (art.title?.trim()) map.set(sid, art.title.trim());
+    }
+    return map;
+  }, [artifactBySessionId]);
+
   const artifactSessionIds = useMemo(
     () => new Set<string>(artifactBySessionId.keys()),
     [artifactBySessionId],
   );
 
-  const companionSessionId = useMemo(() => {
-    if (activeDesktopId !== 'home' && !activeDesktopId.startsWith('ext:')) {
-      return activeDesktopId;
-    }
-    return managedAgent.mainSessionId ?? managedAgent.stageSession?.id ?? null;
-  }, [activeDesktopId, managedAgent.mainSessionId, managedAgent.stageSession?.id]);
+  // Persistent Single-Persona IM Session: Voice (bottom orb) and Text (right IM sheet) ALWAYS
+  // share the exact same long-lived `main` session — switching virtual desktops never wipes chat history.
+  const persistentMainSessionId = useMemo(() => {
+    if (managedAgent.mainSessionId) return managedAgent.mainSessionId;
+    const explicitMain = managedAgent.sessions.find((s) => s.sessionKind === 'main');
+    return explicitMain?.id ?? null;
+  }, [managedAgent.mainSessionId, managedAgent.sessions]);
 
   const companionSession = useMemo(() => {
-    if (!companionSessionId) return managedAgent.stageSession ?? null;
+    if (!persistentMainSessionId) return null;
     return (
-      managedAgent.sessionDetails[companionSessionId] ??
-      managedAgent.sessions.find((s) => s.id === companionSessionId) ??
-      managedAgent.stageSession ??
+      managedAgent.sessionDetails[persistentMainSessionId] ??
+      managedAgent.sessions.find((s) => s.id === persistentMainSessionId) ??
       null
     );
   }, [
-    companionSessionId,
+    persistentMainSessionId,
     managedAgent.sessionDetails,
     managedAgent.sessions,
-    managedAgent.stageSession,
   ]);
 
+  // Ensure the persistent `main` session detail (full messages) is hydrated whenever the IM panel opens.
+  useEffect(() => {
+    if (!companionDrawerOpen || !persistentMainSessionId) return;
+    if (!managedAgent.sessionDetails[persistentMainSessionId]) {
+      managedActions.selectSession(persistentMainSessionId, true);
+    }
+  }, [
+    companionDrawerOpen,
+    managedActions,
+    managedAgent.sessionDetails,
+    persistentMainSessionId,
+  ]);
+
+  const activeTaskSession = useMemo(() => {
+    if (activeDesktopId === 'home' || activeDesktopId.startsWith('ext:')) return null;
+    return (
+      managedAgent.sessionDetails[activeDesktopId] ??
+      openTaskDesktops.find((s) => s.id === activeDesktopId) ??
+      managedAgent.sessions.find((s) => s.id === activeDesktopId) ??
+      null
+    );
+  }, [activeDesktopId, managedAgent.sessionDetails, managedAgent.sessions, openTaskDesktops]);
+
+  const activeTaskStreaming = useManagedSessionStreaming(activeTaskSession?.id ?? null);
+  const taskStageStatusVisible =
+    !embedMode &&
+    voiceBootstrapPhase === 'inactive' &&
+    Boolean(activeTaskSession) &&
+    (activeTaskSession?.status === 'running' ||
+      activeTaskSession?.status === 'waiting_question' ||
+      activeTaskSession?.status === 'waiting_human') &&
+    !activeArtifactWorkbench &&
+    !browserCanvasSummary.stageVisible &&
+    !windows.some((w) => !w.minimized) &&
+    !quickLookPath &&
+    !artifactsLibraryOpen &&
+    !settingsOpen &&
+    !launcherOpen;
+  const activeTaskHeartbeat = activeTaskSession?.id
+    ? managedAgent.stageSession?.id === activeTaskSession.id
+      ? managedAgent.stageHeartbeat
+      : null
+    : null;
+
   const companionStreaming = useManagedSessionStreaming(companionSession?.id ?? null);
+
+  const companionSide: 'left' | 'right' =
+    desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right';
+
+  const workspaceStripVisible =
+    !embedMode &&
+    voiceBootstrapPhase === 'inactive' &&
+    !setupModalOpen &&
+    !onboardingChecking &&
+    (openTaskDesktops.length > 0 || mergedExternalDesktops.length > 0);
 
   const companionContextLabel = useMemo(() => {
     if (activeDesktopId === 'home') {
@@ -4182,13 +4268,136 @@ export function App() {
         name: ext?.displayName || ext?.title || client,
       });
     }
-    const task = openTaskDesktops.find((s) => s.id === activeDesktopId);
-    const slot = task?.desktopSlot ?? 1;
+    const task = openTaskDesktops.find((s) => s.id === activeDesktopId) ?? activeTaskSession;
+    const deliveredTitle = artifactTitlesBySessionId.get(activeDesktopId);
     return t('companionDrawer.desktopContext' as never, {
-      slot,
-      title: task?.title ?? companionSession?.title ?? '',
+      title: deliveredTitle || task?.title || t('managed.reopenSessionFallback'),
     });
-  }, [activeDesktopId, companionSession?.title, mergedExternalDesktops, openTaskDesktops, t]);
+  }, [activeDesktopId, activeTaskSession, artifactTitlesBySessionId, mergedExternalDesktops, openTaskDesktops, t]);
+
+  const activeContextRunning = useMemo(() => {
+    if (activeDesktopId === 'home') {
+      return companionSession?.status === 'running';
+    }
+    if (activeDesktopId.startsWith('ext:')) {
+      const client = activeDesktopId.slice('ext:'.length);
+      return mergedExternalDesktops.some(
+        (e) => (e.client === client || e.sessionId === activeDesktopId) && e.status === 'running',
+      );
+    }
+    return (
+      activeTaskSession?.status === 'running' ||
+      activeTaskSession?.status === 'waiting_question' ||
+      activeTaskSession?.status === 'waiting_human'
+    );
+  }, [activeDesktopId, activeTaskSession?.status, companionSession?.status, mergedExternalDesktops]);
+
+  const linkedDesktopsById = useMemo(() => {
+    const map = new Map<string, LinkedTaskDesktopCardInfo>();
+    const translatePhase = t as unknown as (
+      key: string,
+      params?: Record<string, string | number>,
+    ) => string;
+    for (const sess of managedAgent.sessions) {
+      if (sess.sessionKind === 'main') continue;
+      const art = artifactBySessionId.get(sess.id) ?? null;
+      const liveStream =
+        sess.id === activeTaskSession?.id
+          ? activeTaskStreaming
+          : (streamingBySessionForSidebar?.[sess.id] ?? null);
+      const isRunning =
+        sess.status === 'running' ||
+        sess.status === 'waiting_question' ||
+        sess.status === 'waiting_human';
+      map.set(sess.id, {
+        sessionId: sess.id,
+        desktopSlot: sess.desktopSlot ?? null,
+        title: sess.title,
+        status: sess.status,
+        ...(isRunning
+          ? {
+              phaseLabel: resolveLiveTaskPhaseLabel(liveStream, null, translatePhase),
+              startedAt: liveStream?.startedAt ?? sess.updatedAt,
+            }
+          : {}),
+        artifactId: art?.id ?? null,
+        artifactTitle: art?.title ?? null,
+        artifactPreviewUrl: art?.previewUrl ?? null,
+      });
+    }
+    return map;
+  }, [
+    activeTaskSession?.id,
+    activeTaskStreaming,
+    artifactBySessionId,
+    managedAgent.sessions,
+    streamingBySessionForSidebar,
+    t,
+  ]);
+
+  const runningUnlinkedDesktops = useMemo<LinkedTaskDesktopCardInfo[]>(() => {
+    const mainMessages =
+      companionSession && 'messages' in companionSession && Array.isArray(companionSession.messages)
+        ? companionSession.messages
+        : [];
+    const referencedIds = new Set<string>();
+    for (const m of mainMessages) {
+      if (m.linkedSessionId) referencedIds.add(m.linkedSessionId);
+    }
+    const list: LinkedTaskDesktopCardInfo[] = [];
+    for (const sess of openTaskDesktops) {
+      const isRunning =
+        sess.status === 'running' ||
+        sess.status === 'waiting_question' ||
+        sess.status === 'waiting_human';
+      if (!isRunning || referencedIds.has(sess.id)) continue;
+      const info = linkedDesktopsById.get(sess.id);
+      if (info) list.push(info);
+    }
+    return list;
+  }, [companionSession, linkedDesktopsById, openTaskDesktops]);
+
+  // Guaranteed Deliverables-First Auto-Open fallback:
+  // 1) When the active Task Desktop transitions from running -> idle, refresh Artifacts immediately.
+  // 2) Whenever the active Task Desktop has a linked Artifact (not manually toggled to raw stage)
+  //    whose latest version hasn't been auto-opened yet, open it on stage reliably even if a WS broadcast dropped.
+  useEffect(() => {
+    const curId = activeTaskSession?.id ?? null;
+    const curStatus = activeTaskSession?.status ?? null;
+    const prev = prevActiveTaskStatusRef.current;
+    prevActiveTaskStatusRef.current = { id: curId, status: curStatus };
+
+    if (
+      curId &&
+      prev.id === curId &&
+      (prev.status === 'running' || prev.status === 'waiting_question' || prev.status === 'waiting_human') &&
+      curStatus === 'idle'
+    ) {
+      notifyArtifactsChanged();
+    }
+  }, [activeTaskSession?.id, activeTaskSession?.status]);
+
+  useEffect(() => {
+    if (embedMode) return;
+    if (activeDesktopId === 'home' || activeDesktopId.startsWith('ext:')) return;
+    if (desktopViewMode === 'stage') return;
+    const art = artifactBySessionId.get(activeDesktopId);
+    if (!art) return;
+    const versionKey = `${art.id}:v${art.latestVersion}`;
+    if (autoOpenedArtifactVersionKeysRef.current.has(versionKey)) return;
+    const fg = foregroundFocusRef.current;
+    const busyElsewhere =
+      fg.settingsOpen ||
+      fg.launcherOpen ||
+      fg.quickLookOpen ||
+      (Boolean(fg.activeArtifactId) && fg.activeArtifactId !== art.id);
+    if (busyElsewhere) return;
+    autoOpenedArtifactVersionKeysRef.current.add(versionKey);
+    openArtifactWorkbench(art.id, {
+      title: art.title,
+      previewUrl: art.previewUrl,
+    });
+  }, [activeDesktopId, artifactBySessionId, desktopViewMode, embedMode, openArtifactWorkbench]);
 
   const activeDesktopHighlight = useMemo<LiveActivityHighlight | null>(() => {
     if (activeDesktopId === 'home') return null;
@@ -4278,7 +4487,11 @@ export function App() {
       }
       if (key === '\\' && !ev.shiftKey) {
         ev.preventDefault();
-        setCompanionDrawerOpen((prev) => !prev);
+        setCompanionDrawerOpen((prev) => {
+          const next = !prev;
+          if (next) setImFocusInputSeq((n) => n + 1);
+          return next;
+        });
         return;
       }
       if (key === '0' && !ev.shiftKey) {
@@ -4602,8 +4815,8 @@ export function App() {
       data-windows-foreground={
         !setupModalOpen &&
         !onboardingChecking &&
-        (browserCanvasSummary.stageVisible ||
-          windows.some((w) => !w.minimized) ||
+        (((embedMode || activeDesktopId !== 'home') &&
+          (browserCanvasSummary.stageVisible || windows.some((w) => !w.minimized))) ||
           Boolean(nativeApps.activity.open && !nativeApps.activity.minimized))
           ? 'true'
           : undefined
@@ -4650,6 +4863,37 @@ export function App() {
           <>
             {!embedMode && voiceBootstrapPhase === 'inactive' ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                <Hi0WorkspaceStrip
+                  visible={workspaceStripVisible}
+                  companionOpen={companionDrawerOpen}
+                  companionSide={companionSide}
+                  activeDesktopId={activeDesktopId}
+                  taskDesktops={openTaskDesktops}
+                  externalDesktops={mergedExternalDesktops}
+                  artifactSessionIds={artifactSessionIds}
+                  artifactTitlesBySessionId={artifactTitlesBySessionId}
+                  onSelectDesktop={handleSelectDesktop}
+                  onCloseTaskDesktop={handleCloseTaskDesktop}
+                />
+              </Suspense>
+            ) : null}
+
+            {!embedMode && voiceBootstrapPhase === 'inactive' ? (
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                <Hi0TaskStageStatus
+                  visible={taskStageStatusVisible}
+                  companionOpen={companionDrawerOpen}
+                  companionSide={companionSide}
+                  session={activeTaskSession}
+                  streaming={activeTaskStreaming}
+                  heartbeat={activeTaskHeartbeat}
+                  onCancel={(sid) => void managedActions.cancel(sid)}
+                />
+              </Suspense>
+            ) : null}
+
+            {!embedMode && voiceBootstrapPhase === 'inactive' ? (
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0ShellRail
                   visible={!setupModalOpen && !onboardingChecking}
                   receded={
@@ -4659,16 +4903,10 @@ export function App() {
                     Boolean(fullscreenWindow)
                   }
                   shellStyle={desktopCustom.shellStyle}
-                  activeDesktopId={activeDesktopId}
-                  taskDesktops={openTaskDesktops}
-                  externalDesktops={mergedExternalDesktops}
-                  artifactSessionIds={artifactSessionIds}
                   artifactsLibraryOpen={artifactsLibraryOpen}
                   filesOpen={activityFullscreenOpen}
                   launchpadOpen={launcherOpen}
                   settingsOpen={settingsOpen}
-                  onSelectDesktop={handleSelectDesktop}
-                  onCloseTaskDesktop={handleCloseTaskDesktop}
                   onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
                   onOpenFiles={() => {
                     markOutputsSeen();
@@ -4749,7 +4987,7 @@ export function App() {
                 aria-label={t('companionDrawer.handleAria' as never)}
                 aria-expanded={false}
                 onMouseEnter={() => void loadRightCompanionDrawerModule()}
-                onClick={() => setCompanionDrawerOpen(true)}
+                onClick={() => openTextVenue()}
               >
                 <span className="hi0-companion-handle__pill" aria-hidden="true" />
               </ChromeButton>
@@ -4763,12 +5001,29 @@ export function App() {
                   hideHandle
                   shellEdge={desktopCustom.shellStyle.edge}
                   contextLabel={companionContextLabel}
+                  activeDesktopId={activeDesktopId}
+                  activeContextRunning={activeContextRunning}
+                  focusInputSeq={imFocusInputSeq}
+                  prefillDraft={imPrefillDraft}
                   configured={managedAgent.configured}
                   session={companionSession}
                   streaming={companionStreaming}
+                  linkedDesktopsById={linkedDesktopsById}
+                  runningUnlinkedDesktops={runningUnlinkedDesktops}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
                   onOpenChange={setCompanionDrawerOpen}
+                  onOpenLinkedDesktop={(sid) => {
+                    const isOpen = openTaskDesktops.some((d) => d.id === sid);
+                    if (!isOpen) {
+                      void managedActions.reopenDesktop(sid);
+                    }
+                    handleSelectDesktop(sid);
+                  }}
+                  onOpenLinkedArtifact={(artifactId, meta) => {
+                    openArtifactWorkbench(artifactId, meta);
+                  }}
+                  onCancelLinkedSession={(sid) => void managedActions.cancel(sid)}
                   onCreateSession={() => managedActions.createNewSession()}
                   onDeleteSession={(sid) => managedActions.deleteSession(sid)}
                   onOpenOutput={(relPath, siblings, originRect) => {
@@ -4777,7 +5032,9 @@ export function App() {
                   }}
                   onSendPrompt={async (text, mode, _sid, images) => {
                     const targetDesktop =
-                      activeDesktopId !== 'home' && !activeDesktopId.startsWith('ext:')
+                      activeDesktopId !== 'home' &&
+                      !activeDesktopId.startsWith('ext:') &&
+                      openTaskDesktops.some((d) => d.id === activeDesktopId)
                         ? activeDesktopId
                         : null;
                     const res = await managedActions.interactWithHi0(text, {
@@ -4788,12 +5045,32 @@ export function App() {
                     });
                     if (res?.createdDesktop) {
                       setActiveDesktopId(res.desktopSessionId);
+                      setDesktopViewMode('artifact');
                       setActiveArtifactWorkbench(null);
                     }
                     return res?.session ?? null;
                   }}
-                  onSteer={(text, sid) => managedActions.steer(text, sid ?? companionSession?.id)}
-                  onCancel={(sid) => managedActions.cancel(sid ?? companionSession?.id)}
+                  onSteer={(text, sid) => {
+                    const targetId =
+                      activeTaskSession &&
+                      (activeTaskSession.status === 'running' ||
+                        activeTaskSession.status === 'waiting_question' ||
+                        activeTaskSession.status === 'waiting_human')
+                        ? activeTaskSession.id
+                        : (sid ?? companionSession?.id);
+                    return managedActions.steer(text, targetId);
+                  }}
+                  onCancel={(sid) => {
+                    const targetId =
+                      sid ??
+                      (activeTaskSession &&
+                      (activeTaskSession.status === 'running' ||
+                        activeTaskSession.status === 'waiting_question' ||
+                        activeTaskSession.status === 'waiting_human')
+                        ? activeTaskSession.id
+                        : companionSession?.id);
+                    return managedActions.cancel(targetId);
+                  }}
                   onAnswerQuestion={(requestId, answers, action, sid) =>
                     managedActions.answerQuestion(
                       requestId,
@@ -4913,8 +5190,10 @@ export function App() {
         actionHighlight={
           embedMode
             ? (actionHighlight ?? ambientStagePointerHighlight)
-            : (activeDesktopHighlight ??
-                (activeDesktopId !== 'home' ? ambientStagePointerHighlight : null))
+            : taskStageStatusVisible
+              ? null
+              : (activeDesktopHighlight ??
+                  (activeDesktopId !== 'home' ? ambientStagePointerHighlight : null))
         }
         activeDesktopId={embedMode ? undefined : activeDesktopId}
         companionOpen={companionDrawerOpen}
@@ -5688,6 +5967,7 @@ export function App() {
               initialTitle={activeArtifactWorkbench.title}
               initialPreviewUrl={activeArtifactWorkbench.previewUrl}
               companionOpen={companionDrawerOpen}
+              topStripVisible={workspaceStripVisible}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
                   ? {
@@ -6014,7 +6294,7 @@ export function App() {
         onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}
         onLaunchBootstrapMission={handleLaunchBootstrapMission}
         dockHandleRef={spiritOrbDockRef}
-        topBannerVisible={topBannerVisible}
+        topBannerVisible={topBannerVisible || workspaceStripVisible}
         wallpaperTone={shownWallpaper ? (shownWallpaper.luma >= 0.54 ? 'light' : 'dark') : theme}
         backdropOccluded={
           windows.some((w) => !w.minimized) ||
@@ -6033,9 +6313,12 @@ export function App() {
             : null
         }
         suppressOverheadThinkingPill={Boolean(spatialTaskWindowData)}
+        onOpenTextVenue={!embedMode && voiceBootstrapPhase === 'inactive' ? openTextVenue : undefined}
+        companionOpen={companionDrawerOpen}
+        companionSide={companionSide}
         orbStyle={desktopCustom.orbStyle}
-        session={managedAgent.stageSession}
-        heartbeat={managedAgent.stageHeartbeat}
+        session={activeTaskSession ?? companionSession}
+        heartbeat={activeTaskHeartbeat ?? managedAgent.stageHeartbeat}
         requestedStage={orbRequestedStage}
         autoStartVoiceSeq={autoStartVoiceSeq}
         onObstacleRectChange={handleOrbObstacleRectChange}
@@ -6047,24 +6330,37 @@ export function App() {
           if (opts?.forceNewSession) {
             return managedActions.sendPrompt(text, mode, opts);
           }
+          // Strictly route by the real currently viewed OPEN Task Desktop — NEVER let a stale
+          // persisted `stageSession.id` (`desktopSlot: null`) override Home Desktop 0.
           const targetDesktop =
-            activeDesktopId !== 'home' && !activeDesktopId.startsWith('ext:')
+            activeDesktopId !== 'home' &&
+            !activeDesktopId.startsWith('ext:') &&
+            openTaskDesktops.some((d) => d.id === activeDesktopId)
               ? activeDesktopId
               : null;
           const res = await managedActions.interactWithHi0(text, {
-            activeSessionId: opts?.sessionId ?? targetDesktop,
+            activeSessionId: targetDesktop,
             channel: 'orb',
             mode,
             images: opts?.images,
           });
           if (res?.createdDesktop) {
             setActiveDesktopId(res.desktopSessionId);
-            setDesktopViewMode('stage');
+            setDesktopViewMode('artifact');
             setActiveArtifactWorkbench(null);
           }
           return (res?.session && 'messages' in res.session ? res.session : null);
         }}
-        onCancel={() => managedActions.cancel(companionSession?.id ?? undefined)}
+        onCancel={() => {
+          const runningTargetId =
+            activeTaskSession &&
+            (activeTaskSession.status === 'running' ||
+              activeTaskSession.status === 'waiting_question' ||
+              activeTaskSession.status === 'waiting_human')
+              ? activeTaskSession.id
+              : companionSession?.id;
+          return managedActions.cancel(runningTargetId ?? undefined);
+        }}
         onAnswerQuestion={(requestId, answers, action) =>
           managedActions.answerQuestion(requestId, answers, action)
         }

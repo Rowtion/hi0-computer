@@ -356,6 +356,23 @@
   justify-content: center;
   text-align: center;
   font-family: var(--font-ui);
+  transition:
+    left var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    right var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.hi0-live-subtitles[data-companion-open='true'] {
+  z-index: 4241;
+}
+
+.hi0-live-subtitles[data-companion-open='true'][data-companion-side='right'] {
+  left: 84px;
+  right: 424px;
+}
+
+.hi0-live-subtitles[data-companion-open='true'][data-companion-side='left'] {
+  left: 424px;
+  right: 84px;
 }
 
 :root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top'] {
@@ -377,23 +394,29 @@
 .hi0-live-subtitles__viewport {
   width: 100%;
   max-width: min(760px, calc(100vw - 48px));
-  /* Smooth 3-line rolling teleprompter viewport with Apple Music-style top air dissolution */
-  max-height: calc(1.46em * 3 + 6px);
-  overflow: hidden;
+  /* Generous bleed cushion prevents text-shadow from ever being hard-clipped into a visible rectangle */
+  padding: 12px 16px;
+  margin: -12px -16px;
+  max-height: calc(1.46em * 3 + 30px);
+  overflow: visible;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 
+.hi0-live-subtitles__viewport[data-scrolled='true'] {
+  overflow: hidden;
+}
+
 .hi0-live-subtitles[data-occluded='true'] .hi0-live-subtitles__viewport {
   max-width: min(540px, calc(100vw - 160px));
-  max-height: calc(1.44em * 2 + 18px);
+  max-height: calc(1.44em * 2 + 42px);
 }
 
 @media (min-width: 1120px) {
-  .hi0-live-subtitles[data-placement='top']:not([data-occluded='true']) {
-    left: 340px;
-    right: 340px;
+  .hi0-live-subtitles[data-placement='top']:not([data-occluded='true']):not([data-companion-open='true']) {
+    left: 240px;
+    right: 240px;
   }
 }
 

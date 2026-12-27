@@ -209,6 +209,8 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'id',
   'profileId',
   'sessionId',
+  'linkedSessionId',
+  'channel',
   'agentId',
   'turnId',
   'activeTurnId',
@@ -380,6 +382,8 @@ interface MessageRow {
   mode: string | null;
   is_sidecar: number | null;
   query_id: string | null;
+  linked_session_id: string | null;
+  channel: string | null;
   tool_traces_json: string | null;
   usage_json: string | null;
   estimated_cost_usd: number | null;
@@ -395,7 +399,7 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+  query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
 
 export interface ManagedSessionFxContext {
   sessionId: string;
@@ -616,6 +620,8 @@ export class ManagedSessionStore {
         mode TEXT,
         is_sidecar INTEGER NOT NULL DEFAULT 0,
         query_id TEXT,
+        linked_session_id TEXT,
+        channel TEXT,
         tool_traces_json TEXT,
         usage_json TEXT,
         estimated_cost_usd REAL,
@@ -775,6 +781,8 @@ export class ManagedSessionStore {
     const addMsgCols: Array<[string, string]> = [
       ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
       ['query_id', 'TEXT'],
+      ['linked_session_id', 'TEXT'],
+      ['channel', 'TEXT'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
     ];
@@ -2265,6 +2273,8 @@ export class ManagedSessionStore {
         : {}),
       ...(isSidecar ? { sidecar: true } : {}),
       ...(row.query_id ? { queryId: row.query_id } : {}),
+      ...(row.linked_session_id ? { linkedSessionId: row.linked_session_id } : {}),
+      ...(row.channel === 'voice' || row.channel === 'text' ? { channel: row.channel } : {}),
       ...(toolTraces ? { toolTraces } : {}),
       ...(usage ? { usage } : {}),
       ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
@@ -2917,6 +2927,8 @@ export class ManagedSessionStore {
     mode?: 'prompt' | 'steer' | 'followup' | 'ask';
     sidecar?: boolean;
     queryId?: string;
+    linkedSessionId?: string;
+    channel?: 'voice' | 'text';
     toolTraces?: ManagedToolTrace[];
     usage?: ManagedTurnUsage;
     estimatedCostUsd?: number | null;
@@ -2930,6 +2942,11 @@ export class ManagedSessionStore {
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
     const isSidecar = input.sidecar === true || input.mode === 'ask';
     const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
+    const linkedSessionId =
+      typeof input.linkedSessionId === 'string' && input.linkedSessionId.trim()
+        ? input.linkedSessionId.trim()
+        : null;
+    const channel = input.channel === 'voice' || input.channel === 'text' ? input.channel : null;
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
@@ -2954,9 +2971,9 @@ export class ManagedSessionStore {
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, tool_traces_json,
             usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2967,6 +2984,8 @@ export class ManagedSessionStore {
           input.mode ?? null,
           isSidecar ? 1 : 0,
           queryId,
+          linkedSessionId,
+          channel,
           toolTracesJson,
           usageJson,
           estimatedCostUsd,

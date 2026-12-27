@@ -261,6 +261,10 @@ export interface ManagedMessage {
   mode?: 'prompt' | 'steer' | 'followup' | 'ask';
   sidecar?: boolean;
   queryId?: string;
+  /** Points to an isolated `sessionKind: 'task'` virtual desktop delegated from / reported back into the persistent `main` conversation. */
+  linkedSessionId?: string;
+  /** Origin modality of the turn (`'voice'` face-to-face orb vs `'text'` IM drawer). */
+  channel?: 'voice' | 'text';
   toolTraces?: ManagedToolTrace[];
   usage?: ManagedTurnUsage;
   estimatedCostUsd?: number | null;
@@ -327,6 +331,8 @@ export type ManagedSessionEvent =
   | (ManagedSessionEventBase & {
       type: 'session.updated';
       session: ManagedSessionSummary;
+      /** Present when a live/mirrored message was appended directly to this session (enables instant SSE sync). */
+      appendedMessage?: ManagedMessage;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.started';

@@ -420,6 +420,8 @@ export interface ManagedAgentBackend {
       role: 'user' | 'assistant';
       text: string;
       titleHint?: string;
+      linkedSessionId?: string;
+      channel?: 'voice' | 'text';
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -744,6 +746,7 @@ export interface ManagedAgentHost {
     ManagedSubmitInputResult & {
       routedTo: 'main' | 'new_task_desktop' | 'active_task_desktop';
       desktopSessionId: string;
+      mainSessionId: string;
       createdDesktop: boolean;
     }
   >;
@@ -830,6 +833,8 @@ export interface ManagedAgentHost {
       role: 'user' | 'assistant';
       text: string;
       titleHint?: string;
+      linkedSessionId?: string;
+      channel?: 'voice' | 'text';
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -2238,13 +2243,16 @@ function createDefaultInMemoryBackend(
       const cleanText = scrubInMemoryText(input.text).trim();
       if (!cleanText) return;
       const now = Date.now();
-      rec.messages.push({
+      const appended: ManagedMessage = {
         id: `mmsg_live_${randomBytes(6).toString('hex')}`,
         sessionId,
         role: input.role,
         text: cleanText,
+        ...(input.linkedSessionId ? { linkedSessionId: input.linkedSessionId } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
         createdAt: now,
-      });
+      };
+      rec.messages.push(appended);
       const candidateTitle = scrubInMemoryText((input.titleHint || (input.role === 'user' ? cleanText : '')).replace(/\s+/g, ' ').trim()).slice(0, 64);
       const isTrivialVoiceTitle =
         candidateTitle.replace(/[。，,！？!?、.…~～\s]+/g, '').length <= 2 ||
@@ -2254,6 +2262,7 @@ function createDefaultInMemoryBackend(
       if (
         candidateTitle &&
         !isTrivialVoiceTitle &&
+        rec.sessionKind !== 'main' &&
         (rec.title === 'Live Voice' || rec.title === 'New Session' || !rec.title.trim())
       ) {
         rec.title = candidateTitle;
@@ -2263,6 +2272,7 @@ function createDefaultInMemoryBackend(
         sessionId,
         type: 'session.updated',
         session: toSummary(rec),
+        appendedMessage: appended,
       });
     },
     async deleteSession(sessionId) {
@@ -4291,6 +4301,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
   }
 
   let schedulerRef: ManagedTaskScheduler | null = null;
+  const lastMirroredTaskMessageIdBySession = new Map<string, string>();
 
   function onTurnFinished(info: { sessionId: string; hasRemainingActiveTurns: boolean }): void {
     const tracker = deps.getSessionTracker();
@@ -4300,31 +4311,54 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     }
     schedulerRef?.onTurnFinished(info);
 
-    // Notify proactive completion listeners (e.g. Live Voice) when a Virtual Task Desktop finishes cleanly
-    if (deps.onTaskDesktopCompleted && backendRef) {
+    // Mirror completed task desktop assistant replies back into the single persistent `main` IM thread
+    // and notify proactive listeners (e.g. Live Voice) when a Virtual Task Desktop finishes cleanly.
+    if (backendRef) {
       try {
         const sess = backendRef.getSession(info.sessionId);
-        if (sess && sess.sessionKind === 'task' && sess.status === 'idle') {
-          const artifacts = deps.listArtifacts?.() ?? [];
-          const linkedArtifact = artifacts
-            .filter((a) => a.sessionId === sess.id)
-            .sort((a, b) => b.updatedAt - a.updatedAt)[0];
-          deps.onTaskDesktopCompleted({
-            sessionId: sess.id,
-            desktopSlot: sess.desktopSlot ?? null,
-            title: sess.title,
-            summary: sess.lastMessagePreview || sess.title,
-            ...(linkedArtifact
-              ? {
-                  artifactId: linkedArtifact.id,
-                  artifactTitle: linkedArtifact.title,
-                  artifactPublicUrl: linkedArtifact.publicUrl ?? null,
-                }
-              : {}),
-          });
+        if (sess && sess.sessionKind === 'task' && (sess.status === 'idle' || sess.status === 'error')) {
+          const latestAsst = [...sess.messages]
+            .reverse()
+            .find((m) => m.role === 'assistant' && !m.sidecar && m.text.trim().length > 0);
+          if (
+            latestAsst &&
+            lastMirroredTaskMessageIdBySession.get(sess.id) !== latestAsst.id
+          ) {
+            lastMirroredTaskMessageIdBySession.set(sess.id, latestAsst.id);
+            const mainSess = backendRef.getOrCreateMainSession
+              ? backendRef.getOrCreateMainSession()
+              : null;
+            if (mainSess && mainSess.id !== sess.id) {
+              backendRef.appendLiveMessage?.(mainSess.id, {
+                role: 'assistant',
+                text: latestAsst.text,
+                linkedSessionId: sess.id,
+                channel: 'text',
+              });
+            }
+          }
+          if (deps.onTaskDesktopCompleted && sess.status === 'idle') {
+            const artifacts = deps.listArtifacts?.() ?? [];
+            const linkedArtifact = artifacts
+              .filter((a) => a.sessionId === sess.id)
+              .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+            deps.onTaskDesktopCompleted({
+              sessionId: sess.id,
+              desktopSlot: sess.desktopSlot ?? null,
+              title: sess.title,
+              summary: latestAsst?.text || sess.lastMessagePreview || sess.title,
+              ...(linkedArtifact
+                ? {
+                    artifactId: linkedArtifact.id,
+                    artifactTitle: linkedArtifact.title,
+                    artifactPublicUrl: linkedArtifact.publicUrl ?? null,
+                  }
+                : {}),
+            });
+          }
         }
       } catch {
-        // Best-effort proactive digest notification
+        // Best-effort persistent thread mirror & proactive digest notification
       }
     }
   }
@@ -4833,14 +4867,21 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     async interact(input) {
       const cleanText = input.text.trim();
       const channel = input.channel ?? 'orb';
+      const messageChannel: 'voice' | 'text' = channel === 'drawer' ? 'text' : 'text';
       const hasImages = Boolean(input.images && input.images.length > 0);
       const mainSession = this.getOrCreateMainSession();
       const activeSession =
         input.activeSessionId && input.activeSessionId !== 'home'
           ? backend.getSession(input.activeSessionId)
           : null;
+      // Strict guard: only an OPEN virtual task desktop (allocated slot > 0, not closed) counts
+      // as an active task desktop. Legacy/closed sessions (`desktopSlot: null`) can never hijack routing.
       const isViewingTaskDesktop = Boolean(
-        activeSession && activeSession.sessionKind !== 'main',
+        activeSession &&
+          activeSession.sessionKind !== 'main' &&
+          !activeSession.desktopClosedAt &&
+          typeof activeSession.desktopSlot === 'number' &&
+          activeSession.desktopSlot > 0,
       );
       const wantsNewTask =
         input.forceNewDesktop === true ||
@@ -4855,6 +4896,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           sessionKind: 'task',
           parentSessionId: mainSession.id,
         });
+        // Mirror the user turn into the single persistent `main` IM conversation with a live desktop link
+        if (cleanText) {
+          backend.appendLiveMessage?.(mainSession.id, {
+            role: 'user',
+            text: cleanText,
+            linkedSessionId: created.id,
+            channel: messageChannel,
+          });
+        }
         const res = await this.submitInput(created.id, input.text, {
           mode: input.mode ?? 'prompt',
           ...(input.images ? { images: input.images } : {}),
@@ -4864,6 +4914,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...res,
           routedTo: 'new_task_desktop',
           desktopSessionId: created.id,
+          mainSessionId: mainSession.id,
           createdDesktop: true,
         };
       }
@@ -4882,6 +4933,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               : channel === 'orb' && CROSS_DESKTOP_STATUS_RE.test(cleanText)
                 ? 'ask'
                 : 'auto';
+        if (cleanText && effectiveMode !== 'ask') {
+          backend.appendLiveMessage?.(mainSession.id, {
+            role: 'user',
+            text: cleanText,
+            linkedSessionId: activeSession.id,
+            channel: messageChannel,
+          });
+        }
         const res = await this.submitInput(activeSession.id, input.text, {
           mode: effectiveMode,
           autoRouteAsk: true,
@@ -4892,6 +4951,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...res,
           routedTo: 'active_task_desktop',
           desktopSessionId: activeSession.id,
+          mainSessionId: mainSession.id,
           createdDesktop: false,
         };
       }
@@ -4914,6 +4974,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         ...res,
         routedTo: 'main',
         desktopSessionId: mainSession.id,
+        mainSessionId: mainSession.id,
         createdDesktop: false,
       };
     },

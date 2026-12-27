@@ -224,5 +224,62 @@ describe('Phase 2 Virtual Desktops Unified Control Plane', () => {
     ).json()) as { taskDesktops: Array<{ id: string }> };
     assert.equal(snapAfterReopen.taskDesktops.length, 1);
     assert.equal(snapAfterReopen.taskDesktops[0]?.id, heavyJson.desktopSessionId);
+
+    // 5. Persistent single-persona thread (`mainSession`) must mirror delegated task messages with `linkedSessionId`
+    const mainDetailRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(snapAfterFast.mainSession.id)}`,
+      { headers },
+    );
+    assert.equal(mainDetailRes.status, 200);
+    const mainDetail = (await mainDetailRes.json()) as {
+      ok: boolean;
+      session: {
+        messages: Array<{ role: string; text: string; linkedSessionId?: string }>;
+      };
+    };
+    const linkedUserMsg = mainDetail.session.messages.find(
+      (m) =>
+        m.role === 'user' &&
+        m.linkedSessionId === heavyJson.desktopSessionId &&
+        m.text.includes('Hacker News'),
+    );
+    assert.ok(
+      linkedUserMsg,
+      'Delegated heavy task prompt must mirror into the persistent main IM thread with linkedSessionId',
+    );
+
+    // 6. Closed / ghost task sessions (`desktopClosedAt != null`, `desktopSlot: null`) MUST NEVER hijack routing
+    await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(heavyJson.desktopSessionId)}/desktop`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ action: 'close' }),
+      },
+    );
+    const afterClosedRes = await fetch(`${hub.url}/api/managed/interact`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        text: '做个幸存者 like 的小游戏来玩玩',
+        channel: 'drawer',
+        activeSessionId: heavyJson.desktopSessionId,
+      }),
+    });
+    assert.equal(afterClosedRes.status, 200);
+    const afterClosedJson = (await afterClosedRes.json()) as {
+      ok: boolean;
+      routedTo: string;
+      createdDesktop: boolean;
+      desktopSessionId: string;
+    };
+    assert.equal(afterClosedJson.ok, true);
+    assert.equal(
+      afterClosedJson.routedTo,
+      'new_task_desktop',
+      'Passing a closed desktop session ID must not hijack routing into a ghost session',
+    );
+    assert.equal(afterClosedJson.createdDesktop, true);
+    assert.notEqual(afterClosedJson.desktopSessionId, heavyJson.desktopSessionId);
   });
 });
