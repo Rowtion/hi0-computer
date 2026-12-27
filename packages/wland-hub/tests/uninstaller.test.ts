@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import { EXPECTED_BUNDLE_IDENTIFIER } from '../src/app-updater.js';
 import { HostMcpRegistry } from '../src/host-mcp.js';
 import { createHubServer } from '../src/server.js';
 import {
+  buildDetachedMacCleanupScript,
   executeUninstall,
   getWorkspaceProtectionReason,
   inspectUninstallPlan,
@@ -637,5 +639,79 @@ test('inspectUninstallPlan matches Hi0Computer from raw UTF-16LE BOM buffers emi
     assert.deepEqual(plan.containers, ['Hi0Computer']);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardown before removing data dir', async () => {
+  const script = buildDetachedMacCleanupScript();
+  const limitMatch = script.match(/while \[ "\$i" -lt (\d+) \]; do/);
+  assert.ok(limitMatch, 'expected while loop bound in detached macOS cleanup script');
+  const iterations = Number(limitMatch[1]);
+  assert.ok(iterations >= 32, `expected at least 32 polling iterations (8s), got ${iterations}`);
+  assert.match(script, /kill -TERM "\$SHELL_PID"/);
+  assert.match(script, /sleep 0\.25/);
+
+  if (process.platform === 'win32') return;
+
+  const tmp = makeTempDir('hi0-mac-cleanup-script-');
+  try {
+    const scriptPath = join(tmp, 'cleanup.sh');
+    const dataDir = join(tmp, 'data');
+    const teardownResultFile = join(tmp, 'teardown-result.txt');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(scriptPath, script, { mode: 0o700 });
+
+    // Syntax check with /bin/sh -n
+    execFileSync('/bin/sh', ['-n', scriptPath]);
+
+    // Spawn a simulated Hi0 shell that traps SIGTERM, waits ~900ms, checks DATA_DIR still exists, then exits 0
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('node:fs');
+         process.on('SIGTERM', () => {
+           setTimeout(() => {
+             const intact = fs.existsSync(${JSON.stringify(dataDir)});
+             fs.writeFileSync(${JSON.stringify(teardownResultFile)}, intact ? 'intact' : 'missing');
+             process.exit(0);
+           }, 900);
+         });
+         console.log('READY');
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      child.stdout?.once('data', () => resolve());
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
+    });
+
+    const childExitPromise = new Promise<number | null>((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+
+    // Run cleanup script asynchronously so the parent event loop reaps the child promptly on exit
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        [scriptPath, String(child.pid), '', dataDir, scriptPath],
+        { timeout: 10_000 },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    assert.equal(await childExitPromise, 0);
+    assert.equal(
+      readFileSync(teardownResultFile, 'utf8'),
+      'intact',
+      'DATA_DIR must remain intact until child finishes SIGTERM teardown',
+    );
+    assert.equal(existsSync(dataDir), false, 'DATA_DIR should be removed after child exits');
+    assert.equal(existsSync(scriptPath), false, 'cleanup script should remove itself');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

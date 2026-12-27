@@ -295,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hubLivenessTracker = HubLivenessTracker()
     private var hubLivenessProbeInFlight = false
     private var isTerminating = false
+    private var terminationSignalSources: [DispatchSourceSignal] = []
     private var userHidWindow = false
     private var hideUnloadWorkItem: DispatchWorkItem?
     private let hideUnloadGraceSeconds: TimeInterval = 60.0
@@ -813,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
+        cancelTerminationSignalHandlers()
         stopHubLivenessMonitor()
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
@@ -2025,6 +2027,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if alert.runModal() == .alertFirstButtonReturn {
             quitApplication()
         }
+    }
+
+    func installTerminationSignalHandlers() {
+        guard terminationSignalSources.isEmpty else { return }
+        let signals: [(Int32, String)] = [
+            (SIGTERM, "SIGTERM"),
+            (SIGINT, "SIGINT"),
+        ]
+        for (sig, name) in signals {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.handleTerminationSignal(name: name)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
+    private func cancelTerminationSignalHandlers() {
+        for source in terminationSignalSources {
+            source.cancel()
+        }
+        terminationSignalSources.removeAll()
+    }
+
+    private func handleTerminationSignal(name: String) {
+        logShell("received \(name) signal")
+        guard !isTerminating else { return }
+        if NSApp.modalWindow != nil {
+            isTerminating = true
+            DispatchQueue.main.async { [weak self] in
+                self?.quitApplication()
+            }
+            NSApp.abortModal()
+            return
+        }
+        quitApplication()
     }
 
     @objc private func quitApplication() {
@@ -3589,4 +3629,5 @@ let app = NSApplication.shared
 let delegate = AppDelegate(singleInstanceLock: singleInstanceLock)
 app.setActivationPolicy((!isLSUIElementBundle() || delegate.showWindowOnLaunch) ? .regular : .accessory)
 app.delegate = delegate
+delegate.installTerminationSignalHandlers()
 app.run()

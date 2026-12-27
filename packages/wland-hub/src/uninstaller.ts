@@ -575,16 +575,8 @@ function parseDockerImageRefs(stdout: string): string[] {
   return Array.from(refs);
 }
 
-function defaultSpawnDetachedMacCleanup(args: {
-  shellPid: number | null;
-  appBundlePath: string | null;
-  baseDataDir: string | null;
-}): void {
-  const scriptPath = join(
-    tmpdir(),
-    `hi0-uninstall-${process.pid}-${randomBytes(12).toString('hex')}.sh`,
-  );
-  const script = [
+export function buildDetachedMacCleanupScript(): string {
+  return [
     '#!/bin/sh',
     'SHELL_PID="$1"',
     'APP_BUNDLE="$2"',
@@ -593,9 +585,11 @@ function defaultSpawnDetachedMacCleanup(args: {
     'sleep 0.7',
     'if [ -n "$SHELL_PID" ] && [ "$SHELL_PID" -gt 1 ] 2>/dev/null; then',
     '  kill -TERM "$SHELL_PID" 2>/dev/null || true',
-    '  for _ in 1 2 3 4 5 6 7 8 9 10; do',
+    '  i=0',
+    '  while [ "$i" -lt 32 ]; do',
     '    kill -0 "$SHELL_PID" 2>/dev/null || break',
     '    sleep 0.25',
+    '    i=$((i + 1))',
     '  done',
     'fi',
     'if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then',
@@ -607,6 +601,18 @@ function defaultSpawnDetachedMacCleanup(args: {
     'rm -f "$SELF" 2>/dev/null || true',
     '',
   ].join('\n');
+}
+
+function defaultSpawnDetachedMacCleanup(args: {
+  shellPid: number | null;
+  appBundlePath: string | null;
+  baseDataDir: string | null;
+}): void {
+  const scriptPath = join(
+    tmpdir(),
+    `hi0-uninstall-${process.pid}-${randomBytes(12).toString('hex')}.sh`,
+  );
+  const script = buildDetachedMacCleanupScript();
   writeFileSync(scriptPath, script, { flag: 'wx', mode: 0o700 });
   spawnDetachedSafely(
     '/bin/sh',
