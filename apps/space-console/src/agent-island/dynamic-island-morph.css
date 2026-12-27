@@ -731,17 +731,16 @@
 }
 
 .hi0-di-toast__dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: var(--radius-pill);
+  width: 12px;
+  height: 12px;
   flex-shrink: 0;
-  background: #60a5fa;
+  color: #60a5fa;
 }
 .hi0-di-toast__dot[data-tone='success'] {
-  background: #34d399;
+  color: #34d399;
 }
 .hi0-di-toast__dot[data-tone='warning'] {
-  background: #fbbf24;
+  color: #fbbf24;
 }
 
 .hi0-di-toast__copy {
@@ -983,13 +982,13 @@
 }
 
 :root[data-theme='light'] .hi0-di-toast__dot {
-  background: var(--hi0-accent);
+  color: var(--hi0-accent);
 }
 :root[data-theme='light'] .hi0-di-toast__dot[data-tone='success'] {
-  background: var(--hi0-success);
+  color: var(--hi0-success);
 }
 :root[data-theme='light'] .hi0-di-toast__dot[data-tone='warning'] {
-  background: var(--hi0-handoff-icon);
+  color: var(--hi0-handoff-icon);
 }
 
 :root[data-theme='light'] .hi0-di-toast__title {

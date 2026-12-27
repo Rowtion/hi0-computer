@@ -131,7 +131,7 @@
     },
     "apps/space-console/src/managed-agent/desktop-entries.css": {
       "hardcodedColors": 47,
-      "pixelRadii": 11
+      "pixelRadii": 10
     },
     "apps/space-console/src/managed-agent/intelligent-ui.css": {
       "pixelRadii": 18

@@ -65,6 +65,163 @@ export function StatusBadge({ label, children, className, ...props }: StatusBadg
   );
 }
 
+export type StatusIndicatorKind =
+  | 'running'
+  | 'error'
+  | 'delivered'
+  | 'idle'
+  | 'info'
+  | 'success'
+  | 'warning';
+
+export interface StatusIndicatorProps extends Omit<HTMLAttributes<HTMLSpanElement>, 'children'> {
+  /** Semantic task status or toast tone determining the distinct SVG glyph shape. */
+  kind: StatusIndicatorKind;
+  /** Localized screen-reader label announced when `decorative` is false. */
+  label?: string;
+  /**
+   * When true, hides the entire indicator from assistive technology without rendering
+   * a visually hidden label. Use when a parent element already includes status in `aria-label`.
+   */
+  decorative?: boolean;
+  /** Visual size of the inline SVG glyph in pixels (default: 12). */
+  size?: number;
+}
+
+const STATUS_INDICATOR_SHAPE: Record<StatusIndicatorKind, string> = {
+  idle: 'ring',
+  delivered: 'filled-check',
+  running: 'spinner',
+  error: 'triangle-alert',
+  warning: 'triangle-alert',
+  info: 'circled-info',
+  success: 'circled-check',
+};
+
+function renderStatusGlyph(kind: StatusIndicatorKind, size: number) {
+  const shape = STATUS_INDICATOR_SHAPE[kind];
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      fill="none"
+      aria-hidden="true"
+      focusable="false"
+      className="hi0-status-indicator__svg"
+      data-shape={shape}
+    >
+      {kind === 'idle' ? (
+        <circle cx="6" cy="6" r="4" stroke="currentColor" strokeWidth="1.6" />
+      ) : null}
+      {kind === 'delivered' ? (
+        <>
+          <circle cx="6" cy="6" r="5" fill="currentColor" />
+          <path
+            d="M3.6 6.1L5.2 7.7L8.5 4.3"
+            className="hi0-status-indicator__cutout"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      ) : null}
+      {kind === 'running' ? (
+        <>
+          <circle cx="6" cy="6" r="4.2" stroke="currentColor" strokeWidth="1.5" strokeOpacity="0.25" />
+          <path
+            d="M6 1.8A4.2 4.2 0 1 1 1.8 6"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+          />
+        </>
+      ) : null}
+      {kind === 'error' || kind === 'warning' ? (
+        <>
+          <path
+            d="M6 1.5L10.9 10H1.1L6 1.5Z"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M6 4.6V7.1"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+          />
+          <circle cx="6" cy="8.7" r="0.7" fill="currentColor" />
+        </>
+      ) : null}
+      {kind === 'info' ? (
+        <>
+          <circle cx="6" cy="6" r="4.7" stroke="currentColor" strokeWidth="1.4" />
+          <circle cx="6" cy="3.8" r="0.75" fill="currentColor" />
+          <path
+            d="M6 5.6V8.6"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+          />
+        </>
+      ) : null}
+      {kind === 'success' ? (
+        <>
+          <circle cx="6" cy="6" r="4.7" stroke="currentColor" strokeWidth="1.4" />
+          <path
+            d="M3.7 6.1L5.2 7.6L8.4 4.4"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </>
+      ) : null}
+    </svg>
+  );
+}
+
+/**
+ * Shared accessible status indicator mapping task states and toast severities to
+ * distinct `currentColor` SVG shapes paired with an optional localized screen-reader label.
+ */
+export function StatusIndicator({
+  kind,
+  label,
+  decorative = false,
+  size = 12,
+  className,
+  ...props
+}: StatusIndicatorProps) {
+  const mergedClassName = ['hi0-status-indicator', className].filter(Boolean).join(' ');
+  const glyph = renderStatusGlyph(kind, size);
+
+  if (decorative || !label) {
+    return (
+      <span
+        {...props}
+        className={mergedClassName}
+        data-status-kind={kind}
+        aria-hidden="true"
+      >
+        {glyph}
+      </span>
+    );
+  }
+
+  return (
+    <StatusBadge
+      {...props}
+      className={mergedClassName}
+      data-status-kind={kind}
+      label={label}
+    >
+      {glyph}
+    </StatusBadge>
+  );
+}
+
 export interface ToggleButtonProps
   extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'aria-pressed'> {
   pressed: boolean;

@@ -36,8 +36,8 @@ import {
 } from '../agent-island';
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
-import { StatusBadge, VisuallyHidden } from '../ui';
-import { useI18n } from '../i18n';
+import { StatusBadge, StatusIndicator, VisuallyHidden } from '../ui';
+import { useI18n, type MessageKey } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { classifyWorkspaceFile, type DeliverableKind } from '../lib/file-types';
@@ -1097,6 +1097,15 @@ export function Hi0ActivityApp({
                         : linkedOutputs.length > 0
                           ? 'delivered'
                           : 'idle';
+                    const statusLabelKey: MessageKey =
+                      statusKey === 'running'
+                        ? 'activity.taskStatus.running'
+                        : statusKey === 'error'
+                          ? 'activity.taskStatus.error'
+                          : statusKey === 'delivered'
+                            ? 'activity.taskStatus.delivered'
+                            : 'activity.taskStatus.idle';
+                    const statusLabel = t(statusLabelKey);
 
                     return (
                       <button
@@ -1105,6 +1114,14 @@ export function Hi0ActivityApp({
                         className="hi0-act-task-row"
                         data-active={isActive ? 'true' : 'false'}
                         title={railCollapsed ? displayTitle : undefined}
+                        aria-label={
+                          railCollapsed
+                            ? t('activity.historyPanel.openTaskAria', {
+                                title: displayTitle,
+                                status: statusLabel,
+                              })
+                            : undefined
+                        }
                         aria-current={isActive ? 'page' : undefined}
                         onClick={() => {
                           setGalleryViewActive(false);
@@ -1122,8 +1139,15 @@ export function Hi0ActivityApp({
                           />
                         ) : null}
 
-                        <span className="hi0-act-task-row__dot-wrap" aria-hidden="true">
-                          <span className="hi0-act-task-row__dot" data-status={statusKey} />
+                        <span className="hi0-act-task-row__dot-wrap">
+                          <StatusIndicator
+                            kind={statusKey}
+                            label={statusLabel}
+                            decorative={railCollapsed}
+                            size={11}
+                            className="hi0-act-task-row__dot"
+                            data-status={statusKey}
+                          />
                         </span>
 
                         {!railCollapsed ? (

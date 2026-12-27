@@ -1,7 +1,7 @@
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { X } from 'lucide-react';
-import { useI18n } from '../i18n';
-import { Button } from '../ui';
+import { useI18n, type MessageKey } from '../i18n';
+import { Button, StatusIndicator } from '../ui';
 import './dynamic-island-morph.css';
 
 export interface DesktopToastItem {
@@ -49,6 +49,12 @@ export function shouldShowFullscreenExitZone(
   );
 }
 
+const TOAST_TONE_LABEL_KEY: Record<DesktopToastItem['tone'], MessageKey> = {
+  info: 'desktop.notifications.tone.info',
+  success: 'desktop.notifications.tone.success',
+  warning: 'desktop.notifications.tone.warning',
+};
+
 export function DesktopToastLayer({
   toasts,
   onDismissToast,
@@ -81,7 +87,13 @@ export function DesktopToastLayer({
                 : { type: 'spring', stiffness: 380, damping: 30, mass: 0.78 }
             }
           >
-            <span className="hi0-di-toast__dot" data-tone={toast.tone} aria-hidden="true" />
+            <StatusIndicator
+              kind={toast.tone}
+              label={t(TOAST_TONE_LABEL_KEY[toast.tone])}
+              size={12}
+              className="hi0-di-toast__dot"
+              data-tone={toast.tone}
+            />
             <div className="hi0-di-toast__copy">
               <strong className="hi0-di-toast__title">{toast.title}</strong>
               {toast.body ? <span className="hi0-di-toast__body">{toast.body}</span> : null}

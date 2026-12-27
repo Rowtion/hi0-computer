@@ -70,6 +70,7 @@ export {
   useInertSubtree,
   VisuallyHidden,
   StatusBadge,
+  StatusIndicator,
   ToggleButton,
   ResourceMeter,
   useRovingList,
@@ -77,6 +78,8 @@ export {
   type DisclosureButtonProps,
   type VisuallyHiddenProps,
   type StatusBadgeProps,
+  type StatusIndicatorKind,
+  type StatusIndicatorProps,
   type ToggleButtonProps,
   type ResourceMeterProps,
 } from "./a11y-primitives";

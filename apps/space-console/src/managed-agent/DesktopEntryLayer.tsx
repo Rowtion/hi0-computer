@@ -27,7 +27,7 @@ import {
 } from '../lib/task-history-model';
 import { formatClockTime } from '../native-apps/activity-helpers';
 import type { LiveActivityHierarchy, LiveWorkspaceOutput } from '../types/activity';
-import { ChromeButton, InertLayer } from '../ui';
+import { ChromeButton, InertLayer, StatusIndicator } from '../ui';
 import { PlacementMenu } from './PlacementMenu';
 import type { ManagedSessionSummary } from './types';
 import './desktop-entries.css';
@@ -1036,6 +1036,15 @@ export function DesktopEntryLayer({
               {recentTasks.map((task) => {
                 const thumbs = selectTaskThumbDeliverables(task.outputs, 3);
                 const clock = task.updatedAt ? formatClockTime(task.updatedAt, false) : '';
+                const statusLabelKey: MessageKey =
+                  task.status === 'running'
+                    ? 'activity.taskStatus.running'
+                    : task.status === 'error'
+                      ? 'activity.taskStatus.error'
+                      : task.status === 'delivered'
+                        ? 'activity.taskStatus.delivered'
+                        : 'activity.taskStatus.idle';
+                const statusLabel = t(statusLabelKey);
 
                 return (
                   <div
@@ -1047,16 +1056,21 @@ export function DesktopEntryLayer({
                     <button
                       type="button"
                       className="hi0-dcard__task-main"
-                      aria-label={t('activity.historyPanel.openTaskAria', { title: task.title })}
+                      aria-label={t('activity.historyPanel.openTaskAria', {
+                        title: task.title,
+                        status: statusLabel,
+                      })}
                       onClick={() => {
                         if (isClickSuppressed()) return;
                         onOpenTaskHistory(task.sessionId);
                       }}
                     >
-                      <span
+                      <StatusIndicator
+                        kind={task.status}
+                        decorative
+                        size={11}
                         className="hi0-dcard__task-dot"
                         data-status={task.status}
-                        aria-hidden="true"
                       />
                       <span className="hi0-dcard__task-copy">
                         <span className="hi0-dcard__task-title">{task.title}</span>

@@ -1915,25 +1915,24 @@
 }
 
 .hi0-act-task-row__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--hi0-ink-tertiary);
-  opacity: 0.45;
+  width: 12px;
+  height: 12px;
+  color: var(--hi0-ink-tertiary);
+  opacity: 1;
 }
 
 .hi0-act-task-row__dot[data-status='delivered'] {
-  background: var(--hi0-accent);
-  opacity: 0.9;
+  color: var(--hi0-accent-text);
+  opacity: 1;
 }
 
 .hi0-act-task-row__dot[data-status='running'] {
-  background: var(--hi0-success);
+  color: var(--hi0-success);
   opacity: 1;
 }
 
 .hi0-act-task-row__dot[data-status='error'] {
-  background: var(--hi0-danger);
+  color: var(--hi0-danger);
   opacity: 1;
 }
 
