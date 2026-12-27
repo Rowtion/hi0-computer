@@ -340,3 +340,31 @@ test('release workflow enforces --require-signature and verifies latest.json bef
   const publishIdx = workflow.indexOf('Create or update GitHub Release and upload assets');
   assert.ok(verifyIdx > 0 && publishIdx > verifyIdx);
 });
+
+test('release workflow gates macOS and Windows packaging behind Ubuntu verify-workspace job', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+
+  const verifyMatch = workflow.match(/^  verify-workspace:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(verifyMatch, 'expected verify-workspace job in release.yml');
+  const verifyJob = verifyMatch[1];
+  assert.match(verifyJob, /^\s+needs:\s*\[validate\]/m);
+  assert.match(verifyJob, /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyJob, /^\s+timeout-minutes:\s*20/m);
+  assert.match(verifyJob, /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(verifyJob, /run:\s*pnpm build/);
+  assert.match(verifyJob, /run:\s*pnpm typecheck:only/);
+  assert.match(verifyJob, /run:\s*pnpm design:check/);
+  assert.match(verifyJob, /run:\s*pnpm deadcode:check/);
+  assert.match(verifyJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyJob, /run:\s*pnpm -r test/);
+
+  const macMatch = workflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(macMatch, 'expected package-macos job in release.yml');
+  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.doesNotMatch(macMatch[1], /pnpm typecheck:only/);
+
+  const winMatch = workflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(winMatch, 'expected package-windows job in release.yml');
+  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+});
