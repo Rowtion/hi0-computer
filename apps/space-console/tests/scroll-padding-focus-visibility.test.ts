@@ -605,19 +605,34 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     await cdp.eval(`document.querySelector('.hi0-hier__phase-btn')?.click()`);
     const timelineMetrics = await waitFor(
       () =>
-        cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean }>(`(() => {
+        cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; settled: boolean }>(`(() => {
           const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+          const wrap = document.querySelector('.hi0-hier__l4-wrap');
+          const rows = Array.from(document.querySelectorAll('.hi0-hier__l4-row'));
           const copyCount = document.querySelectorAll('.hi0-hier__copy-btn').length;
           const fileCount = document.querySelectorAll('.hi0-hier__l4-file').length;
+          const wrapSettled = Boolean(
+            wrap &&
+              (wrap.style.height === 'auto' || wrap.style.height === '') &&
+              Math.abs(wrap.getBoundingClientRect().height - wrap.scrollHeight) <= 1,
+          );
+          const rowsSettled =
+            rows.length >= 6 &&
+            rows.every((r) => {
+              const cs = getComputedStyle(r);
+              return cs.opacity === '1' && (cs.transform === 'none' || cs.transform === 'matrix(1, 0, 0, 1, 0, 0)');
+            });
           return {
             padEnd: vp ? parseFloat(getComputedStyle(vp).scrollPaddingBlockEnd) || 0 : 0,
             copyCount,
             fileCount,
             overflows: Boolean(vp && vp.scrollHeight > vp.clientHeight),
+            settled: wrapSettled && rowsSettled,
           };
         })()`),
-      (m) => m.copyCount >= 6 && m.fileCount >= 6 && m.overflows,
+      (m) => m.copyCount >= 6 && m.fileCount >= 6 && m.overflows && m.padEnd >= 52 && m.settled,
     );
+    assert.ok(timelineMetrics.settled, 'ActivityTimeline L4 expand animation should settle before keyboard traversal');
     assert.ok(timelineMetrics.padEnd >= 52, `MacScrollArea viewport scroll-padding-block-end must be >= 52px, got ${timelineMetrics.padEnd}`);
 
     await cdp.eval(`(() => {
@@ -743,24 +758,38 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     await cdp.eval(`document.querySelector('.hi0-hier__phase-btn')?.click()`);
     const negTimelineMetrics = await waitFor(
       () =>
-        cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; hasFooter: boolean }>(`(() => {
+        cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; hasFooter: boolean; settled: boolean }>(`(() => {
           const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+          const wrap = document.querySelector('.hi0-hier__l4-wrap');
+          const rows = Array.from(document.querySelectorAll('.hi0-hier__l4-row'));
           const footer = document.querySelector('.hi0-hier__footer');
           const copyCount = document.querySelectorAll('.hi0-hier__copy-btn').length;
           const fileCount = document.querySelectorAll('.hi0-hier__l4-file').length;
+          const wrapSettled = Boolean(
+            wrap &&
+              (wrap.style.height === 'auto' || wrap.style.height === '') &&
+              Math.abs(wrap.getBoundingClientRect().height - wrap.scrollHeight) <= 1,
+          );
+          const rowsSettled =
+            rows.length >= 6 &&
+            rows.every((r) => {
+              const cs = getComputedStyle(r);
+              return cs.opacity === '1' && (cs.transform === 'none' || cs.transform === 'matrix(1, 0, 0, 1, 0, 0)');
+            });
           return {
             padEnd: vp ? parseFloat(getComputedStyle(vp).scrollPaddingBlockEnd) || 0 : 0,
             copyCount,
             fileCount,
             overflows: Boolean(vp && vp.scrollHeight > vp.clientHeight),
             hasFooter: Boolean(footer),
+            settled: wrapSettled && rowsSettled,
           };
         })()`),
-      (m) => m.copyCount >= 6 && m.fileCount >= 6 && m.overflows && m.hasFooter && m.padEnd >= 52,
+      (m) => m.copyCount >= 6 && m.fileCount >= 6 && m.overflows && m.hasFooter && m.padEnd >= 52 && m.settled,
     );
     assert.ok(
-      negTimelineMetrics.overflows && negTimelineMetrics.hasFooter,
-      'ActivityTimeline negative control must overflow with sticky footer mounted',
+      negTimelineMetrics.overflows && negTimelineMetrics.hasFooter && negTimelineMetrics.settled,
+      'ActivityTimeline negative control must settle and overflow with sticky footer mounted',
     );
     const timelineNegativeOverlap = await cdp.eval<number>(`(() => {
       const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
