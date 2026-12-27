@@ -715,3 +715,168 @@ test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardow
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('macOS uninstall discovers and removes hi0-runtime, hi0-snapshot, and hi0-rollback images across two-column and single-column formats', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
+      calls.push({ file, args });
+      if (file === 'container' && args[0] === '--version') {
+        return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+      }
+      if (file === 'container' && args[0] === 'list') {
+        return {
+          ok: true,
+          stdout: [
+            'ID               IMAGE                                  STATE',
+            'hi0-computer     hi0-runtime:v1                         running',
+            'snap-restored    hi0-snapshot:snap-01                   stopped',
+            'rb-temp          ghcr.io/rowtion/hi0-rollback:1700-abc  stopped',
+            'user-alpine      alpine:latest                          running',
+            '',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+        return {
+          ok: true,
+          stdout: [
+            'NAME                           TAG          DIGEST',
+            'hi0-runtime                    v1           sha256:111',
+            'hi0-runtime:v1                 sha256:111',
+            'hi0-snapshot                   snap-01      sha256:222',
+            'hi0-snapshot:snap-02           sha256:333',
+            'HI0-ROLLBACK                   1700-abc     sha256:444',
+            'hi0-rollback:1700-def          sha256:555',
+            'localhost:5000/hi0-runtime     v2           sha256:666',
+            'localhost:5000/hi0-runtime:v2  sha256:666',
+            'ghcr.io/rowtion/hi0-snapshot   <none>       sha256:777',
+            'hi0-runtime:<none>             sha256:888',
+            'alpine                         latest       sha256:999',
+            'ubuntu:24.04                   sha256:aaa',
+            'my-hi0-runtime                 v1           sha256:bbb',
+            'hi0-runtime-fork               v1           sha256:ccc',
+            'hi0-runtime:5000/ubuntu        latest       sha256:ddd',
+            '',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return { ok: true, stdout: '', stderr: '' };
+    };
+
+    const plan = await inspectUninstallPlan({
+      platform: 'darwin',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      appBundlePath: null,
+      execFn: mockExec,
+    });
+
+    assert.deepEqual(plan.containers, ['hi0-computer', 'snap-restored', 'rb-temp']);
+    assert.deepEqual(plan.images, [
+      'hi0-runtime:v1',
+      'hi0-snapshot:snap-01',
+      'hi0-snapshot:snap-02',
+      'HI0-ROLLBACK:1700-abc',
+      'hi0-rollback:1700-def',
+      'localhost:5000/hi0-runtime:v2',
+      'ghcr.io/rowtion/hi0-snapshot',
+      'hi0-runtime',
+    ]);
+
+    calls.length = 0;
+    const res = await executeUninstall(
+      {
+        removeRuntime: true,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeWorkspace: false,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: null,
+        execFn: mockExec,
+      },
+    );
+
+    assert.equal(res.ok, true);
+    const deletedContainers = calls
+      .filter((c) => c.file === 'container' && c.args[0] === 'delete')
+      .map((c) => c.args[2]);
+    assert.deepEqual(deletedContainers, ['hi0-computer', 'snap-restored', 'rb-temp']);
+
+    const deletedImages = calls
+      .filter((c) => c.file === 'container' && c.args[0] === 'image' && c.args[1] === 'delete')
+      .map((c) => c.args[2]);
+    assert.deepEqual(deletedImages, [
+      'hi0-runtime:v1',
+      'hi0-snapshot:snap-01',
+      'hi0-snapshot:snap-02',
+      'HI0-ROLLBACK:1700-abc',
+      'hi0-rollback:1700-def',
+      'localhost:5000/hi0-runtime:v2',
+      'ghcr.io/rowtion/hi0-snapshot',
+      'hi0-runtime',
+    ]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('macOS uninstall reports generic empty-state detail when no managed Hi0 images exist', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const res = await executeUninstall(
+      {
+        removeRuntime: true,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeWorkspace: false,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: null,
+        execFn: async (file, args) => {
+          if (file === 'container' && args[0] === '--version') {
+            return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+          }
+          if (file === 'container' && args[0] === 'list') {
+            return { ok: true, stdout: 'ID IMAGE STATE\nuser-app alpine:latest running\n', stderr: '' };
+          }
+          if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+            return { ok: true, stdout: 'NAME TAG DIGEST\nalpine latest sha256:999\n', stderr: '' };
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+      },
+    );
+
+    assert.equal(res.ok, true);
+    const imgStep = res.steps.find((s) => s.id === 'runtime-images');
+    assert.deepEqual(imgStep, {
+      id: 'runtime-images',
+      status: 'skipped',
+      detail: 'No Hi0 images found',
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

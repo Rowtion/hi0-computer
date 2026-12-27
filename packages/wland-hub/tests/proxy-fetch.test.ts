@@ -8,9 +8,14 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fetchProviderModels, probeProviderConnection } from '@hi0/managed-agent';
+import { WebSocketServer } from 'ws';
 import { downloadParallelRanges, downloadSingleStream } from '../src/download-manager.js';
+import { validateGeminiApiKey } from '../src/gemini-key-vault.js';
 import {
   createProxyAwareFetch,
+  createProxyAwareWebSocket,
+  createProxyWebSocketAgent,
   isNoProxyMatch,
   resolveProxyUrlForTarget,
 } from '../src/proxy-fetch.js';
@@ -52,10 +57,12 @@ async function startTestProxy(): Promise<{
   proxyUrl: string;
   httpRequests: string[];
   connectTargets: string[];
+  connectAuthHeaders: Array<string | undefined>;
   close: () => Promise<void>;
 }> {
   const httpRequests: string[] = [];
   const connectTargets: string[] = [];
+  const connectAuthHeaders: Array<string | undefined> = [];
   const openSockets = new Set<net.Socket>();
 
   const server = http.createServer((req, res) => {
@@ -95,6 +102,11 @@ async function startTestProxy(): Promise<{
   server.on('connect', (req, clientSocket, head) => {
     const authority = req.url ?? '';
     connectTargets.push(authority);
+    connectAuthHeaders.push(
+      typeof req.headers['proxy-authorization'] === 'string'
+        ? req.headers['proxy-authorization']
+        : undefined,
+    );
     openSockets.add(clientSocket as net.Socket);
     clientSocket.once('close', () => openSockets.delete(clientSocket as net.Socket));
     const [host, portStr] = authority.split(':');
@@ -124,6 +136,7 @@ async function startTestProxy(): Promise<{
     proxyUrl: `http://127.0.0.1:${addr.port}`,
     httpRequests,
     connectTargets,
+    connectAuthHeaders,
     close: () =>
       new Promise<void>((resolve) => {
         for (const sock of openSockets) {
@@ -196,6 +209,34 @@ test('isNoProxyMatch and resolveProxyUrlForTarget honor HTTP_PROXY, HTTPS_PROXY,
   );
   assert.equal(resolveProxyUrlForTarget('https://mirror.corp.local/file', env), null);
   assert.equal(resolveProxyUrlForTarget('http://localhost:3000/file', env), null);
+  assert.equal(resolveProxyUrlForTarget('ws://example.com/socket', env), 'http://proxy.internal:8080/');
+  assert.equal(
+    resolveProxyUrlForTarget('wss://generativelanguage.googleapis.com/ws/v1beta', env),
+    'http://secure-proxy.internal:8443/',
+  );
+  assert.equal(resolveProxyUrlForTarget('wss://mirror.corp.local/ws', env), null);
+  assert.equal(resolveProxyUrlForTarget('ws://localhost:11434/ws', env), null);
+  assert.equal(
+    resolveProxyUrlForTarget('wss://example.com/ws', {
+      HTTPS_PROXY: 'http://secure-proxy.internal:8443',
+      NO_PROXY: 'example.com:443',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('ws://example.com/ws', {
+      HTTP_PROXY: 'http://proxy.internal:8080',
+      NO_PROXY: 'example.com:80',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveProxyUrlForTarget('wss://example.com/ws', {
+      HTTPS_PROXY: 'http://secure-proxy.internal:8443',
+      NO_PROXY: 'example.com:80',
+    }),
+    'http://secure-proxy.internal:8443/',
+  );
 });
 
 test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update route via HTTP_PROXY and bypass NO_PROXY', async () => {
@@ -699,5 +740,317 @@ test('HTTPS CONNECT guards immediate tunnel socket resets and preserves coalesce
       new Promise<void>((resolve) => resetProxyServer.close(() => resolve())),
       new Promise<void>((resolve) => headProxyServer.close(() => resolve())),
     ]);
+  }
+});
+
+test('validateGeminiApiKey, fetchProviderModels, and probeProviderConnection route via HTTPS_PROXY CONNECT and respect NO_PROXY', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-gemini-'));
+  const { key, cert } = createSelfSignedCert(root);
+
+  const createMockGeminiHandler = () => (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const urlPath = req.url ?? '/';
+    const apiKey = req.headers['x-goog-api-key'];
+    if (apiKey !== 'test-gemini-key') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'API_KEY_INVALID' } }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath.startsWith('/v1beta/models')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-2.5-flash',
+              supportedGenerationMethods: ['generateContent'],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && urlPath.includes(':generateContent')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  };
+
+  const httpsServer = https.createServer({ key, cert }, createMockGeminiHandler());
+  const httpServer = http.createServer(createMockGeminiHandler());
+  await Promise.all([
+    new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve())),
+    new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve())),
+  ]);
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+  const httpPort = (httpServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+
+  const prevHttpProxy = process.env.HTTP_PROXY;
+  const prevNoProxy = process.env.NO_PROXY;
+  try {
+    const fetchViaHttpsProxy = createProxyAwareFetch({
+      env: { HTTPS_PROXY: proxy.proxyUrl },
+      tlsOptions: { ca: cert },
+    });
+
+    // 1. validateGeminiApiKey via HTTPS_PROXY CONNECT
+    const keyRes = await validateGeminiApiKey('test-gemini-key', {
+      baseUrl: `https://127.0.0.1:${httpsPort}`,
+      fetchImpl: fetchViaHttpsProxy,
+    });
+    assert.equal(keyRes.ok, true);
+    assert.equal(keyRes.modelsCount, 1);
+    assert.ok(
+      proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
+      'expected validateGeminiApiKey to tunnel through HTTPS_PROXY CONNECT',
+    );
+
+    // 2. fetchProviderModels via HTTPS_PROXY CONNECT
+    proxy.connectTargets.length = 0;
+    const modelsRes = await fetchProviderModels({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
+      fetchImpl: fetchViaHttpsProxy,
+    });
+    assert.equal(modelsRes.ok, true);
+    assert.equal(modelsRes.source, 'live');
+    assert.ok(modelsRes.models.includes('gemini-2.5-flash'));
+    assert.ok(
+      proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
+      'expected fetchProviderModels to tunnel through HTTPS_PROXY CONNECT',
+    );
+
+    // 3. probeProviderConnection via HTTPS_PROXY CONNECT
+    proxy.connectTargets.length = 0;
+    const probeRes = await probeProviderConnection({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
+      model: 'gemini-2.5-flash',
+      fetchImpl: fetchViaHttpsProxy,
+    });
+    assert.equal(probeRes.ok, true);
+    assert.ok(
+      proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
+      'expected probeProviderConnection to tunnel through HTTPS_PROXY CONNECT',
+    );
+
+    // 4. Default validateGeminiApiKey (omitting fetchImpl) uses proxyFetch and honors HTTP_PROXY + NO_PROXY
+    process.env.HTTP_PROXY = proxy.proxyUrl;
+    delete process.env.NO_PROXY;
+    proxy.httpRequests.length = 0;
+    const defaultProxiedKeyRes = await validateGeminiApiKey('test-gemini-key', {
+      baseUrl: `http://127.0.0.1:${httpPort}`,
+    });
+    assert.equal(defaultProxiedKeyRes.ok, true);
+    assert.ok(
+      proxy.httpRequests.some((r) => r.includes('/v1beta/models')),
+      'expected default validateGeminiApiKey to route through HTTP_PROXY via proxyFetch',
+    );
+
+    proxy.httpRequests.length = 0;
+    process.env.NO_PROXY = '127.0.0.1';
+    const defaultDirectKeyRes = await validateGeminiApiKey('test-gemini-key', {
+      baseUrl: `http://127.0.0.1:${httpPort}`,
+    });
+    assert.equal(defaultDirectKeyRes.ok, true);
+    assert.equal(proxy.httpRequests.length, 0, 'NO_PROXY must bypass proxy for validateGeminiApiKey');
+
+    // 5. NO_PROXY bypasses proxy for fetchProviderModels and probeProviderConnection
+    const fetchWithNoProxy = createProxyAwareFetch({
+      env: { HTTP_PROXY: proxy.proxyUrl, NO_PROXY: '127.0.0.1' },
+    });
+    const directModels = await fetchProviderModels({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `http://127.0.0.1:${httpPort}/v1beta`,
+      fetchImpl: fetchWithNoProxy,
+    });
+    assert.equal(directModels.ok, true);
+    const directProbe = await probeProviderConnection({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `http://127.0.0.1:${httpPort}/v1beta`,
+      model: 'gemini-2.5-flash',
+      fetchImpl: fetchWithNoProxy,
+    });
+    assert.equal(directProbe.ok, true);
+    assert.equal(proxy.httpRequests.length, 0, 'NO_PROXY must bypass proxy for provider calls');
+  } finally {
+    if (prevHttpProxy === undefined) delete process.env.HTTP_PROXY;
+    else process.env.HTTP_PROXY = prevHttpProxy;
+    if (prevNoProxy === undefined) delete process.env.NO_PROXY;
+    else process.env.NO_PROXY = prevNoProxy;
+    await proxy.close();
+    httpsServer.closeAllConnections();
+    httpServer.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+      new Promise<void>((resolve) => httpServer.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createProxyAwareWebSocket tunnels wss:// via HTTPS_PROXY CONNECT with Proxy-Authorization, respects NO_PROXY, redacts 407 errors, and cleans up aborted handshakes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-proxy-ws-'));
+  const { key, cert } = createSelfSignedCert(root);
+  const uncaught: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+
+  const httpsServer = https.createServer({ key, cert });
+  const wss = new WebSocketServer({ server: httpsServer });
+  wss.on('connection', (socket) => {
+    socket.on('message', (data) => {
+      socket.send(`echo:${data.toString()}`);
+    });
+  });
+  await new Promise<void>((resolve) => httpsServer.listen(0, '127.0.0.1', () => resolve()));
+  const httpsPort = (httpsServer.address() as net.AddressInfo).port;
+  const proxy = await startTestProxy();
+  const proxyPort = new URL(proxy.proxyUrl).port;
+
+  // Proxy that rejects CONNECT with HTTP 407
+  const authRejectProxy = http.createServer();
+  authRejectProxy.on('connect', (_req, clientSocket) => {
+    clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+    clientSocket.destroy();
+  });
+  await new Promise<void>((resolve) => authRejectProxy.listen(0, '127.0.0.1', () => resolve()));
+  const authRejectPort = (authRejectProxy.address() as net.AddressInfo).port;
+
+  // Proxy that holds CONNECT open without replying (for abort cleanup test)
+  let stallSocketClosed = false;
+  let stallConnectReceived!: () => void;
+  const stallConnectPromise = new Promise<void>((resolve) => {
+    stallConnectReceived = resolve;
+  });
+  const stallSockets = new Set<net.Socket>();
+  const stallProxy = http.createServer();
+  stallProxy.on('connect', (_req, clientSocket) => {
+    stallSockets.add(clientSocket as net.Socket);
+    clientSocket.resume();
+    clientSocket.once('end', () => {
+      stallSocketClosed = true;
+      clientSocket.destroy();
+    });
+    clientSocket.once('close', () => {
+      stallSocketClosed = true;
+      stallSockets.delete(clientSocket as net.Socket);
+    });
+    stallConnectReceived();
+  });
+  await new Promise<void>((resolve) => stallProxy.listen(0, '127.0.0.1', () => resolve()));
+  const stallPort = (stallProxy.address() as net.AddressInfo).port;
+
+  try {
+    // 1. Proxied wss:// via HTTPS_PROXY CONNECT with Proxy-Authorization
+    const proxiedWs = createProxyAwareWebSocket(
+      `wss://127.0.0.1:${httpsPort}/ws?key=AIzaLiveTestKey`,
+      {
+        env: { HTTPS_PROXY: `http://alice:s3cr3t@127.0.0.1:${proxyPort}` },
+        tlsOptions: { ca: cert },
+      },
+    );
+    const echoReply = await new Promise<string>((resolve, reject) => {
+      proxiedWs.once('error', reject);
+      proxiedWs.once('open', () => proxiedWs.send('hello-proxy'));
+      proxiedWs.once('message', (data) => resolve(data.toString()));
+    });
+    assert.equal(echoReply, 'echo:hello-proxy');
+    proxiedWs.close();
+    await new Promise<void>((resolve) => proxiedWs.once('close', () => resolve()));
+    assert.ok(
+      proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
+      'expected wss:// to tunnel through HTTPS_PROXY CONNECT',
+    );
+    assert.equal(
+      proxy.connectAuthHeaders[0],
+      `Basic ${Buffer.from('alice:s3cr3t', 'utf8').toString('base64')}`,
+    );
+
+    // 2. NO_PROXY bypasses proxy agent and dials wss:// directly
+    proxy.connectTargets.length = 0;
+    const noProxyEnv = { HTTPS_PROXY: proxy.proxyUrl, NO_PROXY: '127.0.0.1' };
+    assert.equal(
+      createProxyWebSocketAgent(`wss://127.0.0.1:${httpsPort}/ws`, { env: noProxyEnv }),
+      undefined,
+    );
+    const directWs = createProxyAwareWebSocket(`wss://127.0.0.1:${httpsPort}/ws`, {
+      env: noProxyEnv,
+      wsOptions: { ca: cert },
+    });
+    const directReply = await new Promise<string>((resolve, reject) => {
+      directWs.once('error', reject);
+      directWs.once('open', () => directWs.send('hello-direct'));
+      directWs.once('message', (data) => resolve(data.toString()));
+    });
+    assert.equal(directReply, 'echo:hello-direct');
+    directWs.close();
+    await new Promise<void>((resolve) => directWs.once('close', () => resolve()));
+    assert.equal(proxy.connectTargets.length, 0, 'NO_PROXY must bypass HTTPS_PROXY for wss://');
+
+    // 3. HTTP 407 surfaces clear error without leaking proxy credentials or API keys
+    const authErr = await new Promise<Error>((resolve) => {
+      const ws407 = createProxyAwareWebSocket(
+        `wss://127.0.0.1:${httpsPort}/ws?key=AIzaSuperSecretApiKey`,
+        {
+          env: { HTTPS_PROXY: `http://bob:topsecretpass@127.0.0.1:${authRejectPort}` },
+        },
+      );
+      ws407.once('error', (err) => resolve(err));
+    });
+    assert.match(authErr.message, /407/);
+    assert.match(authErr.message, /Proxy authentication required/i);
+    assert.ok(!authErr.message.includes('topsecretpass'), '407 error must not leak proxy password');
+    assert.ok(!authErr.message.includes('bob'), '407 error must not leak proxy username');
+    assert.ok(!authErr.message.includes('AIzaSuperSecretApiKey'), '407 error must not leak API key');
+
+    // 4. Aborting a WebSocket handshake during pending CONNECT closes the tunnel cleanly
+    const abortedWs = createProxyAwareWebSocket(`wss://127.0.0.1:${httpsPort}/ws`, {
+      env: { HTTPS_PROXY: `http://127.0.0.1:${stallPort}` },
+    });
+    abortedWs.on('error', () => {});
+    await stallConnectPromise;
+    abortedWs.terminate();
+    await new Promise<void>((resolve) => {
+      const deadline = Date.now() + 2000;
+      const poll = () => {
+        if (stallSocketClosed || Date.now() >= deadline) {
+          resolve();
+          return;
+        }
+        setTimeout(poll, 20);
+      };
+      poll();
+    });
+    assert.equal(stallSocketClosed, true, 'expected aborted WebSocket handshake to close CONNECT socket');
+    assert.deepEqual(uncaught, [], 'expected no uncaught exceptions during WebSocket proxy tests');
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    for (const sock of stallSockets) {
+      sock.destroy();
+    }
+    stallSockets.clear();
+    await proxy.close();
+    wss.close();
+    httpsServer.closeAllConnections();
+    authRejectProxy.closeAllConnections();
+    stallProxy.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+      new Promise<void>((resolve) => authRejectProxy.close(() => resolve())),
+      new Promise<void>((resolve) => stallProxy.close(() => resolve())),
+    ]);
+    rmSync(root, { recursive: true, force: true });
   }
 });

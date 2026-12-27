@@ -52,6 +52,7 @@ import {
   type LiveReflexVmLike,
   type RawDomPageSummary,
 } from './managed-live-reflex.js';
+import { createProxyAwareWebSocket, proxyFetch } from './proxy-fetch.js';
 import { redactSecretText, StreamingSecretRedactor } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
@@ -84,7 +85,7 @@ const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
 async function transcribePreRollWavWithGemini(
   wavBase64: string,
   creds: { apiKey: string; baseUrl?: string },
-  fetchFn: typeof fetch = globalThis.fetch,
+  fetchFn: typeof fetch = proxyFetch,
 ): Promise<string> {
   const cleanB64 = wavBase64.replace(/\s+/g, '').trim();
   if (!cleanB64 || cleanB64.length > MAX_PREROLL_WAV_BASE64_CHARS) return '';
@@ -1658,7 +1659,7 @@ export function createManagedLiveWebSocketController(
       ...(bootstrapMode ? { bootstrapMode: true, bootstrapLocale } : {}),
       ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),
       minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      fetchImpl: deps.fetchImpl ?? proxyFetch,
       onWebRtcRenegotiate: (payload) => {
         if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
         sendClientJson({
@@ -1674,7 +1675,7 @@ export function createManagedLiveWebSocketController(
         ? { createWebSocket: deps.createUpstreamWebSocket }
         : {
             createWebSocket: (upstreamUrl) =>
-              new WebSocket(upstreamUrl) as unknown as LiveWebSocketLike,
+              createProxyAwareWebSocket(upstreamUrl) as unknown as LiveWebSocketLike,
           }),
       resolveCredentials: (sid) => {
         const latest = deps.host.resolveLiveVoiceCredentials(sid) ?? creds;
@@ -4076,7 +4077,11 @@ export function createManagedLiveWebSocketController(
         const wavB64 = parsed.audioBase64;
         const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
         const sttStart = Date.now();
-        const p = transcribePreRollWavWithGemini(wavB64, latestCreds, deps.fetchImpl).then(
+        const p = transcribePreRollWavWithGemini(
+          wavB64,
+          latestCreds,
+          deps.fetchImpl ?? proxyFetch,
+        ).then(
           (text) => {
             if (!cleanedUp && mySeq === earlyPreRollSeq) {
               console.log(
@@ -4103,7 +4108,7 @@ export function createManagedLiveWebSocketController(
             cleanText = await transcribePreRollWavWithGemini(
               wavB64,
               latestCreds,
-              deps.fetchImpl,
+              deps.fetchImpl ?? proxyFetch,
             ).catch(() => '');
           }
           return cleanText.trim();

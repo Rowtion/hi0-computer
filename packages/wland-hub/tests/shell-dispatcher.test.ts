@@ -3,9 +3,10 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { createHubServer } from '../src/server.js';
@@ -1236,3 +1237,142 @@ test('ShellDispatcher recovers once from sync and async stdin EPIPE failures (pr
   }
 });
 
+const SHELL_DISPATCHER_MODULE_URL = pathToFileURL(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../src/shell-dispatcher.ts'),
+).href;
+
+async function runIsolatedNodeScript(
+  script: string,
+  timeoutMs = 10_000,
+): Promise<{ stdout: string; stderr: string; elapsedMs: number }> {
+  const t0 = performance.now();
+  const { stdout, stderr } = await execFileAsync(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', script],
+    {
+      cwd: resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+      timeout: timeoutMs,
+      env: process.env,
+    },
+  );
+  return { stdout, stderr, elapsedMs: performance.now() - t0 };
+}
+
+test('ShellDispatcher keeps handles referenced during standalone cold execute() and unrefs idle supervisor after completion', async () => {
+  const { stdout, elapsedMs } = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      (runnerPyCode) => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(0.15)\\n' + runnerPyCode],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 10_000 },
+    );
+    const res = await dispatcher.execute('echo standalone-cold-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    console.log(JSON.stringify({ exitCode: res.exitCode, stdout: res.stdout.trim(), stats: dispatcher.stats() }));
+    // Intentionally omit dispatcher.close(): idle supervisor must be unreferenced so Node exits promptly.
+  `);
+
+  const parsed = JSON.parse(stdout.trim()) as {
+    exitCode: number;
+    stdout: string;
+    stats: { spawns: number; executions: number; alive: boolean };
+  };
+  assert.equal(parsed.exitCode, 0);
+  assert.equal(parsed.stdout, 'standalone-cold-ok');
+  assert.deepEqual(parsed.stats, { spawns: 1, executions: 1, alive: true });
+  assert.ok(
+    elapsedMs < 8_000,
+    `Expected process to exit promptly after idle unref (well under 60s idleTimeoutMs), took ${elapsedMs.toFixed(0)}ms`,
+  );
+});
+
+test('ShellDispatcher promotes concurrent background warmup({ keepAlive: false }) when foreground execute() joins', async () => {
+  const { stdout, elapsedMs } = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      (runnerPyCode) => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(0.2)\\n' + runnerPyCode],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 10_000 },
+    );
+    const warmupPromise = dispatcher.warmup({ keepAlive: false });
+    const execPromise = dispatcher.execute('echo promoted-warmup-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    const [, res] = await Promise.all([warmupPromise, execPromise]);
+    console.log(JSON.stringify({ exitCode: res.exitCode, stdout: res.stdout.trim(), stats: dispatcher.stats() }));
+  `);
+
+  const parsed = JSON.parse(stdout.trim()) as {
+    exitCode: number;
+    stdout: string;
+    stats: { spawns: number; executions: number; alive: boolean };
+  };
+  assert.equal(parsed.exitCode, 0);
+  assert.equal(parsed.stdout, 'promoted-warmup-ok');
+  assert.deepEqual(parsed.stats, { spawns: 1, executions: 1, alive: true });
+  assert.ok(
+    elapsedMs < 8_000,
+    `Expected process to exit promptly after promoted execute() finished, took ${elapsedMs.toFixed(0)}ms`,
+  );
+});
+
+test('ShellDispatcher background warmup({ keepAlive: false }) never blocks Node.js process exit and foreground boot timeout cleans up refs', async () => {
+  const bg = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      () => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(15)'],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 15_000 },
+    );
+    void dispatcher.warmup({ keepAlive: false });
+    console.log('bg-exiting');
+  `);
+  assert.equal(bg.stdout.trim(), 'bg-exiting');
+  assert.ok(
+    bg.elapsedMs < 4_000,
+    `Expected background warmup({ keepAlive: false }) not to block process exit, took ${bg.elapsedMs.toFixed(0)}ms`,
+  );
+
+  const bootTimeout = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      () => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(15)'],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 200 },
+    );
+    try {
+      await dispatcher.execute('echo unreachable', {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      });
+      console.log('unexpected-success');
+    } catch (err) {
+      console.log(JSON.stringify({ error: err instanceof Error ? err.message : String(err), alive: dispatcher.stats().alive }));
+    }
+  `);
+  const parsedTimeout = JSON.parse(bootTimeout.stdout.trim()) as { error: string; alive: boolean };
+  assert.match(parsedTimeout.error, /timed out during startup/);
+  assert.equal(parsedTimeout.alive, false);
+  assert.ok(
+    bootTimeout.elapsedMs < 4_000,
+    `Expected process to exit promptly after foreground boot timeout, took ${bootTimeout.elapsedMs.toFixed(0)}ms`,
+  );
+});

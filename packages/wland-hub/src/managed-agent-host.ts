@@ -107,6 +107,7 @@ import {
   formatOAuthStartResult,
   isValidManagedEffortMode,
 } from './managed-agent-backend-helpers.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   createDurableManagedAgentBackend,
   type DurableManagedAgentBackendOptions,
@@ -609,6 +610,8 @@ export interface ManagedAgentHostDeps {
   /** Unified SharedCapabilityRegistry shared with Live Voice (single source of truth). */
   sharedCapabilities?: SharedCapabilityRegistry;
   getUiLanguage?: () => string | null | undefined;
+  /** Optional custom HTTP fetch implementation (defaults to `proxyFetch`). */
+  fetchImpl?: typeof fetch;
   /** Optional external OS-vault secret store for provider API keys (e.g. GeminiKeyVault). */
   secretStore?: ProviderSecretStore;
   /** Optional bounded async warmup hook for OS secret vaults before cold-boot checks. */
@@ -4269,6 +4272,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ? createDefaultInMemoryBackend(factoryCtx, deps.defaultBackendHooks)
           : createDurableManagedAgentBackend(factoryCtx, {
               hooks: deps.defaultBackendHooks,
+              fetchImpl: deps.fetchImpl ?? proxyFetch,
               ...(deps.secretStore ? { secretStore: deps.secretStore } : {}),
             });
   backendRef = backend;
