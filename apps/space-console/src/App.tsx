@@ -97,6 +97,7 @@ import {
   AgentActivityDrawer,
   DesktopToastLayer,
   countNeedsYouDecisions,
+  resolveDesktopToastOffset,
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island';
@@ -3625,20 +3626,15 @@ export function App() {
     }
   }, [fsExitZoneVisible]);
 
-  const toastTopOffset: DesktopToastOffset = (() => {
-    if (
-      settingsOpen ||
-      launcherOpen ||
-      Boolean(quickLookPath) ||
-      activityFullscreenOpen ||
-      confirmUninstallApp !== null
-    ) {
-      return 'none';
-    }
-    if (handoffVisible || folderApprovalVisible) {
-      return 'handoff';
-    }
-    const islandVisible =
+  const toastTopOffset: DesktopToastOffset = resolveDesktopToastOffset({
+    settingsOpen,
+    launcherOpen,
+    quickLookOpen: Boolean(quickLookPath),
+    activityFullscreenOpen,
+    confirmUninstallOpen: confirmUninstallApp !== null,
+    handoffVisible,
+    folderApprovalVisible,
+    islandVisible:
       !fullscreenWindow &&
       !setupModalOpen &&
       (!ambientDynamicIslandHidden ||
@@ -3646,9 +3642,8 @@ export function App() {
         stageNeedsYouCount > 0 ||
         Boolean(blockedNotice) ||
         controlState === 'PAUSED' ||
-        (controlState === 'HUMAN_TAKEOVER' && controlLocked));
-    return islandVisible ? 'island' : 'none';
-  })();
+        (controlState === 'HUMAN_TAKEOVER' && controlLocked)),
+  });
 
   const shownWallpaper = useWallpaper((s) => s.shown);
   const wallpaperAmbientAccent = useMemo(
@@ -4157,6 +4152,7 @@ export function App() {
             suppressed={voiceBootstrapPhase === 'abyss'}
             handoffActive={handoffVisible}
             fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
+            quickLookActive={Boolean(quickLookPath)}
             open={activityDrawerOpen}
             onOpenChange={setActivityDrawerOpen}
             requestedTab={drawerRequestedTab}

@@ -87,6 +87,8 @@ export interface AgentActivityDrawerProps {
   handoffActive?: boolean;
   /** When true, a fullscreen workspace panel (Activity / Outputs / Quick Look) is open beneath the island. */
   fullscreenOverlayActive?: boolean;
+  /** When true, Quick Look is open; suppresses non-urgent ambient capsules and coordinates top clearance for urgent pills. */
+  quickLookActive?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   requestedTab?: { tab: 'stream' | 'connect'; seq: number } | null;
@@ -145,6 +147,7 @@ export interface AgentActivityDrawerProps {
 
 export interface AmbientDynamicIslandVisibilityInput {
   ambientHidden?: boolean;
+  quickLookActive?: boolean;
   open: boolean;
   needsYouCount: number;
   hasBlockedDomain: boolean;
@@ -157,16 +160,17 @@ export interface AmbientDynamicIslandVisibilityInput {
 export function shouldShowAmbientDynamicIsland(
   opts: AmbientDynamicIslandVisibilityInput,
 ): boolean {
-  if (!opts.ambientHidden) return true;
-  return (
-    opts.open ||
+  const isUrgent =
     opts.needsYouCount > 0 ||
     opts.hasBlockedDomain ||
     opts.isBlocked ||
     opts.isPaused ||
-    opts.isLockedMode ||
-    opts.toastCount > 0
-  );
+    opts.isLockedMode;
+  if (opts.quickLookActive) {
+    return opts.open || isUrgent;
+  }
+  if (!opts.ambientHidden) return true;
+  return opts.open || isUrgent || opts.toastCount > 0;
 }
 
 export { allowBlockedEgressDomainViaApi };
@@ -220,6 +224,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
   suppressed = false,
   handoffActive = false,
   fullscreenOverlayActive = false,
+  quickLookActive = false,
   open,
   onOpenChange,
   requestedTab = null,
@@ -762,6 +767,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
 
   const shouldRenderIsland = shouldShowAmbientDynamicIsland({
     ambientHidden,
+    quickLookActive,
     open,
     needsYouCount,
     hasBlockedDomain: Boolean(activeBlockedDomain),
@@ -770,6 +776,58 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
     isLockedMode,
     toastCount: 0,
   });
+
+  const collapsedShellRef = useRef<HTMLDivElement | null>(null);
+  const urgentCollapsedIslandDuringQuickLook = Boolean(
+    quickLookActive && !suppressed && shouldRenderIsland && !open,
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    if (!urgentCollapsedIslandDuringQuickLook) {
+      delete root.dataset.hi0QlIsland;
+      root.style.removeProperty('--hi0-ql-island-measured-inset');
+      return;
+    }
+
+    root.dataset.hi0QlIsland = 'visible';
+
+    if (collapsedMode !== 'needs-you' || typeof ResizeObserver === 'undefined') {
+      root.style.removeProperty('--hi0-ql-island-measured-inset');
+      return () => {
+        delete root.dataset.hi0QlIsland;
+        root.style.removeProperty('--hi0-ql-island-measured-inset');
+      };
+    }
+
+    const shellEl = collapsedShellRef.current;
+    if (!shellEl) {
+      return () => {
+        delete root.dataset.hi0QlIsland;
+        root.style.removeProperty('--hi0-ql-island-measured-inset');
+      };
+    }
+
+    let lastPx = 0;
+    const syncMeasuredInset = () => {
+      const rect = shellEl.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const nextPx = Math.ceil(rect.bottom + 12);
+      if (nextPx !== lastPx) {
+        lastPx = nextPx;
+        root.style.setProperty('--hi0-ql-island-measured-inset', `${nextPx}px`);
+      }
+    };
+
+    const observer = new ResizeObserver(syncMeasuredInset);
+    observer.observe(shellEl);
+    return () => {
+      observer.disconnect();
+      delete root.dataset.hi0QlIsland;
+      root.style.removeProperty('--hi0-ql-island-measured-inset');
+    };
+  }, [urgentCollapsedIslandDuringQuickLook, collapsedMode]);
 
   if (suppressed || !shouldRenderIsland) {
     return null;
@@ -792,6 +850,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
           style={open ? { visibility: 'hidden', pointerEvents: 'none' } : undefined}
         >
           <m.div
+            ref={collapsedShellRef}
             layout={!reducedMotion}
             className="hi0-di-shell"
             data-hi0-scope="dark-obsidian"

@@ -8,6 +8,7 @@ export {
 } from './AgentActivityDrawer';
 export {
   DesktopToastLayer,
+  resolveDesktopToastOffset,
   shouldShowFullscreenExitZone,
   type DesktopToastItem,
   type DesktopToastLayerProps,

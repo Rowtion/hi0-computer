@@ -1,16 +1,38 @@
 /* Unified Desktop Quick Look Overlay (standalone & Moodboard canvas zoom stage) */
 
 .hi0-ql-backdrop {
+  --hi0-ql-top-inset: 28px;
+  --hi0-ql-island-clearance: 0px;
   position: fixed;
   inset: 0;
   z-index: var(--hi0-z-fullscreen-quicklook, 4320);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 28px 68px calc(82px + var(--hi0-voice-pill-clearance, 0px));
+  padding: max(var(--hi0-ql-top-inset), var(--hi0-ql-island-clearance)) 68px
+    calc(82px + var(--hi0-voice-pill-clearance, 0px));
   box-sizing: border-box;
   background: rgba(5, 7, 10, 0.68);
   font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+}
+
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-ql-backdrop {
+  --hi0-ql-top-inset: 44px;
+}
+
+:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-ql-backdrop {
+  --hi0-ql-top-inset: calc(var(--hi0-win-caption-height) + 16px);
+}
+
+:root[data-hi0-ql-island='visible'] .hi0-ql-backdrop {
+  --hi0-ql-island-clearance: max(112px, var(--hi0-ql-island-measured-inset, 0px));
+}
+
+:root[data-hi0-shell='windows'][data-hi0-ql-island='visible'] .hi0-ql-backdrop {
+  --hi0-ql-island-clearance: max(
+    calc(var(--hi0-win-caption-height) + 96px),
+    var(--hi0-ql-island-measured-inset, 0px)
+  );
 }
 
 :root[data-theme='light'] .hi0-ql-backdrop {

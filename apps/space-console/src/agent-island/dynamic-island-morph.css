@@ -692,6 +692,15 @@
   top: 72px;
 }
 
+.hi0-di-toast-tray[data-offset='quicklook'] {
+  top: 64px;
+  left: auto;
+  right: 22px;
+  transform: none;
+  align-items: flex-end;
+  max-width: min(320px, calc(100vw - 44px));
+}
+
 :root[data-hi0-shell='windows'] .hi0-di-toast-tray {
   top: calc(var(--hi0-win-caption-height) + 18px);
 }
@@ -702,6 +711,18 @@
 
 :root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='handoff'] {
   top: calc(var(--hi0-win-caption-height) + 72px);
+}
+
+:root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='quicklook'] {
+  top: calc(var(--hi0-win-caption-height) + 52px);
+}
+
+@media (max-width: 900px) {
+  .hi0-di-toast-tray[data-offset='quicklook'],
+  :root[data-hi0-shell='windows'] .hi0-di-toast-tray[data-offset='quicklook'] {
+    top: auto;
+    bottom: calc(96px + var(--hi0-voice-pill-clearance, 0px));
+  }
 }
 
 .hi0-di-toast {
