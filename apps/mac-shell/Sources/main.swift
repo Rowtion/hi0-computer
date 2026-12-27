@@ -3470,8 +3470,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 }
 
 private enum MacKeychainVault {
-    private static let service = "app.hi0.space.secrets"
-
     private static func isValidAccount(_ account: String) -> Bool {
         guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
         return account.unicodeScalars.allSatisfy { scalar in
@@ -3485,7 +3483,7 @@ private enum MacKeychainVault {
         case error(OSStatus)
     }
 
-    static func get(account: String) -> GetResult {
+    static func get(account: String, service: String) -> GetResult {
         guard isValidAccount(account) else { return .error(errSecParam) }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3505,7 +3503,7 @@ private enum MacKeychainVault {
         return .found(secret)
     }
 
-    static func set(account: String, secret: String) -> Bool {
+    static func set(account: String, secret: String, service: String) -> Bool {
         guard isValidAccount(account), let data = secret.data(using: .utf8) else { return false }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3529,7 +3527,7 @@ private enum MacKeychainVault {
         return false
     }
 
-    static func delete(account: String) -> Bool {
+    static func delete(account: String, service: String) -> Bool {
         guard isValidAccount(account) else { return false }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3540,17 +3538,22 @@ private enum MacKeychainVault {
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
-    /// Handles `--hi0-vault get|set|delete <account>` invoked by the local wland-hub process.
+    /// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by the local wland-hub process.
     /// Secrets are read strictly from stdin for `set` so they never appear in argv or process lists.
     static func handleCliIfRequested(_ args: [String]) -> Int32? {
-        guard args.count >= 4, args[1] == "--hi0-vault" else {
+        let request: Hi0VaultCliRequest
+        switch parseHi0VaultCliArgs(args) {
+        case .notRequested:
             return nil
+        case .invalid:
+            return 1
+        case .valid(let parsed):
+            request = parsed
         }
-        let action = args[2]
-        let account = args[3]
-        switch action {
+        let service = resolveHi0KeychainService(dataDirOverride: request.dataDirOverride)
+        switch request.action {
         case "get":
-            switch get(account: account) {
+            switch get(account: request.account, service: service) {
             case .found(let secret):
                 if let out = secret.data(using: .utf8) {
                     FileHandle.standardOutput.write(out)
@@ -3568,9 +3571,9 @@ private enum MacKeychainVault {
             guard !secret.isEmpty else {
                 return 1
             }
-            return set(account: account, secret: secret) ? 0 : 1
+            return set(account: request.account, secret: secret, service: service) ? 0 : 1
         case "delete":
-            return delete(account: account) ? 0 : 1
+            return delete(account: request.account, service: service) ? 0 : 1
         default:
             return 1
         }
