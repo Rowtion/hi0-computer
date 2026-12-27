@@ -4109,3 +4109,190 @@ void setLocale('en', { persist: false, syncStorage: false }).then(() => {
   }
 });
 
+test('Public Gemini keys disable Auto in OnboardingModelSystemStep and filter unverified presets in mergeProviderModelInfos', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS, mergeProviderModelInfos } = await import(
+    '../src/managed-agent/types'
+  );
+  const { OnboardingModelSystemStep } = await import('../src/onboarding/OnboardingModelSystemStep');
+
+  const geminiPreset = DEFAULT_MANAGED_PROVIDER_PRESETS.find((p) => p.id === 'gemini');
+  assert.ok(geminiPreset);
+
+  // 1. Live public models drop unverified internal presets (including auto and gemini-4-*)
+  const publicMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    presetInfos: geminiPreset.modelInfos,
+    liveIds: ['gemini-2.5-flash', 'gemini-2.5-pro', 'text-embedding-004'],
+    currentModel: 'gemini-2.5-pro',
+  });
+  const publicIds = publicMerged.map((m) => m.id);
+  assert.deepEqual(publicIds, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+  assert.ok(!publicIds.includes('auto'));
+  assert.ok(!publicIds.includes('gemini-helium'));
+  assert.ok(!publicIds.includes('gemini-4-neon'));
+  assert.ok(!publicIds.includes('gemini-4-carbon'));
+
+  // 2. Live modern models allow synthetic auto when caller passes it in presets, while still dropping unverified presets
+  const modernMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-pro'],
+  });
+  const modernIds = modernMerged.map((m) => m.id);
+  assert.equal(modernIds[0], 'auto');
+  assert.ok(modernIds.includes('gemini-helium'));
+  assert.ok(modernIds.includes('gemini-4-neon'));
+  assert.ok(!modernIds.includes('gemini-4-carbon'));
+
+  // 3. Empty live discovery falls back to preset suggestions
+  const emptyLiveMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: [],
+  });
+  assert.ok(emptyLiveMerged.some((m) => m.id === 'auto'));
+  assert.ok(emptyLiveMerged.some((m) => m.id === 'gemini-4-carbon'));
+
+  // 4. OnboardingModelSystemStep disables Auto radio and shows helper note for public keys
+  const publicStepHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingModelSystemStep, {
+        active: false,
+        savedBrain: {
+          providerId: 'gemini',
+          providerLabel: 'Gemini',
+          model: 'gemini-2.5-pro',
+          includesLiveVoice: true,
+          supportsFullGoogleStack: false,
+        },
+        geminiVoiceConfigured: true,
+        onFinish: () => undefined,
+      }),
+    ),
+  );
+  assert.match(publicStepHtml, /disabled=""[^>]*value="auto"/);
+  assert.match(publicStepHtml, /data-auto-unsupported="true"/);
+  assert.doesNotMatch(publicStepHtml, /hi0-os-ob__msys-tiers/);
+  assert.match(publicStepHtml, /gemini-2\.5-pro/);
+  assert.doesNotMatch(publicStepHtml, /gemini-4-carbon/);
+
+  // 5. handleFinish and onValueChange guard against persisting 'auto' when !supportsModernGoogleStack
+  const stepSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'),
+    'utf8',
+  );
+  assert.match(stepSrc, /if \(val === 'auto' && !supportsModernGoogleStack\) return;/);
+  assert.match(
+    stepSrc,
+    /const effectiveGoogleRoutingMode = supportsModernGoogleStack \? googleRoutingMode : 'pinned';/,
+  );
+});
+
+test('SpiritOrbDock decouples resting-orb text-default routing from explicit Live Voice controls and renders voice errors across all dock stages', async () => {
+  const { SpiritOrbDock, resolveOrbPrimaryAction } = await import(
+    '../src/managed-agent/SpiritOrbDock'
+  );
+
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'capsule',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'voice',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: true,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: true,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: false,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const toggleStart = dockSrc.indexOf('const handleToggleVoice = useCallback(');
+  const primaryStart = dockSrc.indexOf('const handleOrbPrimaryAction = useCallback(');
+  assert.ok(toggleStart >= 0 && primaryStart > toggleStart);
+  const toggleBody = dockSrc.slice(toggleStart, primaryStart);
+  assert.doesNotMatch(toggleBody, /orbDefaultInteraction === 'text'/);
+  assert.match(toggleBody, /setDismissedVoiceError\(null\)/);
+
+  const baseProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: false,
+    liveVoiceError:
+      'Microphone access was denied. Enable microphone permission in system settings and try again.',
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+  };
+
+  for (const stage of ['orb', 'capsule', 'panel'] as const) {
+    const html = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+      }),
+    );
+    assert.match(
+      html,
+      /class="hi0-spirit-dock__voice-alert"[^>]*role="alert"/,
+      `Expected voice alert in ${stage} stage`,
+    );
+    assert.match(html, /Microphone access was denied/);
+
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+        liveVoiceActive: true,
+      }),
+    );
+    assert.doesNotMatch(
+      activeHtml,
+      /hi0-spirit-dock__voice-alert/,
+      `Voice error alert must hide when liveVoiceActive is true in ${stage} stage`,
+    );
+  }
+});

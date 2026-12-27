@@ -161,6 +161,7 @@
   "onboarding.os.modelSysVerifiedBadge": "{{provider}} Verified",
   "onboarding.os.modelSysRoleRouter": "Decision & Routing",
   "onboarding.os.modelSysRouterAutoDesc": "gemini-decision-2 · Instant zero-output-token routing with session context",
+  "onboarding.os.modelSysRouterAutoUnsupported": "Auto Route requires Google's modern routing models (gemini-helium / gemini-4-*), which are unavailable on this key.",
   "onboarding.os.modelSysRouterPinnedDesc": "Single-model direct · All tasks run directly on the selected model",
   "onboarding.os.modelSysRouterDirectTag": "Direct",
   "onboarding.os.modelSysModeAuto": "Auto Route",

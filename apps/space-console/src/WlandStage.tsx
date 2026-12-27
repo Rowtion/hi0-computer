@@ -1197,7 +1197,7 @@ export const WlandStage = memo(function WlandStage({
     const onWindowDragEnter = (ev: DragEvent) => {
       if (!hasDraggedFiles(ev.dataTransfer)) return;
       const target = ev.target as HTMLElement | null;
-      if (target?.closest?.('.hi0-orb-dock, .hi0-act-fullscreen, .hi0-settings-modal')) return;
+      if (target?.closest?.('.hi0-spirit-dock, .hi0-orb-dock, .hi0-act-fullscreen, .hi0-settings-modal')) return;
       setFileDropActive(true);
     };
     const onWindowDragEnd = () => {
@@ -1216,20 +1216,29 @@ export const WlandStage = memo(function WlandStage({
 
   const handleStageDragEnter = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
     if (!hasDraggedFiles(ev.dataTransfer)) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest?.('.hi0-spirit-dock, .hi0-orb-dock')) return;
     ev.preventDefault();
+    ev.stopPropagation();
     fileDragDepthRef.current += 1;
     setFileDropActive(true);
   }, []);
 
   const handleStageDragOver = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
     if (!hasDraggedFiles(ev.dataTransfer)) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest?.('.hi0-spirit-dock, .hi0-orb-dock')) return;
     ev.preventDefault();
+    ev.stopPropagation();
     ev.dataTransfer.dropEffect = 'copy';
     if (!fileDropActive) setFileDropActive(true);
   }, [fileDropActive]);
 
   const handleStageDragLeave = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
     if (!hasDraggedFiles(ev.dataTransfer)) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest?.('.hi0-spirit-dock, .hi0-orb-dock')) return;
+    ev.stopPropagation();
     fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
     if (
       fileDragDepthRef.current === 0 ||
@@ -1243,6 +1252,8 @@ export const WlandStage = memo(function WlandStage({
 
   const handleStageDrop = useCallback((ev: ReactDragEvent<HTMLDivElement>) => {
     if (!hasDraggedFiles(ev.dataTransfer)) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest?.('.hi0-spirit-dock, .hi0-orb-dock')) return;
     ev.preventDefault();
     ev.stopPropagation();
     ev.nativeEvent.stopPropagation();

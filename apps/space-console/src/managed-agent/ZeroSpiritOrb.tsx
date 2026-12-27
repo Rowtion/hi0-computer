@@ -7,6 +7,14 @@ import {
   type AgentOrbStyle,
 } from './orb-style';
 import type { LiveVoiceLevelChannel } from './live-voice-preferences';
+import {
+  buildGlslFbm,
+  FULLSCREEN_QUAD_VERT,
+  GLSL_HASH_NOISE,
+  GLSL_ROT_CCW,
+  linkProgram,
+  readClampedVoiceLevel,
+} from '../lib/webgl-utils';
 
 export type ZeroOrbState =
   | 'dormant'
@@ -281,15 +289,6 @@ const THINK_POSES = [
 ] as const;
 
 // 100% pure ASCII GLSL shaders (Metal & WKWebView ANGLE compliant; zero negative-base pow calls)
-const VERT_QUAD = [
-  'attribute vec2 aPos;',
-  'varying vec2 vUv;',
-  'void main() {',
-  '  vUv = aPos * 0.5 + 0.5;',
-  '  gl_Position = vec4(aPos, 0.0, 1.0);',
-  '}',
-].join('\n');
-
 const FRAG_SCENE = [
   'precision highp float;',
   'varying vec2 vUv;',
@@ -314,34 +313,9 @@ const FRAG_SCENE = [
   'uniform float uVoice;',
   'uniform vec3 uBands;',
   '',
-  'float hash(vec2 p) {',
-  '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
-  '}',
-  'float noise(vec2 p) {',
-  '  vec2 i = floor(p);',
-  '  vec2 f = fract(p);',
-  '  vec2 u = f * f * (3.0 - 2.0 * f);',
-  '  return mix(',
-  '    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),',
-  '    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),',
-  '    u.y',
-  '  );',
-  '}',
-  'float fbm(vec2 p) {',
-  '  float v = 0.0;',
-  '  float a = 0.5;',
-  '  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);',
-  '  for (int i = 0; i < 3; i++) {',
-  '    v += a * noise(p);',
-  '    p = m * p * 2.02 + vec2(1.7, 9.2);',
-  '    a *= 0.5;',
-  '  }',
-  '  return v;',
-  '}',
-  'vec2 rotCCW(vec2 v, float a) {',
-  '  float c = cos(a), s = sin(a);',
-  '  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);',
-  '}',
+  GLSL_HASH_NOISE,
+  buildGlslFbm(2.02, 1.7, 9.2),
+  GLSL_ROT_CCW,
   '',
   'void main() {',
   '  vec2 p = vUv * 2.0 - 1.0;',
@@ -587,23 +561,8 @@ const FRAG_COMPOUND_BLUR = [
   'uniform float uEnergy;',
   'uniform float uMist;',
   '',
-  'float hash(vec2 p) {',
-  '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
-  '}',
-  'float noise(vec2 p) {',
-  '  vec2 i = floor(p);',
-  '  vec2 f = fract(p);',
-  '  vec2 u = f * f * (3.0 - 2.0 * f);',
-  '  return mix(',
-  '    mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),',
-  '    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),',
-  '    u.y',
-  '  );',
-  '}',
-  'vec2 rotCCW(vec2 v, float a) {',
-  '  float c = cos(a), s = sin(a);',
-  '  return vec2(v.x * c - v.y * s, v.x * s + v.y * c);',
-  '}',
+  GLSL_HASH_NOISE,
+  GLSL_ROT_CCW,
   '',
   'void main() {',
   '  vec2 p = vUv * 2.0 - 1.0;',
@@ -642,44 +601,6 @@ const FRAG_COMPOUND_BLUR = [
   '  gl_FragColor = (acc / wSum) * edgeGuard;',
   '}',
 ].join('\n');
-
-function compileShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader | null {
-  const shader = gl.createShader(type);
-  if (!shader) return null;
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    gl.deleteShader(shader);
-    return null;
-  }
-  return shader;
-}
-
-function linkProgram(gl: WebGLRenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  if (!vs || !fs) {
-    if (vs) gl.deleteShader(vs);
-    if (fs) gl.deleteShader(fs);
-    return null;
-  }
-  const prog = gl.createProgram();
-  if (!prog) {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    return null;
-  }
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    gl.deleteProgram(prog);
-    return null;
-  }
-  return prog;
-}
 
 function rotate3D(x: number, y: number, z: number, yaw: number, pitch: number, roll: number) {
   const cy = Math.cos(yaw);
@@ -859,13 +780,8 @@ export function ZeroSpiritOrb({
   controlledVoiceLevelRef.current = voiceLevel;
   const voiceLevelChannelRef = useRef<LiveVoiceLevelChannel | undefined>(voiceLevelChannel);
   voiceLevelChannelRef.current = voiceLevelChannel;
-  const readVoiceLevel = (): number => {
-    const raw =
-      controlledVoiceLevelRef.current !== undefined
-        ? controlledVoiceLevelRef.current
-        : voiceLevelChannelRef.current?.current;
-    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
-  };
+  const readVoiceLevel = (): number =>
+    readClampedVoiceLevel(controlledVoiceLevelRef.current, voiceLevelChannelRef.current);
   const liveVoiceActiveRef = useRef(liveVoiceActive);
   liveVoiceActiveRef.current = Boolean(liveVoiceActive);
   const voiceWakeAtRef = useRef<number>(-10_000);
@@ -950,8 +866,8 @@ export function ZeroSpiritOrb({
 
     const FBO_SIZE = 248;
     if (gl && !gl.isContextLost()) {
-      sceneProg = linkProgram(gl, VERT_QUAD, FRAG_SCENE);
-      blurProg = linkProgram(gl, VERT_QUAD, FRAG_COMPOUND_BLUR);
+      sceneProg = linkProgram(gl, FULLSCREEN_QUAD_VERT, FRAG_SCENE);
+      blurProg = linkProgram(gl, FULLSCREEN_QUAD_VERT, FRAG_COMPOUND_BLUR);
       if (sceneProg && blurProg) {
         fboTex = gl.createTexture();
         fbo = gl.createFramebuffer();

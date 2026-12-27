@@ -201,6 +201,55 @@ const FAST_PATH_SHORT_CONTINUATION_RE =
 const FAST_PATH_TRIVIAL_PROMPT_RE =
   /^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|晚安|谢谢(?:你|啦|了)?|感谢|多谢|好的|好哒|好滴|收到|明白|知道了|没问题|再见|拜拜|在吗|在么|ping|hi|hello|hey|hi\s+there|hello\s+there|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|thanks?(?:\s+you)?|thx|ty|ok|okay|got\s+it|sounds\s+good|sure|bye|goodbye|see\s+you)[\s!！?？.。,，~～]*$/i;
 
+export const GEMINI_PUBLIC_FALLBACK_MODEL = 'gemini-2.5-pro';
+
+const MODERN_GOOGLE_STACK_RE = /^(?:gemini-helium|gemini-4-[a-z0-9-]+)\b/i;
+const EXCLUDED_PUBLIC_GEMINI_MODEL_RE =
+  /(?:-tts\b|embedding|imagen|veo|-live\b|^gemini-aqa\b|robotics|lyria|genie|nano-banana|native-audio|computer-use)/i;
+
+export function hasModernGoogleStackModels(discoveredModels?: readonly string[]): boolean {
+  if (!discoveredModels || discoveredModels.length === 0) {
+    return false;
+  }
+  return discoveredModels.some((id) => MODERN_GOOGLE_STACK_RE.test(id.trim()));
+}
+
+function scorePublicGeminiChatModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (/^gemini-3(?:\.\d+)?-pro\b/.test(lower)) return 0;
+  if (/^gemini-3(?:\.\d+)?-flash(?!-lite)\b/.test(lower)) return 1;
+  if (/^gemini-3\b|^gemini-3\./.test(lower)) return 2;
+  if (/^gemini-2\.5-pro\b/.test(lower)) return 10;
+  if (/^gemini-2\.5-flash(?!-lite)\b/.test(lower)) return 11;
+  if (/^gemini-2\.5-flash-lite\b/.test(lower)) return 12;
+  if (/^gemini-2\.5\b/.test(lower)) return 13;
+  if (/^gemini-2\.0\b/.test(lower)) return 20;
+  return 30;
+}
+
+export function resolveBestGeminiModelFromDiscovered(
+  discoveredModels?: readonly string[],
+): string {
+  const cleanDiscovered = (discoveredModels ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+
+  if (cleanDiscovered.length === 0) {
+    return GEMINI_PUBLIC_FALLBACK_MODEL;
+  }
+  if (hasModernGoogleStackModels(cleanDiscovered)) {
+    return 'auto';
+  }
+  const geminiChatModels = cleanDiscovered
+    .map((id, idx) => ({ id, idx }))
+    .filter(({ id }) => /^gemini-/i.test(id) && !EXCLUDED_PUBLIC_GEMINI_MODEL_RE.test(id))
+    .sort((a, b) => {
+      const diff = scorePublicGeminiChatModel(a.id) - scorePublicGeminiChatModel(b.id);
+      return diff !== 0 ? diff : a.idx - b.idx;
+    });
+  return geminiChatModels[0]?.id ?? GEMINI_PUBLIC_FALLBACK_MODEL;
+}
+
 export function isGoogleAutoModelAlias(model: string | null | undefined): boolean {
   if (typeof model !== 'string') return false;
   return GOOGLE_AUTO_ROUTING_MODEL_ALIASES.has(model.trim().toLowerCase());
@@ -209,9 +258,16 @@ export function isGoogleAutoModelAlias(model: string | null | undefined): boolea
 export function resolveEffectiveGoogleFallbackModel(
   configuredModel: string | null | undefined,
   fallback: string = GOOGLE_ROUTED_FAST_MODEL,
+  discoveredModels?: readonly string[],
 ): string {
   const trimmed = (configuredModel ?? '').trim();
   if (!trimmed || isGoogleAutoModelAlias(trimmed) || trimmed.toLowerCase() === 'gemini-4-argon') {
+    const nonEmptyDiscovered = (discoveredModels ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+    if (nonEmptyDiscovered.length > 0 && !hasModernGoogleStackModels(nonEmptyDiscovered)) {
+      return resolveBestGeminiModelFromDiscovered(nonEmptyDiscovered);
+    }
     return fallback;
   }
   return trimmed;
@@ -222,6 +278,7 @@ export function isGoogleIntelligentRoutingEnabled(
     providerId: ManagedProviderId;
     model: string;
     routingMode?: ManagedModelRoutingMode;
+    discoveredModels?: readonly string[];
   },
   isNativeGoogle: boolean,
 ): boolean {
@@ -229,6 +286,12 @@ export function isGoogleIntelligentRoutingEnabled(
     return false;
   }
   if (config.routingMode === 'direct') {
+    return false;
+  }
+  const nonEmptyDiscovered = (config.discoveredModels ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+  if (nonEmptyDiscovered.length > 0 && !hasModernGoogleStackModels(nonEmptyDiscovered)) {
     return false;
   }
   if (config.routingMode === 'official_google') {

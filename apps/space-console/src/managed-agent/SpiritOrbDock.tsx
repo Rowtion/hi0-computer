@@ -1,6 +1,7 @@
 import './managed-stage.css';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import {
+  AlertTriangle,
   ArrowUp,
   Check,
   FileText,
@@ -79,7 +80,10 @@ import {
   useManagedSessionStreaming,
   type ManagedPromptImageAttachment,
 } from './useManagedAgent';
-import { uploadSingleWorkspaceInputFile } from './workspace-attachments';
+import {
+  shouldOrbDockHandleDragTarget,
+  useWorkspaceAttachments,
+} from './workspace-attachments';
 import {
   createVoiceLevelChannel,
   type LiveVoiceCaption,
@@ -210,6 +214,27 @@ export function shouldOrbClickToggleVoice(opts: {
   if (opts.nowMs < opts.guardUntilMs) return false;
   if (opts.documentHidden && !opts.liveVoiceActive) return false;
   return true;
+}
+
+/**
+ * Decouples resting-orb default click preference (`orbDefaultInteraction === 'text'`)
+ * from explicit Live Voice controls (explicit mic button and voice alert retry).
+ */
+export function resolveOrbPrimaryAction(opts: {
+  effectiveLiveVoiceActive: boolean;
+  isBootstrapActive: boolean;
+  configured: boolean;
+  orbDefaultInteraction: 'voice' | 'text';
+}): 'capsule' | 'toggle-voice' {
+  if (
+    !opts.effectiveLiveVoiceActive &&
+    !opts.isBootstrapActive &&
+    opts.configured &&
+    opts.orbDefaultInteraction === 'text'
+  ) {
+    return 'capsule';
+  }
+  return 'toggle-voice';
 }
 
 /**
@@ -828,12 +853,19 @@ export function SpiritOrbDock({
   const [composerFocused, setComposerFocused] = useState(false);
   const [draft, setDraft] = useState('');
   const [dismissedSidecarId, setDismissedSidecarId] = useState<string | null>(null);
-  const [pendingImages, setPendingImages] = useState<
-    Array<ManagedPromptImageAttachment & { previewUrl: string; name: string; workspacePath?: string }>
-  >([]);
-  const [pendingFiles, setPendingFiles] = useState<
-    Array<{ id: string; name: string; path: string; uploading?: boolean }>
-  >([]);
+  const {
+    pendingImages,
+    pendingFiles,
+    hasUploadingFiles,
+    hasFailedAttachments,
+    failedAttachmentNames,
+    ingestFiles: ingestWorkspaceFiles,
+    retryImage,
+    retryFile,
+    removeImage,
+    removeFile,
+    clearAttachments,
+  } = useWorkspaceAttachments();
   const [pendingSnippets, setPendingSnippets] = useState<
     Array<{ id: string; text: string; charCount: number; preview: string }>
   >([]);
@@ -1653,10 +1685,6 @@ export function SpiritOrbDock({
       onOpenAgentSettings();
       return;
     }
-    if (!effectiveLiveVoiceActive && orbDefaultInteraction === 'text') {
-      setStage('capsule');
-      return;
-    }
     if (onToggleLiveVoice) {
       onToggleLiveVoice();
       return;
@@ -1672,6 +1700,26 @@ export function SpiritOrbDock({
     locale,
     onOpenAgentSettings,
     onToggleLiveVoice,
+  ]);
+
+  const handleOrbPrimaryAction = useCallback(() => {
+    if (
+      resolveOrbPrimaryAction({
+        effectiveLiveVoiceActive,
+        isBootstrapActive,
+        configured,
+        orbDefaultInteraction,
+      }) === 'capsule'
+    ) {
+      setStage('capsule');
+      return;
+    }
+    handleToggleVoice();
+  }, [
+    configured,
+    effectiveLiveVoiceActive,
+    handleToggleVoice,
+    isBootstrapActive,
     orbDefaultInteraction,
     setStage,
   ]);
@@ -2312,60 +2360,17 @@ export function SpiritOrbDock({
 
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {
-      const all = Array.from(files).slice(0, 6);
-      if (all.length === 0) return;
-
-      const imageFiles = all.filter((f) => f.type.startsWith('image/')).slice(0, 4);
-      const otherFiles = all.filter((f) => !f.type.startsWith('image/')).slice(0, 6);
-
-      for (const file of imageFiles) {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const result = typeof reader.result === 'string' ? reader.result : '';
-          const commaIdx = result.indexOf(',');
-          const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-          if (!base64) return;
-          void uploadSingleWorkspaceInputFile(file).then((wsPath) => {
-            setPendingImages((prev) => [
-              ...prev.slice(-3),
-              {
-                mimeType: file.type || 'image/png',
-                data: base64,
-                previewUrl: result,
-                name: file.name || 'image.png',
-                ...(wsPath ? { workspacePath: wsPath } : {}),
-              },
-            ]);
-          });
-        };
-        reader.readAsDataURL(file);
-      }
-
-      for (const file of otherFiles) {
-        const tempId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-        const displayName = file.name || 'file';
-        setPendingFiles((prev) => [
-          ...prev.slice(-5),
-          { id: tempId, name: displayName, path: `/workspace/input/${displayName}`, uploading: true },
-        ]);
-        void uploadSingleWorkspaceInputFile(file).then((wsPath) => {
-          if (!wsPath) {
-            setPendingFiles((prev) => prev.filter((item) => item.id !== tempId));
-            return;
-          }
-          setPendingFiles((prev) =>
-            prev.map((item) =>
-              item.id === tempId ? { ...item, path: wsPath, uploading: false } : item,
-            ),
-          );
-        });
-      }
-
-      if (opts?.expandIfRestingOrb && stage === 'orb' && !effectiveLiveVoiceActive) {
+      const { acceptedCount } = ingestWorkspaceFiles(files);
+      if (
+        acceptedCount > 0 &&
+        opts?.expandIfRestingOrb &&
+        stage === 'orb' &&
+        !effectiveLiveVoiceActive
+      ) {
         setStage('capsule');
       }
     },
-    [effectiveLiveVoiceActive, setStage, stage],
+    [effectiveLiveVoiceActive, ingestWorkspaceFiles, setStage, stage],
   );
 
   useEffect(() => {
@@ -2374,14 +2379,27 @@ export function SpiritOrbDock({
     const hasDraggedFiles = (ev: DragEvent): boolean =>
       Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files'));
 
+    const clearFileDropState = () => {
+      dragDepth = 0;
+      setFileDropActive(false);
+    };
+
     const onDragEnter = (ev: DragEvent) => {
       if (!hasDraggedFiles(ev)) return;
+      if (!shouldOrbDockHandleDragTarget(ev.target)) {
+        clearFileDropState();
+        return;
+      }
       ev.preventDefault();
       dragDepth += 1;
       setFileDropActive(true);
     };
     const onDragOver = (ev: DragEvent) => {
       if (!hasDraggedFiles(ev)) return;
+      if (!shouldOrbDockHandleDragTarget(ev.target)) {
+        clearFileDropState();
+        return;
+      }
       ev.preventDefault();
       if (ev.dataTransfer) {
         ev.dataTransfer.dropEffect = 'copy';
@@ -2390,17 +2408,20 @@ export function SpiritOrbDock({
     };
     const onDragLeave = (ev: DragEvent) => {
       if (!hasDraggedFiles(ev)) return;
+      if (!shouldOrbDockHandleDragTarget(ev.target)) return;
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0 || ev.relatedTarget === null) {
-        dragDepth = 0;
-        setFileDropActive(false);
+        clearFileDropState();
       }
     };
     const onDrop = (ev: DragEvent) => {
       if (!hasDraggedFiles(ev)) return;
+      if (!shouldOrbDockHandleDragTarget(ev.target)) {
+        clearFileDropState();
+        return;
+      }
       ev.preventDefault();
-      dragDepth = 0;
-      setFileDropActive(false);
+      clearFileDropState();
       if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
         ingestIncomingFiles(ev.dataTransfer.files, { expandIfRestingOrb: true });
       }
@@ -2410,11 +2431,15 @@ export function SpiritOrbDock({
     window.addEventListener('dragover', onDragOver);
     window.addEventListener('dragleave', onDragLeave);
     window.addEventListener('drop', onDrop);
+    window.addEventListener('drop', clearFileDropState, true);
+    window.addEventListener('dragend', clearFileDropState, true);
     return () => {
       window.removeEventListener('dragenter', onDragEnter);
       window.removeEventListener('dragover', onDragOver);
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
+      window.removeEventListener('drop', clearFileDropState, true);
+      window.removeEventListener('dragend', clearFileDropState, true);
     };
   }, [configured, ingestIncomingFiles, visible]);
 
@@ -2464,8 +2489,8 @@ export function SpiritOrbDock({
         onOpenAgentSettings();
         return;
       }
-      const readyFiles = pendingFiles.filter((f) => !f.uploading);
-      if (pendingFiles.some((f) => f.uploading)) return;
+      if (hasUploadingFiles || hasFailedAttachments) return;
+      const readyFiles = pendingFiles.filter((f) => !f.uploading && f.status !== 'error');
       const trimmed = draft.trim();
       const snippets = pendingSnippets;
       if (
@@ -2483,8 +2508,7 @@ export function SpiritOrbDock({
         ...pendingImages.map((img) => img.workspacePath).filter((p): p is string => Boolean(p)),
       ];
       setDraft('');
-      setPendingImages([]);
-      setPendingFiles([]);
+      clearAttachments();
       setPendingSnippets([]);
 
       if (
@@ -2596,8 +2620,11 @@ export function SpiritOrbDock({
     },
     [
       bootstrapPhase,
+      clearAttachments,
       configured,
       draft,
+      hasFailedAttachments,
+      hasUploadingFiles,
       isRunning,
       latestAssistantMsg?.id,
       liveVoice,
@@ -2718,7 +2745,17 @@ export function SpiritOrbDock({
     ev.currentTarget.setPointerCapture(ev.pointerId);
     // Pre-acquire macOS CoreAudio mic stream on pointerdown (~150-250ms before click release)
     // so opening syllables spoken right after clicking are never clipped; cancelled immediately on drag.
-    if (!effectiveLiveVoiceActive && configured && !onToggleLiveVoice) {
+    if (
+      !effectiveLiveVoiceActive &&
+      configured &&
+      !onToggleLiveVoice &&
+      resolveOrbPrimaryAction({
+        effectiveLiveVoiceActive,
+        isBootstrapActive,
+        configured,
+        orbDefaultInteraction,
+      }) === 'toggle-voice'
+    ) {
       liveVoice.prewarmMic();
     }
     dragStateRef.current = {
@@ -2756,7 +2793,7 @@ export function SpiritOrbDock({
       handledOrbClickByPointerRef.current = true;
       setDragOffset(null);
       if (Date.now() >= orbVoiceGuardUntilRef.current) {
-        handleToggleVoice();
+        handleOrbPrimaryAction();
       }
       return;
     }
@@ -2795,7 +2832,7 @@ export function SpiritOrbDock({
     ) {
       return;
     }
-    handleToggleVoice();
+    handleOrbPrimaryAction();
   };
 
   const showOverheadSidecarCard =
@@ -3499,8 +3536,7 @@ export function SpiritOrbDock({
               className="hi0-spirit-drop-banner__clear"
               aria-label={t('common.close')}
               onClick={() => {
-                setPendingFiles([]);
-                setPendingImages([]);
+                clearAttachments();
               }}
             >
               <X size={11} aria-hidden="true" />
@@ -3544,8 +3580,8 @@ export function SpiritOrbDock({
           </div>
         ) : null}
 
-        {/* Hardware mic/key error toast ONLY when voice connection failed (zero clutter during normal voice/idle) */}
-        {stage === 'orb' && !effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
+        {/* Hardware mic/key error toast ONLY when voice connection failed (visible across orb & capsule dock stages) */}
+        {!effectiveLiveVoiceActive && visibleVoiceError && !dragOffset ? (
           <div
             className="hi0-spirit-dock__voice-alert"
             data-placement={safePoint.verticalZone === 'top' ? 'bottom' : 'top'}
@@ -3633,20 +3669,61 @@ export function SpiritOrbDock({
 
             {showCapsuleAttachments ? (
               <div className="hi0-spirit-capsule__attachments">
-                {pendingImages.map((img, idx) => (
-                  <span key={`${img.name}-${idx}`} className="hi0-spirit-capsule__img-chip">
-                    <img src={img.previewUrl} alt="" />
-                    <ChromeButton
-                      type="button"
-                      onClick={() =>
-                        setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                      aria-label={t('common.close')}
+                {pendingImages.map((img) => {
+                  const isError = img.status === 'error';
+                  const isUploading = img.status === 'uploading';
+                  if (isError) {
+                    return (
+                      <span
+                        key={img.id}
+                        className="hi0-spirit-file-chip hi0-spirit-file-chip--error"
+                        data-status="error"
+                        data-error="true"
+                        title={img.errorMessage}
+                      >
+                        <AlertTriangle
+                          size={11.5}
+                          aria-hidden="true"
+                          className="hi0-spirit-file-chip__err-icon"
+                        />
+                        <span className="hi0-spirit-file-chip__name">{img.name}</span>
+                        <ChromeButton
+                          type="button"
+                          className="hi0-spirit-file-chip__retry"
+                          aria-label={t('managed.attachment.retryAria', { name: img.name })}
+                          onClick={() => retryImage(img.id)}
+                        >
+                          {t('managed.attachment.retry')}
+                        </ChromeButton>
+                        <ChromeButton
+                          type="button"
+                          onClick={() => removeImage(img.id)}
+                          aria-label={t('activity.managed.removeAttachmentAria')}
+                        >
+                          <X size={10} />
+                        </ChromeButton>
+                      </span>
+                    );
+                  }
+                  return (
+                    <span
+                      key={img.id}
+                      className="hi0-spirit-capsule__img-chip"
+                      data-status={img.status}
+                      data-uploading={isUploading ? 'true' : undefined}
+                      title={img.workspacePath || img.name}
                     >
-                      <X size={10} />
-                    </ChromeButton>
-                  </span>
-                ))}
+                      {img.previewUrl ? <img src={img.previewUrl} alt="" /> : null}
+                      <ChromeButton
+                        type="button"
+                        onClick={() => removeImage(img.id)}
+                        aria-label={t('activity.managed.removeAttachmentAria')}
+                      >
+                        <X size={10} />
+                      </ChromeButton>
+                    </span>
+                  );
+                })}
                 {pendingSnippets.map((snippet) => (
                   <span
                     key={snippet.id}
@@ -3670,26 +3747,62 @@ export function SpiritOrbDock({
                     </ChromeButton>
                   </span>
                 ))}
-                {pendingFiles.map((file) => (
-                  <span
-                    key={file.id}
-                    className="hi0-spirit-file-chip"
-                    data-uploading={file.uploading ? 'true' : undefined}
-                    title={file.path}
-                  >
-                    <FileText size={11.5} aria-hidden="true" />
-                    <span className="hi0-spirit-file-chip__name">{file.name}</span>
-                    <ChromeButton
-                      type="button"
-                      onClick={() =>
-                        setPendingFiles((prev) => prev.filter((item) => item.id !== file.id))
+                {pendingFiles.map((file) => {
+                  const isError = file.status === 'error';
+                  return (
+                    <span
+                      key={file.id}
+                      className={
+                        isError
+                          ? 'hi0-spirit-file-chip hi0-spirit-file-chip--error'
+                          : 'hi0-spirit-file-chip'
                       }
-                      aria-label={t('common.close')}
+                      data-status={file.status}
+                      data-uploading={file.uploading ? 'true' : undefined}
+                      data-error={isError ? 'true' : undefined}
+                      title={isError ? file.errorMessage : file.path}
                     >
-                      <X size={10} />
-                    </ChromeButton>
-                  </span>
-                ))}
+                      {isError ? (
+                        <AlertTriangle
+                          size={11.5}
+                          aria-hidden="true"
+                          className="hi0-spirit-file-chip__err-icon"
+                        />
+                      ) : (
+                        <FileText size={11.5} aria-hidden="true" />
+                      )}
+                      <span className="hi0-spirit-file-chip__name">{file.name}</span>
+                      {isError ? (
+                        <ChromeButton
+                          type="button"
+                          className="hi0-spirit-file-chip__retry"
+                          aria-label={t('managed.attachment.retryAria', { name: file.name })}
+                          onClick={() => retryFile(file.id)}
+                        >
+                          {t('managed.attachment.retry')}
+                        </ChromeButton>
+                      ) : null}
+                      <ChromeButton
+                        type="button"
+                        onClick={() => removeFile(file.id)}
+                        aria-label={t('activity.managed.removeAttachmentAria')}
+                      >
+                        <X size={10} />
+                      </ChromeButton>
+                    </span>
+                  );
+                })}
+                {hasFailedAttachments ? (
+                  <p className="hi0-spirit-attachments__error-caption" role="alert">
+                    {failedAttachmentNames.length === 1
+                      ? t('managed.attachment.uploadFailedCaption', {
+                          name: failedAttachmentNames[0]!,
+                        })
+                      : t('managed.attachment.uploadFailedCaptionMultiple', {
+                          count: failedAttachmentNames.length,
+                        })}
+                  </p>
+                ) : null}
               </div>
             ) : null}
 

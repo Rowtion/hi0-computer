@@ -650,7 +650,15 @@ export class ManagedDuplexSidecar {
         }
         const rawCfg =
           this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : config.model;
-        return resolveEffectiveGoogleFallbackModel(rawCfg, effectiveDefaultModel);
+        const discoveredModels =
+          this.latestConfig?.providerId === 'gemini'
+            ? this.latestConfig.discoveredModels
+            : config.discoveredModels;
+        return resolveEffectiveGoogleFallbackModel(
+          rawCfg,
+          effectiveDefaultModel,
+          discoveredModels,
+        );
       },
       signaturePrefix: 'sidecar::',
       includeToolKeyInSignature: false,
@@ -948,7 +956,11 @@ export class ManagedDuplexSidecar {
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FAST_MODEL
-          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+          : resolveEffectiveGoogleFallbackModel(
+              config.model,
+              GOOGLE_ROUTED_FAST_MODEL,
+              config.discoveredModels,
+            )
         : config.model.trim() || preset.defaultModel;
       const effectiveProtocol = config.protocol ?? preset.protocol;
       const modelCaps = inferModelCapabilities(activeModel, config.providerId, effectiveProtocol);
@@ -1219,7 +1231,11 @@ export class ManagedDuplexSidecar {
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FRONTIER_MODEL
-          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FRONTIER_MODEL)
+          : resolveEffectiveGoogleFallbackModel(
+              config.model,
+              GOOGLE_ROUTED_FRONTIER_MODEL,
+              config.discoveredModels,
+            )
         : config.model.trim() || preset.defaultModel;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);

@@ -146,7 +146,15 @@ export function makeDefaultCliExecFn(
   env: NodeJS.ProcessEnv = process.env,
   execFileFn: WslHostExecFileFn = execHostCommand,
 ): (file: string, args: string[], timeoutMs?: number, signal?: AbortSignal) => Promise<ExecResult> {
-  const toolEnv = buildHostToolEnv(env, platform);
+  const effectiveEnv =
+    env === process.env || env.PATH !== undefined || env.Path !== undefined
+      ? env
+      : {
+          ...env,
+          ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
+          ...(process.env.Path !== undefined ? { Path: process.env.Path } : {}),
+        };
+  const toolEnv = buildHostToolEnv(effectiveEnv, platform);
   return async (file, args, timeoutMs = 5_000, signal?: AbortSignal): Promise<ExecResult> => {
     const isWsl = platform === 'win32' && isWslBinaryPath(file);
     const resolvedFile =

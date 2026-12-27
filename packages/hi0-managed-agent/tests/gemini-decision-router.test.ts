@@ -10,8 +10,10 @@ import {
   GOOGLE_ROUTED_DEEP_MODEL,
   GOOGLE_ROUTED_FAST_MODEL,
   GOOGLE_ROUTED_FRONTIER_MODEL,
+  isGoogleIntelligentRoutingEnabled,
   ManagedFxDriver,
   probeProviderConnection,
+  resolveEffectiveGoogleFallbackModel,
   type ManagedResolvedProviderConfig,
   type ManagedDriverEvent,
 } from '../src/index.js';
@@ -996,5 +998,85 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
     } finally {
       await driver.close();
     }
+  });
+
+  it('gates isGoogleIntelligentRoutingEnabled and resolveEffectiveGoogleFallbackModel by discoveredModels', () => {
+    const publicModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'text-embedding-004'];
+    const modernModels = ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-pro'];
+
+    // Public key with non-empty discoveredModels disables intelligent routing even for official_google + auto
+    assert.equal(
+      isGoogleIntelligentRoutingEnabled(
+        {
+          providerId: 'gemini',
+          model: 'auto',
+          routingMode: 'official_google',
+          discoveredModels: publicModels,
+        },
+        true,
+      ),
+      false,
+    );
+
+    // Modern Google stack key keeps intelligent routing enabled
+    assert.equal(
+      isGoogleIntelligentRoutingEnabled(
+        {
+          providerId: 'gemini',
+          model: 'auto',
+          routingMode: 'official_google',
+          discoveredModels: modernModels,
+        },
+        true,
+      ),
+      true,
+    );
+
+    // Empty or missing discoveredModels preserves existing behavior (transient network failure safety)
+    assert.equal(
+      isGoogleIntelligentRoutingEnabled(
+        {
+          providerId: 'gemini',
+          model: 'auto',
+          routingMode: 'official_google',
+          discoveredModels: [],
+        },
+        true,
+      ),
+      true,
+    );
+    assert.equal(
+      isGoogleIntelligentRoutingEnabled(
+        {
+          providerId: 'gemini',
+          model: 'auto',
+        },
+        true,
+      ),
+      true,
+    );
+
+    // resolveEffectiveGoogleFallbackModel resolves auto to best discovered public chat model
+    assert.equal(
+      resolveEffectiveGoogleFallbackModel('auto', GOOGLE_ROUTED_FAST_MODEL, publicModels),
+      'gemini-2.5-pro',
+    );
+    assert.equal(
+      resolveEffectiveGoogleFallbackModel(
+        'auto',
+        GOOGLE_ROUTED_FAST_MODEL,
+        ['gemini-2.5-flash', 'gemini-3.1-pro-preview', 'gemini-2.5-pro'],
+      ),
+      'gemini-3.1-pro-preview',
+    );
+    // Modern key or empty discovery retains the requested fallback
+    assert.equal(
+      resolveEffectiveGoogleFallbackModel('auto', GOOGLE_ROUTED_FAST_MODEL, modernModels),
+      GOOGLE_ROUTED_FAST_MODEL,
+    );
+    assert.equal(
+      resolveEffectiveGoogleFallbackModel('auto', GOOGLE_ROUTED_FAST_MODEL, []),
+      GOOGLE_ROUTED_FAST_MODEL,
+    );
   });
 });

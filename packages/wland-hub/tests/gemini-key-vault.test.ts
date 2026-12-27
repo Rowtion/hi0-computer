@@ -1280,3 +1280,113 @@ if (action === 'get') {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('POST /api/gemini/key persists best discovered public model and never defaults to gemini-4-carbon', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-key-model-select-'));
+  const dataDir = join(root, 'data');
+  const publicKey = 'AIzaSyPublicGeminiVoiceKey1111111111';
+  const rotatedPublicKey = 'AIzaSyPublicGeminiVoiceKey2222222222';
+  const unvalidatedKey = 'AIzaSyUnvalidatedGeminiKey3333333333';
+
+  const validation = await validateGeminiApiKey(publicKey, {
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(validation.ok, true);
+  if (validation.ok) {
+    assert.equal(validation.modelsCount, 3);
+    assert.deepEqual(validation.discoveredModels, ['gemini-2.5-pro', 'gemini-2.5-flash'].sort());
+  }
+
+  const hub = await createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    baseDataDir: dataDir,
+    hostBrowser: null,
+    geminiFetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+
+  const authHeaders = {
+    Authorization: `Bearer ${hub.sessionToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Save public voice key (setActive=false, validate=true) -> selects gemini-2.5-pro, not gemini-4-carbon
+    const saveRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: publicKey, validate: true, setActive: false }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    const providersAfterSave = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(providersAfterSave.config.configuredProviders?.gemini?.model, 'gemini-2.5-pro');
+
+    // 2. User pins gemini-2.5-flash, then rotates key -> preserves compatible saved gemini-2.5-flash
+    await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'gemini', model: 'gemini-2.5-flash', setActive: false }),
+    });
+    const rotateRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: rotatedPublicKey, validate: true, setActive: false }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const providersAfterRotate = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(
+      providersAfterRotate.config.configuredProviders?.gemini?.model,
+      'gemini-2.5-flash',
+    );
+
+    // 3. Delete and save with validate=false -> falls back to gemini-2.5-pro (never gemini-4-carbon)
+    await fetch(`${hub.url}/api/gemini/key`, { method: 'DELETE', headers: authHeaders });
+    await fetch(`${hub.url}/api/managed/providers/gemini`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    const skipValRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: unvalidatedKey, validate: false, setActive: false }),
+    });
+    assert.equal(skipValRes.status, 200);
+    const providersAfterSkip = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(providersAfterSkip.config.configuredProviders?.gemini?.model, 'gemini-2.5-pro');
+  } finally {
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
