@@ -44,7 +44,6 @@ import { OverlayDragStrip } from './components/OverlayDragStrip';
 import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
-import { Hi0ShellRail } from './managed-agent/Hi0ShellRail';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import {
   useManagedSessionStreaming,
@@ -185,6 +184,11 @@ const ActivitySidebar = lazyWithReload(loadActivitySidebarModule);
 const ArtifactsLibraryWindow = lazyWithReload(() =>
   import('./artifacts/ArtifactsLibraryWindow').then((m) => ({
     default: m.ArtifactsLibraryWindow,
+  })),
+);
+const Hi0ShellRail = lazyWithReload(() =>
+  import('./managed-agent/Hi0ShellRail').then((m) => ({
+    default: m.Hi0ShellRail,
   })),
 );
 let rightCompanionDrawerLoadPromise: Promise<{
@@ -4717,25 +4721,45 @@ export function App() {
             </Suspense>
 
             {!embedMode && voiceBootstrapPhase === 'inactive' ? (
-              <Hi0ShellRail
-                visible={!setupModalOpen && !onboardingChecking}
-                receded={
-                  browserCanvasSummary.overviewActive ||
-                  activityFullscreenOpen ||
-                  launcherOpen ||
-                  Boolean(fullscreenWindow)
-                }
-                shellStyle={desktopCustom.shellStyle}
-                activeDesktopId={activeDesktopId}
-                taskDesktops={openTaskDesktops}
-                externalDesktops={mergedExternalDesktops}
-                artifactSessionIds={artifactSessionIds}
-                artifactsLibraryOpen={artifactsLibraryOpen}
-                onSelectDesktop={handleSelectDesktop}
-                onCloseTaskDesktop={handleCloseTaskDesktop}
-                onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
-                onOpenControlCenter={() => setSettingsOpen(true)}
-              />
+              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+                <Hi0ShellRail
+                  visible={!setupModalOpen && !onboardingChecking}
+                  receded={
+                    browserCanvasSummary.overviewActive ||
+                    activityFullscreenOpen ||
+                    launcherOpen ||
+                    Boolean(fullscreenWindow)
+                  }
+                  shellStyle={desktopCustom.shellStyle}
+                  activeDesktopId={activeDesktopId}
+                  taskDesktops={openTaskDesktops}
+                  externalDesktops={mergedExternalDesktops}
+                  artifactSessionIds={artifactSessionIds}
+                  artifactsLibraryOpen={artifactsLibraryOpen}
+                  filesOpen={activityFullscreenOpen}
+                  launchpadOpen={launcherOpen}
+                  settingsOpen={settingsOpen}
+                  vmReady={waylandReady}
+                  onSelectDesktop={handleSelectDesktop}
+                  onCloseTaskDesktop={handleCloseTaskDesktop}
+                  onStartNewDesktop={() => {
+                    handleSelectDesktop('home');
+                    requestOrbStage('capsule');
+                  }}
+                  onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
+                  onOpenFiles={() => {
+                    markOutputsSeen();
+                    openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
+                  }}
+                  onToggleLaunchpad={() => {
+                    setActivityDrawerOpen(false);
+                    setLauncherOpen((v) => !v);
+                  }}
+                  onOpenSystem={() => openSettingsAt('general')}
+                  onOpenNetwork={() => openSettingsAt('network')}
+                  onOpenControlCenter={() => setSettingsOpen((v) => !v)}
+                />
+              </Suspense>
             ) : null}
 
             {activitySidebarOpen ? (

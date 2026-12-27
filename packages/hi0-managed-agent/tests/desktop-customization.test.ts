@@ -114,7 +114,7 @@ test('DesktopCustomizationStore persists Shibumi shellStyle, sanitizes scopedCss
     assert.equal(store.getState().shellStyle.form, 'light');
     assert.equal(store.getState().shellStyle.edge, 'left');
     assert.equal(store.getState().shellStyle.layout, 'split');
-    assert.equal(store.getState().shellStyle.markers, 'numeral');
+    assert.equal(store.getState().shellStyle.markers, 'stroke');
 
     const tools = createDesktopCustomizationTools(store);
     const deskTool = tools.find((t) => t.name === 'desktop_customize')!;
@@ -147,7 +147,7 @@ test('DesktopCustomizationStore persists Shibumi shellStyle, sanitizes scopedCss
     await deskTool.execute({ action: 'reset_shell_style' }, DUMMY_CTX);
     assert.equal(store.getState().shellStyle.form, 'light');
     assert.equal(store.getState().shellStyle.edge, 'left');
-    assert.equal(store.getState().shellStyle.markers, 'numeral');
+    assert.equal(store.getState().shellStyle.markers, 'stroke');
 
     // Bilingual natural phrasing in hi0_system_settings / Live Voice configure_system
     const zhPatch = normalizeHi0SystemControlPatch({

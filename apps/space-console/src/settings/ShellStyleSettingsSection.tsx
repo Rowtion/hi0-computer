@@ -41,19 +41,38 @@ function ShibumiSchematicPreview({
   const rightWinW = winW - leftWinW - 6;
 
   // Vertical bead positions adapt live to split / floating / merged
-  const segments: ReadonlyArray<[number, number]> =
+  const paperSegments: ReadonlyArray<[number, number]> =
     layout === 'merged'
       ? [[10, 84]]
       : layout === 'floating'
         ? [
-            [20, 30],
-            [56, 13],
-            [74, 13],
+            [16, 28],
+            [48, 17],
+            [70, 17],
           ]
         : [
-            [10, 30],
-            [46, 14],
-            [80, 14],
+            [10, 28],
+            [42, 17],
+            [74, 18],
+          ];
+
+  const lightSegments: ReadonlyArray<[number, number]> =
+    layout === 'merged'
+      ? [[10, 84]]
+      : layout === 'floating'
+        ? [
+            [14, 9],
+            [26, 24],
+            [53, 15],
+            [72, 12],
+            [86, 8],
+          ]
+        : [
+            [9, 9],
+            [21, 24],
+            [48, 15],
+            [72, 12],
+            [86, 8],
           ];
 
   return (
@@ -98,10 +117,10 @@ function ShibumiSchematicPreview({
             x1={railCx}
             y1="4"
             x2={railCx}
-            y2="96"
+            y2="92"
             className="hi0-shellset__svg-cord"
           />
-          {segments.map(([sy, sh], idx) => (
+          {paperSegments.map(([sy, sh], idx) => (
             <g key={idx}>
               <rect
                 x={railCx - 5.5}
@@ -115,47 +134,56 @@ function ShibumiSchematicPreview({
               <circle cx={railCx} cy={sy + 2.6} r="1.1" className="hi0-shellset__svg-eyelet" />
               {idx === 0 ? (
                 <>
-                  {/* Active hanko ink stamp */}
+                  {/* Brand seal + active hanko ink stamp */}
                   <rect
                     x={railCx - 3.4}
-                    y={sy + 6.5}
+                    y={sy + 6}
                     width="6.8"
-                    height="6.2"
+                    height="5.6"
                     rx="1"
                     className="hi0-shellset__svg-paper-stamp"
                   />
                   {/* Inactive kanji/numeral ink strokes */}
                   <line
                     x1={railCx - 2.6}
-                    y1={sy + 17}
+                    y1={sy + 15.5}
                     x2={railCx + 2.6}
-                    y2={sy + 17}
+                    y2={sy + 15.5}
                     className="hi0-shellset__svg-paper-mark"
                   />
                   <line
                     x1={railCx - 2.6}
-                    y1={sy + 22.5}
+                    y1={sy + 20.5}
                     x2={railCx + 2.6}
-                    y2={sy + 22.5}
+                    y2={sy + 20.5}
                     className="hi0-shellset__svg-paper-mark"
                   />
                 </>
               ) : (
-                <line
-                  x1={railCx - 2.5}
-                  y1={sy + sh * 0.62}
-                  x2={railCx + 2.5}
-                  y2={sy + sh * 0.62}
-                  className="hi0-shellset__svg-paper-mark"
-                />
+                <>
+                  <line
+                    x1={railCx - 2.5}
+                    y1={sy + sh * 0.48}
+                    x2={railCx + 2.5}
+                    y2={sy + sh * 0.48}
+                    className="hi0-shellset__svg-paper-mark"
+                  />
+                  <line
+                    x1={railCx - 2.5}
+                    y1={sy + sh * 0.74}
+                    x2={railCx + 2.5}
+                    y2={sy + sh * 0.74}
+                    className="hi0-shellset__svg-paper-mark"
+                  />
+                </>
               )}
             </g>
           ))}
         </>
       ) : (
         <>
-          {/* V3 · Light: slender dark rounded capsules with luminous vertical stroke */}
-          {segments.map(([sy, sh], idx) => (
+          {/* V3 · Light: top emblem circle + tall workspaces pill + space strip + bottom system beads */}
+          {lightSegments.map(([sy, sh], idx) => (
             <g key={idx}>
               <rect
                 x={railCx - 4.5}
@@ -165,28 +193,35 @@ function ShibumiSchematicPreview({
                 rx="4.5"
                 className="hi0-shellset__svg-light-capsule"
               />
-              {idx === 0 ? (
+              {layout !== 'merged' && idx === 0 ? (
+                <circle
+                  cx={railCx}
+                  cy={sy + sh / 2}
+                  r="2.4"
+                  className="hi0-shellset__svg-light-stroke-active"
+                />
+              ) : (layout === 'merged' && idx === 0) || idx === 1 ? (
                 <>
-                  {/* Glowing active vertical stroke + subtle inactive ticks */}
+                  {/* Glowing active vertical stroke + subtle inactive dots */}
                   <line
                     x1={railCx}
-                    y1={sy + 5.5}
+                    y1={sy + 4.5}
                     x2={railCx}
-                    y2={sy + 13}
+                    y2={sy + 11}
                     className="hi0-shellset__svg-light-stroke-active"
                   />
                   <line
                     x1={railCx}
-                    y1={sy + 17.5}
+                    y1={sy + 15}
                     x2={railCx}
-                    y2={sy + 20}
+                    y2={sy + 16.5}
                     className="hi0-shellset__svg-light-stroke-dim"
                   />
                   <line
                     x1={railCx}
-                    y1={sy + 23.5}
+                    y1={sy + 19.5}
                     x2={railCx}
-                    y2={sy + 25.5}
+                    y2={sy + 21}
                     className="hi0-shellset__svg-light-stroke-dim"
                   />
                 </>
@@ -194,7 +229,7 @@ function ShibumiSchematicPreview({
                 <circle
                   cx={railCx}
                   cy={sy + sh / 2}
-                  r="2.1"
+                  r="1.9"
                   className="hi0-shellset__svg-light-ring"
                 />
               )}

@@ -66,7 +66,7 @@ function makeExternalDesktop(
   };
 }
 
-test('Hi0ShellRail renders strictly 3 beads (desktops + artifacts + control), zero vertical clock, zero IDE toggle, and isolates running vs finished close actions', async () => {
+test('Hi0ShellRail renders Shibumi grouped beads (emblem + desktops + space + system + control), persistent 3 task slots, SVG light rims, zero vertical clock, zero IDE toggle, and isolates running vs finished close actions', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
   const runningTask = makeTaskDesktop({
     id: 'task_run',
@@ -95,6 +95,7 @@ test('Hi0ShellRail renders strictly 3 beads (desktops + artifacts + control), ze
       externalDesktops: [extClaude],
       artifactSessionIds: new Set<string>(['task_done']),
       artifactsLibraryOpen: false,
+      vmReady: true,
       onSelectDesktop: () => undefined,
       onCloseTaskDesktop: () => undefined,
       onToggleArtifactsLibrary: () => undefined,
@@ -102,24 +103,32 @@ test('Hi0ShellRail renders strictly 3 beads (desktops + artifacts + control), ze
     }),
   );
 
-  // Strictly 3 beads: desktops, artifacts, control
+  // Cohesive V3 · Light architectural beads: emblem, desktops, space, system, control
   const beadMatches = html.match(/data-bead="[^"]+"/g) ?? [];
   assert.deepEqual(beadMatches, [
+    'data-bead="emblem"',
     'data-bead="desktops"',
-    'data-bead="artifacts"',
+    'data-bead="space"',
+    'data-bead="system"',
     'data-bead="control"',
   ]);
 
-  // Top bead contains Home (主), Task 1, Task 2, and External Agent Claude Code
+  // Workspaces capsule renders Home (0), Task 1, Task 2, persistent empty Slot 3, and External Agent Claude Code
   assert.match(html, /data-desktop-id="home"/);
   assert.match(html, /data-desktop-id="task_run"/);
   assert.match(html, /data-desktop-id="task_done"/);
+  assert.match(html, /data-desktop-slot="3"[^>]*data-desktop-empty="true"/);
   assert.match(html, /data-desktop-id="ext:claude-code"/);
   assert.match(html, /data-external-client="claude-code"/);
 
-  // Middle bead has ONLY artifacts library; bottom bead has ONLY control center
+  // Space & System OS controls present + SVG island.frag perimeter light rims
   assert.match(html, /data-rail-action="artifacts-library"/);
+  assert.match(html, /data-rail-action="files"/);
+  assert.match(html, /data-rail-action="launchpad"/);
+  assert.match(html, /data-rail-action="system"/);
+  assert.match(html, /data-rail-action="network"/);
   assert.match(html, /data-rail-action="control-center"/);
+  assert.match(html, /hi0-shell-rail__rim-svg/);
 
   // No vertical clock, no IDE right-sidebar toggle, no hover tooltip bubbles
   assert.doesNotMatch(html, /role="tooltip"/);

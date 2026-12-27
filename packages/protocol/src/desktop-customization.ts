@@ -253,8 +253,8 @@ export const DEFAULT_SHELL_STYLE: Hi0ShellStyleSpec = {
   form: 'light',
   edge: 'left',
   layout: 'split',
-  markers: 'numeral',
-  railWidthPx: 44,
+  markers: 'stroke',
+  railWidthPx: 34,
 };
 
 /**

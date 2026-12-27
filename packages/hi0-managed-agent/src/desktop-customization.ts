@@ -146,7 +146,7 @@ export function normalizeShellStyle(
       : previous.markers;
   const railWidthPx =
     typeof patch.railWidthPx === 'number' && Number.isFinite(patch.railWidthPx)
-      ? Math.round(Math.max(36, Math.min(64, patch.railWidthPx)))
+      ? Math.round(Math.max(30, Math.min(64, patch.railWidthPx)))
       : previous.railWidthPx;
 
   let nextTokens: Hi0ShellStyleTokens | undefined = previous.tokens
