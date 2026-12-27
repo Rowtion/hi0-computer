@@ -1108,9 +1108,6 @@ export function ManagedSessionDetailView({
       <div className="hi0-msess__stream">
         {compactCompanion && messages.length === 0 && !streaming && !session.pendingQuestion ? (
           <div className="hi0-msess__companion-empty">
-            <span className="hi0-msess__companion-empty-mark" aria-hidden="true">
-              0
-            </span>
             <p className="hi0-msess__companion-empty-title">
               {t('companionDrawer.emptyTitle' as never)}
             </p>
@@ -1388,7 +1385,9 @@ export function ManagedSessionDetailView({
               disabled={sending}
               placeholder={
                 configured
-                  ? t('activity.managed.resumePlaceholder')
+                  ? compactCompanion
+                    ? t('companionDrawer.placeholder' as never)
+                    : t('activity.managed.resumePlaceholder')
                   : t('managed.composerUnconfiguredPlaceholder')
               }
               onChange={(ev) => setDraft(ev.target.value)}
