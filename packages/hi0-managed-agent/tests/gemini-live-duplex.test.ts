@@ -4169,6 +4169,137 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
+  it('buffers pre-bind WebRTC prompts after prepareWebRtcInteraction, preserves them across renegotiation re-binds, and does not overwrite a queued prompt', async (t) => {
+    const mockFetch = (async () =>
+      new Response(JSON.stringify({ id: 'int_prebind_1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakePreBindKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      fetchImpl: mockFetch,
+    });
+    cleanups.push(() => transport.detach());
+
+    // Before prepareWebRtcInteraction, transport is idle/websocket and rejects announce prompts
+    assert.equal(transport.queueWebRtcAnnouncePrompt('Too early'), false);
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_prebind_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_prebind_1', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.transportKind, 'websocket');
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      // Part 1: pre-bind queueWebRtcAnnouncePrompt returns true and does not start fallback timer before bind
+      assert.equal(transport.queueWebRtcAnnouncePrompt('What is on my screen?'), true);
+      t.mock.timers.tick(5_000);
+
+      // First DataChannel bind preserves queued prompt and arms 2,800ms timer
+      const sentFirstBind: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentFirstBind.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+      assert.equal(sentFirstBind.length, 0);
+
+      // Explicit announcePrompt arriving on webrtc.connected must NOT overwrite the queued pre-roll prompt
+      assert.equal(transport.queueWebRtcAnnouncePrompt('[System: explicit announce]'), false);
+
+      // Renegotiation re-bind preserves the queued prompt and re-arms the 2,800ms timer
+      const sentSecondBind: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentSecondBind.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+      t.mock.timers.tick(2_799);
+      assert.equal(sentFirstBind.length, 0);
+      assert.equal(sentSecondBind.length, 0);
+
+      // interaction.connected flushes the preserved pre-roll prompt once over the new DataChannel
+      transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+      assert.equal(sentFirstBind.length, 0);
+      assert.equal(sentSecondBind.length, 1);
+      assert.equal(sentSecondBind[0]?.event_type, 'input');
+      const content = sentSecondBind[0]?.content as Array<{ type?: string; text?: string }> | undefined;
+      assert.equal(content?.[0]?.text, 'What is on my screen?');
+
+      // Part 2: renegotiation re-bind flushes once when 2,800ms fallback timer expires without interaction.connected
+      transport.resetWebRtcBridgeOnly();
+      assert.equal(transport.queueWebRtcAnnouncePrompt('After reset'), false);
+
+      await transport.prepareWebRtcInteraction(
+        { sessionId: 'msess_prebind_1', voiceName: 'Aoede' },
+        () => ({ sessionId: 'msess_prebind_1', isRunning: false, recentMessages: [] }),
+      );
+      assert.equal(transport.queueWebRtcAnnouncePrompt('Fallback timer prompt'), true);
+
+      const sentFallbackFirst: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentFallbackFirst.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+      t.mock.timers.tick(2_000);
+      assert.equal(sentFallbackFirst.length, 0);
+
+      const sentFallbackSecond: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentFallbackSecond.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+      t.mock.timers.tick(2_799);
+      assert.equal(sentFallbackSecond.length, 0);
+      t.mock.timers.tick(1);
+      assert.equal(sentFallbackFirst.length, 0);
+      assert.equal(sentFallbackSecond.length, 1);
+      const fallbackContent = sentFallbackSecond[0]?.content as
+        | Array<{ type?: string; text?: string }>
+        | undefined;
+      assert.equal(fallbackContent?.[0]?.text, 'Fallback timer prompt');
+
+      // Part 3: resetWebRtcBridgeOnly clears a queued prompt so it never leaks to a later bind
+      transport.resetWebRtcBridgeOnly();
+      await transport.prepareWebRtcInteraction(
+        { sessionId: 'msess_prebind_1', voiceName: 'Aoede' },
+        () => ({ sessionId: 'msess_prebind_1', isRunning: false, recentMessages: [] }),
+      );
+      assert.equal(transport.queueWebRtcAnnouncePrompt('Stale prompt'), true);
+      transport.resetWebRtcBridgeOnly();
+      const sentAfterReset: Array<Record<string, unknown>> = [];
+      transport.attachWebRtcDataChannelBridge(
+        (payload) => {
+          sentAfterReset.push(payload);
+          return true;
+        },
+        { emitReady: false },
+      );
+      transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
+      assert.equal(sentAfterReset.length, 0);
+    } finally {
+      t.mock.timers.reset();
+    }
+
+    await transport.detach();
+  });
+
   it('bounds hung getStageExtras in loadConnectMetadata so voice handshake completes well within 3,800ms window', async () => {
     const receivedFrames: Array<Record<string, unknown>> = [];
     const server = await startMockWsServer((peer, hooks) => {

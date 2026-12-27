@@ -6474,6 +6474,322 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     wsC.close();
   });
 
+  it('delivers pre-bind webrtc.preroll_commit once over DataChannel and preserves fallback delivery when transport rejects pre-roll', async () => {
+    const baseDir = makeTempDir('webrtc-prebind-preroll');
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const upstreamWsMessages: Array<Record<string, unknown>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamWsMessages.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: 'int_ws_fallback_prebind',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          upstreamWss.close(() => upstreamHttp.close(() => resolve()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreBindPrerollKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const appendedMessages: Array<{ sessionId: string; role: string; text: string }> = [];
+    const originalAppendLiveMessage = hub.managedAgentHost.appendLiveMessage?.bind(
+      hub.managedAgentHost,
+    );
+    hub.managedAgentHost.appendLiveMessage = (sessionId, msg) => {
+      appendedMessages.push({ sessionId, role: msg.role, text: msg.text });
+      return originalAppendLiveMessage?.(sessionId, msg) as ReturnType<
+        NonNullable<typeof originalAppendLiveMessage>
+      >;
+    };
+
+    // Scenario A: webrtc.preroll_commit arrives BEFORE webrtc.connected.
+    // The transport buffers the prompt, preserves it over an explicit announcePrompt on webrtc.connected,
+    // flushes it once over webrtc.dc_send after interaction.connected, and persists one user turn.
+    const testHttpA = createServer();
+    await new Promise<void>((resolve) => testHttpA.listen(0, '127.0.0.1', resolve));
+    const portA = (testHttpA.address() as AddressInfo).port;
+    const ctrlA = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => portA,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          return new Response(JSON.stringify({ id: 'int_prebind_preroll_a' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes(':webrtc')) {
+          return new Response(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\ns=google-answer-a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.includes('generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Open my calendar please' }] } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    testHttpA.on('upgrade', (req, socket, head) => {
+      ctrlA.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${portA}`));
+    });
+    closers.push(async () => {
+      await ctrlA.close();
+      await new Promise<void>((resolve) => testHttpA.close(() => resolve()));
+    });
+
+    const msgsA: Array<Record<string, unknown>> = [];
+    const wsA = new WebSocket(
+      `ws://127.0.0.1:${portA}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${portA}` } },
+    );
+    closers.push(async () => {
+      if (wsA.readyState === WebSocket.OPEN) wsA.close();
+    });
+    wsA.on('message', (d) => msgsA.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    await new Promise<void>((resolve) => wsA.once('open', resolve));
+
+    // Commit pre-roll BEFORE webrtc.connected
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.preroll_commit',
+        mode: 'transcribe_now',
+        audioBase64: Buffer.alloc(64, 3).toString('base64'),
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        msgsA.some(
+          (m) => m.type === 'transcript.input' && m.final === true && m.text === 'Open my calendar please',
+        ),
+      2_000,
+      'pre-bind transcript.input emitted after transport accepted prompt',
+    );
+
+    // Complete signaling and bind DataChannel (with an explicit announcePrompt that must NOT overwrite pre-roll)
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=browser-offer-a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(() => msgsA.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer A');
+
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_prebind_preroll_a',
+        announcePrompt: '[System: explicit announce should not overwrite pre-roll]',
+      }),
+    );
+    await waitForCondition(() => msgsA.some((m) => m.type === 'live.ready'), 2_000, 'live.ready A');
+
+    const isPreRollDcSend = (m: Record<string, unknown>, expected: string): boolean => {
+      if (m.type !== 'webrtc.dc_send') return false;
+      const payload = m.payload as Record<string, unknown> | undefined;
+      if (payload?.event_type !== 'input' || !Array.isArray(payload.content)) return false;
+      return (payload.content[0] as { text?: string } | undefined)?.text === expected;
+    };
+
+    assert.equal(
+      msgsA.filter((m) => isPreRollDcSend(m, 'Open my calendar please')).length,
+      0,
+      'pre-roll prompt must wait for interaction.connected after DataChannel bind',
+    );
+
+    wsA.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: { event_type: 'interaction.connected' },
+      }),
+    );
+    await waitForCondition(
+      () => msgsA.some((m) => isPreRollDcSend(m, 'Open my calendar please')),
+      2_000,
+      'pre-roll prompt flushed over webrtc.dc_send on interaction.connected',
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(
+      msgsA.filter((m) => isPreRollDcSend(m, 'Open my calendar please')).length,
+      1,
+      'pre-roll transcript must be sent exactly once over webrtc.dc_send',
+    );
+    assert.equal(
+      msgsA.filter((m) => m.type === 'transcript.input' && m.text === 'Open my calendar please').length,
+      1,
+      'transcript.input must be emitted once',
+    );
+    assert.equal(
+      appendedMessages.filter((m) => m.role === 'user' && m.text === 'Open my calendar please').length,
+      1,
+      'user turn must be persisted exactly once',
+    );
+    wsA.close();
+
+    // Scenario B: prepareWebRtcInteraction fails before webrtc.preroll_commit, so
+    // queueWebRtcAnnouncePrompt returns false. Hub must keep preRollDelivered=false, avoid
+    // emitting transcript.input or persisting the user turn, and deliver once over WebSocket on webrtc.fallback.
+    let prepFailedOnce = false;
+    const testHttpB = createServer();
+    await new Promise<void>((resolve) => testHttpB.listen(0, '127.0.0.1', resolve));
+    const portB = (testHttpB.address() as AddressInfo).port;
+    const ctrlB = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => portB,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url) => {
+        const u = String(url);
+        if (u.endsWith('/interactions')) {
+          prepFailedOnce = true;
+          return new Response(JSON.stringify({ error: { message: 'upstream unavailable' } }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes('generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Recover via websocket' }] } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch,
+    });
+    testHttpB.on('upgrade', (req, socket, head) => {
+      ctrlB.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${portB}`));
+    });
+    closers.push(async () => {
+      await ctrlB.close();
+      await new Promise<void>((resolve) => testHttpB.close(() => resolve()));
+    });
+
+    const msgsB: Array<Record<string, unknown>> = [];
+    const wsB = new WebSocket(
+      `ws://127.0.0.1:${portB}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${portB}` } },
+    );
+    closers.push(async () => {
+      if (wsB.readyState === WebSocket.OPEN) wsB.close();
+    });
+    wsB.on('message', (d) => msgsB.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
+    await new Promise<void>((resolve) => wsB.once('open', resolve));
+
+    await waitForCondition(() => prepFailedOnce, 2_000, 'initial WebRTC prep failed');
+    await new Promise((r) => setTimeout(r, 30));
+
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.preroll_commit',
+        mode: 'transcribe_now',
+        audioBase64: Buffer.alloc(64, 4).toString('base64'),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Rejected by transport -> must NOT emit transcript.input or persist user turn yet
+    assert.equal(
+      msgsB.filter((m) => m.type === 'transcript.input' && m.text === 'Recover via websocket').length,
+      0,
+      'rejected pre-roll must not emit transcript.input',
+    );
+    assert.equal(
+      appendedMessages.filter((m) => m.role === 'user' && m.text === 'Recover via websocket').length,
+      0,
+      'rejected pre-roll must not persist user turn',
+    );
+
+    // Fallback to WebSocket -> attachWebSocketUpstream delivers the preserved pre-roll transcript once
+    wsB.send(
+      JSON.stringify({
+        type: 'webrtc.fallback',
+        handshakeEpoch: 1,
+        reason: 'prep_failed',
+      }),
+    );
+    await waitForCondition(
+      () => msgsB.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'live.ready in websocket mode for Scenario B',
+    );
+    await waitForCondition(
+      () =>
+        upstreamWsMessages.some(
+          (m) =>
+            m.event_type === 'input' &&
+            Array.isArray(m.content) &&
+            (m.content[0] as { text?: string } | undefined)?.text === 'Recover via websocket',
+        ),
+      2_500,
+      'fallback delivered rejected pre-roll transcript over WebSocket',
+    );
+    await new Promise((r) => setTimeout(r, 50));
+
+    const wsInputsB = upstreamWsMessages.filter(
+      (m) =>
+        m.event_type === 'input' &&
+        Array.isArray(m.content) &&
+        (m.content[0] as { text?: string } | undefined)?.text === 'Recover via websocket',
+    );
+    assert.equal(wsInputsB.length, 1, 'fallback transcript must be delivered exactly once over WebSocket');
+    assert.equal(
+      msgsB.filter((m) => m.type === 'transcript.input' && m.text === 'Recover via websocket').length,
+      1,
+      'transcript.input must be emitted once after WebSocket delivery',
+    );
+    assert.equal(
+      appendedMessages.filter((m) => m.role === 'user' && m.text === 'Recover via websocket').length,
+      1,
+      'user turn must be persisted once after WebSocket delivery',
+    );
+    wsB.close();
+  });
+
   it('bootstrap=1 suppresses ghost Task History sessions during icebreaker/naming and persists identity only to USER_PROFILE until a real mission starts', async () => {
     const baseDir = makeTempDir('hub-bootstrap-noghost');
     const workspaceDir = makeTempDir('ws-bootstrap-noghost');

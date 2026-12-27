@@ -3459,6 +3459,13 @@ export function createManagedLiveWebSocketController(
         return false;
       }
       if (webrtcActiveMode) {
+        const injected = transport.queueWebRtcAnnouncePrompt(trimmed);
+        console.log(
+          `[hi0-live] preroll_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+        );
+        if (!injected) {
+          return false;
+        }
         preRollDelivered = true;
         pendingFallbackPreRollPromise = null;
         latestUserSpeechTranscript = trimmed;
@@ -3481,11 +3488,7 @@ export function createManagedLiveWebSocketController(
           final: true,
           timestamp: Date.now(),
         });
-        const injected = transport.queueWebRtcAnnouncePrompt(trimmed);
-        console.log(
-          `[hi0-live] preroll_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
-        );
-        return injected;
+        return true;
       }
       if (!transport.connected || transport.transportKind !== 'websocket') {
         return false;

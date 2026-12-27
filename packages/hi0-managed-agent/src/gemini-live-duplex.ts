@@ -1135,6 +1135,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
   private lastVideoInputAt = 0;
   private lastBargeInEmitAt = 0;
   private webrtcInteractionConnected = false;
+  private webrtcSessionPreparing = false;
   private webrtcHandshakeEpoch = 0;
   private pendingWebRtcAnnouncePrompt: string | null = null;
   private pendingAnnounceFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1343,130 +1344,138 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       this.lifecycleState = 'connecting';
       this.closedEventEmitted = false;
     }
-    const {
-      signal: attemptSignal,
-      handshakeEpoch: _attemptEpoch,
-      isEpochCurrent: _attemptEpochCheck,
-      ...baseAttachOptions
-    } = options;
-    this.attachedOptions = baseAttachOptions;
-    this.snapshotGetter = getSnapshot;
-    this.currentOutputSampleRateHz =
-      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
-
-    const creds = await this.options.resolveCredentials(options.sessionId);
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
-    const apiKey = creds.apiKey?.trim() ?? '';
-    if (!apiKey) {
-      throw new Error('Google Gemini API key is not configured on the host.');
-    }
-    this.activeCreds = { ...creds, apiKey };
-
-    const [initialSnapshot, initialExtras] = await Promise.all([
-      Promise.resolve()
-        .then(() => getSnapshot())
-        .catch(() => null),
-      Promise.resolve()
-        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
-        .catch(() => null),
-    ]);
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
-
-    const model = this.resolveWebRtcModel(this.options.model ?? creds.model ?? '');
-    const voiceName = options.voiceName?.trim() || '';
-    const liveThinkingLevel = /duplex/i.test(model) ? 'low' : 'minimal';
-    const audioConfig = this.buildInteractionsAudioConfig(model);
-    const sysInstruction = this.composeSystemInstruction(initialSnapshot, initialExtras);
-    const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
-    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
-
-    const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
-    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, attemptSignal);
-    this.activeWebRtcAbortController = linkedAbort.controller;
-    let res: Response;
+    this.webrtcSessionPreparing = true;
     try {
-      res = await fetchFn(`${restBase}/interactions`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          model,
-          store: false,
-          system_instruction: sysInstruction,
-          generation_config: {
-            thinking_level: liveThinkingLevel,
-            ...(audioConfig ? { audio_config: audioConfig } : {}),
-            ...(voiceName ? { speech_config: [{ voice: voiceName }] } : {}),
-          },
-          tools: this.getEffectiveLiveStageTools().map((tool) => ({
-            type: 'function',
-            name: tool.name,
-            description: tool.description,
-            parameters: tool.parameters,
-          })),
-        }),
-        signal: linkedAbort.signal,
-      });
-    } catch (err) {
+      const {
+        signal: attemptSignal,
+        handshakeEpoch: _attemptEpoch,
+        isEpochCurrent: _attemptEpochCheck,
+        ...baseAttachOptions
+      } = options;
+      this.attachedOptions = baseAttachOptions;
+      this.snapshotGetter = getSnapshot;
+      this.currentOutputSampleRateHz =
+        options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+
+      const creds = await this.options.resolveCredentials(options.sessionId);
       if (isStaleOrAborted()) {
         throw new Error('Live WebRTC interaction setup aborted.');
       }
-      throw new Error(
-        scrubSecretText(
-          `Failed to create Live WebRTC interaction: ${err instanceof Error ? err.message : String(err)}`,
-          apiKey,
-        ),
-      );
-    } finally {
-      linkedAbort.cleanup();
-      if (this.activeWebRtcAbortController === linkedAbort.controller) {
-        this.activeWebRtcAbortController = null;
+      const apiKey = creds.apiKey?.trim() ?? '';
+      if (!apiKey) {
+        throw new Error('Google Gemini API key is not configured on the host.');
       }
-    }
+      this.activeCreds = { ...creds, apiKey };
 
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
+      const [initialSnapshot, initialExtras] = await Promise.all([
+        Promise.resolve()
+          .then(() => getSnapshot())
+          .catch(() => null),
+        Promise.resolve()
+          .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
+          .catch(() => null),
+      ]);
+      if (isStaleOrAborted()) {
+        throw new Error('Live WebRTC interaction setup aborted.');
+      }
 
-    let payload: Record<string, unknown> = {};
-    try {
-      payload = (await res.json()) as Record<string, unknown>;
-    } catch {
-      // Non-JSON error body handled below
-    }
+      const model = this.resolveWebRtcModel(this.options.model ?? creds.model ?? '');
+      const voiceName = options.voiceName?.trim() || '';
+      const liveThinkingLevel = /duplex/i.test(model) ? 'low' : 'minimal';
+      const audioConfig = this.buildInteractionsAudioConfig(model);
+      const sysInstruction = this.composeSystemInstruction(initialSnapshot, initialExtras);
+      const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
+      const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
 
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
-    }
+      const timeoutMs = Math.max(2_500, this.options.handshakeTimeoutMs ?? 10_000);
+      const linkedAbort = createLinkedTimeoutAbort(timeoutMs, attemptSignal);
+      this.activeWebRtcAbortController = linkedAbort.controller;
+      let res: Response;
+      try {
+        res = await fetchFn(`${restBase}/interactions`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            model,
+            store: false,
+            system_instruction: sysInstruction,
+            generation_config: {
+              thinking_level: liveThinkingLevel,
+              ...(audioConfig ? { audio_config: audioConfig } : {}),
+              ...(voiceName ? { speech_config: [{ voice: voiceName }] } : {}),
+            },
+            tools: this.getEffectiveLiveStageTools().map((tool) => ({
+              type: 'function',
+              name: tool.name,
+              description: tool.description,
+              parameters: tool.parameters,
+            })),
+          }),
+          signal: linkedAbort.signal,
+        });
+      } catch (err) {
+        if (isStaleOrAborted()) {
+          throw new Error('Live WebRTC interaction setup aborted.');
+        }
+        throw new Error(
+          scrubSecretText(
+            `Failed to create Live WebRTC interaction: ${err instanceof Error ? err.message : String(err)}`,
+            apiKey,
+          ),
+        );
+      } finally {
+        linkedAbort.cleanup();
+        if (this.activeWebRtcAbortController === linkedAbort.controller) {
+          this.activeWebRtcAbortController = null;
+        }
+      }
 
-    if (!res.ok || typeof payload.id !== 'string' || !payload.id.trim()) {
-      const errObj = payload.error as { message?: unknown } | undefined;
-      const errMsg =
-        typeof errObj?.message === 'string' && errObj.message.trim()
-          ? errObj.message.trim()
-          : `HTTP ${res.status}`;
-      throw new Error(
-        scrubSecretText(`Live WebRTC interaction creation failed (${errMsg})`, apiKey),
-      );
-    }
+      if (isStaleOrAborted()) {
+        throw new Error('Live WebRTC interaction setup aborted.');
+      }
 
-    if (isStaleOrAborted()) {
-      throw new Error('Live WebRTC interaction setup aborted.');
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        // Non-JSON error body handled below
+      }
+
+      if (isStaleOrAborted()) {
+        throw new Error('Live WebRTC interaction setup aborted.');
+      }
+
+      if (!res.ok || typeof payload.id !== 'string' || !payload.id.trim()) {
+        const errObj = payload.error as { message?: unknown } | undefined;
+        const errMsg =
+          typeof errObj?.message === 'string' && errObj.message.trim()
+            ? errObj.message.trim()
+            : `HTTP ${res.status}`;
+        throw new Error(
+          scrubSecretText(`Live WebRTC interaction creation failed (${errMsg})`, apiKey),
+        );
+      }
+
+      if (isStaleOrAborted()) {
+        throw new Error('Live WebRTC interaction setup aborted.');
+      }
+      this.interactionId = payload.id.trim();
+      this.activeModel = model;
+      this.activeMode = 'interactions_live';
+      return {
+        interactionId: this.interactionId,
+        model,
+        voice: voiceName,
+      };
+    } catch (err) {
+      if (!isStaleOrAborted() && this.activeTransportKind !== 'webrtc') {
+        this.webrtcSessionPreparing = false;
+      }
+      throw err;
     }
-    this.interactionId = payload.id.trim();
-    this.activeModel = model;
-    this.activeMode = 'interactions_live';
-    return {
-      interactionId: this.interactionId,
-      model,
-      voice: voiceName,
-    };
   }
 
   /**
@@ -1581,12 +1590,15 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.transcripts.clear();
     this.lastBargeInEmitAt = 0;
     this.webrtcInteractionConnected = false;
-    this.clearPendingWebRtcAnnounce();
+    this.webrtcSessionPreparing = false;
     this.closedEventEmitted = false;
     this.activeTransportKind = 'webrtc';
     this.activeMode = 'interactions_live';
     this.externalEventSender = sendJson;
     this.lifecycleState = 'connected';
+    if (this.pendingWebRtcAnnouncePrompt) {
+      this.armPendingWebRtcAnnounceFallbackTimer();
+    }
 
     if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
       this.emit({
@@ -1605,6 +1617,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.webrtcHandshakeEpoch += 1;
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
+    this.webrtcSessionPreparing = false;
     if (!this.isTearingDown()) {
       this.lifecycleState = 'idle';
     }
@@ -1622,20 +1635,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
-  /**
-   * Queues a post-renegotiation voice greeting on WebRTC until Google emits `interaction.connected`
-   * on the `"events"` DataChannel (sending `input` immediately on `dc.onopen` arrives ~1.9s too early
-   * and gets silently dropped by Google's Live WebRTC gateway).
-   */
-  queueWebRtcAnnouncePrompt(prompt: string): boolean {
-    const clean = prompt.trim();
-    if (!clean || this.isTearingDown() || this.activeTransportKind !== 'webrtc') return false;
-    if (this.webrtcInteractionConnected && this.connected) {
-      this.clearPendingWebRtcAnnounce();
-      return this.notifySystemEvent(clean);
+  private armPendingWebRtcAnnounceFallbackTimer(): void {
+    if (this.pendingAnnounceFallbackTimer) {
+      clearTimeout(this.pendingAnnounceFallbackTimer);
+      this.pendingAnnounceFallbackTimer = null;
     }
-    this.clearPendingWebRtcAnnounce();
-    this.pendingWebRtcAnnouncePrompt = clean;
+    if (!this.pendingWebRtcAnnouncePrompt) return;
     this.pendingAnnounceFallbackTimer = setTimeout(() => {
       this.pendingAnnounceFallbackTimer = null;
       const queued = this.pendingWebRtcAnnouncePrompt;
@@ -1645,6 +1650,40 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
       }
     }, 2_800);
     this.pendingAnnounceFallbackTimer.unref?.();
+  }
+
+  /**
+   * Queues a post-renegotiation voice greeting or pre-roll prompt on WebRTC until Google emits
+   * `interaction.connected` on the `"events"` DataChannel (sending `input` immediately on
+   * `dc.onopen` arrives ~1.9s too early and gets silently dropped by Google's Live WebRTC gateway).
+   */
+  queueWebRtcAnnouncePrompt(prompt: string): boolean {
+    const clean = prompt.trim();
+    if (
+      !clean ||
+      this.isTearingDown() ||
+      (this.activeTransportKind !== 'webrtc' && !this.webrtcSessionPreparing)
+    ) {
+      return false;
+    }
+    if (this.activeTransportKind === 'webrtc' && this.webrtcInteractionConnected && this.connected) {
+      this.clearPendingWebRtcAnnounce();
+      return this.notifySystemEvent(clean);
+    }
+    if (this.pendingWebRtcAnnouncePrompt) {
+      if (
+        this.activeTransportKind === 'webrtc' &&
+        this.connected &&
+        !this.pendingAnnounceFallbackTimer
+      ) {
+        this.armPendingWebRtcAnnounceFallbackTimer();
+      }
+      return false;
+    }
+    this.pendingWebRtcAnnouncePrompt = clean;
+    if (this.activeTransportKind === 'webrtc' && this.connected) {
+      this.armPendingWebRtcAnnounceFallbackTimer();
+    }
     return true;
   }
 
@@ -1809,6 +1848,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
     this.webrtcHandshakeEpoch += 1;
     this.activeTransportKind = 'websocket';
+    this.webrtcSessionPreparing = false;
     this.externalEventSender = null;
     if (options.signal?.aborted) {
       throw new Error('Live Duplex Voice attach aborted.');
@@ -4149,6 +4189,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeWebRtcAbortController = null;
     this.cleanupSocketOnly();
     this.clearPreConnectAudioQueue();
+    this.webrtcSessionPreparing = false;
     this.clearPendingWebRtcAnnounce();
     this.externalEventSender = null;
     this.lifecycleState = 'closed';
@@ -4437,6 +4478,7 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     this.activeWebRtcAbortController?.abort();
     this.activeWebRtcAbortController = null;
     this.pendingVoiceSwitch = null;
+    this.webrtcSessionPreparing = false;
     this.clearPendingWebRtcAnnounce();
     if (this.externalEventSender) {
       try {
