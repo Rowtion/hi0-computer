@@ -343,7 +343,7 @@
 
 /* ── Independent Frameless Skydive-Style Large Live Subtitles (glassBlur: 0px) ── */
 
-/* Edge-less cinema / iOS Lock Screen feather scrim — only appears when a window sits behind subtitles */
+/* Edge-less cinema / iOS Lock Screen feather scrim — appears when occluded or on ink/surface polarity conflict */
 .hi0-live-subtitles__scrim {
   position: fixed;
   left: 0;
@@ -366,9 +366,9 @@
 .hi0-live-subtitles__scrim[data-placement='top'][data-tone='dark'] {
   background: linear-gradient(
     to bottom,
-    rgb(6 8 12 / 0.72) 0%,
-    rgb(6 8 12 / 0.5) 36%,
-    rgb(6 8 12 / 0.2) 68%,
+    rgb(6 8 12 / 0.88) 0%,
+    rgb(6 8 12 / 0.8) 42%,
+    rgb(6 8 12 / 0.36) 72%,
     rgb(6 8 12 / 0) 100%
   );
 }
@@ -376,9 +376,9 @@
 .hi0-live-subtitles__scrim[data-placement='top'][data-tone='light'] {
   background: linear-gradient(
     to bottom,
-    rgb(248 249 252 / 0.86) 0%,
-    rgb(248 249 252 / 0.66) 36%,
-    rgb(248 249 252 / 0.28) 70%,
+    rgb(248 249 252 / 0.96) 0%,
+    rgb(248 249 252 / 0.95) 42%,
+    rgb(248 249 252 / 0.42) 72%,
     rgb(248 249 252 / 0) 100%
   );
 }
@@ -386,9 +386,9 @@
 .hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='dark'] {
   background: linear-gradient(
     to top,
-    rgb(6 8 12 / 0.72) 0%,
-    rgb(6 8 12 / 0.5) 36%,
-    rgb(6 8 12 / 0.2) 68%,
+    rgb(6 8 12 / 0.88) 0%,
+    rgb(6 8 12 / 0.8) 42%,
+    rgb(6 8 12 / 0.36) 72%,
     rgb(6 8 12 / 0) 100%
   );
 }
@@ -396,9 +396,9 @@
 .hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='light'] {
   background: linear-gradient(
     to top,
-    rgb(248 249 252 / 0.86) 0%,
-    rgb(248 249 252 / 0.66) 36%,
-    rgb(248 249 252 / 0.28) 70%,
+    rgb(248 249 252 / 0.96) 0%,
+    rgb(248 249 252 / 0.95) 42%,
+    rgb(248 249 252 / 0.42) 72%,
     rgb(248 249 252 / 0) 100%
   );
 }

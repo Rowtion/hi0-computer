@@ -43,7 +43,7 @@ const SUBTITLE_SIZE_OPTIONS: ReadonlyArray<{ value: string; px: number; labelKey
   { value: '34', px: 34, labelKey: 'settings.appearance.subtitlesSizeXl' },
 ];
 
-const SUBTITLE_COLOR_PRESETS: ReadonlyArray<{ value: string; label: string }> = [
+export const SUBTITLE_COLOR_PRESETS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'auto', label: 'auto' },
   { value: '#FFFFFF', label: '#FFFFFF' },
   { value: '#FACC15', label: '#FACC15' },
@@ -296,7 +296,11 @@ export function VoiceAndOrbSettingsSection({ theme }: VoiceAndOrbSettingsSection
             </div>
           </div>
 
-          <div className="hi0-macset__subtitle-preview" data-visible={subtitleStyle.visible}>
+          <div
+            className="hi0-macset__subtitle-preview"
+            data-visible={subtitleStyle.visible}
+            data-scrim={subtitleStyle.visible ? previewPalette.scrimTone : 'none'}
+          >
             <span className="hi0-macset__subtitle-preview-meta">
               {t('settings.voice.subtitlesPreviewLabel')} · {subtitleStyle.fontSizePx}px
             </span>
