@@ -1,5 +1,6 @@
 import { memo, useCallback, useId, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Bot,
   Camera,
@@ -617,7 +618,11 @@ export function ManagedSessionDetailView({
     pendingImages,
     pendingFiles,
     hasUploadingFiles,
+    hasFailedAttachments,
+    failedAttachmentNames,
     ingestFiles,
+    retryImage,
+    retryFile,
     removeImage,
     removeFile,
     clearAttachments,
@@ -738,7 +743,10 @@ export function ManagedSessionDetailView({
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
-    !sending && !hasUploadingFiles && (Boolean(draft.trim()) || hasPendingAttachments);
+    !sending &&
+    !hasUploadingFiles &&
+    !hasFailedAttachments &&
+    (Boolean(draft.trim()) || hasPendingAttachments);
 
   const handleRerun = () => {
     if (!firstUserPrompt) return;
@@ -756,7 +764,7 @@ export function ManagedSessionDetailView({
       onOpenAgentSettings();
       return;
     }
-    if (hasUploadingFiles) return;
+    if (hasUploadingFiles || hasFailedAttachments) return;
     if (isRunning) {
       const clean = draft.trim();
       if (!clean) return;
@@ -1136,10 +1144,19 @@ export function ManagedSessionDetailView({
       <div
         className="hi0-msess__composer"
         data-drag-active={dragActive ? 'true' : 'false'}
+        onDragEnter={(ev) => {
+          if (isRunning) return;
+          if (ev.dataTransfer?.types?.includes('Files')) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setDragActive(true);
+          }
+        }}
         onDragOver={(ev) => {
           if (isRunning) return;
           if (ev.dataTransfer?.types?.includes('Files')) {
             ev.preventDefault();
+            ev.stopPropagation();
             setDragActive(true);
           }
         }}
@@ -1149,6 +1166,7 @@ export function ManagedSessionDetailView({
           if (isRunning) return;
           if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
             ev.preventDefault();
+            ev.stopPropagation();
             ingestFiles(ev.dataTransfer.files);
           }
         }}
@@ -1202,38 +1220,108 @@ export function ManagedSessionDetailView({
         ) : (
           <>
             {hasPendingAttachments ? (
-              <div className="hi0-msess__attachments">
-                {pendingImages.map((img, idx) => (
-                  <span key={`${img.name}-${idx}`} className="hi0-msess__att-chip hi0-msess__att-chip--img">
-                    <img src={img.previewUrl} alt="" className="hi0-msess__att-thumb" />
-                    <span className="hi0-msess__att-name">{img.name}</span>
-                    <ChromeButton
-                      className="hi0-msess__att-remove"
-                      aria-label={t('activity.managed.removeAttachmentAria')}
-                      onClick={() => removeImage(idx)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </ChromeButton>
-                  </span>
-                ))}
-                {pendingFiles.map((file) => (
-                  <span
-                    key={file.id}
-                    className="hi0-msess__att-chip"
-                    data-uploading={file.uploading ? 'true' : 'false'}
-                  >
-                    <Paperclip size={11.5} aria-hidden="true" />
-                    <span className="hi0-msess__att-name">{file.name}</span>
-                    <ChromeButton
-                      className="hi0-msess__att-remove"
-                      aria-label={t('activity.managed.removeAttachmentAria')}
-                      onClick={() => removeFile(file.id)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </ChromeButton>
-                  </span>
-                ))}
-              </div>
+              <>
+                <div className="hi0-msess__attachments">
+                  {pendingImages.map((img) => {
+                    const isError = img.status === 'error';
+                    const isUploading = img.status === 'uploading';
+                    return (
+                      <span
+                        key={img.id}
+                        className="hi0-msess__att-chip hi0-msess__att-chip--img"
+                        data-status={img.status}
+                        data-uploading={isUploading ? 'true' : 'false'}
+                        data-error={isError ? 'true' : 'false'}
+                        title={isError ? img.errorMessage : img.workspacePath || img.name}
+                      >
+                        {isError ? (
+                          <AlertTriangle
+                            size={12}
+                            aria-hidden="true"
+                            className="hi0-msess__att-err-icon"
+                          />
+                        ) : img.previewUrl ? (
+                          <img src={img.previewUrl} alt="" className="hi0-msess__att-thumb" />
+                        ) : (
+                          <Paperclip size={11.5} aria-hidden="true" />
+                        )}
+                        <span className="hi0-msess__att-name">{img.name}</span>
+                        {isError ? (
+                          <ChromeButton
+                            type="button"
+                            className="hi0-msess__att-retry"
+                            aria-label={t('managed.attachment.retryAria', { name: img.name })}
+                            onClick={() => retryImage(img.id)}
+                          >
+                            {t('managed.attachment.retry')}
+                          </ChromeButton>
+                        ) : null}
+                        <ChromeButton
+                          type="button"
+                          className="hi0-msess__att-remove"
+                          aria-label={t('activity.managed.removeAttachmentAria')}
+                          onClick={() => removeImage(img.id)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </ChromeButton>
+                      </span>
+                    );
+                  })}
+                  {pendingFiles.map((file) => {
+                    const isError = file.status === 'error';
+                    return (
+                      <span
+                        key={file.id}
+                        className="hi0-msess__att-chip"
+                        data-status={file.status}
+                        data-uploading={file.uploading ? 'true' : 'false'}
+                        data-error={isError ? 'true' : 'false'}
+                        title={isError ? file.errorMessage : file.path}
+                      >
+                        {isError ? (
+                          <AlertTriangle
+                            size={12}
+                            aria-hidden="true"
+                            className="hi0-msess__att-err-icon"
+                          />
+                        ) : (
+                          <Paperclip size={11.5} aria-hidden="true" />
+                        )}
+                        <span className="hi0-msess__att-name">{file.name}</span>
+                        {isError ? (
+                          <ChromeButton
+                            type="button"
+                            className="hi0-msess__att-retry"
+                            aria-label={t('managed.attachment.retryAria', { name: file.name })}
+                            onClick={() => retryFile(file.id)}
+                          >
+                            {t('managed.attachment.retry')}
+                          </ChromeButton>
+                        ) : null}
+                        <ChromeButton
+                          type="button"
+                          className="hi0-msess__att-remove"
+                          aria-label={t('activity.managed.removeAttachmentAria')}
+                          onClick={() => removeFile(file.id)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </ChromeButton>
+                      </span>
+                    );
+                  })}
+                </div>
+                {hasFailedAttachments ? (
+                  <p className="hi0-msess__att-error-caption" role="alert">
+                    {failedAttachmentNames.length === 1
+                      ? t('managed.attachment.uploadFailedCaption', {
+                          name: failedAttachmentNames[0]!,
+                        })
+                      : t('managed.attachment.uploadFailedCaptionMultiple', {
+                          count: failedAttachmentNames.length,
+                        })}
+                  </p>
+                ) : null}
+              </>
             ) : null}
             <Textarea
               label={t('activity.managed.composerLabel')}

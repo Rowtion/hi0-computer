@@ -1283,6 +1283,10 @@
   flex-shrink: 0;
 }
 
+.hi0-spirit-capsule__img-chip[data-uploading='true'] {
+  opacity: 0.62;
+}
+
 .hi0-spirit-capsule__img-chip img {
   width: 100%;
   height: 100%;
@@ -1304,6 +1308,100 @@
   display: grid;
   place-items: center;
   cursor: pointer;
+}
+
+.hi0-spirit-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  max-width: 192px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border);
+  color: var(--hi0-ink-strong);
+  font-size: 11.5px;
+  font-weight: 520;
+}
+
+.hi0-spirit-file-chip--snippet {
+  max-width: 220px;
+  background: var(--hi0-accent-soft);
+  border-color: color-mix(in oklab, var(--hi0-accent) 24%, var(--hi0-border));
+  color: var(--hi0-accent-text);
+}
+
+.hi0-spirit-file-chip[data-uploading='true'] {
+  opacity: 0.62;
+}
+
+.hi0-spirit-file-chip--error,
+.hi0-spirit-file-chip[data-error='true'] {
+  max-width: 260px;
+  background: var(--hi0-danger-soft);
+  border-color: color-mix(in oklab, var(--hi0-danger) 50%, var(--hi0-border));
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-file-chip__err-icon {
+  color: var(--hi0-danger);
+  flex-shrink: 0;
+}
+
+.hi0-spirit-file-chip__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-spirit-file-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-spirit-file-chip button.hi0-spirit-file-chip__retry {
+  width: auto;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in oklab, var(--hi0-danger) 22%, transparent);
+  color: var(--hi0-danger);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.hi0-spirit-file-chip button.hi0-spirit-file-chip__retry:hover {
+  background: color-mix(in oklab, var(--hi0-danger) 34%, transparent);
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-file-chip--error button {
+  color: var(--hi0-danger);
+}
+
+.hi0-spirit-file-chip button:hover {
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-card);
+}
+
+.hi0-spirit-attachments__error-caption {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--hi0-danger);
+  text-align: center;
 }
 
 .hi0-spirit-capsule__input {
