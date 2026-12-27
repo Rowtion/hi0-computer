@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useMemo, type CSSProperties } from 'react';
-import { Bot, Layers, SlidersHorizontal, Terminal, X } from 'lucide-react';
+import { Bot, Home, Layers, SlidersHorizontal, Terminal, X } from 'lucide-react';
 import {
   DEFAULT_SHELL_STYLE,
   sanitizeShellScopedCss,
@@ -191,9 +191,18 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
 
   const visibleExternal = externalDesktops.slice(0, 4);
   const homeActive = activeDesktopId === 'home';
+  const isSingleHomeDesktop = taskDesktops.length === 0 && visibleExternal.length === 0;
 
   const renderDesktopsBead = () => (
-    <div className="hi0-shell-rail__bead hi0-shell-rail__bead--desktops" data-bead="desktops">
+    <div
+      className={
+        isSingleHomeDesktop && !isPaper
+          ? 'hi0-shell-rail__bead hi0-shell-rail__bead--desktops hi0-shell-rail__bead--solo'
+          : 'hi0-shell-rail__bead hi0-shell-rail__bead--desktops'
+      }
+      data-bead="desktops"
+      data-solo-desktop={isSingleHomeDesktop ? 'true' : undefined}
+    >
       {isPaper ? (
         <>
           <PaperFiberOverlay />
@@ -213,20 +222,26 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
           />
         ) : null}
 
-        {/* Desktop 0: Home (主) */}
+        {/* Desktop 0: Home */}
         <div className="hi0-shell-rail__slot-wrap">
           <ChromeButton
-            className="hi0-shell-rail__item hi0-shell-rail__item--desktop"
+            className={
+              isSingleHomeDesktop && !isPaper
+                ? 'hi0-shell-rail__item hi0-shell-rail__item--desktop hi0-shell-rail__item--solo'
+                : 'hi0-shell-rail__item hi0-shell-rail__item--desktop'
+            }
             data-desktop-id="home"
             data-active={homeActive ? 'true' : undefined}
             aria-label={t('shellRail.homeAria' as never)}
             aria-current={homeActive ? 'page' : undefined}
             onClick={() => onSelectDesktop('home')}
           >
-            {shellStyle.markers === 'stroke' && !isPaper ? (
+            {shellStyle.markers === 'stroke' && !isPaper && !isSingleHomeDesktop ? (
               <span className="hi0-shell-rail__stroke-glyph" aria-hidden="true" />
-            ) : (
+            ) : isPaper ? (
               <span className="hi0-shell-rail__glyph">{t('shellRail.homeLabel' as never)}</span>
+            ) : (
+              <Home size={13.5} strokeWidth={1.8} aria-hidden="true" />
             )}
           </ChromeButton>
         </div>

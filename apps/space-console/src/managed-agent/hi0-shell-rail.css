@@ -175,7 +175,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 6px 0;
+  padding: 4px 0;
   border-radius: var(--hi0-shell-bead-radius);
   background: var(--hi0-shell-rail-bg);
   border: 1px solid var(--hi0-shell-rail-border);
@@ -190,19 +190,8 @@
   justify-content: center;
 }
 
-/* V3 · Light signature recessed 1px inner light-rail track (island.frag d+2px ring) */
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead::after {
-  content: '';
-  position: absolute;
-  inset: 2.5px;
-  border-radius: inherit;
-  border: 1px solid var(--hi0-shell-rail-track);
-  pointer-events: none;
-  transition: border-color var(--duration-fast) var(--ease-standard);
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead:hover::after,
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead[data-active='true']::after {
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead:hover,
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__bead[data-active='true'] {
   border-color: var(--hi0-shell-rail-track-lit);
 }
 
@@ -233,21 +222,12 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 6px 0;
+  padding: 5px 0;
   border-radius: var(--hi0-shell-bead-radius);
   background: var(--hi0-shell-rail-bg);
   border: 1px solid var(--hi0-shell-rail-border);
   box-shadow: var(--hi0-shell-rail-shadow);
   pointer-events: auto;
-}
-
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__merged-column::after {
-  content: '';
-  position: absolute;
-  inset: 2.5px;
-  border-radius: inherit;
-  border: 1px solid var(--hi0-shell-rail-track);
-  pointer-events: none;
 }
 
 .hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__merged-column {
@@ -329,24 +309,28 @@
 
 .hi0-shell-rail__item {
   position: relative;
-  width: 28px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-pill);
   background: transparent;
-  border: 1px solid transparent;
+  border: 0;
   color: var(--hi0-shell-rail-ink-muted);
   font-family: var(--font-ui);
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1;
   transition:
+    background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
-    opacity var(--duration-fast) var(--ease-standard),
-    transform var(--duration-fast) var(--ease-standard);
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__primary-stack {
+  gap: 3px;
 }
 
 .hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item--desktop {
@@ -375,34 +359,15 @@
   font-weight: 600;
 }
 
+/* Concentric soft highlight on active V3 · Light desktop slot (4px even margin inside 32px pill) */
+.hi0-shell-rail[data-shell-form='light']:not([data-shell-markers='stroke'])
+  .hi0-shell-rail__item--desktop:not(.hi0-shell-rail__item--solo)[data-active='true'] {
+  background: var(--shibumi-light-active-fill);
+}
+
 /* Quiet hover-focus dimming in V3 · Light (SignTokens.low) */
 .hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__primary-stack:hover .hi0-shell-rail__item:not(:hover):not([data-active='true']) {
   opacity: 0.45;
-}
-
-/* V3 · Light numeral/kanji active luminous hairline tick (zero clunky blue boxes!) */
-.hi0-shell-rail[data-shell-form='light'] .hi0-shell-rail__item--desktop[data-active='true']::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 50%;
-  width: 2px;
-  height: 12px;
-  transform: translateY(-50%);
-  border-radius: var(--radius-pill);
-  background: var(--hi0-shell-rail-hot);
-  box-shadow: var(--hi0-shell-rail-glow);
-}
-
-.hi0-shell-rail[data-shell-form='light'][data-shell-edge='right']
-  .hi0-shell-rail__item--desktop[data-active='true']::before {
-  left: auto;
-  right: 0;
-}
-
-.hi0-shell-rail[data-shell-form='light'][data-shell-markers='stroke']
-  .hi0-shell-rail__item--desktop[data-active='true']::before {
-  display: none;
 }
 
 /* V3 · Paper active glyph flips crisply to warm ivory over the gliding dark stamp */

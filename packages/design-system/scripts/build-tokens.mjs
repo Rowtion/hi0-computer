@@ -224,6 +224,7 @@ function renderShibumiTokens(shibumi) {
           `  --shibumi-light-ink: ${light.ink};`,
           `  --shibumi-light-ink-muted: ${light.inkMuted};`,
           `  --shibumi-light-ink-dim: ${light.inkDim};`,
+          `  --shibumi-light-active-fill: ${light.activeFill};`,
           `  --shibumi-light-hot: ${light.hot};`,
           `  --shibumi-light-glow: ${light.glow};`,
           `  --shibumi-light-shadow: ${light.shadow};`,
