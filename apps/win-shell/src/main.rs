@@ -2455,15 +2455,11 @@ fn main() {
     {
         apply_window_chrome(window.hwnd(), initial_is_dark);
         let end_session_proxy = proxy.clone();
-        if !install_end_session_handler(window.hwnd(), move |reason| {
+        if !install_end_session_handler(window.hwnd(), initial_is_dark, move |reason| {
             let _ = end_session_proxy.send_event(UserEvent::EndSession(reason));
         }) {
             log_shell("warning: failed to install Win32 WM_ENDSESSION subclass handler");
         }
-    }
-
-    if show_window_on_launch {
-        window.set_visible(true);
     }
 
     let mut webview_factory = WebViewFactory::new(
@@ -2484,6 +2480,10 @@ fn main() {
                 return;
             }
         };
+
+    if show_window_on_launch {
+        window.set_visible(true);
+    }
 
     // Build native Windows system tray menu
     let s = ShellStrings::for_locale(initial_locale);
@@ -3415,12 +3415,6 @@ fn main() {
                             g.webview_showing_error = false;
                             (g.loaded, g.port, g.session_token.clone())
                         };
-                        // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
-                        window.set_minimized(false);
-                        window.set_visible(true);
-                        window.set_focus();
-                        is_window_visible = true;
-                        item_toggle.set_text(s.hide_window);
                         if loaded {
                             let target = build_hub_auth_url("127.0.0.1", port, &token);
                             hub_url = Some(target.clone());
@@ -3440,6 +3434,7 @@ fn main() {
                                             "failed to rebuild WebView2 on tray reload: {err}"
                                         ));
                                         show_webview2_error_dialog(loc, &err.to_string());
+                                        return;
                                     }
                                 }
                             } else if let Some(ref wv) = webview {
@@ -3486,6 +3481,12 @@ fn main() {
                                 Arc::clone(&terminating),
                             );
                         }
+                        // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
+                        window.set_minimized(false);
+                        window.set_visible(true);
+                        window.set_focus();
+                        is_window_visible = true;
+                        item_toggle.set_text(s.hide_window);
                     }
                     "quit" => {
                         log_shell("quitting Hi0 via tray");
