@@ -1392,6 +1392,7 @@ export const AgentActivityDrawer = memo(function AgentActivityDrawer({
                     {filteredHierarchies.length > 0 ? (
                       <MacScrollArea
                         className="hi0-island__timeline-scroll"
+                        scrollPaddingBlockEnd="var(--hi0-scroll-padding-end, 56px)"
                         onWheel={(ev) => ev.stopPropagation()}
                       >
                         <ActivityTimeline

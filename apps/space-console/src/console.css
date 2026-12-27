@@ -2074,6 +2074,7 @@
 .hi0-island__timeline-scroll {
   max-height: min(60vh, 440px);
   overscroll-behavior: contain;
+  --hi0-scroll-padding-end: 56px;
 }
 
 .hi0-island__user-filters {
@@ -2205,6 +2206,11 @@
 }
 
 /* Native macOS OverlayScrollbars theme (auto-hidden when idle, slim pill fade-in on scroll) */
+[data-overlayscrollbars-viewport] {
+  scroll-padding-block-start: var(--hi0-scroll-padding-start, 0px);
+  scroll-padding-block-end: var(--hi0-scroll-padding-end, 0px);
+}
+
 .os-scrollbar.os-theme-hi0 {
   box-sizing: border-box;
   z-index: 6;
