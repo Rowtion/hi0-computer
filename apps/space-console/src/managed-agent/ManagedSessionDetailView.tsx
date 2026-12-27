@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -631,6 +631,40 @@ export function ManagedSessionDetailView({
   const [maxStepsDraft, setMaxStepsDraft] = useState('');
   const [maxSpendDraft, setMaxSpendDraft] = useState('');
   const [savingBudget, setSavingBudget] = useState(false);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const composerEl = composerRef.current;
+    if (!composerEl) return;
+    const scrollContainer = composerEl.closest<HTMLElement>('.hi0-act-sheet__scroll');
+    if (!scrollContainer) return;
+
+    const COMPOSER_CLEARANCE_PX = 12;
+    const FALLBACK_SCROLL_PAD_PX = 132;
+
+    const syncScrollPadding = () => {
+      const rectHeight = composerEl.getBoundingClientRect().height;
+      const measuredHeight = Math.ceil(rectHeight || composerEl.offsetHeight || 0);
+      const nextPad =
+        measuredHeight > 0 ? measuredHeight + COMPOSER_CLEARANCE_PX : FALLBACK_SCROLL_PAD_PX;
+      scrollContainer.style.setProperty('--hi0-sheet-scroll-pad-end', `${nextPad}px`);
+    };
+
+    syncScrollPadding();
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        syncScrollPadding();
+      });
+      observer.observe(composerEl);
+    }
+
+    return () => {
+      observer?.disconnect();
+      scrollContainer.style.removeProperty('--hi0-sheet-scroll-pad-end');
+    };
+  }, [session?.id]);
 
   const modeOptions = useMemo(
     () => [
@@ -1143,6 +1177,7 @@ export function ManagedSessionDetailView({
       </div>
 
       <div
+        ref={composerRef}
         className="hi0-msess__composer"
         data-drag-active={dragActive ? 'true' : 'false'}
         onDragEnter={(ev) => {

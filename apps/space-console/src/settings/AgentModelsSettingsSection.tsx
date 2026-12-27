@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -231,6 +231,7 @@ export function AgentModelsSettingsSection({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [savingForm, setSavingForm] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
 
   // Inline OAuth state for ChatGPT / Grok subscription providers
   const [oauthBusy, setOauthBusy] = useState(false);
@@ -598,7 +599,12 @@ export function AgentModelsSettingsSection({
       !savedHasApiKey &&
       !apiKeyDraft.trim()
     ) {
-      setFormError(t('onboarding.os.brainNeedAuthHint'));
+      setFormError(
+        selectedProviderId === 'gemini'
+          ? t('settings.agent.voiceKeyRequired')
+          : t('onboarding.os.brainNeedAuthHint'),
+      );
+      apiKeyInputRef.current?.focus();
       return;
     }
 
@@ -626,6 +632,7 @@ export function AgentModelsSettingsSection({
         });
         if (!probeRes.ok) {
           setFormError(localizeError(probeRes.error, t('settings.agent.testFailed')));
+          apiKeyInputRef.current?.focus();
           return;
         }
         discoveredModels = probeRes.models;
@@ -758,10 +765,18 @@ export function AgentModelsSettingsSection({
     oauthFlow?.verificationUrl || oauthFlow?.url || oauthFlow?.authUrl || '';
   const isDeviceOAuthFlow = oauthFlow?.mode === 'device' || Boolean(oauthFlow?.userCode);
 
+  const isOAuthEditor = currentPreset.authKind === 'oauth' && !isRelay;
+  const apiKeyRequired = currentPreset.authKind !== 'optional_key' && !savedHasApiKey;
+
   const renderInlineEditor = (mode: 'add' | 'edit') => (
-    <div
+    <form
       className="hi0-agset__editor"
       data-provider-editor={mode}
+      noValidate
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        void handleSaveProviderForm();
+      }}
     >
       {mode === 'add' && providerSelectOptions.length > 1 ? (
         <div className="hi0-agset__editor-field">
@@ -802,7 +817,7 @@ export function AgentModelsSettingsSection({
         </>
       ) : null}
 
-      {currentPreset.authKind === 'oauth' && !isRelay ? (
+      {isOAuthEditor ? (
         <div className="hi0-agset__editor-oauth">
           <div className="hi0-agset__editor-row">
             <span className="hi0-agset__editor-label">
@@ -813,6 +828,7 @@ export function AgentModelsSettingsSection({
                 : t('settings.agent.oauthAccountLabel')}
             </span>
             <Button
+              type="button"
               size="sm"
               variant={savedOauthConnected ? 'secondary' : 'primary'}
               loading={oauthBusy}
@@ -831,6 +847,7 @@ export function AgentModelsSettingsSection({
                     {oauthFlow.userCode}
                   </Badge>
                   <Button
+                    type="button"
                     size="sm"
                     variant="secondary"
                     onClick={() => void copyDeviceCode(oauthFlow.userCode!)}
@@ -846,6 +863,7 @@ export function AgentModelsSettingsSection({
                   </Button>
                   {oauthTargetUrl ? (
                     <Button
+                      type="button"
                       size="sm"
                       variant="ghost"
                       onClick={() => void openUpdateExternalUrl(oauthTargetUrl)}
@@ -866,6 +884,7 @@ export function AgentModelsSettingsSection({
                   />
                   <div className="hi0-agset__editor-actions">
                     <Button
+                      type="button"
                       size="sm"
                       variant="primary"
                       loading={oauthBusy}
@@ -884,11 +903,17 @@ export function AgentModelsSettingsSection({
         <>
           <div className="hi0-agset__editor-field">
             <PasswordField
+              ref={apiKeyInputRef}
               label={
                 currentPreset.authKind === 'optional_key'
                   ? t('settings.agent.apiKeyOptionalLabel')
                   : t('settings.agent.apiKeyLabel')
               }
+              description={
+                selectedProviderId === 'gemini' ? t('settings.agent.voiceKeyHint') : undefined
+              }
+              error={formError ?? undefined}
+              required={apiKeyRequired}
               value={apiKeyDraft}
               placeholder={
                 savedHasApiKey
@@ -897,12 +922,13 @@ export function AgentModelsSettingsSection({
               }
               revealAriaLabel={t('settings.agent.revealKeyAria')}
               concealAriaLabel={t('settings.agent.concealKeyAria')}
+              autoComplete="off"
+              spellCheck={false}
               disabled={savingForm}
-              onChange={(ev) => setApiKeyDraft(ev.currentTarget.value)}
-              onKeyDown={(ev) => {
-                if (ev.key === 'Enter') {
-                  ev.preventDefault();
-                  void handleSaveProviderForm();
+              onChange={(ev) => {
+                setApiKeyDraft(ev.currentTarget.value);
+                if (formError) {
+                  setFormError(null);
                 }
               }}
             />
@@ -922,12 +948,13 @@ export function AgentModelsSettingsSection({
         </>
       )}
 
-      {formError ? <Alert tone="danger" title={formError} /> : null}
+      {isOAuthEditor && formError ? <Alert tone="danger" title={formError} /> : null}
 
       <div className="hi0-agset__editor-footer">
         <div>
           {keyPortalUrl ? (
             <Button
+              type="button"
               size="sm"
               variant="ghost"
               onClick={() => void openUpdateExternalUrl(keyPortalUrl)}
@@ -940,6 +967,7 @@ export function AgentModelsSettingsSection({
         <div className="hi0-agset__editor-actions">
           {editorTarget !== null ? (
             <Button
+              type="button"
               size="sm"
               variant="ghost"
               disabled={savingForm}
@@ -952,17 +980,17 @@ export function AgentModelsSettingsSection({
             </Button>
           ) : null}
           <Button
+            type="submit"
             size="sm"
             variant="primary"
             data-action="save-provider-inline"
             loading={savingForm}
-            onClick={() => void handleSaveProviderForm()}
           >
             <span>{t('settings.agent.saveAndUseAction')}</span>
           </Button>
         </div>
       </div>
-    </div>
+    </form>
   );
 
   return (

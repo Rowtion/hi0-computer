@@ -199,6 +199,14 @@ export function ConnectorsSettingsSection({
   const [ghManualAppId, setGhManualAppId] = useState('');
   const [ghManualSlug, setGhManualSlug] = useState('');
   const [ghManualPem, setGhManualPem] = useState('');
+  const [ghManualErrors, setGhManualErrors] = useState<{
+    appId?: string;
+    slug?: string;
+    pem?: string;
+  }>({});
+  const ghAppIdRef = useRef<HTMLInputElement>(null);
+  const ghSlugRef = useRef<HTMLInputElement>(null);
+  const ghPemRef = useRef<HTMLInputElement>(null);
   const [repoDraft, setRepoDraft] = useState('');
   const [ghBusy, setGhBusy] = useState(false);
   const [ghTesting, setGhTesting] = useState(false);
@@ -211,6 +219,9 @@ export function ConnectorsSettingsSection({
   // Slack form state
   const [slackXappDraft, setSlackXappDraft] = useState('');
   const [slackXoxbDraft, setSlackXoxbDraft] = useState('');
+  const [slackErrors, setSlackErrors] = useState<{ xapp?: string; xoxb?: string }>({});
+  const slackXappRef = useRef<HTMLInputElement>(null);
+  const slackXoxbRef = useRef<HTMLInputElement>(null);
   const [slackChannelsDraft, setSlackChannelsDraft] = useState('');
   const [slackBusy, setSlackBusy] = useState(false);
   const [slackTesting, setSlackTesting] = useState(false);
@@ -222,6 +233,8 @@ export function ConnectorsSettingsSection({
 
   // Telegram form state
   const [tgTokenDraft, setTgTokenDraft] = useState('');
+  const [tgTokenError, setTgTokenError] = useState<string | null>(null);
+  const tgTokenRef = useRef<HTMLInputElement>(null);
   const [tgChatDraft, setTgChatDraft] = useState('');
   const [tgBusy, setTgBusy] = useState(false);
   const [tgTesting, setTgTesting] = useState(false);
@@ -324,12 +337,33 @@ export function ConnectorsSettingsSection({
   };
 
   const handleSaveManualGitHub = async () => {
-    const parsedId = Number(ghManualAppId.trim());
-    if (!Number.isInteger(parsedId) || parsedId <= 0 || !ghManualSlug.trim() || !ghManualPem.trim()) {
-      setErrorBanner(t('settings.connectors.saveError'));
+    const rawAppId = ghManualAppId.trim();
+    const parsedId = Number(rawAppId);
+    const trimmedSlug = ghManualSlug.trim();
+    const trimmedPem = ghManualPem.trim();
+    const nextErrors: { appId?: string; slug?: string; pem?: string } = {};
+    if (!rawAppId || !Number.isInteger(parsedId) || parsedId <= 0) {
+      nextErrors.appId = t('settings.connectors.github.validationAppId');
+    }
+    if (!trimmedSlug) {
+      nextErrors.slug = t('settings.connectors.github.validationAppSlug');
+    }
+    if (!trimmedPem) {
+      nextErrors.pem = t('settings.connectors.github.validationPem');
+    }
+    if (nextErrors.appId || nextErrors.slug || nextErrors.pem) {
+      setGhManualErrors(nextErrors);
+      if (nextErrors.appId) {
+        ghAppIdRef.current?.focus();
+      } else if (nextErrors.slug) {
+        ghSlugRef.current?.focus();
+      } else if (nextErrors.pem) {
+        ghPemRef.current?.focus();
+      }
       return;
     }
     setGhBusy(true);
+    setGhManualErrors({});
     setErrorBanner(null);
     try {
       const res = await hubFetch('/api/connectors/github/config', {
@@ -337,8 +371,8 @@ export function ConnectorsSettingsSection({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           appId: parsedId,
-          appSlug: ghManualSlug.trim(),
-          pem: ghManualPem.trim(),
+          appSlug: trimmedSlug,
+          pem: trimmedPem,
           allowedRepos: github.allowedRepos,
         }),
       });
@@ -348,14 +382,27 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.github) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+        const rawMsg = data.error || '';
+        const message = localizeConnectorErr(data.error, t('settings.connectors.saveError'));
+        if (/app[\s_-]?id/i.test(rawMsg)) {
+          setGhManualErrors({ appId: message });
+          ghAppIdRef.current?.focus();
+        } else if (/slug/i.test(rawMsg)) {
+          setGhManualErrors({ slug: message });
+          ghSlugRef.current?.focus();
+        } else {
+          setGhManualErrors({ pem: message });
+          ghPemRef.current?.focus();
+        }
         return;
       }
       setGithub({ ...DEFAULT_GITHUB, ...data.github });
       setGhManualPem('');
+      setGhManualErrors({});
       onChanged?.();
     } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
+      setGhManualErrors({ pem: t('settings.connectors.saveError') });
+      ghPemRef.current?.focus();
     } finally {
       setGhBusy(false);
     }
@@ -510,7 +557,26 @@ export function ConnectorsSettingsSection({
   };
 
   const handleSaveSlack = async () => {
+    const xapp = slackXappDraft.trim();
+    const xoxb = slackXoxbDraft.trim();
+    const nextErrors: { xapp?: string; xoxb?: string } = {};
+    if ((!slack.connected && !xapp) || (xapp && !xapp.startsWith('xapp-'))) {
+      nextErrors.xapp = t('settings.connectors.slack.validationXapp');
+    }
+    if ((!slack.connected && !xoxb) || (xoxb && !xoxb.startsWith('xoxb-'))) {
+      nextErrors.xoxb = t('settings.connectors.slack.validationXoxb');
+    }
+    if (nextErrors.xapp || nextErrors.xoxb) {
+      setSlackErrors(nextErrors);
+      if (nextErrors.xapp) {
+        slackXappRef.current?.focus();
+      } else if (nextErrors.xoxb) {
+        slackXoxbRef.current?.focus();
+      }
+      return;
+    }
     setSlackBusy(true);
+    setSlackErrors({});
     setErrorBanner(null);
     try {
       const channels = slackChannelsDraft
@@ -521,8 +587,8 @@ export function ConnectorsSettingsSection({
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ...(slackXappDraft.trim() ? { xappToken: slackXappDraft.trim() } : {}),
-          ...(slackXoxbDraft.trim() ? { xoxbToken: slackXoxbDraft.trim() } : {}),
+          ...(xapp ? { xappToken: xapp } : {}),
+          ...(xoxb ? { xoxbToken: xoxb } : {}),
           allowedChannels: channels,
         }),
       });
@@ -532,15 +598,25 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.slack) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+        const rawMsg = data.error || '';
+        const message = localizeConnectorErr(data.error, t('settings.connectors.saveError'));
+        if (/xoxb|bot[\s_-]?token/i.test(rawMsg)) {
+          setSlackErrors({ xoxb: message });
+          slackXoxbRef.current?.focus();
+        } else {
+          setSlackErrors({ xapp: message });
+          slackXappRef.current?.focus();
+        }
         return;
       }
       setSlack({ ...DEFAULT_SLACK, ...data.slack });
       setSlackXappDraft('');
       setSlackXoxbDraft('');
+      setSlackErrors({});
       onChanged?.();
     } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
+      setSlackErrors({ xapp: t('settings.connectors.saveError') });
+      slackXappRef.current?.focus();
     } finally {
       setSlackBusy(false);
     }
@@ -597,8 +673,13 @@ export function ConnectorsSettingsSection({
 
   const handleConnectTelegram = async () => {
     const trimmed = tgTokenDraft.trim();
-    if (!trimmed && !telegram.connected) return;
+    if ((!telegram.connected && !trimmed) || (trimmed && !trimmed.includes(':'))) {
+      setTgTokenError(t('settings.connectors.telegram.validationToken'));
+      tgTokenRef.current?.focus();
+      return;
+    }
     setTgBusy(true);
+    setTgTokenError(null);
     setErrorBanner(null);
     try {
       const res = await hubFetch('/api/connectors/telegram/connect', {
@@ -615,14 +696,17 @@ export function ConnectorsSettingsSection({
         error?: string;
       };
       if (!res.ok || !data.ok || !data.telegram) {
-        setErrorBanner(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+        setTgTokenError(localizeConnectorErr(data.error, t('settings.connectors.saveError')));
+        tgTokenRef.current?.focus();
         return;
       }
       setTelegram({ ...DEFAULT_TELEGRAM, ...data.telegram });
       setTgTokenDraft('');
+      setTgTokenError(null);
       onChanged?.();
     } catch {
-      setErrorBanner(t('settings.connectors.saveError'));
+      setTgTokenError(t('settings.connectors.saveError'));
+      tgTokenRef.current?.focus();
     } finally {
       setTgBusy(false);
     }
@@ -970,7 +1054,10 @@ export function ConnectorsSettingsSection({
                           label: t('settings.connectors.github.modeManual'),
                         },
                       ]}
-                      onValueChange={(val) => setGhSetupMode(val as 'manifest' | 'manual')}
+                      onValueChange={(val) => {
+                        setGhSetupMode(val as 'manifest' | 'manual');
+                        setGhManualErrors({});
+                      }}
                     />
                   </div>
 
@@ -1005,46 +1092,80 @@ export function ConnectorsSettingsSection({
                       </div>
                     </div>
                   ) : (
-                    <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
+                    <form
+                      className="hi0-macset__row hi0-macset__row--col"
+                      style={{ gap: 10 }}
+                      noValidate
+                      onSubmit={(ev) => {
+                        ev.preventDefault();
+                        void handleSaveManualGitHub();
+                      }}
+                    >
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
                         <Input
+                          ref={ghAppIdRef}
                           label={t('settings.connectors.github.appIdLabel')}
+                          description={t('settings.connectors.github.appIdHint')}
+                          error={ghManualErrors.appId}
+                          required
                           value={ghManualAppId}
                           placeholder="1049201"
                           disabled={ghBusy}
-                          onChange={(ev) => setGhManualAppId(ev.currentTarget.value)}
+                          onChange={(ev) => {
+                            setGhManualAppId(ev.currentTarget.value);
+                            if (ghManualErrors.appId) {
+                              setGhManualErrors((prev) => ({ ...prev, appId: undefined }));
+                            }
+                          }}
                         />
                         <Input
+                          ref={ghSlugRef}
                           label={t('settings.connectors.github.appSlugLabel')}
+                          description={t('settings.connectors.github.appSlugHint')}
+                          error={ghManualErrors.slug}
+                          required
                           value={ghManualSlug}
                           placeholder="acme-hi0"
                           disabled={ghBusy}
-                          onChange={(ev) => setGhManualSlug(ev.currentTarget.value)}
+                          onChange={(ev) => {
+                            setGhManualSlug(ev.currentTarget.value);
+                            if (ghManualErrors.slug) {
+                              setGhManualErrors((prev) => ({ ...prev, slug: undefined }));
+                            }
+                          }}
                         />
                       </div>
                       <div style={{ width: '100%' }}>
                         <PasswordField
+                          ref={ghPemRef}
                           label={t('settings.connectors.github.pemLabel')}
+                          description={t('settings.connectors.github.pemHint')}
+                          error={ghManualErrors.pem}
+                          required
                           value={ghManualPem}
                           placeholder={t('settings.connectors.github.pemPlaceholder')}
                           revealAriaLabel={t('settings.connectors.revealSecretAria')}
                           concealAriaLabel={t('settings.connectors.concealSecretAria')}
                           disabled={ghBusy}
-                          onChange={(ev) => setGhManualPem(ev.currentTarget.value)}
+                          onChange={(ev) => {
+                            setGhManualPem(ev.currentTarget.value);
+                            if (ghManualErrors.pem) {
+                              setGhManualErrors((prev) => ({ ...prev, pem: undefined }));
+                            }
+                          }}
                         />
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'flex-end', width: '100%' }}>
                         <Button
+                          type="submit"
                           size="sm"
                           variant="primary"
                           loading={ghBusy}
-                          disabled={!ghManualAppId.trim() || !ghManualSlug.trim() || !ghManualPem.trim()}
-                          onClick={() => void handleSaveManualGitHub()}
                         >
                           {t('settings.connectors.github.saveManualAction')}
                         </Button>
                       </div>
-                    </div>
+                    </form>
                   )}
                 </>
               ) : null}
@@ -1257,10 +1378,22 @@ export function ConnectorsSettingsSection({
                 </span>
               </div>
 
-              <div className="hi0-macset__row hi0-macset__row--col" style={{ gap: 10 }}>
+              <form
+                className="hi0-macset__row hi0-macset__row--col"
+                style={{ gap: 10 }}
+                noValidate
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  void handleSaveSlack();
+                }}
+              >
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, width: '100%' }}>
                   <PasswordField
+                    ref={slackXappRef}
                     label={t('settings.connectors.slack.xappLabel')}
+                    description={t('settings.connectors.slack.xappHint')}
+                    error={slackErrors.xapp}
+                    required={!slack.connected}
                     value={slackXappDraft}
                     placeholder={
                       slack.connected
@@ -1270,10 +1403,19 @@ export function ConnectorsSettingsSection({
                     revealAriaLabel={t('settings.connectors.revealSecretAria')}
                     concealAriaLabel={t('settings.connectors.concealSecretAria')}
                     disabled={slackBusy}
-                    onChange={(ev) => setSlackXappDraft(ev.currentTarget.value)}
+                    onChange={(ev) => {
+                      setSlackXappDraft(ev.currentTarget.value);
+                      if (slackErrors.xapp) {
+                        setSlackErrors((prev) => ({ ...prev, xapp: undefined }));
+                      }
+                    }}
                   />
                   <PasswordField
+                    ref={slackXoxbRef}
                     label={t('settings.connectors.slack.xoxbLabel')}
+                    description={t('settings.connectors.slack.xoxbHint')}
+                    error={slackErrors.xoxb}
+                    required={!slack.connected}
                     value={slackXoxbDraft}
                     placeholder={
                       slack.connected
@@ -1283,7 +1425,12 @@ export function ConnectorsSettingsSection({
                     revealAriaLabel={t('settings.connectors.revealSecretAria')}
                     concealAriaLabel={t('settings.connectors.concealSecretAria')}
                     disabled={slackBusy}
-                    onChange={(ev) => setSlackXoxbDraft(ev.currentTarget.value)}
+                    onChange={(ev) => {
+                      setSlackXoxbDraft(ev.currentTarget.value);
+                      if (slackErrors.xoxb) {
+                        setSlackErrors((prev) => ({ ...prev, xoxb: undefined }));
+                      }
+                    }}
                   />
                 </div>
 
@@ -1298,20 +1445,15 @@ export function ConnectorsSettingsSection({
                     />
                   </div>
                   <Button
+                    type="submit"
                     size="sm"
                     variant="primary"
                     loading={slackBusy}
-                    disabled={
-                      !slack.connected &&
-                      (!slackXappDraft.trim().startsWith('xapp-') ||
-                        !slackXoxbDraft.trim().startsWith('xoxb-'))
-                    }
-                    onClick={() => void handleSaveSlack()}
                   >
                     {t('settings.connectors.slack.saveConnectAction')}
                   </Button>
                 </div>
-              </div>
+              </form>
             </div>
           ) : null}
         </div>
@@ -1422,11 +1564,22 @@ export function ConnectorsSettingsSection({
                 </div>
               ) : null}
 
-              <div className="hi0-macset__row hi0-macset__row--col">
+              <form
+                className="hi0-macset__row hi0-macset__row--col"
+                noValidate
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  void handleConnectTelegram();
+                }}
+              >
                 <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <PasswordField
+                      ref={tgTokenRef}
                       label={t('settings.connectors.telegram.tokenLabel')}
+                      description={t('settings.connectors.telegram.tokenHint')}
+                      error={tgTokenError ?? undefined}
+                      required={!telegram.connected}
                       value={tgTokenDraft}
                       placeholder={
                         telegram.connected
@@ -1436,20 +1589,24 @@ export function ConnectorsSettingsSection({
                       revealAriaLabel={t('settings.connectors.revealSecretAria')}
                       concealAriaLabel={t('settings.connectors.concealSecretAria')}
                       disabled={tgBusy}
-                      onChange={(ev) => setTgTokenDraft(ev.currentTarget.value)}
+                      onChange={(ev) => {
+                        setTgTokenDraft(ev.currentTarget.value);
+                        if (tgTokenError) {
+                          setTgTokenError(null);
+                        }
+                      }}
                     />
                   </div>
                   <Button
+                    type="submit"
                     size="sm"
                     variant="primary"
                     loading={tgBusy}
-                    disabled={!telegram.connected && !tgTokenDraft.trim().includes(':')}
-                    onClick={() => void handleConnectTelegram()}
                   >
                     {t('settings.connectors.telegram.saveConnectAction')}
                   </Button>
                 </div>
-              </div>
+              </form>
 
               {/* 1-Click 6-Digit Pairing Flow */}
               {telegram.connected ? (

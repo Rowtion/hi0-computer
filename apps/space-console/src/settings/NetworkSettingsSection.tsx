@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Shield, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { Alert, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
@@ -59,6 +59,14 @@ export function NetworkSettingsSection({
   const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
+  const domainInputRef = useRef<HTMLInputElement>(null);
+  const errorBoundToDomainField = egressMode === 'allowlist';
+  const domainFieldError =
+    errorBoundToDomainField && egressError
+      ? egressError.hint
+        ? `${egressError.summary} ${egressError.hint}`
+        : egressError.summary
+      : undefined;
 
   const loadPreferences = useCallback(async () => {
     try {
@@ -96,13 +104,13 @@ export function NetworkSettingsSection({
   }, [active, loadPreferences]);
 
   useEffect(() => {
-    if (egressError) {
+    if (egressError && !errorBoundToDomainField) {
       const message = egressError.hint
         ? `${egressError.summary} ${egressError.hint}`
         : egressError.summary;
       announce(message, { politeness: 'assertive' });
     }
-  }, [announce, egressError]);
+  }, [announce, egressError, errorBoundToDomainField]);
 
   useEffect(() => {
     if (restartRequired) {
@@ -194,11 +202,23 @@ export function NetworkSettingsSection({
       .split(/[\s,;]+/)
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
-    if (rawTokens.length === 0) return;
+    if (rawTokens.length === 0) {
+      const validationMsg = t('settings.network.validationDomainRequired');
+      setEgressError({
+        summary: validationMsg,
+        hint: '',
+        message: validationMsg,
+        technicalDetail: null,
+      });
+      domainInputRef.current?.focus();
+      return;
+    }
     const merged = Array.from(new Set([...allowedDomains, ...rawTokens]));
     const ok = await saveNetworkPolicy({ mode: 'allowlist', allowedDomains: merged });
     if (ok) {
       setDomainDraft('');
+    } else {
+      domainInputRef.current?.focus();
     }
   };
 
@@ -239,31 +259,40 @@ export function NetworkSettingsSection({
 
         {egressMode === 'allowlist' ? (
           <div className="hi0-macset__row hi0-macset__row--col">
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}>
+            <form
+              noValidate
+              style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                void handleAddDomains();
+              }}
+            >
               <div style={{ flex: 1, minWidth: 0 }}>
                 <Input
+                  ref={domainInputRef}
                   label={t('settings.network.allowedDomainsAria')}
+                  description={t('settings.network.domainDelimiterHint')}
+                  error={domainFieldError}
                   value={domainDraft}
                   disabled={savingNetwork}
                   placeholder={t('settings.network.domainPlaceholder')}
-                  onChange={(ev) => setDomainDraft(ev.currentTarget.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter') {
-                      ev.preventDefault();
-                      handleAddDomains();
+                  onChange={(ev) => {
+                    setDomainDraft(ev.currentTarget.value);
+                    if (egressError) {
+                      setEgressError(null);
                     }
                   }}
                 />
               </div>
               <Button
+                type="submit"
                 size="sm"
                 variant="secondary"
-                disabled={savingNetwork || !domainDraft.trim()}
-                onClick={handleAddDomains}
+                disabled={savingNetwork}
               >
                 {t('settings.network.addDomain')}
               </Button>
-            </div>
+            </form>
             {allowedDomains.length > 0 ? (
               <div className="hi0-mcp-caps__chips" style={{ marginTop: 8 }}>
                 {allowedDomains.map((domain) => (
@@ -307,11 +336,15 @@ export function NetworkSettingsSection({
           </div>
         ) : null}
 
-        {egressError ? (
+        {egressError && !errorBoundToDomainField ? (
           <div className="hi0-macset__row hi0-macset__row--col">
             <Alert tone="danger" role="" title={egressError.summary}>
               {egressError.hint}
             </Alert>
+            <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
+          </div>
+        ) : egressError && egressError.technicalDetail ? (
+          <div className="hi0-macset__row hi0-macset__row--col">
             <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
           </div>
         ) : null}
