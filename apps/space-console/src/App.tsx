@@ -765,16 +765,18 @@ export function App() {
     toasts,
     pushToast: pushFeedbackToast,
     dismissToast,
+    pauseToast,
+    resumeToast,
     notifyWarning,
   } = useActionFeedback();
   const setupModalOpenRef = useRef(false);
   const pendingSetupToastsRef = useRef<
-    Array<{ toast: DesktopToastInput; durationMs: number }>
+    Array<{ toast: DesktopToastInput; durationMs?: number }>
   >([]);
   const seenLaunchIssuesRef = useRef<Set<string>>(new Set());
 
   const pushDesktopToast = useCallback(
-    (toast: DesktopToastInput, durationMs = 5500) => {
+    (toast: DesktopToastInput, durationMs?: number) => {
       if (setupModalOpenRef.current) {
         pendingSetupToastsRef.current = [
           ...pendingSetupToastsRef.current.slice(-2),
@@ -821,35 +823,29 @@ export function App() {
                 .slice(0, 2)
                 .map((f) => `${f.filename}: ${f.error}`)
                 .join(' · ');
-        pushDesktopToast(
-          {
-            id: toastId,
-            title: t('outputs.upload.toastFailedTitle'),
-            body,
-            tone: 'warning',
-            createdAt: new Date().toISOString(),
-          },
-          7500,
-        );
+        pushDesktopToast({
+          id: toastId,
+          title: t('outputs.upload.toastFailedTitle'),
+          body,
+          tone: 'warning',
+          createdAt: new Date().toISOString(),
+        });
         return;
       }
 
       const firstErr = failed[0];
-      pushDesktopToast(
-        {
-          id: toastId,
-          title: t('outputs.upload.toastPartialTitle', {
-            uploaded: uploaded.length,
-            total: uploaded.length + failed.length,
-          }),
-          body: firstErr
-            ? `${uploaded[0]?.path ?? ''} · ${firstErr.filename}: ${firstErr.error}`
-            : uploaded.map((f) => f.path).join(', '),
-          tone: 'warning',
-          createdAt: new Date().toISOString(),
-        },
-        7500,
-      );
+      pushDesktopToast({
+        id: toastId,
+        title: t('outputs.upload.toastPartialTitle', {
+          uploaded: uploaded.length,
+          total: uploaded.length + failed.length,
+        }),
+        body: firstErr
+          ? `${uploaded[0]?.path ?? ''} · ${firstErr.filename}: ${firstErr.error}`
+          : uploaded.map((f) => f.path).join(', '),
+        tone: 'warning',
+        createdAt: new Date().toISOString(),
+      });
     },
     [pushDesktopToast, t],
   );
@@ -4212,6 +4208,8 @@ export function App() {
           toasts={toasts}
           topBarOffset={toastTopOffset}
           onDismissToast={dismissToast}
+          onPauseToast={pauseToast}
+          onResumeToast={resumeToast}
         />
       ) : null}
       {/* Fallback quiet activity pill only when activity drawer has no entries yet */}

@@ -4,6 +4,11 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { copyTextToClipboard } from '../src/lib/clipboard';
+import {
+  appendToastWithCap,
+  createToastTimerController,
+  resolveToastDurationMs,
+} from '../src/lib/action-feedback';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = join(__dirname, '../src');
@@ -304,4 +309,139 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
   assert.match(stageSrc, /el\.removeEventListener\('cut',\s*onExplicitCopyOrCut,\s*true\)/);
   assert.match(stageSrc, /el\.removeEventListener\('keydown',\s*onCopyShortcutKeyDown,\s*true\)/);
   assert.match(stageSrc, /if \(clipboardSyncTimer !== undefined\) \{\s*window\.clearTimeout\(clipboardSyncTimer\);/);
+});
+
+test('resolveToastDurationMs defaults warnings to persistent (0ms) while keeping info/success timed', () => {
+  assert.equal(resolveToastDurationMs('warning'), 0);
+  assert.equal(resolveToastDurationMs('info'), 5500);
+  assert.equal(resolveToastDurationMs('success'), 5500);
+  // Explicit caller durations continue to be respected
+  assert.equal(resolveToastDurationMs('warning', 4000), 4000);
+  assert.equal(resolveToastDurationMs('info', 0), 0);
+  assert.equal(resolveToastDurationMs('success', 9000), 9000);
+});
+
+test('createToastTimerController pauses and resumes from remaining time with 1500ms floor and multi-reason support', () => {
+  let nowMs = 1000;
+  let nextHandle = 1;
+  const scheduled = new Map<number, { cb: () => void; delay: number; cleared: boolean }>();
+  const expired: string[] = [];
+
+  const controller = createToastTimerController({
+    onExpire: (id) => expired.push(id),
+    now: () => nowMs,
+    setTimeoutFn: (cb, ms) => {
+      const handle = nextHandle++;
+      scheduled.set(handle, { cb, delay: ms, cleared: false });
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeoutFn: (handle) => {
+      const entry = scheduled.get(handle as unknown as number);
+      if (entry) entry.cleared = true;
+    },
+  });
+
+  // Persistent warning (durationMs = 0) creates no timer
+  controller.schedule('warn-1', 0);
+  assert.equal(controller.getEntry('warn-1'), undefined);
+  assert.equal(controller.size(), 0);
+
+  // Timed info toast schedules for 5500ms
+  controller.schedule('info-1', 5500);
+  assert.equal(controller.size(), 1);
+  const firstHandle = controller.getEntry('info-1')?.timeoutId as unknown as number;
+  assert.equal(scheduled.get(firstHandle)?.delay, 5500);
+
+  // Advance 2000ms and pause on hover -> 3500ms remaining
+  nowMs += 2000;
+  controller.pause('info-1', 'hover');
+  assert.equal(scheduled.get(firstHandle)?.cleared, true);
+  assert.equal(controller.getEntry('info-1')?.remainingMs, 3500);
+  assert.equal(controller.getEntry('info-1')?.timeoutId, null);
+
+  // Add focus pause while hovered; leaving hover must keep timer paused
+  nowMs += 500;
+  controller.pause('info-1', 'focus');
+  controller.resume('info-1', 'hover');
+  assert.equal(controller.getEntry('info-1')?.timeoutId, null);
+  assert.equal(controller.getEntry('info-1')?.pauseReasons.has('focus'), true);
+
+  // Clearing focus resumes with remaining 3500ms
+  controller.resume('info-1', 'focus');
+  const secondHandle = controller.getEntry('info-1')?.timeoutId as unknown as number;
+  assert.notEqual(secondHandle, null);
+  assert.equal(scheduled.get(secondHandle)?.delay, 3500);
+
+  // Advance 3200ms (only 300ms left), pause on visibility, then resume -> clamped to 1500ms floor
+  nowMs += 3200;
+  controller.pauseAll('visibility');
+  assert.equal(scheduled.get(secondHandle)?.cleared, true);
+  assert.equal(controller.getEntry('info-1')?.remainingMs, 300);
+
+  nowMs += 10_000;
+  controller.resumeAll('visibility');
+  const thirdHandle = controller.getEntry('info-1')?.timeoutId as unknown as number;
+  assert.equal(scheduled.get(thirdHandle)?.delay, 1500);
+
+  // Firing the resumed timer expires the toast and cleans up the map
+  scheduled.get(thirdHandle)?.cb();
+  assert.deepEqual(expired, ['info-1']);
+  assert.equal(controller.size(), 0);
+});
+
+test('appendToastWithCap reports evicted IDs and controller clears timers on cap eviction and clearAll', () => {
+  const clearedHandles: number[] = [];
+  let nextHandle = 1;
+  const controller = createToastTimerController({
+    onExpire: () => undefined,
+    setTimeoutFn: () => (nextHandle++) as unknown as ReturnType<typeof setTimeout>,
+    clearTimeoutFn: (handle) => {
+      clearedHandles.push(handle as unknown as number);
+    },
+  });
+
+  let list: Array<{ id: string; title: string; tone: 'info' | 'success' | 'warning' }> = [];
+  for (const id of ['t1', 't2', 't3', 't4']) {
+    const { next, evictedIds } = appendToastWithCap(list, { id, title: id, tone: 'info' });
+    for (const evictedId of evictedIds) {
+      controller.clear(evictedId);
+    }
+    list = next;
+    controller.schedule(id, 5500);
+  }
+
+  assert.deepEqual(
+    list.map((t) => t.id),
+    ['t2', 't3', 't4'],
+  );
+  assert.equal(controller.getEntry('t1'), undefined);
+  assert.equal(controller.size(), 3);
+  assert.deepEqual(clearedHandles, [1]);
+
+  controller.clearAll();
+  assert.equal(controller.size(), 0);
+  assert.deepEqual(clearedHandles, [1, 2, 3, 4]);
+});
+
+test('DesktopToastLayer and App.tsx wire hover/focus pause handlers and persistent warning defaults', () => {
+  const layerSrc = readFileSync(join(SRC_DIR, 'agent-island/DesktopToastLayer.tsx'), 'utf8');
+  assert.match(layerSrc, /onPauseToast\?: \(id: string\) => void/);
+  assert.match(layerSrc, /onResumeToast\?: \(id: string\) => void/);
+  assert.match(layerSrc, /onPointerEnter=\{\(\) => handlePointerEnter\(toast\.id\)\}/);
+  assert.match(layerSrc, /onPointerLeave=\{\(\) => handlePointerLeave\(toast\.id\)\}/);
+  assert.match(layerSrc, /onFocusCapture=\{\(\) => handleFocusCapture\(toast\.id\)\}/);
+  assert.match(layerSrc, /onBlurCapture=\{\(event\) => handleBlurCapture\(toast\.id, event\)\}/);
+  assert.match(layerSrc, /event\.currentTarget\.contains\(event\.relatedTarget as Node \| null\)/);
+
+  const feedbackSrc = readFileSync(join(SRC_DIR, 'lib/action-feedback.tsx'), 'utf8');
+  assert.match(feedbackSrc, /document\.visibilityState === 'hidden'/);
+  assert.match(feedbackSrc, /document\.addEventListener\('visibilitychange'/);
+  assert.match(feedbackSrc, /durationMs = 0/);
+
+  const appSrc = readFileSync(join(SRC_DIR, 'App.tsx'), 'utf8');
+  assert.match(appSrc, /onPauseToast=\{pauseToast\}/);
+  assert.match(appSrc, /onResumeToast=\{resumeToast\}/);
+  assert.match(appSrc, /\(toast: DesktopToastInput, durationMs\?: number\)/);
+  assert.doesNotMatch(appSrc, /toastFailedTitle[\s\S]{0,200}7500/);
+  assert.doesNotMatch(appSrc, /toastPartialTitle[\s\S]{0,260}7500/);
 });
