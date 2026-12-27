@@ -102,11 +102,11 @@ test('Hi0ShellRail renders Material Design 3 Floating Navigation Rail (FAB + rea
     }),
   );
 
-  // Material Design 3 Floating Rail with real sections: desktops, space, settings
+  // Material Design 3 Floating Rail with real sections: desktops, space, settings (no redundant + FAB)
   assert.match(html, /data-shell-form="material"/);
   assert.match(html, /data-shell-layout="floating"/);
   assert.match(html, /data-rail-card="main"/);
-  assert.match(html, /data-rail-action="new-task"/);
+  assert.doesNotMatch(html, /data-rail-action="new-task"/);
 
   // Renders ONLY real desktops (Home, Task 1, Task 2, External Claude) — ZERO fake empty slots
   assert.match(html, /data-desktop-id="home"/);

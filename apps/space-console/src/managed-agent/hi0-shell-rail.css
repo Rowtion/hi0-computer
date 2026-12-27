@@ -87,7 +87,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 10px 6px;
+  padding: 12px 6px;
   gap: 6px;
   border-radius: var(--md-sys-shape-corner-xl-increased);
   background: var(--hi0-shell-rail-bg);
@@ -135,44 +135,6 @@
   flex-direction: column;
   align-items: center;
   gap: 4px;
-}
-
-/* ── M3 Small Squircle FAB (+) at Top of Navigation Rail ── */
-.hi0-m3-rail__fab {
-  width: 40px;
-  height: 40px;
-  margin-bottom: 4px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--md-sys-shape-corner-lg);
-  background: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
-  border: 0;
-  box-shadow: var(--md-sys-elevation-1);
-  transition:
-    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
-    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
-    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
-}
-
-.hi0-m3-rail__fab:hover {
-  background: color-mix(
-    in oklab,
-    var(--md-sys-color-primary-container) 92%,
-    var(--md-sys-color-on-primary-container) 8%
-  );
-  box-shadow: var(--md-sys-elevation-2);
-}
-
-.hi0-m3-rail__fab:active {
-  transform: scale(0.95);
-}
-
-.hi0-m3-rail__fab:focus-visible {
-  outline: var(--hi0-focus-ring-width) solid var(--md-sys-color-primary);
-  outline-offset: var(--hi0-focus-ring-offset);
 }
 
 /* ── M3 Tonal Dividers ── */

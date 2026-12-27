@@ -87,10 +87,6 @@
   stroke-width: 1;
 }
 
-.hi0-shellset__svg-fab {
-  fill: var(--md-sys-color-primary-container);
-}
-
 .hi0-shellset__svg-active-pill {
   fill: var(--md-sys-color-secondary-container);
 }

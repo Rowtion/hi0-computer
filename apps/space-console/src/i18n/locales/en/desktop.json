@@ -749,7 +749,6 @@
   "settings.general.resumeSuccess": "VM resumed",
   "settings.general.resumeFailed": "Failed to resume VM",
   "shellRail.aria": "Virtual desktops rail",
-  "shellRail.newTaskAria": "Start a new task with Hi0",
   "shellRail.homeLabel": "H",
   "shellRail.homeAria": "Home Desktop (⌘0)",
   "shellRail.taskDesktopAria": "Desktop {{slot}}: {{title}}",

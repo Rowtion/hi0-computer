@@ -5,7 +5,6 @@ import {
   Home,
   Layers,
   LayoutGrid,
-  Plus,
   Settings,
   Terminal,
   X,
@@ -63,7 +62,6 @@ export interface Hi0ShellRailProps {
   settingsOpen?: boolean;
   onSelectDesktop: (desktopId: 'home' | string) => void;
   onCloseTaskDesktop: (sessionId: string) => void;
-  onStartNewDesktop?: () => void;
   onToggleArtifactsLibrary: () => void;
   onOpenFiles?: () => void;
   onToggleLaunchpad?: () => void;
@@ -84,7 +82,6 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
   settingsOpen = false,
   onSelectDesktop,
   onCloseTaskDesktop,
-  onStartNewDesktop,
   onToggleArtifactsLibrary,
   onOpenFiles,
   onToggleLaunchpad,
@@ -125,19 +122,6 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
 
   const renderDesktopsGroup = () => (
     <div className="hi0-m3-rail__group hi0-m3-rail__group--primary" data-rail-section="desktops">
-      {/* M3 Small FAB (+): start a new task via Spirit Orb */}
-      <ChromeButton
-        className="hi0-m3-rail__fab"
-        data-rail-action="new-task"
-        aria-label={t('shellRail.newTaskAria' as never)}
-        onClick={() => {
-          if (onStartNewDesktop) onStartNewDesktop();
-          else onSelectDesktop('home');
-        }}
-      >
-        <Plus size={19} strokeWidth={2.2} aria-hidden="true" />
-      </ChromeButton>
-
       {/* Desktop 0: Home */}
       <div className="hi0-m3-rail__slot">
         <ChromeButton

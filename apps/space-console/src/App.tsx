@@ -4669,10 +4669,6 @@ export function App() {
                   settingsOpen={settingsOpen}
                   onSelectDesktop={handleSelectDesktop}
                   onCloseTaskDesktop={handleCloseTaskDesktop}
-                  onStartNewDesktop={() => {
-                    handleSelectDesktop('home');
-                    requestOrbStage('capsule');
-                  }}
                   onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
                   onOpenFiles={() => {
                     markOutputsSeen();

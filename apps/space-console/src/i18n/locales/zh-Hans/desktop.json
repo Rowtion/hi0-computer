@@ -749,7 +749,6 @@
   "settings.general.resumeSuccess": "虚拟机已恢复运行",
   "settings.general.resumeFailed": "恢复虚拟机失败",
   "shellRail.aria": "虚拟桌面导航栏",
-  "shellRail.newTaskAria": "新建任务或呼出灵球",
   "shellRail.homeLabel": "主",
   "shellRail.homeAria": "主桌面 (⌘0)",
   "shellRail.taskDesktopAria": "桌面 {{slot}}：{{title}}",

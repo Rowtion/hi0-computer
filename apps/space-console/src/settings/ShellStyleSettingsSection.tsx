@@ -69,47 +69,40 @@ function M3RailSchematicPreview({
             className={railClass}
           />
           <rect
-            x={(isRight ? 167 : 17) - 3.5}
-            y="11"
-            width="7"
-            height="7"
-            rx="2.2"
-            className="hi0-shellset__svg-fab"
-          />
-          <rect
             x={(isRight ? 167 : 17) - 4.2}
-            y="24"
+            y="14"
             width="8.4"
             height="5.2"
             rx="2.6"
             className="hi0-shellset__svg-active-pill"
           />
-          <circle cx={isRight ? 167 : 17} cy="37" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={isRight ? 167 : 17} cy="45" r="1.5" className="hi0-shellset__svg-dot" />
+          <line x1={(isRight ? 167 : 17) - 3} y1="24" x2={(isRight ? 167 : 17) + 3} y2="24" className="hi0-shellset__svg-sep" />
+          <circle cx={isRight ? 167 : 17} cy="31" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={isRight ? 167 : 17} cy="39" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={isRight ? 167 : 17} cy="47" r="1.5" className="hi0-shellset__svg-dot" />
           <circle cx={isRight ? 167 : 17} cy="90" r="1.6" className="hi0-shellset__svg-dot" />
         </g>
       ) : layout === 'split' ? (
         <g>
-          <rect x={railX} y="16" width="12" height="32" rx="6" className={railClass} />
-          <rect x={railCx - 3.4} y="20" width="6.8" height="6.8" rx="2" className="hi0-shellset__svg-fab" />
-          <rect x={railCx - 3.8} y="31" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
-          <circle cx={railCx} cy="41.5" r="1.4" className="hi0-shellset__svg-dot" />
+          <rect x={railX} y="20" width="12" height="24" rx="6" className={railClass} />
+          <rect x={railCx - 3.8} y="25" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
+          <circle cx={railCx} cy="36.5" r="1.4" className="hi0-shellset__svg-dot" />
 
-          <rect x={railX} y="54" width="12" height="34" rx="6" className={railClass} />
-          <circle cx={railCx} cy="62" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={railCx} cy="71" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={railCx} cy="80" r="1.5" className="hi0-shellset__svg-dot" />
+          <rect x={railX} y="50" width="12" height="36" rx="6" className={railClass} />
+          <circle cx={railCx} cy="58" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="67" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="77" r="1.5" className="hi0-shellset__svg-dot" />
         </g>
       ) : (
         <g>
-          <rect x={railX} y="18" width="12" height="68" rx="6" className={railClass} />
-          <rect x={railCx - 3.4} y="22.5" width="6.8" height="6.8" rx="2" className="hi0-shellset__svg-fab" />
-          <rect x={railCx - 3.8} y="33.5" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
-          <line x1={railCx - 3} y1="44" x2={railCx + 3} y2="44" className="hi0-shellset__svg-sep" />
-          <circle cx={railCx} cy="51.5" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={railCx} cy="60" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={railCx} cy="68.5" r="1.5" className="hi0-shellset__svg-dot" />
-          <circle cx={railCx} cy="78" r="1.5" className="hi0-shellset__svg-dot" />
+          <rect x={railX} y="22" width="12" height="60" rx="6" className={railClass} />
+          <rect x={railCx - 3.8} y="28" width="7.6" height="4.8" rx="2.4" className="hi0-shellset__svg-active-pill" />
+          <line x1={railCx - 3} y1="38.5" x2={railCx + 3} y2="38.5" className="hi0-shellset__svg-sep" />
+          <circle cx={railCx} cy="46" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="54" r="1.5" className="hi0-shellset__svg-dot" />
+          <circle cx={railCx} cy="62" r="1.5" className="hi0-shellset__svg-dot" />
+          <line x1={railCx - 3} y1="68" x2={railCx + 3} y2="68" className="hi0-shellset__svg-sep" />
+          <circle cx={railCx} cy="74.5" r="1.5" className="hi0-shellset__svg-dot" />
         </g>
       )}
     </svg>
