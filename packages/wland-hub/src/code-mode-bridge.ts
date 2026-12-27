@@ -21,7 +21,7 @@ import {
 } from './code-mode-sdk.js';
 import {
   isToolResultSpillDescriptor,
-  pruneToolResultSpillDir,
+  scheduleToolResultSpillPrune,
   spillJsonPayloadToWorkspace,
   TOOL_RESULT_INLINE_MAX_BYTES,
   TOOL_RESULTS_REL_DIR,
@@ -560,9 +560,7 @@ export class CodeModeDispatcher {
           run.scriptResult = val;
           run.hasResult = true;
           if (spillWorkspaceDir) {
-            void pruneToolResultSpillDir(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR)).catch(
-              () => {},
-            );
+            scheduleToolResultSpillPrune(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR));
           }
           sendReply({ id: req.id, ok: true, data: { recorded: true } });
           return;
@@ -571,6 +569,7 @@ export class CodeModeDispatcher {
           const spillPromise = spillJsonPayloadToWorkspace(serialized, {
             workspaceDir: spillWorkspaceDir,
             runId: run.runId,
+            totalBytes: byteLen,
           })
             .then((descriptor) => {
               if (!run.settled) {

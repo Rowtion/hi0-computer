@@ -478,8 +478,8 @@ export function createSystemRouteHandler(deps: {
   };
   getSystemPreferences: () => SystemPreferences;
   saveSystemPreferences: (next: SystemPreferences) => void;
-  getExternalAgentAccessStatus?: () => ExternalAgentAccessStatus;
-  setExternalAgentAccess?: (enabled: boolean) => ExternalAgentAccessStatus;
+  getExternalAgentAccessStatus?: () => Promise<ExternalAgentAccessStatus> | ExternalAgentAccessStatus;
+  setExternalAgentAccess?: (enabled: boolean) => Promise<ExternalAgentAccessStatus> | ExternalAgentAccessStatus;
   getThemeState?: () => {
     theme: 'light' | 'dark' | null;
     preference: 'light' | 'dark' | 'system' | null;
@@ -1163,9 +1163,10 @@ export function createSystemRouteHandler(deps: {
         deps.sendJson(res, 501, { ok: false, error: 'External Agent Access management not configured' });
         return true;
       }
+      const status = await deps.getExternalAgentAccessStatus();
       deps.sendJson(res, 200, {
         ok: true,
-        ...deps.getExternalAgentAccessStatus(),
+        ...status,
       });
       return true;
     }
@@ -1180,7 +1181,7 @@ export function createSystemRouteHandler(deps: {
         deps.sendJson(res, 400, { ok: false, error: 'Body must include boolean "enabled"' });
         return true;
       }
-      const result = deps.setExternalAgentAccess(body.enabled);
+      const result = await deps.setExternalAgentAccess(body.enabled);
       deps.sendJson(res, 200, {
         ok: true,
         ...result,
@@ -1267,7 +1268,7 @@ export function createSystemRouteHandler(deps: {
       });
 
       if (externalAccessChanged) {
-        deps.setExternalAgentAccess?.(nextExternalAccess);
+        await deps.setExternalAgentAccess?.(nextExternalAccess);
       }
 
       if (localeChanged) {
