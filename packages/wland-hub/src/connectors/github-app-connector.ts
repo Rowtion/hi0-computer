@@ -111,7 +111,7 @@ export function buildGitHubAppManifest(input: BuildGitHubAppManifestInput): GitH
 
   return {
     name,
-    url: input.homepageUrl?.trim() || 'https://hi0.app',
+    url: input.homepageUrl?.trim() || 'https://hi0.dev',
     hook_attributes: {
       url: derivedWebhookUrl,
       active: false,

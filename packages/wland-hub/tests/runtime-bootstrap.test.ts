@@ -628,8 +628,8 @@ test('RuntimeBootstrapManager reuses verified cached archive with zero archive f
     try {
       const payload = gzipSync(Buffer.from(`hi0-wsl-rootfs-${mode}-`.repeat(2048), 'utf8'));
       const sha256 = createHash('sha256').update(payload).digest('hex');
-      const archiveUrl = `https://dl.hi0.app/runtime/v1/hi0-runtime-${mode}.tar.gz`;
-      const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
+      const archiveUrl = `https://dl.hi0.dev/runtime/v1/hi0-runtime-${mode}.tar.gz`;
+      const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
       let archiveFetchCount = 0;
       const fakeFetch: typeof fetch = async (input) => {
@@ -768,8 +768,8 @@ test('RuntimeBootstrapManager passes .tar.gz directly to WslVmDriver.loadImageAr
     const rawTar = Buffer.from('fake-wsl-rootfs-tar-content-'.repeat(1024), 'utf8');
     const gzPayload = gzipSync(rawTar);
     const sha256 = createHash('sha256').update(gzPayload).digest('hex');
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-amd64.tar.gz';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-amd64.tar.gz';
 
     const tarPath = join(dir, 'hi0-runtime_v1-amd64.tar');
     let importedArchivePath = '';
@@ -871,7 +871,7 @@ test('downloadParallelRanges preserves completed .chunks.json so retries do not 
     };
 
     const res1 = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/runtime.tar.gz',
+      url: 'https://dl.hi0.dev/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
       expectedSizeBytes: payload.length,
@@ -888,7 +888,7 @@ test('downloadParallelRanges preserves completed .chunks.json so retries do not 
 
     // Retry should see completed metadata and perform 0 Range GETs without truncating destPath (and omit inline sha256)
     const res2 = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/runtime.tar.gz',
+      url: 'https://dl.hi0.dev/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
       expectedSizeBytes: payload.length,
@@ -1140,8 +1140,8 @@ test('DockerVmDriver sets supportsGzipArchive=true and imports verified .tar.gz 
     const rawTar = Buffer.from('fake-docker-oci-tar-payload-'.repeat(1024), 'utf8');
     const gzPayload = gzipSync(rawTar);
     const sha256 = createHash('sha256').update(gzPayload).digest('hex');
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.tar.gz';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.tar.gz';
 
     const tarPath = join(dir, 'hi0-runtime_v1-amd64.tar');
     let loadArgs: string[] = [];
@@ -1221,8 +1221,8 @@ test('AppleContainerVmDriver streams gunzipped .tar.gz via stdin without creatin
     const rawTar = Buffer.from('fake-apple-oci-tar-payload-'.repeat(1024), 'utf8');
     const gzPayload = gzipSync(rawTar);
     const sha256 = createHash('sha256').update(gzPayload).digest('hex');
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz';
 
     const tarPath = join(dir, 'hi0-runtime_v1-arm64.tar');
     const capturedPath = join(dir, 'captured-stdin.tar');
@@ -1910,7 +1910,7 @@ test('RuntimeBootstrapManager cold boot with existing local image reaches ready 
     const mgr = new RuntimeBootstrapManager({
       driver,
       cacheDir: dir,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: stalledFetch,
       checkRemoteFreshness: true,
       freshnessCheckTimeoutMs: 5_000,
@@ -1940,8 +1940,8 @@ test('RuntimeBootstrapManager stages verified update in background after ready a
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-stage-'));
   const payloadV2 = Buffer.from('verified-v1.2.0-runtime-image-payload-'.repeat(256), 'utf8');
   const shaV2 = createHash('sha256').update(payloadV2).digest('hex');
-  const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-  const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar';
+  const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+  const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar';
 
   let manifestFetches = 0;
   let archiveFetches = 0;
@@ -2164,8 +2164,8 @@ test('RuntimeBootstrapManager deletes tampered staged archive on cold boot and f
 
 test('RuntimeBootstrapManager resetToIdle aborts in-flight background download cleanly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-reset-'));
-  const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-  const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar';
+  const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+  const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar';
 
   let downloadAborted = false;
   let downloadStartedResolve!: () => void;
@@ -2261,7 +2261,7 @@ test('RuntimeBootstrapManager imports bundled offline OCI image with zero networ
       arch: 'arm64',
       format: 'oci',
       version: '1.2.0',
-      url: `https://dl.hi0.app/runtime/v1/${tarName}`,
+      url: `https://dl.hi0.dev/runtime/v1/${tarName}`,
       sizeBytes: payload.byteLength,
       sha256: sha,
       compression: 'none',
@@ -2779,11 +2779,11 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     const mgr1 = new RuntimeBootstrapManager({
       driver: makeDriver(),
       cacheDir: join(dir, 'case1'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input) => {
         const url = String(input);
         requestedForUntrustedManifest.push(url);
-        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+        if (url === 'https://dl.hi0.dev/runtime/v1/manifest.json') {
           return new Response(
             JSON.stringify({
               image: 'hi0-runtime:v1',
@@ -2802,24 +2802,24 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     const snap1 = await mgr1.start();
     assert.equal(snap1.phase, 'error');
     assert.equal(snap1.errorCode, 'MANIFEST_FETCH_FAILED');
-    assert.deepEqual(requestedForUntrustedManifest, ['https://dl.hi0.app/runtime/v1/manifest.json']);
+    assert.deepEqual(requestedForUntrustedManifest, ['https://dl.hi0.dev/runtime/v1/manifest.json']);
 
     // 2. 302 redirect from official archive URL to loopback probe server is blocked with 0 probe hits
     const requestedForRedirect: string[] = [];
     const mgr2 = new RuntimeBootstrapManager({
       driver: makeDriver(),
       cacheDir: join(dir, 'case2'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input, init) => {
         const url = String(input);
         requestedForRedirect.push(url);
-        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+        if (url === 'https://dl.hi0.dev/runtime/v1/manifest.json') {
           return new Response(
             JSON.stringify({
               image: 'hi0-runtime:v1',
               arch: 'arm64',
               version: '1.2.0',
-              url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
               sizeBytes: 32 * 1024 * 1024,
               sha256: '0'.repeat(64),
             }),
@@ -2827,7 +2827,7 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
           );
         }
         assert.equal(init?.redirect, 'manual');
-        if (url === 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar') {
+        if (url === 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar') {
           return new Response(null, {
             status: 302,
             headers: { location: `http://127.0.0.1:${probePort}/internal-probe-canary` },
@@ -2853,11 +2853,11 @@ test('RuntimeBootstrapManager rejects untrusted manifest URLs and blocks 302 red
     const mgr3 = new RuntimeBootstrapManager({
       driver: makeDriver(),
       cacheDir: join(dir, 'case3'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input, init) => {
         const url = String(input);
         cdnRequested.push(url);
-        if (url === 'https://dl.hi0.app/runtime/v1/manifest.json') {
+        if (url === 'https://dl.hi0.dev/runtime/v1/manifest.json') {
           return new Response(
             JSON.stringify({
               image: 'hi0-runtime:v1',
@@ -2899,8 +2899,8 @@ test('AppleContainerVmDriver sets supportsZstdArchive=true and streams zstd-deco
     const rawTar = Buffer.from('fake-apple-oci-zstd-tar-payload-'.repeat(1024), 'utf8');
     const zstPayload = zstdCompressSync(rawTar);
     const sha256 = createHash('sha256').update(zstPayload).digest('hex');
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
 
     const tarPath = join(dir, 'hi0-runtime_v1-arm64.tar');
     const capturedPath = join(dir, 'captured-zstd-stdin.tar');
@@ -2988,8 +2988,8 @@ test('RuntimeBootstrapManager rejects corrupted .tar.zst with CHECKSUM_MISMATCH 
     const rawTar = Buffer.from('corrupt-zstd-payload-'.repeat(512), 'utf8');
     const zstPayload = zstdCompressSync(rawTar);
     const wrongSha = '0'.repeat(64);
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
 
     let loadCalled = false;
     const driver: RuntimeBootstrapDriver = {
@@ -3057,8 +3057,8 @@ test('DockerVmDriver imports .tar.zst via fallback zstd decompression and cleans
     const rawTar = Buffer.from('fake-docker-zstd-oci-tar-'.repeat(1024), 'utf8');
     const zstPayload = zstdCompressSync(rawTar);
     const sha256 = createHash('sha256').update(zstPayload).digest('hex');
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.tar.zst';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.tar.zst';
 
     const cacheOk = join(dir, 'cache-ok');
     const tarPathOk = join(cacheOk, 'hi0-runtime_v1-amd64.tar');
@@ -3189,8 +3189,8 @@ test('discoverBundledRuntimeImage and background staging preserve zstd compressi
       }),
     );
 
-    const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-    const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst';
     let importedBytes: Buffer | null = null;
     const driver: RuntimeBootstrapDriver = {
       image: 'hi0-runtime:v1',
@@ -3409,7 +3409,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
     const mgr1 = new RuntimeBootstrapManager({
       driver: driver1,
       cacheDir: join(dir, 'fg-ok'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input) => {
         const url = String(input);
         if (url.endsWith('/manifest.json')) {
@@ -3418,7 +3418,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
               image: 'hi0-runtime:v1',
               arch: 'arm64',
               version: '1.0.0',
-              url: 'https://dl.hi0.app/runtime/v1/image.tar',
+              url: 'https://dl.hi0.dev/runtime/v1/image.tar',
               sizeBytes: payloadV1.length,
               sha256: shaV1,
               compression: 'none',
@@ -3471,7 +3471,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
     const mgr2 = new RuntimeBootstrapManager({
       driver: driver2,
       cacheDir: bgCacheDir,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input) => {
         const url = String(input);
         if (url.endsWith('/manifest.json')) {
@@ -3480,7 +3480,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
               image: 'hi0-runtime:v1',
               arch: 'arm64',
               version: '2.0.0',
-              url: 'https://dl.hi0.app/runtime/v2/image.tar',
+              url: 'https://dl.hi0.dev/runtime/v2/image.tar',
               sizeBytes: payloadV2.length,
               sha256: shaV2,
               compression: 'none',
@@ -3518,7 +3518,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
         },
       },
       cacheDir: join(dir, 'fg-tampered'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async (input) => {
         const url = String(input);
         if (url.endsWith('/manifest.json')) {
@@ -3527,7 +3527,7 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
               image: 'hi0-runtime:v1',
               arch: 'arm64',
               version: '1.0.0',
-              url: 'https://dl.hi0.app/runtime/v1/tampered.tar',
+              url: 'https://dl.hi0.dev/runtime/v1/tampered.tar',
               sizeBytes: payloadV1.length,
               sha256: shaV1,
               compression: 'none',
@@ -3573,8 +3573,8 @@ test('runBackgroundFreshnessCheck promotes verified .part via renameFileWithRetr
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-bg-rename-retry-'));
   const payloadV2 = Buffer.from('staged-runtime-v2-payload-bytes', 'utf8');
   const shaV2 = createHash('sha256').update(payloadV2).digest('hex');
-  const manifestUrl = 'https://dl.hi0.app/runtime/manifest.json';
-  const archiveUrl = 'https://dl.hi0.app/runtime/hi0-runtime-v2-arm64.tar';
+  const manifestUrl = 'https://dl.hi0.dev/runtime/manifest.json';
+  const archiveUrl = 'https://dl.hi0.dev/runtime/hi0-runtime-v2-arm64.tar';
 
   const makeFetch = (): typeof fetch => async (input) => {
     const url = String(input);
@@ -3763,8 +3763,8 @@ test('runBackgroundFreshnessCheck tracks parallel Range chunk progress to auto-r
   payload[payload.byteLength - 1] = 0x66;
   const sha = createHash('sha256').update(payload).digest('hex');
 
-  const manifestUrl = 'https://dl.hi0.app/runtime/v1/manifest.json';
-  const archiveUrl = 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar';
+  const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+  const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar';
 
   const makeDriver = (): RuntimeBootstrapDriver => ({
     image: 'hi0-runtime:v1',

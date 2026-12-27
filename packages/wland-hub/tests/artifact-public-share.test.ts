@@ -40,8 +40,8 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
           JSON.stringify({
             ok: true,
             slug,
-            url: `https://${slug}.hi0.site/`,
-            referenceUrl: `https://${slug}.hi0.site/agent.md`,
+            url: `https://${slug}.hi0.app/`,
+            referenceUrl: `https://${slug}.hi0.app/agent.md`,
             version,
             updatedAt: Date.now(),
           }),
@@ -60,8 +60,8 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
           JSON.stringify({
             ok: true,
             slug: body.slug,
-            url: `https://${body.slug}.hi0.site/`,
-            referenceUrl: `https://${body.slug}.hi0.site/agent.md`,
+            url: `https://${body.slug}.hi0.app/`,
+            referenceUrl: `https://${body.slug}.hi0.app/agent.md`,
             version: rec.version,
             updatedAt: Date.now(),
           }),
@@ -95,14 +95,14 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
 
     const initial = mgr.getState(pub.artifact.id);
     assert.equal(initial.shared, false);
+    assert.equal(initial.configuredEndpoint, 'https://hi0.app');
 
     const published = await mgr.publish(pub.artifact.id, {
       slug: 'pomodoro-zen',
-      endpoint: 'https://hi0.site',
     });
     assert.equal(published.shared, true);
-    assert.equal(published.url, 'https://pomodoro-zen.hi0.site/');
-    assert.equal(published.referenceUrl, 'https://pomodoro-zen.hi0.site/agent.md');
+    assert.equal(published.url, 'https://pomodoro-zen.hi0.app/');
+    assert.equal(published.referenceUrl, 'https://pomodoro-zen.hi0.app/agent.md');
     assert.equal(published.outdated, false);
 
     // Publishing local v2 marks public share as outdated until synced
@@ -115,7 +115,7 @@ test('ArtifactPublicShareManager publishes, updates, renames, tracks outdated ve
     // Rename subdomain cleanly
     const renamed = await mgr.rename(pub.artifact.id, 'pomodoro-pro');
     assert.equal(renamed.slug, 'pomodoro-pro');
-    assert.equal(renamed.url, 'https://pomodoro-pro.hi0.site/');
+    assert.equal(renamed.url, 'https://pomodoro-pro.hi0.app/');
 
     // Unpublish cleans local record & remote state
     const unpub = await mgr.unpublish(pub.artifact.id);

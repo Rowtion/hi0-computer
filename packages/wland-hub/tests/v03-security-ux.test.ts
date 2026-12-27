@@ -724,7 +724,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     version: '0.4.0',
     platforms: {
       'darwin-arm64': {
-        url: 'https://dl.hi0.app/releases/v0.4.0/Hi0-0.4.0-arm64.dmg',
+        url: 'https://dl.hi0.dev/releases/v0.4.0/Hi0-0.4.0-arm64.dmg',
         sha256: 'a'.repeat(64),
       },
     },
@@ -776,7 +776,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
   });
   assert.equal(verified.ok, true);
   assert.equal(verified.signatureVerified, true);
-  assert.equal(verified.downloadUrl, 'https://dl.hi0.app/releases/v0.4.0/Hi0-0.4.0-arm64.dmg');
+  assert.equal(verified.downloadUrl, 'https://dl.hi0.dev/releases/v0.4.0/Hi0-0.4.0-arm64.dmg');
 
   // 1b. Even when unconfigured (no env key / empty pinned keys), forAutoApply strictly fails closed
   // on unsigned and forged manifests (and cannot be bypassed with requireSignature: false).
@@ -942,7 +942,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     });
     const badSubjSnap = await badSubjectUpdater.downloadAndStage({
       version: '0.4.0',
-      url: 'https://dl.hi0.app/releases/v0.4.0/Hi0-Setup-0.4.0.exe',
+      url: 'https://dl.hi0.dev/releases/v0.4.0/Hi0-Setup-0.4.0.exe',
       sha256: exeSha,
       sizeBytes: fakeExe.byteLength,
     });
@@ -968,7 +968,7 @@ test('P1-5: Update checker enforces pinned signature & blocks unsigned GitHub fa
     });
     const badThumbSnap = await badThumbUpdater.downloadAndStage({
       version: '0.4.0',
-      url: 'https://dl.hi0.app/releases/v0.4.0/Hi0-Setup-0.4.0.exe',
+      url: 'https://dl.hi0.dev/releases/v0.4.0/Hi0-Setup-0.4.0.exe',
       sha256: exeSha,
       sizeBytes: fakeExe.byteLength,
     });

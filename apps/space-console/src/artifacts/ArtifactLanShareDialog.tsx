@@ -460,7 +460,7 @@ export function ArtifactLanShareDialog({
                         type="url"
                         label={t('artifact.shareWebEndpointLabel')}
                         value={endpointInput}
-                        placeholder="https://hi0.site"
+                        placeholder="https://hi0.app"
                         spellCheck={false}
                         autoComplete="off"
                         description={endpointError ? undefined : t('artifact.shareWebEndpointHint')}
@@ -496,7 +496,7 @@ export function ArtifactLanShareDialog({
                       type="url"
                       label={t('artifact.shareWebEndpointLabel')}
                       value={endpointInput}
-                      placeholder="https://hi0.site"
+                      placeholder="https://hi0.app"
                       spellCheck={false}
                       autoComplete="off"
                       onChange={(ev) => setEndpointInput(ev.target.value)}

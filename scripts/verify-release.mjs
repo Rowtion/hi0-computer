@@ -4,7 +4,7 @@
  *
  * Verifies:
  *   1. Local build outputs & macOS Hi0.app / DMG artifact freshness (zero stale bundle drift)
- *   2. Remote dl.hi0.app slim runtime manifest & multi-arch artifact availability (unless --offline)
+ *   2. Remote dl.hi0.dev slim runtime manifest & multi-arch artifact availability (unless --offline)
  *   3. Live isolated Hub contract smoke on ephemeral `port: 0` (never touches live port 1108):
  *      - Isolated previewOrigin + MCP App CSP `frameDomains`
  *      - Sandboxed HTML Quick Look (`Origin: null`, `CORP: cross-origin`, sibling PNG/JSON, no sidebar-blocking frame-ancestors)
@@ -57,7 +57,7 @@ function resolveWinArch() {
 
 const WIN_ARCH = resolveWinArch();
 const MANIFEST_URL =
-  process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.app/runtime/v1/manifest.json';
+  process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
 const results = [];
 
@@ -321,7 +321,7 @@ if (
 
 // 3. Remote runtime image manifest & multi-arch HEAD check
 if (!OFFLINE) {
-  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.app)', async () => {
+  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.dev)', async () => {
     const res = await fetch(MANIFEST_URL, { cache: 'no-store' });
     assert.equal(res.status, 200, `Manifest returned HTTP ${res.status}`);
     const manifest = await res.json();

@@ -291,7 +291,7 @@ test('downloadSingleStream returns inline sha256 on fresh downloads and omits it
     // 1. Fresh single-stream download returns inline sha256
     const freshPath = join(dir, 'fresh.tar.gz.part');
     const freshRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/fresh.tar.gz',
+      url: 'https://dl.hi0.dev/fresh.tar.gz',
       destPath: freshPath,
       expectedSizeBytes: payload.byteLength,
       resume: true,
@@ -306,7 +306,7 @@ test('downloadSingleStream returns inline sha256 on fresh downloads and omits it
     const splitAt = 1024;
     writeFileSync(resumedPath, payload.subarray(0, splitAt));
     const resumedRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/resumed.tar.gz',
+      url: 'https://dl.hi0.dev/resumed.tar.gz',
       destPath: resumedPath,
       expectedSizeBytes: payload.byteLength,
       resume: true,
@@ -368,7 +368,7 @@ test('downloadParallelRanges persists throttled async chunk metadata on failure 
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/runtime.tar.gz',
+          url: 'https://dl.hi0.dev/runtime.tar.gz',
           destPath,
           fetchFn: fakeFetch,
           expectedSizeBytes: payload.length,
@@ -392,7 +392,7 @@ test('downloadParallelRanges persists throttled async chunk metadata on failure 
     // Resume with chunk 3 healthy -> finishes and marks completed: true (omits inline sha256 on resume)
     failChunk3 = false;
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/runtime.tar.gz',
+      url: 'https://dl.hi0.dev/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
       expectedSizeBytes: payload.length,
@@ -587,7 +587,7 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/rootfs.tar.gz',
+          url: 'https://dl.hi0.dev/rootfs.tar.gz',
           destPath,
           signal: abortController.signal,
           fetchFn: makeRangeFetch(fetchedRangesFirstRun, true),
@@ -611,7 +611,7 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
 
     // Retry should fetch only missing chunks and produce exact target payload (omits inline sha256 on resume)
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/rootfs.tar.gz',
+      url: 'https://dl.hi0.dev/rootfs.tar.gz',
       destPath,
       fetchFn: makeRangeFetch(fetchedRangesRetry, false),
       expectedSizeBytes: payload.length,
@@ -656,7 +656,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
     writeFileSync(
       `${parallelDest}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/parallel.bin',
+        url: 'https://dl.hi0.dev/parallel.bin',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0],
@@ -666,7 +666,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
 
     const parallelFetchedRanges: string[] = [];
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/parallel.bin',
+      url: 'https://dl.hi0.dev/parallel.bin',
       destPath: parallelDest,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -713,7 +713,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
     writeFileSync(
       `${singleDest}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/single.bin',
+        url: 'https://dl.hi0.dev/single.bin',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0, 1],
@@ -723,7 +723,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
 
     let singleFetchCount = 0;
     const singleRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/single.bin',
+      url: 'https://dl.hi0.dev/single.bin',
       destPath: singleDest,
       expectedSizeBytes: payload.length,
       resume: true,
@@ -819,7 +819,7 @@ test('download manager default redirect policy blocks http, loopback, private, l
   const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-redirect-policy-'));
   try {
     const disallowedTargets = [
-      'http://dl.hi0.app/insecure.bin',
+      'http://dl.hi0.dev/insecure.bin',
       'https://127.0.0.1/loopback',
       'https://10.0.0.5/private',
       'https://172.16.0.1/private',
@@ -836,13 +836,13 @@ test('download manager default redirect policy blocks http, loopback, private, l
       await assert.rejects(
         () =>
           downloadSingleStream({
-            url: 'https://dl.hi0.app/start.bin',
+            url: 'https://dl.hi0.dev/start.bin',
             destPath: join(dir, 'blocked.bin'),
             fetchFn: async (input, init) => {
               assert.equal(init?.redirect, 'manual');
               const url = String(input);
               requested.push(url);
-              if (url === 'https://dl.hi0.app/start.bin') {
+              if (url === 'https://dl.hi0.dev/start.bin') {
                 return new Response(null, { status: 302, headers: { location: target } });
               }
               throw new Error(`Should never fetch disallowed redirect target ${url}`);
@@ -851,7 +851,7 @@ test('download manager default redirect policy blocks http, loopback, private, l
         /disallowed host/i,
         `Expected default policy to reject redirect target ${target}`,
       );
-      assert.deepEqual(requested, ['https://dl.hi0.app/start.bin']);
+      assert.deepEqual(requested, ['https://dl.hi0.dev/start.bin']);
     }
 
     // Legitimate HTTPS redirect in parallel mode (HEAD + Range GET chunks)
@@ -911,14 +911,14 @@ test('download manager default redirect policy blocks http, loopback, private, l
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/chunk-redirect.tar',
+          url: 'https://dl.hi0.dev/chunk-redirect.tar',
           destPath: join(dir, 'chunk-failfast.tar'),
           expectedSizeBytes: payload.length,
           minParallelBytes: 32,
           chunkSizeBytes: 64,
           concurrency: 1,
           maxChunkRetries: 4,
-          validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'dl.hi0.app',
+          validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'dl.hi0.dev',
           fetchFn: async (_input, init) => {
             const method = (init?.method ?? 'GET').toUpperCase();
             if (method === 'HEAD') {
@@ -957,7 +957,7 @@ test('downloadParallelRanges computes inline SHA-256 across out-of-order chunks,
     const completionOrder: number[] = [];
 
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/archive.tar.gz',
+      url: 'https://dl.hi0.dev/archive.tar.gz',
       destPath,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -1030,14 +1030,14 @@ test('downloadParallelRanges computes inline SHA-256 across out-of-order chunks,
     writeFileSync(
       `${resumedPath}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/archive.tar.gz',
+        url: 'https://dl.hi0.dev/archive.tar.gz',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0],
       }),
     );
     const resumedRes = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/archive.tar.gz',
+      url: 'https://dl.hi0.dev/archive.tar.gz',
       destPath: resumedPath,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -1115,7 +1115,7 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
 
     const destPath = join(dir, 'verified.pkg');
     const result = await downloadVerifiedFile({
-      urls: ['https://dl.hi0.app/verified.pkg'],
+      urls: ['https://dl.hi0.dev/verified.pkg'],
       destPath,
       expectedSha256: expectedSha,
       expectedSizeBytes: payload.length,
@@ -1139,7 +1139,7 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     await assert.rejects(
       () =>
         downloadVerifiedFile({
-          urls: ['https://dl.hi0.app/tampered.pkg'],
+          urls: ['https://dl.hi0.dev/tampered.pkg'],
           destPath: tamperedDest,
           expectedSha256: expectedSha,
           expectedSizeBytes: tampered.length,

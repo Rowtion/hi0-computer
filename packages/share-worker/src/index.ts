@@ -66,9 +66,9 @@ export interface ExecutionContextLike {
 export interface ShareWorkerEnv {
   ARTIFACTS_BUCKET: R2BucketLike;
   SHARE_DB: D1DatabaseLike;
-  /** Isolated public share root domain (e.g. `hi0.site` — NEVER the primary `hi0.app` domain). */
+  /** Isolated public share root domain (default `hi0.app`, cleanly isolated from primary `hi0.dev`). */
   SHARE_ROOT_DOMAIN?: string;
-  /** Primary marketing/download URL linked from the corner badge (default `https://hi0.app`). */
+  /** Primary marketing/download URL linked from the corner badge (default `https://hi0.dev`). */
   HI0_HOME_URL?: string;
   /** Shared `/__hi0_libs/` R2 prefix version (default `v1`). */
   LIBS_VERSION?: string;
@@ -158,6 +158,11 @@ const RESERVED_SLUGS = new Set([
   'development',
   'preview',
   'production',
+  'dl',
+  'stats',
+  'design',
+  'demo',
+  'share',
   'sandbox',
   'staging',
   'testing',
@@ -548,6 +553,7 @@ function publicArtifactSecurityHeaders(): Record<string, string> {
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
     'cross-origin-opener-policy': 'same-origin',
+    'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=()',
   };
 }
 
@@ -560,8 +566,8 @@ export function createShareWorkerHandler() {
     ): Promise<Response> {
       const reqUrl = new URL(request.url);
       const method = request.method.toUpperCase();
-      const rootDomain = (env.SHARE_ROOT_DOMAIN || 'hi0.site').trim().toLowerCase();
-      const hi0HomeUrl = (env.HI0_HOME_URL || 'https://hi0.app').trim();
+      const rootDomain = (env.SHARE_ROOT_DOMAIN || 'hi0.app').trim().toLowerCase();
+      const hi0HomeUrl = (env.HI0_HOME_URL || 'https://hi0.dev').trim();
       const defaultLibsVersion = (env.LIBS_VERSION || 'v1').trim() || 'v1';
 
       // 1. Health check

@@ -524,7 +524,7 @@
   "settings.diagnostics.openLogsFolder": "打开日志文件夹",
   "settings.diagnostics.copyLogPath": "复制路径",
   "settings.support.documentation": "使用文档",
-  "settings.support.documentationDesc": "在 hi0.app 查看指南与故障排查",
+  "settings.support.documentationDesc": "在 hi0.dev 查看指南与故障排查",
   "settings.support.reportIssue": "反馈问题",
   "settings.support.reportIssueDesc": "在 GitHub Issues 提交问题反馈",
   "settings.cat.network": "网络与防火墙",

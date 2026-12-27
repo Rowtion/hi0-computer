@@ -5,12 +5,13 @@
  * Artifact uploads stay tiny (~20–80 KiB) and publish in < 1 second.
  *
  * Usage:
- *   HI0_SHARE_ENDPOINT=https://hi0.site HI0_SHARE_ADMIN_SECRET=... pnpm --filter @hi0/share-worker sync-libs
+ *   HI0_SHARE_ENDPOINT=https://hi0.app HI0_SHARE_ADMIN_SECRET=... pnpm --filter @hi0/share-worker sync-libs
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..', '..');
@@ -22,7 +23,7 @@ const adminSecret = (process.env.HI0_SHARE_ADMIN_SECRET || '').trim();
 if (!endpoint || !adminSecret) {
   console.error(
     'Missing HI0_SHARE_ENDPOINT or HI0_SHARE_ADMIN_SECRET.\n' +
-      'Example: HI0_SHARE_ENDPOINT=https://hi0.site HI0_SHARE_ADMIN_SECRET=your-secret pnpm --filter @hi0/share-worker sync-libs',
+      'Example: HI0_SHARE_ENDPOINT=https://hi0.app HI0_SHARE_ADMIN_SECRET=your-secret pnpm --filter @hi0/share-worker sync-libs',
   );
   process.exit(1);
 }
@@ -43,14 +44,16 @@ async function main() {
     const logicalName = isGz ? rawFile.slice(0, -3) : rawFile;
     const ext = extname(logicalName).toLowerCase();
     const contentType = MIME_MAP[ext] || 'application/octet-stream';
-    const data = readFileSync(resolve(libsDir, rawFile));
+    const rawData = readFileSync(resolve(libsDir, rawFile));
+    // Decompress local .gz assets before uploading to R2 so Cloudflare Edge can negotiate
+    // Brotli/Gzip cleanly for every client without double-encoding issues.
+    const data = isGz ? gunzipSync(rawData) : rawData;
 
     const res = await fetch(`${endpoint}/api/v1/admin/libs/${encodeURIComponent(logicalName)}`, {
       method: 'PUT',
       headers: {
         'x-hi0-admin-secret': adminSecret,
         'content-type': contentType,
-        ...(isGz ? { 'x-hi0-content-encoding': 'gzip' } : {}),
       },
       body: data,
     });
@@ -59,7 +62,7 @@ async function main() {
       throw new Error(`Failed uploading ${logicalName}: HTTP ${res.status} ${text}`);
     }
     uploaded += 1;
-    console.log(`[sync-libs] uploaded ${logicalName} (${data.byteLength} bytes${isGz ? ', gzip' : ''})`);
+    console.log(`[sync-libs] uploaded ${logicalName} (${data.byteLength} bytes)`);
   }
 
   // Also upload virtual ESM shims from compiled @hi0/wland-hub so `import ... from 'three'` / `'three/addons'` works on the public edge

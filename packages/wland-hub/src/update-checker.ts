@@ -9,7 +9,7 @@ const pkg = require('../package.json') as { version?: string };
 export const CURRENT_HI0_VERSION =
   (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
 export const DEFAULT_UPDATE_MANIFEST_URL =
-  'https://dl.hi0.app/releases/latest.json';
+  'https://dl.hi0.dev/releases/latest.json';
 export const DEFAULT_RELEASES_API_URL =
   'https://api.github.com/repos/Rowtion/hi0-computer/releases?per_page=8';
 export const DEFAULT_RELEASES_PAGE_URL =
@@ -97,9 +97,10 @@ const ALLOWED_EXTERNAL_EXACT_HOSTS = new Set([
   'chatgpt.com',
   'accounts.x.ai',
   'x.ai',
+  'hi0.dev',
+  'www.hi0.dev',
+  'dl.hi0.dev',
   'hi0.app',
-  'www.hi0.app',
-  'dl.hi0.app',
 ]);
 
 /**
@@ -115,7 +116,7 @@ export function parseAllowedExternalHostUrl(rawUrl: string): URL | null {
   }
   if (parsed.protocol !== 'https:') return null;
   const host = parsed.hostname.toLowerCase();
-  if (ALLOWED_EXTERNAL_EXACT_HOSTS.has(host)) {
+  if (ALLOWED_EXTERNAL_EXACT_HOSTS.has(host) || host.endsWith('.hi0.app')) {
     return parsed;
   }
   if (host === 'github.com' && /^\/rowtion\/hi0(?:-computer)?(\/|$)/i.test(parsed.pathname)) {

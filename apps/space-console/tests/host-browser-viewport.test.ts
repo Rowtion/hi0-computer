@@ -236,8 +236,8 @@ test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS U
     'ws://127.0.0.1:19876/ws/host-browser?clientId=local-console',
   );
   assert.equal(
-    buildHostBrowserWsUrl('https:', 'demo.hi0.app', 'mcp-console'),
-    'wss://demo.hi0.app/ws/host-browser?clientId=mcp-console',
+    buildHostBrowserWsUrl('https:', 'demo.hi0.dev', 'mcp-console'),
+    'wss://demo.hi0.dev/ws/host-browser?clientId=mcp-console',
   );
   assert.equal(
     buildHostBrowserWsUrl('http:', '127.0.0.1:19876', 'local-console', { stateOnly: true }),

@@ -58,7 +58,7 @@ function createFakeAppBundle(dir: string, name = 'Hi0.app'): string {
 }
 
 test('isAllowedUpdateDownloadUrl permits only official Hi0 release HTTPS hosts (redirect hosts only on redirects)', () => {
-  assert.equal(isAllowedUpdateDownloadUrl('https://dl.hi0.app/Hi0-0.1.3.dmg'), true);
+  assert.equal(isAllowedUpdateDownloadUrl('https://dl.hi0.dev/Hi0-0.1.3.dmg'), true);
   assert.equal(
     isAllowedUpdateDownloadUrl('https://github.com/Rowtion/hi0-computer/releases/download/v0.1.3/Hi0-0.1.3.dmg'),
     true,
@@ -84,7 +84,7 @@ test('isAllowedUpdateDownloadUrl permits only official Hi0 release HTTPS hosts (
     }),
     true,
   );
-  assert.equal(isAllowedUpdateDownloadUrl('http://dl.hi0.app/Hi0-0.1.3.dmg'), false);
+  assert.equal(isAllowedUpdateDownloadUrl('http://dl.hi0.dev/Hi0-0.1.3.dmg'), false);
   assert.equal(isAllowedUpdateDownloadUrl('https://evil.example.com/Hi0-0.1.3.dmg'), false);
   assert.equal(isAllowedUpdateDownloadUrl('https://github.com/evil/hi0/releases/download/v1/x.dmg'), false);
 });
@@ -120,7 +120,7 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
           notes: 'Native in-app self-updater.',
           platforms: {
             'darwin-arm64': {
-              url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+              url: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
               sha256: 'a'.repeat(64),
               sizeBytes: 60000000,
             },
@@ -142,7 +142,7 @@ test('checkForHi0Update reads R2 latest.json manifest with sha256 and falls back
   assert.equal(res.ok, true);
   assert.equal(res.updateAvailable, true);
   assert.equal(res.latestVersion, '0.1.3');
-  assert.equal(res.downloadUrl, 'https://dl.hi0.app/Hi0-0.1.3.dmg');
+  assert.equal(res.downloadUrl, 'https://dl.hi0.dev/Hi0-0.1.3.dmg');
   assert.equal(res.sha256, 'a'.repeat(64));
   assert.equal(res.sizeBytes, 60000000);
 
@@ -247,7 +247,7 @@ test('POST /api/system/update-download fails over from custom mirror outage to D
       releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
       platforms: {
         'darwin-arm64': {
-          url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-arm64.dmg',
+          url: 'https://dl.hi0.dev/releases/v0.5.0/Hi0-0.5.0-arm64.dmg',
           sha256: 'c'.repeat(64),
           sizeBytes: 60_000_000,
         },
@@ -429,7 +429,7 @@ test('MacAppUpdater downloads, verifies SHA-256 + codesign TeamID + spctl, and s
     assert.equal(updater.canSelfUpdate(), true);
     const snap = await updater.downloadAndStage({
       version: '0.1.3',
-      url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+      url: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
       sha256: dmgSha,
       sizeBytes: dmgBytes.byteLength,
     });
@@ -471,7 +471,7 @@ test('MacAppUpdater rejects tampered SHA-256 and wrong Apple Team ID', async () 
     });
     const badShaSnap = await updaterSha.downloadAndStage({
       version: '0.1.3',
-      url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+      url: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
       sha256: 'f'.repeat(64),
     });
     assert.equal(badShaSnap.phase, 'error');
@@ -500,7 +500,7 @@ test('MacAppUpdater rejects tampered SHA-256 and wrong Apple Team ID', async () 
     });
     const badTeamSnap = await updaterTeam.downloadAndStage({
       version: '0.1.3',
-      url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+      url: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
       sha256: sha256Hex(dmgBytes),
     });
     assert.equal(badTeamSnap.phase, 'error');
@@ -549,7 +549,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
       prerelease: false,
       releaseName: 'Hi0 v0.1.3',
       releaseUrl: 'https://github.com/Rowtion/hi0/releases/tag/v0.1.3',
-      downloadUrl: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+      downloadUrl: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
       sha256: sha256Hex(dmgBytes),
       sizeBytes: dmgBytes.byteLength,
       signatureVerified: true,
@@ -574,7 +574,7 @@ test('Hub HTTP endpoints expose update-status, update-download, and update-apply
       headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         version: '0.1.3',
-        url: 'https://dl.hi0.app/Hi0-0.1.3.dmg',
+        url: 'https://dl.hi0.dev/Hi0-0.1.3.dmg',
         sha256: sha256Hex(dmgBytes),
       }),
     });
@@ -630,7 +630,7 @@ test('POST /api/system/update-download fails closed with HTTP 400 whenever manif
         releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
         platforms: {
           'darwin-arm64': {
-            url: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+            url: 'https://dl.hi0.dev/Hi0-0.5.0.dmg',
             sha256: 'b'.repeat(64),
             sizeBytes: 60000000,
           },
@@ -680,7 +680,7 @@ test('POST /api/system/update-download fails closed with HTTP 400 whenever manif
         prerelease: false,
         releaseName: 'Hi0 v0.5.0',
         releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
-        downloadUrl: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+        downloadUrl: 'https://dl.hi0.dev/Hi0-0.5.0.dmg',
         sha256: 'b'.repeat(64),
         sizeBytes: 60000000,
         signatureVerified: false,
@@ -756,7 +756,7 @@ test('POST /api/system/update-download fails closed with HTTP 400 whenever manif
         prerelease: false,
         releaseName: 'Hi0 v0.5.0',
         releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.5.0',
-        downloadUrl: 'https://dl.hi0.app/Hi0-0.5.0.dmg',
+        downloadUrl: 'https://dl.hi0.dev/Hi0-0.5.0.dmg',
         sha256: 'b'.repeat(64),
         sizeBytes: 60000000,
         signatureVerified: false,
@@ -954,7 +954,7 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
     assert.equal(unsignedUpdater.canSelfUpdate(), false);
     const unsignedBlockedSnap = await unsignedUpdater.downloadAndStage({
       version: '0.3.0',
-      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
       sha256: installerSha,
       sizeBytes: installerBytes.byteLength,
     });
@@ -979,7 +979,7 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
     });
     const unsignedSnap = await badSigUpdater.downloadAndStage({
       version: '0.3.0',
-      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
       sha256: installerSha,
       sizeBytes: installerBytes.byteLength,
     });
@@ -1009,7 +1009,7 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
     assert.equal(signedUpdater.canSelfUpdate(), true);
     const signedSnap = await signedUpdater.downloadAndStage({
       version: '0.3.0',
-      url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
       sha256: installerSha,
       sizeBytes: installerBytes.byteLength,
     });
@@ -1195,7 +1195,7 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     });
     const unsignedSnap = await unsignedUpdater.downloadAndStage({
       version: '0.5.0',
-      url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
+      url: 'https://dl.hi0.dev/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
       sha256: newSha,
       sizeBytes: newAppImageBytes.byteLength,
       signatureVerified: false,
@@ -1212,7 +1212,7 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     });
     const badShaSnap = await badShaUpdater.downloadAndStage({
       version: '0.5.0',
-      url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
+      url: 'https://dl.hi0.dev/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
       sha256: '0'.repeat(64),
       sizeBytes: newAppImageBytes.byteLength,
       signatureVerified: true,
@@ -1234,7 +1234,7 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     });
     const okSnap = await okUpdater.downloadAndStage({
       version: '0.5.0',
-      url: 'https://dl.hi0.app/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
+      url: 'https://dl.hi0.dev/releases/v0.5.0/Hi0-0.5.0-x86_64.AppImage',
       sha256: newSha,
       sizeBytes: newAppImageBytes.byteLength,
       signatureVerified: true,
@@ -1323,7 +1323,7 @@ test('Windows portable installs disable /api/system/update-check self-update, re
   writeFileSync(join(innoDir, 'unins000.exe'), 'MZ_UNINS');
 
   const releaseUrl = 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.6.0';
-  const setupUrl = 'https://dl.hi0.app/releases/v0.6.0/Hi0-0.6.0-win-x64-setup.exe';
+  const setupUrl = 'https://dl.hi0.dev/releases/v0.6.0/Hi0-0.6.0-win-x64-setup.exe';
   const kp = generateUpdateSigningKeyPair();
   const signedManifest = signReleaseManifest(
     {

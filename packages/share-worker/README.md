@@ -2,11 +2,11 @@
 
 Dual-surface public hosting for Hi0 Artifacts powered by **Cloudflare Workers + R2 + D1**:
 
-- **Human visitors** (`https://<slug>.hi0.site/`): play interactive 3D games, tools, and dashboards on isolated wildcard origins with OpenGraph social card previews, immutable global `/__hi0_libs/*`, and a collapsible `Built with Hi0` / `Copy for Agent` badge.
-- **AI Agents** (`Accept: text/markdown` or `https://<slug>.hi0.site/agent.md`): receive scrubbed Markdown reference documents with `X-Markdown-Tokens` and `Content-Signal: ai-train=no, search=yes, ai-input=yes`.
+- **Human visitors** (`https://<slug>.hi0.app/`): play interactive 3D games, tools, and dashboards on isolated wildcard origins with OpenGraph social card previews, immutable global `/__hi0_libs/*`, and a collapsible `Built with Hi0` / `Copy for Agent` badge.
+- **AI Agents** (`Accept: text/markdown` or `https://<slug>.hi0.app/agent.md`): receive scrubbed Markdown reference documents with `X-Markdown-Tokens` and `Content-Signal: ai-train=no, search=yes, ai-input=yes`.
 - **Zero egress bills**: R2 serves shared frontend libraries and artifact bundles with `$0` outbound bandwidth fees.
 
-> **Security**: Always deploy public shares on a **dedicated share domain** (e.g., `hi0.site`), NEVER under your primary `hi0.app` domain, so untrusted user-generated pages cannot impact your main site's cookies or Safe Browsing reputation.
+> **Security**: Public shares run on the dedicated `*.hi0.app` artifact domain, cleanly isolated from the official product website and installer distribution domain (`hi0.dev` / `dl.hi0.dev`), so untrusted user-generated pages cannot impact the main site or client downloads.
 
 ## 5-Minute Deployment with Cloudflare CLI (`cf`)
 
@@ -40,14 +40,14 @@ Dual-surface public hosting for Hi0 Artifacts powered by **Cloudflare Workers + 
        env: {
          ARTIFACTS_BUCKET: bindings.r2({ bucketName: 'hi0-artifacts' }),
          SHARE_DB: bindings.d1({ name: 'hi0-share-meta' }),
-         SHARE_ROOT_DOMAIN: bindings.text('hi0.site'),
-         HI0_HOME_URL: bindings.text('https://hi0.app'),
+         SHARE_ROOT_DOMAIN: bindings.text('hi0.app'),
+         HI0_HOME_URL: bindings.text('https://hi0.dev'),
          LIBS_VERSION: bindings.text('v1'),
          ADMIN_SECRET: bindings.secret(),
        },
        triggers: [
-         triggers.fetch({ pattern: 'hi0.site/*' }),
-         triggers.fetch({ pattern: '*.hi0.site/*' }),
+         triggers.fetch({ pattern: 'hi0.app/*' }),
+         triggers.fetch({ pattern: '*.hi0.app/*' }),
        ],
      },
    });
@@ -58,12 +58,12 @@ Dual-surface public hosting for Hi0 Artifacts powered by **Cloudflare Workers + 
    cd packages/share-worker
    npx wrangler secret put ADMIN_SECRET --name hi0-share-worker
    cf deploy
-   HI0_SHARE_ENDPOINT=https://hi0.site HI0_SHARE_ADMIN_SECRET="<your-secret>" pnpm --filter @hi0/share-worker sync-libs
+   HI0_SHARE_ENDPOINT=https://hi0.app HI0_SHARE_ADMIN_SECRET="<your-secret>" pnpm --filter @hi0/share-worker sync-libs
    ```
 
 5. **Configure wildcard DNS in Cloudflare**:
-   - Add proxied `AAAA` record for `@` (`hi0.site`) → `100::`
-   - Add proxied `AAAA` record for `*` (`*.hi0.site`) → `100::`
+   - Add proxied `AAAA` record for `@` (`hi0.app`) → `100::`
+   - Add proxied `AAAA` record for `*` (`*.hi0.app`) → `100::`
 
 6. **Point Hi0 Desktop Hub to your deployed share edge**:
-   - Set `HI0_SHARE_ENDPOINT=https://hi0.site` (or enter it once inside the Artifact Share dialog).
+   - Hi0 Desktop Hub defaults to `https://hi0.app` automatically (override with `HI0_SHARE_ENDPOINT` if self-hosting).

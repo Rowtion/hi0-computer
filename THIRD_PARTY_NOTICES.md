@@ -46,7 +46,7 @@ The container image contains unmodified upstream packages from Debian Trixie (`m
 ### Apple `container` CLI (`v1.7.1`, Host Runtime Dependency on macOS)
 - **Project:** https://github.com/apple/container
 - **License:** Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
-- **Usage & Mirroring:** Invoked as an external host virtualization CLI on Apple Silicon macOS (macOS 15+). For reliable first-run installation, Hi0 may mirror the unmodified official Apple-signed installer (`container-1.7.1-installer-signed.pkg`, verified via SHA-256) on `dl.hi0.app` and launch the standard macOS Installer wizard with user consent.
+- **Usage & Mirroring:** Invoked as an external host virtualization CLI on Apple Silicon macOS (macOS 15+). For reliable first-run installation, Hi0 may mirror the unmodified official Apple-signed installer (`container-1.7.1-installer-signed.pkg`, verified via SHA-256) on `dl.hi0.dev` and launch the standard macOS Installer wizard with user consent.
 
 ### Kata Containers Default Linux Kernel (`v4.3.1` / `vmlinux-6.18.56-208-debug`)
 - **Project:** https://github.com/kata-containers/kata-containers (Linux kernel source under GPL-2.0-only; Kata Containers tooling under Apache-2.0)

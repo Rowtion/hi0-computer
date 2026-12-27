@@ -248,8 +248,8 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   const env: ShareWorkerEnv = {
     ARTIFACTS_BUCKET: createMemoryR2(),
     SHARE_DB: createMemoryD1(),
-    SHARE_ROOT_DOMAIN: 'hi0.site',
-    HI0_HOME_URL: 'https://hi0.app',
+    SHARE_ROOT_DOMAIN: 'hi0.app',
+    HI0_HOME_URL: 'https://hi0.dev',
     ADMIN_SECRET: 'super-secret-admin-key-1234',
   };
   const { ctx, flush } = createTestCtx();
@@ -258,7 +258,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 1. Sync a shared global library via admin endpoint
   const syncRes = await worker.fetch(
-    new Request('https://hi0.site/api/v1/admin/libs/three.js', {
+    new Request('https://hi0.app/api/v1/admin/libs/three.js', {
       method: 'PUT',
       headers: {
         'x-hi0-admin-secret': 'super-secret-admin-key-1234',
@@ -273,7 +273,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 2. Publish Artifact v1
   const pubRes = await worker.fetch(
-    new Request('https://hi0.site/api/v1/shares', {
+    new Request('https://hi0.app/api/v1/shares', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -311,13 +311,13 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   };
   assert.equal(pubJson.ok, true);
   assert.equal(pubJson.slug, 'pomodoro-zen');
-  assert.equal(pubJson.url, 'https://pomodoro-zen.hi0.site/');
-  assert.equal(pubJson.referenceUrl, 'https://pomodoro-zen.hi0.site/agent.md');
+  assert.equal(pubJson.url, 'https://pomodoro-zen.hi0.app/');
+  assert.equal(pubJson.referenceUrl, 'https://pomodoro-zen.hi0.app/agent.md');
   assert.equal(pubJson.version, 1);
 
   // 3. Human browser visit gets enhanced HTML (OG tags + Built with Hi0 badge + noindex)
   const humanRes = await worker.fetch(
-    new Request('https://pomodoro-zen.hi0.site/', {
+    new Request('https://pomodoro-zen.hi0.app/', {
       headers: { accept: 'text/html,application/xhtml+xml' },
     }),
     env,
@@ -327,13 +327,14 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   assert.equal(humanRes.headers.get('x-robots-tag'), 'noindex, nofollow');
   const html = await humanRes.text();
   assert.match(html, /og:title" content="番茄钟专注计时器"/);
-  assert.match(html, /og:image" content="https:\/\/pomodoro-zen\.hi0\.site\/_hi0_thumb\.jpg"/);
+  assert.match(html, /og:image" content="https:\/\/pomodoro-zen\.hi0\.app\/_hi0_thumb\.jpg"/);
+  assert.match(html, /href="https:\/\/hi0\.dev"/);
   assert.match(html, /Built with Hi0/);
   assert.match(html, /Copy for Agent/);
 
   // 4. AI Agent visit with Accept: text/markdown gets clean agent.md + token headers
   const agentRes = await worker.fetch(
-    new Request('https://pomodoro-zen.hi0.site/', {
+    new Request('https://pomodoro-zen.hi0.app/', {
       headers: { accept: 'text/markdown' },
     }),
     env,
@@ -347,7 +348,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 5. Shared /__hi0_libs/three.js serves immutably from global R2 prefix
   const libRes = await worker.fetch(
-    new Request('https://pomodoro-zen.hi0.site/__hi0_libs/three.js'),
+    new Request('https://pomodoro-zen.hi0.app/__hi0_libs/three.js'),
     env,
     ctx,
   );
@@ -357,7 +358,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 6. Unauthorized owner B cannot overwrite or delete owner A's slug
   const hijackRes = await worker.fetch(
-    new Request('https://hi0.site/api/v1/shares/pomodoro-zen', {
+    new Request('https://hi0.app/api/v1/shares/pomodoro-zen', {
       method: 'DELETE',
       headers: { 'x-hi0-owner-key': ownerB },
     }),
@@ -368,7 +369,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 7. Owner A can rename slug cleanly
   const renameRes = await worker.fetch(
-    new Request('https://hi0.site/api/v1/shares/pomodoro-zen', {
+    new Request('https://hi0.app/api/v1/shares/pomodoro-zen', {
       method: 'PATCH',
       headers: {
         'content-type': 'application/json',
@@ -383,7 +384,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   await flush();
 
   const movedHtmlRes = await worker.fetch(
-    new Request('https://focus-timer-pro.hi0.site/', {
+    new Request('https://focus-timer-pro.hi0.app/', {
       headers: { accept: 'text/html' },
     }),
     env,
@@ -393,7 +394,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
 
   // 8. Emergency admin takedown returns HTTP 410 Gone
   const takedownRes = await worker.fetch(
-    new Request('https://hi0.site/api/v1/admin/shares/focus-timer-pro', {
+    new Request('https://hi0.app/api/v1/admin/shares/focus-timer-pro', {
       method: 'DELETE',
       headers: { 'x-hi0-admin-secret': 'super-secret-admin-key-1234' },
     }),
@@ -404,7 +405,7 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
   await flush();
 
   const goneRes = await worker.fetch(
-    new Request('https://focus-timer-pro.hi0.site/'),
+    new Request('https://focus-timer-pro.hi0.app/'),
     env,
     ctx,
   );

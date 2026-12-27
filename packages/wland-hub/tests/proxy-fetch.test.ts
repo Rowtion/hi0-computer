@@ -190,9 +190,9 @@ function createTargetHandler(payload: Buffer, manifestJson: string) {
 }
 
 test('isNoProxyMatch and resolveProxyUrlForTarget honor HTTP_PROXY, HTTPS_PROXY, and NO_PROXY rules', () => {
-  assert.equal(isNoProxyMatch('dl.hi0.app', '443', 'hi0.app'), true);
-  assert.equal(isNoProxyMatch('dl.hi0.app', '443', '.hi0.app'), true);
-  assert.equal(isNoProxyMatch('evilhi0.app', '443', '.hi0.app'), false);
+  assert.equal(isNoProxyMatch('dl.hi0.dev', '443', 'hi0.dev'), true);
+  assert.equal(isNoProxyMatch('dl.hi0.dev', '443', '.hi0.dev'), true);
+  assert.equal(isNoProxyMatch('evilhi0.dev', '443', '.hi0.dev'), false);
   assert.equal(isNoProxyMatch('127.0.0.1', '8080', '127.0.0.1:8080'), true);
   assert.equal(isNoProxyMatch('127.0.0.1', '9090', '127.0.0.1:8080'), false);
   assert.equal(isNoProxyMatch('any.host', '443', '*'), true);
@@ -204,7 +204,7 @@ test('isNoProxyMatch and resolveProxyUrlForTarget honor HTTP_PROXY, HTTPS_PROXY,
   };
   assert.equal(resolveProxyUrlForTarget('http://example.com/file', env), 'http://proxy.internal:8080/');
   assert.equal(
-    resolveProxyUrlForTarget('https://dl.hi0.app/releases/latest.json', env),
+    resolveProxyUrlForTarget('https://dl.hi0.dev/releases/latest.json', env),
     'http://secure-proxy.internal:8443/',
   );
   assert.equal(resolveProxyUrlForTarget('https://mirror.corp.local/file', env), null);
@@ -248,7 +248,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update route 
     releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.9.0',
     platforms: {
       'linux-x64': {
-        url: 'https://dl.hi0.app/releases/v0.9.0/Hi0-0.9.0.AppImage',
+        url: 'https://dl.hi0.dev/releases/v0.9.0/Hi0-0.9.0.AppImage',
         sha256: 'a'.repeat(64),
         sizeBytes: payload.byteLength,
       },
@@ -370,7 +370,7 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel
     releaseUrl: 'https://github.com/Rowtion/hi0-computer/releases/tag/v0.9.1',
     platforms: {
       'linux-x64': {
-        url: 'https://dl.hi0.app/releases/v0.9.1/Hi0-0.9.1.AppImage',
+        url: 'https://dl.hi0.dev/releases/v0.9.1/Hi0-0.9.1.AppImage',
         sha256: 'b'.repeat(64),
         sizeBytes: payload.byteLength,
       },

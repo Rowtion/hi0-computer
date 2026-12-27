@@ -38,9 +38,9 @@ export const HI0_GITHUB_RELEASES_URL = 'https://github.com/Rowtion/hi0-computer/
 const WINDOWS_PORTABLE_MARKER_FILE = 'hi0-portable.marker';
 const WINDOWS_INNO_UNINSTALLER_FILE = 'unins000.exe';
 
-const ALLOWED_UPDATE_INITIAL_HOSTS = new Set(['dl.hi0.app']);
+const ALLOWED_UPDATE_INITIAL_HOSTS = new Set(['dl.hi0.dev']);
 const ALLOWED_UPDATE_REDIRECT_HOSTS = new Set([
-  'dl.hi0.app',
+  'dl.hi0.dev',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);

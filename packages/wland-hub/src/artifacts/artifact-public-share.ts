@@ -35,6 +35,8 @@ export interface ArtifactPublicShareManagerOptions {
   fetchImpl?: typeof fetch;
 }
 
+export const DEFAULT_PUBLIC_SHARE_ENDPOINT = 'https://hi0.app';
+
 const OWNER_KEY_FILE = '.share-owner-key';
 const SHARE_CONFIG_FILE = '.share-config.json';
 const PUBLIC_SHARE_RECORD_FILE = 'public-share.json';
@@ -96,7 +98,9 @@ export class ArtifactPublicShareManager {
     this.store = options.store;
     this.getAgentReference = options.getAgentReference;
     this.defaultEndpoint = normalizeShareEndpoint(
-      options.defaultEndpoint ?? process.env.HI0_SHARE_ENDPOINT ?? null,
+      options.defaultEndpoint !== undefined
+        ? options.defaultEndpoint
+        : (process.env.HI0_SHARE_ENDPOINT ?? DEFAULT_PUBLIC_SHARE_ENDPOINT),
     );
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
@@ -237,9 +241,7 @@ export class ArtifactPublicShareManager {
     const existing = this.readRecord(id);
     const endpoint = explicitEndpoint ?? existing?.endpoint ?? this.getConfiguredEndpoint();
     if (!endpoint) {
-      throw new Error(
-        'Public share server endpoint is not configured. Deploy packages/share-worker to Cloudflare and set the endpoint URL.',
-      );
+      throw new Error('Public share server URL is not configured.');
     }
 
     const ownerKey = this.getOrCreateOwnerKey();

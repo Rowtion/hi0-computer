@@ -232,7 +232,7 @@ function isWslVersionAtLeast(
  */
 /** Official Microsoft-signed WSL 2.7.14 x64 MSI (full modern WSL2 + kernel + WSLg + WslService). */
 export const WSL2_MODERN_MSI_MIRROR_URL =
-  'https://dl.hi0.app/runtime/v1/wsl-2.7.14.0-x64.msi';
+  'https://dl.hi0.dev/runtime/v1/wsl-2.7.14.0-x64.msi';
 export const WSL2_MODERN_MSI_GITHUB_URL =
   'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi';
 export const WSL2_MODERN_MSI_SHA256 =
@@ -265,7 +265,7 @@ function escapePsSingleQuote(value: string): string {
  * 1. Always enables built-in Windows WSL + VirtualMachinePlatform offline via `dism.exe`
  *    (0 network required; exit code 3010 = success + reboot required).
  * 2. Downloads & SHA-256-verifies the official Microsoft-signed WSL 2.7.14 x64 MSI
- *    (primary mirror on `dl.hi0.app` CDN for fast global + Mainland China downloads;
+ *    (primary mirror on `dl.hi0.dev` CDN for fast global + Mainland China downloads;
  *    automatic fallback to official Microsoft GitHub Releases), and installs it 100%
  *    silently via `msiexec.exe /i ... /qn /norestart` (works even BEFORE reboot on
  *    Windows 10 21H2+ and Windows 11 22H2–25H2!).

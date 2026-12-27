@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hi0.app">
+  <a href="https://hi0.dev">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-mark-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/hi0-mark-light.svg" />
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://hi0.app">Website</a> ·
+  <a href="https://hi0.dev">Website</a> ·
   <a href="https://github.com/Rowtion/hi0-computer/releases/latest">Download</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>

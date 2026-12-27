@@ -210,10 +210,10 @@ export interface RuntimeBootstrapManagerOptions {
   onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
 }
 
-export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
+export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
 const ALLOWED_RUNTIME_DOWNLOAD_HOSTS = new Set([
-  'dl.hi0.app',
+  'dl.hi0.dev',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);

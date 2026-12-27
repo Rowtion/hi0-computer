@@ -3626,7 +3626,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const mHost = parsedManifest.hostname.toLowerCase();
         const isOfficialManifest =
           parsedManifest.protocol === 'https:' &&
-          (mHost === 'dl.hi0.app' ||
+          (mHost === 'dl.hi0.dev' ||
             (mHost === 'github.com' &&
               /^\/rowtion\/hi0(?:-computer)?\/releases\//i.test(parsedManifest.pathname)));
         if (!isOfficialManifest) {

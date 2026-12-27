@@ -209,7 +209,7 @@ test('evaluateHi0UiExpression computes arithmetic/ternary/math safely and reject
 });
 
 test('action-button strictly allowlists intents and enforces ^https?:// on open_url', () => {
-  assert.equal(isValidHi0UiActionUrl('https://hi0.app/docs'), true);
+  assert.equal(isValidHi0UiActionUrl('https://hi0.dev/docs'), true);
   assert.equal(isValidHi0UiActionUrl('http://127.0.0.1:5173/demo'), true);
   assert.equal(isValidHi0UiActionUrl('javascript:alert(1)'), false);
   assert.equal(isValidHi0UiActionUrl('JAVASCRIPT:evil()'), false);
@@ -238,7 +238,7 @@ test('action-button strictly allowlists intents and enforces ^https?:// on open_
     type: 'action-button',
     label: 'Open Docs',
     intent: 'open_url',
-    url: 'https://hi0.app/docs',
+    url: 'https://hi0.dev/docs',
   });
   assert.equal(validBtn?.type, 'action-button');
 });

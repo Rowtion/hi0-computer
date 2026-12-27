@@ -33,7 +33,7 @@
   "artifact.shareWebSlugLabel": "Custom short link",
   "artifact.shareWebRename": "Save",
   "artifact.shareWebEndpointLabel": "Share host URL",
-  "artifact.shareWebEndpointHint": "Enter your share domain (e.g. https://hi0.site) to publish in one click.",
+  "artifact.shareWebEndpointHint": "Enter your share domain (e.g. https://hi0.app) to publish in one click.",
   "artifact.shareWebEndpointRequired": "Enter a share host URL first.",
   "artifact.shareWebEndpointEdit": "Change share host",
   "artifact.shareWebCopyAgentUrl": "Copy AI link",

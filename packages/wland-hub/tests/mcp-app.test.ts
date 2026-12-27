@@ -598,7 +598,7 @@ test('McpAppClient performs SEP-1865 ui/initialize handshake, correlates JSON-RP
 
   // 2. Concurrent JSON-RPC request correlation (out-of-order responses) + error handling
   const toolCallPromise = client.callServerTool({ name: 'hi0_execute', arguments: {} });
-  const openLinkPromise = client.openLink({ url: 'https://hi0.app' });
+  const openLinkPromise = client.openLink({ url: 'https://hi0.dev' });
   const errCallPromise = client.callServerTool({ name: 'missing_tool', arguments: {} });
 
   const toolReq = postedToParent[2] as { id: number; method: string; params: unknown };
@@ -607,7 +607,7 @@ test('McpAppClient performs SEP-1865 ui/initialize handshake, correlates JSON-RP
   assert.equal(toolReq.method, 'tools/call');
   assert.deepEqual(toolReq.params, { name: 'hi0_execute', arguments: {} });
   assert.equal(linkReq.method, 'ui/open-link');
-  assert.deepEqual(linkReq.params, { url: 'https://hi0.app' });
+  assert.deepEqual(linkReq.params, { url: 'https://hi0.dev' });
 
   // Respond out of order: openLink first, then errCall, then toolCall
   emitMessage({ jsonrpc: '2.0', id: linkReq.id, result: { isError: false } });

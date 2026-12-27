@@ -19,7 +19,7 @@ const defaultRemoveMsiFile = async (targetPath: string): Promise<void> => {
 };
 
 const ALLOWED_WSL_DOWNLOAD_HOSTS = new Set([
-  'dl.hi0.app',
+  'dl.hi0.dev',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);

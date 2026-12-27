@@ -524,7 +524,7 @@
   "settings.diagnostics.openLogsFolder": "Open Logs Folder",
   "settings.diagnostics.copyLogPath": "Copy Path",
   "settings.support.documentation": "Documentation",
-  "settings.support.documentationDesc": "Guides and troubleshooting at hi0.app",
+  "settings.support.documentationDesc": "Guides and troubleshooting at hi0.dev",
   "settings.support.reportIssue": "Report an Issue",
   "settings.support.reportIssueDesc": "Open GitHub Issues for Rowtion/hi0-computer",
   "settings.cat.network": "Network & Firewall",

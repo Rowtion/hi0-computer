@@ -463,12 +463,12 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
           JSON.stringify({
             image: 'hi0-runtime:v1',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
             platforms: {
               'linux/amd64:wsl-rootfs': {
                 arch: 'amd64',
                 format: 'wsl-rootfs',
-                url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar',
+                url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar',
                 sizeBytes: payloadBytes.length,
                 compression: 'none',
               },
@@ -486,7 +486,7 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
     const mgr = new RuntimeBootstrapManager({
       driver: fakeDriver,
       cacheDir: dir,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: fakeFetch,
     });
 
@@ -495,7 +495,7 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
     assert.equal(snap.runtimeEngine, 'wsl2');
     assert.equal(snap.runtimeImageFormat, 'wsl-rootfs');
     assert.equal(snap.guestArch, 'amd64');
-    assert.equal(snap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar');
+    assert.equal(snap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar');
     assert.ok(importedPath.includes('amd64'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -864,7 +864,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     // Missing SHA-256 is rejected on Windows
     const missingShaSnap = await updater.downloadAndStage({
       version: '0.1.8',
-      url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
       sha256: null,
     });
     assert.equal(missingShaSnap.phase, 'error');
@@ -873,7 +873,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds and stages in cacheDir/updates
     const readySnap = await updater.downloadAndStage({
       version: '0.1.8',
-      url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
       sha256,
       sizeBytes: peBytes.length,
     });
@@ -950,7 +950,7 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     const installedPaths: string[] = [];
     const installer = new WslRuntimeInstaller({
       cacheDir: dir,
-      mirrorUrl: 'https://dl.hi0.app/runtime/v1/wsl-test.msi',
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
       upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
       expectedSha256: sha256,
       expectedSizeBytes: payload.length,
@@ -1369,7 +1369,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         format: 'oci',
         version: '1.1.0',
         sha256: 'b'.repeat(64),
-        url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+        url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
       },
       { image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci' },
     ),
@@ -1417,7 +1417,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
             arch: 'arm64',
             format: 'oci',
             version: '1.1.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
             sizeBytes: payloadV110.length,
             sha256: shaV110,
             compression: 'none',
@@ -1435,7 +1435,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr1 = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: manifestFetch,
     });
     const snap1 = await mgr1.start();
@@ -1455,7 +1455,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr1NextBoot = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () => {
         boot2NetworkCalls += 1;
         throw new Error('should not fetch network during staged update import');
@@ -1475,7 +1475,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr2 = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: manifestFetch,
     });
     const snap2 = await mgr2.start();
@@ -1501,7 +1501,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         },
       },
       cacheDir: cacheOffline,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () => {
         throw new Error('ENETUNREACH offline');
       },
@@ -1522,7 +1522,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         },
       },
       cacheDir: cacheOldRemote,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () =>
         new Response(
           JSON.stringify({
@@ -1530,7 +1530,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
             arch: 'arm64',
             format: 'oci',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         ),
@@ -2152,12 +2152,12 @@ test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 imp
           JSON.stringify({
             image: 'hi0-runtime:v1',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
             platforms: {
               [`linux/${driver.guestArch}:wsl-rootfs`]: {
                 arch: driver.guestArch,
                 format: 'wsl-rootfs',
-                url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+                url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
                 sizeBytes: payload.length,
                 sha256,
                 compression: 'gzip',
@@ -2176,7 +2176,7 @@ test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 imp
     const mgr = new RuntimeBootstrapManager({
       driver,
       cacheDir: join(dir, 'cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: fakeFetch,
     });
 
@@ -2215,7 +2215,7 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
 
     const installer = new WslRuntimeInstaller({
       cacheDir: dir,
-      mirrorUrl: 'https://dl.hi0.app/runtime/v1/wsl-test.msi',
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
       upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
       expectedSha256: sha256,
       expectedSizeBytes: payload.length,
@@ -2226,7 +2226,7 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
         assert.equal(init?.redirect, 'manual');
         const url = String(input);
         requested.push(url);
-        if (url.startsWith('https://dl.hi0.app/')) {
+        if (url.startsWith('https://dl.hi0.dev/')) {
           return new Response(null, {
             status: 302,
             headers: { location: 'http://127.0.0.1:9999/internal-probe-canary' },
@@ -2486,12 +2486,12 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const dualManifest = {
       image: 'hi0-runtime:v1',
       version: '1.2.0',
-      url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
       platforms: {
         'linux/amd64:wsl-vhdx': {
           arch: 'amd64',
           format: 'wsl-vhdx',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
           sizeBytes: gzVhdx.length,
           uncompressedSizeBytes: rawVhdx.length,
           sha256: vhdxSha,
@@ -2500,7 +2500,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
         'linux/amd64:wsl-rootfs': {
           arch: 'amd64',
           format: 'wsl-rootfs',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
           sizeBytes: rootfsGz.length,
           sha256: rootfsSha,
           compression: 'gzip',
@@ -2559,12 +2559,12 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const modernMgr = new RuntimeBootstrapManager({
       driver: modernDriver,
       cacheDir: join(dir, 'modern-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: dualFetch,
     });
     const modernSnap = await modernMgr.start();
     assert.equal(modernSnap.phase, 'ready');
-    assert.equal(modernSnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz');
+    assert.equal(modernSnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz');
     assert.ok(modernCalls.some((c) => c[0] === '--import-in-place'));
     assert.equal(modernMgr.readInstalledImageState()?.format, 'wsl-vhdx');
 
@@ -2598,7 +2598,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const legacyMgr = new RuntimeBootstrapManager({
       driver: legacyDriver,
       cacheDir: join(dir, 'legacy-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: dualFetch,
     });
     const legacySnap = await legacyMgr.start();
@@ -2606,7 +2606,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     assert.equal(legacyDriver.imageFormat, 'wsl-rootfs');
     assert.equal(legacyDriver.supportsVhdxImport(), false);
     assert.equal(legacySnap.runtimeImageFormat, 'wsl-rootfs');
-    assert.equal(legacySnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
+    assert.equal(legacySnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
     assert.ok(legacyCalls.some((c) => c[0] === '--import'));
     assert.equal(legacyCalls.some((c) => c[0] === '--import-in-place'), false);
 
@@ -2645,7 +2645,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const tamperedMgr = new RuntimeBootstrapManager({
       driver: tamperedDriver,
       cacheDir: tamperedCache,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: tamperedFetch,
     });
     const tamperedSnap = await tamperedMgr.start();
@@ -3011,12 +3011,12 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
     const dualManifest = {
       image: 'hi0-runtime:v1',
       version: '1.2.0',
-      url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
       platforms: {
         'linux/amd64:wsl-vhdx': {
           arch: 'amd64',
           format: 'wsl-vhdx',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
           sizeBytes: gzVhdx.length,
           uncompressedSizeBytes: rawVhdx.length,
           sha256: vhdxSha,
@@ -3025,7 +3025,7 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
         'linux/amd64:wsl-rootfs': {
           arch: 'amd64',
           format: 'wsl-rootfs',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
           sizeBytes: rootfsGz.length,
           sha256: rootfsSha,
           compression: 'gzip',
@@ -3093,13 +3093,13 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
     const recoverMgr = new RuntimeBootstrapManager({
       driver: recoverDriver,
       cacheDir: recoverCacheDir,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: makeDualFetch(dualManifest, recoverFetched),
     });
     const recoverSnap = await recoverMgr.start();
     assert.equal(recoverSnap.phase, 'ready');
     assert.equal(recoverSnap.runtimeImageFormat, 'wsl-rootfs');
-    assert.equal(recoverSnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
+    assert.equal(recoverSnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
     assert.equal(recoverDriver.supportsVhdxImport(), false);
     assert.equal(recoverDriver.imageFormat, 'wsl-rootfs');
     assert.equal(recoverMgr.readInstalledImageState()?.format, 'wsl-rootfs');
@@ -3139,7 +3139,7 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
     const doubleFailMgr = new RuntimeBootstrapManager({
       driver: doubleFailDriver,
       cacheDir: join(dir, 'double-fail-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: makeDualFetch(dualManifest, doubleFailFetched),
     });
     const doubleFailSnap = await doubleFailMgr.start();
@@ -3157,7 +3157,7 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
     const vhdxOnlyManifest = {
       image: 'hi0-runtime:v1',
       version: '1.2.0',
-      url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
       platforms: {
         'linux/amd64:wsl-vhdx': dualManifest.platforms['linux/amd64:wsl-vhdx'],
       },
@@ -3184,7 +3184,7 @@ test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-root
     const noRootfsMgr = new RuntimeBootstrapManager({
       driver: noRootfsDriver,
       cacheDir: join(dir, 'no-rootfs-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: makeDualFetch(vhdxOnlyManifest, noRootfsFetched),
     });
     const noRootfsSnap = await noRootfsMgr.start();
