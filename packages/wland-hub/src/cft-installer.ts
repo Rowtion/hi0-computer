@@ -19,6 +19,7 @@ import {
   downloadSingleStream,
   type DownloadProgressInfo,
 } from './download-manager.js';
+import { proxyFetch } from './proxy-fetch.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -257,10 +258,30 @@ function isAllowedCftUrl(rawUrl: string, allowedHosts: ReadonlySet<string>): boo
   }
 }
 
+/**
+ * Resolves the Windows inbox bsdtar binary (`%SystemRoot%\System32\tar.exe`) so
+ * ZIP extraction is immune to GNU `tar` (Git for Windows / MSYS2 / Cygwin / MinGW)
+ * preceding `System32` in `PATH`. Falls back to bare `tar` if `tar.exe` is absent.
+ */
+export function resolveWindowsTarExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  existsSyncImpl: (p: string) => boolean = existsSync,
+): string {
+  const sysRoot =
+    env.SystemRoot?.trim() ||
+    env.SYSTEMROOT?.trim() ||
+    env.WINDIR?.trim() ||
+    env.windir?.trim() ||
+    'C:\\Windows';
+  const candidate = win32.join(sysRoot, 'System32', 'tar.exe');
+  return existsSyncImpl(candidate) ? candidate : 'tar';
+}
+
 async function defaultExtractZip(
   zipPath: string,
   destDir: string,
   platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   mkdirSync(destDir, { recursive: true });
   if (platform === 'darwin') {
@@ -269,7 +290,8 @@ async function defaultExtractZip(
     return;
   }
   if (platform === 'win32') {
-    await execFileAsync('tar', ['-xf', zipPath, '-C', destDir], {
+    const tarExe = resolveWindowsTarExecutable(env);
+    await execFileAsync(tarExe, ['-xf', zipPath, '-C', destDir], {
       timeout: 180_000,
       windowsHide: true,
     });
@@ -288,6 +310,7 @@ export class CftInstaller implements CftInstallerLike {
   private readonly cacheDir: string;
   private readonly version: string;
   private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly cftPlatform: CftPlatform | null;
   private readonly customMirrorBaseUrl: string | null;
   private readonly upstreamBaseUrl: string;
@@ -309,6 +332,7 @@ export class CftInstaller implements CftInstallerLike {
 
   constructor(options: CftInstallerOptions = {}) {
     const env = options.env ?? process.env;
+    this.env = env;
     this.platform = options.platform ?? process.platform;
     const arch = options.arch ?? process.arch;
     this.cftPlatform = resolveCftPlatform(this.platform, arch);
@@ -337,8 +361,10 @@ export class CftInstaller implements CftInstallerLike {
     this.expectedSha256ByPlatform =
       options.expectedSha256ByPlatform ??
       (this.version === CFT_PINNED_VERSION ? CFT_EXPECTED_SHA256 : {});
-    this.fetchFn = options.fetchFn ?? fetch;
-    this.extractZipFn = options.extractZipFn ?? defaultExtractZip;
+    this.fetchFn = options.fetchFn ?? proxyFetch;
+    this.extractZipFn =
+      options.extractZipFn ??
+      ((zipPath, destDir, platform) => defaultExtractZip(zipPath, destDir, platform, this.env));
     this.stallTimeoutMs = options.stallTimeoutMs ?? 20_000;
     this.minParallelBytes = options.minParallelBytes ?? 16 * 1024 * 1024;
     this.chunkSizeBytes = options.chunkSizeBytes ?? 8 * 1024 * 1024;
