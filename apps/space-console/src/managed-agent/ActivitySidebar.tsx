@@ -1536,37 +1536,35 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   return (
     <InertLayer active={receded}>
       {/* Fixed-position Hark top-left toggle button: stays anchored in place, highlights when open, ZERO clock/time */}
-      <Tooltip content={toggleAriaLabel}>
-        <ChromeButton
-          ref={toggleBtnRef}
-          className="hi0-m3-activity-trigger arc-ui"
-          data-hi0-scope="dark-obsidian"
-          data-hi0-theme="dark"
-          data-side="left"
-          data-open={open ? 'true' : 'false'}
-          data-action={open ? 'close-activity-sidebar' : 'open-activity-sidebar'}
-          data-running={primaryRunningCard ? 'true' : undefined}
-          data-needs-you={needsYou ? 'true' : undefined}
-          data-receded={receded ? 'true' : undefined}
-          aria-expanded={open}
-          aria-label={toggleAriaLabel}
-          onClick={handleToggleOpen}
-        >
-          <History
-            size={17}
-            strokeWidth={2}
-            className="hi0-m3-activity-trigger__icon"
-            aria-hidden="true"
-          />
-          {!open && runningCards.length >= 2 ? (
-            <span className="hi0-m3-activity-trigger__count tabular-nums" aria-hidden="true">
-              {runningCards.length}
-            </span>
-          ) : primaryRunningCard && !open ? (
-            <span className="hi0-m3-activity-trigger__dot" aria-hidden="true" />
-          ) : null}
-        </ChromeButton>
-      </Tooltip>
+      <ChromeButton
+        ref={toggleBtnRef}
+        className="hi0-m3-activity-trigger arc-ui"
+        data-hi0-scope="dark-obsidian"
+        data-hi0-theme="dark"
+        data-side="left"
+        data-open={open ? 'true' : 'false'}
+        data-action={open ? 'close-activity-sidebar' : 'open-activity-sidebar'}
+        data-running={primaryRunningCard ? 'true' : undefined}
+        data-needs-you={needsYou ? 'true' : undefined}
+        data-receded={receded ? 'true' : undefined}
+        aria-expanded={open}
+        aria-label={toggleAriaLabel}
+        onClick={handleToggleOpen}
+      >
+        <History
+          size={17}
+          strokeWidth={2}
+          className="hi0-m3-activity-trigger__icon"
+          aria-hidden="true"
+        />
+        {!open && runningCards.length >= 2 ? (
+          <span className="hi0-m3-activity-trigger__count tabular-nums" aria-hidden="true">
+            {runningCards.length}
+          </span>
+        ) : primaryRunningCard && !open ? (
+          <span className="hi0-m3-activity-trigger__dot" aria-hidden="true" />
+        ) : null}
+      </ChromeButton>
 
       {/* Transparent card stream floating directly below the fixed highlighted button */}
       {shouldRenderSheet ? (
