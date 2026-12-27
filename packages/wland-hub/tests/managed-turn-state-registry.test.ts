@@ -249,6 +249,7 @@ describe('createDurableManagedAgentBackend turn state lifecycle integration', ()
         isHumanLocked: () => false,
         acquireAgentControlIfUnlocked: () => true,
         tickIntervalMs: 60_000,
+        maxConcurrentTaskDesktops: 1,
       });
       closers.push(() => scheduler.close());
 

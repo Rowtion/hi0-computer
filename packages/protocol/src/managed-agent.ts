@@ -269,6 +269,26 @@ export interface ManagedMessage {
 }
 
 
+export type ManagedSessionKind = 'main' | 'task';
+
+export const MAX_CONCURRENT_TASK_DESKTOPS = 3;
+
+export interface ManagedDesktopDigestItem {
+  desktopKind: 'hi0_task' | 'external_agent';
+  sessionId: string;
+  desktopSlot: number | null;
+  title: string;
+  status: ManagedSessionStatus | 'queued';
+  phase?: string;
+  artifactId?: string | null;
+  artifactTitle?: string | null;
+  publicUrl?: string | null;
+  client?: string | null;
+  displayName?: string | null;
+  color?: string | null;
+  updatedAt: number;
+}
+
 export interface ManagedSessionSummary {
   id: string;
   agentId: string;
@@ -276,6 +296,10 @@ export interface ManagedSessionSummary {
   status: ManagedSessionStatus;
   provider: ManagedProviderId;
   model: string;
+  sessionKind?: ManagedSessionKind;
+  desktopSlot?: number | null;
+  parentSessionId?: string | null;
+  desktopClosedAt?: number | null;
   lastMessagePreview?: string;
   pendingQuestion?: ManagedQuestionRequest | null;
   usage?: ManagedTurnUsage;

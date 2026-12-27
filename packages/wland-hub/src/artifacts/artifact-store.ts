@@ -72,6 +72,8 @@ export interface ArtifactMeta {
   folder?: string;
   pinned?: boolean;
   archived?: boolean;
+  /** Originating Managed Agent / Virtual Task Desktop session ID that created or last updated this Artifact. */
+  sessionId?: string;
   createdAt: number;
   updatedAt: number;
   versions: ArtifactVersionRecord[];
@@ -105,6 +107,7 @@ export interface PublishArtifactInput {
   pinned?: boolean;
   archived?: boolean;
   agent?: string;
+  sessionId?: string;
   html?: string;
   tsx?: string;
   tsxFilename?: string;
@@ -1193,6 +1196,11 @@ export class ArtifactStore {
         ? { archived: input.archived }
         : existing?.archived
           ? { archived: existing.archived }
+          : {}),
+      ...(typeof input.sessionId === 'string' && input.sessionId.trim()
+        ? { sessionId: input.sessionId.trim().slice(0, 128) }
+        : existing?.sessionId
+          ? { sessionId: existing.sessionId }
           : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,

@@ -523,7 +523,18 @@ export interface HostBrowserTabItem {
   loading?: boolean;
   /** Monotonic preview revision incremented whenever a fresh JPEG column snapshot is cached. */
   snapshotSeq?: number;
+  /** Owning Hi0 Virtual Desktop session ID (`null`/omitted for shared or unassigned tabs). */
+  ownerSessionId?: string | null;
+  /** Owning external MCP agent client ID (e.g. `claude-code`, `codex`) when opened by an external agent. */
+  ownerClient?: string | null;
 }
+
+export interface HostBrowserTabOwnerOptions {
+  ownerSessionId?: string | null;
+  ownerClient?: string | null;
+}
+
+export interface HostBrowserCdpCallOptions extends CdpCallOptions, HostBrowserTabOwnerOptions {}
 
 export interface HostBrowserDownloadNotice {
   id: string;
@@ -960,6 +971,8 @@ interface TrackedTab {
   mainFrameId?: string;
   loadingTimer?: ReturnType<typeof setTimeout>;
   snapshotSeq?: number;
+  ownerSessionId?: string | null;
+  ownerClient?: string | null;
 }
 
 const BROWSER_SCOPE_PREFIXES = ['Browser.', 'SystemInfo.'];
@@ -1074,6 +1087,8 @@ export class HostBrowserManager {
   >();
   private readonly tabHistoryRefreshInFlight = new Map<string, Promise<void>>();
   private readonly tabSnapshotSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly lastTargetIdByOwner = new Map<string, string>();
+  private viewerFocusOwner: string | null = null;
   private nextSnapshotSeq = 1;
   private activeTabId: string | null = null;
 
@@ -1457,9 +1472,80 @@ export class HostBrowserManager {
         ...(typeof tab.snapshotSeq === 'number' && tab.snapshotSeq > 0
           ? { snapshotSeq: tab.snapshotSeq }
           : {}),
+        ...(tab.ownerSessionId ? { ownerSessionId: tab.ownerSessionId } : {}),
+        ...(tab.ownerClient ? { ownerClient: tab.ownerClient } : {}),
       });
     }
     return out;
+  }
+
+  private resolveOwnerKey(owner?: HostBrowserTabOwnerOptions | null): string | null {
+    const sid = typeof owner?.ownerSessionId === 'string' ? owner.ownerSessionId.trim() : '';
+    if (sid) return `session:${sid}`;
+    const client = typeof owner?.ownerClient === 'string' ? owner.ownerClient.trim() : '';
+    if (client) return `client:${client}`;
+    return null;
+  }
+
+  private matchesOwnerKey(tab: TrackedTab, ownerKey: string): boolean {
+    if (ownerKey.startsWith('session:')) {
+      return tab.ownerSessionId === ownerKey.slice('session:'.length);
+    }
+    if (ownerKey.startsWith('client:')) {
+      return tab.ownerClient === ownerKey.slice('client:'.length);
+    }
+    return false;
+  }
+
+  private findLiveTabForOwnerKey(ownerKey: string): string | null {
+    const remembered = this.lastTargetIdByOwner.get(ownerKey);
+    if (remembered && this.tabs.has(remembered)) {
+      return remembered;
+    }
+    for (const [tid, tab] of this.tabs.entries()) {
+      if (this.matchesOwnerKey(tab, ownerKey)) {
+        this.lastTargetIdByOwner.set(ownerKey, tid);
+        return tid;
+      }
+    }
+    return null;
+  }
+
+  getViewerFocusOwner(): string | null {
+    return this.viewerFocusOwner;
+  }
+
+  setTabOwner(targetId: string, owner?: HostBrowserTabOwnerOptions | null): void {
+    const tab = this.tabs.get(targetId);
+    if (!tab) return;
+    if (owner?.ownerSessionId !== undefined) {
+      tab.ownerSessionId = owner.ownerSessionId?.trim() || null;
+    }
+    if (owner?.ownerClient !== undefined) {
+      tab.ownerClient = owner.ownerClient?.trim() || null;
+    }
+    const key = this.resolveOwnerKey(tab);
+    if (key) {
+      this.lastTargetIdByOwner.set(key, targetId);
+    }
+  }
+
+  /**
+   * Synchronize which Virtual Desktop (`session:<id>`, `client:<id>`, `home`, or `null`)
+   * the user is currently viewing. Background tasks owned by a different desktop will NOT
+   * steal `activeTabId` / `Page.startScreencast`, while switching viewer focus smoothly
+   * activates that desktop's live tab if one exists.
+   */
+  async setViewerFocusOwner(ownerKey: string | null): Promise<void> {
+    const normalized = typeof ownerKey === 'string' && ownerKey.trim() ? ownerKey.trim() : null;
+    this.viewerFocusOwner = normalized;
+    if (!normalized || normalized === 'home' || !this.isRunning()) {
+      return;
+    }
+    const ownedTabId = this.findLiveTabForOwnerKey(normalized);
+    if (ownedTabId && ownedTabId !== this.activeTabId) {
+      await this.activateTab(ownedTabId).catch(() => undefined);
+    }
   }
 
   private hasActiveUiSubscribers(): boolean {
@@ -1890,6 +1976,7 @@ export class HostBrowserManager {
       }
     }
     this.tabs.clear();
+    this.lastTargetIdByOwner.clear();
     this.pendingDownloads.clear();
     this.targetToSession.clear();
     this.sessionToTarget.clear();
@@ -3406,8 +3493,18 @@ export class HostBrowserManager {
   private async resolveActiveOrTargetSession(
     targetId?: string,
     timeoutMs?: number,
+    owner?: HostBrowserTabOwnerOptions,
   ): Promise<{ targetId: string; sessionId: string }> {
-    let tid = targetId && targetId.trim() ? targetId.trim() : this.activeTabId;
+    let tid = targetId && targetId.trim() ? targetId.trim() : null;
+    if (!tid) {
+      const ownerKey = this.resolveOwnerKey(owner);
+      if (ownerKey) {
+        tid = this.findLiveTabForOwnerKey(ownerKey);
+      }
+    }
+    if (!tid) {
+      tid = this.activeTabId;
+    }
     if (!tid || !this.tabs.has(tid)) {
       tid = (this.tabs.keys().next().value as string | undefined) ?? null;
     }
@@ -3604,7 +3701,7 @@ export class HostBrowserManager {
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>> {
     const check = validateHostBrowserCdpCommand(method, params, {
       isAllowedLoopbackUrl: this.isAllowedLoopbackUrl,
@@ -3633,7 +3730,7 @@ export class HostBrowserManager {
         const result = (await this.sendRaw(method, params, undefined, remainingBudgetMs())) as T;
         return { ok: true, targetId: null, sessionId: null, result };
       }
-      const resolved = await this.resolveActiveOrTargetSession(targetId, remainingBudgetMs());
+      const resolved = await this.resolveActiveOrTargetSession(targetId, remainingBudgetMs(), options);
       const result = (await this.sendRaw(
         method,
         params,
@@ -3658,7 +3755,7 @@ export class HostBrowserManager {
   async cdpBatch(
     commands: readonly CdpBatchCommand[],
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult> {
     const timeoutMs = this.normalizeOptionalTimeoutMs(options?.timeoutMs);
     for (const cmd of commands) {
@@ -3676,7 +3773,7 @@ export class HostBrowserManager {
     try {
       await this.ensureStarted();
       this.touchActivity();
-      const resolved = await this.resolveActiveOrTargetSession(targetId, timeoutMs);
+      const resolved = await this.resolveActiveOrTargetSession(targetId, timeoutMs, options);
       const planned = commands.map((cmd) => ({
         cmd,
         sessionForCmd:
@@ -3790,7 +3887,7 @@ export class HostBrowserManager {
 
   async newTab(
     url?: string,
-    options?: { background?: boolean },
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
   ): Promise<HostBrowserTabsResponse> {
     let targetUrl = 'about:blank';
     if (url !== undefined && url.trim() !== '') {
@@ -3829,24 +3926,45 @@ export class HostBrowserManager {
       throw err;
     }
 
+    const ownerSessionId =
+      typeof options?.ownerSessionId === 'string' && options.ownerSessionId.trim()
+        ? options.ownerSessionId.trim()
+        : null;
+    const ownerClient =
+      typeof options?.ownerClient === 'string' && options.ownerClient.trim()
+        ? options.ownerClient.trim()
+        : null;
+    const callerOwnerKey = this.resolveOwnerKey({ ownerSessionId, ownerClient });
+    const viewerFocusedOtherOwner = Boolean(
+      this.viewerFocusOwner &&
+        callerOwnerKey &&
+        this.viewerFocusOwner !== callerOwnerKey,
+    );
+
     // If this call just lazy-started the browser with its single fresh about:blank tab,
-    // reuse that initial tab instead of spawning a redundant blank tab.
+    // reuse that initial tab instead of spawning a redundant blank tab (unless owned by another desktop).
     let targetId: string;
     const onlyInitialTab =
       !wasRunning &&
       this.tabs.size === 1 &&
       (() => {
         const only = this.tabs.values().next().value as TrackedTab | undefined;
-        return only && (!only.url || only.url === 'about:blank');
+        return (
+          only &&
+          (!only.url || only.url === 'about:blank') &&
+          !only.ownerSessionId &&
+          !only.ownerClient
+        );
       })();
     const openInBackground =
-      options?.background === true &&
+      (options?.background === true || viewerFocusedOtherOwner) &&
       !onlyInitialTab &&
       this.activeTabId !== null &&
       this.tabs.has(this.activeTabId);
 
     if (onlyInitialTab) {
       targetId = this.tabs.keys().next().value as string;
+      this.setTabOwner(targetId, { ownerSessionId, ownerClient });
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
         await this.sendRaw('Page.navigate', { url: targetUrl }, sessionId);
@@ -3880,7 +3998,14 @@ export class HostBrowserManager {
           canGoForward: false,
           historyDirty: true,
           historyRevision: 1,
+          ownerSessionId,
+          ownerClient,
         });
+      } else {
+        this.setTabOwner(targetId, { ownerSessionId, ownerClient });
+      }
+      if (callerOwnerKey) {
+        this.lastTargetIdByOwner.set(callerOwnerKey, targetId);
       }
       const sessionId = await this.waitForTargetSession(targetId);
       if (targetUrl !== 'about:blank') {
@@ -3985,6 +4110,11 @@ export class HostBrowserManager {
     this.closingTargets.add(targetId);
     await this.sendRaw('Target.closeTarget', { targetId }).catch(() => undefined);
     const hadTab = this.tabs.delete(targetId);
+    for (const [ownerKey, tid] of this.lastTargetIdByOwner.entries()) {
+      if (tid === targetId) {
+        this.lastTargetIdByOwner.delete(ownerKey);
+      }
+    }
     this.tabViewportSig.delete(targetId);
     this.tabSnapshots.delete(targetId);
     this.tabSnapshotInFlight.delete(targetId);

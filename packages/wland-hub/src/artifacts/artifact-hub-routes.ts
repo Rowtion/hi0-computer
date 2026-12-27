@@ -99,6 +99,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           tsx: typeof body.tsx === 'string' ? body.tsx : undefined,
           reference: typeof body.reference === 'string' ? body.reference : undefined,
           agent: typeof body.agent === 'string' ? body.agent : 'user',
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
           openOnStage: body.openOnStage !== false,
         });
         sendJson(res, 200, { ok: true, ...pub });

@@ -2332,6 +2332,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           x: cx,
           y: cy,
           action: cursor.kind,
+          ...(cursor.sessionId ? { sessionId: cursor.sessionId } : {}),
+          ...(cursor.client ? { client: cursor.client } : {}),
+          ...(cursor.targetId ? { targetId: cursor.targetId } : {}),
         });
       }
     },
@@ -2855,6 +2858,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         kind: ev.kind,
         windowKey: ev.windowKey,
         durationMs: ev.durationMs ?? 2400,
+        ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+        ...(ev.client ? { client: ev.client } : {}),
+        ...(ev.targetId ? { targetId: ev.targetId } : {}),
       },
     });
   };
@@ -3031,6 +3037,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         x: 680,
         y: 220,
         durationMs: 2200,
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
       });
       seq += 1;
       broadcastControlEvent({

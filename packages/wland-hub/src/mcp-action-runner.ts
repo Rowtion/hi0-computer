@@ -176,6 +176,9 @@ export function createMcpActionRunner(deps: {
     agentName?: string;
     agentColor?: string;
     label?: string;
+    sessionId?: string;
+    client?: string;
+    targetId?: string;
   }) => void;
   onAgentPhaseLabel?: (label: string, agentName?: string, agentColor?: string) => void;
   getLiveViewerCount?: () => number;
@@ -1543,10 +1546,14 @@ export function createMcpActionRunner(deps: {
                           const prevIds = new Set(
                             latest.tabs.map((item) => item.targetId || item.id),
                           );
+                          const tabOwnerOpts = {
+                            ...(meta?.sessionId ? { ownerSessionId: meta.sessionId } : {}),
+                            ...(client && client !== 'hi0-builtin' ? { ownerClient: client } : {}),
+                          };
                           const created = bridge?.openTab
-                            ? await bridge.openTab(targetUrl, { background: i > 0 })
+                            ? await bridge.openTab(targetUrl, { background: i > 0, ...tabOwnerOpts })
                             : browser
-                              ? await browser.newTab(targetUrl, { background: i > 0 })
+                              ? await browser.newTab(targetUrl, { background: i > 0, ...tabOwnerOpts })
                               : null;
                           if (!created || !created.ok) {
                             return {
@@ -1818,10 +1825,14 @@ export function createMcpActionRunner(deps: {
                           const prevIds = new Set(
                             curState.tabs.map((item) => item.targetId || item.id),
                           );
+                          const bonusOwnerOpts = {
+                            ...(meta?.sessionId ? { ownerSessionId: meta.sessionId } : {}),
+                            ...(client && client !== 'hi0-builtin' ? { ownerClient: client } : {}),
+                          };
                           const created = bridge?.openTab
-                            ? await bridge.openTab(bonusUrl, { background: true })
+                            ? await bridge.openTab(bonusUrl, { background: true, ...bonusOwnerOpts })
                             : browser
-                              ? await browser.newTab(bonusUrl, { background: true })
+                              ? await browser.newTab(bonusUrl, { background: true, ...bonusOwnerOpts })
                               : null;
                           if (created?.ok) {
                             const added =
@@ -2546,7 +2557,12 @@ export function createMcpActionRunner(deps: {
           },
           onHighlight: (rect) => {
             const { label: rectLabel, ...rectGeom } = rect;
-            const hl = { ...rectGeom, space: 'viewport_logical' as const };
+            const hl = {
+              ...rectGeom,
+              space: 'viewport_logical' as const,
+              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+              ...(client ? { client } : {}),
+            };
             entry.highlight = hl;
             const rawCursorLabel = (entry.phaseTitle || rectLabel || summary || '').trim();
             const safeCursorLabel =
@@ -2565,6 +2581,8 @@ export function createMcpActionRunner(deps: {
               agentName: osUser.displayName || client,
               agentColor: osUser.color,
               label: safeCursorLabel,
+              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+              ...(client ? { client } : {}),
             });
             deps.broadcastControlEvent({
               type: 'action.intent',

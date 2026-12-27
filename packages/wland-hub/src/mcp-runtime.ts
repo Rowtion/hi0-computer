@@ -2299,7 +2299,13 @@ export function createMcpRuntime(options: {
         }
         const args = Array.isArray(input.args) ? input.args.map(String) : undefined;
         if (hostBrowser?.isEnabled()) {
-          const hostRes = await hostBrowser.launchApp(app, args);
+          const tabOwner = {
+            ...(hooks?.sessionId ? { ownerSessionId: hooks.sessionId } : {}),
+            ...(hooks?.userId && hooks.userId !== 'hi0-builtin'
+              ? { ownerClient: hooks.userId }
+              : {}),
+          };
+          const hostRes = await hostBrowser.launchApp(app, args, tabOwner);
           if (hostRes) {
             if (!hostRes.ok) {
               return makeFail('ACTION_BLOCKED', hostRes.error ?? `Failed to launch ${app}`);

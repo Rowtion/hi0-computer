@@ -6,6 +6,7 @@ import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
+  type HostBrowserCdpCallOptions,
   type HostBrowserConsoleQuery,
   type HostBrowserConsoleResult,
   type HostBrowserContextInfo,
@@ -27,6 +28,7 @@ import {
   type HostBrowserStateEvent,
   type HostBrowserStatus,
   type HostBrowserTabItem,
+  type HostBrowserTabOwnerOptions,
   type HostBrowserTabsResponse,
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
@@ -112,7 +114,12 @@ export interface HostBrowserLike {
   clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
-  newTab(url?: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse>;
+  newTab(
+    url?: string,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+  ): Promise<HostBrowserTabsResponse>;
+  setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
+  getViewerFocusOwner?(): string | null;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
   navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
@@ -147,12 +154,12 @@ export interface HostBrowserLike {
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(
     commands: readonly CdpBatchCommand[],
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
@@ -187,8 +194,16 @@ export interface HostBrowserRuntimeBridge {
   getActiveSurface(): HostBrowserActiveSurface;
   getActiveTabId?(): string | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
-  launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
-  openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
+  launchApp(
+    app: string,
+    args?: string[],
+    owner?: HostBrowserTabOwnerOptions,
+  ): Promise<LaunchAppResult | null>;
+  openTab?(
+    url: string,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+  ): Promise<HostBrowserTabsResponse | null>;
+  setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
   activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   closeTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
@@ -204,12 +219,12 @@ export interface HostBrowserRuntimeBridge {
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(
     commands: readonly CdpBatchCommand[],
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
@@ -788,7 +803,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       });
   };
 
-  const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
+  const broadcastCursor = (cursor: {
+    x: number;
+    y: number;
+    action?: string;
+    ts?: number;
+    sessionId?: string;
+    client?: string;
+    targetId?: string;
+  }): void => {
     if (!hasFrameClients()) return;
     if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
     const payload = JSON.stringify({
@@ -796,6 +819,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       x: Math.round(cursor.x),
       y: Math.round(cursor.y),
       ...(cursor.action ? { action: cursor.action } : {}),
+      ...(cursor.sessionId ? { sessionId: cursor.sessionId } : {}),
+      ...(cursor.client ? { client: cursor.client } : {}),
+      ...(cursor.targetId ? { targetId: cursor.targetId } : {}),
       ts: typeof cursor.ts === 'number' && Number.isFinite(cursor.ts) ? cursor.ts : Date.now(),
     });
     for (const [client, meta] of wsClients.entries()) {
@@ -1148,6 +1174,13 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     const msg = parsed as Record<string, unknown>;
     const type = typeof msg.type === 'string' ? msg.type : '';
 
+    if (type === 'viewer.focus') {
+      const ownerKey =
+        typeof msg.ownerKey === 'string' && msg.ownerKey.trim() ? msg.ownerKey.trim() : null;
+      await hostBrowser.setViewerFocusOwner?.(ownerKey);
+      return;
+    }
+
     if (type === 'resize') {
       const rawWidth = Number(msg.width);
       const rawHeight = Number(msg.height);
@@ -1384,7 +1417,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     ws.on('error', detach);
   };
 
-  const tryLaunchApp = async (app: string, args?: string[]): Promise<LaunchAppResult | null> => {
+  const tryLaunchApp = async (
+    app: string,
+    args?: string[],
+    owner?: HostBrowserTabOwnerOptions,
+  ): Promise<LaunchAppResult | null> => {
     if (!isEnabled() || !hostBrowser) return null;
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
       resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
@@ -1395,13 +1432,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     let tabRes: HostBrowserTabsResponse;
     if (route.url) {
-      // Reuse an existing blank/new-tab page on first launch so we don't leave a dead blank tab,
+      // Reuse an existing blank/new-tab page on first launch (only if unassigned) so we don't leave a dead blank tab,
       // then open any subsequent URLs as new Niri columns to the right (background for 2nd+ args).
       const before = hostBrowser.isRunning() ? await hostBrowser.listTabs().catch(() => null) : null;
       const blankFirst =
-        before && before.tabs.length === 1
+        before && before.tabs.length === 1 && !owner?.ownerSessionId && !owner?.ownerClient
           ? before.tabs.find(
-              (t) => !t.url || t.url === 'about:blank' || /\/new-tab\/?$/.test(t.url),
+              (t) =>
+                (!t.url || t.url === 'about:blank' || /\/new-tab\/?$/.test(t.url)) &&
+                !t.ownerSessionId &&
+                !t.ownerClient,
             )
           : undefined;
       if (blankFirst) {
@@ -1416,7 +1456,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               error: navRes.error,
             };
       } else {
-        tabRes = await hostBrowser.newTab(route.url);
+        tabRes = await hostBrowser.newTab(route.url, owner);
       }
       if (tabRes.ok && Array.isArray(args) && args.length > 1) {
         const extraArgs = args
@@ -1430,7 +1470,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl,
           });
           if (extraRoute.route && extraRoute.url) {
-            const bgRes = await hostBrowser.newTab(extraRoute.url, { background: true });
+            const bgRes = await hostBrowser.newTab(extraRoute.url, { background: true, ...owner });
             if (bgRes.ok) {
               tabRes = bgRes;
             }
@@ -1439,10 +1479,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
     } else {
       const status = hostBrowser.getStatus();
-      if (status.running && status.tabCount > 0 && status.activeTabId) {
+      if (status.running && status.tabCount > 0 && status.activeTabId && !owner?.ownerSessionId && !owner?.ownerClient) {
         tabRes = await hostBrowser.activateTab(status.activeTabId);
       } else {
-        tabRes = await hostBrowser.newTab();
+        tabRes = await hostBrowser.newTab(undefined, owner);
       }
     }
 
@@ -1595,6 +1635,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         promptText !== undefined ? { action, promptText } : { action },
       );
       sendJson(res, 200, { ok: true, policy });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/browser/viewer-focus') {
+      const body = await readJsonBody(req);
+      const ownerKey =
+        typeof body.ownerKey === 'string' && body.ownerKey.trim() ? body.ownerKey.trim() : null;
+      if (isEnabled() && hostBrowser?.setViewerFocusOwner) {
+        await hostBrowser.setViewerFocusOwner(ownerKey);
+      }
+      sendJson(res, 200, { ok: true, ownerKey });
       return true;
     }
 
@@ -1936,8 +1987,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!isEnabled() || !hostBrowser) return null;
       return hostBrowser.listTabs();
     },
-    launchApp: (app, args) => tryLaunchApp(app, args),
-    openTab: async (rawUrl: string, options?: { background?: boolean }) => {
+    launchApp: (app, args, owner) => tryLaunchApp(app, args, owner),
+    openTab: async (
+      rawUrl: string,
+      options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+    ) => {
       if (!isEnabled() || !hostBrowser) return null;
       const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
       if (!checked.ok) {
@@ -1959,6 +2013,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         });
       }
       return tabRes;
+    },
+    setViewerFocusOwner: async (ownerKey: string | null) => {
+      if (!isEnabled() || !hostBrowser?.setViewerFocusOwner) return;
+      await hostBrowser.setViewerFocusOwner(ownerKey);
     },
     activateTab: async (targetId: string) => {
       if (!isEnabled() || !hostBrowser) return null;
@@ -2046,7 +2104,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       method: string,
       params?: Record<string, unknown>,
       targetId?: string,
-      options?: CdpCallOptions,
+      options?: HostBrowserCdpCallOptions,
     ): Promise<CdpCommandResult<T>> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2057,7 +2115,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
       const cursor = extractCdpMouseCursor(method, params);
       if (cursor) {
-        broadcastCursor(cursor);
+        broadcastCursor({
+          ...cursor,
+          ...(options?.ownerSessionId ? { sessionId: options.ownerSessionId } : {}),
+          ...(options?.ownerClient ? { client: options.ownerClient } : {}),
+          ...(targetId ? { targetId } : {}),
+        });
       }
       if (shouldCdpMethodClaimActiveSurface(method)) {
         setActiveSurface('host-browser');
@@ -2067,7 +2130,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
-      options?: CdpCallOptions,
+      options?: HostBrowserCdpCallOptions,
     ): Promise<CdpBatchResult> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2090,7 +2153,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
       }
       if (bestCursor) {
-        broadcastCursor(bestCursor);
+        broadcastCursor({
+          ...bestCursor,
+          ...(options?.ownerSessionId ? { sessionId: options.ownerSessionId } : {}),
+          ...(options?.ownerClient ? { client: options.ownerClient } : {}),
+          ...(targetId ? { targetId } : {}),
+        });
       }
       if (shouldClaimSurface) {
         setActiveSurface('host-browser');

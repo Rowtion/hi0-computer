@@ -79,6 +79,7 @@ import type {
   ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionEvent,
+  ManagedSessionKind,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedTaskPriority,
@@ -350,11 +351,22 @@ export interface ManagedAgentBackend {
   logoutOAuth(providerId: ManagedOAuthProviderId): Promise<ManagedProviderPublicConfig>;
   listSessions(limit?: number): ManagedSessionSummary[];
   getActiveSession(): ManagedSessionSummary | null;
+  getOrCreateMainSession?(): ManagedSessionDetail;
+  listOpenTaskDesktops?(limit?: number): ManagedSessionSummary[];
+  closeDesktopSession?(sessionId: string): ManagedSessionSummary | null;
+  reopenDesktopSession?(sessionId: string): ManagedSessionSummary | null;
+  getActiveTaskSessionCount?(): number;
+  getMaxConcurrentTaskDesktops?(): number;
+  isSessionActive?(sessionId: string): boolean;
+  listActiveSessionIds?(): string[];
   createSession(input?: {
     title?: string;
     agentId?: string;
     provider?: ManagedProviderId;
     model?: string;
+    sessionKind?: ManagedSessionKind;
+    desktopSlot?: number | null;
+    parentSessionId?: string | null;
     budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
@@ -427,7 +439,10 @@ export interface ManagedAgentBackend {
   enqueueTask?(input: ManagedTaskEnqueueInput): ManagedQueuedTask;
   updateQueuedTask?(taskId: string, patch: ManagedTaskUpdatePatch): ManagedQueuedTask | null;
   deleteQueuedTask?(taskId: string): boolean;
-  claimNextReadyTask?(now?: number): ManagedQueuedTask | null;
+  claimNextReadyTask?(
+    now?: number,
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null;
   hasPendingTaskForSchedule?(scheduleId: string): boolean;
   listSchedules?(options?: { limit?: number }): ManagedTaskSchedule[];
   getSchedule?(scheduleId: string): ManagedTaskSchedule | null;
@@ -674,11 +689,18 @@ export interface ManagedAgentHost {
     sessions: ManagedSessionSummary[];
     activeSessionId: string | null;
   };
+  getOrCreateMainSession(): ManagedSessionDetail;
+  listOpenTaskDesktops(limit?: number): ManagedSessionSummary[];
+  closeDesktopSession(sessionId: string): ManagedSessionSummary | null;
+  reopenDesktopSession(sessionId: string): ManagedSessionSummary | null;
   createSession(input?: {
     title?: string;
     agentId?: string;
     provider?: ManagedProviderId;
     model?: string;
+    sessionKind?: ManagedSessionKind;
+    desktopSlot?: number | null;
+    parentSessionId?: string | null;
     budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
@@ -2671,9 +2693,15 @@ function createDefaultInMemoryBackend(
       });
       return true;
     },
-    claimNextReadyTask(now = Date.now()) {
+    claimNextReadyTask(now = Date.now(), claimOpts) {
+      const excluded = new Set(claimOpts?.excludeSessionIds ?? []);
       const ready = Array.from(queuedTasks.values())
-        .filter((t) => t.status === 'queued' && (t.scheduledFor === null || t.scheduledFor <= now))
+        .filter(
+          (t) =>
+            t.status === 'queued' &&
+            (t.scheduledFor === null || t.scheduledFor <= now) &&
+            (!t.sessionId || !excluded.has(t.sessionId)),
+        )
         .sort(compareQueuedTasks);
       const next = ready[0];
       if (!next) return null;
@@ -4490,6 +4518,31 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         sessions: backend.listSessions(limit),
         activeSessionId: active?.id ?? null,
       };
+    },
+    getOrCreateMainSession() {
+      if (backend.getOrCreateMainSession) {
+        return backend.getOrCreateMainSession();
+      }
+      const existing = backend.listSessions(50).find((s) => s.sessionKind === 'main');
+      if (existing) {
+        const detail = backend.getSession(existing.id);
+        if (detail) return detail;
+      }
+      return backend.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+    },
+    listOpenTaskDesktops(limit) {
+      if (backend.listOpenTaskDesktops) {
+        return backend.listOpenTaskDesktops(limit);
+      }
+      return backend
+        .listSessions(limit ?? 20)
+        .filter((s) => s.sessionKind !== 'main' && !s.desktopClosedAt && (s.desktopSlot ?? 0) > 0);
+    },
+    closeDesktopSession(sessionId) {
+      return backend.closeDesktopSession ? backend.closeDesktopSession(sessionId) : null;
+    },
+    reopenDesktopSession(sessionId) {
+      return backend.reopenDesktopSession ? backend.reopenDesktopSession(sessionId) : null;
     },
     createSession(input) {
       return backend.createSession(input);

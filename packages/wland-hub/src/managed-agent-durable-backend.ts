@@ -46,12 +46,14 @@ import {
   type RememberUserProfileResult,
   type ResolvedProviderCredentials,
 } from '@hi0/managed-agent';
-import type {
-  ManagedAskResponse,
-  ManagedInputMode,
-  ManagedProviderId,
-  ManagedSessionStatus,
-  ManagedToolTrace,
+import {
+  MAX_CONCURRENT_TASK_DESKTOPS,
+  type ManagedAskResponse,
+  type ManagedInputMode,
+  type ManagedProviderId,
+  type ManagedSessionKind,
+  type ManagedSessionStatus,
+  type ManagedToolTrace,
 } from '@hi0/protocol';
 import {
   createSharedManagedProviderOps,
@@ -84,6 +86,8 @@ export interface DurableManagedAgentBackendOptions {
   deltaCoalesceMaxBytes?: number;
   /** Optional turn-state registry instance (primarily for testing and inspection). */
   turnStateRegistry?: ManagedTurnStateRegistry;
+  /** Maximum number of task virtual desktops permitted to execute concurrently (default: 3). */
+  maxConcurrentTaskDesktops?: number;
 }
 
 function toDriverProviderConfig(
@@ -148,6 +152,20 @@ export function createDurableManagedAgentBackend(
 
   const effortPolicy = new AdaptiveEffortPolicy();
   const hooks = options.hooks;
+  const maxConcurrentTaskDesktops = Math.max(
+    1,
+    Math.floor(options.maxConcurrentTaskDesktops ?? MAX_CONCURRENT_TASK_DESKTOPS),
+  );
+  const getActiveTaskSessionCount = (): number => {
+    let count = 0;
+    for (const sid of turnState.listActiveSessionIds()) {
+      const sess = store.getSession(sid);
+      if (sess?.sessionKind !== 'main') {
+        count += 1;
+      }
+    }
+    return count;
+  };
 
   const persistRefreshedOAuth = (
     providerId: 'codex' | 'grok',
@@ -1253,6 +1271,24 @@ export function createDurableManagedAgentBackend(
       return store.getActiveSession();
     },
 
+    getOrCreateMainSession() {
+      const main = store.getOrCreateMainSession();
+      existingSessionIds.add(main.id);
+      return store.getSessionDetail(main.id)!;
+    },
+
+    listOpenTaskDesktops(limit) {
+      return store.listOpenTaskDesktops(limit);
+    },
+
+    closeDesktopSession(sessionId) {
+      return store.closeDesktopSession(sessionId);
+    },
+
+    reopenDesktopSession(sessionId) {
+      return store.reopenDesktopSession(sessionId);
+    },
+
     createSession(input) {
       const provider =
         input?.provider && isValidManagedProviderId(input.provider) ? input.provider : undefined;
@@ -1261,6 +1297,11 @@ export function createDurableManagedAgentBackend(
         ...(input?.agentId ? { agentId: input.agentId } : {}),
         ...(provider ? { provider } : {}),
         ...(input?.model ? { model: input.model } : {}),
+        ...(input?.sessionKind ? { sessionKind: input.sessionKind as ManagedSessionKind } : {}),
+        ...(input?.desktopSlot !== undefined ? { desktopSlot: input.desktopSlot } : {}),
+        ...(input?.parentSessionId !== undefined
+          ? { parentSessionId: input.parentSessionId }
+          : {}),
         ...(input?.budget ? { budget: input.budget } : {}),
       });
       existingSessionIds.add(created.id);
@@ -1392,9 +1433,14 @@ export function createDurableManagedAgentBackend(
         };
       }
 
-      store.setActiveSessionId(sessionId);
+      if (existing.sessionKind !== 'main') {
+        store.setActiveSessionId(sessionId);
+      }
 
-      const anyRunning = turnState.hasActiveTurn() || isRunning;
+      const sessionAlreadyBusy = isRunning || turnState.isSessionActive(sessionId);
+      const isMainSession = existing.sessionKind === 'main';
+      const atTaskConcurrencyCap =
+        !isMainSession && !sessionAlreadyBusy && getActiveTaskSessionCount() >= maxConcurrentTaskDesktops;
       const isFutureScheduled =
         typeof submitOptions?.scheduledFor === 'number' &&
         Number.isFinite(submitOptions.scheduledFor) &&
@@ -1402,8 +1448,8 @@ export function createDurableManagedAgentBackend(
 
       const shouldEnqueue =
         isFutureScheduled ||
-        (anyRunning && requestedMode === 'prompt') ||
-        (anyRunning && !isRunning && requestedMode === 'auto');
+        (sessionAlreadyBusy && requestedMode === 'prompt') ||
+        (atTaskConcurrencyCap && (requestedMode === 'prompt' || requestedMode === 'auto'));
 
       const driverImages: ManagedInputImage[] | undefined = submitOptions?.images?.map((img) => ({
         mimeType: img.mimeType,
@@ -1755,8 +1801,8 @@ export function createDurableManagedAgentBackend(
       return store.deleteQueuedTask(taskId);
     },
 
-    claimNextReadyTask(now) {
-      return store.claimNextReadyTask(now);
+    claimNextReadyTask(now, claimOpts) {
+      return store.claimNextReadyTask(now, claimOpts);
     },
 
     hasPendingTaskForSchedule(scheduleId) {
@@ -1797,6 +1843,22 @@ export function createDurableManagedAgentBackend(
 
     hasActiveTurn() {
       return turnState.hasActiveTurn();
+    },
+
+    getActiveTaskSessionCount() {
+      return getActiveTaskSessionCount();
+    },
+
+    getMaxConcurrentTaskDesktops() {
+      return maxConcurrentTaskDesktops;
+    },
+
+    isSessionActive(sessionId) {
+      return turnState.isSessionActive(sessionId) || fxDriver.isSessionRunning(sessionId);
+    },
+
+    listActiveSessionIds() {
+      return turnState.listActiveSessionIds();
     },
 
     getRunningSessionId() {

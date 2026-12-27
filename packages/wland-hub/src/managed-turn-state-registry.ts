@@ -325,6 +325,29 @@ export class ManagedTurnStateRegistry {
     return this.activeTurnIds.size > 0 || this.activeTurnSessions.size > 0;
   }
 
+  isSessionActive(sessionId: string): boolean {
+    return this.activeTurnSessions.has(sessionId) || this.turnIdsBySession.has(sessionId);
+  }
+
+  getActiveSessionCount(): number {
+    if (this.turnIdsBySession.size === 0) {
+      return this.activeTurnSessions.size;
+    }
+    const merged = new Set<string>(this.activeTurnSessions);
+    for (const sid of this.turnIdsBySession.keys()) {
+      merged.add(sid);
+    }
+    return merged.size;
+  }
+
+  listActiveSessionIds(): string[] {
+    const merged = new Set<string>(this.activeTurnSessions);
+    for (const sid of this.turnIdsBySession.keys()) {
+      merged.add(sid);
+    }
+    return Array.from(merged);
+  }
+
   getRunningSessionId(): string | null {
     for (const sessionId of this.activeTurnSessions) {
       return sessionId;

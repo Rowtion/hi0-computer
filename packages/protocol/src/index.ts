@@ -77,6 +77,9 @@ export interface ActivityHighlight {
   height: number;
   space: 'viewport_logical';
   windowKey?: string;
+  sessionId?: string;
+  targetId?: string;
+  client?: string;
   kind?: ActivityHighlightKind;
   from?: ActivityHighlightPoint;
   to?: ActivityHighlightPoint;

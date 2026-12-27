@@ -326,8 +326,11 @@ test('ArtifactStore persists cover thumbnails and invalidates stale thumbnails o
     const pub = store.publish({
       title: 'Cover Test',
       html: '<html><body><h1>v1</h1></body></html>',
+      sessionId: 'sess_desktop_1',
     });
     const id = pub.artifact.id;
+    assert.equal(pub.artifact.sessionId, 'sess_desktop_1');
+    assert.equal(store.get(id)?.sessionId, 'sess_desktop_1');
 
     assert.equal(store.hasThumbnail(id), false);
     assert.equal(store.readThumbnail(id), null);

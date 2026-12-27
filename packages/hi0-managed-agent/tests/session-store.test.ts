@@ -2800,3 +2800,56 @@ test('ManagedSessionStore isolates throwing event subscribers on global and sess
   assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
   assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
 });
+
+test('ManagedSessionStore supports main vs task virtual desktops, slot allocation, close/reopen, and excludeSessionIds claiming', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const main1 = store.getOrCreateMainSession();
+    const main2 = store.getOrCreateMainSession();
+    assert.equal(main1.id, main2.id);
+    assert.equal(main1.sessionKind, 'main');
+    assert.equal(main1.desktopSlot, 0);
+
+    const d1 = store.createSession({ title: 'Task 1', sessionKind: 'task', parentSessionId: main1.id });
+    const d2 = store.createSession({ title: 'Task 2', sessionKind: 'task', parentSessionId: main1.id });
+    assert.equal(d1.sessionKind, 'task');
+    assert.equal(d1.desktopSlot, 1);
+    assert.equal(d1.parentSessionId, main1.id);
+    assert.equal(d2.desktopSlot, 2);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => [s.id, s.desktopSlot]),
+      [
+        [d1.id, 1],
+        [d2.id, 2],
+      ],
+    );
+
+    // Closing Desktop 1 removes it from open task desktops while preserving history
+    const closed1 = store.closeDesktopSession(d1.id);
+    assert.ok(closed1?.desktopClosedAt);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => s.id),
+      [d2.id],
+    );
+    assert.ok(store.getSession(d1.id));
+
+    // Reopening Desktop 1 restores it with a fresh slot
+    const reopened1 = store.reopenDesktopSession(d1.id);
+    assert.equal(reopened1?.desktopClosedAt ?? null, null);
+    assert.equal(reopened1?.desktopSlot, 1);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => s.id),
+      [d1.id, d2.id],
+    );
+
+    // claimNextReadyTask skips busy sessions when excludeSessionIds is provided
+    const tUrgentD1 = store.enqueueTask({ sessionId: d1.id, prompt: 'Urgent on D1', priority: 'URGENT' });
+    const tMedD2 = store.enqueueTask({ sessionId: d2.id, prompt: 'Medium on D2', priority: 'MEDIUM' });
+    const claimedWhileD1Busy = store.claimNextReadyTask(Date.now(), { excludeSessionIds: [d1.id] });
+    assert.equal(claimedWhileD1Busy?.id, tMedD2.id);
+    const claimedOnceD1Free = store.claimNextReadyTask(Date.now());
+    assert.equal(claimedOnceD1Free?.id, tUrgentD1.id);
+  } finally {
+    store.close();
+  }
+});

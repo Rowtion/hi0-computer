@@ -28,6 +28,7 @@ import {
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventInput,
+  type ManagedSessionKind,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedTaskPriority,
@@ -350,6 +351,10 @@ interface SessionRow {
   status: string;
   provider: string;
   model: string;
+  session_kind: string | null;
+  desktop_slot: number | null;
+  parent_session_id: string | null;
+  desktop_closed_at: number | null;
   last_message_preview: string | null;
   pending_question_json: string | null;
   input_tokens: number | null;
@@ -383,6 +388,7 @@ interface MessageRow {
 }
 
 const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
+  session_kind, desktop_slot, parent_session_id, desktop_closed_at,
   last_message_preview, pending_question_json,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   estimated_cost_usd, step_count, max_steps, max_spend_usd,
@@ -578,6 +584,10 @@ export class ManagedSessionStore {
         status TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
+        session_kind TEXT NOT NULL DEFAULT 'task',
+        desktop_slot INTEGER,
+        parent_session_id TEXT,
+        desktop_closed_at INTEGER,
         last_message_preview TEXT,
         pending_question_json TEXT,
         input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -742,6 +752,10 @@ export class ManagedSessionStore {
       ['compacted_through_seq', 'INTEGER NOT NULL DEFAULT 0'],
       ['fx_epoch_started_at', 'INTEGER'],
       ['last_turn_prompt_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['session_kind', "TEXT NOT NULL DEFAULT 'task'"],
+      ['desktop_slot', 'INTEGER'],
+      ['parent_session_id', 'TEXT'],
+      ['desktop_closed_at', 'INTEGER'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -2163,6 +2177,19 @@ export class ManagedSessionStore {
           }
         : undefined;
 
+    const sessionKind: ManagedSessionKind =
+      row.session_kind === 'main' ? 'main' : 'task';
+    const desktopSlot =
+      typeof row.desktop_slot === 'number' && Number.isFinite(row.desktop_slot)
+        ? Math.floor(row.desktop_slot)
+        : null;
+    const desktopClosedAt =
+      typeof row.desktop_closed_at === 'number' &&
+      Number.isFinite(row.desktop_closed_at) &&
+      row.desktop_closed_at > 0
+        ? row.desktop_closed_at
+        : null;
+
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
@@ -2174,6 +2201,10 @@ export class ManagedSessionStore {
         ? row.provider
         : 'anthropic') as ManagedProviderId,
       model: row.model,
+      sessionKind,
+      desktopSlot,
+      ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
+      ...(desktopClosedAt !== null ? { desktopClosedAt } : {}),
       ...(row.last_message_preview
         ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
         : {}),
@@ -2243,6 +2274,97 @@ export class ManagedSessionStore {
     return msg;
   }
 
+  allocateDesktopSlot(): number {
+    const rows = this.db
+      .prepare(
+        `SELECT desktop_slot
+         FROM managed_sessions
+         WHERE session_kind = 'task'
+           AND desktop_closed_at IS NULL
+           AND desktop_slot IS NOT NULL
+           AND desktop_slot > 0`,
+      )
+      .all() as Array<{ desktop_slot?: number | null }>;
+    const used = new Set<number>();
+    for (const r of rows) {
+      if (typeof r.desktop_slot === 'number' && Number.isFinite(r.desktop_slot)) {
+        used.add(Math.floor(r.desktop_slot));
+      }
+    }
+    let slot = 1;
+    while (used.has(slot)) {
+      slot += 1;
+    }
+    return slot;
+  }
+
+  getOrCreateMainSession(input?: {
+    provider?: ManagedProviderId;
+    model?: string;
+    emitEvent?: boolean;
+  }): ManagedSessionSummary {
+    const existing = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE session_kind = 'main'
+         ORDER BY created_at ASC
+         LIMIT 1`,
+      )
+      .get() as SessionRow | undefined;
+    if (existing) {
+      return this.hydrateSessionRow(existing);
+    }
+    return this.createSession({
+      title: 'Hi0',
+      sessionKind: 'main',
+      desktopSlot: 0,
+      ...(input?.provider ? { provider: input.provider } : {}),
+      ...(input?.model ? { model: input.model } : {}),
+      emitEvent: input?.emitEvent,
+    });
+  }
+
+  listOpenTaskDesktops(limit = 20): ManagedSessionSummary[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE session_kind = 'task'
+           AND desktop_closed_at IS NULL
+           AND desktop_slot IS NOT NULL
+           AND desktop_slot > 0
+         ORDER BY desktop_slot ASC, created_at ASC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as unknown as SessionRow[];
+    return rows.map((row) => this.hydrateSessionRow(row));
+  }
+
+  closeDesktopSession(sessionId: string): ManagedSessionSummary | null {
+    const existing = this.getSession(sessionId);
+    if (!existing || existing.sessionKind === 'main') return existing;
+    const now = Date.now();
+    return this.updateSession(sessionId, {
+      desktopSlot: null,
+      desktopClosedAt: now,
+    });
+  }
+
+  reopenDesktopSession(sessionId: string): ManagedSessionSummary | null {
+    const existing = this.getSession(sessionId);
+    if (!existing || existing.sessionKind === 'main') return existing;
+    const slot =
+      typeof existing.desktopSlot === 'number' && existing.desktopSlot > 0
+        ? existing.desktopSlot
+        : this.allocateDesktopSlot();
+    return this.updateSession(sessionId, {
+      desktopSlot: slot,
+      desktopClosedAt: null,
+    });
+  }
+
   createSession(input?: {
     id?: string;
     agentId?: string;
@@ -2250,6 +2372,9 @@ export class ManagedSessionStore {
     provider?: ManagedProviderId;
     model?: string;
     status?: ManagedSessionStatus;
+    sessionKind?: ManagedSessionKind;
+    desktopSlot?: number | null;
+    parentSessionId?: string | null;
     budget?: ManagedSessionBudget;
     emitEvent?: boolean;
   }): ManagedSessionSummary {
@@ -2265,6 +2390,17 @@ export class ManagedSessionStore {
     const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
     const title = scrubbedRawTitle || 'New Session';
     const status = input?.status ?? 'idle';
+    const sessionKind: ManagedSessionKind = input?.sessionKind === 'main' ? 'main' : 'task';
+    const desktopSlot =
+      input?.desktopSlot !== undefined
+        ? input.desktopSlot
+        : sessionKind === 'main'
+          ? 0
+          : this.allocateDesktopSlot();
+    const parentSessionId =
+      typeof input?.parentSessionId === 'string' && input.parentSessionId.trim()
+        ? input.parentSessionId.trim()
+        : null;
     const maxSteps =
       typeof input?.budget?.maxSteps === 'number' &&
       Number.isFinite(input.budget.maxSteps) &&
@@ -2288,12 +2424,29 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_sessions (
             id, agent_id, title, status, provider, model,
+            session_kind, desktop_slot, parent_session_id, desktop_closed_at,
             last_message_preview, pending_question_json,
             max_steps, max_spend_usd, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
         )
-        .run(id, agentId, title, status, provider, model, maxSteps, maxSpendUsd, now, now);
-      this.setSetting('active_session_id', id);
+        .run(
+          id,
+          agentId,
+          title,
+          status,
+          provider,
+          model,
+          sessionKind,
+          desktopSlot,
+          parentSessionId,
+          maxSteps,
+          maxSpendUsd,
+          now,
+          now,
+        );
+      if (sessionKind !== 'main' || !this.getSetting('active_session_id')) {
+        this.setSetting('active_session_id', id);
+      }
     });
 
     const created = this.getSession(id)!;
@@ -2385,6 +2538,8 @@ export class ManagedSessionStore {
       status?: ManagedSessionStatus;
       provider?: ManagedProviderId;
       model?: string;
+      desktopSlot?: number | null;
+      desktopClosedAt?: number | null;
       lastMessagePreview?: string | null;
       pendingQuestion?: ManagedQuestionRequest | null;
       budget?: ManagedSessionBudget | null;
@@ -2444,6 +2599,11 @@ export class ManagedSessionStore {
       }
     }
 
+    const nextDesktopSlot =
+      patch.desktopSlot === undefined ? existing.desktop_slot : patch.desktopSlot;
+    const nextDesktopClosedAt =
+      patch.desktopClosedAt === undefined ? existing.desktop_closed_at : patch.desktopClosedAt;
+
     this.db
       .prepare(
         `UPDATE managed_sessions
@@ -2451,6 +2611,8 @@ export class ManagedSessionStore {
              status = ?,
              provider = ?,
              model = ?,
+             desktop_slot = ?,
+             desktop_closed_at = ?,
              last_message_preview = ?,
              pending_question_json = ?,
              max_steps = ?,
@@ -2463,6 +2625,8 @@ export class ManagedSessionStore {
         nextStatus,
         nextProvider,
         nextModel,
+        nextDesktopSlot,
+        nextDesktopClosedAt,
         nextPreview,
         nextPendingQuestionJson,
         nextMaxSteps,
@@ -3841,23 +4005,41 @@ export class ManagedSessionStore {
     return rows.map(rowToQueuedTask);
   }
 
-  peekNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+  peekNextReadyTask(
+    now: number = Date.now(),
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null {
+    const excluded = Array.from(
+      new Set(
+        (options?.excludeSessionIds ?? [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    const excludeClause =
+      excluded.length > 0
+        ? ` AND (session_id IS NULL OR session_id NOT IN (${excluded.map(() => '?').join(', ')}))`
+        : '';
     const row = this.db
       .prepare(
         `SELECT *
          FROM managed_task_queue
          WHERE status = 'queued'
            AND (scheduled_for IS NULL OR scheduled_for <= ?)
+           ${excludeClause}
          ORDER BY ${PRIORITY_ORDER_SQL} ASC, queued_at ASC, created_at ASC
          LIMIT 1`,
       )
-      .get(now) as RawQueuedTaskRow | undefined;
+      .get(now, ...excluded) as RawQueuedTaskRow | undefined;
     return row ? rowToQueuedTask(row) : null;
   }
 
-  claimNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+  claimNextReadyTask(
+    now: number = Date.now(),
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null {
     return this.runInSavepoint(() => {
-      const next = this.peekNextReadyTask(now);
+      const next = this.peekNextReadyTask(now, options);
       if (!next) return null;
       const res = this.db
         .prepare(

@@ -104,6 +104,9 @@ export interface ReflexPointerActionEvent {
   from?: { x: number; y: number };
   to?: { x: number; y: number };
   durationMs?: number;
+  sessionId?: string;
+  client?: string;
+  targetId?: string;
 }
 
 export interface LiveReflexActuatorDeps {
