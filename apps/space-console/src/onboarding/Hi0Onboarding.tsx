@@ -37,6 +37,7 @@ import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../
 import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { formatWslRowSub, useWslInstaller } from '../lib/use-wsl-installer';
+import { linkProgram } from '../lib/webgl-utils';
 import {
   fetchManagedProviderModels,
   refreshManagedProviders,
@@ -538,41 +539,8 @@ function WaveBackgroundCanvas({
       return;
     }
 
-    const compileShader = (type: number, src: string) => {
-      const shader = gl.createShader(type);
-      if (!shader) return null;
-      gl.shaderSource(shader, src);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-        gl.deleteShader(shader);
-        return null;
-      }
-      return shader;
-    };
-
-    const vs = compileShader(gl.VERTEX_SHADER, WAVE_VS_SRC);
-    const fs = compileShader(gl.FRAGMENT_SHADER, WAVE_FS_SRC);
-    if (!vs || !fs) {
-      if (vs) gl.deleteShader(vs);
-      if (fs) gl.deleteShader(fs);
-      setGlFailed(true);
-      return;
-    }
-
-    const program = gl.createProgram();
+    const program = linkProgram(gl, WAVE_VS_SRC, WAVE_FS_SRC);
     if (!program) {
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
-      setGlFailed(true);
-      return;
-    }
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      gl.deleteProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
       setGlFailed(true);
       return;
     }
@@ -704,8 +672,6 @@ function WaveBackgroundCanvas({
       ro?.disconnect();
       gl.deleteBuffer(buffer);
       gl.deleteProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
     };
   }, [reducedMotion]);
 
