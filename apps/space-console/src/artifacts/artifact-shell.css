@@ -942,21 +942,53 @@
   scrollbar-color: color-mix(in oklab, var(--hi0-ink-tertiary) 36%, transparent) transparent;
 }
 
-/* Human-First Artifact Workbench Overlay (strictly below Spirit Orb 4260 & ActivitySidebar 4265) */
+/* Human-First Artifact Workbench Overlay (strictly below Shell Rail 4240, Companion Sheet 4245 & Spirit Orb 4260) */
 .hi0-art-workbench-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 4240;
+  z-index: 4225;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px 72px 108px;
-  background: color-mix(in oklab, var(--md-sys-color-scrim) 44%, transparent);
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 22%, transparent);
   overscroll-behavior: contain;
+  transition: padding-right var(--duration-normal) var(--ease-standard);
+}
+
+.hi0-art-workbench-backdrop[data-companion-open="true"] {
+  padding-right: 432px;
 }
 
 :root[data-theme="dark"] .hi0-art-workbench-backdrop {
-  background: color-mix(in oklab, var(--md-sys-color-scrim) 56%, transparent);
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 34%, transparent);
+}
+
+.hi0-art-workbench-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-left: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border-subtle);
+}
+
+.hi0-art-workbench-mode-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-eyebrow);
+  font-weight: 500;
+  color: var(--hi0-ink-secondary);
+  background: transparent;
+}
+
+.hi0-art-workbench-mode-btn[data-active="true"] {
+  background: var(--hi0-card);
+  color: var(--hi0-ink-strong);
+  box-shadow: var(--hi0-shadow-resting);
 }
 
 @media (max-height: 760px) {

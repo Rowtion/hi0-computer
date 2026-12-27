@@ -710,9 +710,10 @@ test('App.tsx retires static desktop Tasks card, shifts default Apps card to top
   );
   assert.match(appSrc, /if \(activitySidebarOpen\)\s*\{\s*wlandRef\.current\?\.input\.blur\(\);/);
   assert.match(appSrc, /data-activity-sidebar-open=/);
+  assert.match(appSrc, /<Hi0ShellRail\b/);
   assert.match(
     appSrc,
-    /onOpenFullActivitySession=\{\(sessionId\)\s*=>\s*\{\s*requestOpenActivitySidebar\(`managed:\$\{sessionId\}`\);/,
+    /onOpenFullActivitySession=\{\(sessionId\)\s*=>\s*\{[\s\S]*?setCompanionDrawerOpen\(true\);/,
   );
 });
 

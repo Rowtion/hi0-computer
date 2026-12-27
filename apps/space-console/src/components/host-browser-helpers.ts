@@ -68,7 +68,26 @@ export interface HostBrowserCursorMessage {
   x: number;
   y: number;
   action?: string;
+  sessionId?: string;
+  client?: string;
+  targetId?: string;
   ts: number;
+}
+
+/**
+ * Synchronize the user's active Virtual Desktop focus (`session:<id>`, `client:<id>`, `home`, or `null`)
+ * to Hub's HostBrowserManager so background desktops never hijack the active screencast tab.
+ */
+export async function syncHostBrowserViewerFocus(ownerKey: string | null): Promise<void> {
+  try {
+    await hubFetch('/api/browser/viewer-focus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerKey }),
+    });
+  } catch {
+    // Non-fatal if browser is not running or Hub temporarily unreachable
+  }
 }
 
 export interface ContainedRect {

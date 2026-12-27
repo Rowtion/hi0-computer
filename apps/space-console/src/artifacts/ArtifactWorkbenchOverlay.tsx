@@ -30,6 +30,11 @@ export interface ArtifactWorkbenchOverlayProps {
   artifactId: string;
   initialTitle?: string;
   initialPreviewUrl?: string | null;
+  companionOpen?: boolean;
+  stageToggle?: {
+    hasStage: boolean;
+    onShowStage: () => void;
+  };
   onClose: () => void;
 }
 
@@ -44,6 +49,8 @@ export function ArtifactWorkbenchOverlay({
   artifactId,
   initialTitle,
   initialPreviewUrl = null,
+  companionOpen = false,
+  stageToggle,
   onClose,
 }: ArtifactWorkbenchOverlayProps) {
   const { t } = useI18n();
@@ -169,6 +176,7 @@ export function ArtifactWorkbenchOverlay({
       className="hi0-art-workbench-backdrop"
       data-artifact-workbench="true"
       data-artifact-id={artifactId}
+      data-companion-open={companionOpen ? 'true' : undefined}
       role="region"
       aria-label={title}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
@@ -209,6 +217,26 @@ export function ArtifactWorkbenchOverlay({
             <h2 className="hi0-art-workbench-bar__title" title={title}>
               {title}
             </h2>
+            {stageToggle?.hasStage ? (
+              <div className="hi0-art-workbench-mode-switch">
+                <ChromeButton
+                  type="button"
+                  className="hi0-art-workbench-mode-btn"
+                  data-active="true"
+                  aria-pressed={true}
+                >
+                  {t('desktopView.deliverable' as never)}
+                </ChromeButton>
+                <ChromeButton
+                  type="button"
+                  className="hi0-art-workbench-mode-btn"
+                  aria-pressed={false}
+                  onClick={stageToggle.onShowStage}
+                >
+                  {t('desktopView.stage' as never)}
+                </ChromeButton>
+              </div>
+            ) : null}
           </div>
 
           <div className="hi0-art-workbench-bar__right">

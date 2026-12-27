@@ -11,6 +11,8 @@ export interface BrowserTabItem {
   canGoForward?: boolean;
   loading?: boolean;
   snapshotSeq?: number;
+  ownerSessionId?: string | null;
+  ownerClient?: string | null;
 }
 
 export type BrowserStageLayoutMode = 'overview' | 'single' | 'strip';

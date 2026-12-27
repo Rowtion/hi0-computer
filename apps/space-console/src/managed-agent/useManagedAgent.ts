@@ -7,6 +7,7 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
+import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
   DEFAULT_MANAGED_PUBLIC_CONFIG,
@@ -78,6 +79,8 @@ interface ManagedAgentShellSnapshot {
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
+  mainSessionId: string | null;
+  externalDesktops: readonly ManagedDesktopDigestItem[];
   selectedSessionId: string | null;
   stageSessionId: string | null;
   stageDismissedUpdatedAt: number | null;
@@ -126,6 +129,24 @@ interface ManagedAgentActions {
     budget: ManagedSessionBudget | null,
   ) => Promise<ManagedSessionSummary | null>;
   deleteSession: (id: string) => Promise<boolean>;
+  closeDesktop: (id: string) => Promise<ManagedSessionSummary | null>;
+  reopenDesktop: (id: string) => Promise<ManagedSessionSummary | null>;
+  refreshDesktops: () => Promise<void>;
+  interactWithHi0: (
+    text: string,
+    opts?: {
+      activeSessionId?: string | null;
+      channel?: 'orb' | 'drawer';
+      mode?: ManagedInputMode;
+      images?: readonly ManagedPromptImageAttachment[];
+      forceNewDesktop?: boolean;
+    },
+  ) => Promise<{
+    routedTo: 'main' | 'new_task_desktop' | 'active_task_desktop';
+    desktopSessionId: string;
+    createdDesktop: boolean;
+    session: ManagedSessionDetail | ManagedSessionSummary | null;
+  } | null>;
   refreshStatus: () => Promise<void>;
   refreshQueue: () => Promise<void>;
   enqueueTask: (input: {
@@ -187,6 +208,8 @@ export interface ManagedAgentSnapshot {
   discoveredModelsByProvider: Readonly<Record<string, readonly ManagedModelInfo[]>>;
   latencyByProvider: Readonly<Record<string, number>>;
   sessions: readonly ManagedSessionSummary[];
+  mainSessionId: string | null;
+  externalDesktops: readonly ManagedDesktopDigestItem[];
   selectedSessionId: string | null;
   stageSessionId: string | null;
   stageDismissedUpdatedAt: number | null;
@@ -237,6 +260,8 @@ const INITIAL_SNAPSHOT: ManagedAgentSnapshot = {
   discoveredModelsByProvider: {},
   latencyByProvider: {},
   sessions: [],
+  mainSessionId: null,
+  externalDesktops: [],
   selectedSessionId: null,
   stageSessionId: null,
   stageDismissedUpdatedAt: null,
@@ -760,8 +785,11 @@ export function applyManagedEventToSnapshot(
           lastError: null,
         },
       };
-      stageSessionId = sid;
-      stageDismissedUpdatedAt = null;
+      // Never hijack the user's current focused Virtual Desktop when a background task starts!
+      if (!stageSessionId) {
+        stageSessionId = sid;
+        stageDismissedUpdatedAt = null;
+      }
       lastError = null;
       break;
     }
@@ -846,8 +874,10 @@ export function applyManagedEventToSnapshot(
         status: 'waiting_question',
         pendingQuestion: ev.question,
       });
-      stageSessionId = sid;
-      stageDismissedUpdatedAt = null;
+      if (!stageSessionId) {
+        stageSessionId = sid;
+        stageDismissedUpdatedAt = null;
+      }
       break;
     }
 
@@ -1241,6 +1271,8 @@ function buildShellSnapshot(snap: ManagedAgentSnapshot): ManagedAgentShellSnapsh
     discoveredModelsByProvider: snap.discoveredModelsByProvider,
     latencyByProvider: snap.latencyByProvider,
     sessions: snap.sessions,
+    mainSessionId: snap.mainSessionId,
+    externalDesktops: snap.externalDesktops,
     selectedSessionId: snap.selectedSessionId,
     stageSessionId: snap.stageSessionId,
     stageDismissedUpdatedAt: snap.stageDismissedUpdatedAt,
@@ -1279,6 +1311,8 @@ function hasShellSnapshotChanged(
     prev.discoveredModelsByProvider !== next.discoveredModelsByProvider ||
     prev.latencyByProvider !== next.latencyByProvider ||
     prev.sessions !== next.sessions ||
+    prev.mainSessionId !== next.mainSessionId ||
+    prev.externalDesktops !== next.externalDesktops ||
     prev.selectedSessionId !== next.selectedSessionId ||
     prev.stageSessionId !== next.stageSessionId ||
     prev.stageDismissedUpdatedAt !== next.stageDismissedUpdatedAt ||
@@ -3755,10 +3789,162 @@ async function deleteManagedSchedule(
   }
 }
 
+async function refreshManagedDesktops(fetchImpl?: typeof fetch): Promise<void> {
+  try {
+    const res = await hubFetch('/api/managed/desktops', { cache: 'no-store' }, fetchImpl);
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      mainSession?: ManagedSessionSummary;
+      taskDesktops?: ManagedSessionSummary[];
+      externalDesktops?: ManagedDesktopDigestItem[];
+    };
+    if (!data.ok) return;
+    setSnapshot((prev) => {
+      const mergedById = new Map<string, ManagedSessionSummary>();
+      for (const s of prev.sessions) mergedById.set(s.id, s);
+      if (data.mainSession) mergedById.set(data.mainSession.id, data.mainSession);
+      for (const t of data.taskDesktops ?? []) mergedById.set(t.id, t);
+      return {
+        ...prev,
+        mainSessionId: data.mainSession?.id ?? prev.mainSessionId,
+        externalDesktops: Array.isArray(data.externalDesktops)
+          ? data.externalDesktops
+          : prev.externalDesktops,
+        sessions: Array.from(mergedById.values()).sort((a, b) => b.updatedAt - a.updatedAt),
+      };
+    });
+  } catch {
+    // Ignore transient network errors
+  }
+}
+
+async function mutateDesktopSessionLifecycle(
+  sessionId: string,
+  action: 'close' | 'reopen',
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  try {
+    const res = await hubFetch(
+      `/api/managed/sessions/${encodeURIComponent(sessionId)}/desktop`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      },
+      fetchImpl,
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; session?: ManagedSessionSummary };
+    if (data.ok && data.session) {
+      const updated = data.session;
+      setSnapshot((prev) => ({
+        ...prev,
+        sessions: upsertSessionSummary(prev.sessions, updated),
+      }));
+      return updated;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function interactWithManagedHi0(
+  text: string,
+  opts?: {
+    activeSessionId?: string | null;
+    channel?: 'orb' | 'drawer';
+    mode?: ManagedInputMode;
+    images?: readonly ManagedPromptImageAttachment[];
+    forceNewDesktop?: boolean;
+  },
+  fetchImpl?: typeof fetch,
+): Promise<{
+  routedTo: 'main' | 'new_task_desktop' | 'active_task_desktop';
+  desktopSessionId: string;
+  createdDesktop: boolean;
+  session: ManagedSessionDetail | ManagedSessionSummary | null;
+} | null> {
+  const cleanText = text.trim();
+  if (!cleanText && (!opts?.images || opts.images.length === 0)) return null;
+  setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  try {
+    const res = await hubFetch(
+      '/api/managed/interact',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          activeSessionId: opts?.activeSessionId ?? null,
+          channel: opts?.channel ?? 'orb',
+          ...(opts?.mode ? { mode: opts.mode } : {}),
+          ...(opts?.images && opts.images.length > 0 ? { images: opts.images } : {}),
+          ...(opts?.forceNewDesktop === true ? { forceNewDesktop: true } : {}),
+        }),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      error?: string;
+      routedTo?: 'main' | 'new_task_desktop' | 'active_task_desktop';
+      desktopSessionId?: string;
+      createdDesktop?: boolean;
+      session?: ManagedSessionDetail | ManagedSessionSummary;
+    } | null;
+    if (!res.ok || !data?.ok || !data.desktopSessionId) {
+      setSnapshot((prev) => ({
+        ...prev,
+        sending: false,
+        lastError: data?.error || `HTTP ${res.status}`,
+      }));
+      return null;
+    }
+    const desktopId = data.desktopSessionId;
+    const sess = data.session ?? null;
+    const sessDetail =
+      sess && Array.isArray((sess as ManagedSessionDetail).messages)
+        ? (sess as ManagedSessionDetail)
+        : null;
+    setSnapshot((prev) => ({
+      ...prev,
+      sending: false,
+      lastError: null,
+      ...(data.routedTo === 'main' ? { mainSessionId: desktopId } : {}),
+      ...(sess ? { sessions: upsertSessionSummary(prev.sessions, sess) } : {}),
+      ...(sessDetail
+        ? { sessionDetails: { ...prev.sessionDetails, [sessDetail.id]: sessDetail } }
+        : {}),
+      stageSessionId: desktopId,
+      stageDismissedUpdatedAt: null,
+    }));
+    writePersistedStageSessionId(desktopId);
+    if (sess && !sessDetail) {
+      void fetchManagedSessionDetail(sess.id, fetchImpl);
+    }
+    return {
+      routedTo: data.routedTo ?? 'main',
+      desktopSessionId: desktopId,
+      createdDesktop: Boolean(data.createdDesktop),
+      session: sess,
+    };
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      sending: false,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
 function handleClientWake(): void {
   if (activeLeases <= 0) return;
   if (typeof document !== 'undefined' && document.hidden) return;
   void refreshManagedStatus();
+  void refreshManagedDesktops();
   void refreshManagedQueue();
   if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
     stopManagedSseStream();
@@ -3772,6 +3958,7 @@ function acquireLease(): () => void {
   if (activeLeases === 1 && typeof window !== 'undefined') {
     void refreshManagedProviders();
     void refreshManagedStatus();
+    void refreshManagedDesktops();
     void refreshManagedQueue();
     startManagedSseStream();
 
@@ -3779,6 +3966,7 @@ function acquireLease(): () => void {
       stopManagedSseStream();
       sseReconnectAttempt = 0;
       void refreshManagedStatus();
+      void refreshManagedDesktops();
       void refreshManagedQueue();
       startManagedSseStream();
     });
@@ -3823,6 +4011,10 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),
   deleteSession: (id) => deleteManagedSession(id),
+  closeDesktop: (id) => mutateDesktopSessionLifecycle(id, 'close'),
+  reopenDesktop: (id) => mutateDesktopSessionLifecycle(id, 'reopen'),
+  refreshDesktops: () => refreshManagedDesktops(),
+  interactWithHi0: (text, opts) => interactWithManagedHi0(text, opts),
   refreshStatus: () => refreshManagedStatus(),
   refreshQueue: () => refreshManagedQueue(),
   enqueueTask: (input) => enqueueManagedTask(input),

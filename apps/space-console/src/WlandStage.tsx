@@ -200,6 +200,10 @@ export interface WlandStageProps {
   onFilesUploaded?: (result: SpaceUploadBatchResult) => void;
   /** True while Spirit Orb Gemini Live voice capture is active (ducks guest desktop audio). */
   spiritOrbVoiceActive?: boolean;
+  /** Active Virtual Desktop ID (`'home'` for Desktop 0, session ID for Task Desktop, `'ext:<client>'` for External MCP Agent). */
+  activeDesktopId?: 'home' | string;
+  /** True while the floating Right Companion OS Sheet is open (gently nudges stage windows left). */
+  companionOpen?: boolean;
 }
 
 interface AgentWindowGeometry {
@@ -1126,6 +1130,8 @@ export const WlandStage = memo(function WlandStage({
   spatialTaskWindow = null,
   onFilesUploaded,
   spiritOrbVoiceActive = false,
+  activeDesktopId,
+  companionOpen = false,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [fileDropActive, setFileDropActive] = useState(false);
@@ -3547,17 +3553,41 @@ export const WlandStage = memo(function WlandStage({
     }
   }, [spatialTaskWindow]);
 
+  const isHomeDesktop = activeDesktopId === 'home';
+  const scopedBrowserTabs = (() => {
+    if (isHomeDesktop) return [] as BrowserTabItem[];
+    if (!activeDesktopId) return apiBrowserTabs;
+    if (activeDesktopId.startsWith('ext:')) {
+      const targetClient = activeDesktopId.slice('ext:'.length);
+      const owned = apiBrowserTabs.filter((tab) => tab.ownerClient === targetClient);
+      if (owned.length > 0) return owned;
+      return apiBrowserTabs.filter((tab) => !tab.ownerSessionId && !tab.ownerClient);
+    }
+    const owned = apiBrowserTabs.filter((tab) => tab.ownerSessionId === activeDesktopId);
+    if (owned.length > 0) return owned;
+    const anyOwnedByOthers = apiBrowserTabs.some((tab) => tab.ownerSessionId || tab.ownerClient);
+    return anyOwnedByOthers
+      ? apiBrowserTabs.filter((tab) => !tab.ownerSessionId && !tab.ownerClient)
+      : apiBrowserTabs;
+  })();
+  const scopedBrowserActiveTabId =
+    scopedBrowserTabs.some((tab) => tab.id === browserActiveTabId)
+      ? browserActiveTabId
+      : (scopedBrowserTabs[0]?.id ?? null);
+
   const effectiveBrowserLayout = resolveEffectiveBrowserLayoutMode(
-    apiBrowserTabs.length,
+    scopedBrowserTabs.length,
     browserPreferredLayout,
     hasSpatialDeliverable || hasTaskWindow,
-    unifiedSpatialStage ? waylandSpatialCards.length : 0,
+    unifiedSpatialStage && !isHomeDesktop ? waylandSpatialCards.length : 0,
   );
   const isFullscreenCanvasOverview =
     effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
   const shouldRenderBrowserWindow =
+    !isHomeDesktop &&
     !browserMinimized &&
-    (hasBrowserWindow ||
+    ((hostBrowser.isHostBrowserMode && scopedBrowserTabs.length > 0) ||
+      (showBrowserInstallGuide && !hostBrowser.isHostBrowserMode) ||
       hasSpatialDeliverable ||
       hasTaskWindow ||
       (unifiedSpatialStage && waylandSpatialCards.length > 0));
@@ -4282,6 +4312,8 @@ export const WlandStage = memo(function WlandStage({
     <div
       className="hi0-live-stage"
       data-file-drag-active={fileDropActive ? 'true' : 'false'}
+      data-desktop-home={isHomeDesktop ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
       ref={stageRef}
       onDragEnter={handleStageDragEnter}
       onDragOver={handleStageDragOver}
@@ -4352,8 +4384,8 @@ export const WlandStage = memo(function WlandStage({
             >
               <Suspense fallback={<ModalSuspenseFallback />}>
                 <Hi0BrowserWindow
-                  tabs={hasBrowserWindow && !browserMinimized ? apiBrowserTabs : []}
-                  activeTabId={hasBrowserWindow && !browserMinimized ? browserActiveTabId : null}
+                  tabs={hasBrowserWindow && !browserMinimized ? scopedBrowserTabs : []}
+                  activeTabId={hasBrowserWindow && !browserMinimized ? scopedBrowserActiveTabId : null}
                   rect={browserRect}
                   maximized={browserMaximized}
                   focused={browserFocused || ((hasSpatialDeliverable || hasTaskWindow) && !nativeFocused)}

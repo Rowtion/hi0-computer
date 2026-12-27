@@ -288,6 +288,16 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
+  transition: right var(--duration-normal) var(--ease-standard);
+}
+
+.hi0-live-stage[data-companion-open='true'] {
+  right: 422px;
+}
+
+.hi0-live-stage[data-desktop-home='true'] .hi0-wland-canvas-host {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .hi0-live-stage[data-file-drag-active='true'] {

@@ -1,0 +1,340 @@
+/* Hi0 Shibumi Programmable OS Shell Rail
+ * Pure-blooded OS spine floating directly over the full-bleed WallpaperLayer.
+ * Strictly zero backdrop-filter, zero hardcoded color literals, zero px border-radius.
+ */
+
+.hi0-shell-rail {
+  --hi0-shell-rail-bg: var(--hi0-card);
+  --hi0-shell-rail-border: var(--hi0-border-subtle);
+  --hi0-shell-rail-border-strong: var(--hi0-border);
+  --hi0-shell-rail-ink: var(--hi0-ink-strong);
+  --hi0-shell-rail-ink-muted: var(--hi0-ink-secondary);
+  --hi0-shell-rail-accent: var(--hi0-accent);
+  --hi0-shell-rail-accent-text: var(--hi0-accent-text);
+  --hi0-shell-rail-accent-soft: var(--hi0-accent-soft);
+  --hi0-shell-rail-width: 46px;
+  --hi0-shell-bead-radius: var(--radius-xl);
+  --hi0-shell-bead-gap: 10px;
+  --hi0-shell-item-radius: var(--radius-md);
+
+  position: fixed;
+  top: 16px;
+  bottom: 16px;
+  left: 14px;
+  z-index: 4240;
+  width: var(--hi0-shell-rail-width);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  user-select: none;
+  transition:
+    opacity var(--duration-normal) var(--ease-standard),
+    transform var(--duration-normal) var(--ease-standard);
+}
+
+.hi0-shell-rail[data-shell-edge='right'] {
+  left: auto;
+  right: 14px;
+}
+
+.hi0-shell-rail[data-receded='true'] {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(-14px, 0, 0);
+}
+
+.hi0-shell-rail[data-shell-edge='right'][data-receded='true'] {
+  transform: translate3d(14px, 0, 0);
+}
+
+/* V3 · Paper — crisp architectural strips suspended on a quiet thread */
+.hi0-shell-rail[data-shell-form='paper'] {
+  --hi0-shell-bead-radius: 0;
+  --hi0-shell-item-radius: 0;
+  --hi0-shell-rail-bg: var(--hi0-overlay);
+  --hi0-shell-rail-border: var(--hi0-border);
+}
+
+.hi0-shell-rail[data-shell-form='paper']::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--hi0-border);
+  opacity: 0.42;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Merged layout unites all beads into a single continuous OS dock column */
+.hi0-shell-rail[data-shell-layout='merged'] {
+  justify-content: flex-start;
+}
+
+.hi0-shell-rail__merged-column {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+  background: var(--hi0-shell-rail-bg);
+  border: 1px solid var(--hi0-shell-rail-border);
+  border-radius: var(--hi0-shell-bead-radius);
+  box-shadow: var(--hi0-shadow-raised);
+  pointer-events: auto;
+}
+
+.hi0-shell-rail[data-shell-layout='floating'] {
+  justify-content: center;
+  gap: var(--hi0-shell-bead-gap);
+}
+
+.hi0-shell-rail__bead {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 4px;
+  background: var(--hi0-shell-rail-bg);
+  border: 1px solid var(--hi0-shell-rail-border);
+  border-radius: var(--hi0-shell-bead-radius);
+  box-shadow: var(--hi0-shadow-raised);
+  pointer-events: auto;
+}
+
+.hi0-shell-rail[data-shell-layout='merged'] .hi0-shell-rail__bead {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 2px 4px;
+}
+
+.hi0-shell-rail__divider {
+  width: 22px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--hi0-border);
+  opacity: 0.32;
+}
+
+.hi0-shell-rail__slot-wrap {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-shell-rail__item {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--hi0-shell-item-radius);
+  color: var(--hi0-shell-rail-ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  font-family: var(--font-ui);
+  font-size: var(--text-control);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail__item:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-shell-rail-ink);
+}
+
+.hi0-shell-rail__item[data-active='true'] {
+  background: var(--hi0-shell-rail-accent-soft);
+  color: var(--hi0-shell-rail-accent-text);
+  border-color: color-mix(in srgb, var(--hi0-shell-rail-accent) 34%, transparent);
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item[data-active='true'] {
+  background: var(--hi0-ink-strong);
+  color: var(--hi0-card);
+  border-color: var(--hi0-ink-strong);
+}
+
+/* Active edge light stroke */
+.hi0-shell-rail__item[data-active='true']::before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 9px;
+  bottom: 9px;
+  width: 2.5px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-shell-rail-accent);
+}
+
+.hi0-shell-rail[data-shell-edge='right'] .hi0-shell-rail__item[data-active='true']::before {
+  left: auto;
+  right: -5px;
+}
+
+.hi0-shell-rail[data-shell-form='paper'] .hi0-shell-rail__item[data-active='true']::before {
+  display: none;
+}
+
+.hi0-shell-rail__stroke-glyph {
+  display: block;
+  width: 3px;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  opacity: 0.55;
+  transition: height var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail__item[data-active='true'] .hi0-shell-rail__stroke-glyph {
+  height: 20px;
+  opacity: 1;
+}
+
+/* Semantic live status dot on virtual desktop bead */
+.hi0-shell-rail__dot {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--hi0-shell-rail-bg);
+  background: var(--hi0-ink-tertiary);
+  pointer-events: none;
+}
+
+.hi0-shell-rail__dot[data-status='running'] {
+  background: var(--hi0-accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-shell-rail__dot[data-status='running'] {
+    animation: hi0-shell-dot-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+.hi0-shell-rail__dot[data-status='delivered'] {
+  background: var(--hi0-success);
+}
+
+.hi0-shell-rail__dot[data-status='waiting_human'],
+.hi0-shell-rail__dot[data-status='waiting_question'] {
+  background: var(--hi0-warning);
+}
+
+.hi0-shell-rail__dot[data-status='error'] {
+  background: var(--hi0-danger);
+}
+
+.hi0-shell-rail__dot[data-status='external'] {
+  background: var(--hi0-ext-dot-color, var(--hi0-accent));
+}
+
+@keyframes hi0-shell-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+/* Hover close micro-button on finished task desktops */
+.hi0-shell-rail__close {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-overlay);
+  border: 1px solid var(--hi0-border);
+  color: var(--hi0-ink-secondary);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-shell-rail__slot-wrap:hover .hi0-shell-rail__close,
+.hi0-shell-rail__slot-wrap:focus-within .hi0-shell-rail__close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.hi0-shell-rail__close:hover {
+  color: var(--hi0-ink-strong);
+  background: var(--hi0-control-hover);
+}
+
+/* Whisper-quiet 3px right-edge handle for the floating Right Companion OS Sheet */
+.hi0-companion-handle {
+  position: fixed;
+  right: 4px;
+  top: 50%;
+  transform: translate3d(0, -50%, 0);
+  z-index: 4235;
+  width: 14px;
+  height: 76px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border-radius: var(--radius-pill);
+  opacity: 0.45;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-companion-handle:hover,
+.hi0-companion-handle:focus-visible {
+  opacity: 1;
+}
+
+.hi0-companion-handle__pill {
+  width: 3px;
+  height: 44px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-ink-secondary);
+  transition:
+    width var(--duration-fast) var(--ease-standard),
+    height var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-companion-handle:hover .hi0-companion-handle__pill {
+  width: 4px;
+  height: 56px;
+  background: var(--hi0-ink-strong);
+}

@@ -7,6 +7,7 @@ export interface ArtifactSummaryItem {
   description?: string;
   icon?: string;
   folder?: string;
+  sessionId?: string;
   pinned?: boolean;
   archived?: boolean;
   createdAt: number;
@@ -17,6 +18,7 @@ export interface ArtifactSummaryItem {
   hasThumbnail?: boolean;
   thumbUrl?: string | null;
   lanShared?: boolean;
+  publicShare?: { url: string; slug: string } | null;
 }
 
 const EMPTY_ARTIFACTS: readonly ArtifactSummaryItem[] = [];
