@@ -1680,7 +1680,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.shellDispatcher?.reset();
   }
 
-  async warmupShellDispatcher(): Promise<void> {
+  async warmupShellDispatcher(options?: { keepAlive?: boolean }): Promise<void> {
     if (
       this.localMode ||
       !this.canUsePersistentShellDispatcher() ||
@@ -1689,7 +1689,7 @@ export abstract class BaseHttpGuestVmDriver {
     ) {
       return;
     }
-    await this.getOrCreateShellDispatcher().warmup();
+    await this.getOrCreateShellDispatcher().warmup(options);
   }
 
   closeShellDispatcher(): void {
@@ -1801,7 +1801,7 @@ export abstract class BaseHttpGuestVmDriver {
             }
           }
           this.setPausedState(false);
-          void this.warmupShellDispatcher();
+          void this.warmupShellDispatcher({ keepAlive: false });
           return this.recordCachedStatus({
             runtime: this.runtime,
             vmName: this.vmName,
