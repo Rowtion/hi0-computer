@@ -25,7 +25,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { m, useReducedMotion } from 'motion/react';
 import { isSettingsRouteId, type SettingsRouteId } from '@hi0/protocol';
 import {
@@ -63,9 +63,8 @@ import {
   type RuntimeBootstrapSnapshot,
 } from '../onboarding/bootstrap-start';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
+import { lazyWithReload } from '../lib/lazy-with-reload';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
-import { ConnectorsSettingsSection } from './ConnectorsSettingsSection';
-import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ExternalMcpSettingsSection } from './ExternalMcpSettingsSection';
@@ -76,6 +75,13 @@ import { UninstallSection } from './UninstallSection';
 import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
 import type { VmLifecycleState } from '../stores/hub-status-store';
 import './settings-macos.css';
+
+const ConnectorsSettingsSection = lazyWithReload(() =>
+  import('./ConnectorsSettingsSection').then((m) => ({ default: m.ConnectorsSettingsSection })),
+);
+const DiagnosticsSettingsSection = lazyWithReload(() =>
+  import('./DiagnosticsSettingsSection').then((m) => ({ default: m.DiagnosticsSettingsSection })),
+);
 
 const HI0_OS_VERSION = '0.4.0';
 
@@ -1269,10 +1275,12 @@ export function SettingsModal({
 
                   {/* Diagnostics */}
                   {currentRoute === 'general/diagnostics' ? (
-                    <DiagnosticsSettingsSection
-                      active={open && currentRoute === 'general/diagnostics'}
-                      onOpenMcpSettings={() => navigate('mcp')}
-                    />
+                    <Suspense fallback={null}>
+                      <DiagnosticsSettingsSection
+                        active={open && currentRoute === 'general/diagnostics'}
+                        onOpenMcpSettings={() => navigate('mcp')}
+                      />
+                    </Suspense>
                   ) : null}
 
                   {/* Unified About Hi0 (Software Update + Diagnostics + Licenses + Docs & Issue Feedback) */}
@@ -1745,12 +1753,14 @@ export function SettingsModal({
 
                   {/* ==================== Connectors (deferred from root nav for Composio migration) ==================== */}
                   {currentRoute === 'connectors' ? (
-                    <ConnectorsSettingsSection
-                      active={open && currentRoute === 'connectors'}
-                      onChanged={() => {
-                        onAgentChanged?.();
-                      }}
-                    />
+                    <Suspense fallback={null}>
+                      <ConnectorsSettingsSection
+                        active={open && currentRoute === 'connectors'}
+                        onChanged={() => {
+                          onAgentChanged?.();
+                        }}
+                      />
+                    </Suspense>
                   ) : null}
                 </div>
               </SurfaceErrorBoundary>

@@ -662,6 +662,82 @@ function buildArtifactRuntimeInjectionHtml(config: ArtifactRuntimeInjectConfig):
       setAnnotateMode(Boolean(msg.active));
     }
   });
+
+  // Measure whether this Artifact is a compact single-card utility widget (e.g. Pomodoro timer,
+  // calculator, mini-card) so the Workbench can size itself cleanly without huge black sidebars.
+  var lastLayoutSig = "";
+  function reportPreferredLayout() {
+    if (!window.parent || window.parent === window || !document.body) return;
+    try {
+      var vw = window.innerWidth || 0;
+      var vh = window.innerHeight || 0;
+      if (vw < 620) return;
+      var canvases = document.querySelectorAll("canvas");
+      for (var c = 0; c < canvases.length; c++) {
+        var cr = canvases[c].getBoundingClientRect();
+        if (cr.width > 560 && cr.height > 260) {
+          if (lastLayoutSig !== "wide") {
+            lastLayoutSig = "wide";
+            window.parent.postMessage({ type: "hi0-artifact-layout", artifactId: CFG.id, compact: false }, "*");
+          }
+          return;
+        }
+      }
+      var root = document.body;
+      var depth = 0;
+      while (root && depth < 4) {
+        var visKids = [];
+        for (var i = 0; i < root.children.length; i++) {
+          var child = root.children[i];
+          if (!child || child.tagName === "SCRIPT" || child.tagName === "STYLE" || child.getAttribute("data-hi0-annotate-ui")) continue;
+          var st = window.getComputedStyle(child);
+          if (st.display === "none" || st.visibility === "hidden" || st.position === "fixed") continue;
+          var r = child.getBoundingClientRect();
+          if (r.width > 8 && r.height > 8) visKids.push({ el: child, rect: r });
+        }
+        if (visKids.length === 1 && visKids[0].rect.width >= vw * 0.85) {
+          root = visKids[0].el;
+          depth++;
+          continue;
+        }
+        if (visKids.length === 0) return;
+        var minL = Infinity, maxR = -Infinity, minT = Infinity, maxB = -Infinity;
+        for (var k = 0; k < visKids.length; k++) {
+          var kr = visKids[k].rect;
+          if (kr.left < minL) minL = kr.left;
+          if (kr.right > maxR) maxR = kr.right;
+          if (kr.top < minT) minT = kr.top;
+          if (kr.bottom > maxB) maxB = kr.bottom;
+        }
+        var cw = Math.round(maxR - minL);
+        var ch = Math.round(maxB - minT);
+        var isCompact = cw >= 240 && cw <= 560 && ch >= 140 && ch <= Math.max(820, vh);
+        var sig = isCompact ? ("compact:" + Math.round(cw / 16) + "x" + Math.round(ch / 16)) : "wide";
+        if (sig !== lastLayoutSig) {
+          lastLayoutSig = sig;
+          window.parent.postMessage(
+            isCompact
+              ? { type: "hi0-artifact-layout", artifactId: CFG.id, compact: true, contentWidth: cw, contentHeight: ch }
+              : { type: "hi0-artifact-layout", artifactId: CFG.id, compact: false },
+            "*",
+          );
+        }
+        return;
+      }
+    } catch (_) {}
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", function () {
+      requestAnimationFrame(reportPreferredLayout);
+      setTimeout(reportPreferredLayout, 320);
+    }, { once: true });
+  } else {
+    requestAnimationFrame(reportPreferredLayout);
+    setTimeout(reportPreferredLayout, 320);
+  }
+  window.addEventListener("load", function () {
+    requestAnimationFrame(reportPreferredLayout);
+  }, { once: true });
 })();
 `;
 

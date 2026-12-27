@@ -1,5 +1,10 @@
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
-export { extractArtifactIdFromPreviewUrl } from './artifact-url-helpers';
+export {
+  ARTIFACT_IFRAME_ALLOW,
+  extractArtifactIdFromPreviewUrl,
+  getArtifactIframeSandbox,
+  isDedicatedArtifactSubdomainUrl,
+} from './artifact-url-helpers';
 
 export interface ArtifactVersionSummary {
   n: number;
@@ -32,6 +37,7 @@ export interface ArtifactDetailResponse {
   dbStats: { docs: number; bytes: number };
   assets: { files: Array<{ id: string; mime: string; size: number }>; usage: { files: number; bytes: number } };
   lan: ArtifactLanShareState;
+  publicShare?: ArtifactPublicShareState;
 }
 
 export interface ArtifactLanShareState {
@@ -41,6 +47,20 @@ export interface ArtifactLanShareState {
   primaryUrl: string | null;
   urls?: string[];
   qrSvg?: string | null;
+}
+
+export interface ArtifactPublicShareState {
+  shared: boolean;
+  slug: string | null;
+  url: string | null;
+  referenceUrl: string | null;
+  sharedVersion: number | null;
+  latestVersion: number;
+  outdated: boolean;
+  updatedAt: number | null;
+  endpoint: string | null;
+  configuredEndpoint: string | null;
+  suggestedSlug: string;
 }
 
 export interface ArtifactCommentAnchor {
@@ -94,31 +114,6 @@ export interface ArtifactDbDoc {
 }
 
 export type ArtifactViewportPreset = 'full' | 1280 | 768 | 400;
-
-const DEDICATED_ARTIFACT_SUBDOMAIN_URL_RE = /^http:\/\/[a-z2-7]{26}\.a\.localhost:\d+\/a\//i;
-
-const DEFAULT_HTML_PREVIEW_SANDBOX =
-  'allow-scripts allow-forms allow-modals allow-popups allow-downloads';
-const DEDICATED_ARTIFACT_SANDBOX =
-  'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock';
-export const ARTIFACT_IFRAME_ALLOW =
-  'fullscreen; autoplay; clipboard-write; accelerometer; gyroscope';
-
-/**
- * True ONLY when the URL targets a per-artifact isolated Secure Context origin
- * (`http://<26-char-id>.a.localhost:<port>/a/...`), completely cross-origin from Hub
- * and sibling artifacts, so `allow-same-origin` + `allow-pointer-lock` safely unlock
- * WebGPU, WebGL2, Pointer Lock, Web Workers, AudioWorklet, WASM, and relative ES modules.
- */
-export function isDedicatedArtifactSubdomainUrl(rawUrl?: string | null): boolean {
-  return typeof rawUrl === 'string' && DEDICATED_ARTIFACT_SUBDOMAIN_URL_RE.test(rawUrl.trim());
-}
-
-export function getArtifactIframeSandbox(rawUrl?: string | null): string {
-  return isDedicatedArtifactSubdomainUrl(rawUrl)
-    ? DEDICATED_ARTIFACT_SANDBOX
-    : DEFAULT_HTML_PREVIEW_SANDBOX;
-}
 
 export function getArtifactStandaloneUrl(artifactId: string): string {
   const url = `/?artifact=${encodeURIComponent(artifactId)}`;
@@ -375,6 +370,41 @@ export async function toggleArtifactLanShare(
     lan?: ArtifactLanShareState;
   } | null;
   return res.ok && body?.ok && body.lan ? body.lan : null;
+}
+
+export async function getArtifactPublicShare(
+  id: string,
+): Promise<ArtifactPublicShareState | null> {
+  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}/public-share`);
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    publicShare?: ArtifactPublicShareState;
+  } | null;
+  return res.ok && body?.ok && body.publicShare ? body.publicShare : null;
+}
+
+export async function mutateArtifactPublicShare(
+  id: string,
+  payload: {
+    action: 'publish' | 'rename' | 'unpublish' | 'set_endpoint';
+    slug?: string;
+    endpoint?: string;
+  },
+): Promise<{ ok: true; publicShare: ArtifactPublicShareState } | { ok: false; error: string }> {
+  const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}/public-share`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    error?: string;
+    publicShare?: ArtifactPublicShareState;
+  } | null;
+  if (!res.ok || !body?.ok || !body.publicShare) {
+    return { ok: false, error: body?.error || `HTTP ${res.status}` };
+  }
+  return { ok: true, publicShare: body.publicShare };
 }
 
 export function getArtifactExportUrl(

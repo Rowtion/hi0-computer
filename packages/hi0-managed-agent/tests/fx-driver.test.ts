@@ -191,6 +191,24 @@ describe('ManagedFxDriver real libfx@0.0.20 execution, steering, followup, adapt
     });
     assert.equal(geminiBrief.effort, 'low');
 
+    const geminiHighCraft3d = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: '做个精细写实的第一人称射击游戏',
+    });
+    assert.equal(geminiHighCraft3d.effort, 'high');
+
+    const geminiInteractiveApp = policy.resolveModelOptions({
+      sessionId: 's_policy',
+      providerId: 'gemini',
+      model: 'gemini-4-neon',
+      effortMode: 'auto_fast',
+      promptText: '帮我做一个番茄钟计时器',
+    });
+    assert.equal(geminiInteractiveApp.effort, 'medium');
+
     const geminiWithImage = policy.resolveModelOptions({
       sessionId: 's_policy',
       providerId: 'gemini',

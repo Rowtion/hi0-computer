@@ -1461,7 +1461,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
       (v) =>
         v?.view === 'home' &&
         v.leftSpiritPanelOverlapsSheet === false &&
-        v.toggleBg === 'rgb(227, 227, 227)',
+        v.toggleBg === 'rgb(51, 53, 55)',
     );
     assert.ok(sheetInfo);
     assert.equal(sheetInfo.docTheme, 'light');
@@ -1471,13 +1471,13 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(sheetInfo.toggleHeight, 38);
     assert.equal(
       sheetInfo.toggleBg,
-      'rgb(227, 227, 227)',
-      'Open toggle button must highlight with inverse surface (#E3E3E3)',
+      'rgb(51, 53, 55)',
+      'Open toggle button must use refined dark-obsidian elevated surface (#333537)',
     );
     assert.equal(
       sheetInfo.toggleColor,
-      'rgb(48, 48, 48)',
-      'Open toggle button icon must contrast cleanly (#303030)',
+      'rgb(227, 227, 227)',
+      'Open toggle button icon must contrast cleanly on dark surface (#E3E3E3)',
     );
     assert.equal(
       sheetInfo.sheetBg,
@@ -1526,8 +1526,8 @@ createRoot(document.getElementById('root')).render(<Harness />);
       (v) => Boolean(v?.hasDeliverables && v?.hasTraceToggle && v?.traceOpen === 'false'),
     );
     assert.ok(topDeliverablesReady, 'Completed card with outputs must pin deliverables at top and collapse trace by default');
-    assert.doesNotMatch(topDeliverablesReady.traceText, /\{count\}/, 'Trace toggle label must interpolate step count cleanly');
-    assert.match(topDeliverablesReady.traceText, /2/, 'Trace toggle label must include actual step count');
+    assert.doesNotMatch(topDeliverablesReady.traceText, /\{count\}|\d/, 'Trace toggle label must omit engineering step counts');
+    assert.match(topDeliverablesReady.traceText, /查看过程|Process/, 'Trace toggle label must show concise process label');
     await cdp.eval(`document.querySelector('[data-action="toggle-card-trace"]').click()`);
     const detailStreamInfo = await waitForCondition(
       () =>
@@ -2646,13 +2646,13 @@ test('ActivitySidebar surfaces hi0_artifact_publish deliverables as artifact:<id
   assert.deepEqual(
     cards[0]!.hierarchy.phases.map((p) => p.title),
     [
-      '读取产物 libs',
+      '准备作品运行环境',
       '发布 肺腺癌差异基因交互探索看板',
-      '视觉验收 v1',
+      '浏览器画面验收',
       '截取桌面画面',
       '发布 肺腺癌差异基因交互探索看板 (v2)',
-      '视觉验收 v2',
-      '读写产物数据 get',
+      '浏览器画面验收',
+      '更新作品数据',
     ],
   );
 
@@ -2811,5 +2811,76 @@ test('selectActivityTaskCards rejects orphaned Live Voice ASR glitches and pure 
   assert.deepEqual(
     cards.map((c) => c.sessionId),
     ['wrun_voice_real_task'],
+  );
+
+  // Ephemeral instant-reflex turns (e.g. `calculate("288 * 17")`, `get_current_time`, wallpaper toggles)
+  // without deliverables must stay out of Task List while preserving real work turns in the same stream.
+  const mathReflexSession = {
+    id: 'wrun_math_only',
+    agentId: 'hi0-managed',
+    provider: 'gemini' as const,
+    model: 'gemini-4-neon',
+    title: '现在帮我算下 288 * 17 等于多少，只给结果',
+    status: 'idle' as const,
+    createdAt: now - 120_000,
+    updatedAt: now - 118_000,
+    messageCount: 2,
+    stepCount: 1,
+    lastMessagePreview: '4896',
+  };
+  const mathReflexDetail = {
+    ...mathReflexSession,
+    messages: [
+      {
+        id: 'mmsg_math_1',
+        sessionId: 'wrun_math_only',
+        role: 'user' as const,
+        text: '现在帮我算下 288 * 17 等于多少，只给结果',
+        createdAt: now - 120_000,
+      },
+      {
+        id: 'asst_math_1',
+        sessionId: 'wrun_math_only',
+        role: 'assistant' as const,
+        text: '4896',
+        createdAt: now - 118_000,
+        toolTraces: [
+          {
+            callId: 'call_calc_1',
+            toolName: 'calculate',
+            status: 'completed' as const,
+            startedAt: now - 119_500,
+            endedAt: now - 119_490,
+            inputPreview: JSON.stringify({ expression: '288 * 17' }),
+            outputPreview: JSON.stringify({ ok: true, result: 4896 }),
+          },
+        ],
+      },
+    ],
+  };
+
+  const filteredCards = selectActivityTaskCards({
+    sessions: [mathReflexSession, substantiveVoiceSession],
+    sessionDetails: {
+      wrun_math_only: mathReflexDetail,
+      wrun_voice_real_task: substantiveVoiceDetail,
+    },
+    streamingBySession: {},
+    heartbeatsBySession: {},
+    liveHierarchies: [],
+    activityEntries: [],
+    outputs: [],
+    locale: 'zh-Hans',
+    fallbackUntitled: '未命名任务',
+    defaultAgentLabel: 'Hi0',
+    thinkingLabel: '思考中',
+    completedStepLabel: '已完成',
+    nowMs: now,
+  });
+
+  assert.deepEqual(
+    filteredCards.map((c) => c.sessionId),
+    ['wrun_voice_real_task'],
+    'Instant reflex calculate turns must not clutter Task List',
   );
 });

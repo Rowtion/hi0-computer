@@ -120,6 +120,12 @@ const BUNDLED_LIB_META: Readonly<Record<string, BundledLibMeta>> = {
     global: 'THREE',
     description: 'Three.js r188 WebGL 3D engine',
   },
+  'three-addons.js': {
+    version: '0.188.0',
+    global: 'THREE_ADDONS',
+    description:
+      'Three.js r188 realism addons (RoomEnvironment, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, RoundedBoxGeometry, OrbitControls, PointerLockControls, GLTFLoader, mergeGeometries)',
+  },
   'fonts.css': {
     version: '1.0',
     global: '',
@@ -468,6 +474,24 @@ const OFFLINE_ESM_LIBS: readonly EsmLibSpec[] = [
     dynamicThreeExports: true,
   },
   {
+    esmFile: 'esm-three-addons.mjs',
+    umdFile: 'three-addons.js',
+    deps: ['three.js'],
+    globalName: 'THREE_ADDONS',
+    exports: [
+      'RoomEnvironment',
+      'EffectComposer',
+      'RenderPass',
+      'UnrealBloomPass',
+      'OutputPass',
+      'RoundedBoxGeometry',
+      'OrbitControls',
+      'PointerLockControls',
+      'GLTFLoader',
+      'mergeGeometries',
+    ],
+  },
+  {
     esmFile: 'esm-katex.mjs',
     umdFile: 'katex.js',
     globalName: 'katex',
@@ -585,6 +609,7 @@ export function getArtifactImportMapJson(prefix = HI0_ARTIFACT_LIBS_PREFIX): str
     lodash: `${p}esm-lodash.mjs`,
     d3: `${p}esm-d3.mjs`,
     three: `${p}esm-three.mjs`,
+    'three/addons': `${p}esm-three-addons.mjs`,
     katex: `${p}esm-katex.mjs`,
     'chart.js': `${p}esm-chart.mjs`,
     'chart.js/auto': `${p}esm-chart.mjs`,

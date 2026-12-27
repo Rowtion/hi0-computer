@@ -14,6 +14,7 @@ import { ArtifactDbManager } from './artifact-db.js';
 import { exportArtifactAsStandaloneHtml, exportArtifactAsZip } from './artifact-exporter.js';
 import { ArtifactHttpController, type ArtifactSampleRequest, type ArtifactSampleResult } from './artifact-http.js';
 import { ArtifactLanShareManager } from './artifact-lan-share.js';
+import { ArtifactPublicShareManager } from './artifact-public-share.js';
 import {
   ARTIFACT_REFERENCE_FILE,
   formatAgentReferenceDocument,
@@ -83,6 +84,7 @@ export class ArtifactService {
   readonly comments: ArtifactCommentsManager;
   readonly backend: ArtifactBackendSupervisor;
   readonly lanShare: ArtifactLanShareManager;
+  readonly publicShare: ArtifactPublicShareManager;
   readonly http: ArtifactHttpController;
   private readonly options: ArtifactServiceOptions;
   private readonly pendingThumbnails = new Map<string, Promise<{ data: Buffer; mtimeMs: number } | null>>();
@@ -108,6 +110,10 @@ export class ArtifactService {
       store: this.store,
       assets: this.assets,
       comments: this.comments,
+      getAgentReference: (id, ver) => this.getAgentReference(id, ver),
+    });
+    this.publicShare = new ArtifactPublicShareManager({
+      store: this.store,
       getAgentReference: (id, ver) => this.getAgentReference(id, ver),
     });
     this.http = new ArtifactHttpController({
@@ -265,6 +271,7 @@ export class ArtifactService {
 
   async deleteArtifact(id: string): Promise<boolean> {
     await this.lanShare.unshare(id).catch(() => undefined);
+    await this.publicShare.unpublish(id).catch(() => undefined);
     await this.backend.stopArtifact(id).catch(() => undefined);
     this.db.closeArtifact(id);
     this.assets.clearArtifact(id);

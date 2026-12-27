@@ -2767,12 +2767,17 @@ test('SettingsModal exposes Personalization & Integrations drill-in rows (Appear
   assert.doesNotMatch(voiceHtml, /data-setting-row="orb-default-interaction"/);
   assert.doesNotMatch(voiceHtml, /data-setting-row="subtitles-color"/);
 
-  // 4. Connectors drill-in renders GitHub, Slack, and Telegram without write-policy bloat when 0 connectors are connected
-  const connectorsHtml = renderToStaticMarkup(
+  // 4. Connectors drill-in renders Connectors header and GitHub, Slack, and Telegram without write-policy bloat when 0 connectors are connected
+  const connectorsShellHtml = renderToStaticMarkup(
     React.createElement(SettingsModal, {
       ...baseProps,
       requestedRoute: { route: 'connectors', seq: 3 },
     }),
+  );
+  assert.match(connectorsShellHtml, /Connectors/);
+  const { ConnectorsSettingsSection } = await import('../src/settings/ConnectorsSettingsSection');
+  const connectorsHtml = renderToStaticMarkup(
+    React.createElement(ConnectorsSettingsSection, { active: true }),
   );
   assert.match(connectorsHtml, /GitHub/);
   assert.match(connectorsHtml, /Slack/);

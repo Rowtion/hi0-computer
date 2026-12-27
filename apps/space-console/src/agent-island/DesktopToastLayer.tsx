@@ -11,6 +11,8 @@ export interface DesktopToastItem {
   title: string;
   body?: string;
   tone: 'info' | 'success' | 'warning';
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export type DesktopToastOffset = 'none' | 'island' | 'handoff';
@@ -131,6 +133,19 @@ export function DesktopToastLayer({
               <strong className="hi0-di-toast__title">{toast.title}</strong>
               {toast.body ? <span className="hi0-di-toast__body">{toast.body}</span> : null}
             </div>
+            {toast.actionLabel && toast.onAction ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="hi0-di-toast__action"
+                onClick={() => {
+                  toast.onAction?.();
+                  onDismissToast?.(toast.id);
+                }}
+              >
+                {toast.actionLabel}
+              </Button>
+            ) : null}
             {onDismissToast ? (
               <Button
                 variant="ghost"

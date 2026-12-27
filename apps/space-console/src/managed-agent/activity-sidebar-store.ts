@@ -1021,6 +1021,9 @@ function buildConcisePhaseTitle(
     return isZh ? `编辑 ${summary}` : `Edit ${summary}`;
   }
   if (low === 'glob_files' || low === 'grep_files') {
+    if (!summary || /[*?[\]{}]/.test(summary)) {
+      return isZh ? '查看工作区文件' : 'Scan workspace files';
+    }
     return isZh ? `查找 ${summary}` : `Find ${summary}`;
   }
   if (low === 'search_web') {
@@ -1033,16 +1036,29 @@ function buildConcisePhaseTitle(
     return isZh ? `展示 ${summary}` : `Present ${summary}`;
   }
   if (low === 'hi0_artifact_publish') {
-    return isZh ? `发布 ${summary}` : `Publish ${summary}`;
+    const cleanTarget =
+      summary &&
+      !/^\/?workspace\//i.test(summary) &&
+      !/^[a-z0-9_-]{18,40}$/i.test(summary)
+        ? summary
+        : '';
+    if (!cleanTarget) return isZh ? '发布作品' : 'Publish artifact';
+    return isZh ? `发布 ${cleanTarget}` : `Publish ${cleanTarget}`;
   }
   if (low === 'hi0_artifact_read') {
-    return isZh ? `读取产物 ${summary}` : `Read artifact ${summary}`;
+    if (!summary || /^libs?$/i.test(summary) || /guide|capability/i.test(summary)) {
+      return isZh ? '准备作品运行环境' : 'Prepare artifact runtime';
+    }
+    if (/^[a-z0-9_-]{18,40}$/i.test(summary)) {
+      return isZh ? '查看作品详情' : 'Inspect artifact';
+    }
+    return isZh ? `查看作品 ${summary}` : `Inspect ${summary}`;
   }
   if (low === 'hi0_artifact_check') {
-    return isZh ? `视觉验收 ${summary}` : `Verify artifact ${summary}`;
+    return isZh ? '浏览器画面验收' : 'Verify artifact visuals';
   }
   if (low === 'hi0_artifact_data') {
-    return isZh ? `读写产物数据 ${summary}` : `Artifact data ${summary}`;
+    return isZh ? '更新作品数据' : 'Update artifact data';
   }
   if (low === 'hi0_screenshot') {
     if (summary.toLowerCase() === 'desktop') {
@@ -1160,21 +1176,45 @@ function stripInlineMarkdown(raw: string): string {
     .trim();
 }
 
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const LATIN_WORD_RE = /[A-Za-z]{3,}/;
+
+export function extractLatestThoughtHeading(
+  rawThought: string | null | undefined,
+  locale?: 'zh-Hans' | 'en',
+): string | null {
+  const text = (rawThought ?? '').trim();
+  if (!text) return null;
+  let candidate = '';
+  const boldHeadings = text.match(/\*\*([^*\n]{2,80})\*\*/g);
+  if (boldHeadings && boldHeadings.length > 0) {
+    candidate = boldHeadings[boldHeadings.length - 1]!.replace(/^\*\*|\*\*$/g, '').trim();
+  } else {
+    const clean = stripInlineMarkdown(text);
+    if (!clean) return null;
+    candidate = clean.split(/(?<=[。！？.!?])\s+/)[0]?.trim() || clean;
+  }
+  if (!candidate) return null;
+  // In Chinese UI, suppress pure-English internal reasoning fragments (e.g. "Structuring tactical enemy operators")
+  // so task cards and desktop pointers show localized active tool steps or calm Chinese thinking states.
+  if (locale === 'zh-Hans' && LATIN_WORD_RE.test(candidate) && !CJK_CHAR_RE.test(candidate)) {
+    return null;
+  }
+  return candidate.length > 56 ? `${candidate.slice(0, 56).trim()}…` : candidate;
+}
+
 function resolveLiveStatusHint(
   streaming: ManagedStreamingTurnState | null,
   heartbeat: ManagedTurnHeartbeat | null,
+  locale: 'zh-Hans' | 'en',
 ): string | null {
-  if (heartbeat?.activeToolName) {
-    return heartbeat.detail
-      ? `${heartbeat.activeToolName} · ${heartbeat.detail}`
-      : heartbeat.activeToolName;
+  const heading = extractLatestThoughtHeading(streaming?.thought, locale);
+  if (heading) {
+    return heading;
   }
-  if (heartbeat?.detail?.trim()) {
-    return heartbeat.detail.trim();
-  }
-  const thought = streaming?.thought?.replace(/\s+/g, ' ').trim();
-  if (thought) {
-    return thought.length > 72 ? thought.slice(-72).trim() : thought;
+  const detail = heartbeat?.detail?.trim();
+  if (detail && !(locale === 'zh-Hans' && LATIN_WORD_RE.test(detail) && !CJK_CHAR_RE.test(detail))) {
+    return detail;
   }
   return null;
 }
@@ -1777,6 +1817,28 @@ function synthesizeManagedHierarchyAndEntries(opts: {
     };
   }
 
+  if (isRunning && rawSteps.length > 0 && !rawSteps.some((s) => s.isRunning)) {
+    const liveLabel = liveStatusHint || thinkingLabel;
+    rawSteps.push({
+      actionId: `${traceId}:live:thought`,
+      kind: 'custom',
+      phaseTitle: liveLabel,
+      groupKey: 'live-thinking',
+      tool: 'thinking',
+      summary: liveLabel,
+      status: 'running',
+      startedAt: Math.max(turnStartedAt, maxTraceAt || turnStartedAt),
+      finishedAt: nowMs,
+      isRunning: true,
+      elapsedMs: Math.max(0, nowMs - Math.max(turnStartedAt, maxTraceAt || turnStartedAt)),
+      outputTail: '',
+      outputs: [],
+      userId: 'hi0-builtin',
+      userDisplayName: defaultAgentLabel,
+      client: 'hi0-builtin',
+    });
+  }
+
   return coalesceSynthesizedStepsToHierarchy({
     traceId,
     turnId,
@@ -1816,6 +1878,25 @@ interface SegmentedManagedTurnBucket {
   hasError: boolean;
   isLatestBucket: boolean;
   lastPreview: string;
+}
+
+const EPHEMERAL_REFLEX_TOOLS = new Set([
+  'calculate',
+  'get_current_time',
+  'get_live_stage_status',
+  'get_live_stage_snapshot',
+  'quick_web_search',
+  'configure_system',
+  'orb_appearance',
+  'recall_history',
+  'remember_preference',
+  'stage_control',
+  'stop_active_worker',
+  'complete_bootstrap_identity',
+]);
+
+function hasSubstantiveToolTraces(traces: readonly ManagedToolTrace[]): boolean {
+  return traces.some((tr) => !EPHEMERAL_REFLEX_TOOLS.has(tr.toolName.trim().toLowerCase()));
 }
 
 function segmentManagedSessionIntoSubstantiveTurns(opts: {
@@ -2003,7 +2084,7 @@ function segmentManagedSessionIntoSubstantiveTurns(opts: {
 
   return buckets.filter(
     (b) =>
-      b.traces.length > 0 ||
+      hasSubstantiveToolTraces(b.traces) ||
       b.outputs.length > 0 ||
       (b.isLatestBucket && isRunning) ||
       b.hasError,
@@ -2115,7 +2196,7 @@ export function selectActivityTaskCards(
 
       if (turnBuckets.length >= 2) {
         const newestSubstantiveIdx = turnBuckets.length - 1;
-        const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat) : null;
+        const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat, locale) : null;
 
         for (let bIdx = 0; bIdx < turnBuckets.length; bIdx += 1) {
           const bucket = turnBuckets[bIdx]!;
@@ -2242,12 +2323,25 @@ export function selectActivityTaskCards(
     }
 
     const traces = collectManagedTraces(detail, streaming);
+    const hasSubstantiveTraces = hasSubstantiveToolTraces(traces);
     const hasHierarchyWork = Boolean(
       matchedHierarchy && (matchedHierarchy.phases.length > 0 || matchedHierarchy.stepCount > 0),
     );
+    // Pure ephemeral reflex turns (e.g. `calculate("288 * 17")`, `get_current_time`, wallpaper toggle)
+    // with zero outputs and zero substantive work stay in memory/search without cluttering Task List.
+    if (
+      !isRunning &&
+      linkedOutputs.length === 0 &&
+      !hasHierarchyWork &&
+      traces.length > 0 &&
+      !hasSubstantiveTraces &&
+      sess.status !== 'error'
+    ) {
+      continue;
+    }
     const substantive =
       isRunning ||
-      traces.length > 0 ||
+      hasSubstantiveTraces ||
       hasHierarchyWork ||
       isSubstantiveTask(detail, linkedOutputs);
 
@@ -2287,7 +2381,7 @@ export function selectActivityTaskCards(
           ? 'blocked'
           : 'ok';
 
-    const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat) : null;
+    const liveStatusHint = isRunning ? resolveLiveStatusHint(streaming, heartbeat, locale) : null;
 
     let matchedEntries: LiveActivityEntry[];
     if (matchedHierarchy?.traceId) {
@@ -2340,7 +2434,10 @@ export function selectActivityTaskCards(
     let hierarchy: LiveActivityHierarchy;
     let cardEntries: LiveActivityEntry[];
 
-    if (matchedHierarchy && matchedHierarchy.phases.length > 0) {
+    const preferManagedSynthesis =
+      isRunning && (traces.length > 0 || Boolean(streaming?.thought?.trim()));
+
+    if (!preferManagedSynthesis && matchedHierarchy && matchedHierarchy.phases.length > 0) {
       const isBuiltinIdentity =
         matchedHierarchy.client === 'hi0-builtin' ||
         matchedHierarchy.userId === 'hi0-builtin' ||
@@ -2477,53 +2574,59 @@ export function selectActivityTaskCards(
       cardEntries = synth.entries;
     }
 
-    // Ensure any files written or Artifacts published by Built-in Agent steps are included in
-    // `mergedOutputs` so clicking a `.hi0-hier__l4-file` chip or deliverable row opens QuickLook.
+    // Ensure published Artifacts & explicitly presented deliverables ALWAYS lead `mergedOutputs`
+    // ahead of raw intermediate `write_file` source files so source modules never crowd out the deliverable.
     const existingOutputRels = new Set(mergedOutputs.map((o) => normalizeWorkspaceRel(o.path)));
+    const prioritizedPresentedOutputs: LiveWorkspaceOutput[] = [];
     const extraWrittenOutputs: LiveWorkspaceOutput[] = [];
-    const registerWrittenRel = (rawPath: string | undefined, explicitTitle?: string) => {
+    const registerWrittenRel = (
+      rawPath: string | undefined,
+      explicitTitle?: string,
+      prioritize = false,
+    ) => {
       if (!rawPath) return;
       const rel = normalizeWorkspaceRel(rawPath.replace(/^[+-~?]\s+/, '').trim());
       if (!rel) return;
       if (existingOutputRels.has(rel)) {
-        if (explicitTitle) {
-          const existing =
-            mergedOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel) ??
-            extraWrittenOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel);
-          if (existing && !existing.title) {
-            existing.title = explicitTitle;
-          }
+        const existing =
+          prioritizedPresentedOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel) ??
+          mergedOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel) ??
+          extraWrittenOutputs.find((o) => normalizeWorkspaceRel(o.path) === rel);
+        if (existing && explicitTitle) {
+          existing.title = explicitTitle;
         }
         return;
       }
       existingOutputRels.add(rel);
       const hit = outputsByRel.get(rel);
-      if (hit) {
-        extraWrittenOutputs.push(
-          explicitTitle && !hit.title ? { ...hit, title: explicitTitle } : hit,
-        );
+      const item: LiveWorkspaceOutput = hit
+        ? explicitTitle
+          ? { ...hit, title: explicitTitle }
+          : hit
+        : {
+            name: rel.split('/').pop() || rel,
+            path: rel,
+            ...(explicitTitle ? { title: explicitTitle } : {}),
+            area: rel.startsWith('out/')
+              ? 'out'
+              : rel.startsWith('downloads/')
+                ? 'downloads'
+                : 'user',
+            size: 0,
+            mtimeMs: latestActivityAt,
+            isDirectory: false,
+            sessionId: sess.id,
+          };
+      if (prioritize) {
+        prioritizedPresentedOutputs.push(item);
       } else {
-        const area: LiveWorkspaceOutput['area'] = rel.startsWith('out/')
-          ? 'out'
-          : rel.startsWith('downloads/')
-            ? 'downloads'
-            : 'user';
-        extraWrittenOutputs.push({
-          name: rel.split('/').pop() || rel,
-          path: rel,
-          ...(explicitTitle ? { title: explicitTitle } : {}),
-          area,
-          size: 0,
-          mtimeMs: latestActivityAt,
-          isDirectory: false,
-          sessionId: sess.id,
-        });
+        extraWrittenOutputs.push(item);
       }
     };
-    for (const tr of traces) {
-      for (const presented of extractPresentedDeliverablesFromTrace(tr)) {
+    for (let i = traces.length - 1; i >= 0; i -= 1) {
+      for (const presented of extractPresentedDeliverablesFromTrace(traces[i]!)) {
         if (presented.path) {
-          registerWrittenRel(presented.path, presented.title);
+          registerWrittenRel(presented.path, presented.title, true);
         }
       }
     }
@@ -2533,8 +2636,8 @@ export function selectActivityTaskCards(
         registerWrittenRel(diff);
       }
     }
-    if (extraWrittenOutputs.length > 0) {
-      mergedOutputs = [...mergedOutputs, ...extraWrittenOutputs];
+    if (prioritizedPresentedOutputs.length > 0 || extraWrittenOutputs.length > 0) {
+      mergedOutputs = [...prioritizedPresentedOutputs, ...mergedOutputs, ...extraWrittenOutputs];
     }
 
     const lowTitle = title.trim().toLowerCase();

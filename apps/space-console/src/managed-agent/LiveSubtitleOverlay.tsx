@@ -58,6 +58,15 @@ function extractUnannouncedSubtitleDelta(previousText: string, nextText: string)
   return next;
 }
 
+function sanitizeSpokenSubtitleText(raw: string): string {
+  return raw
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function LiveSubtitleOverlay({
   active,
   style,
@@ -84,7 +93,7 @@ export function LiveSubtitleOverlay({
   // Pure Skydive AI-only screen subtitles: never echo the user's own spoken ASR text on screen
   // (vocal waveform on the Spirit Orb handles user mic feedback; `transcript.input` stays internal for barge-in & archiving).
   const aiTrack = active && style.visible ? tracks.assistantTrack : null;
-  const displayText = aiTrack?.text?.trim() ? aiTrack.text : '';
+  const displayText = aiTrack?.text?.trim() ? sanitizeSpokenSubtitleText(aiTrack.text) : '';
   const isFinal = Boolean(aiTrack?.final);
 
   const tokens = useMemo(() => tokenizeStreamingSubtitle(displayText), [displayText]);
@@ -316,18 +325,31 @@ export function LiveSubtitleOverlay({
     backdropOccluded,
   });
 
-  const topOccludedCompact =
+  // Spatial Order: when a browser window or Artifact Workbench occupies the top viewport,
+  // relocate subtitles to the bottom cinema zone above the Spirit Orb so they NEVER cover window/workbench headers.
+  const occludedRelocatedToBottom =
     backdropOccluded &&
     style.placement === 'top' &&
+    orbAnchor !== 'bottom-left' &&
+    orbAnchor !== 'bottom-right';
+  const effectivePlacement: 'top' | 'bottom' = occludedRelocatedToBottom
+    ? 'bottom'
+    : style.placement;
+
+  const topOccludedCompact =
+    backdropOccluded &&
+    effectivePlacement === 'top' &&
     !topBannerVisible &&
     orbAnchor !== 'top-center';
 
-  const effectiveFontSizePx = topOccludedCompact
-    ? Math.min(style.fontSizePx, 20)
+  const occludedCompact = backdropOccluded;
+
+  const effectiveFontSizePx = occludedCompact
+    ? Math.min(style.fontSizePx, 15)
     : style.fontSizePx;
 
   const topOffsetPx =
-    style.placement === 'top'
+    effectivePlacement === 'top'
       ? orbAnchor === 'top-center'
         ? 132
         : topBannerVisible
@@ -338,8 +360,8 @@ export function LiveSubtitleOverlay({
       : undefined;
 
   const bottomOffsetPx =
-    style.placement === 'bottom'
-      ? (orbAnchor === 'bottom-center' ? 98 : 34) + Math.max(0, extraBottomOffsetPx)
+    effectivePlacement === 'bottom'
+      ? (orbAnchor === 'bottom-center' ? 116 : 34) + Math.max(0, extraBottomOffsetPx)
       : undefined;
 
   const visibleTokens = isBrowserMotion ? tokens.slice(0, renderVisibleCount) : tokens;
@@ -347,8 +369,8 @@ export function LiveSubtitleOverlay({
   const overlayNode = (
     <div
       className="hi0-live-subtitles"
-      data-placement={style.placement}
-      data-occluded={topOccludedCompact ? 'true' : undefined}
+      data-placement={effectivePlacement}
+      data-occluded={occludedCompact ? 'true' : undefined}
       data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
       data-custom-color={style.color !== 'auto' ? 'true' : undefined}
       role="region"

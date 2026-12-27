@@ -78,6 +78,7 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
             annotateMode={session.annotateMode}
             onToggleAnnotate={() => session.setAnnotateMode((v) => !v)}
             lanShared={Boolean(session.lanState?.shared)}
+            hasDbCapability={Boolean(session.detail?.version?.capabilities?.db)}
             onOpenLanShare={() => session.setLanDialogOpen(true)}
             previewUrl={effectiveUrl}
             hideAnnotate

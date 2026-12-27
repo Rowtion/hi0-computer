@@ -14,6 +14,8 @@ export interface DesktopToastPayload {
   title: string;
   body?: string;
   tone: 'info' | 'success' | 'warning';
+  actionLabel?: string;
+  onAction?: () => void;
   createdAt?: string;
 }
 

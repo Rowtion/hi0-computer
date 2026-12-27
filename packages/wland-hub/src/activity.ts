@@ -216,36 +216,29 @@ export function describeMcpToolCall(
   }
   if (tool === 'hi0_artifact_publish') {
     const title = typeof input.title === 'string' && input.title.trim() ? truncateInline(input.title, 72) : '';
-    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : '';
+    const label = typeof input.label === 'string' && input.label.trim() ? truncateInline(input.label, 56) : '';
     return {
       summary: title
-        ? `Publish Artifact · ${title}`
-        : id
-          ? `Update Artifact · ${id}`
-          : 'Publish Artifact',
+        ? `Published ${title}`
+        : label
+          ? `Updated artifact · ${label}`
+          : 'Updated artifact',
     };
   }
   if (tool === 'hi0_artifact_read') {
-    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : '';
     return {
-      summary: input.guide
-        ? 'Read Artifact capability guide'
-        : id
-          ? `Inspect Artifact · ${id}`
-          : 'List Artifacts',
+      summary: input.guide ? 'Prepared artifact runtime' : 'Inspected artifact',
     };
   }
   if (tool === 'hi0_artifact_check') {
-    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : '';
     return {
-      summary: id ? `Verify Artifact · ${id}` : 'Verify Artifact',
+      summary: 'Verified artifact visuals',
     };
   }
   if (tool === 'hi0_artifact_data') {
     const op = typeof input.op === 'string' ? input.op : 'query';
-    const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : '';
     return {
-      summary: id ? `Artifact DB ${op} · ${id}` : `Artifact DB ${op}`,
+      summary: `Updated artifact data (${op})`,
     };
   }
   if (tool === 'shell_exec') {

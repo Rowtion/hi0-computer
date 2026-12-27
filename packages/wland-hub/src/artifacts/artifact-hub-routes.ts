@@ -51,6 +51,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         const dbStats = service.db.stats(art.id);
         const assetStats = service.assets.list(art.id).usage;
         const lan = service.lanShare.getState(art.id);
+        const pubShare = service.publicShare.getState(art.id);
         const comments = service.comments.list(art.id, { includeVisitors: true });
         const hasThumbnail = service.store.hasThumbnail(art.id);
         const latestVersion = latest?.n ?? 0;
@@ -74,6 +75,8 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           openComments: comments.filter((c) => !c.resolved).length,
           lanShared: lan.shared,
           lanUrl: lan.primaryUrl,
+          publicShared: pubShare.shared,
+          publicUrl: pubShare.url,
         };
       });
       sendJson(res, 200, { ok: true, artifacts: enriched });
@@ -136,6 +139,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         assets: service.assets.list(id),
         comments: service.comments.list(id, { includeVisitors: true }),
         lan: service.lanShare.getState(id),
+        publicShare: service.publicShare.getState(id),
         backend: service.backend.getStatus(id),
       });
       return true;
@@ -412,6 +416,48 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           ...resDup,
           previewUrl: service.getPreviewUrl(resDup.artifact.id),
         });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    // GET /api/artifacts/<id>/public-share — inspect Cloudflare public web share state
+    if (action === 'public-share' && method === 'GET') {
+      sendJson(res, 200, { ok: true, publicShare: service.publicShare.getState(id) });
+      return true;
+    }
+
+    // POST /api/artifacts/<id>/public-share — publish, update, rename, or unpublish public web share
+    if (action === 'public-share' && method === 'POST') {
+      if (!canControl) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden' });
+        return true;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const op = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'publish';
+        let state;
+        if (op === 'unpublish') {
+          state = await service.publicShare.unpublish(id);
+        } else if (op === 'rename') {
+          state = await service.publicShare.rename(
+            id,
+            typeof body.slug === 'string' ? body.slug : '',
+          );
+        } else if (op === 'set_endpoint') {
+          service.publicShare.setConfiguredEndpoint(
+            typeof body.endpoint === 'string' ? body.endpoint : null,
+          );
+          state = service.publicShare.getState(id);
+        } else {
+          state = await service.publicShare.publish(id, {
+            slug: typeof body.slug === 'string' ? body.slug : undefined,
+            endpoint: typeof body.endpoint === 'string' ? body.endpoint : undefined,
+            version: typeof body.version === 'number' ? body.version : undefined,
+          });
+        }
+        sendJson(res, 200, { ok: true, publicShare: state });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
       }

@@ -835,10 +835,25 @@ export function createManagedLiveWebSocketController(
       (async () => (await deps.listRecentOutputs?.()) ?? [])(),
     ]);
     const openWindows = await buildStageOpenWindows(canvasApp, canvasCards, hostBrowserTargets);
-    const recentOutputs = rawOutputs.slice(0, 8).map((item) => ({
-      path: item.path,
-      name: item.name,
-    }));
+    // Present human-readable recent deliverables to Live Voice without leaking raw `/workspace/out/...` Linux paths
+    const seenOutNames = new Set<string>();
+    const recentOutputs: Array<{ path: string; name: string }> = [];
+    for (const item of rawOutputs) {
+      if (recentOutputs.length >= 6) break;
+      const rawName = (item.name || item.path.split('/').pop() || '').trim();
+      if (!rawName) continue;
+      // Group nested workspace source modules by project folder name instead of reciting raw .js file paths
+      const cleanRel = item.path.replace(/^\/?workspace\/(?:out\/)?/i, '').replace(/^\/+/, '');
+      const segments = cleanRel.split('/').filter(Boolean);
+      const displayName =
+        segments.length >= 2 && /\.(?:js|mjs|cjs|ts|tsx|jsx|css|map)$/i.test(rawName)
+          ? segments[0]!
+          : rawName;
+      const key = displayName.toLowerCase();
+      if (seenOutNames.has(key)) continue;
+      seenOutNames.add(key);
+      recentOutputs.push({ path: displayName, name: displayName });
+    }
     const userContextBlock = deps.host.getUserContextBlock?.(deps.getUiLanguage?.()) || '';
     const approximateLocation = deps.getApproximateLocation?.()?.trim() || '';
 

@@ -65,6 +65,7 @@ export function DialogContent({
   children,
   className,
   closeLabel = "Close dialog",
+  onOpenAutoFocus,
   onPointerDownOutside,
   ...props
 }: DialogContentProps) {
@@ -82,6 +83,21 @@ export function DialogContent({
     }
     onPointerDownOutside?.(event);
     if (open !== null && (!change.current.open || event.detail.originalEvent.timeStamp < change.current.at)) event.preventDefault();
+  };
+  const openAutoFocus: DialogContentProps["onOpenAutoFocus"] = event => {
+    onOpenAutoFocus?.(event);
+    if (event.defaultPrevented) return;
+    const container = event.currentTarget as HTMLElement | null;
+    if (!container) return;
+    // Focus an explicit autofocus child if present; otherwise focus the dialog surface itself
+    // instead of the top-right Close button so pointer opens never paint a focus ring on "×".
+    const autoTarget = container.querySelector<HTMLElement>("[autofocus], [data-autofocus]");
+    event.preventDefault();
+    if (autoTarget) {
+      autoTarget.focus({ preventScroll: true });
+    } else {
+      container.focus({ preventScroll: true, focusVisible: false } as FocusOptions);
+    }
   };
   const layoutClass = layout === "fullscreen" ? styles.fullscreen : layout === "sheet" ? styles.sheet : "";
   const classes = [styles.content, layoutClass, className].filter(Boolean).join(" ");
@@ -120,7 +136,7 @@ export function DialogContent({
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
       {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-      <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
+      <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
     </>,
   );
   const isFullscreen = layout === "fullscreen";
@@ -130,7 +146,7 @@ export function DialogContent({
       <>
         {showOverlay ? <DialogPrimitive.Overlay asChild forceMount><m.div className={overlayClasses} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: reduced ? fade : leave }} transition={reduced ? fade : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}/></DialogPrimitive.Overlay> : null}
         {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-        <DialogPrimitive.Content {...props} onPointerDownOutside={pressOutside} asChild forceMount>
+        <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
             className={classes}
             initial={reduced || isFullscreen ? { opacity: 0 } : { opacity: 0, y: 8, scale: .96 }}

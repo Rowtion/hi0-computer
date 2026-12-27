@@ -647,12 +647,54 @@ function isPrivateOrLocalHostname(rawHost: string): boolean {
   return false;
 }
 
+const CANONICAL_QUERY_SITES: ReadonlyArray<{ pattern: RegExp; url: string }> = [
+  { pattern: /\b(?:hacker\s*news|hn\s+(?:top|front|stories|today|news))\b/i, url: 'https://news.ycombinator.com/' },
+  { pattern: /\bgithub\s+trending\b/i, url: 'https://github.com/trending' },
+  { pattern: /\bproduct\s*hunt\b/i, url: 'https://www.producthunt.com/' },
+  { pattern: /\barxiv\b/i, url: 'https://arxiv.org/' },
+  { pattern: /\bwikipedia\b/i, url: 'https://www.wikipedia.org/' },
+];
+
+const ANTI_BOT_CHALLENGE_RE =
+  /(?:verify\s+you\s+are\s+human|are\s+you\s+a\s+robot|just\s+a\s+moment|attention\s+required|enable\s+javascript\s+and\s+cookies|datadome|slide\s+right\s+to\s+complete|我不是机器人|向右滑动|安全验证|人机验证|提升会员[帐账]户安全)/i;
+
+function resolveCanonicalSiteForQuery(rawQuery: string): string | null {
+  const clean = rawQuery.trim();
+  if (!clean) return null;
+  // Only shortcut when the query is clearly asking for that canonical hub's frontpage/top stories
+  // (not searching for a specific deep article or multi-word troubleshooting question)
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length > 7) return null;
+  for (const entry of CANONICAL_QUERY_SITES) {
+    if (entry.pattern.test(clean)) {
+      if (
+        entry.url === 'https://www.wikipedia.org/' &&
+        !/^(?:open\s+)?wikipedia$/i.test(clean)
+      ) {
+        continue;
+      }
+      return entry.url;
+    }
+  }
+  return null;
+}
+
+function isAntiBotOrCaptchaSummary(summary: {
+  pageTitle?: string;
+  topHeadlinesOrTextPreview?: readonly string[];
+}): boolean {
+  const combined = `${summary.pageTitle ?? ''} ${(summary.topHeadlinesOrTextPreview ?? []).join(' ')}`;
+  return ANTI_BOT_CHALLENGE_RE.test(combined);
+}
+
 export function buildReflexSearchUrl(
   rawQuery: string,
   searchBaseUrl = DEFAULT_REFLEX_SEARCH_BASE_URL,
 ): string | null {
   const clean = rawQuery.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 320);
   if (!clean) return null;
+  const canonical = resolveCanonicalSiteForQuery(clean);
+  if (canonical) return canonical;
   const candidate = `${searchBaseUrl}${encodeURIComponent(clean)}`;
   return normalizeReflexUrl(candidate);
 }
@@ -1781,9 +1823,9 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             Date.now() + singlePollBudgetMs,
           );
 
-          // Single-query search auto-penetration: replace the raw SERP tab in-place with the top real
-          // organic destination URL and open 1–2 complementary distinct-host real pages in background tabs
-          // so zero search-engine SERP cards stay stuck on the Spatial Canvas!
+          // Single-query search auto-penetration: replace the raw SERP tab in-place with ONE clean,
+          // authoritative organic destination (auto-skipping anti-bot/CAPTCHA walls up to 3 candidates)
+          // instead of flooding the Spatial Canvas with 3 tabs or broken slider-verification pages.
           if (
             isSearchEnginePageUrl(singleUrl) &&
             input.replaceActive !== true &&
@@ -1791,70 +1833,59 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             summary.organicLinks.length > 0
           ) {
             const candidateOrganic = summary.organicLinks.slice(0, 3);
-            const penetratedSlots: Array<{
-              url: string;
-              targetId?: string;
-              previousUrl?: string;
-            }> = [];
             const serpTargetId = summary.targetId ?? opened.targetId;
-            let remainingOrganic = candidateOrganic;
-
-            if (serpTargetId && candidateOrganic[0]) {
-              const firstUrl = candidateOrganic[0];
-              const replaced = await navigateTargetInPlace(serpTargetId, firstUrl);
-              if (replaced) {
-                penetratedSlots.push({
-                  url: firstUrl,
-                  targetId: serpTargetId,
-                  previousUrl: summary.url,
-                });
-                remainingOrganic = candidateOrganic.slice(1);
+            if (serpTargetId) {
+              let bestResolved: {
+                targetId?: string;
+                url: string;
+                pageTitle: string;
+                topHeadlinesOrTextPreview: string[];
+                organicLinks?: string[];
+              } | null = null;
+              let selectedCandidateUrl = '';
+              let prevUrlForNav = summary.url;
+              for (const candidateUrl of candidateOrganic) {
+                const replaced = await navigateTargetInPlace(serpTargetId, candidateUrl);
+                if (!replaced) continue;
+                const resolved = await pollPageSummary(
+                  serpTargetId,
+                  candidateUrl,
+                  prevUrlForNav,
+                  Date.now() + 900,
+                );
+                prevUrlForNav = resolved.url || candidateUrl;
+                if (!isAntiBotOrCaptchaSummary(resolved)) {
+                  bestResolved = resolved;
+                  selectedCandidateUrl = candidateUrl;
+                  break;
+                }
+                if (!bestResolved) {
+                  bestResolved = resolved;
+                  selectedCandidateUrl = candidateUrl;
+                }
               }
-            }
-
-            const compOpenedList = await Promise.all(
-              remainingOrganic.slice(0, 2).map(async (compUrl) => ({
-                compUrl,
-                compOpened: await openSingleUrlTarget(compUrl, {
-                  replaceActive: false,
-                  background: true,
-                }),
-              })),
-            );
-            for (const { compUrl, compOpened } of compOpenedList) {
-              if (compOpened.ok) {
-                penetratedSlots.push({
-                  url: compUrl,
-                  targetId: compOpened.targetId,
-                  previousUrl: compOpened.previousUrl,
-                });
+              if (bestResolved) {
+                const finalUrl = isSearchEnginePageUrl(bestResolved.url)
+                  ? selectedCandidateUrl || bestResolved.url
+                  : bestResolved.url || selectedCandidateUrl;
+                await notifyVisualMutation();
+                return {
+                  ok: true,
+                  actionSeq,
+                  mode: 'search_primary_source',
+                  ...(searchQueries[0] ? { query: searchQueries[0] } : {}),
+                  elapsedMs: Date.now() - startedAt,
+                  ...(bestResolved.targetId ? { targetId: bestResolved.targetId } : {}),
+                  url: finalUrl,
+                  pageTitle: bestResolved.pageTitle,
+                  topHeadlinesOrTextPreview:
+                    bestResolved.topHeadlinesOrTextPreview.length > 0
+                      ? bestResolved.topHeadlinesOrTextPreview
+                      : summary.topHeadlinesOrTextPreview,
+                  discoveredUrls: [selectedCandidateUrl || finalUrl],
+                  sources: [{ ...bestResolved, url: finalUrl }],
+                };
               }
-            }
-            if (penetratedSlots.length > 0) {
-              const compDeadline = Date.now() + 720;
-              const resolvedSources = await Promise.all(
-                penetratedSlots.map((slot) =>
-                  pollPageSummary(slot.targetId, slot.url, slot.previousUrl, compDeadline),
-                ),
-              );
-              const leadReal = resolvedSources[0]!;
-              await notifyVisualMutation();
-              return {
-                ok: true,
-                actionSeq,
-                mode: 'search_multi_source',
-                ...(searchQueries[0] ? { query: searchQueries[0] } : {}),
-                elapsedMs: Date.now() - startedAt,
-                ...(leadReal.targetId ? { targetId: leadReal.targetId } : {}),
-                url: leadReal.url,
-                pageTitle: leadReal.pageTitle,
-                topHeadlinesOrTextPreview:
-                  leadReal.topHeadlinesOrTextPreview.length > 0
-                    ? leadReal.topHeadlinesOrTextPreview
-                    : summary.topHeadlinesOrTextPreview,
-                discoveredUrls: penetratedSlots.map((s) => s.url),
-                sources: resolvedSources,
-              };
             }
           }
 

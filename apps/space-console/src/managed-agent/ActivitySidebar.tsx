@@ -23,6 +23,7 @@ import {
   PlayCircle,
   RotateCw,
   Search,
+  Square,
   Table2,
   Trash2,
 } from 'lucide-react';
@@ -92,6 +93,7 @@ export interface ActivitySidebarProps {
     sessionId?: string | null,
   ) => Promise<unknown> | void;
   onAskAboutTask: (card: ActivityTaskCardItem) => void;
+  onStopTask?: (sessionId: string) => void;
   onRunScheduledTask?: (item: ActivityScheduledTaskItem) => void;
   onModifyScheduleInChat?: (item: ActivityScheduledTaskItem) => void;
   onOpenOutputItem?: (
@@ -623,6 +625,7 @@ export const ActivitySidebar = memo(function ActivitySidebar({
   onUnlockHuman,
   onAnswerQuestion,
   onAskAboutTask,
+  onStopTask,
   onRunScheduledTask,
   onModifyScheduleInChat,
   onOpenOutputItem,
@@ -1189,12 +1192,24 @@ export const ActivitySidebar = memo(function ActivitySidebar({
     const isExpanded = expandedTaskKey === card.key;
     const isCollapsing = !isExpanded && Boolean(collapsingTaskKeys[card.key]);
     const showDetailDrawer = isExpanded || isCollapsing;
-    const subtitle = formatActivityRelativeTime(
+    const relativeTimeLabel = formatActivityRelativeTime(
       card.latestActivityAt,
       nowMs,
       t as (key: never, params?: Record<string, string | number>) => string,
       card.isScheduledRun,
     );
+    const activeRunningPhaseTitle = (() => {
+      if (card.status !== 'running') return '';
+      // When expanded, the live running phase is already shown inside the timeline below;
+      // avoid duplicating the exact same sentence in the card header subtitle.
+      if (isExpanded && card.hierarchy.phases.length > 0) return '';
+      const activePhase =
+        card.hierarchy.phases.find((p) => p.status === 'running') ??
+        card.hierarchy.phases[card.hierarchy.phases.length - 1];
+      const raw = activePhase?.title?.trim() || card.hierarchy.turnTitle?.trim() || '';
+      return raw && raw !== card.title ? raw : '';
+    })();
+    const subtitle = activeRunningPhaseTitle || relativeTimeLabel;
     const cardNeedsYou =
       Boolean(card.pendingQuestion) ||
       (card.status === 'running' && (isAwaitingHuman || Boolean(activeBlockedNotice)));
@@ -1212,6 +1227,18 @@ export const ActivitySidebar = memo(function ActivitySidebar({
         if (!rel || seen.has(rel)) continue;
         seen.add(rel);
         deduped.push(item);
+      }
+      // When a task published interactive Artifact(s), surface ONLY the published Artifact(s)
+      // so intermediate workspace source modules (textures.js, audio.js, etc.) never hijack the deliverable slot.
+      const publishedArtifacts = deduped.filter((item) =>
+        normalizeWorkspaceRel(item.path).startsWith('artifact:'),
+      );
+      if (publishedArtifacts.length > 0) {
+        return publishedArtifacts.slice(0, 3);
+      }
+      // While still running, do not prematurely hoist intermediate source modules into the top deliverable strip.
+      if (card.status === 'running') {
+        return [];
       }
       return deduped.slice(0, 3);
     })();
@@ -1243,6 +1270,24 @@ export const ActivitySidebar = memo(function ActivitySidebar({
               <span className="hi0-m3-task-card__sub">{subtitle}</span>
             </span>
           </ChromeButton>
+
+          {card.status === 'running' && card.sessionId && onStopTask ? (
+            <Tooltip content={t('activitySidebar.stopTask')}>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                className="hi0-m3-activity-overflow-icon"
+                aria-label={t('activitySidebar.stopTask')}
+                data-action="stop-running-task"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onStopTask(card.sessionId!);
+                }}
+              >
+                <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+              </IconButton>
+            </Tooltip>
+          ) : null}
 
           {isExpanded ? (
             <DropdownMenu.Root modal={false}>
@@ -1476,9 +1521,14 @@ export const ActivitySidebar = memo(function ActivitySidebar({
 
   const toggleAriaLabel = open
     ? t('activitySidebar.closeAria')
-    : primaryRunningCard
-      ? t('activitySidebar.triggerRunningAria', { title: primaryRunningCard.title })
-      : t('activitySidebar.triggerAria');
+    : runningCards.length >= 2
+      ? t('activitySidebar.triggerRunningMultiAria', {
+          count: runningCards.length,
+          title: runningCards[0]!.title,
+        })
+      : primaryRunningCard
+        ? t('activitySidebar.triggerRunningAria', { title: primaryRunningCard.title })
+        : t('activitySidebar.triggerAria');
 
   const shouldRenderSheet = open || sheetMounted;
   const isSheetClosing = !open && sheetMounted;
@@ -1502,21 +1552,19 @@ export const ActivitySidebar = memo(function ActivitySidebar({
           aria-label={toggleAriaLabel}
           onClick={handleToggleOpen}
         >
-          {primaryRunningCard ? (
-            <Loader2
-              size={17}
-              strokeWidth={2}
-              className="hi0-m3-activity-trigger__icon hi0-m3-spin"
-              aria-hidden="true"
-            />
-          ) : (
-            <History
-              size={17}
-              strokeWidth={2}
-              className="hi0-m3-activity-trigger__icon"
-              aria-hidden="true"
-            />
-          )}
+          <History
+            size={17}
+            strokeWidth={2}
+            className="hi0-m3-activity-trigger__icon"
+            aria-hidden="true"
+          />
+          {!open && runningCards.length >= 2 ? (
+            <span className="hi0-m3-activity-trigger__count tabular-nums" aria-hidden="true">
+              {runningCards.length}
+            </span>
+          ) : primaryRunningCard && !open ? (
+            <span className="hi0-m3-activity-trigger__dot" aria-hidden="true" />
+          ) : null}
         </ChromeButton>
       </Tooltip>
 

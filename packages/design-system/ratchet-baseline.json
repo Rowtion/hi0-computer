@@ -130,8 +130,8 @@
       "pixelRadii": 18
     },
     "apps/space-console/src/managed-agent/live-voice-overlays.css": {
-      "hardcodedColors": 10,
-      "pixelRadii": 15
+      "hardcodedColors": 6,
+      "pixelRadii": 14
     },
     "apps/space-console/src/managed-agent/managed-session-view.css": {
       "pixelRadii": 16

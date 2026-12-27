@@ -16,6 +16,10 @@ import {
   patchArtifactPinnedLocally,
   removeArtifactLocally,
 } from './artifacts-list-store';
+import {
+  patchDesktopCustomization,
+  useDesktopCustomization,
+} from '../managed-agent/useDesktopCustomization';
 import { ArtifactInspectorDrawer } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
 import { ArtifactToolbarExtras } from './ArtifactToolbarExtras';
@@ -48,6 +52,11 @@ export function ArtifactWorkbenchOverlay({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState<number>(1200);
+  const desktopCustom = useDesktopCustomization();
+  const desktopWidget = desktopCustom.widgets.find(
+    (w) => w.kind === 'artifact-card' && w.artifactId === artifactId,
+  );
+  const desktopPinned = Boolean(desktopWidget);
 
   const handleEscapeRequest = useCallback(() => {
     if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
@@ -107,17 +116,53 @@ export function ArtifactWorkbenchOverlay({
   const title = session.detail?.artifact.title || initialTitle || artifactId;
   const previewUrl = session.effectivePreviewUrl;
   const pinned = Boolean(session.detail?.artifact.pinned);
+  const hasDbCapability = Boolean(session.detail?.version?.capabilities?.db);
+  const isCompactLayout =
+    Boolean(session.detectedLayout?.compact) &&
+    !session.hasExplicitViewport &&
+    session.viewport === 'full' &&
+    !session.inspectorOpen;
   const useOverlayInspector = bodyWidth < 1180 || session.viewport !== 'full';
 
-  // Adapt the outer workbench shell width cleanly when switching Tablet (768px) or Mobile (400px) presets
-  const shellMaxWidth =
-    session.viewport === 400
+  // Adapt the outer workbench shell smoothly for compact utility widgets (e.g. Pomodoro timer)
+  // so small cards never drown inside a 1240px black void, while full dashboards/3D games stay wide.
+  const shellMaxWidth = isCompactLayout
+    ? Math.min(540, Math.max(410, (session.detectedLayout?.contentWidth ?? 380) + 56))
+    : session.viewport === 400
       ? 432
       : session.viewport === 768
         ? 800
         : session.viewport === 1280
           ? 1280
           : 1240;
+  const shellMaxHeight = isCompactLayout
+    ? Math.min(720, Math.max(460, (session.detectedLayout?.contentHeight ?? 520) + 92))
+    : undefined;
+
+  const handleToggleDesktopPin = useCallback(() => {
+    if (desktopWidget) {
+      void patchDesktopCustomization({ removeWidgetId: desktopWidget.id });
+      return;
+    }
+    const cw = session.detectedLayout?.compact
+      ? Math.min(440, Math.max(320, session.detectedLayout.contentWidth + 24))
+      : 390;
+    const ch = session.detectedLayout?.compact
+      ? Math.min(600, Math.max(360, session.detectedLayout.contentHeight + 24))
+      : 480;
+    void patchDesktopCustomization({
+      upsertWidget: {
+        id: `art-${artifactId.slice(0, 14)}`,
+        kind: 'artifact-card',
+        artifactId,
+        title,
+        slot: 'top-right',
+        tone: 'auto',
+        width: cw,
+        height: ch,
+      },
+    });
+  }, [artifactId, desktopWidget, session.detectedLayout, title]);
 
   return (
     <m.div
@@ -144,10 +189,12 @@ export function ArtifactWorkbenchOverlay({
     >
       <m.section
         className="hi0-art-workbench-shell"
-        data-hi0-scope="dark-obsidian"
-        data-hi0-theme="dark"
         data-viewport={String(session.viewport)}
-        style={{ maxWidth: `${shellMaxWidth}px` }}
+        data-compact-layout={isCompactLayout ? 'true' : undefined}
+        style={{
+          maxWidth: `${shellMaxWidth}px`,
+          ...(shellMaxHeight ? { maxHeight: `${shellMaxHeight}px` } : {}),
+        }}
         initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.988 }}
@@ -183,6 +230,10 @@ export function ArtifactWorkbenchOverlay({
               lanShared={Boolean(session.lanState?.shared)}
               onOpenLanShare={() => session.setLanDialogOpen(true)}
               previewUrl={previewUrl}
+              hasDbCapability={hasDbCapability}
+              compact={isCompactLayout}
+              desktopPinned={desktopPinned}
+              onToggleDesktopPin={handleToggleDesktopPin}
               pinned={pinned}
               onTogglePin={() => {
                 const nextPinned = !pinned;

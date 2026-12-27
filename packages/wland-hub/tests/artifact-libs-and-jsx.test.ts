@@ -64,6 +64,7 @@ test('offline artifact libraries resolve cleanly, guard traversal, and ship zero
   const importMap = JSON.parse(importMapRaw) as { imports: Record<string, string> };
   assert.equal(importMap.imports.react, '/__hi0_libs/esm-react.mjs');
   assert.equal(importMap.imports.three, '/__hi0_libs/esm-three.mjs');
+  assert.equal(importMap.imports['three/addons'], '/__hi0_libs/esm-three-addons.mjs');
   assert.equal(importMap.imports['lucide-react'], '/__hi0_libs/esm-lucide-react.mjs');
 
   const esmThree = readArtifactLib('esm-three.mjs');
@@ -71,6 +72,15 @@ test('offline artifact libraries resolve cleanly, guard traversal, and ship zero
   const threeShim = esmThree.data.toString('utf8');
   assert.match(threeShim, /export const Scene = __mod\.Scene;/);
   assert.match(threeShim, /export const WebGLRenderer = __mod\.WebGLRenderer;/);
+
+  const threeAddons = readArtifactLib('three-addons.js');
+  assert.ok(threeAddons && threeAddons.data.length > 20_000);
+  const esmThreeAddons = readArtifactLib('esm-three-addons.mjs');
+  assert.ok(esmThreeAddons);
+  const threeAddonsShim = esmThreeAddons.data.toString('utf8');
+  assert.match(threeAddonsShim, /export const RoomEnvironment = __mod\.RoomEnvironment;/);
+  assert.match(threeAddonsShim, /export const EffectComposer = __mod\.EffectComposer;/);
+  assert.match(threeAddonsShim, /export const RoundedBoxGeometry = __mod\.RoundedBoxGeometry;/);
 });
 
 test('server-side Sucrase TSX/JSX transpiler runs inside node:vm and rewrites bare imports', () => {

@@ -75,6 +75,7 @@ const VALID_WIDGET_KINDS = new Set<DesktopWidgetKind>([
   'clock-card',
   'custom-html',
   'intelligent-ui',
+  'artifact-card',
 ]);
 
 const VALID_WIDGET_SLOTS = new Set<DesktopWidgetSlot>([
@@ -230,13 +231,15 @@ export function normalizeDesktopWidget(
       ? raw.badge.trim().slice(0, 32) || undefined
       : existing?.badge;
 
+  const maxWidth = rawKind === 'artifact-card' ? 520 : 420;
+  const maxHeight = rawKind === 'artifact-card' ? 640 : 460;
   const width =
     typeof raw.width === 'number' && Number.isFinite(raw.width)
-      ? Math.round(Math.max(160, Math.min(420, raw.width)))
+      ? Math.round(Math.max(160, Math.min(maxWidth, raw.width)))
       : existing?.width;
   const height =
     typeof raw.height === 'number' && Number.isFinite(raw.height)
-      ? Math.round(Math.max(64, Math.min(460, raw.height)))
+      ? Math.round(Math.max(64, Math.min(maxHeight, raw.height)))
       : existing?.height;
   const offsetX =
     typeof raw.offsetX === 'number' && Number.isFinite(raw.offsetX)
@@ -303,6 +306,16 @@ export function normalizeDesktopWidget(
     return null;
   }
 
+  const rawArtifactId =
+    typeof raw.artifactId === 'string'
+      ? raw.artifactId.trim()
+      : existing?.artifactId;
+  const artifactId =
+    rawArtifactId && /^[a-z0-9_-]{4,64}$/i.test(rawArtifactId) ? rawArtifactId : undefined;
+  if (rawKind === 'artifact-card' && !artifactId) {
+    return null;
+  }
+
   return {
     id,
     kind: rawKind,
@@ -319,6 +332,7 @@ export function normalizeDesktopWidget(
     ...(items ? { items } : {}),
     ...(html ? { html } : {}),
     ...(ui ? { ui } : {}),
+    ...(artifactId ? { artifactId } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -645,6 +659,7 @@ export function createDesktopCustomizationTools(
           type: 'string',
           enum: [
             'intelligent-ui',
+            'artifact-card',
             'system-stats',
             'quick-apps',
             'feed-card',
@@ -652,7 +667,7 @@ export function createDesktopCustomizationTools(
             'custom-html',
           ],
           description:
-            'Widget kind: "intelligent-ui" (native interactive Hi0 component tree with metrics, SVG charts, sliders, toggles, checklists, and host action buttons — preferred!), "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher), "feed-card" (digest list), "clock-card" (date/time status card), or "custom-html" (scriptless static HTML+CSS card).',
+            'Widget kind: "artifact-card" (live sandboxed interactive Artifact pinned directly on the desktop via `artifactId`), "intelligent-ui" (native interactive Hi0 component tree), "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher), "feed-card" (digest list), "clock-card" (date/time status card), or "custom-html" (scriptless static HTML+CSS card).',
         },
         slot: {
           type: 'string',
@@ -712,6 +727,11 @@ export function createDesktopCustomizationTools(
           type: 'object',
           description:
             'For "intelligent-ui": declarative Hi0UiDocument { id?, title?, subtitle?, badge?, initialState?, root: Hi0UiNode } using layout (card/stack/row/grid/tabs/divider), data (metric/sparkline/bar-chart/progress/key-value/table/badge/text/code), and stateful controls (slider/toggle/segmented/select/checklist/action-button).',
+        },
+        artifactId: {
+          type: 'string',
+          description:
+            'For "artifact-card": published Hi0 Artifact ID to pin directly onto the desktop wallpaper layer as a live interactive card.',
         },
         width: {
           type: 'number',

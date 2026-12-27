@@ -47,6 +47,7 @@ import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLi
 import { DesktopWidgetLayer } from './managed-agent/DesktopWidgetLayer';
 import {
   applyServerScheduledTasksSnapshot,
+  extractLatestThoughtHeading,
   resetActivitySidebarStoreForTest,
   selectActivityTaskCards,
   setActivitySidebarOpen,
@@ -91,6 +92,7 @@ import {
   isManagedProviderConfigured,
   useManagedAgentActions,
   useManagedAgentShell,
+  useManagedRunningSessionsLiveProgress,
 } from './managed-agent/useManagedAgent';
 import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
@@ -161,24 +163,7 @@ import {
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
-let settingsModalLoadPromise: Promise<{
-  default: typeof import('./settings/SettingsModal').SettingsModal;
-}> | null = null;
-const loadSettingsModalModule = () => {
-  if (!settingsModalLoadPromise) {
-    settingsModalLoadPromise = Promise.all([
-      import('./settings/SettingsModal'),
-      loadI18nNamespace('settings'),
-    ])
-      .then(([m]) => ({ default: m.SettingsModal }))
-      .catch((err) => {
-        settingsModalLoadPromise = null;
-        throw err;
-      });
-  }
-  return settingsModalLoadPromise;
-};
-const SettingsModal = lazyWithReload(loadSettingsModalModule);
+import { SettingsModal } from './settings/SettingsModal';
 let activitySidebarLoadPromise: Promise<{
   default: typeof import('./managed-agent/ActivitySidebar').ActivitySidebar;
 }> | null = null;
@@ -1118,11 +1103,11 @@ export function App() {
   }, [managedAgent.loaded, managedAgent.schedules]);
 
   useEffect(() => {
+    void loadI18nNamespace('settings');
     const timer = window.setTimeout(() => {
       void loadActivitySidebarModule();
       void loadAgentActivityDrawerModule();
       void loadDesktopWindowsCardModule();
-      void loadSettingsModalModule();
     }, 80);
     return () => window.clearTimeout(timer);
   }, []);
@@ -1561,12 +1546,51 @@ export function App() {
                   ? deliv.artifactId.trim()
                   : '';
               if (deliv.source === 'artifact' && publishedArtifactId) {
-                // Plan B: Artifacts belong to the dedicated Human Workbench (never clutter the Agent's Niri strip)
+                // Plan B + Multi-Task Spatial Order:
+                // - Refresh in place if the user already has this exact Artifact open.
+                // - Auto-open cleanly ONLY when the desktop foreground is idle.
+                // - If the user is actively reading a browser, another Artifact, or Settings,
+                //   NEVER hijack their screen—surface a quiet one-click arrival toast instead.
                 notifyArtifactsChanged();
-                openArtifactWorkbench(publishedArtifactId, {
-                  title: typeof deliv.title === 'string' ? deliv.title.trim() : undefined,
-                  previewUrl: typeof deliv.previewUrl === 'string' ? deliv.previewUrl : null,
-                });
+                const publishedTitle =
+                  typeof deliv.title === 'string' && deliv.title.trim()
+                    ? deliv.title.trim()
+                    : publishedArtifactId;
+                const publishedPreviewUrl =
+                  typeof deliv.previewUrl === 'string' ? deliv.previewUrl : null;
+                const fg = foregroundFocusRef.current;
+                const sameArtifactOpen = fg.activeArtifactId === publishedArtifactId;
+                const foregroundBusyElsewhere =
+                  !sameArtifactOpen &&
+                  (fg.browserVisible ||
+                    Boolean(fg.activeArtifactId) ||
+                    fg.quickLookOpen ||
+                    fg.settingsOpen ||
+                    fg.launcherOpen ||
+                    fg.waylandVisible);
+                if (foregroundBusyElsewhere) {
+                  pushDesktopToast(
+                    {
+                      id: `artifact-ready-${publishedArtifactId}`,
+                      title: t('activitySidebar.backgroundArtifactReady'),
+                      body: publishedTitle,
+                      tone: 'success',
+                      actionLabel: t('activitySidebar.backgroundArtifactOpen'),
+                      onAction: () => {
+                        openArtifactWorkbench(publishedArtifactId, {
+                          title: publishedTitle,
+                          previewUrl: publishedPreviewUrl,
+                        });
+                      },
+                    },
+                    12_000,
+                  );
+                } else {
+                  openArtifactWorkbench(publishedArtifactId, {
+                    title: publishedTitle,
+                    previewUrl: publishedPreviewUrl,
+                  });
+                }
               } else if (outputId) {
                 const rawSources = Array.isArray(deliv.sources)
                   ? deliv.sources
@@ -2113,6 +2137,22 @@ export function App() {
   controlLockedRef.current = controlLocked;
   const quickLookPathRef = useRef(quickLookPath);
   quickLookPathRef.current = quickLookPath;
+  const foregroundFocusRef = useRef({
+    browserVisible: false,
+    activeArtifactId: null as string | null,
+    quickLookOpen: false,
+    settingsOpen: false,
+    launcherOpen: false,
+    waylandVisible: false,
+  });
+  foregroundFocusRef.current = {
+    browserVisible: browserCanvasSummary.stageVisible || browserCanvasSummary.overviewActive,
+    activeArtifactId: activeArtifactWorkbench?.artifactId ?? null,
+    quickLookOpen: Boolean(quickLookPath),
+    settingsOpen,
+    launcherOpen,
+    waylandVisible: windows.some((w) => !w.minimized),
+  };
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
 
@@ -3771,12 +3811,34 @@ export function App() {
     return null;
   }, [stageSessionMessages]);
 
+  const runningManagedSessionIds = useMemo(() => {
+    const ids: string[] = [];
+    if (managedAgent.stageSession?.status === 'running') {
+      ids.push(managedAgent.stageSession.id);
+    }
+    for (const s of managedAgent.sessions) {
+      if (s.status === 'running' && !ids.includes(s.id)) {
+        ids.push(s.id);
+      }
+    }
+    return ids;
+  }, [managedAgent.sessions, managedAgent.stageSession?.id, managedAgent.stageSession?.status]);
+
+  const activeRunningManagedSessionId = runningManagedSessionIds[0] ?? null;
+  const streamingBySessionForSidebar = useManagedRunningSessionsLiveProgress(
+    runningManagedSessionIds,
+  );
+  const activeRunningLiveProgress = activeRunningManagedSessionId
+    ? streamingBySessionForSidebar?.[activeRunningManagedSessionId] ?? null
+    : null;
+
   const activityTaskCards = useMemo(
     () =>
       selectActivityTaskCards({
         sessions: managedAgent.sessions,
         sessionDetails: managedAgent.sessionDetails,
         heartbeatsBySession: managedAgent.heartbeatsBySession,
+        streamingBySession: streamingBySessionForSidebar,
         liveHierarchies,
         activityEntries,
         outputs: recentOutputs,
@@ -3795,9 +3857,52 @@ export function App() {
       managedAgent.sessions,
       recentOutputs,
       scheduledTasks,
+      streamingBySessionForSidebar,
       t,
     ],
   );
+
+  // Foreground/Background Spatial Order: ONLY float the ambient desktop pointer on an open desktop;
+  // never let a background code/build task invade a foreground browser, Artifact Workbench, or window.
+  const hasForegroundSurfaceOpen =
+    Boolean(activeArtifactWorkbench) ||
+    browserCanvasSummary.stageVisible ||
+    browserCanvasSummary.overviewActive ||
+    Boolean(quickLookPath) ||
+    settingsOpen ||
+    launcherOpen ||
+    windows.some((w) => !w.minimized);
+
+  const ambientStagePointerHighlight = useMemo<LiveActivityHighlight | null>(() => {
+    if (!activeRunningManagedSessionId || hasForegroundSurfaceOpen) return null;
+    const runningCard = activityTaskCards.find(
+      (card) => card.sessionId === activeRunningManagedSessionId && card.status === 'running',
+    );
+    const activePhaseTitle =
+      runningCard?.hierarchy.phases.find((p) => p.status === 'running')?.title?.trim() ||
+      extractLatestThoughtHeading(activeRunningLiveProgress?.thought, locale) ||
+      t('managed.stage.thinking');
+    return {
+      actionId: `ambient-managed-${activeRunningManagedSessionId}`,
+      windowKey: 'stage',
+      kind: 'move',
+      space: 'viewport_logical',
+      x: 520,
+      y: 430,
+      width: 1,
+      height: 1,
+      userId: 'hi0-agent',
+      userDisplayName: 'Hi0',
+      summary: activePhaseTitle,
+    };
+  }, [
+    activeRunningLiveProgress?.thought,
+    activeRunningManagedSessionId,
+    activityTaskCards,
+    hasForegroundSurfaceOpen,
+    locale,
+    t,
+  ]);
 
   const handleAskAboutTask = useCallback(
     (card: ActivityTaskCardItem) => {
@@ -4397,6 +4502,7 @@ export function App() {
                     )
                   }
                   onAskAboutTask={handleAskAboutTask}
+                  onStopTask={(sessionId) => void managedActions.cancel(sessionId)}
                   onRunScheduledTask={handleRunScheduledTask}
                   onModifyScheduleInChat={handleModifyScheduleInChat}
                   onOpenOutputItem={(relPath, siblings, originRect) => {
@@ -4474,6 +4580,9 @@ export function App() {
                   void handleOpenExternalUrl(url);
                 }
               }}
+              onOpenArtifact={(artifactId, title, previewUrl) => {
+                openArtifactWorkbench(artifactId, { title, previewUrl });
+              }}
             />
           </>
         ) : null}
@@ -4500,7 +4609,7 @@ export function App() {
         onOpenExternalUrl={handleStageOpenExternalUrl}
         apps={apps}
         agentIdentity={activeAgentIdentity}
-        actionHighlight={actionHighlight}
+        actionHighlight={actionHighlight ?? ambientStagePointerHighlight}
         nativeFocused={focusedNativeApp !== null}
         allocateWindowZ={allocateWindowZ}
         getTopWindowZ={getTopWindowZ}
@@ -5380,95 +5489,93 @@ export function App() {
           resetKey={settingsRequestedRoute?.seq ?? 0}
           onClose={() => setSettingsOpen(false)}
         >
-          <Suspense fallback={<ModalSuspenseFallback />}>
-            <SettingsModal
-              open={settingsOpen}
-              onOpenChange={setSettingsOpen}
-              requestedRoute={settingsRequestedRoute}
-              theme={theme}
-              themePreference={themePreference}
-              onThemeChange={handleUserThemePreferenceChange}
-              onThemePreferenceChange={handleUserThemePreferenceChange}
-              customWallpaperUrl={customWallpaperUrl}
-              uploadingWallpaper={uploadingWallpaper}
-              onUploadWallpaper={(file) => void handleWallpaperFile(file)}
-              onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
-              restarting={restarting}
-              onRestartVm={() => void handleRestartVm()}
-              pausing={pausing}
-              resuming={resuming}
-              vmLifecycleState={hubStatus.vmLifecycleState}
-              onPauseVm={() => void handlePauseVm()}
-              onResumeVm={() => void handleResumeVm()}
-              onSnapshotRestored={() => {
-                setWindows([]);
-                void refreshStatus();
-              }}
-              resetting={resetting}
-              onResetVm={() => void handleResetVm()}
-              workspaceDir={workspaceDir}
-              egressMode={hubStatus.egressMode}
-              onAgentChanged={() => {
-                void refreshMcpClients();
-                void managedActions.refreshStatus();
-              }}
-              onOpenMcpConnect={() => {
-                setSettingsOpen(false);
-                openDynamicIslandConnect();
-              }}
-              onOpenOnboarding={openOnboardingSetup}
-              onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
-              onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
-              onChangeSpaceDir={() => void handleChangeSpaceDir()}
-              initialUpdateInfo={updateInfo}
-              onUpdateInfoChange={setUpdateInfo}
-              onUninstalled={({ removedRuntime, removedAppData }) => {
-                setSettingsOpen(false);
-                autoConnectPromptedRef.current = false;
-                void refreshMcpClients();
-                if (removedRuntime || removedAppData) {
-                  if (removedAppData) {
-                    resetActivitySidebarStoreForTest();
-                  }
-                  try {
-                    localStorage.removeItem('hi0.onboarding.v1.done');
-                    sessionStorage.removeItem('hi0.stage.sessionId');
-                    sessionStorage.removeItem('hi0.browser.minimized');
-                  } catch {
-                    // Ignore storage errors
-                  }
-                  setHubWorkspaceDir('');
-                  setWindows([]);
-                  setOnboardingDefaultDir('');
-                  setOnboardingStepReq((prev) => ({
-                    step: 'login',
-                    seq: prev.seq + 1,
-                    reconfigure: false,
-                  }));
-                  setOsOnboardingOpen(true);
-                  void hubFetch('/api/space')
-                    .then((r) => (r.ok ? r.json() : null))
-                    .then(
-                      (
-                        data: {
-                          ok?: boolean;
-                          defaultSpaceDir?: string;
-                          spaceDir?: string;
-                          space?: { defaultSpaceDir?: string };
-                        } | null,
-                      ) => {
-                        const nextDir =
-                          data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
-                        if (data?.ok && nextDir) {
-                          setOnboardingDefaultDir(nextDir);
-                        }
-                      },
-                    )
-                    .catch(() => null);
+          <SettingsModal
+            open={settingsOpen}
+            onOpenChange={setSettingsOpen}
+            requestedRoute={settingsRequestedRoute}
+            theme={theme}
+            themePreference={themePreference}
+            onThemeChange={handleUserThemePreferenceChange}
+            onThemePreferenceChange={handleUserThemePreferenceChange}
+            customWallpaperUrl={customWallpaperUrl}
+            uploadingWallpaper={uploadingWallpaper}
+            onUploadWallpaper={(file) => void handleWallpaperFile(file)}
+            onRemoveCustomWallpaper={() => void handleRemoveCustomWallpaper()}
+            restarting={restarting}
+            onRestartVm={() => void handleRestartVm()}
+            pausing={pausing}
+            resuming={resuming}
+            vmLifecycleState={hubStatus.vmLifecycleState}
+            onPauseVm={() => void handlePauseVm()}
+            onResumeVm={() => void handleResumeVm()}
+            onSnapshotRestored={() => {
+              setWindows([]);
+              void refreshStatus();
+            }}
+            resetting={resetting}
+            onResetVm={() => void handleResetVm()}
+            workspaceDir={workspaceDir}
+            egressMode={hubStatus.egressMode}
+            onAgentChanged={() => {
+              void refreshMcpClients();
+              void managedActions.refreshStatus();
+            }}
+            onOpenMcpConnect={() => {
+              setSettingsOpen(false);
+              openDynamicIslandConnect();
+            }}
+            onOpenOnboarding={openOnboardingSetup}
+            onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
+            onOpenSpaceFinder={() => void handleOpenSpaceFinder()}
+            onChangeSpaceDir={() => void handleChangeSpaceDir()}
+            initialUpdateInfo={updateInfo}
+            onUpdateInfoChange={setUpdateInfo}
+            onUninstalled={({ removedRuntime, removedAppData }) => {
+              setSettingsOpen(false);
+              autoConnectPromptedRef.current = false;
+              void refreshMcpClients();
+              if (removedRuntime || removedAppData) {
+                if (removedAppData) {
+                  resetActivitySidebarStoreForTest();
                 }
-              }}
-            />
-          </Suspense>
+                try {
+                  localStorage.removeItem('hi0.onboarding.v1.done');
+                  sessionStorage.removeItem('hi0.stage.sessionId');
+                  sessionStorage.removeItem('hi0.browser.minimized');
+                } catch {
+                  // Ignore storage errors
+                }
+                setHubWorkspaceDir('');
+                setWindows([]);
+                setOnboardingDefaultDir('');
+                setOnboardingStepReq((prev) => ({
+                  step: 'login',
+                  seq: prev.seq + 1,
+                  reconfigure: false,
+                }));
+                setOsOnboardingOpen(true);
+                void hubFetch('/api/space')
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then(
+                    (
+                      data: {
+                        ok?: boolean;
+                        defaultSpaceDir?: string;
+                        spaceDir?: string;
+                        space?: { defaultSpaceDir?: string };
+                      } | null,
+                    ) => {
+                      const nextDir =
+                        data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
+                      if (data?.ok && nextDir) {
+                        setOnboardingDefaultDir(nextDir);
+                      }
+                    },
+                  )
+                  .catch(() => null);
+              }
+            }}
+          />
         </SurfaceErrorBoundary>
       ) : null}
 

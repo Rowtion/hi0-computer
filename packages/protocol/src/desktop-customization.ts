@@ -176,7 +176,8 @@ export type DesktopWidgetKind =
   | 'feed-card'
   | 'clock-card'
   | 'custom-html'
-  | 'intelligent-ui';
+  | 'intelligent-ui'
+  | 'artifact-card';
 
 export type DesktopWidgetSlot =
   | 'top-left'
@@ -211,6 +212,7 @@ export interface DesktopWidgetItem<TUi = unknown> {
   items?: DesktopWidgetFeedEntry[];
   html?: string;
   ui?: TUi;
+  artifactId?: string;
   updatedAt: number;
 }
 

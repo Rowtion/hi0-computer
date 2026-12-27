@@ -2412,7 +2412,11 @@ export class HostBrowserManager {
         }
         const cap = (await this.sendRaw(
           'Page.captureScreenshot',
-          { format: 'png' },
+          {
+            format: 'png',
+            fromSurface: true,
+            clip: { x: 0, y: 0, width, height, scale: 1 },
+          },
           sessionId,
           2_500,
         ).catch(() => null)) as { data?: string } | null;
@@ -2900,6 +2904,13 @@ export class HostBrowserManager {
             }
             tab.url = frame.url;
             this.markTabHistoryDirty(tab);
+            // Cross-origin redirects (e.g. news -> SSO/CAPTCHA challenge) can swap Chromium renderer
+            // compositors and drop emulated device metrics; invalidate and re-sync immediately.
+            this.tabViewportSig.delete(tid);
+            if (tid === this.activeTabId) {
+              this.screencastSelfHealState = { key: '', count: 0 };
+              void this.syncTabViewportIfStale(tid, sessionId, 1_500);
+            }
             this.diagnostics.onTopFrameNavigated(tid);
             this.emitNavigationInvalidation({
               targetId: tid,
@@ -2934,6 +2945,10 @@ export class HostBrowserManager {
         if (!sessionId) return;
         const tid = this.sessionToTarget.get(sessionId);
         if (tid && this.tabs.has(tid)) {
+          this.tabViewportSig.delete(tid);
+          if (tid === this.activeTabId) {
+            void this.syncTabViewportIfStale(tid, sessionId, 1_500);
+          }
           this.emitNavigationInvalidation({
             targetId: tid,
             reason: 'execution-contexts-cleared',
@@ -4274,7 +4289,17 @@ export class HostBrowserManager {
       this.touchActivity();
       const resolved = await this.resolveActiveOrTargetSession(targetId);
       await this.syncTabViewportIfStale(resolved.targetId, resolved.sessionId);
-      const params: Record<string, unknown> = { format };
+      const params: Record<string, unknown> = {
+        format,
+        fromSurface: true,
+        clip: {
+          x: 0,
+          y: 0,
+          width: this.viewport.width,
+          height: this.viewport.height,
+          scale: 1,
+        },
+      };
       if (format === 'jpeg') {
         params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
       }

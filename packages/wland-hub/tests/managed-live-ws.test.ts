@@ -1307,32 +1307,32 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       query: 'Wayland color management HDR',
     });
     assert.equal(discovered.ok, true);
-    assert.equal(discovered.mode, 'search_multi_source');
+    assert.equal(discovered.mode, 'search_primary_source');
     assert.equal(discovered.query, 'Wayland color management HDR');
     assert.equal(
       searchActiveTabId,
       'stab-1',
-      'Lead tab stays active while SERP is replaced in-place with top organic destination and 2nd source opens in background',
+      'Lead tab stays active while SERP is replaced in-place with ONE clean authoritative destination',
     );
     assert.deepEqual(discovered.discoveredUrls, [
       'https://wayland.freedesktop.org/color-management',
-      'https://lwn.net/Articles/wayland-hdr/',
     ]);
     assert.equal(
       searchTabs.length,
-      2,
-      'SERP tab is replaced in-place with real organic destination so zero DuckDuckGo SERP cards stay stuck on canvas',
+      1,
+      'Single-query search replaces SERP in-place with one clean page instead of flooding extra background tabs',
     );
     assert.ok(
       searchTabs.every((t) => !t.url.startsWith('https://duckduckgo.com/')),
       'No DuckDuckGo SERP tabs should remain after single-query penetration',
     );
-    assert.ok(
-      searchOpenCalls.every((c) => c.background === true),
-      'Auto-discovered complementary organic tabs must open with background: true to prevent screen-flashing',
+    assert.equal(
+      searchOpenCalls.length,
+      0,
+      'Single-query search must not spawn redundant background tabs',
     );
     const discoveredSources = discovered.sources as Array<Record<string, unknown>>;
-    assert.equal(discoveredSources.length, 2);
+    assert.equal(discoveredSources.length, 1);
     assert.equal(discoveredSources[0]?.url, 'https://wayland.freedesktop.org/color-management');
 
     // Multi-query batch (`queries`) penetrates BOTH SERP tabs in-place into real destination pages (zero stuck DuckDuckGo tabs!)
@@ -1537,11 +1537,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
     assert.equal(hydratedRes.ok, true);
     assert.ok(serpEvalCount >= 3, 'Must continue polling SERP past initial title-only SPA shell');
-    assert.equal(hydratedRes.mode, 'search_multi_source');
-    assert.deepEqual(hydratedRes.discoveredUrls, [
-      'https://github.com/niri-wm/niri',
-      'https://itsfoss.com/niri-window-manager/',
-    ]);
+    assert.equal(hydratedRes.mode, 'search_primary_source');
+    assert.deepEqual(hydratedRes.discoveredUrls, ['https://github.com/niri-wm/niri']);
   });
 
   it('streams progressive general-purpose live.output deltas + live.sources over /api/managed/live and persists deliverables safely via saveToOutputs and POST /api/outputs', async () => {

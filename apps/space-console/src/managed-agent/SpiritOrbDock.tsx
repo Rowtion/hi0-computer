@@ -43,6 +43,7 @@ import {
 } from '../onboarding/voice-bootstrap-state';
 import { ensureScenicWallpaperLoaded, getWallpaperState, nextRandomWallpaper } from '../wallpapers';
 import {
+  resolveSubtitleDisplayPalette,
   useLiveSubtitleStyle,
   useOrbDefaultInteraction,
   type LiveSubtitleStyle,
@@ -224,13 +225,6 @@ export function shouldObserveRemoteTurnInWindow(opts: {
 
 const RAIL_STORAGE_KEY = 'hi0.spiritOrb.rail';
 const LEGACY_ANCHOR_STORAGE_KEY = 'hi0.spiritOrb.anchor';
-
-const MORPH_SPRING = {
-  type: 'spring' as const,
-  stiffness: 260,
-  damping: 28,
-  mass: 0.85,
-};
 
 function clampNum(val: number, min: number, max: number): number {
   if (max < min) return (min + max) / 2;
@@ -3058,18 +3052,43 @@ export function SpiritOrbDock({
         ).anchor
       : null;
 
+  // Anchor-invariant dock coordinates: identical across `orb` and `capsule` stages so
+  // clicking the keyboard trigger never shifts `.hi0-spirit-dock` horizontally or swaps `top` <-> `bottom`.
+  const dockAnchorStyle: React.CSSProperties = (() => {
+    const horizontal: React.CSSProperties =
+      safePoint.horizontalAlign === 'left'
+        ? { left: `${Math.round(Math.max(ORB_EDGE_MARGIN_PX, safePoint.x - ORB_RADIUS_PX))}px` }
+        : safePoint.horizontalAlign === 'right'
+          ? {
+              right: `${Math.round(Math.max(ORB_EDGE_MARGIN_PX, viewport.width - safePoint.x - ORB_RADIUS_PX))}px`,
+            }
+          : {
+              left: `${Math.round(
+                clampNum(
+                  safePoint.x,
+                  capsuleWidth / 2 + 16,
+                  Math.max(capsuleWidth / 2 + 16, viewport.width - capsuleWidth / 2 - 16),
+                ),
+              )}px`,
+            };
+    const vertical: React.CSSProperties =
+      safePoint.verticalZone === 'bottom'
+        ? {
+            bottom: `${Math.round(Math.max(ORB_EDGE_MARGIN_PX, viewport.height - safePoint.y - ORB_RADIUS_PX))}px`,
+          }
+        : {
+            top: `${Math.round(Math.max(ORB_TOP_CLEARANCE_PX, safePoint.y - ORB_RADIUS_PX))}px`,
+          };
+    return { ...horizontal, ...vertical };
+  })();
+
   const dockPositionStyle: React.CSSProperties | undefined =
     isOnboardingHero && onboardingHeroSlot
       ? {
           left: `${Math.round(onboardingHeroSlot.centerX - ORB_RADIUS_PX)}px`,
           top: `${Math.round(onboardingHeroSlot.centerY - ORB_RADIUS_PX)}px`,
         }
-      : stage === 'orb'
-        ? {
-            left: `${Math.round(safePoint.x - ORB_RADIUS_PX)}px`,
-            top: `${Math.round(safePoint.y - ORB_RADIUS_PX)}px`,
-          }
-        : capsuleStyle;
+      : dockAnchorStyle;
 
   const activeHumanToolName =
     runningTool?.toolName || heartbeat?.activeToolName || liveEffectiveToolName;
@@ -3120,25 +3139,15 @@ export function SpiritOrbDock({
       data-hi0-scope="dark-obsidian"
       data-hi0-theme="dark"
       onSubmit={handleSubmit}
-      initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0, transition: { duration: 0.1 } }}
-      transition={{ duration: 0.14 }}
+      initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 4 }}
+      animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
+      exit={
+        reducedMotion
+          ? { opacity: 0, transition: { duration: 0.08 } }
+          : { opacity: 0, scale: 0.96, y: 4, transition: { duration: 0.09, ease: [0.4, 0, 1, 1] } }
+      }
+      transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
     >
-      {configured && isRunning ? (
-        <div className="hi0-spirit-capsule__status-row">
-          <span className="hi0-spirit-capsule__status-left">
-            <span className="hi0-spirit-capsule__work-grid" aria-hidden="true">
-              <span />
-              <span />
-              <span />
-              <span />
-            </span>
-            <span className="hi0-spirit-capsule__status-text">{humanActivityLabel}</span>
-          </span>
-        </div>
-      ) : null}
-
       <div className="hi0-spirit-capsule__well">
         {configured ? (
           <Textarea
@@ -3277,13 +3286,24 @@ export function SpiritOrbDock({
                 : 54
         }px`,
       };
+  const textReceiptPalette = resolveSubtitleDisplayPalette(effectiveSubtitleStyle, docTheme, {
+    wallpaperTone,
+    backdropOccluded: effectiveBackdropOccluded,
+  });
+  const textReceiptFontSizePx = effectiveBackdropOccluded
+    ? Math.min(effectiveSubtitleStyle.fontSizePx, 20)
+    : effectiveSubtitleStyle.fontSizePx;
 
   const textReceiptNode = activeTextReceipt ? (
     <div
       className="hi0-spirit-text-receipt"
       data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
       data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
-      data-tone={wallpaperTone ?? docTheme}
+      data-tone={
+        textReceiptPalette.scrimTone !== 'none'
+          ? textReceiptPalette.scrimTone
+          : (wallpaperTone ?? docTheme)
+      }
       data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
       data-error={activeTextReceipt.error ? 'true' : undefined}
       role={activeTextReceipt.error ? 'alert' : 'region'}
@@ -3295,7 +3315,20 @@ export function SpiritOrbDock({
       onBlur={() => setReplyHovered(false)}
     >
       <div className="hi0-spirit-text-receipt__pill">
-        <p className="hi0-spirit-text-receipt__text">{activeTextReceipt.text}</p>
+        <p
+          className="hi0-spirit-text-receipt__text"
+          style={{
+            fontSize: `${textReceiptFontSizePx}px`,
+            ...(activeTextReceipt.error
+              ? {}
+              : {
+                  color: textReceiptPalette.primaryColor,
+                  textShadow: textReceiptPalette.textShadow,
+                }),
+          }}
+        >
+          {activeTextReceipt.text}
+        </p>
         {activeTextReceipt.truncated && !activeTextReceipt.streaming && session?.id ? (
           <ChromeButton
             type="button"
@@ -3795,7 +3828,6 @@ export function SpiritOrbDock({
           data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         >
         <m.section
-          layout={!reducedMotion && !dragOffset && stage !== 'orb' && !isBootstrapActive}
           className={`hi0-spirit-shell hi0-spirit-shell--${stage}`}
           data-stage={stage}
           data-tone={isAbyssOrRevealing ? 'dark' : isLightOrb ? 'light' : 'dark'}
@@ -3806,11 +3838,6 @@ export function SpiritOrbDock({
               ? { transform: `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0)` }
               : undefined
           }
-          initial={false}
-          animate={{
-            borderRadius: stage === 'orb' ? 999 : 24,
-          }}
-          transition={reducedMotion ? { duration: 0.14 } : MORPH_SPRING}
         >
           <AnimatePresence mode="wait" initial={false}>
             {stage === 'orb' ? (
@@ -3826,10 +3853,14 @@ export function SpiritOrbDock({
                     ? ({ '--hi0-voice-level': initialClusterVoiceLevel.toFixed(3) } as React.CSSProperties)
                     : undefined
                 }
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.92 }}
                 animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.88 }}
-                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                exit={
+                  reducedMotion
+                    ? { opacity: 0, transition: { duration: 0.08 } }
+                    : { opacity: 0, scale: 0.92, transition: { duration: 0.09, ease: [0.4, 0, 1, 1] } }
+                }
+                transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
                 onPointerEnter={scheduleHoverOpen}
                 onPointerLeave={scheduleHoverClose}
               >

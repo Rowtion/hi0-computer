@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { t } from '../i18n';
 import {
   appendViewerTokenToUrl,
@@ -3871,6 +3871,77 @@ export function useManagedSessionStreaming(
   );
   return useSyncExternalStore(
     sessionId ? subscribeManagedAgentStreaming : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+/**
+ * Low-churn multi-session live progress subscription for `App.tsx` / `ActivitySidebar` / `AgentPointerOverlay`:
+ * tracks ALL concurrently running sessions and only changes reference when a new tool starts/ends
+ * or a new bold `**Heading**` appears in `streaming.thought` (skipping per-token `text.delta` churn).
+ */
+export function useManagedRunningSessionsLiveProgress(
+  sessionIds: readonly string[],
+): Readonly<Record<string, ManagedStreamingTurnState>> | undefined {
+  const key = sessionIds.join(',');
+  const stableIds = useMemo(
+    () => (key ? key.split(',').filter(Boolean) : []),
+    [key],
+  );
+  const cacheRef = useRef<{
+    sig: string;
+    value: Readonly<Record<string, ManagedStreamingTurnState>> | undefined;
+  }>({
+    sig: '',
+    value: undefined,
+  });
+
+  const getSnapshot = useCallback((): Readonly<Record<string, ManagedStreamingTurnState>> | undefined => {
+    if (stableIds.length === 0) {
+      if (cacheRef.current.sig !== '') {
+        cacheRef.current = { sig: '', value: undefined };
+      }
+      return undefined;
+    }
+    const sigParts: string[] = [];
+    const nextMap: Record<string, ManagedStreamingTurnState> = {};
+    let count = 0;
+
+    for (const sid of stableIds) {
+      const raw = streamingSnapshot.streamingBySession[sid];
+      if (!raw) continue;
+      const thought = raw.thought ?? '';
+      let latestHeading = '';
+      const headingMatches = thought.match(/\*\*([^*\n]{2,80})\*\*/g);
+      if (headingMatches && headingMatches.length > 0) {
+        latestHeading = headingMatches[headingMatches.length - 1]!.replace(/^\*\*|\*\*$/g, '').trim();
+      } else if (thought.trim()) {
+        latestHeading = thought.trim().slice(0, 64);
+      }
+      const toolsSig = (raw.tools ?? [])
+        .map((tr) => `${tr.callId}:${tr.status}:${tr.isError ? '1' : '0'}`)
+        .join('|');
+      sigParts.push(`${sid}=${raw.startedAt}:${latestHeading}:${toolsSig}`);
+      nextMap[sid] = {
+        ...raw,
+        text: '',
+        thought: latestHeading ? `**${latestHeading}**` : '',
+      };
+      count += 1;
+    }
+
+    const sig = sigParts.join(';;');
+    if (cacheRef.current.sig === sig) {
+      return cacheRef.current.value;
+    }
+    const nextValue = count > 0 ? nextMap : undefined;
+    cacheRef.current = { sig, value: nextValue };
+    return nextValue;
+  }, [stableIds]);
+
+  return useSyncExternalStore(
+    stableIds.length > 0 ? subscribeManagedAgentStreaming : noopSubscribe,
     getSnapshot,
     getSnapshot,
   );

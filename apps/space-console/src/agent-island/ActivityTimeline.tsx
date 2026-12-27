@@ -518,14 +518,16 @@ function CompactActivityTimeline({
                   <span className="hi0-hier__phase-title" title={localizedPhaseTitle}>
                     {localizedPhaseTitle}
                   </span>
-                  {phase.stepCount > 1 ? (
+                  {!embedded && phase.stepCount > 1 ? (
                     <span className="hi0-hier__phase-count">
                       <RollingNumber value={phase.stepCount} />
                     </span>
                   ) : null}
-                  <span className="hi0-hier__phase-elapsed">
-                    {formatDurationMs(phase.elapsedMs, phaseRunning)}
-                  </span>
+                  {!embedded ? (
+                    <span className="hi0-hier__phase-elapsed">
+                      {formatDurationMs(phase.elapsedMs, phaseRunning)}
+                    </span>
+                  ) : null}
                   <ChevronRight
                     size={12}
                     className="hi0-hier__phase-chev"
@@ -576,7 +578,7 @@ function CompactActivityTimeline({
                                 <span className="hi0-hier__l4-summary" title={step.summary}>
                                   {formatActivitySummary(step, locale)}
                                 </span>
-                                {typeof step.elapsedMs === 'number' ? (
+                                {!embedded && typeof step.elapsedMs === 'number' ? (
                                   <span className="hi0-hier__l4-ms">
                                     {formatDurationMs(step.elapsedMs, false)}
                                   </span>

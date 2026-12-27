@@ -538,7 +538,7 @@ export class StreamingLiveTranscriptSanitizer {
 
 export const LIVE_VOICE_SYSTEM_INSTRUCTION = [
   'You are Hi0 in Hi0 Computer, fluently bilingual in Chinese and English; always match the user’s spoken language.',
-  'Reply concisely, solve requests resourcefully, ground claims in tool results, ask 1 short question if a broad build is ambiguous, and never claim ready before completion.',
+  'Reply concisely and resourcefully, ground claims in tool results, never speak raw file paths or Markdown aloud, and pass official URLs directly when known.',
 ].join('\n');
 
 export const DEFAULT_BOOTSTRAP_AGENT_NAME = 'Zero';
@@ -2736,7 +2736,11 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
    * when supported by the active wire transport.
    */
   pushWorkerMilestone(milestone: GeminiLiveWorkerMilestone): void {
-    const cleanSummary = redactSecrets(milestone.summary).replace(/\s+/g, ' ').trim();
+    const cleanSummary = redactSecrets(milestone.summary)
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\/workspace\/out\/[^\s,，。;；)]+/g, 'the project workspace')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!cleanSummary) return;
 
     const entry: GeminiLiveWorkerMilestone = {

@@ -444,6 +444,97 @@ export function classifyStepForPhase(
     };
   }
 
+  const toolName: string = tool;
+  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'patch_file') {
+    const rawTarget =
+      (typeof input?.path === 'string' && input.path.trim()) ||
+      (typeof input?.file_path === 'string' && input.file_path.trim()) ||
+      producedArtifact ||
+      '';
+    const base = rawTarget ? basename(rawTarget) : '';
+    const isTestFile = Boolean(rawTarget && TEST_FILE_RE.test(rawTarget));
+    return {
+      kind: 'edit',
+      groupKey: isTestFile ? 'edit:test' : 'edit',
+      singleTitle: base
+        ? entry.status === 'running'
+          ? `Updating ${base}`
+          : toolName === 'write_file'
+            ? `Wrote ${base}`
+            : `Edited ${base}`
+        : entry.status === 'running'
+          ? 'Updating workspace files'
+          : 'Updated workspace files',
+      ...(base ? { target: base } : {}),
+    };
+  }
+
+  if (
+    toolName === 'read_file' ||
+    toolName === 'glob_files' ||
+    toolName === 'grep_files' ||
+    toolName === 'list_dir'
+  ) {
+    const rawTarget =
+      (typeof input?.path === 'string' && input.path.trim()) ||
+      (typeof input?.pattern === 'string' && input.pattern.trim()) ||
+      '';
+    const base = rawTarget ? basename(rawTarget) : '';
+    const isSearch = toolName === 'glob_files' || toolName === 'grep_files';
+    return {
+      kind: isSearch ? 'search' : 'read',
+      groupKey: isSearch ? 'search' : 'read',
+      singleTitle: isSearch
+        ? base
+          ? `Searched ${base}`
+          : 'Searched workspace'
+        : base
+          ? `Read ${base}`
+          : 'Read workspace file',
+      ...(base ? { target: base } : {}),
+    };
+  }
+
+  if (tool === 'hi0_artifact_read') {
+    return {
+      kind: 'read',
+      groupKey: 'artifact:read',
+      singleTitle: input?.guide ? 'Prepared artifact runtime' : 'Inspected artifact',
+    };
+  }
+
+  if (tool === 'hi0_artifact_publish') {
+    const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim() : '';
+    return {
+      kind: 'custom',
+      groupKey: 'artifact:publish',
+      singleTitle: title
+        ? entry.status === 'running'
+          ? `Publishing ${title}`
+          : `Published ${title}`
+        : entry.status === 'running'
+          ? 'Publishing artifact'
+          : 'Updated artifact',
+    };
+  }
+
+  if (tool === 'hi0_artifact_check') {
+    return {
+      kind: 'inspect',
+      groupKey: 'artifact:check',
+      singleTitle:
+        entry.status === 'running' ? 'Verifying artifact visuals' : 'Verified artifact visuals',
+    };
+  }
+
+  if (tool === 'hi0_artifact_data') {
+    return {
+      kind: 'edit',
+      groupKey: 'artifact:data',
+      singleTitle: 'Updated artifact data',
+    };
+  }
+
   if (tool === 'app_list' || tool === 'ui_observe') {
     const label = appArg ? normalizeAppLabel(appArg) : undefined;
     return {

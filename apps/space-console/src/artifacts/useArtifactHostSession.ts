@@ -29,13 +29,24 @@ export function useArtifactHostSession({
 }: UseArtifactHostSessionOptions) {
   const [detail, setDetail] = useState<ArtifactDetailResponse | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
-  const [viewport, setViewport] = useState<ArtifactViewportPreset>('full');
+  const [viewport, setViewportState] = useState<ArtifactViewportPreset>('full');
+  const [hasExplicitViewport, setHasExplicitViewport] = useState(false);
+  const [detectedLayout, setDetectedLayout] = useState<{
+    compact: boolean;
+    contentWidth: number;
+    contentHeight: number;
+  } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<ArtifactInspectorTab>('source');
   const [annotateMode, setAnnotateMode] = useState(false);
   const [pendingAnchor, setPendingAnchor] = useState<ArtifactCommentAnchor | null>(null);
   const [lanDialogOpen, setLanDialogOpen] = useState(false);
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
+
+  const setViewport = useCallback((next: ArtifactViewportPreset) => {
+    setHasExplicitViewport(true);
+    setViewportState(next);
+  }, []);
 
   const refreshDetail = useCallback(async () => {
     if (!artifactId) {
@@ -51,7 +62,9 @@ export function useArtifactHostSession({
 
   useEffect(() => {
     setSelectedVersion(null);
-    setViewport('full');
+    setViewportState('full');
+    setHasExplicitViewport(false);
+    setDetectedLayout(null);
     setInspectorOpen(false);
     setAnnotateMode(false);
     setPendingAnchor(null);
@@ -95,6 +108,14 @@ export function useArtifactHostSession({
         if (annotateMode) {
           postAnnotateModeToArtifactIframe(iframeRef.current, true);
         }
+        return;
+      }
+
+      if (data.type === 'hi0-artifact-layout') {
+        const compact = data.compact === true;
+        const cw = typeof data.contentWidth === 'number' && Number.isFinite(data.contentWidth) ? data.contentWidth : 0;
+        const ch = typeof data.contentHeight === 'number' && Number.isFinite(data.contentHeight) ? data.contentHeight : 0;
+        setDetectedLayout(compact && cw > 0 && ch > 0 ? { compact: true, contentWidth: cw, contentHeight: ch } : { compact: false, contentWidth: 0, contentHeight: 0 });
         return;
       }
 
@@ -145,6 +166,8 @@ export function useArtifactHostSession({
     setSelectedVersion,
     viewport,
     setViewport,
+    hasExplicitViewport,
+    detectedLayout,
     inspectorOpen,
     setInspectorOpen,
     inspectorTab,

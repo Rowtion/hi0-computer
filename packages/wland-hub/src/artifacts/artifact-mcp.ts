@@ -177,9 +177,10 @@ function getArtifactCapabilityGuide(requested?: unknown): string {
         `- Dedicated Secure Context: every artifact runs on its own isolated loopback origin \`http://<id>.a.localhost:<port>/a/<id>/\` with WebGPU, WebGL2, Pointer Lock, Web Workers, AudioWorklet, WASM ('wasm-unsafe-eval'), and relative ES modules unlocked.\n` +
         `- Multi-file builds: use \`dirPath\` in \`hi0_artifact_publish\` to publish an entire built Vite/esbuild/3D directory (HTML/JS/ESM/WGSL/GLSL/GLB/GLTF/WASM/HDR/KTX2/audio/textures, up to 512 files).\n` +
         `- React + TSX: react.js (18.3), react-dom.js, jsx.js (Sucrase auto-runs <script type="text/tsx"> + window.LucideReact), tailwind.js (Twind v3.4 incl. 950 palette), lucide.js\n` +
-        `- Charts & Viz: recharts.js (2.15), chart.js (4.5), d3.js (7.9), three.js (r188), mermaid.js (11.17), pele.js (1.13)\n` +
+        `- Charts & Viz: recharts.js (2.15), chart.js (4.5), d3.js (7.9), three.js (r188), three-addons.js (RoomEnvironment, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, RoundedBoxGeometry, OrbitControls, PointerLockControls, GLTFLoader, mergeGeometries), mermaid.js (11.17), pele.js (1.13)\n` +
         `- Docs & Data: marked.js (15, XSS-guarded), katex.js + katex.css, papaparse.js, lodash.js, grid.js + grid.css, fonts.css (Inter / DM Sans / Space Grotesk)\n` +
-        `- ESM modules: importmap.json + esm-{react,react-dom,lucide-react,recharts,chart,d3,three,mermaid,pele,marked,katex,papaparse,lodash}.mjs`,
+        `- ESM modules: importmap.json + esm-{react,react-dom,lucide-react,recharts,chart,d3,three,three-addons,mermaid,pele,marked,katex,papaparse,lodash}.mjs\n` +
+        `- High-craft 3D realism standard: NEVER deliver boxy Minecraft-style cubes when the user asks for realistic/detailed 3D. Use \`PMREMGenerator\` + \`RoomEnvironment\` (or procedural HDR sky dome) for real metallic/roughness PBR reflections, \`ACESFilmicToneMapping\` + \`EffectComposer\` (\`RenderPass\` + \`UnrealBloomPass\` + \`OutputPass\`), \`RoundedBoxGeometry\` / \`CylinderGeometry\` / \`LatheGeometry\` / \`ExtrudeGeometry\` / \`TubeGeometry\` (or GLB meshes built via Python/Blender) for detailed silhouettes, high-res procedural albedo + normal + roughness CanvasTextures, atmospheric fog + rim lighting + particle depth, and judge your \`hi0_artifact_check\` screenshots brutally (do NOT self-praise crude primitives; iterate v2 for visual polish).`,
     );
   }
   if (include('db')) {
@@ -396,7 +397,13 @@ export async function executeArtifactMcpTool(
       data: {
         ...report,
         ...(cleanedPreviews ? { previews: cleanedPreviews } : {}),
-        ...(images.length > 0 ? { screenshotsAttached: images.length } : {}),
+        ...(images.length > 0
+          ? {
+              screenshotsAttached: images.length,
+              visualReviewGuidance:
+                'Critique the attached screenshot(s) harshly before shipping: check silhouette craft (avoid crude boxy cubes in 3D scenes), PBR lighting/reflections/atmosphere, typography contrast, HUD framing, and visual balance. If the result looks rudimentary or unfinished, iterate with a v2 polish pass instead of praising a rough draft.',
+            }
+          : {}),
       },
       ...(images.length > 0 ? { images } : {}),
     };
