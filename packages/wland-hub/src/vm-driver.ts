@@ -3840,6 +3840,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateContainerStateCache();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      if (this.readPersistedContainerConfigFingerprint() === null) {
+        await this.refreshEgressProxyEndpoint();
+        this.writePersistedContainerConfigFingerprint(this.computeContainerConfigFingerprint());
+      }
     } catch (err) {
       if (!isContainerNotFoundError(err)) {
         throw err;
@@ -3857,7 +3861,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     await this.refreshEgressProxyEndpoint();
     const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
     const fingerprintMatches =
-      persistedFingerprint === null ||
+      persistedFingerprint !== null &&
       persistedFingerprint === this.computeContainerConfigFingerprint();
     if (state.exists && !state.paused && !this.hasPendingQuotaChange() && fingerprintMatches) {
       this.rotateLauncherToken();
@@ -3868,10 +3872,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         this.appliedMemory = this.memory;
         this.invalidateContainerStateCache();
         return;
-      } catch (err) {
+      } catch {
         this.cleanupLauncherSecretFile();
+        this.clearPersistedContainerConfigFingerprint();
         this.invalidateContainerStateCache();
-        throw err;
       }
     }
     await this.ensureGuestStartedUnlocked();
