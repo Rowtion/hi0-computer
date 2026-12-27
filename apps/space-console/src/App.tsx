@@ -4620,6 +4620,7 @@ export function App() {
     <IntelligentUiActionProvider handlers={intelligentUiActions}>
     <div
       className="hi0-desktop-root"
+      data-shell-edge={desktopCustom.shellStyle.edge}
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}

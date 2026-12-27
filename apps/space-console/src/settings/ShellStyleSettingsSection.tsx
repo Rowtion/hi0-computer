@@ -55,7 +55,12 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
           data-shell-form-option="light"
           onClick={() => patch({ form: 'light' })}
         >
-          <span className="hi0-shellset__preview hi0-shellset__preview--light" aria-hidden="true">
+          <span
+            className="hi0-shellset__preview hi0-shellset__preview--light"
+            data-hi0-theme="dark"
+            data-hi0-scope="dark-obsidian"
+            aria-hidden="true"
+          >
             <span className="hi0-shellset__preview-rail">
               <span className="hi0-shellset__preview-bead hi0-shellset__preview-bead--top">
                 <span className="hi0-shellset__preview-dot hi0-shellset__preview-dot--active" />
@@ -84,7 +89,11 @@ export const ShellStyleSettingsSection = memo(function ShellStyleSettingsSection
           data-shell-form-option="paper"
           onClick={() => patch({ form: 'paper' })}
         >
-          <span className="hi0-shellset__preview hi0-shellset__preview--paper" aria-hidden="true">
+          <span
+            className="hi0-shellset__preview hi0-shellset__preview--paper"
+            data-hi0-theme="light"
+            aria-hidden="true"
+          >
             <span className="hi0-shellset__preview-rail hi0-shellset__preview-rail--paper">
               <span className="hi0-shellset__preview-bead hi0-shellset__preview-bead--top">
                 <span className="hi0-shellset__preview-dot hi0-shellset__preview-dot--active" />

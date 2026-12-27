@@ -261,6 +261,8 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
       <nav
         className="hi0-shell-rail"
         aria-label={t('shellRail.aria' as never)}
+        data-hi0-theme={shellStyle.form === 'paper' ? 'light' : 'dark'}
+        data-hi0-scope={shellStyle.form === 'light' ? 'dark-obsidian' : undefined}
         data-shell-form={shellStyle.form}
         data-shell-edge={shellStyle.edge}
         data-shell-layout={shellStyle.layout}

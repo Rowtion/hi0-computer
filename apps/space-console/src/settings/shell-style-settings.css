@@ -102,8 +102,12 @@
 
 .hi0-shellset__preview--paper .hi0-shellset__preview-bead {
   border-radius: var(--radius-xs);
-  background: var(--hi0-card);
-  border-color: var(--hi0-border);
+  background: color-mix(in srgb, var(--hi0-card) 92%, var(--hi0-warning) 8%);
+  border-color: var(--hi0-border-strong);
+}
+
+.hi0-shellset__preview--paper .hi0-shellset__preview-dot--active {
+  background: var(--hi0-ink-strong);
 }
 
 .hi0-shellset__preview-dot {

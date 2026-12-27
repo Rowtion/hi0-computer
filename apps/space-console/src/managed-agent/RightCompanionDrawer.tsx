@@ -141,6 +141,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
                 outputsByRel={outputsByRel}
                 sending={sending}
                 lastError={lastError}
+                compactCompanion
                 onCreateSession={onCreateSession}
                 onDeleteSession={onDeleteSession}
                 onOpenOutput={onOpenOutput}

@@ -284,6 +284,18 @@
   text-decoration: underline;
 }
 
+.hi0-desktop-root[data-shell-edge='left'] .hi0-wallpaper-credit {
+  left: 70px;
+}
+
+.hi0-desktop-root[data-shell-edge='right'] .hi0-desktop-menu-btn {
+  right: 70px;
+}
+
+.hi0-desktop-root[data-shell-edge='right'] .hi0-companion-handle {
+  right: 66px;
+}
+
 .hi0-live-stage {
   position: absolute;
   inset: 0;

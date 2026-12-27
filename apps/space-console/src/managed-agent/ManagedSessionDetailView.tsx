@@ -87,6 +87,8 @@ export interface ManagedSessionDetailViewProps {
   outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
+  /** Hide legacy session CRUD header when embedded in the Right Companion OS Sheet. */
+  compactCompanion?: boolean;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
   onRerunSession?: (promptText: string) => void | Promise<unknown>;
@@ -595,6 +597,7 @@ export function ManagedSessionDetailView({
   outputsByRel,
   sending = false,
   lastError = null,
+  compactCompanion = false,
   onCreateSession,
   onDeleteSession,
   onRerunSession,
@@ -899,6 +902,7 @@ export function ManagedSessionDetailView({
 
   return (
     <div className="hi0-msess">
+      {!compactCompanion ? (
       <header className="hi0-msess__header">
         <div className="hi0-msess__heading">
           <h1 className="hi0-msess__title">{displayTitle}</h1>
@@ -1022,6 +1026,7 @@ export function ManagedSessionDetailView({
           </Button>
         </div>
       </header>
+      ) : null}
 
       {budgetOpen && onUpdateBudget ? (
         <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>

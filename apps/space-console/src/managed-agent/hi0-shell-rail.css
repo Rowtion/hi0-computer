@@ -49,12 +49,14 @@
   transform: translate3d(14px, 0, 0);
 }
 
-/* V3 · Paper — crisp architectural strips suspended on a quiet thread */
+/* V3 · Paper — warm ivory washi strips suspended on a crisp vertical thread (always light paper, independent of wallpaper theme) */
 .hi0-shell-rail[data-shell-form='paper'] {
   --hi0-shell-bead-radius: 0;
   --hi0-shell-item-radius: 0;
-  --hi0-shell-rail-bg: var(--hi0-overlay);
-  --hi0-shell-rail-border: var(--hi0-border);
+  --hi0-shell-rail-bg: color-mix(in srgb, var(--hi0-card) 94%, var(--hi0-warning) 6%);
+  --hi0-shell-rail-border: var(--hi0-border-strong);
+  --hi0-shell-rail-ink: var(--hi0-ink-strong);
+  --hi0-shell-rail-ink-muted: var(--hi0-ink-secondary);
 }
 
 .hi0-shell-rail[data-shell-form='paper']::before {
@@ -65,8 +67,8 @@
   left: 50%;
   width: 1px;
   transform: translateX(-50%);
-  background: var(--hi0-border);
-  opacity: 0.42;
+  background: var(--hi0-ink-tertiary);
+  opacity: 0.55;
   pointer-events: none;
   z-index: 0;
 }
