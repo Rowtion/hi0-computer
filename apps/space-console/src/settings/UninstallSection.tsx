@@ -15,7 +15,14 @@ import {
   resolveHubErrorMessage,
   type HubApiError,
 } from '../lib/hub-response';
-import { Button, Checkbox, motionTokens, OverlayDialog, useLiveAnnouncer } from '../ui';
+import {
+  Button,
+  Checkbox,
+  motionTokens,
+  OverlayDialog,
+  useLiveAnnouncer,
+  useUpEventBackdropDismiss,
+} from '../ui';
 
 interface UninstallPlanResponse {
   ok: boolean;
@@ -87,6 +94,11 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, () => {
     if (!submitting) setOpen(false);
+  });
+
+  const uninstallBackdropDismiss = useUpEventBackdropDismiss({
+    onDismiss: () => setOpen(false),
+    disabled: submitting,
   });
 
   const fetchPlan = useCallback(async () => {
@@ -317,11 +329,7 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-          onPointerDown={(ev) => {
-            if (ev.target === ev.currentTarget && !submitting) {
-              setOpen(false);
-            }
-          }}
+          {...uninstallBackdropDismiss}
         >
           <m.div
             className="hi0-macset__confirm-dialog hi0-macset__confirm-dialog--wide hi0-macset__inline-confirm"

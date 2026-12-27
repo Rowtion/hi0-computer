@@ -1587,6 +1587,11 @@ export const WlandStage = memo(function WlandStage({
   const lastRequestedWaylandSizeRef = useRef<Map<string, string>>(new Map());
   const animatedWaylandKeysRef = useRef<Set<string>>(new Set());
   const userPositionedBrowserRef = useRef(false);
+  const stageOverviewPressRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
   const computeDefaultBrowserRect = (
     vw: number,
     vh: number,
@@ -3974,6 +3979,7 @@ export const WlandStage = memo(function WlandStage({
       onDragLeave={handleStageDragLeave}
       onDrop={handleStageDrop}
       onPointerDown={(ev) => {
+        stageOverviewPressRef.current = null;
         if (
           !unifiedSpatialStage ||
           !shouldRenderBrowserWindow ||
@@ -3985,6 +3991,36 @@ export const WlandStage = memo(function WlandStage({
         }
         const target = ev.target as HTMLElement | null;
         if (target?.closest('.hi0-browser-win, .hi0-window')) {
+          return;
+        }
+        stageOverviewPressRef.current = {
+          pointerId: ev.pointerId,
+          startX: ev.clientX,
+          startY: ev.clientY,
+        };
+      }}
+      onPointerCancel={() => {
+        stageOverviewPressRef.current = null;
+      }}
+      onPointerUp={(ev) => {
+        const press = stageOverviewPressRef.current;
+        stageOverviewPressRef.current = null;
+        if (!press || press.pointerId !== ev.pointerId) {
+          return;
+        }
+        if (
+          !unifiedSpatialStage ||
+          !shouldRenderBrowserWindow ||
+          effectiveBrowserLayout !== 'single' ||
+          totalUnifiedCanvasCards < 2
+        ) {
+          return;
+        }
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest('.hi0-browser-win, .hi0-window')) {
+          return;
+        }
+        if (Math.hypot(ev.clientX - press.startX, ev.clientY - press.startY) > 8) {
           return;
         }
         focusedWaylandKeyRef.current = null;

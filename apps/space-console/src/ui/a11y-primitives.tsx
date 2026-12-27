@@ -13,7 +13,9 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type Ref,
   type RefObject,
@@ -720,3 +722,265 @@ export const InertLayer = forwardRef<HTMLElement, InertLayerProps>(function Iner
     </Component>
   );
 });
+
+interface UseUpEventBackdropDismissOptions {
+  /** Called when a primary press starts and completes directly on the backdrop element. */
+  onDismiss: () => void;
+  /** When true, backdrop dismissal is suppressed (e.g. while an async action is in flight). */
+  disabled?: boolean;
+  /** When true, only trusted browser events (`ev.isTrusted`) can arm and trigger dismissal. */
+  requireTrusted?: boolean;
+}
+
+interface UpEventBackdropDismissHandlers {
+  onPointerDown: (ev: ReactPointerEvent<HTMLElement>) => void;
+  onPointerUp: (ev: ReactPointerEvent<HTMLElement>) => void;
+  onPointerCancel: (ev: ReactPointerEvent<HTMLElement>) => void;
+  onClick: (ev: ReactMouseEvent<HTMLElement>) => void;
+}
+
+interface BackdropPointerState {
+  hadPointerDown: boolean;
+  downOnBackdrop: boolean;
+  upValidated: boolean | null;
+  pointerId: number | null;
+}
+
+function resetBackdropPointerState(state: BackdropPointerState): void {
+  state.hadPointerDown = false;
+  state.downOnBackdrop = false;
+  state.upValidated = null;
+  state.pointerId = null;
+}
+
+/**
+ * Shared WCAG 2.2 SC 2.5.2 (Pointer Cancellation) backdrop dismissal primitive.
+ * Arms dismissal on primary `pointerdown` directly on `ev.currentTarget`, cancels if the
+ * pointer moves off the backdrop before `pointerup` or receives `pointercancel`, and
+ * completes on `click`. Also accepts synthesized assistive-technology `click` events when
+ * no preceding `pointerdown` occurred.
+ */
+export function useUpEventBackdropDismiss({
+  onDismiss,
+  disabled = false,
+  requireTrusted = false,
+}: UseUpEventBackdropDismissOptions): UpEventBackdropDismissHandlers {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  const stateRef = useRef<BackdropPointerState>({
+    hadPointerDown: false,
+    downOnBackdrop: false,
+    upValidated: null,
+    pointerId: null,
+  });
+
+  useEffect(() => {
+    if (disabled) {
+      resetBackdropPointerState(stateRef.current);
+    }
+  }, [disabled]);
+
+  const onPointerDown = useCallback(
+    (ev: ReactPointerEvent<HTMLElement>) => {
+      const state = stateRef.current;
+      const isPrimary = typeof ev.button !== 'number' || ev.button === 0;
+      const isAllowedTrust = !requireTrusted || ev.isTrusted;
+      state.hadPointerDown = true;
+      state.downOnBackdrop =
+        !disabled && isPrimary && isAllowedTrust && ev.target === ev.currentTarget;
+      state.upValidated = null;
+      state.pointerId = typeof ev.pointerId === 'number' ? ev.pointerId : null;
+    },
+    [disabled, requireTrusted],
+  );
+
+  const onPointerUp = useCallback((ev: ReactPointerEvent<HTMLElement>) => {
+    const state = stateRef.current;
+    if (!state.hadPointerDown) return;
+    if (
+      state.pointerId !== null &&
+      typeof ev.pointerId === 'number' &&
+      ev.pointerId !== state.pointerId
+    ) {
+      return;
+    }
+    if (!state.downOnBackdrop) return;
+    if (ev.target !== ev.currentTarget) {
+      state.downOnBackdrop = false;
+      state.upValidated = false;
+      return;
+    }
+    state.upValidated = true;
+  }, []);
+
+  const onPointerCancel = useCallback((ev: ReactPointerEvent<HTMLElement>) => {
+    const state = stateRef.current;
+    if (
+      state.pointerId !== null &&
+      typeof ev.pointerId === 'number' &&
+      ev.pointerId !== state.pointerId
+    ) {
+      return;
+    }
+    resetBackdropPointerState(state);
+  }, []);
+
+  const onClick = useCallback(
+    (ev: ReactMouseEvent<HTMLElement>) => {
+      const state = stateRef.current;
+      const { hadPointerDown, downOnBackdrop, upValidated } = state;
+      resetBackdropPointerState(state);
+
+      if (disabled) return;
+      if (requireTrusted && !ev.isTrusted) return;
+      if (typeof ev.button === 'number' && ev.button !== 0) return;
+      if (ev.target !== ev.currentTarget) return;
+      if (hadPointerDown && (!downOnBackdrop || upValidated === false)) return;
+
+      onDismissRef.current();
+    },
+    [disabled, requireTrusted],
+  );
+
+  return {
+    onPointerDown,
+    onPointerUp,
+    onPointerCancel,
+    onClick,
+  };
+}
+
+interface UseOutsideClickDismissOptions {
+  /** Whether outside-click dismissal is currently active (e.g. menu or popover is open). */
+  enabled: boolean;
+  /** Refs to container elements considered "inside" (presses/releases inside these do not dismiss). */
+  excludeRefs: ReadonlyArray<RefObject<Node | null> | null | undefined>;
+  /** Called when a primary press starts and completes outside all excluded containers. */
+  onDismiss: () => void;
+  /** Global event target to attach capture-phase listeners to (default: `'document'`). */
+  target?: 'document' | 'window';
+}
+
+function isTargetInsideExcludedRefs(
+  eventTarget: EventTarget | null,
+  excludeRefs: ReadonlyArray<RefObject<Node | null> | null | undefined>,
+): boolean {
+  if (!eventTarget || typeof eventTarget !== 'object') return true;
+  let mountedCount = 0;
+  for (const ref of excludeRefs) {
+    const node = ref?.current;
+    if (!node) continue;
+    mountedCount += 1;
+    if (node === eventTarget) return true;
+    if (typeof node.contains === 'function' && node.contains(eventTarget as Node)) {
+      return true;
+    }
+  }
+  return mountedCount === 0;
+}
+
+/**
+ * Shared WCAG 2.2 SC 2.5.2 (Pointer Cancellation) outside-click dismissal primitive.
+ * Tracks on capture-phase `pointerdown` whether a primary press started outside all
+ * excluded refs, aborts if the pointer moves back inside before `pointerup` or receives
+ * `pointercancel`, and invokes `onDismiss` on capture-phase `click`. Also accepts
+ * synthesized assistive-technology `click` events when no preceding `pointerdown` occurred.
+ */
+export function useOutsideClickDismiss({
+  enabled,
+  excludeRefs,
+  onDismiss,
+  target = 'document',
+}: UseOutsideClickDismissOptions): void {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const excludeRefsRef = useRef(excludeRefs);
+  excludeRefsRef.current = excludeRefs;
+
+  useEffect(() => {
+    if (!enabled) return;
+    const listenerTarget: EventTarget | null =
+      target === 'window'
+        ? typeof window !== 'undefined'
+          ? window
+          : null
+        : typeof document !== 'undefined'
+          ? document
+          : null;
+    if (!listenerTarget) return;
+
+    const state: BackdropPointerState = {
+      hadPointerDown: false,
+      downOnBackdrop: false,
+      upValidated: null,
+      pointerId: null,
+    };
+
+    const handlePointerDown = (ev: Event) => {
+      const ptrEv = ev as PointerEvent;
+      const isPrimary = typeof ptrEv.button !== 'number' || ptrEv.button === 0;
+      const isOutside = !isTargetInsideExcludedRefs(ptrEv.target, excludeRefsRef.current);
+      state.hadPointerDown = true;
+      state.downOnBackdrop = isPrimary && isOutside;
+      state.upValidated = null;
+      state.pointerId = typeof ptrEv.pointerId === 'number' ? ptrEv.pointerId : null;
+    };
+
+    const handlePointerUp = (ev: Event) => {
+      const ptrEv = ev as PointerEvent;
+      if (!state.hadPointerDown) return;
+      if (
+        state.pointerId !== null &&
+        typeof ptrEv.pointerId === 'number' &&
+        ptrEv.pointerId !== state.pointerId
+      ) {
+        return;
+      }
+      if (!state.downOnBackdrop) return;
+      if (isTargetInsideExcludedRefs(ptrEv.target, excludeRefsRef.current)) {
+        state.downOnBackdrop = false;
+        state.upValidated = false;
+        return;
+      }
+      state.upValidated = true;
+    };
+
+    const handlePointerCancel = (ev: Event) => {
+      const ptrEv = ev as PointerEvent;
+      if (
+        state.pointerId !== null &&
+        typeof ptrEv.pointerId === 'number' &&
+        ptrEv.pointerId !== state.pointerId
+      ) {
+        return;
+      }
+      resetBackdropPointerState(state);
+    };
+
+    const handleClick = (ev: Event) => {
+      const mouseEv = ev as MouseEvent;
+      const { hadPointerDown, downOnBackdrop, upValidated } = state;
+      resetBackdropPointerState(state);
+
+      if (typeof mouseEv.button === 'number' && mouseEv.button !== 0) return;
+      if (isTargetInsideExcludedRefs(mouseEv.target, excludeRefsRef.current)) return;
+      if (hadPointerDown && (!downOnBackdrop || upValidated === false)) return;
+
+      onDismissRef.current();
+    };
+
+    listenerTarget.addEventListener('pointerdown', handlePointerDown, true);
+    listenerTarget.addEventListener('pointerup', handlePointerUp, true);
+    listenerTarget.addEventListener('pointercancel', handlePointerCancel, true);
+    listenerTarget.addEventListener('click', handleClick, true);
+
+    return () => {
+      resetBackdropPointerState(state);
+      listenerTarget.removeEventListener('pointerdown', handlePointerDown, true);
+      listenerTarget.removeEventListener('pointerup', handlePointerUp, true);
+      listenerTarget.removeEventListener('pointercancel', handlePointerCancel, true);
+      listenerTarget.removeEventListener('click', handleClick, true);
+    };
+  }, [enabled, target]);
+}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Brain, Check, ChevronDown, Eye, RefreshCw, Search, X } from 'lucide-react';
-import { Badge, Button, Combobox } from '../ui';
+import { Badge, Button, Combobox, useOutsideClickDismiss } from '../ui';
 import { useI18n } from '../i18n';
 import {
   formatContextWindowTag,
@@ -172,6 +172,12 @@ export function ModelPickerCombobox({
     updatePortalPosition();
   }, [open, updatePortalPosition]);
 
+  useOutsideClickDismiss({
+    enabled: open,
+    excludeRefs: [rootRef, popoverRef],
+    onDismiss: () => setOpen(false),
+  });
+
   useEffect(() => {
     if (!open) return;
     updatePortalPosition();
@@ -185,13 +191,6 @@ export function ModelPickerCombobox({
             }
           }, 0)
         : 0;
-    const onPointerDown = (ev: MouseEvent) => {
-      const target = ev.target as Node;
-      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
     const onScrollOrResize = (ev: Event) => {
       if (
         popoverRef.current &&
@@ -202,9 +201,6 @@ export function ModelPickerCombobox({
       }
       updatePortalPosition();
     };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('mousedown', onPointerDown);
-    }
     if (typeof window !== 'undefined') {
       window.addEventListener('scroll', onScrollOrResize, true);
       window.addEventListener('resize', onScrollOrResize);
@@ -212,9 +208,6 @@ export function ModelPickerCombobox({
     return () => {
       if (typeof window !== 'undefined' && focusTimer) {
         window.clearTimeout(focusTimer);
-      }
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('mousedown', onPointerDown);
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('scroll', onScrollOrResize, true);

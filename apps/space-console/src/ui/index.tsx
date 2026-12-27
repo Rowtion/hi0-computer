@@ -68,6 +68,8 @@ export {
   DisclosureButton,
   InertLayer,
   useInertSubtree,
+  useOutsideClickDismiss,
+  useUpEventBackdropDismiss,
   VisuallyHidden,
   StatusBadge,
   ToggleButton,

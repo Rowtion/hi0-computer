@@ -31,6 +31,7 @@ import {
   SegmentedControl,
   Select,
   useLiveAnnouncer,
+  useUpEventBackdropDismiss,
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
@@ -242,6 +243,14 @@ export function SettingsModal({
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
   const [clearingBrowserData, setClearingBrowserData] = useState(false);
+  const clearBrowserBackdropDismiss = useUpEventBackdropDismiss({
+    onDismiss: () => setClearBrowserConfirmOpen(false),
+    disabled: clearingBrowserData,
+  });
+  const resetBackdropDismiss = useUpEventBackdropDismiss({
+    onDismiss: () => setResetConfirmOpen(false),
+    disabled: resetting,
+  });
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
   const [snapshots, setSnapshots] = useState<VmSnapshotItem[]>([]);
   const [snapshotLimits, setSnapshotLimits] = useState<VmSnapshotLimitsInfo | null>(null);
@@ -1366,11 +1375,7 @@ export function SettingsModal({
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
                           transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !clearingBrowserData) {
-                              setClearBrowserConfirmOpen(false);
-                            }
-                          }}
+                          {...clearBrowserBackdropDismiss}
                         >
                           <m.div
                             className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"
@@ -1855,11 +1860,7 @@ export function SettingsModal({
                           animate={{ opacity: 1 }}
                           exit={{ opacity: 0 }}
                           transition={{ duration: reducedMotion ? 0 : motionTokens.duration.fast }}
-                          onPointerDown={(ev) => {
-                            if (ev.target === ev.currentTarget && !resetting) {
-                              setResetConfirmOpen(false);
-                            }
-                          }}
+                          {...resetBackdropDismiss}
                         >
                           <m.div
                             className="hi0-macset__confirm-dialog hi0-macset__inline-confirm"

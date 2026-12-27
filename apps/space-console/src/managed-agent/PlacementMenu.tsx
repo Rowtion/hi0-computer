@@ -7,7 +7,7 @@ import {
   type RefObject,
 } from 'react';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton } from '../ui';
+import { ChromeButton, useOutsideClickDismiss } from '../ui';
 
 interface PlacementMenuItem {
   id: string;
@@ -151,19 +151,12 @@ export function PlacementMenu({
     };
   }, [open, items]);
 
-  // Dismiss on outside pointerdown without stealing focus from the clicked target.
-  useEffect(() => {
-    if (!open || typeof document === 'undefined') return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (!target) return;
-      if (menuRef.current?.contains(target)) return;
-      if (triggerRef?.current?.contains(target)) return;
-      onOpenChange(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [open, onOpenChange, triggerRef]);
+  // Dismiss on outside up-event without stealing focus from the clicked target.
+  useOutsideClickDismiss({
+    enabled: open,
+    excludeRefs: [menuRef, triggerRef],
+    onDismiss: () => onOpenChange(false),
+  });
 
   if (!open) return null;
 

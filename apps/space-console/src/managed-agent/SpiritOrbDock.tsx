@@ -34,7 +34,7 @@ import { loadI18nNamespace, useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { formatTraceToolLabel } from '../lib/human-copy';
 import { lazyWithReload } from '../lib/lazy-with-reload';
-import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
+import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer, useOutsideClickDismiss } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
@@ -2162,19 +2162,16 @@ export function SpiritOrbDock({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [bootstrapPhase, configured, draft, onOpenAgentSettings, pendingSnippets.length, setStage, visible]);
 
-  // Click outside on desktop collapses `capsule` -> `orb` cleanly (blurs input & arms voice cooldown guard)
-  useEffect(() => {
-    if (stage !== 'capsule') return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (!target || !rootRef.current) return;
-      if (rootRef.current.contains(target)) return;
+  // Click outside on desktop collapses `capsule` -> `orb` cleanly on up-event (blurs input & arms voice cooldown guard)
+  useOutsideClickDismiss({
+    enabled: stage === 'capsule',
+    excludeRefs: [rootRef],
+    target: 'window',
+    onDismiss: () => {
       capsuleInputRef.current?.blur();
       setStage('orb');
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [setStage, stage]);
+    },
+  });
 
   const ingestIncomingFiles = useCallback(
     (files: FileList | File[], opts?: { expandIfRestingOrb?: boolean }) => {

@@ -33,6 +33,7 @@ import {
   Tooltip,
   VisuallyHidden,
   useLiveAnnouncer,
+  useUpEventBackdropDismiss,
 } from './ui';
 import { MacScrollArea } from './components/MacScrollArea';
 import { ModalSuspenseFallback } from './components/ModalSuspenseFallback';
@@ -3242,6 +3243,11 @@ export function App() {
 
   const agentActive = controlState === 'AGENT_CONTROL';
   const agentWorking = agentActive;
+  const takeoverShieldDismiss = useUpEventBackdropDismiss({
+    onDismiss: () => handleTakeover(false),
+    disabled: !agentActive || embedMode,
+    requireTrusted: true,
+  });
   const setupModalOpen = !embedMode && (osOnboardingOpen || onboardingDefaultDir !== null);
   setupModalOpenRef.current = setupModalOpen;
 
@@ -4109,17 +4115,27 @@ export function App() {
         );
       })()}
 
-      {/* Full-viewport interaction shield during AGENT_CONTROL: in embedMode blocks clicks; on local desktop yields immediately to physical click so user is never locked out */}
+      {/* Full-viewport interaction shield during AGENT_CONTROL: in embedMode blocks clicks; on local desktop yields on trusted up-event click so accidental presses can be cancelled before release */}
       {agentActive ? (
         <div
           className="hi0-agent-control-shield"
           aria-hidden="true"
           onPointerDown={(ev) => {
-            if (!embedMode && ev.isTrusted) {
-              handleTakeover(false);
-              return;
+            takeoverShieldDismiss.onPointerDown(ev);
+            if (embedMode) {
+              ev.preventDefault();
             }
-            ev.preventDefault();
+            ev.stopPropagation();
+          }}
+          onPointerUp={(ev) => {
+            takeoverShieldDismiss.onPointerUp(ev);
+            if (embedMode) {
+              ev.preventDefault();
+            }
+            ev.stopPropagation();
+          }}
+          onPointerCancel={(ev) => {
+            takeoverShieldDismiss.onPointerCancel(ev);
             ev.stopPropagation();
           }}
           onMouseDown={(ev) => {
@@ -4129,6 +4145,7 @@ export function App() {
           onClick={(ev) => {
             ev.preventDefault();
             ev.stopPropagation();
+            takeoverShieldDismiss.onClick(ev);
           }}
           onDoubleClick={(ev) => {
             ev.preventDefault();
