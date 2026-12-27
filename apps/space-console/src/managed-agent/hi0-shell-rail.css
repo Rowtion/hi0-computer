@@ -87,7 +87,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 6px;
+  padding: 8px;
   gap: 6px;
   border-radius: var(--md-sys-shape-corner-xl-increased);
   background: var(--hi0-shell-rail-bg);
@@ -167,8 +167,8 @@
 
 .hi0-m3-rail__dest {
   position: relative;
-  width: 44px;
-  height: 32px;
+  width: 40px;
+  height: 40px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -243,7 +243,7 @@
 /* Compact M3 Status Badge Dot on Task / External Desktops */
 .hi0-m3-rail__status-dot {
   position: absolute;
-  right: 7px;
+  right: 5px;
   bottom: 5px;
   width: 6px;
   height: 6px;
