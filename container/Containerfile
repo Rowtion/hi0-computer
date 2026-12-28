@@ -210,6 +210,11 @@ RUN install -D -m 0644 /tmp/hi0-configs/fonts-local.conf /etc/fonts/local.conf \
  && chmod 0644 /home/guiuser/.config/gtk-3.0/bookmarks \
  && chown -R guiuser:guiuser /home/guiuser/.config \
  && rm -rf /tmp/hi0-configs \
+ && mkdir -p /etc/ld.so.conf.d \
+ && printf '%s\n' '/usr/lib/wsl/lib' > /etc/ld.so.conf.d/hi0-wsl-gpu.conf \
+ && chown root:root /etc/ld.so.conf.d/hi0-wsl-gpu.conf \
+ && chmod 0644 /etc/ld.so.conf.d/hi0-wsl-gpu.conf \
+ && ldconfig \
  && (fc-cache -f || true) \
  && (update-desktop-database /usr/share/applications || true)
 
