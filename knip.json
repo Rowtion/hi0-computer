@@ -36,6 +36,7 @@
         "src/jpeg-worker.ts",
         "src/png-worker.ts",
         "src/shadow-compositor-worker.ts",
+        "src/screencast-worker.ts",
         "mcp-app-ui/*.ts",
         "tests/*.test.ts"
       ]
