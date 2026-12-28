@@ -8263,3 +8263,338 @@ test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.cl
       prevCancelAnimationFrame;
   }
 });
+
+test('AssistantCaptionSyncScheduler enforces monotonic release order, turn isolation, fallback coalescing, and user-turn resets', async () => {
+  const { AssistantCaptionSyncScheduler } = await import(
+    '../src/managed-agent/live-voice-helpers'
+  );
+
+  interface FakeTimer {
+    id: number;
+    dueAt: number;
+    callback: () => void;
+    cancelled: boolean;
+    fired: boolean;
+  }
+
+  const createHarness = (initialNow = 10_000) => {
+    let nowMs = initialNow;
+    let nextTimerId = 1;
+    const timers = new Map<number, FakeTimer>();
+    const allTimers: FakeTimer[] = [];
+    const released: Array<{
+      assistantText?: string;
+      captionText?: string;
+      isFinal: boolean;
+      updatedAt: number;
+    }> = [];
+
+    const scheduler = new AssistantCaptionSyncScheduler({
+      now: () => nowMs,
+      setTimer: (callback, delayMs) => {
+        const id = nextTimerId++;
+        const record: FakeTimer = {
+          id,
+          dueAt: nowMs + delayMs,
+          callback,
+          cancelled: false,
+          fired: false,
+        };
+        timers.set(id, record);
+        allTimers.push(record);
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        const id = timer as unknown as number;
+        const record = timers.get(id);
+        if (record) {
+          record.cancelled = true;
+          timers.delete(id);
+        }
+      },
+      onRelease: (entry) => {
+        released.push(entry);
+      },
+    });
+
+    const advanceBy = (deltaMs: number) => {
+      const target = nowMs + deltaMs;
+      while (true) {
+        let nextDue: FakeTimer | null = null;
+        for (const t of timers.values()) {
+          if (t.dueAt <= target && (!nextDue || t.dueAt < nextDue.dueAt)) {
+            nextDue = t;
+          }
+        }
+        if (!nextDue) break;
+        nowMs = nextDue.dueAt;
+        timers.delete(nextDue.id);
+        nextDue.fired = true;
+        nextDue.callback();
+      }
+      nowMs = target;
+    };
+
+    return {
+      scheduler,
+      released,
+      timers,
+      allTimers,
+      advanceBy,
+      setNow: (ms: number) => {
+        nowMs = ms;
+      },
+    };
+  };
+
+  // 1. Shrinking playout latency: later chunk fires earlier, cancels older pending timer, and
+  //    even a manually invoked stale callback is dropped by seq <= lastReleasedSeq.
+  {
+    const h = createHarness(10_000);
+    h.scheduler.notifyVoicedAudio(600);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Hello', captionText: 'Hello', isFinal: false, updatedAt: 10_000 },
+      { estimatedPlayoutLatencyMs: 600 },
+    );
+    const firstTimer = h.allTimers[0]!;
+    assert.ok(firstTimer, 'first chunk must schedule a timer');
+
+    h.advanceBy(100);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Hello world', captionText: 'Hello world', isFinal: true, updatedAt: 10_100 },
+      { estimatedPlayoutLatencyMs: 200 },
+    );
+
+    h.advanceBy(200);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Hello world'],
+      'later chunk with shorter latency must release without being overwritten',
+    );
+    assert.equal(firstTimer.cancelled, true, 'older pending timer must be cancelled on newer release');
+
+    h.advanceBy(500);
+    firstTimer.callback();
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Hello world'],
+      'stale earlier callback must be dropped even if invoked directly',
+    );
+  }
+
+  // 2. Immediate delayMs <= 20 release cancels older pending timers in the same turn.
+  {
+    const h = createHarness(20_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Draft', captionText: 'Draft', isFinal: false, updatedAt: 20_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    assert.equal(h.timers.size, 1);
+
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Draft complete', captionText: 'Draft complete', isFinal: true, updatedAt: 20_050 },
+      { estimatedPlayoutLatencyMs: 15 },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Draft complete'],
+      'delayMs <= 20 must release synchronously',
+    );
+    assert.equal(h.timers.size, 0, 'synchronous release must cancel older pending timers');
+
+    h.advanceBy(1_000);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Draft complete'],
+    );
+  }
+
+  // 3. Mid-turn mute (immediate: true) cancels older pending timers and staged fallback timers.
+  {
+    const h = createHarness(30_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Before mute', captionText: 'Before mute', isFinal: false, updatedAt: 30_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    assert.equal(h.timers.size, 1);
+
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'After mute', captionText: 'After mute', isFinal: true, updatedAt: 30_050 },
+      { immediate: true },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['After mute'],
+    );
+    assert.equal(h.timers.size, 0, 'mid-turn mute release must clear pending timers');
+
+    h.advanceBy(1_000);
+    assert.deepEqual(h.released.map((e) => e.assistantText), ['After mute']);
+
+    // Also verify mid-turn mute clears staged entries & 1,450ms fallbackTimer when !voicedSeen
+    h.scheduler.clear();
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Staged prefix', captionText: 'Staged prefix', isFinal: false, updatedAt: 31_000 },
+      { estimatedPlayoutLatencyMs: 400 },
+    );
+    assert.equal(h.timers.size, 1, 'fallbackTimer must be armed while unvoiced');
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Muted immediate', captionText: 'Muted immediate', isFinal: true, updatedAt: 31_050 },
+      { immediate: true },
+    );
+    assert.equal(h.timers.size, 0, 'immediate release must cancel staged fallbackTimer');
+    h.advanceBy(2_000);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['After mute', 'Muted immediate'],
+    );
+  }
+
+  // 4. Direct queryId transition cancels prior turn timers, isolates prior lastVoicedAtMs,
+  //    and drops stale callbacks via generation check.
+  {
+    const h = createHarness(40_000);
+    h.scheduler.notifyVoicedAudio(500);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Turn 1', captionText: 'Turn 1', isFinal: false, updatedAt: 40_000 },
+      { estimatedPlayoutLatencyMs: 500 },
+    );
+    const q1Timer = h.allTimers[0]!;
+    assert.equal(h.timers.size, 1);
+
+    // Voiced PCM arrives for q1 right before q2 starts (within 350ms)
+    h.advanceBy(50);
+    h.scheduler.notifyVoicedAudio(400);
+
+    // Direct transition to q2 50ms later
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Turn 2 prefix', captionText: 'Turn 2 prefix', isFinal: false, updatedAt: 40_100 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(q1Timer.cancelled, true, 'queryId transition must cancel prior turn timers');
+    assert.equal(
+      h.released.length,
+      0,
+      'prior turn PCM must not unlock new non-empty queryId even within 350ms',
+    );
+    assert.equal(h.timers.size, 1, 'q2 must stage and arm the 1,450ms fallback timer');
+
+    // Manually invoke stale q1 timer callback -> must be dropped by generation mismatch
+    q1Timer.callback();
+    assert.equal(h.released.length, 0, 'stale generation callback must be ignored');
+
+    // Add a second staged chunk for q2 and let fallback fire -> only latest staged snapshot releases
+    h.advanceBy(100);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Turn 2 full', captionText: 'Turn 2 full', isFinal: true, updatedAt: 40_200 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    h.advanceBy(1_350);
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Turn 2 full'],
+      '1,450ms fallback must release only the latest staged snapshot',
+    );
+  }
+
+  // 5. Empty-queryId 350ms grace window after clear() vs. reset of prior-turn lastVoicedAtMs.
+  {
+    const h = createHarness(50_000);
+    h.scheduler.notifyVoicedAudio(100);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Old turn', captionText: 'Old turn', isFinal: true, updatedAt: 50_000 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.deepEqual(h.released.map((e) => e.assistantText), ['Old turn']);
+
+    // Clear resets lastVoicedAtMs to 0 so prior PCM cannot unlock next turn
+    h.scheduler.clear();
+    h.advanceBy(50);
+    h.scheduler.schedule(
+      'q2',
+      { assistantText: 'Should stage', captionText: 'Should stage', isFinal: false, updatedAt: 50_050 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(
+      h.released.length,
+      1,
+      'clear() must reset lastVoicedAtMs so prior turn PCM cannot unlock q2',
+    );
+
+    // After clear(), fresh voiced PCM arriving while queryId is empty preserves the 350ms grace window
+    h.scheduler.clear();
+    h.advanceBy(50);
+    h.scheduler.notifyVoicedAudio(100);
+    h.advanceBy(200); // within 350ms
+    h.scheduler.schedule(
+      'q3',
+      { assistantText: 'Grace unlocked', captionText: 'Grace unlocked', isFinal: true, updatedAt: 50_300 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.deepEqual(
+      h.released.map((e) => e.assistantText),
+      ['Old turn', 'Grace unlocked'],
+      'voiced PCM arriving after clear() while queryId is empty must unlock within 350ms',
+    );
+
+    // Beyond 350ms grace window, new turn must stage
+    h.scheduler.clear();
+    h.scheduler.notifyVoicedAudio(100);
+    h.advanceBy(400);
+    h.scheduler.schedule(
+      'q4',
+      { assistantText: 'Expired grace', captionText: 'Expired grace', isFinal: false, updatedAt: 50_700 },
+      { estimatedPlayoutLatencyMs: 10 },
+    );
+    assert.equal(h.released.length, 2, 'grace window must expire after 350ms');
+  }
+
+  // 6. User turn clear cancels pending timers and fallbackTimer, and hook source invokes
+  //    clearAssistantCaptionSync() on transcript.input when clearCompletedPrevAssistant is true.
+  {
+    const h = createHarness(60_000);
+    h.scheduler.schedule(
+      'q1',
+      { assistantText: 'Completed turn pending', captionText: 'Completed turn pending', isFinal: true, updatedAt: 60_000 },
+      { estimatedPlayoutLatencyMs: 400 },
+    );
+    const fallbackTimer = h.allTimers[0]!;
+    assert.equal(h.timers.size, 1);
+
+    h.scheduler.clear();
+    assert.equal(h.timers.size, 0, 'clear() on new user turn must cancel fallbackTimer');
+    assert.equal(fallbackTimer.cancelled, true);
+
+    h.advanceBy(2_000);
+    fallbackTimer.callback();
+    assert.equal(h.released.length, 0, 'cancelled fallback callback must not leak into user turn');
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const source = readFileSync(
+      resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+      'utf8',
+    );
+    assert.match(
+      source,
+      /case 'transcript\.input':[\s\S]{0,450}if \(clearCompletedPrevAssistant\)[\s\S]{0,120}clearAssistantCaptionSync\(\);/,
+      'transcript.input must call clearAssistantCaptionSync() when clearCompletedPrevAssistant is true',
+    );
+  }
+});
