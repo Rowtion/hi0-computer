@@ -8263,3 +8263,290 @@ test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.cl
       prevCancelAnimationFrame;
   }
 });
+
+test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/session URLs, and bootstrap sessionId=null via LiveControlStateReconciler', async () => {
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { I18nProvider } = await import('../src/i18n');
+  const { setPreferredLiveVoice } = await import('../src/managed-agent/live-subtitle-style');
+  const { dismissSpatialDeliverable, getSpatialDeliverables } = await import(
+    '../src/managed-agent/spatial-deliverable-store'
+  );
+
+  const clearDeliverables = () => {
+    for (const d of getSpatialDeliverables()) {
+      dismissSpatialDeliverable(d.outputId);
+    }
+  };
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+
+  const activeHooks: Array<{ stop: () => void }> = [];
+  clearDeliverables();
+  setPreferredLiveVoice('Zephyr');
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 2_500): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+
+    url: string;
+    readyState = FakeWebSocket.CONNECTING;
+    binaryType = 'blob';
+    bufferedAmount = 0;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    sent: string[] = [];
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    send(data: unknown): void {
+      if (typeof data === 'string') {
+        this.sent.push(data);
+      }
+    }
+
+    close(): void {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+
+    simulateOpen(): void {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    simulateJsonMessage(payload: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+
+    simulateClose(code: number, reason = ''): void {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let sockets: FakeWebSocket[] = [];
+  const storage = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storage.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storage.delete(k);
+    },
+  };
+
+  try {
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    // 1. live.output uses msg.sessionId when present, or confirmed session after session.switched (not stale initial prop),
+    //    and reconnect URL picks up server-confirmed voice change
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function Harness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_initial', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start();
+      assert.equal(sockets.length, 1);
+      const firstUrl = new URL(sockets[0]!.url);
+      assert.equal(firstUrl.searchParams.get('sessionId'), 'msess_initial');
+      assert.equal(firstUrl.searchParams.get('voice'), 'Zephyr');
+
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: 'msess_initial',
+        voice: 'Zephyr',
+      });
+
+      // Hub switches bound session and voice mid-call
+      sockets[0]!.simulateJsonMessage({
+        type: 'session.switched',
+        sessionId: 'msess_confirmed_active',
+      });
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.voice.changed',
+        voice: 'Aoede',
+      });
+
+      // Explicit msg.sessionId wins for live.output
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_explicit_sess',
+        sessionId: 'msess_explicit_from_hub',
+        kind: 'hi0-ui',
+        title: 'Explicit Session Card',
+        text: '```hi0-ui\n{"title":"Explicit","blocks":[]}\n```',
+        status: 'completed',
+        final: true,
+      });
+      const explicitCard = getSpatialDeliverables().find((d) => d.outputId === 'out_explicit_sess');
+      assert.ok(explicitCard);
+      assert.equal(
+        explicitCard.sessionId,
+        'msess_explicit_from_hub',
+        'live.output with explicit msg.sessionId must attach to msg.sessionId',
+      );
+
+      // Omitted msg.sessionId falls back to reconciler confirmed session (not initial closed-over sessionId)
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_confirmed_sess',
+        kind: 'hi0-ui',
+        title: 'Confirmed Session Card',
+        text: '```hi0-ui\n{"title":"Confirmed","blocks":[]}\n```',
+        status: 'completed',
+        final: true,
+      });
+      const confirmedCard = getSpatialDeliverables().find(
+        (d) => d.outputId === 'out_confirmed_sess',
+      );
+      assert.ok(confirmedCard);
+      assert.equal(
+        confirmedCard.sessionId,
+        'msess_confirmed_active',
+        'live.output without msg.sessionId must fall back to reconciler confirmed session',
+      );
+
+      // Abnormal close triggers reconnect -> URL must reflect latest desired voice ('Aoede')
+      sockets[0]!.simulateClose(1011, 'Transient drop');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const retryUrl = new URL(sockets[1]!.url);
+      assert.equal(
+        retryUrl.searchParams.get('voice'),
+        'Aoede',
+        'Reconnect URL must use latest voice from reconciler',
+      );
+      hook.stop();
+    }
+
+    // 2. Bootstrap mode keeps sessionId absent/null on initial connect and reconnect
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function BootstrapHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_background', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(BootstrapHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const bootUrl = new URL(sockets[0]!.url);
+      assert.equal(
+        bootUrl.searchParams.get('sessionId'),
+        null,
+        'Bootstrap connect URL must preserve sessionId=null',
+      );
+      sockets[0]!.simulateOpen();
+      const sentSwitchDuringBoot = sockets[0]!.sent.some((raw) => raw.includes('"session.switch"'));
+      assert.equal(
+        sentSwitchDuringBoot,
+        false,
+        'Bootstrap mode must not emit session.switch on open',
+      );
+      hook.stop();
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    clearDeliverables();
+    setPreferredLiveVoice('Zephyr');
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});
