@@ -32,6 +32,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertVersionParity } from './check-version-parity.mjs';
+import {
+  auditPythonSitePackagesPth,
+  checkNodeVersionCve2026143945,
+} from './security-release-checks.mjs';
 import { verifyWindowsBundle, verifyWindowsEmbeddedCliBoot } from './verify-win-bundle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -104,6 +108,30 @@ const targetVersion = String(process.env.HI0_VERSION || version).trim();
 await runCheck('Cross-manifest version parity', async () => {
   const res = assertVersionParity({ rootDir: ROOT, expectedVersion: targetVersion });
   return `v${res.version} (manifest ${res.winFileVersion})`;
+});
+
+// 0.5 Node.js CVE-2026-143945 & Python site-packages .pth anomaly audit
+await runCheck('Node.js CVE-2026-143945 guardrail', async () => {
+  const check = checkNodeVersionCve2026143945(process.version);
+  if (!check.ok && process.env.HI0_ALLOW_DEV_NODE !== '1') {
+    throw new Error(check.reason);
+  }
+  return check.ok ? `Node ${check.version} safe` : `WARN bypassed via HI0_ALLOW_DEV_NODE=1 (${check.reason})`;
+});
+
+await runCheck('Python site-packages .pth anomaly check', async () => {
+  const candidateDirs = (process.env.HI0_AUDIT_SITE_PACKAGES || '')
+    .split(':')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const audit = auditPythonSitePackagesPth(candidateDirs);
+  assert.ok(
+    audit.ok,
+    `Anomalous .pth files detected: ${audit.findings.map((f) => `${f.file} (${f.reason})`).join('; ')}`,
+  );
+  return candidateDirs.length > 0
+    ? `audited ${candidateDirs.length} site-packages dirs (0 anomalies)`
+    : 'no extra site-packages dirs passed (check helper ready)';
 });
 
 // 1. Workspace build artifacts

@@ -122,7 +122,16 @@ export GOMODCACHE=/opt/hi0-apps/user/go/pkg/mod
 export PNPM_HOME=/opt/hi0-apps/user/pnpm
 export UV_TOOL_DIR=/opt/hi0-apps/user/uv/tools
 export UV_TOOL_BIN_DIR=/opt/hi0-apps/user/bin
-export UV_CACHE_DIR=/opt/hi0-apps/user/uv/cache
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/hi0-apps/user/uv/cache}"
+if [ "${HI0_WSL_MODE:-0}" = "1" ]; then
+  export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-/var/cache/hi0-ext4/npm}"
+  export PNPM_STORE_DIR="${PNPM_STORE_DIR:-/var/cache/hi0-ext4/pnpm-store}"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-/var/cache/hi0-ext4/uv}"
+  export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/var/cache/hi0-ext4/pip}"
+  export CARGO_HOME="${CARGO_HOME:-/var/cache/hi0-ext4/cargo}"
+  export TMPDIR="${TMPDIR:-/var/cache/hi0-ext4/tmp}"
+  export HI0_FAST_WORK_DIR="${HI0_FAST_WORK_DIR:-/home/agent/work}"
+fi
 export MISE_DATA_DIR=/opt/hi0-apps/user/mise
 export XDG_CONFIG_HOME=/home/guiuser/.config
 export XDG_RUNTIME_DIR=/run/hi0-gui

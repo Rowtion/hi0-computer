@@ -39,7 +39,12 @@ import {
   type SharedCapabilityRegistry,
   type SynthesizableStageSource,
 } from '@hi0/managed-agent';
-import type { ManagedSessionEvent, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
+import {
+  parseStrictControlJson,
+  type ManagedSessionEvent,
+  type ManagedSessionStatus,
+  type McpToolName,
+} from '@hi0/protocol';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { ActivityStreamEvent, WorkspaceOutputItem } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
@@ -6206,7 +6211,9 @@ export function createManagedLiveWebSocketController(
 
       let parsed: Record<string, unknown>;
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        parsed = parseStrictControlJson<Record<string, unknown>>(rawText, {
+          requireObject: true,
+        });
       } catch {
         return;
       }

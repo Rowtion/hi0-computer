@@ -19,6 +19,7 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
+  parseStrictControlJson,
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
@@ -680,13 +681,10 @@ async function readJsonBody(
   }
   const text = Buffer.concat(chunks).toString('utf8').trim();
   if (!text) return {};
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const err = new Error('JSON body must be an object') as Error & { statusCode?: number };
-    err.statusCode = 400;
-    throw err;
-  }
-  return parsed as Record<string, unknown>;
+  return parseStrictControlJson<Record<string, unknown>>(text, {
+    maxBytes,
+    requireObject: true,
+  });
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {

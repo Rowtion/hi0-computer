@@ -216,3 +216,47 @@ export async function detectWindowsWslRuntime(
     hasLegacyWin10Kernel,
   };
 }
+
+export interface WslWorkspacePerformanceAdvisory {
+  isDrvfs: boolean;
+  severity: 'info' | 'warn';
+  slowdownFactorEstimate: number;
+  recommendedExt4WorkDir: string;
+  message: string;
+}
+
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WSL_MNT_DRVFS_RE = /^\/mnt\/[a-z](?:\/|$)/i;
+const WIN_UNC_PATH_RE = /^\\\\[^\\]+\\/;
+
+/**
+ * Evaluate whether a workspace path is served via Windows WSL2 `drvfs` (9P),
+ * where heavy package-install/build workloads run ~8.4x slower than native ext4.
+ * Non-blocking advisory consumed by diagnostics & UI hints.
+ */
+export function evaluateWslWorkspacePerformanceAdvisory(
+  workspacePath: string,
+): WslWorkspacePerformanceAdvisory {
+  const clean = workspacePath.trim();
+  const isDrvfs =
+    WIN_DRIVE_PATH_RE.test(clean) ||
+    WSL_MNT_DRVFS_RE.test(clean) ||
+    WIN_UNC_PATH_RE.test(clean);
+  if (!isDrvfs) {
+    return {
+      isDrvfs: false,
+      severity: 'info',
+      slowdownFactorEstimate: 1,
+      recommendedExt4WorkDir: '/home/agent/work',
+      message: 'Workspace is on native Linux ext4 storage.',
+    };
+  }
+  return {
+    isDrvfs: true,
+    severity: 'warn',
+    slowdownFactorEstimate: 8.4,
+    recommendedExt4WorkDir: '/home/agent/work',
+    message:
+      'Workspace is mounted over Windows drvfs (~8.4x slower for large builds). Package caches are offloaded to native WSL2 ext4 (/var/cache/hi0-ext4); use /home/agent/work for heavy compilation.',
+  };
+}

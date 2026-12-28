@@ -55,15 +55,18 @@ import {
 } from '../src/wsl-runtime-probe.js';
 import {
   buildWslElevationLauncherCommand,
+  buildWslExt4CacheEnvEntries,
   buildWslInstallPowerShellScript,
   classifyWslElevationLaunchFailure,
   defaultExecWsl,
   detectWindowsWslRuntime,
   evaluateWslInstallOutcome,
+  evaluateWslWorkspacePerformanceAdvisory,
   parseWslInstallScriptResult,
   resolveWindowsSystem32Path,
   toWslDistroName,
   WSL_ACTIVE_DISTRO_FILENAME,
+  WSL_EXT4_CACHE_ENV,
   WSL2_KERNEL_UPDATE_MSI_URL,
   WSL2_MODERN_MSI_GITHUB_URL,
   WSL2_MODERN_MSI_MIRROR_URL,
@@ -3256,4 +3259,41 @@ test('wsl-runtime-probe exports are shared with wsl-vm-driver and resolve modern
   assert.equal(seenEnv?.CUSTOM_KEY, '1');
   assert.equal(seenEncoding, 'buffer');
   assert.equal(seenWindowsHide, true);
+});
+
+test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace performance advisory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-ext4-cache-'));
+  try {
+    const driver = new WslVmDriver({
+      workspaceDir: dir,
+      dataDir: dir,
+      displayPort: 48080,
+      launcherPort: 48081,
+    });
+    const args = driver.buildEntrypointCommandArgs();
+    for (const entry of buildWslExt4CacheEnvEntries()) {
+      assert.ok(args.includes(entry), `Expected WSL entrypoint args to include ${entry}`);
+    }
+    assert.equal(WSL_EXT4_CACHE_ENV.NPM_CONFIG_CACHE, '/var/cache/hi0-ext4/npm');
+    assert.equal(WSL_EXT4_CACHE_ENV.PNPM_STORE_DIR, '/var/cache/hi0-ext4/pnpm-store');
+    assert.equal(WSL_EXT4_CACHE_ENV.UV_CACHE_DIR, '/var/cache/hi0-ext4/uv');
+    assert.equal(WSL_EXT4_CACHE_ENV.PIP_CACHE_DIR, '/var/cache/hi0-ext4/pip');
+    assert.equal(WSL_EXT4_CACHE_ENV.CARGO_HOME, '/var/cache/hi0-ext4/cargo');
+    assert.equal(WSL_EXT4_CACHE_ENV.TMPDIR, '/var/cache/hi0-ext4/tmp');
+    assert.equal(WSL_EXT4_CACHE_ENV.HI0_FAST_WORK_DIR, '/home/agent/work');
+
+    const drvfsWin = evaluateWslWorkspacePerformanceAdvisory('C:\\Users\\Alice\\Hi0');
+    assert.equal(drvfsWin.isDrvfs, true);
+    assert.equal(drvfsWin.severity, 'warn');
+    assert.equal(drvfsWin.slowdownFactorEstimate, 8.4);
+
+    const drvfsMnt = evaluateWslWorkspacePerformanceAdvisory('/mnt/c/Users/Alice/Hi0');
+    assert.equal(drvfsMnt.isDrvfs, true);
+
+    const nativeExt4 = evaluateWslWorkspacePerformanceAdvisory('/home/agent/work/repo');
+    assert.equal(nativeExt4.isDrvfs, false);
+    assert.equal(nativeExt4.severity, 'info');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

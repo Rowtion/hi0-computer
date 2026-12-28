@@ -1,4 +1,8 @@
-import type { ControlState, ToolResponse } from '@hi0/protocol';
+import {
+  parseStrictControlJson,
+  type ControlState,
+  type ToolResponse,
+} from '@hi0/protocol';
 import { HI0_MCP_APP_RESOURCE_URI } from './mcp-app.js';
 import {
   getMcpPrompt,
@@ -17,6 +21,27 @@ export const MCP_SERVER_INFO = {
   name: 'hi0-computer',
   version: '0.4.0',
 } as const;
+
+const SAFE_MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function isValidMcpServerName(name: string): boolean {
+  return SAFE_MCP_SERVER_NAME_RE.test(name.trim());
+}
+
+/**
+ * Strictly parse raw JSON-RPC / MCP control payloads (rejects duplicate keys,
+ * case-colliding security keys, NUL bytes, and deep nesting prior to JSON.parse).
+ */
+export function parseStrictMcpJsonRpc(
+  raw: string,
+  opts?: { maxBytes?: number; maxDepth?: number },
+): Record<string, unknown> {
+  return parseStrictControlJson<Record<string, unknown>>(raw, {
+    maxBytes: opts?.maxBytes,
+    maxDepth: opts?.maxDepth,
+    requireObject: true,
+  });
+}
 
 export interface McpFormattedToolCallResult {
   isError: boolean;

@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import sys
@@ -2771,10 +2773,49 @@ class Handler(LiteHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": str(exc)})
 
 
+_LAUNCHER_SHUTDOWN_EVENT = threading.Event()
+
+
+def shutdown_launcher_children(grace_sec: float = 0.25) -> int:
+    """Stop background helper loops and terminate tracked child processes on exit.
+
+    Prevents orphaned helper processes or background threads from continuing to write
+    to workspace/host files after session termination.
+    """
+    _LAUNCHER_SHUTDOWN_EVENT.set()
+    procs_to_stop: list = []
+    with PROC_LOCK:
+        procs_to_stop.extend(PROCESSES.values())
+        PROCESSES.clear()
+        procs_to_stop.extend(RETIRED_PROCS)
+        RETIRED_PROCS.clear()
+
+    terminated = 0
+    for proc in procs_to_stop:
+        with contextlib.suppress(OSError):
+            if proc.poll() is None:
+                proc.terminate()
+                terminated += 1
+
+    if terminated > 0 and grace_sec > 0:
+        deadline = time.monotonic() + grace_sec
+        for proc in procs_to_stop:
+            remaining = max(0.0, deadline - time.monotonic())
+            with contextlib.suppress(OSError):
+                if proc.poll() is None:
+                    proc.wait(timeout=remaining)
+    for proc in procs_to_stop:
+        with contextlib.suppress(OSError):
+            if proc.poll() is None:
+                proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=0.1)
+    return terminated
+
+
 def _start_orphan_reaper_thread() -> None:
     def _loop() -> None:
-        while True:
-            time.sleep(10.0)
+        while not _LAUNCHER_SHUTDOWN_EVENT.wait(10.0):
             with contextlib.suppress(OSError, RuntimeError):
                 reap_retired_procs()
 
@@ -2865,6 +2906,8 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     _enable_child_subreaper()
+    _LAUNCHER_SHUTDOWN_EVENT.clear()
+    atexit.register(shutdown_launcher_children)
     _start_orphan_reaper_thread()
     ensure_workspace_subdirs()
 
@@ -2886,13 +2929,37 @@ def main(argv: list[str] | None = None) -> None:
             os.chmod(sock_path, 0o660)
         except OSError:
             pass
-        unix_server.serve_forever()
+
+        def _handle_unix_signal(_signum: int, _frame: object) -> None:
+            _LAUNCHER_SHUTDOWN_EVENT.set()
+            threading.Thread(target=unix_server.shutdown, daemon=True).start()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, _handle_unix_signal)
+        try:
+            unix_server.serve_forever()
+        finally:
+            unix_server.server_close()
+            shutdown_launcher_children()
         return
 
     init_launcher_token()
     server = ThreadingHTTPServer(("0.0.0.0", LAUNCHER_PORT), Handler)
     server.daemon_threads = True
-    server.serve_forever()
+
+    def _handle_tcp_signal(_signum: int, _frame: object) -> None:
+        _LAUNCHER_SHUTDOWN_EVENT.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(sig, _handle_tcp_signal)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        shutdown_launcher_children()
 
 
 if __name__ == "__main__":

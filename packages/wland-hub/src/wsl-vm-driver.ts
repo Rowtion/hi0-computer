@@ -25,8 +25,10 @@ import {
 import {
   defaultExecWsl,
   detectWindowsWslRuntime,
+  evaluateWslWorkspacePerformanceAdvisory,
   type WindowsWslRuntimePrecheck,
   type WslRuntimePrecheckFn,
+  type WslWorkspacePerformanceAdvisory,
 } from './wsl-runtime-probe.js';
 import {
   BaseHttpGuestVmDriver,
@@ -57,8 +59,28 @@ export type WslExecFn = (
 export {
   defaultExecWsl,
   detectWindowsWslRuntime,
+  evaluateWslWorkspacePerformanceAdvisory,
   type WindowsWslRuntimePrecheck,
+  type WslWorkspacePerformanceAdvisory,
 };
+
+/**
+ * Heavy package/build cache directories kept on native WSL2 ext4 inside the distro
+ * VHDX so builds in `/workspace` (drvfs) avoid ~8.4x 9P I/O stalls.
+ */
+export const WSL_EXT4_CACHE_ENV: Readonly<Record<string, string>> = Object.freeze({
+  NPM_CONFIG_CACHE: '/var/cache/hi0-ext4/npm',
+  PNPM_STORE_DIR: '/var/cache/hi0-ext4/pnpm-store',
+  UV_CACHE_DIR: '/var/cache/hi0-ext4/uv',
+  PIP_CACHE_DIR: '/var/cache/hi0-ext4/pip',
+  CARGO_HOME: '/var/cache/hi0-ext4/cargo',
+  TMPDIR: '/var/cache/hi0-ext4/tmp',
+  HI0_FAST_WORK_DIR: '/home/agent/work',
+});
+
+export function buildWslExt4CacheEnvEntries(): string[] {
+  return Object.entries(WSL_EXT4_CACHE_ENV).map(([key, value]) => `${key}=${value}`);
+}
 
 export interface WslVmDriverOptions extends VmDriverOptions {
   /** WSL2 distro name (defaults to 'Hi0Computer'). */
@@ -1799,6 +1821,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           ]
         : []),
       ...this.buildEgressProxyEnvEntries(),
+      ...buildWslExt4CacheEnvEntries(),
       `HI0_MOUNT_WORKSPACE_WIN=${workspaceWin}`,
       `HI0_MOUNT_WORKSPACE_B64=${workspaceB64}`,
       `HI0_MOUNT_PROJECTS_B64=${projectsB64}`,
