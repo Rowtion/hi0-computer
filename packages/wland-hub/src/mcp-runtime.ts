@@ -2838,6 +2838,10 @@ export function createMcpRuntime(options: {
         const reqIncludeOffscreen =
           typeof input.includeOffscreen === 'boolean' ? input.includeOffscreen : undefined;
         const reqFormat = input.format === 'compact' ? 'compact' : 'json';
+        const reqIncludeTextSample =
+          typeof input.includeTextSample === 'boolean'
+            ? input.includeTextSample
+            : reqFormat !== 'compact';
 
         for (const [key, rec] of snapshots.entries()) {
           if (rec.epoch !== currentEpoch) snapshots.delete(key);
@@ -3239,7 +3243,7 @@ export function createMcpRuntime(options: {
             evaluated = await evalPageHelper(
               OBSERVE_HELPER_KEY,
               OBSERVE_EXPRESSION,
-              [snapId, Math.round(maxNodes), reqQuery ?? '', reqFormat !== 'compact'],
+              [snapId, Math.round(maxNodes), reqQuery ?? '', reqIncludeTextSample],
               effectiveTargetId,
               effectiveCdpPort,
             );
@@ -3369,9 +3373,10 @@ export function createMcpRuntime(options: {
           return makeOk(compactCdpResult);
         }
 
-        const safeTextSample = evaluated.value.textSample
-          ? redactSecretText(evaluated.value.textSample)
-          : undefined;
+        const safeTextSample =
+          reqIncludeTextSample && evaluated.value.textSample
+            ? redactSecretText(evaluated.value.textSample)
+            : undefined;
         const filteredCdpNodes = filteredCdpRaw.map(compactObservedNode);
 
         const jsonCdpResult = {
@@ -3449,6 +3454,7 @@ export function createMcpRuntime(options: {
               ...(reqChannel === 'cdp' || reqChannel === 'atspi' ? { channel: reqChannel } : {}),
               query: reqQuery,
               maxNodes: 20,
+              includeTextSample: false,
             },
             hooks,
           );
@@ -3970,11 +3976,13 @@ export function createMcpRuntime(options: {
                 }
               : undefined,
         });
-        const before =
+        const before: {
+          value: { url: string; title: string; width?: number; height?: number };
+        } | null =
           input.returnDelta !== false
-            ? action === 'fill' && typeof scrolledRefMeta?.url === 'string'
+            ? typeof scrolledRefMeta?.url === 'string'
               ? { value: { url: scrolledRefMeta.url, title: scrolledRefMeta.title ?? '' } }
-              : await evalPage<{ url: string; title: string }>(
+              : await evalPage<{ url: string; title: string; width?: number; height?: number }>(
                   `(${PAGE_SUMMARY_EXPRESSION})()`,
                   targetId,
                   cdpPort,
@@ -3986,11 +3994,19 @@ export function createMcpRuntime(options: {
             return makeFail('ACTION_BLOCKED', `${action} requires either a valid @e ref or numeric x/y coordinates`);
           }
           if (effectiveRef === undefined) {
-            const vp = await evalPage<{ width: number; height: number }>(
-              `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
-              targetId,
-              cdpPort,
-            ).catch(() => null);
+            const beforeWidth = before?.value?.width;
+            const beforeHeight = before?.value?.height;
+            const vp =
+              typeof beforeWidth === 'number' &&
+              beforeWidth > 0 &&
+              typeof beforeHeight === 'number' &&
+              beforeHeight > 0
+                ? { value: { width: beforeWidth, height: beforeHeight } }
+                : await evalPage<{ width: number; height: number }>(
+                    `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
+                    targetId,
+                    cdpPort,
+                  ).catch(() => null);
             if (
               vp?.value &&
               vp.value.width > 0 &&
@@ -4067,13 +4083,14 @@ export function createMcpRuntime(options: {
               'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
             );
           }
-          const cdp = await requireCdp();
+          const fillCmds: CdpBatchCommand[] = [];
           if (text) {
-            await cdp('Input.insertText', { text }, targetId, cdpPort);
+            fillCmds.push({ method: 'Input.insertText', params: { text } });
           }
           if (input.submit || input.pressEnter || input.press_enter) {
-            await dispatchCdpKey('Enter', targetId, cdpPort);
+            fillCmds.push(...buildCdpKeyCommands('Enter'));
           }
+          await cdpBatchOrSequential(fillCmds, targetId, cdpPort);
         } else if (action === 'type') {
           const activeSecret = await evalPageHelper<{ protected?: boolean }>(
             DETECT_DOM_SECRET_FIELD_HELPER_KEY,
@@ -4089,11 +4106,13 @@ export function createMcpRuntime(options: {
             );
           }
           const text = typeof input.text === 'string' ? input.text : '';
-          const cdp = await requireCdp();
-          await cdp('Input.insertText', { text }, targetId, cdpPort);
+          const typeCmds: CdpBatchCommand[] = [
+            { method: 'Input.insertText', params: { text } },
+          ];
           if (input.submit || input.pressEnter || input.press_enter) {
-            await dispatchCdpKey('Enter', targetId, cdpPort);
+            typeCmds.push(...buildCdpKeyCommands('Enter'));
           }
+          await cdpBatchOrSequential(typeCmds, targetId, cdpPort);
         } else if (action === 'press') {
           const key = typeof input.key === 'string' ? input.key : 'Enter';
           await dispatchCdpKey(key, targetId, cdpPort);
@@ -4739,13 +4758,22 @@ export function createMcpRuntime(options: {
           win: activeWin,
         });
         await requireCdp();
-        const typeSecret = await evalPageHelper<{ protected?: boolean }>(
-          DETECT_DOM_SECRET_FIELD_HELPER_KEY,
-          DETECT_DOM_SECRET_FIELD_EXPRESSION,
-          [null],
-          targetId,
-          typeCdpPort,
-        ).catch(() => null);
+        const typeSecret =
+          input.clear === true
+            ? await evalPageHelper<{ protected?: boolean }>(
+                CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+                CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+                [],
+                targetId,
+                typeCdpPort,
+              ).catch(() => null)
+            : await evalPageHelper<{ protected?: boolean }>(
+                DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+                DETECT_DOM_SECRET_FIELD_EXPRESSION,
+                [null],
+                targetId,
+                typeCdpPort,
+              ).catch(() => null);
         if (typeSecret?.value?.protected) {
           return makeFail(
             'ACTION_BLOCKED',
@@ -4754,11 +4782,6 @@ export function createMcpRuntime(options: {
         }
         const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {
-          await evalPage(
-            `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
-            targetId,
-            typeCdpPort,
-          ).catch(() => null);
           batchCmds.push(...buildCdpKeyCommands('Control+A'), ...buildCdpKeyCommands('Backspace'));
         }
         const cdpLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');

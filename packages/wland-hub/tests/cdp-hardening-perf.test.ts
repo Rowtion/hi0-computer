@@ -3187,7 +3187,7 @@ test('ui_type batches clear, multi-line text, and submit into one cdpBatch call 
   assert.equal(batchCalls.length, 1);
   assert.equal(batchCalls[0].targetId, 'tab-type');
   assert.equal(singleInputCalls.length, 0);
-  assert.equal(evalExprs.length, 2); // secret-field check + DOM clear evalPage
+  assert.equal(evalExprs.length, 1); // atomic secret-field check + DOM clear helper
   assert.deepEqual(batchCalls[0].commands.map(summarize), [
     'key:keyDown:a+m2',
     'key:keyUp:a+m2',
