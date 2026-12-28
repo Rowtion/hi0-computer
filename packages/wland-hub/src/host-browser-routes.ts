@@ -140,7 +140,17 @@ export interface HostBrowserLike {
   ): Promise<{ buffer: Buffer; seq: number } | null>;
   getLatestScreencastJpeg?(
     targetId?: string,
-  ): { buffer: Buffer; updatedAt: number; live?: boolean; capturedAt?: number } | null;
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live?: boolean;
+    capturedAt?: number;
+    targetId?: string;
+    seq?: number;
+  } | null;
+  onScreencastFrame?(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void;
   inspectActivePageSnapshot?(
     targetId?: string,
     timeoutMs?: number,
@@ -207,7 +217,17 @@ export interface HostBrowserRuntimeBridge {
   getStatus?(): HostBrowserStatus;
   getLatestScreencastJpeg?(
     targetId?: string,
-  ): { buffer: Buffer; updatedAt: number; live?: boolean; capturedAt?: number } | null;
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live?: boolean;
+    capturedAt?: number;
+    targetId?: string;
+    seq?: number;
+  } | null;
+  onScreencastFrame?(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void;
   inspectActivePageSnapshot?(
     targetId?: string,
     timeoutMs?: number,
@@ -2310,6 +2330,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     getLatestScreencastJpeg: (targetId?: string) => {
       if (!isEnabled() || !hostBrowser?.getLatestScreencastJpeg) return null;
       return hostBrowser.getLatestScreencastJpeg(targetId);
+    },
+    onScreencastFrame: (listener: (info: { targetId: string; seq: number }) => void) => {
+      if (!hostBrowser?.onScreencastFrame) {
+        return () => undefined;
+      }
+      return hostBrowser.onScreencastFrame(listener);
     },
     inspectActivePageSnapshot: async (
       targetId?: string,

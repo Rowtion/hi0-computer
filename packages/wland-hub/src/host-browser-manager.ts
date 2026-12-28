@@ -1166,6 +1166,9 @@ export class HostBrowserManager {
     (frame: HostBrowserFrameEvent) => void,
     HostBrowserFrameSubscribeOptions
   >();
+  private readonly screencastFrameListeners = new Set<
+    (info: { targetId: string; seq: number }) => void
+  >();
   private readonly stateSubscribers = new Set<(state: HostBrowserStateEvent) => void>();
   private readonly navigationSubscribers = new Set<(event: HostBrowserNavigationEvent) => void>();
   private readonly neutralizingTargets = new Set<string>();
@@ -1708,6 +1711,16 @@ export class HostBrowserManager {
       url: tab.url,
       seq,
     });
+    if (this.screencastFrameListeners.size > 0) {
+      const info = { targetId, seq };
+      for (const listener of this.screencastFrameListeners) {
+        try {
+          listener(info);
+        } catch {
+          // Isolate passive vision listeners
+        }
+      }
+    }
     if (options?.emitIfBackground && (targetId !== this.activeTabId || urlChanged)) {
       this.emitState();
     } else if (urlChanged && prev === undefined) {
@@ -1722,9 +1735,29 @@ export class HostBrowserManager {
    * with `clip.scale` mid-screencast (which mutates Chromium's compositor metrics and causes
    * visible flicker / black-bar aspect-ratio jumps on connected viewers).
    */
+  /**
+   * Passive event-driven notification whenever a new tab snapshot / screencast frame
+   * is recorded in RAM. Does NOT activate CDP screencast on its own.
+   */
+  onScreencastFrame(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void {
+    this.screencastFrameListeners.add(listener);
+    return () => {
+      this.screencastFrameListeners.delete(listener);
+    };
+  }
+
   getLatestScreencastJpeg(
     targetId?: string,
-  ): { buffer: Buffer; updatedAt: number; live: boolean; capturedAt: number } | null {
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live: boolean;
+    capturedAt: number;
+    targetId: string;
+    seq: number;
+  } | null {
     if (!this.isRunning()) return null;
     const id = (targetId && targetId.trim()) || this.activeTabId || this.screencastTargetId || '';
     if (!id) return null;
@@ -1744,6 +1777,8 @@ export class HostBrowserManager {
       updatedAt: isLiveForTab ? Date.now() : cached.updatedAt,
       live: isLiveForTab,
       capturedAt: cached.updatedAt,
+      targetId: id,
+      seq: cached.seq,
     };
   }
 

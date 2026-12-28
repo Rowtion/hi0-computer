@@ -1,0 +1,683 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+  type ManagedStageFrame,
+} from '@hi0/managed-agent';
+import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from '../arbiter.js';
+import {
+  createStageVisionLeaseRunner,
+  raceWithTimeout,
+  withTimeoutOrNull,
+} from '../async-timeout.js';
+import type { LiveReflexHostBrowserLike } from '../managed-live-reflex.js';
+import type { ShadowCompositor } from '../shadow-compositor.js';
+import type { VmStatus } from '../vm-driver.js';
+
+export type LiveVisionState = 'active' | 'standby' | 'paused_privacy';
+
+export const DEFAULT_LIVE_VISION_INTERVAL_MS = 1_000;
+export const DEFAULT_LIVE_VISION_IDLE_STANDBY_MS = 30_000;
+export const DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO = 0.015;
+
+/**
+ * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
+ * Keeps Chromium's compositor metrics untouched while live screencast is streaming.
+ */
+export async function downscaleJpegForLiveVision(
+  jpegBuf: Buffer,
+  maxBytes: number,
+): Promise<string | null> {
+  if (jpegBuf.length === 0) {
+    return null;
+  }
+  if (jpegBuf.length <= maxBytes) {
+    return jpegBuf.toString('base64');
+  }
+  const tiers: ReadonlyArray<{ width: number; q: number }> = [
+    { width: 760, q: 6 },
+    { width: 600, q: 9 },
+    { width: 480, q: 12 },
+    { width: 384, q: 18 },
+  ];
+  for (const tier of tiers) {
+    const scaled = await new Promise<Buffer | null>((resolveOut) => {
+      let settled = false;
+      const done = (val: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveOut(val);
+      };
+      let proc;
+      try {
+        proc = spawn(
+          'ffmpeg',
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            '-i',
+            'pipe:0',
+            '-vf',
+            `scale='min(${tier.width},iw)':-2`,
+            '-q:v',
+            String(tier.q),
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            'pipe:1',
+          ],
+          { stdio: ['pipe', 'pipe', 'ignore'] },
+        );
+      } catch {
+        done(null);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        done(null);
+      }, 650);
+      timer.unref?.();
+      proc.stdout.on('data', (c: Buffer) => chunks.push(c));
+      proc.on('error', () => done(null));
+      proc.on('close', (code) => {
+        if (code === 0 && chunks.length > 0) {
+          done(Buffer.concat(chunks));
+        } else {
+          done(null);
+        }
+      });
+      proc.stdin.on('error', () => undefined);
+      proc.stdin.end(jpegBuf);
+    });
+    if (scaled && scaled.length > 0 && scaled.length <= maxBytes) {
+      return scaled.toString('base64');
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes a lightweight byte-block change ratio in `[0, 1]` between two compact JPEG payloads
+ * to suppress sub-1.5% idle micro-flickers (blinking cursors, status bar seconds).
+ */
+export function estimateFrameBlockChangeRatio(prev: Buffer, next: Buffer, blocks = 64): number {
+  if (prev.length === 0 || next.length === 0) return 1;
+  if (prev.equals(next)) return 0;
+  const lenRatioDiff = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length);
+  if (lenRatioDiff >= 0.04) {
+    return Math.min(1, lenRatioDiff * 4);
+  }
+  const sampleCount = Math.max(8, blocks);
+  let changed = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const idxA = Math.floor((i * prev.length) / sampleCount);
+    const idxB = Math.floor((i * next.length) / sampleCount);
+    if (Math.abs((prev[idxA] ?? 0) - (next[idxB] ?? 0)) > 6) {
+      changed += 1;
+    }
+  }
+  return changed / sampleCount;
+}
+
+export interface LiveVisionStreamerOptions {
+  getSessionId: () => string;
+  isConnected: () => boolean;
+  isCleanedUp: () => boolean;
+  isSuppressedForBootstrap?: () => boolean;
+  hasActiveVisualTask?: () => boolean;
+  arbiter?: {
+    getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+  };
+  getShadow?: () => ShadowCompositor | undefined;
+  hostBrowser?: LiveReflexHostBrowserLike | null;
+  getVmStatus?: () => Promise<VmStatus | null>;
+  getFallbackSnapshotFrame?: (sessionId: string) => Promise<ManagedStageFrame | null>;
+  sendVideoFrame: (frame: ManagedStageFrame, options?: { force?: boolean }) => boolean;
+  onStateChange?: (state: LiveVisionState) => void;
+  downscaleJpeg?: (jpegBuf: Buffer, maxBytes: number) => Promise<string | null>;
+  /** Minimum interval between dirty-frame pushes (default 1_000ms). */
+  minIntervalMs?: number;
+  /** Idle silence timeout before entering STANDBY (default 30_000ms). */
+  idleStandbyMs?: number;
+  /** Suppress tiny visual flickers below this block-change ratio when idle (default 0.015). */
+  microFlickerThresholdRatio?: number;
+  cdpTimeoutMs?: number;
+  shadowTimeoutMs?: number;
+  snapshotTimeoutMs?: number;
+  leaseTimeoutMs?: number;
+  now?: () => number;
+}
+
+/**
+ * Event-Driven Dirty-Frame Vision Gate + 30s Idle Standby State Machine (PR 1.4):
+ * - Replaces blind `setInterval(1000)` screenshot/ffmpeg polling with `ShadowCompositor.onCommit`
+ *   and `HostBrowserManager.onScreencastFrame` dirty signals (zero CPU & zero video tokens on idle).
+ * - Fixes the 100% `ffmpeg` cache miss bug by caching downscaled screencasts by `(targetId, seq)`
+ *   instead of synthetic `Date.now()` `updatedAt`.
+ * - Enforces explicit `ACTIVE` ↔ `STANDBY` ↔ `PAUSED_PRIVACY` transitions with 30s idle standby
+ *   and zero-latency wake + immediate post-tool ground-truth frame flush.
+ */
+export class LiveVisionStreamer {
+  private readonly options: LiveVisionStreamerOptions;
+  private readonly now: () => number;
+  private readonly downscaleJpeg: (jpegBuf: Buffer, maxBytes: number) => Promise<string | null>;
+  private readonly minIntervalMs: number;
+  private readonly idleStandbyMs: number;
+  private readonly microFlickerThresholdRatio: number;
+  private readonly cdpTimeoutMs: number;
+  private readonly shadowTimeoutMs: number;
+  private readonly snapshotTimeoutMs: number;
+  private readonly runner: ReturnType<typeof createStageVisionLeaseRunner>;
+
+  private state: LiveVisionState = 'active';
+  private started = false;
+  private lastActivityAt: number;
+  private lastSentAt = 0;
+  private lastSentFrameHash = '';
+  private lastSentFrameBuffer: Buffer | null = null;
+
+  // Monotonic dirty-tracking sequence numbers
+  private latestWaylandCommitSeq = 0;
+  private lastSentWaylandCommitSeq = -1;
+  private latestBrowserTargetId = '';
+  private latestBrowserFrameSeq = 0;
+  private lastSentBrowserTargetId = '';
+  private lastSentBrowserFrameSeq = -1;
+  private hasEventDrivenSource = false;
+
+  // Fixed (targetId, seq) screencast downscale cache (replaces broken `updatedAt` check)
+  private downscaledCache: {
+    targetId: string;
+    seq: number;
+    bufferRef: Buffer;
+    b64: string;
+  } | null = null;
+
+  private unsubscribeShadow: (() => void) | null = null;
+  private unsubscribeBrowser: (() => void) | null = null;
+  private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  private standbyCheckTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(options: LiveVisionStreamerOptions) {
+    this.options = options;
+    this.now = options.now ?? (() => Date.now());
+    this.downscaleJpeg = options.downscaleJpeg ?? downscaleJpegForLiveVision;
+    this.minIntervalMs = Math.max(25, Math.floor(options.minIntervalMs ?? DEFAULT_LIVE_VISION_INTERVAL_MS));
+    this.idleStandbyMs = Math.max(
+      100,
+      Math.floor(options.idleStandbyMs ?? DEFAULT_LIVE_VISION_IDLE_STANDBY_MS),
+    );
+    this.microFlickerThresholdRatio =
+      options.microFlickerThresholdRatio ?? DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO;
+    this.cdpTimeoutMs = Math.max(10, Math.floor(options.cdpTimeoutMs ?? 1_500));
+    this.shadowTimeoutMs = Math.max(10, Math.floor(options.shadowTimeoutMs ?? 1_500));
+    this.snapshotTimeoutMs = Math.max(10, Math.floor(options.snapshotTimeoutMs ?? 1_500));
+    this.lastActivityAt = this.now();
+
+    const leaseTimeoutMs = Math.max(
+      25,
+      Math.floor(
+        options.leaseTimeoutMs ??
+          Math.max(5_000, this.cdpTimeoutMs + this.shadowTimeoutMs + this.snapshotTimeoutMs + 500),
+      ),
+    );
+
+    this.runner = createStageVisionLeaseRunner({
+      leaseTimeoutMs,
+      canRun: () =>
+        !this.options.isCleanedUp() &&
+        this.options.isConnected() &&
+        !this.options.isSuppressedForBootstrap?.() &&
+        !this.isPrivacyPaused(),
+      execute: async (force) => this.executeCaptureAndSend(force),
+    });
+  }
+
+  get currentState(): LiveVisionState {
+    return this.state;
+  }
+
+  private isPrivacyPaused(): boolean {
+    return isExplicitPrivacyTakeoverActive(this.options.arbiter);
+  }
+
+  private setState(next: LiveVisionState): void {
+    if (this.state === next) return;
+    this.state = next;
+    this.options.onStateChange?.(next);
+  }
+
+  private syncState(): LiveVisionState {
+    if (this.isPrivacyPaused()) {
+      this.setState('paused_privacy');
+      return this.state;
+    }
+    const idleMs = this.now() - this.lastActivityAt;
+    if (idleMs >= this.idleStandbyMs && !this.options.hasActiveVisualTask?.()) {
+      this.setState('standby');
+      return this.state;
+    }
+    this.setState('active');
+    return this.state;
+  }
+
+  start(): void {
+    if (this.started || this.options.isCleanedUp()) return;
+    this.started = true;
+    this.lastActivityAt = this.now();
+    this.bindDirtyEventSources();
+
+    const checkInterval = !this.hasEventDrivenSource
+      ? Math.max(25, Math.min(this.minIntervalMs, 2_000))
+      : Math.max(100, Math.min(2_000, Math.floor(this.idleStandbyMs / 3)));
+    this.standbyCheckTimer = setInterval(() => {
+      if (this.options.isCleanedUp()) {
+        this.stop();
+        return;
+      }
+      const next = this.syncState();
+      // Fallback poll ONLY if neither ShadowCompositor nor HostBrowser exposes event subscriptions
+      if (next === 'active' && !this.hasEventDrivenSource && this.now() - this.lastSentAt >= this.minIntervalMs) {
+        void this.runner.run(false);
+      }
+    }, checkInterval);
+    this.standbyCheckTimer.unref?.();
+
+    if (this.syncState() === 'active') {
+      void this.pushImmediateFrame();
+    }
+  }
+
+  stop(): void {
+    this.started = false;
+    if (this.unsubscribeShadow) {
+      this.unsubscribeShadow();
+      this.unsubscribeShadow = null;
+    }
+    if (this.unsubscribeBrowser) {
+      this.unsubscribeBrowser();
+      this.unsubscribeBrowser = null;
+    }
+    if (this.throttleTimer) {
+      clearTimeout(this.throttleTimer);
+      this.throttleTimer = null;
+    }
+    if (this.standbyCheckTimer) {
+      clearInterval(this.standbyCheckTimer);
+      this.standbyCheckTimer = null;
+    }
+    this.runner.reset();
+  }
+
+  reset(): void {
+    this.lastSentFrameHash = '';
+    this.lastSentFrameBuffer = null;
+    this.lastSentWaylandCommitSeq = -1;
+    this.lastSentBrowserFrameSeq = -1;
+    this.lastSentBrowserTargetId = '';
+    this.downscaledCache = null;
+    this.runner.reset();
+  }
+
+  /** Record user speech, IM input, or tool activity; wakes immediately out of STANDBY. */
+  markActivity(options?: { pushIfWoken?: boolean }): void {
+    const wasStandby = this.state === 'standby';
+    this.lastActivityAt = this.now();
+    const next = this.syncState();
+    if (wasStandby && next === 'active' && options?.pushIfWoken !== false && this.started) {
+      void this.pushImmediateFrame();
+    }
+  }
+
+  /** Force an immediate fresh frame push (e.g. post-tool ground-truth or standby wake), bypassing 1s throttle. */
+  async pushImmediateFrame(): Promise<boolean> {
+    this.lastActivityAt = this.now();
+    if (this.syncState() !== 'active') {
+      return false;
+    }
+    return this.runner.run(true);
+  }
+
+  /** Manually check standby transition (useful in deterministic unit tests with mocked clocks). */
+  evaluateStandbyNow(): LiveVisionState {
+    return this.syncState();
+  }
+
+  /** Run a single capture/send gate evaluation (respecting dirty gate when `force` is false). */
+  async tick(force = false): Promise<boolean> {
+    if (this.syncState() !== 'active') {
+      return false;
+    }
+    return this.runner.run(force);
+  }
+
+  private bindDirtyEventSources(): void {
+    this.hasEventDrivenSource = false;
+    const shadow = this.options.getShadow?.();
+    if (shadow && typeof shadow.onCommit === 'function') {
+      this.hasEventDrivenSource = true;
+      this.unsubscribeShadow = shadow.onCommit((seq) => {
+        this.latestWaylandCommitSeq = Math.max(this.latestWaylandCommitSeq, seq);
+        this.scheduleDirtyPush();
+      });
+    }
+    const browser = this.options.hostBrowser;
+    if (browser && typeof browser.onScreencastFrame === 'function') {
+      this.hasEventDrivenSource = true;
+      this.unsubscribeBrowser = browser.onScreencastFrame(({ targetId, seq }) => {
+        this.latestBrowserTargetId = targetId;
+        this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, seq);
+        this.scheduleDirtyPush();
+      });
+    }
+  }
+
+  private isDirty(): boolean {
+    const shadowDirty =
+      this.latestWaylandCommitSeq > 0 &&
+      this.latestWaylandCommitSeq !== this.lastSentWaylandCommitSeq;
+    const browserDirty =
+      this.latestBrowserFrameSeq > 0 &&
+      (this.latestBrowserFrameSeq !== this.lastSentBrowserFrameSeq ||
+        this.latestBrowserTargetId !== this.lastSentBrowserTargetId);
+    return shadowDirty || browserDirty;
+  }
+
+  private scheduleDirtyPush(): void {
+    if (!this.started || this.options.isCleanedUp()) return;
+    if (this.syncState() !== 'active') return;
+    if (!this.isDirty()) return;
+
+    const elapsed = this.now() - this.lastSentAt;
+    if (elapsed >= this.minIntervalMs) {
+      if (this.throttleTimer) {
+        clearTimeout(this.throttleTimer);
+        this.throttleTimer = null;
+      }
+      void this.runner.run(false);
+      return;
+    }
+
+    if (!this.throttleTimer) {
+      const waitMs = Math.max(10, this.minIntervalMs - elapsed);
+      this.throttleTimer = setTimeout(() => {
+        this.throttleTimer = null;
+        if (!this.started || this.options.isCleanedUp()) return;
+        if (this.syncState() !== 'active') return;
+        if (this.isDirty()) {
+          void this.runner.run(false);
+        }
+      }, waitMs);
+      this.throttleTimer.unref?.();
+    }
+  }
+
+  async captureCompactStageJpeg(sessionId: string): Promise<ManagedStageFrame | null> {
+    if (this.isPrivacyPaused()) {
+      this.setState('paused_privacy');
+      return null;
+    }
+
+    const shadow = this.options.getShadow?.();
+    const visibleWaylandWins = shadow
+      ? shadow
+          .windows()
+          .filter(
+            (w) =>
+              !w.hidden &&
+              !w.minimized &&
+              (w.width === undefined || w.width > 0) &&
+              (w.height === undefined || w.height > 0),
+          )
+      : [];
+
+    const browser = this.options.hostBrowser;
+    const preferHostBrowser =
+      Boolean(browser?.isRunning()) &&
+      (browser?.shouldPreferForDesktopScreenshot
+        ? browser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)
+        : visibleWaylandWins.length === 0);
+
+    if (preferHostBrowser && browser) {
+      const liveCached = browser.getLatestScreencastJpeg?.();
+      if (liveCached && liveCached.buffer.length > 0) {
+        const cacheTargetId = liveCached.targetId ?? browser.getActiveTabId?.() ?? 'active';
+        const cacheSeq = typeof liveCached.seq === 'number' ? liveCached.seq : -1;
+
+        // Bugfix: hit cache by `(targetId, seq)` (or same Buffer reference when seq unavailable),
+        // NEVER comparing synthetic `Date.now()` `updatedAt`!
+        const cacheHit =
+          this.downscaledCache !== null &&
+          ((cacheSeq >= 0 &&
+            this.downscaledCache.targetId === cacheTargetId &&
+            this.downscaledCache.seq === cacheSeq) ||
+            (cacheSeq < 0 && this.downscaledCache.bufferRef === liveCached.buffer));
+
+        if (cacheHit && this.downscaledCache) {
+          return {
+            mimeType: 'image/jpeg',
+            data: this.downscaledCache.b64,
+          };
+        }
+
+        const b64 = await this.downscaleJpeg(
+          liveCached.buffer,
+          GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+        );
+        if (b64) {
+          this.downscaledCache = {
+            targetId: cacheTargetId,
+            seq: cacheSeq,
+            bufferRef: liveCached.buffer,
+            b64,
+          };
+          if (cacheSeq >= 0) {
+            this.latestBrowserTargetId = cacheTargetId;
+            this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, cacheSeq);
+          }
+          return {
+            mimeType: 'image/jpeg',
+            data: b64,
+          };
+        }
+        return null;
+      }
+
+      const hbStatus = browser.getStatus?.();
+      if (hbStatus?.screencastActive) {
+        return null;
+      }
+
+      const vp = hbStatus?.viewport;
+      const vpW = vp && vp.width > 0 ? vp.width : 1280;
+      const vpH = vp && vp.height > 0 ? vp.height : 800;
+      const captureTiers: ReadonlyArray<{ quality: number; scale: number }> = [
+        { quality: 58, scale: 0.55 },
+        { quality: 42, scale: 0.45 },
+        { quality: 30, scale: 0.35 },
+      ];
+      for (const tier of captureTiers) {
+        const cdpShotOutcome = await raceWithTimeout(
+          browser.cdpCommand<{ data?: string }>(
+            'Page.captureScreenshot',
+            {
+              format: 'jpeg',
+              quality: tier.quality,
+              fromSurface: true,
+              clip: { x: 0, y: 0, width: vpW, height: vpH, scale: tier.scale },
+            },
+            undefined,
+            { timeoutMs: this.cdpTimeoutMs },
+          ),
+          this.cdpTimeoutMs,
+        );
+        if (cdpShotOutcome.status === 'timed_out') {
+          break;
+        }
+        const cdpShot = cdpShotOutcome.status === 'resolved' ? cdpShotOutcome.value : null;
+        const b64 =
+          cdpShot?.ok && typeof cdpShot.result?.data === 'string' ? cdpShot.result.data : '';
+        if (b64) {
+          const byteLen = Buffer.byteLength(b64, 'base64');
+          if (byteLen > 0 && byteLen <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES) {
+            return {
+              mimeType: 'image/jpeg',
+              data: b64,
+            };
+          }
+        }
+      }
+    }
+
+    if (shadow) {
+      if (visibleWaylandWins.length === 0) {
+        if (!preferHostBrowser) {
+          return null;
+        }
+      } else {
+        const vmStatus = this.options.getVmStatus
+          ? await withTimeoutOrNull(this.options.getVmStatus(), this.shadowTimeoutMs)
+          : null;
+        const canCaptureShadow =
+          vmStatus === null || Boolean(vmStatus.vmRunning && vmStatus.waylandReady);
+        if (canCaptureShadow) {
+          let shot = await withTimeoutOrNull(
+            shadow.screenshotEncoded(undefined, {
+              format: 'jpeg',
+              quality: 58,
+              scale: 0.5,
+            }),
+            this.shadowTimeoutMs,
+          );
+          if (shot && shot.data.length > GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES - 1_024) {
+            shot = await withTimeoutOrNull(
+              shadow.screenshotEncoded(undefined, {
+                format: 'jpeg',
+                quality: 42,
+                scale: 0.36,
+              }),
+              this.shadowTimeoutMs,
+            );
+          }
+          if (
+            shot &&
+            shot.data.length > 0 &&
+            shot.data.length <= GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES
+          ) {
+            return {
+              mimeType: shot.mimeType,
+              data: shot.data.toString('base64'),
+            };
+          }
+        }
+      }
+    }
+
+    if (this.options.getFallbackSnapshotFrame) {
+      return withTimeoutOrNull(
+        this.options.getFallbackSnapshotFrame(sessionId),
+        this.snapshotTimeoutMs,
+      );
+    }
+    return null;
+  }
+
+  private async executeCaptureAndSend(force: boolean): Promise<boolean> {
+    if (this.syncState() !== 'active') {
+      return false;
+    }
+
+    // Event-driven dirty gate: if sources emit commit/screencast events and neither moved,
+    // perform ZERO screenshot captures, ZERO ffmpeg calls, and ZERO outbound frames!
+    if (!force && this.hasEventDrivenSource && !this.isDirty()) {
+      return false;
+    }
+
+    // Snapshot dirty sequence numbers BEFORE async capture so commits arriving mid-capture
+    // are never marked consumed and instead trigger a trailing push cleanly!
+    const capturedWaylandSeq = this.latestWaylandCommitSeq;
+    const capturedBrowserTarget = this.latestBrowserTargetId;
+    const capturedBrowserSeq = this.latestBrowserFrameSeq;
+
+    let sent = false;
+    try {
+      const sessionId = this.options.getSessionId();
+      const frame = await this.captureCompactStageJpeg(sessionId);
+      if (
+        !frame ||
+        this.options.isCleanedUp() ||
+        !this.options.isConnected() ||
+        this.syncState() !== 'active'
+      ) {
+        return false;
+      }
+
+      const frameHash = createHash('sha1').update(frame.data).digest('hex');
+      const frameBuf = Buffer.from(frame.data, 'base64');
+
+      if (!force) {
+        if (frameHash === this.lastSentFrameHash) {
+          this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+          return false;
+        }
+        // Suppress sub-1.5% micro-flickers (blinking cursors, clock ticks) when no recent activity
+        const quietMs = this.now() - this.lastActivityAt;
+        if (
+          this.lastSentFrameBuffer &&
+          quietMs > 3_000 &&
+          this.microFlickerThresholdRatio > 0 &&
+          estimateFrameBlockChangeRatio(this.lastSentFrameBuffer, frameBuf) <
+            this.microFlickerThresholdRatio
+        ) {
+          this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+          return false;
+        }
+      }
+
+      sent = this.options.sendVideoFrame(frame, force ? { force: true } : undefined);
+      if (sent) {
+        this.lastSentAt = this.now();
+        this.lastSentFrameHash = frameHash;
+        this.lastSentFrameBuffer = frameBuf;
+        this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+      }
+      return sent;
+    } finally {
+      // If a newer Wayland commit or browser screencast arrived while we were capturing,
+      // schedule a trailing dirty push on the next macrotask AFTER the lease runner clears activeLease.
+      if (this.started && !this.options.isCleanedUp() && this.isDirty()) {
+        const trailing = setTimeout(() => {
+          this.scheduleDirtyPush();
+        }, 0);
+        trailing.unref?.();
+      }
+    }
+  }
+
+  private markSequencesConsumed(
+    waylandSeq: number,
+    browserTargetId: string,
+    browserFrameSeq: number,
+  ): void {
+    this.lastSentWaylandCommitSeq = Math.max(this.lastSentWaylandCommitSeq, waylandSeq);
+    if (
+      browserTargetId !== this.lastSentBrowserTargetId ||
+      browserFrameSeq >= this.lastSentBrowserFrameSeq
+    ) {
+      this.lastSentBrowserTargetId = browserTargetId;
+      this.lastSentBrowserFrameSeq = browserFrameSeq;
+    }
+  }
+}

@@ -11,6 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import type { LiveVoiceModel } from '@hi0/protocol';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
@@ -391,7 +392,7 @@ export interface SystemPreferences {
   themePreference?: 'light' | 'dark' | 'system';
   liveVoice?: {
     voice?: string;
-    model?: 'gemini-live-duplex-1';
+    model?: LiveVoiceModel;
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;
@@ -515,7 +516,7 @@ export function createSystemRouteHandler(deps: {
   ) => NonNullable<SystemPreferences['liveVoice']>;
   onLiveVoiceChanged?: (payload: {
     voice?: string;
-    model?: 'gemini-live-duplex-1';
+    model?: LiveVoiceModel;
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;

@@ -51,7 +51,17 @@ export interface LiveReflexHostBrowserLike {
   };
   getLatestScreencastJpeg?(
     targetId?: string,
-  ): { buffer: Buffer; updatedAt: number } | null;
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live?: boolean;
+    capturedAt?: number;
+    targetId?: string;
+    seq?: number;
+  } | null;
+  onScreencastFrame?(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void;
   shouldPreferForDesktopScreenshot?(visibleWaylandWindowCount: number): boolean;
   markWaylandActive?(): void;
   closeAll?(): Promise<unknown>;
