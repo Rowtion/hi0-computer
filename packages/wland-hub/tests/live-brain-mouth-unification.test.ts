@@ -3,9 +3,10 @@ import { readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
 import { LiveActionArbiter } from '../src/live/live-action-arbiter.js';
@@ -445,7 +446,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
   });
 
   it('Scenario 6: architectural static guardrail — zero racing Tool Grounder remnants anywhere in packages/wland-hub/src', () => {
-    const srcRoot = join(process.cwd(), 'packages/wland-hub/src');
+    const srcRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
     const forbidden = [
       'callGeminiLiveToolGrounder',
       'toolGrounderGraceMs',

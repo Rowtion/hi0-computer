@@ -51,7 +51,7 @@ import {
   type DesktopWidgetSlot,
 } from '../managed-agent/useDesktopCustomization';
 import { type SpatialWindowPlacement } from './spatial-browser-canvas';
-import { isIsolatedPreviewOriginUrl } from './quick-look-helpers';
+import { isIsolatedPreviewOriginUrl } from './quick-look-url';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -91,7 +91,7 @@ export interface DeliverableCardDimensions {
   height: number;
 }
 
-export function classifyDeliverableCardSize(
+function classifyDeliverableCardSize(
   deliverable: Pick<SpatialDeliverableItem, 'kind' | 'document'>,
 ): DeliverableCardSize {
   if (deliverable.kind === 'html' || deliverable.kind === 'image') return 'wide';

@@ -78,7 +78,7 @@ import {
 import './managed-stage.css';
 import './managed-session-view.css';
 
-export interface LinkedTaskDesktopCardInfo {
+interface LinkedTaskDesktopCardInfo {
   sessionId: string;
   desktopSlot: number | null;
   title: string;

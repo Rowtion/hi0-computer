@@ -16,7 +16,7 @@
 export const HISTORICAL_IMAGE_OMITTED_PLACEHOLDER =
   '[Historical image omitted — already processed in an earlier turn]';
 
-export const FOLDED_RECENT_SCREENSHOT_PLACEHOLDER =
+const FOLDED_RECENT_SCREENSHOT_PLACEHOLDER =
   '[Earlier visual screenshot folded to preserve token budget — latest desktop state remains visible]';
 
 export const HARD_CLEARED_TOOL_RESULT_PLACEHOLDER =
@@ -133,6 +133,7 @@ function softTrimString(
 
 function stripImagesFromContentArray(
   parts: readonly unknown[],
+  placeholder = HISTORICAL_IMAGE_OMITTED_PLACEHOLDER,
 ): { parts: unknown[]; stripped: number } {
   let stripped = 0;
   let changed = false;
@@ -144,7 +145,7 @@ function stripImagesFromContentArray(
       changed = true;
       out.push({
         type: 'text',
-        text: HISTORICAL_IMAGE_OMITTED_PLACEHOLDER,
+        text: placeholder,
       });
     } else {
       out.push(part);
@@ -154,19 +155,22 @@ function stripImagesFromContentArray(
   return { parts: changed ? out : (parts as unknown[]), stripped };
 }
 
-function stripImagesFromOlderItem(item: unknown): { item: unknown; stripped: number } {
+function stripImagesFromOlderItem(
+  item: unknown,
+  placeholder = HISTORICAL_IMAGE_OMITTED_PLACEHOLDER,
+): { item: unknown; stripped: number } {
   if (!item || typeof item !== 'object') return { item, stripped: 0 };
   const rec = item as Record<string, unknown>;
 
   if (rec.type === 'image') {
     return {
-      item: { type: 'text', text: HISTORICAL_IMAGE_OMITTED_PLACEHOLDER },
+      item: { type: 'text', text: placeholder },
       stripped: 1,
     };
   }
 
   if (Array.isArray(rec.content)) {
-    const res = stripImagesFromContentArray(rec.content);
+    const res = stripImagesFromContentArray(rec.content, placeholder);
     if (res.stripped > 0) {
       return {
         item: { ...rec, content: res.parts },
@@ -183,7 +187,7 @@ function stripImagesFromOlderItem(item: unknown): { item: unknown; stripped: num
     if (Array.isArray(resRec.images) && resRec.images.length > 0) {
       stripped += resRec.images.length;
       const existingText = typeof resRec.content === 'string' ? resRec.content : '';
-      const prefix = `${HISTORICAL_IMAGE_OMITTED_PLACEHOLDER}\n`;
+      const prefix = `${placeholder}\n`;
       nextRes = {
         ...resRec,
         images: [],
@@ -426,7 +430,7 @@ export function pruneGoogleInteractionsInput(
       for (let k = 0; k < foldCutoff; k += 1) {
         const idx = toolScreenshotIndices[k]!;
         const beforeLen = estimateValueChars(working[idx]);
-        const res = stripImagesFromOlderItem(working[idx]);
+        const res = stripImagesFromOlderItem(working[idx], FOLDED_RECENT_SCREENSHOT_PLACEHOLDER);
         if (res.stripped > 0) {
           working[idx] = res.item;
           foldedScreenshots += res.stripped;

@@ -317,7 +317,7 @@ function emitStashChange(): void {
   }
 }
 
-export function getLiveCanvasActivity(): LiveCanvasActivityState {
+function getLiveCanvasActivity(): LiveCanvasActivityState {
   return liveCanvasActivity;
 }
 
@@ -346,7 +346,7 @@ export function setLiveCanvasActivity(next: {
   emitActivityChange();
 }
 
-export function subscribeLiveCanvasActivity(listener: () => void): () => void {
+function subscribeLiveCanvasActivity(listener: () => void): () => void {
   activityListeners.add(listener);
   return () => {
     activityListeners.delete(listener);
@@ -382,21 +382,6 @@ function updateStashedSnapshot(nextItem: SpatialDeliverableItem | null, bumpPuls
 
 export function getStashedDeliverableSnapshot(): StashedDeliverableSnapshot {
   return stashedSnapshot;
-}
-
-export function subscribeStashedDeliverable(listener: () => void): () => void {
-  stashListeners.add(listener);
-  return () => {
-    stashListeners.delete(listener);
-  };
-}
-
-export function useStashedDeliverable(): StashedDeliverableSnapshot {
-  return useSyncExternalStore(
-    subscribeStashedDeliverable,
-    getStashedDeliverableSnapshot,
-    getStashedDeliverableSnapshot,
-  );
 }
 
 export function restoreStashedDeliverable(): SpatialDeliverableItem | null {

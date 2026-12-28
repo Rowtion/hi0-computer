@@ -2,17 +2,17 @@ import { useSyncExternalStore } from 'react';
 import { t, type LocaleId, type MessageKey } from './i18n';
 import { hubFetch } from './lib/hub-auth';
 
-export const PICSUM_ORIGIN = 'https://picsum.photos';
-export const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
-export const MAX_CACHED_PHOTOS = 8;
+const PICSUM_ORIGIN = 'https://picsum.photos';
+const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
+const MAX_CACHED_PHOTOS = 8;
 export const PHOTO_MAX_DIMENSION = 3840;
-export const THUMB_W = 560;
-export const THUMB_H = 350;
-export const LIGHT_LUMA_THRESHOLD = 0.52;
+const THUMB_W = 560;
+const THUMB_H = 350;
+const LIGHT_LUMA_THRESHOLD = 0.52;
 
 const PREFS_KEY = 'hi0.wallpaper.v3';
 const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
-export const HINT_KEY = 'hi0.wallpaper.hint.v2';
+const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
 export type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
@@ -59,7 +59,7 @@ interface SharedWallpaperState {
   updatedAt?: number;
 }
 
-export interface WallpaperHint {
+interface WallpaperHint {
   css: string;
   light: boolean;
   creditLight: boolean;
@@ -207,7 +207,7 @@ export const CURATED_PHOTOS: WallpaperPhoto[] = [
   { id: '969', author: 'Lee Miller', w: 4360, h: 2900, src: '_rsGm7nob3w' },
 ];
 
-export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
+const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   selection: { kind: 'random' },
   lastPhotoId: null,
 };
@@ -218,11 +218,11 @@ const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.m
 const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length < 200;
 const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-export function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
+function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
   return typeof id === 'string' && WALLPAPER_PRESETS.some((p) => p.id === id);
 }
 
-export function findWallpaperPreset(id: string): WallpaperPreset {
+function findWallpaperPreset(id: string): WallpaperPreset {
   return WALLPAPER_PRESETS.find((p) => p.id === id) ?? WALLPAPER_PRESETS[0];
 }
 
@@ -499,7 +499,7 @@ export function getWallpaperState(): WallpaperState {
   return state;
 }
 
-export function subscribeWallpaper(listener: () => void): () => void {
+function subscribeWallpaper(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -512,19 +512,6 @@ export function useWallpaper<T>(selector: (s: WallpaperState) => T): T {
     () => selector(state),
     () => selector(state),
   );
-}
-
-/** Apply cached first-paint hint synchronously before React renders to prevent white/black flash. */
-export function applyFirstPaintWallpaperHint(): void {
-  if (typeof document === 'undefined') return;
-  const hint = readHint();
-  if (!hint) return;
-  const root = document.documentElement;
-  root.dataset.wallpaper = hint.light ? 'light' : 'dark';
-  root.dataset.wallpaperCreditTone = hint.creditLight ? 'light' : 'dark';
-  root.dataset.wallpaperKind = hint.kind;
-  root.style.setProperty('--wallpaper-luma', String(hint.luma));
-  root.style.setProperty('--hi0-wp-hint', hint.css);
 }
 
 function applyRootAttributes(writeHint = true): void {

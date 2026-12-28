@@ -68,7 +68,7 @@ export interface IsolatedWorldEntry {
   installedHelpers: Set<string>;
 }
 
-export function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
   if (map.has(key)) {
     map.delete(key);
   }

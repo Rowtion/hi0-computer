@@ -21,9 +21,6 @@ export interface LiveVoiceUsageSnapshot {
 /** Stable default Google Live Voice engine (`gemini-live-1`: native mid-session `input`, $0 idle suspend). */
 export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
 
-/** Alias retained for existing callers; defaults to stable `gemini-live-1`. */
-export const LIVE_VOICE_MODEL: PreferredLiveVoiceModel = DEFAULT_LIVE_VOICE_MODEL;
-
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
 const LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY = 'hi0.liveVoice.experimentalDuplex.v1';
 const LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v1';

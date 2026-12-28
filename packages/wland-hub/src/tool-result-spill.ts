@@ -7,12 +7,12 @@ import { MAX_TOOL_RESULT_BYTES } from '@hi0/managed-agent';
 
 export const TOOL_RESULT_INLINE_MAX_BYTES = MAX_TOOL_RESULT_BYTES;
 export const TOOL_RESULTS_REL_DIR = '.hi0/tool-results';
-export const TOOL_RESULTS_CONTAINER_DIR = '/workspace/.hi0/tool-results';
+const TOOL_RESULTS_CONTAINER_DIR = '/workspace/.hi0/tool-results';
 export const MAX_SPILL_PREVIEW_CHARS = 2_000;
 
-export const MAX_SPILL_FILES_PER_SPACE = 50;
-export const MAX_SPILL_TOTAL_BYTES_PER_SPACE = 50 * 1024 * 1024;
-export const MAX_SPILL_FILE_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_SPILL_FILES_PER_SPACE = 50;
+const MAX_SPILL_TOTAL_BYTES_PER_SPACE = 50 * 1024 * 1024;
+const MAX_SPILL_FILE_AGE_MS = 24 * 60 * 60 * 1000;
 
 const PRUNE_FS_CONCURRENCY = 16;
 const SPILL_PRUNE_THROTTLE_MS = 1_000;
@@ -48,7 +48,7 @@ function sanitizeSpillId(rawId: string): string {
  * Return a bounded UTF-8 preview snippet of a serialized JSON payload.
  * Never claims to be complete JSON; always paired with `truncated: true` and `spilledTo`.
  */
-export function buildSpillPreview(rawJson: string, maxChars = MAX_SPILL_PREVIEW_CHARS): string {
+function buildSpillPreview(rawJson: string, maxChars = MAX_SPILL_PREVIEW_CHARS): string {
   if (rawJson.length <= maxChars) return rawJson;
   return `${rawJson.slice(0, maxChars)}...`;
 }

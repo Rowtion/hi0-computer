@@ -18,7 +18,7 @@ export type LiveVisionState = 'active' | 'standby' | 'paused_privacy';
 
 export const DEFAULT_LIVE_VISION_INTERVAL_MS = 1_000;
 export const DEFAULT_LIVE_VISION_IDLE_STANDBY_MS = 30_000;
-export const DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO = 0.015;
+const DEFAULT_MICRO_FLICKER_THRESHOLD_RATIO = 0.015;
 
 /**
  * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
@@ -112,7 +112,7 @@ export async function downscaleJpegForLiveVision(
  * Computes a lightweight byte-block change ratio in `[0, 1]` between two compact JPEG payloads
  * to suppress sub-1.5% idle micro-flickers (blinking cursors, status bar seconds).
  */
-export function estimateFrameBlockChangeRatio(prev: Buffer, next: Buffer, blocks = 64): number {
+function estimateFrameBlockChangeRatio(prev: Buffer, next: Buffer, blocks = 64): number {
   if (prev.length === 0 || next.length === 0) return 1;
   if (prev.equals(next)) return 0;
   const lenRatioDiff = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length);

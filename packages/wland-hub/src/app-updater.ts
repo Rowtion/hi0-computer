@@ -27,9 +27,9 @@ import { proxyFetch } from './proxy-fetch.js';
 
 const execFileAsync = promisify(execFile);
 
-export const EXPECTED_APPLE_TEAM_ID = 'DCPB7FM7QK';
+const EXPECTED_APPLE_TEAM_ID = 'DCPB7FM7QK';
 export const EXPECTED_BUNDLE_IDENTIFIER = 'app.hi0.space';
-export const EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS: readonly RegExp[] = [
+const EXPECTED_WINDOWS_SIGNER_SUBJECT_PATTERNS: readonly RegExp[] = [
   /\bCN=Hi0\b/i,
   /\bO=Rowtion\b/i,
   /\bCN=Rowtion\b/i,
@@ -49,7 +49,7 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export type AppUpdatePhase =
+type AppUpdatePhase =
   | 'idle'
   | 'downloading'
   | 'verifying'

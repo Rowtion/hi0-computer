@@ -46,7 +46,7 @@ export type BootstrapStartResult =
   | { ok: true; bootstrap: RuntimeBootstrapSnapshot | null }
   | { ok: false; error: string };
 
-export interface BootstrapStartResponseLike {
+interface BootstrapStartResponseLike {
   ok: boolean;
   json: () => Promise<unknown>;
 }

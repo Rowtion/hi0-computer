@@ -357,7 +357,7 @@ export class Hi0TimerManager {
 // 2. Silent Background Web Search (`runSilentQuickWebSearch`)
 // ---------------------------------------------------------------------------
 
-export interface SilentWebSearchSource {
+interface SilentWebSearchSource {
   title: string;
   url: string;
   snippet?: string;
@@ -1528,7 +1528,7 @@ export async function executeStageControl(
 // 5. Hub Shared Capabilities Factory (Single Registry for Live Voice + libfx)
 // ---------------------------------------------------------------------------
 
-export interface SharedCanvasArtifactRecord {
+interface SharedCanvasArtifactRecord {
   outputId: string;
   kind: 'html' | 'hi0-ui';
   title: string;
@@ -1536,7 +1536,7 @@ export interface SharedCanvasArtifactRecord {
   updatedAt: number;
 }
 
-export interface SharedCanvasCardSummary {
+interface SharedCanvasCardSummary {
   outputId: string;
   title: string;
   kind: 'html' | 'hi0-ui';
@@ -1549,7 +1549,7 @@ export interface SharedCanvasArtifactStore {
   setActiveCards: (cards: readonly SharedCanvasCardSummary[]) => void;
 }
 
-export interface SpatialDeliverableBroadcastPayload {
+interface SpatialDeliverableBroadcastPayload {
   sessionId?: string;
   outputId: string;
   kind: 'hi0-ui' | 'html';

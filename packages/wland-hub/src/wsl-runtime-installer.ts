@@ -8,8 +8,8 @@ import {
   WSL2_MODERN_MSI_SIZE_BYTES,
 } from './wsl-vm-driver.js';
 
-export const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
-export const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
+const WSL2_MODERN_MSI_VERSION = '2.7.14.0';
+const WSL2_MODERN_MSI_FILENAME = `wsl-${WSL2_MODERN_MSI_VERSION}-x64.msi`;
 
 const RETRYABLE_CLEANUP_ERROR_CODES = new Set(['EBUSY', 'EPERM']);
 const DEFAULT_MSI_CLEANUP_RETRY_DELAYS_MS = [100, 200, 300, 300, 300, 300] as const;

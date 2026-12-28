@@ -31,7 +31,6 @@ const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
 export const PCM_PREBUFFER_TARGET_MS = 120;
 export const PCM_PREBUFFER_SAMPLES_24K = 2_880;
 export const PCM_PREBUFFER_TIMEOUT_MS = 180;
-export const BARGE_IN_FADE_OUT_MS = 15;
 
 /**
  * Returns `true` for Gemini Live's leading `<= 4`-byte (<= 2-sample) all-zero 24 kHz PCM chunks
@@ -170,7 +169,7 @@ function clampVolume(volume: number): number {
  * macOS `WKWebView` obfuscates host candidates to `.local` mDNS and stalls at `checking` with 0
  * transmitted audio bytes — so Apple WebKit MUST use lossless `direct_destination`.
  */
-export function isAppleWebKitBrowser(): boolean {
+function isAppleWebKitBrowser(): boolean {
   if (typeof window !== 'undefined') {
     const nativePlatform = (
       window as unknown as { hi0Native?: { platform?: string } }
@@ -185,7 +184,7 @@ export function isAppleWebKitBrowser(): boolean {
 }
 
 /** Creates an off-layout DOM `<audio>` element bound into `document.body` for native browser AEC3 output. */
-export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
+function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
   if (typeof document === 'undefined' || !document.body) return null;
   const el = document.createElement('audio');
   el.autoplay = true;
@@ -202,7 +201,7 @@ export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudio
   return el;
 }
 
-export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
+function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
   if (!el) return;
   try {
     el.pause();

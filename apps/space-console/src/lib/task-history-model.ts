@@ -170,20 +170,6 @@ export function indexOutputsBySession(
   return bySession;
 }
 
-/**
- * Selects up to `limit` visual-first preview deliverables for compact task rows (e.g., Desktop Card).
- */
-export function selectTaskThumbDeliverables(
-  outputs: readonly LiveWorkspaceOutput[],
-  limit = 3,
-): LiveWorkspaceOutput[] {
-  if (outputs.length <= limit) return outputs.slice();
-  const images = outputs.filter((o) => isImageOutputItem(o));
-  const web = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) === 'web');
-  const rest = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) !== 'web');
-  return [...images, ...web, ...rest].slice(0, limit);
-}
-
 export type DayBucketId = 'today' | 'yesterday' | 'earlier';
 
 export function resolveDayBucket(timestampMs: number, nowMs = Date.now()): DayBucketId {

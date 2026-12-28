@@ -16,7 +16,7 @@ export interface ActionBatchUiProbeState {
   visibleRefs?: ReadonlySet<string>;
 }
 
-export interface ActionBatchPreStepAssertion {
+interface ActionBatchPreStepAssertion {
   urlIncludes?: string;
   titleIncludes?: string;
   requireNoActiveDialog?: boolean;
@@ -33,7 +33,7 @@ export interface ActionBatchStep {
   settleMs?: number;
 }
 
-export interface ActionBatchStepOutcome {
+interface ActionBatchStepOutcome {
   index: number;
   id: string;
   action: string;
@@ -89,7 +89,7 @@ export class ElapsedActionClock {
   }
 }
 
-export function evaluatePreStepAssertion(
+function evaluatePreStepAssertion(
   assertion: ActionBatchPreStepAssertion,
   state: ActionBatchUiProbeState,
 ): string | null {

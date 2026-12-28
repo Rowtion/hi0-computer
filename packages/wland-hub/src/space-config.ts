@@ -66,11 +66,11 @@ export interface ResolvedHostPathMatch {
   hostPath: string;
 }
 
-export function defaultBaseDataDir(): string {
+function defaultBaseDataDir(): string {
   return getDefaultBaseDataDir();
 }
 
-export const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
+const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
 
 const IGNORED_EMPTY_DIR_FILES = new Set(['.ds_store', 'desktop.ini', 'thumbs.db']);
 
@@ -86,7 +86,7 @@ export function isDirectoryEmpty(dirPath: string): boolean {
   }
 }
 
-export function isExistingHi0SpaceDir(dirPath: string): boolean {
+function isExistingHi0SpaceDir(dirPath: string): boolean {
   const root = resolve(dirPath);
   if (!existsSync(root)) return false;
   // Never treat a git repository as an already-initialized Hi0
@@ -161,7 +161,7 @@ export function defaultVisibleSpaceDir(homeDir = homedir()): string {
   return join(home, `Hi0-Computer-${Date.now()}`);
 }
 
-export function expandUserPath(rawPath: string): string {
+function expandUserPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (trimmed === '~') return homedir();
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
@@ -198,7 +198,7 @@ export function ensureSpaceSubdirs(spaceDir: string): void {
   }
 }
 
-export function sanitizeMountName(rawName: string): string {
+function sanitizeMountName(rawName: string): string {
   const cleaned = rawName
     .trim()
     .replace(/[^\p{L}\p{N}._-]+/gu, '-')
@@ -394,7 +394,7 @@ function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootRea
  * (including dangling symlinks!), writes to an exclusive random temp sibling (`O_EXCL | O_NOFOLLOW`),
  * and atomically renames over the target.
  */
-export function safeWriteSharedFile(
+function safeWriteSharedFile(
   rootDir: string,
   targetPath: string,
   data: string | Uint8Array,

@@ -83,7 +83,7 @@ type QuickLookKind =
   | 'code'
   | 'doc';
 
-export interface SpreadsheetSheetData {
+interface SpreadsheetSheetData {
   name: string;
   rows: string[][];
   totalRows: number;

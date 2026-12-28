@@ -161,7 +161,7 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
-export const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
+const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
   anthropic: 'AN',
   openai: 'OA',
   gemini: 'GM',

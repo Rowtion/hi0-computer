@@ -211,7 +211,7 @@ export function isExplicitWorkerStopIntent(rawTranscript: string): boolean {
   return EXPLICIT_WORKER_STOP_RE.test(clean);
 }
 
-export type LiveArbitratedToolName =
+type LiveArbitratedToolName =
   | 'open_url_or_app'
   | 'browser_action'
   | 'desktop_input'
@@ -219,7 +219,7 @@ export type LiveArbitratedToolName =
   | 'close_window'
   | 'dispatch_or_steer_worker';
 
-export type LiveActionOrigin = 'voice_tool' | 'tier0_local_fast_path';
+type LiveActionOrigin = 'voice_tool' | 'tier0_local_fast_path';
 
 export interface LiveArbitratedActionCall {
   tool: LiveArbitratedToolName;

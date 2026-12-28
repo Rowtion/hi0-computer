@@ -63,14 +63,14 @@ export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
 export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 
-export const MIN_MEASURED_VIEWPORT_PX = 100;
-export const MIN_BROWSER_VIEWPORT_WIDTH = 280;
-export const MIN_BROWSER_VIEWPORT_HEIGHT = 200;
+const MIN_MEASURED_VIEWPORT_PX = 100;
+const MIN_BROWSER_VIEWPORT_WIDTH = 280;
+const MIN_BROWSER_VIEWPORT_HEIGHT = 200;
 export const MIN_UNATTENDED_BROWSER_RESIZE_WIDTH = 1024;
 export const MIN_UNATTENDED_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_BROWSER_RESIZE_HEIGHT = 1800;
-export const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
-export const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
+const MAX_BROWSER_VIEWPORT_WIDTH = 3840;
+const MAX_BROWSER_VIEWPORT_HEIGHT = 2160;
 
 export interface DecodedHostBrowserFrame {
   magic: number;
@@ -95,7 +95,7 @@ export interface ViewportSizeLike {
 
 export type HostBrowserMouseButton = 'left' | 'right' | 'middle';
 
-export interface HostBrowserResizeMessage {
+interface HostBrowserResizeMessage {
   type: 'resize';
   width: number;
   height: number;
@@ -110,7 +110,7 @@ interface HostBrowserViewerVisibilityMessage {
   focused: boolean;
 }
 
-export interface HostBrowserMouseMessage {
+interface HostBrowserMouseMessage {
   type: 'mouse';
   eventType: 'mouseMoved' | 'mousePressed' | 'mouseReleased';
   x: number;
@@ -120,7 +120,7 @@ export interface HostBrowserMouseMessage {
   modifiers?: number;
 }
 
-export interface HostBrowserWheelMessage {
+interface HostBrowserWheelMessage {
   type: 'wheel';
   x: number;
   y: number;
@@ -256,7 +256,7 @@ export function clampBrowserViewportSize(
   };
 }
 
-export function isMcpSidebarViewer(clientId?: string): boolean {
+function isMcpSidebarViewer(clientId?: string): boolean {
   return clientId === 'mcp-console' || Boolean(clientId && clientId.startsWith('mcp-app:'));
 }
 
@@ -518,7 +518,7 @@ const SPECIAL_VK_MAP: Record<string, number> = {
   F12: 123,
 };
 
-export function resolveWindowsVirtualKeyCode(
+function resolveWindowsVirtualKeyCode(
   key: string,
   code?: string,
   keyCode?: number,

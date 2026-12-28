@@ -3,10 +3,10 @@ import { StringDecoder } from 'node:string_decoder';
 import { trimIncompleteUtf8Tail } from './platform.js';
 import type { GuestExecSpec, ShellExecResult } from './vm-driver.js';
 
-export const SHELL_READY_PREFIX = '__HI0_SH_READY__ ';
-export const SHELL_STDOUT_PREFIX = '__HI0_SH_STDOUT__ ';
-export const SHELL_STDERR_PREFIX = '__HI0_SH_STDERR__ ';
-export const SHELL_EXIT_PREFIX = '__HI0_SH_EXIT__ ';
+const SHELL_READY_PREFIX = '__HI0_SH_READY__ ';
+const SHELL_STDOUT_PREFIX = '__HI0_SH_STDOUT__ ';
+const SHELL_STDERR_PREFIX = '__HI0_SH_STDERR__ ';
+const SHELL_EXIT_PREFIX = '__HI0_SH_EXIT__ ';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_BOOT_TIMEOUT_MS = 12_000;

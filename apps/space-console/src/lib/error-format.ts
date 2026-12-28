@@ -1,6 +1,6 @@
 import { t, type LocaleId, type MessageKey } from '../i18n';
 
-export type ErrorContext = 'networkPolicy' | 'uninstall' | 'connection' | 'setup';
+type ErrorContext = 'networkPolicy' | 'uninstall' | 'connection' | 'setup';
 
 export interface FormatUserErrorOptions {
   /** Context-specific plain-language fallback summary when the raw error doesn't match a known pattern */

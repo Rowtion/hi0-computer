@@ -48,7 +48,7 @@ export type RuntimeBootstrapPhase =
   | 'ready'
   | 'error';
 
-export type RuntimeBootstrapErrorCode =
+type RuntimeBootstrapErrorCode =
   | 'CONTAINER_CLI_MISSING'
   | 'ENGINE_START_FAILED'
   | 'MANIFEST_FETCH_FAILED'
@@ -210,7 +210,7 @@ export interface RuntimeBootstrapManagerOptions {
   onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
 }
 
-export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
 const ALLOWED_RUNTIME_DOWNLOAD_HOSTS = new Set([
   'dl.hi0.dev',
@@ -239,11 +239,11 @@ function isAllowedRuntimeDownloadUrl(rawUrl: string): boolean {
 }
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
 export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
-export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
+const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
 export const APPLE_CONTAINER_RELEASES_URL = 'https://github.com/apple/container/releases';
-export const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
-export const DOCKER_DOWNLOAD_URL = 'https://www.docker.com/products/docker-desktop/';
-export const PODMAN_DOWNLOAD_URL = 'https://podman-desktop.io/';
+const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
+const DOCKER_DOWNLOAD_URL = 'https://www.docker.com/products/docker-desktop/';
+const PODMAN_DOWNLOAD_URL = 'https://podman-desktop.io/';
 
 function defaultEngineDownloadUrl(runtime: VmRuntimeKind): string {
   switch (runtime) {

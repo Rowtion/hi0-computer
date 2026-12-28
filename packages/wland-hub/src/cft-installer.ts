@@ -49,7 +49,7 @@ export const CFT_EXPECTED_SHA256: Readonly<Record<CftPlatform, string>> = {
   'linux-arm64': '622b5569caf0799a88ce7bea5c962c885f2bf61f9519d2e51dae33c9a9f5b2d4',
 };
 
-export type CftInstallPhase =
+type CftInstallPhase =
   | 'idle'
   | 'downloading'
   | 'verifying'
@@ -152,7 +152,7 @@ export function resolveCftRelativeBinaryPath(cftPlatform: CftPlatform): readonly
   }
 }
 
-export function resolveDefaultCftCacheDir(
+function resolveDefaultCftCacheDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   homeDir: string = homedir(),
@@ -169,7 +169,7 @@ export function resolveDefaultCftCacheDir(
   return posix.join(homeDir, '.hi0', 'runtime', 'cft');
 }
 
-export function buildCftInstallDir(
+function buildCftInstallDir(
   cacheDir: string,
   version: string,
   cftPlatform: CftPlatform,

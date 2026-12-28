@@ -1,4 +1,4 @@
-import { Check, FlaskConical, MessageSquareText } from 'lucide-react';
+import { Activity, Check, FlaskConical, MessageSquareText } from 'lucide-react';
 import { RadioGroup, Switch } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -14,6 +14,10 @@ import {
   useExperimentalDuplexEnabled,
   writePersistedExperimentalDuplexEnabled,
 } from '../managed-agent/live-voice-preferences';
+import {
+  useDevTelemetryEnabled,
+  writePersistedDevTelemetryEnabled,
+} from '../managed-agent/human-input-coordinator';
 
 function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
   void hubFetch('/api/system/preferences', {
@@ -43,6 +47,7 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
   const experimentalDuplex = useExperimentalDuplexEnabled();
+  const devTelemetry = useDevTelemetryEnabled();
 
   return (
     <div className="hi0-macset__stack" data-section="voice-orb">
@@ -149,6 +154,30 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
                     persistLiveVoicePreferences({
                       model: applied ? 'gemini-live-duplex-1' : 'gemini-live-1',
                     });
+                  }}
+                />
+              </div>
+            </div>
+            <div className="hi0-macset__row" data-setting-row="developer-telemetry">
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Activity size={17} strokeWidth={1.9} />
+                </span>
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.voice.devTelemetryTitle')}
+                  </span>
+                  <span className="hi0-macset__row-sub">
+                    {t('settings.voice.devTelemetryDesc')}
+                  </span>
+                </div>
+              </div>
+              <div className="hi0-macset__row-right">
+                <Switch
+                  aria-label={t('settings.voice.devTelemetryTitle')}
+                  checked={devTelemetry}
+                  onCheckedChange={(enabled) => {
+                    writePersistedDevTelemetryEnabled(enabled);
                   }}
                 />
               </div>

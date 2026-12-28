@@ -27,7 +27,7 @@ export interface ThreadResetBroadcast {
   timestamp: number;
 }
 
-export interface ReconcileSnapshotOptions {
+interface ReconcileSnapshotOptions {
   /** Timestamp (ms) when the snapshot request was initiated on the client. */
   requestedAt?: number;
   /** Origin of the incoming snapshot. */
@@ -81,7 +81,7 @@ export function reconcileOptimisticMessage(
 /**
  * Pure snapshot reconciliation implementing Alma ThreadStateLedger rules.
  */
-export function reconcileThreadSnapshot(
+function reconcileThreadSnapshot(
   prevDetail: ManagedSessionDetail | undefined,
   serverDetail: ManagedSessionDetail,
   options: ReconcileSnapshotOptions = {},

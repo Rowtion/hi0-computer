@@ -365,7 +365,7 @@ export interface ManagedAnswerInput {
  * via `createManagedAgentHost({ backend })`, while tests or unconfigured startups run
  * cleanly against the built-in in-memory implementation.
  */
-export interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
+interface ManagedSynthesizeUiOptions extends IntelligentUiSynthesisRequest {
   outputId?: string;
   onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
   onProgress?: (progress: UiSynthesisProgressEvent) => void | Promise<void>;

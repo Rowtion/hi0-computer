@@ -160,7 +160,7 @@ export function computeRingSegments(
   return items.slice(-8).map((p) => (p.status === 'running' ? 'active' : 'done'));
 }
 
-export function phaseSegmentStatus(
+function phaseSegmentStatus(
   status: LiveTracePhase['status'],
 ): 'active' | 'error' | 'blocked' | 'done' {
   return status === 'running' ? 'active' : 'done';
@@ -282,7 +282,7 @@ function AgentAvatarSmall({
   );
 }
 
-export interface CompactActivityTimelineProps {
+interface CompactActivityTimelineProps {
   variant: 'compact';
   /** Chromeless inline presentation for in-place expanded task cards (omits duplicate hero title, avatar dot, username, and footer box). */
   embedded?: boolean;
@@ -295,7 +295,7 @@ export interface CompactActivityTimelineProps {
   onOpenOutput: (path: string) => void;
 }
 
-export interface FullActivityTimelineProps {
+interface FullActivityTimelineProps {
   variant: 'full';
   runId: string;
   phases: readonly LiveTracePhase[];

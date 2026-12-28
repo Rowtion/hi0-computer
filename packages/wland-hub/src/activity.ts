@@ -30,7 +30,6 @@ export type {
   WorkspaceOutputItem,
 };
 
-export type ActivityToolName = McpToolName;
 export interface OutputOwnerInfo {
   userId: string;
   displayName: string;

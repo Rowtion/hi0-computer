@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 
-export type ApiErrorCode =
+type ApiErrorCode =
   | 'UPDATE_UNSUPPORTED_RUNTIME'
   | 'UPDATE_NOT_READY'
   | 'UPDATE_APPLY_FAILED'

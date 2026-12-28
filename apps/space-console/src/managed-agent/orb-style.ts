@@ -30,11 +30,11 @@ export {
   type OrbPresetDefinition,
 };
 
-export type OrbPresetItem = OrbPresetDefinition;
+type OrbPresetItem = OrbPresetDefinition;
 
-export const ORB_PRESET_INK: OrbPresetItem = ORB_PRESET_DEFINITIONS[0];
-export const ORB_PRESET_CLOUD: OrbPresetItem = ORB_PRESET_DEFINITIONS[1];
-export const ORB_PRESETS: readonly OrbPresetItem[] = ORB_PRESET_DEFINITIONS;
+const ORB_PRESET_INK: OrbPresetItem = ORB_PRESET_DEFINITIONS[0];
+const ORB_PRESET_CLOUD: OrbPresetItem = ORB_PRESET_DEFINITIONS[1];
+const ORB_PRESETS: readonly OrbPresetItem[] = ORB_PRESET_DEFINITIONS;
 
 export function hexToRgb01(
   hex: string,

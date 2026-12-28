@@ -214,7 +214,7 @@ export function isDormantOrbSettled(input: DormantOrbSettleInput): boolean {
   );
 }
 
-export type OrbScheduleMode = 'paused' | 'raf' | 'throttled';
+type OrbScheduleMode = 'paused' | 'raf' | 'throttled';
 
 export interface OrbScheduleDecision {
   mode: OrbScheduleMode;

@@ -474,7 +474,7 @@ export function formatDuration(
   return `${formatUnit(min, 'minute', 0)} ${formatUnit(rem, 'second', 0)}`;
 }
 
-export function formatRelativeTime(
+function formatRelativeTime(
   value: number,
   unit: Intl.RelativeTimeFormatUnit,
   options?: Intl.RelativeTimeFormatOptions,

@@ -31,7 +31,3 @@ export function isWindowsDesktopShell(): boolean {
   }
   return false;
 }
-
-export function formatHostShortcut(key: string): string {
-  return detectClientHostOs() === 'macos' ? `⌘${key}` : `Ctrl+${key}`;
-}

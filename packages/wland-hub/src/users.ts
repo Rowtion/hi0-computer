@@ -3,10 +3,10 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname } from 'node:path';
 import { maskSecretToken } from '@hi0/managed-agent';
 
-export type OsUserRole = 'admin' | 'agent';
+type OsUserRole = 'admin' | 'agent';
 export type OsUserTrustLevel = 'collaborator' | 'readonly';
 
-export interface OsUserPermissions {
+interface OsUserPermissions {
   desktopControl: boolean;
   shellExec: boolean;
   systemAdmin: boolean;
@@ -86,9 +86,9 @@ const FALLBACK_USER_COLORS = [
   '#06b6d4',
 ];
 
-export const DEFAULT_TOUCH_FLUSH_MS = 60_000;
+const DEFAULT_TOUCH_FLUSH_MS = 60_000;
 
-export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPermissions>> = {
+const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPermissions>> = {
   collaborator: {
     desktopControl: true,
     shellExec: true,
@@ -101,13 +101,13 @@ export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPe
   },
 };
 
-export const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
+const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
   desktopControl: true,
   shellExec: true,
   systemAdmin: true,
 };
 
-export function generateUserToken(): string {
+function generateUserToken(): string {
   return `hi0_u_${randomBytes(12).toString('hex')}`;
 }
 
@@ -136,7 +136,7 @@ export function maskUserToken(token: string): string {
   );
 }
 
-export function resolveUserColor(id: string): string {
+function resolveUserColor(id: string): string {
   if (id === 'admin') return '#64748b';
   const known = TIER1_AGENT_PROFILES.find((p) => p.id === id);
   if (known) return known.color;
@@ -148,7 +148,7 @@ export function resolveUserColor(id: string): string {
   return FALLBACK_USER_COLORS[Math.abs(hash) % FALLBACK_USER_COLORS.length]!;
 }
 
-export function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsUserTrustLevel {
+function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsUserTrustLevel {
   if (role === 'admin') return 'collaborator';
   return !perms.desktopControl && !perms.shellExec ? 'readonly' : 'collaborator';
 }

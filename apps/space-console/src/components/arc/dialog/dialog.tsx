@@ -20,7 +20,7 @@ export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...p
   return <OpenContext.Provider value={open}><DialogPrimitive.Root {...props} open={open} onOpenChange={setOpen}/></OpenContext.Provider>;
 }
 
-export type DialogLayout = "modal" | "sheet" | "fullscreen";
+type DialogLayout = "modal" | "sheet" | "fullscreen";
 
 export interface DialogContentProps extends ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
   title?: string;

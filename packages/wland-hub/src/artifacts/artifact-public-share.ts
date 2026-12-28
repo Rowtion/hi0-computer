@@ -35,7 +35,7 @@ export interface ArtifactPublicShareManagerOptions {
   fetchImpl?: typeof fetch;
 }
 
-export const DEFAULT_PUBLIC_SHARE_ENDPOINT = 'https://hi0.app';
+const DEFAULT_PUBLIC_SHARE_ENDPOINT = 'https://hi0.app';
 
 const OWNER_KEY_FILE = '.share-owner-key';
 const SHARE_CONFIG_FILE = '.share-config.json';

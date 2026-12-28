@@ -2,7 +2,7 @@ import type { ManagedSessionEvent } from '@hi0/protocol';
 import type { GeminiLiveWorkerMilestone, LiveMidSessionInputMode } from '@hi0/managed-agent';
 import { redactSecretText } from '../redaction.js';
 
-export interface LiveImBridgeTransportLike {
+interface LiveImBridgeTransportLike {
   readonly connected: boolean;
   readonly capabilities: {
     readonly supportsMidSessionInput: boolean;
@@ -12,7 +12,7 @@ export interface LiveImBridgeTransportLike {
   pushWorkerMilestone(milestone: GeminiLiveWorkerMilestone): void;
 }
 
-export interface LiveImBridgeHostLike {
+interface LiveImBridgeHostLike {
   getOrCreateMainSession(): { id: string; sessionKind?: string };
   getSession(sessionId: string): { id: string; sessionKind?: string; title?: string } | null | undefined;
   subscribeEvents(listener: (ev: ManagedSessionEvent) => void): () => void;

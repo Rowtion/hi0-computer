@@ -34,7 +34,7 @@ export {
   type LiveSubtitleStylePatch,
 };
 
-export const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
+const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
 
 export interface SubtitleDisplayPalette {
   primaryColor: string;
@@ -166,13 +166,7 @@ export function resetLiveSubtitleStyle(): LiveSubtitleStyle {
   return currentStyle;
 }
 
-export function reloadLiveSubtitleStyleFromStorageForTest(): LiveSubtitleStyle {
-  currentStyle = readStoredSubtitleStyle();
-  emitChange();
-  return currentStyle;
-}
-
-export function subscribeLiveSubtitleStyle(listener: () => void): () => void {
+function subscribeLiveSubtitleStyle(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

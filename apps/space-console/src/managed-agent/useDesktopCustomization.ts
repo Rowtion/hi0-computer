@@ -34,7 +34,7 @@ export type {
 
 export type DesktopWidgetItem = ProtocolDesktopWidgetItem<Hi0UiDocument>;
 
-export interface DesktopCustomizationSnapshot {
+interface DesktopCustomizationSnapshot {
   loaded: boolean;
   updatedAt: number;
   orbStyle: AgentOrbStyle;
@@ -92,7 +92,7 @@ function applyServerState(raw: unknown): void {
   });
 }
 
-export async function refreshDesktopCustomization(): Promise<void> {
+async function refreshDesktopCustomization(): Promise<void> {
   try {
     const res = await hubFetch('/api/managed/desktop', { cache: 'no-store' });
     if (!res.ok) return;

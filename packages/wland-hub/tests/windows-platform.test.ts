@@ -3266,7 +3266,7 @@ test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace p
   try {
     const driver = new WslVmDriver({
       workspaceDir: dir,
-      dataDir: dir,
+      baseDataDir: dir,
       displayPort: 48080,
       launcherPort: 48081,
     });

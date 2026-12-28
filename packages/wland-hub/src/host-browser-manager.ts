@@ -181,7 +181,7 @@ export const HOST_BROWSER_BLOCKED_FETCH_PATTERNS: ReadonlyArray<{ urlPattern: st
   { urlPattern: 'view-source:*' },
 ];
 
-export const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
+const BLOCKED_EXTERNAL_CDP_METHODS = new Set([
   'Fetch.disable',
   'Fetch.enable',
   'Browser.setDownloadBehavior',

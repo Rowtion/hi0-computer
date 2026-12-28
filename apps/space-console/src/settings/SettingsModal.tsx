@@ -72,9 +72,16 @@ import { NetworkSettingsSection } from './NetworkSettingsSection';
 import { VoiceAndOrbSettingsSection } from './VoiceAndOrbSettingsSection';
 import { WallpaperSettingsSection } from './WallpaperSettingsSection';
 import { UninstallSection } from './UninstallSection';
-import thirdPartyNoticesRaw from '../../../../THIRD_PARTY_NOTICES.md?raw';
 import type { VmLifecycleState } from '../stores/hub-status-store';
 import './settings-macos.css';
+
+let cachedThirdPartyNotices: string | null = null;
+async function loadThirdPartyNotices(): Promise<string> {
+  if (cachedThirdPartyNotices !== null) return cachedThirdPartyNotices;
+  const mod = await import('../../../../THIRD_PARTY_NOTICES.md?raw');
+  cachedThirdPartyNotices = typeof mod.default === 'string' ? mod.default : '';
+  return cachedThirdPartyNotices;
+}
 
 const ConnectorsSettingsSection = lazyWithReload(() =>
   import('./ConnectorsSettingsSection').then((m) => ({ default: m.ConnectorsSettingsSection })),
@@ -231,6 +238,9 @@ export function SettingsModal({
     initialBootstrapSnapshot,
   );
   const [restartingRuntimeUpdate, setRestartingRuntimeUpdate] = useState(false);
+  const [thirdPartyNotices, setThirdPartyNotices] = useState<string>(
+    () => cachedThirdPartyNotices ?? '',
+  );
   const reducedMotion = useReducedMotion() ?? false;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const clearBrowserTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -253,6 +263,19 @@ export function SettingsModal({
       cancelled = true;
     };
   }, [open, route]);
+
+  useEffect(() => {
+    if (!open || route !== 'general/licenses' || thirdPartyNotices) return;
+    let cancelled = false;
+    void loadThirdPartyNotices()
+      .then((text) => {
+        if (!cancelled) setThirdPartyNotices(text);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, route, thirdPartyNotices]);
 
   useEffect(() => {
     if (!requestedRoute) return;
@@ -1590,7 +1613,7 @@ export function SettingsModal({
                   {/* Open Source Licenses */}
                   {currentRoute === 'general/licenses' ? (
                     <div className="hi0-macset__group hi0-macset__notice-card">
-                      <pre className="hi0-macset__notice-pre">{thirdPartyNoticesRaw}</pre>
+                      <pre className="hi0-macset__notice-pre">{thirdPartyNotices}</pre>
                     </div>
                   ) : null}
 
