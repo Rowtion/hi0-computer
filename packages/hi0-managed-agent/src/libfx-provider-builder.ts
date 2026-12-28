@@ -12,6 +12,7 @@ import {
 } from './gemini-decision-router.js';
 import {
   createGoogleInteractionsFetch,
+  type CapturedGoogleProviderError,
   type GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
 } from './google-interactions-fetch.js';
@@ -46,6 +47,7 @@ interface BuildLibfxAgentOptionsParams {
   ) => void | Promise<void>;
   googleToolImages: GoogleToolImageRegistry;
   resolveGoogleRequestedModel: (effectiveDefaultModel: string) => string;
+  onGoogleProviderError?: (error: CapturedGoogleProviderError) => void;
   signaturePrefix?: string;
   includeToolKeyInSignature: boolean;
   customProviderNamePrefix: string;
@@ -70,6 +72,7 @@ export function buildLibfxAgentOptionsAndSignature(
     onOAuthCredentialsRefreshed,
     googleToolImages,
     resolveGoogleRequestedModel,
+    onGoogleProviderError,
     signaturePrefix,
     includeToolKeyInSignature,
     customProviderNamePrefix,
@@ -182,12 +185,14 @@ export function buildLibfxAgentOptionsAndSignature(
     const effectiveDefaultModel = resolveEffectiveGoogleFallbackModel(
       model,
       GOOGLE_ROUTED_FAST_MODEL,
+      config.discoveredModels,
     );
     const libfxModel = resolveLibfxGoogleModelId(effectiveDefaultModel);
     const googleFetch = createGoogleInteractionsFetch({
       registry: googleToolImages,
       upstreamFetch,
       resolveRequestedModel: () => resolveGoogleRequestedModel(effectiveDefaultModel),
+      ...(onGoogleProviderError ? { onProviderError: onGoogleProviderError } : {}),
     });
     return {
       signature: formatSignature('google::native'),

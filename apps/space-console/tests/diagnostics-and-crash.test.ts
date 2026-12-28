@@ -78,8 +78,8 @@ test('formatDoctorReportText produces readable plain-text summary with advice', 
   assert.match(text, /Advice: Install Apple container \(brew install --cask container\)/);
 });
 
-test('support external URLs use allowed hi0.app and Rowtion/hi0-computer origins', () => {
-  assert.equal(HI0_DOCS_URL, 'https://hi0.app');
+test('support external URLs use allowed hi0.dev and Rowtion/hi0-computer origins', () => {
+  assert.equal(HI0_DOCS_URL, 'https://hi0.dev');
   assert.equal(HI0_ISSUES_URL, 'https://github.com/Rowtion/hi0-computer/issues/new');
 });
 

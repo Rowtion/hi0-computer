@@ -1,23 +1,23 @@
-/* Hi0 HIG 2.0 Alert — 12px panel radius, soft semantic surface, Cloud & Abyss contrast */
+/* Hi0 Material Design 3 Alert — 16px Tonal Container Banner */
 .presence { min-width: 0; }
-.alert { display: flex; align-items: flex-start; gap: 10px; border: 1px solid var(--alert-border, var(--hi0-border, var(--border))); border-radius: var(--radius-panel, 12px); padding: 12px 14px; background: var(--alert-bg, var(--hi0-card, var(--surface))); color: var(--hi0-ink, var(--foreground)); }
-.info { --alert-bg: var(--hi0-accent-soft, var(--accent-subtle)); --alert-border: color-mix(in oklab, var(--hi0-accent, var(--accent)) 24%, var(--hi0-border, var(--border))); }
-.success { --alert-bg: var(--hi0-success-soft, rgba(22, 128, 63, 0.11)); --alert-border: color-mix(in oklab, var(--hi0-success, var(--success)) 24%, var(--hi0-border, var(--border))); }
-.warning { --alert-bg: var(--hi0-warning-soft, rgba(181, 102, 10, 0.12)); --alert-border: color-mix(in oklab, var(--hi0-warning, var(--warning)) 26%, var(--hi0-border, var(--border))); }
-.danger { --alert-bg: var(--hi0-danger-soft, rgba(201, 56, 56, 0.11)); --alert-border: color-mix(in oklab, var(--hi0-danger, var(--danger)) 26%, var(--hi0-border, var(--border))); }
+.alert { display: flex; align-items: flex-start; gap: 10px; border: 1px solid var(--alert-border, var(--md-sys-color-outline-variant, transparent)); border-radius: var(--md-sys-shape-corner-lg, 16px); padding: 12px 16px; background: var(--alert-bg, var(--md-sys-color-surface-container, var(--hi0-card))); color: var(--md-sys-color-on-surface, var(--hi0-ink)); }
+.info { --alert-bg: var(--md-sys-color-secondary-container, var(--hi0-accent-soft)); --alert-border: transparent; color: var(--md-sys-color-on-secondary-container, var(--hi0-ink)); }
+.success { --alert-bg: var(--md-sys-color-tertiary-container, var(--hi0-success-soft)); --alert-border: transparent; color: var(--md-sys-color-on-tertiary-container, var(--hi0-ink)); }
+.warning { --alert-bg: var(--hi0-warning-soft, rgba(181, 102, 10, 0.14)); --alert-border: color-mix(in oklab, var(--hi0-warning, var(--warning)) 28%, transparent); }
+.danger { --alert-bg: var(--md-sys-color-error-container, var(--hi0-danger-soft)); --alert-border: transparent; color: var(--md-sys-color-on-error-container, var(--hi0-ink)); }
 .icon, .glyph { position: relative; display: grid; flex: 0 0 auto; place-items: center; }
 .icon { width: 16px; height: 16px; margin-top: 2px; }
 .icon svg { display: block; }
 .copy { flex: 1; min-width: 0; }
 .content { position: relative; }
-.title { position: relative; display: block; color: var(--hi0-ink-strong, var(--foreground)); font-size: var(--text-control, 13px); font-weight: 600; line-height: 1.4; }
+.title { position: relative; display: block; color: inherit; font-size: var(--text-control, 13px); font-weight: 500; line-height: 1.4; }
 .line { display: block; }
-.description { position: relative; margin: 3px 0 0; color: var(--hi0-ink-secondary, var(--text-secondary)); font-size: var(--text-xs, 12px); line-height: 1.45; }
-.info .icon { color: var(--hi0-accent-text, var(--accent)); }
-.success .icon { color: var(--hi0-success, var(--success)); }
+.description { position: relative; margin: 3px 0 0; color: inherit; opacity: 0.88; font-size: var(--text-xs, 12px); line-height: 1.45; }
+.info .icon { color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text)); }
+.success .icon { color: var(--md-sys-color-on-tertiary-container, var(--hi0-success)); }
 .warning .icon { color: var(--hi0-warning, var(--warning)); }
-.danger .icon { color: var(--hi0-danger, var(--danger)); }
-.dismiss { display: grid; width: 26px; height: 26px; flex: 0 0 auto; place-items: center; margin: -4px -5px -4px 0; border: 0; border-radius: var(--radius-xs, 6px); background: transparent; color: var(--hi0-ink-secondary, var(--text-muted)); cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
-.dismiss:active { background: var(--hi0-control-active, var(--surface-muted)); }
-@media (hover: hover) and (pointer: fine) { .dismiss:hover { background: var(--hi0-control-hover, var(--surface-muted)); color: var(--hi0-ink-strong, var(--foreground)); } }
+.danger .icon { color: var(--md-sys-color-on-error-container, var(--hi0-danger)); }
+.dismiss { display: grid; width: 28px; height: 28px; flex: 0 0 auto; place-items: center; margin: -4px -5px -4px 0; border: 0; border-radius: var(--md-sys-shape-corner-full, 9999px); background: transparent; color: inherit; opacity: 0.76; cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), opacity var(--duration-fast) var(--ease-standard); }
+.dismiss:active { background: color-mix(in oklab, currentColor 14%, transparent); }
+@media (hover: hover) and (pointer: fine) { .dismiss:hover { background: color-mix(in oklab, currentColor 10%, transparent); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .dismiss { transition: none; } }

@@ -9,6 +9,7 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  Layers,
   RotateCw,
   Trash2,
   X,
@@ -40,16 +41,17 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
+import { Button, ChromeButton, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
   isIsolatedPreviewOriginUrl,
+  openQuickLookExternalUrl,
   shouldIgnoreQuickLookArrowKey,
   type QuickLookOriginRect,
 } from './quick-look-helpers';
 import './space-quick-look.css';
 
-export { isIsolatedPreviewOriginUrl, type QuickLookOriginRect };
+export { type QuickLookOriginRect };
 
 export interface SpaceQuickLookOverlayProps {
   /** Workspace-relative path (e.g. `out/chart.png`), or null when closed */
@@ -63,6 +65,8 @@ export interface SpaceQuickLookOverlayProps {
   onClose: () => void;
   onSelectPath?: (relPath: string) => void;
   onOutputDeleted?: (relPath: string, mode: 'gallery' | 'disk') => void;
+  /** Optional one-click bridge to turn a static data/doc file into an interactive Artifact window. */
+  onUpgradeToArtifact?: (relPath: string, title: string) => void;
 }
 
 // Fast critically damped spring matching Kites Motion moodboard spec (response ~0.35s, zero overshoot)
@@ -79,7 +83,7 @@ type QuickLookKind =
   | 'code'
   | 'doc';
 
-export interface SpreadsheetSheetData {
+interface SpreadsheetSheetData {
   name: string;
   rows: string[][];
   totalRows: number;
@@ -135,54 +139,6 @@ function isNumericCell(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
   return /^[+-]?[$¥€£]?\s?\d[\d,]*(?:\.\d+)?%?$/.test(trimmed);
-}
-
-export function isMcpEmbedWindow(search?: string): boolean {
-  try {
-    const raw =
-      typeof search === 'string'
-        ? search
-        : typeof window !== 'undefined'
-          ? window.location.search
-          : '';
-    return new URLSearchParams(raw).get('mcp') === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function openQuickLookExternalUrl(
-  rawUrl: string,
-  opts?: {
-    win?: {
-      location?: { search?: string; href?: string };
-      parent?: { postMessage?: (message: unknown, targetOrigin: string) => void } | null;
-      open?: (url: string, target?: string, features?: string) => unknown;
-    };
-  },
-): void {
-  const win = opts?.win ?? (typeof window !== 'undefined' ? window : undefined);
-  if (!win) return;
-  let resolvedUrl = rawUrl.trim();
-  if (!/^https?:\/\//i.test(resolvedUrl) && win.location?.href) {
-    try {
-      resolvedUrl = new URL(resolvedUrl, win.location.href).href;
-    } catch {
-      // Keep rawUrl if URL resolution fails
-    }
-  }
-  if (!/^https?:\/\//i.test(resolvedUrl)) {
-    return;
-  }
-  if (isMcpEmbedWindow(win.location?.search ?? '') && win.parent && win.parent !== win) {
-    try {
-      win.parent.postMessage?.({ type: 'hi0-mcp-open-url', url: resolvedUrl }, '*');
-      return;
-    } catch {
-      // Fall through to window.open
-    }
-  }
-  win.open?.(resolvedUrl, '_blank', 'noopener,noreferrer');
 }
 
 interface HtmlPreviewState {
@@ -329,6 +285,7 @@ function SpaceQuickLookOverlayBody({
   onClose,
   onSelectPath,
   onOutputDeleted,
+  onUpgradeToArtifact,
   filePath: _filePath,
   ref,
   ...dialogProps
@@ -401,7 +358,7 @@ function SpaceQuickLookOverlayBody({
   const browsableList = useMemo(
     () =>
       recentOutputs
-        .filter((o) => !o.isDirectory)
+        .filter((o) => !o.isDirectory && !normalizeWorkspaceRel(o.path).startsWith('artifact:'))
         .map((o) => ({ item: o, rel: normalizeWorkspaceRel(o.path) })),
     [recentOutputs],
   );
@@ -1148,7 +1105,7 @@ function SpaceQuickLookOverlayBody({
                       ref={htmlIframeRef}
                       src={isolatedHtmlUrl}
                       title={activeMeta.name}
-                      sandbox="allow-scripts allow-forms allow-popups"
+                      sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
                       className="hi0-ql-iframe"
                     />
                   ) : htmlPreview.fallbackText !== null && htmlPreview.path === activeMeta.rel ? (
@@ -1356,11 +1313,33 @@ function SpaceQuickLookOverlayBody({
             transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
             onClick={(ev) => ev.stopPropagation()}
           >
+            {onUpgradeToArtifact &&
+            (activeMeta.kind === 'data' ||
+              activeMeta.kind === 'spreadsheet' ||
+              activeMeta.kind === 'markdown') ? (
+              <ChromeButton
+                type="button"
+                className="hi0-ql-tool-btn"
+                data-tone="primary"
+                data-action="ql-upgrade-artifact"
+                onClick={() => onUpgradeToArtifact(activeMeta.rel, activeMeta.title)}
+              >
+                <Layers size={13} aria-hidden="true" />
+                <span>{t('quickLook.upgradeToArtifact')}</span>
+              </ChromeButton>
+            ) : null}
             <a
               href={downloadUrl}
               download={activeMeta.name}
               className="hi0-ql-tool-btn"
-              data-tone="primary"
+              data-tone={
+                onUpgradeToArtifact &&
+                (activeMeta.kind === 'data' ||
+                  activeMeta.kind === 'spreadsheet' ||
+                  activeMeta.kind === 'markdown')
+                  ? undefined
+                  : 'primary'
+              }
               data-action="ql-download"
               style={{ textDecoration: 'none' }}
             >

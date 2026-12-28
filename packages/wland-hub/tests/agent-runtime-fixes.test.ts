@@ -1717,3 +1717,132 @@ test('classifyFloatingDialogs floats wide wizards and GTK file choosers while ra
   assert.equal(focusCalls.length, 0);
   assert.ok(pointerCalls.some((p) => p.action === 'click' && p.x === 140 && p.y === 148));
 });
+
+test('QA regression: app_window close routes CDP targetId passed via windowId and never closes unrelated Wayland window on miss', async () => {
+  const arbiter = new InputArbiter();
+  const closedCdpTargets: string[] = [];
+  const closedWaylandKeys: string[] = [];
+  const footWin = {
+    key: 'c22s3',
+    conn: 22,
+    surface: 3,
+    appId: 'foot',
+    title: 'foot',
+    x: 644,
+    y: 36,
+    originX: 644,
+    originY: 36,
+    width: 627,
+    height: 636,
+    z: 1,
+    focused: true,
+    minimized: false,
+    maximized: false,
+    hidden: false,
+  };
+  const fakeShadow = {
+    async ensureConnected() {
+      return {};
+    },
+    windows() {
+      return [footWin];
+    },
+    findWindow() {
+      return footWin;
+    },
+    async windowAction(q: { windowId?: string }, action: string) {
+      if (action === 'close') closedWaylandKeys.push(q.windowId ?? 'focused');
+      return footWin;
+    },
+  } as unknown as ShadowCompositor;
+
+  const vm = makeBaseVm({
+    async cdpTargets() {
+      return [
+        {
+          targetId: '35B55AE99C49D24E6DC68259DC3EB829',
+          type: 'page',
+          title: 'Hacker News',
+          url: 'https://news.ycombinator.com/',
+        },
+      ];
+    },
+    async cdpCommand<T>(method: string, params?: Record<string, unknown>) {
+      if (method === 'Target.closeTarget' && typeof params?.targetId === 'string') {
+        closedCdpTargets.push(params.targetId);
+        return { ok: true, result: { success: true } as T };
+      }
+      return { ok: true, result: {} as T };
+    },
+  });
+
+  const runtime = createMcpRuntime({ arbiter, vm, shadow: fakeShadow });
+
+  // 1. Passing a CDP targetId via windowId closes that browser tab and leaves Wayland foot untouched
+  const cdpClose = await runtime.executeTool('app_window', {
+    action: 'close',
+    windowId: '35B55AE99C49D24E6DC68259DC3EB829',
+  });
+  assert.equal(cdpClose.ok, true);
+  assert.deepEqual(closedCdpTargets, ['35B55AE99C49D24E6DC68259DC3EB829']);
+  assert.deepEqual(closedWaylandKeys, []);
+
+  // 2. Passing a nonexistent windowId returns WINDOW_NOT_FOUND instead of killing focused foot
+  const missClose = await runtime.executeTool('app_window', {
+    action: 'close',
+    windowId: 'NONEXISTENT_ID_12345',
+  });
+  assert.equal(missClose.ok, false);
+  assert.equal(missClose.error?.code, 'WINDOW_NOT_FOUND');
+  assert.deepEqual(closedWaylandKeys, []);
+});
+
+test('QA regression: classifyStepForPhase infers write/edit action from workspace_files summary instead of mislabeling as Read', async () => {
+  const { classifyStepForPhase } = await import('../src/trace-phases.js');
+  const classified = classifyStepForPhase(
+    {
+      tool: 'workspace_files',
+      summary: 'write_file hn-top3.md',
+      status: 'ok',
+      outputTail: '',
+    },
+    { content: '# Top 3' },
+  );
+  assert.equal(classified.kind, 'edit');
+  assert.equal(classified.singleTitle, 'Wrote hn-top3.md');
+});
+
+test('QA regression: ActivitySessionTracker reuses generated sessionId/traceId on nested hi0_execute RPCs instead of spawning duplicate orphan running sessions', async () => {
+  const { ActivitySessionTracker } = await import('../src/activity.js');
+  const tracker = new ActivitySessionTracker();
+
+  // 1. Stateless external MCP call starts without sessionId -> tracker generates traceId and uses it as sessionId
+  const meta = tracker.peekLiveMeta({
+    userId: 'qa-external-agent',
+    client: 'qa-external-agent',
+    title: 'Verify safe window close',
+  });
+  assert.equal(meta.sessionId, meta.traceId);
+
+  // 2. Nested RPC / step completion passes back `sessionId: meta.sessionId` -> MUST resolve the same session, never fork a second orphan
+  const recorded = tracker.recordCompletedActivity({
+    actionId: 'act_qa_1',
+    sessionId: meta.sessionId,
+    userId: 'qa-external-agent',
+    client: 'qa-external-agent',
+    tier: 'T0',
+    tool: 'hi0_execute',
+    summary: 'Verify safe window close',
+    status: 'ok',
+    outputTail: '',
+    startedAt: Date.now() - 20,
+    finishedAt: Date.now(),
+    elapsedMs: 20,
+  });
+  assert.equal(recorded.traceId, meta.traceId);
+
+  const recent = tracker.listRecentSessions(10);
+  assert.equal(recent.length, 1);
+  assert.equal(recent[0]!.sessionId, meta.sessionId);
+  assert.equal(recent[0]!.status, 'ok');
+});

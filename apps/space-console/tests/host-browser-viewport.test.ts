@@ -236,8 +236,8 @@ test('computeCdpModifiers, mouse buttons, key payload builder, backoff, and WS U
     'ws://127.0.0.1:19876/ws/host-browser?clientId=local-console',
   );
   assert.equal(
-    buildHostBrowserWsUrl('https:', 'demo.hi0.app', 'mcp-console'),
-    'wss://demo.hi0.app/ws/host-browser?clientId=mcp-console',
+    buildHostBrowserWsUrl('https:', 'demo.hi0.dev', 'mcp-console'),
+    'wss://demo.hi0.dev/ws/host-browser?clientId=mcp-console',
   );
   assert.equal(
     buildHostBrowserWsUrl('http:', '127.0.0.1:19876', 'local-console', { stateOnly: true }),
@@ -902,9 +902,11 @@ test('HostBrowserViewport IME controller exits capture on Shift+Escape without b
   assert.equal(exitCount, 2);
   assert.equal(sent.length, 0);
 
-  // 4. CSS defines a visible 2px inset focus ring on :focus-within using var(--hi0-accent)
+  // 4. CSS reserves focus ring strictly for keyboard :focus-visible (never persistent blue ring on mouse clicks)
+  //    and keeps .hi0-host-browser-kbd-hint screen-reader-only without floating visual clutter on the canvas.
   const css = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
-  assert.match(css, /\.hi0-host-browser-viewport:focus-within(?:::after)?\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
+  assert.match(css, /\.hi0-host-browser-canvas:focus-visible\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
+  assert.match(css, /\.hi0-host-browser-kbd-hint\s*\{[\s\S]*?clip:\s*rect\(0,\s*0,\s*0,\s*0\)/);
 });
 
 test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop viewport for narrow sidebars with zero black letterbox bars', async () => {
@@ -1730,7 +1732,7 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
   );
   assert.match(spatialHtml, /data-canvas-fullscreen="true"/);
-  assert.match(spatialHtml, /width:100vw;height:100vh/);
+  assert.match(spatialHtml, /width:100%;height:100%/);
   assert.doesNotMatch(
     spatialHtml,
     /hi0-browser-tabbar/,
@@ -2619,5 +2621,61 @@ test('createHostBrowserInputCoalescer defers layout reads, coalesces wheel delta
   interactive = false;
   runFrames();
   assert.equal(sent.length, 0, 'non-interactive flush must not send queued wheel events');
+});
+
+test('Agent cursor resolves in HUMAN_TAKEOVER for browser actions while yielding stage-level highlights, and omnibar keeps host+path joined with zero gap', async () => {
+  const { resolveHostBrowserPointerHighlight } = await import('../src/components/HostBrowserViewport');
+
+  const liveBrowserAction = resolveHostBrowserPointerHighlight({
+    isHostBrowserMode: true,
+    browserVisible: true,
+    isAgentControl: false,
+    actionHighlight: {
+      x: 420,
+      y: 260,
+      width: 0,
+      height: 0,
+      space: 'viewport_logical',
+      kind: 'click',
+      windowKey: 'host-browser',
+      userDisplayName: 'Hi0',
+      summary: '点击网页元素',
+    },
+    targetsNonBrowserWayland: false,
+    hostBrowserCursor: null,
+  });
+  assert.ok(liveBrowserAction, 'Browser action highlights must render even in HUMAN_TAKEOVER (Live Voice)');
+  assert.equal(liveBrowserAction.userDisplayName, 'Hi0');
+
+  const stageDockAction = resolveHostBrowserPointerHighlight({
+    isHostBrowserMode: true,
+    browserVisible: true,
+    isAgentControl: false,
+    actionHighlight: {
+      x: 760,
+      y: 130,
+      width: 0,
+      height: 0,
+      space: 'viewport_logical',
+      kind: 'move',
+      windowKey: 'stage',
+      userDisplayName: 'Hi0',
+      summary: '正在构建 五子棋游戏',
+    },
+    targetsNonBrowserWayland: false,
+    hostBrowserCursor: null,
+  });
+  assert.equal(stageDockAction, null, 'Stage-level highlights must render on desktop stage layer, not clipped inside browser canvas');
+
+  const browserWinSrc = readFileSync(
+    resolve(import.meta.dirname, '../src/components/Hi0BrowserWindow.tsx'),
+    'utf8',
+  );
+  const browserCss = readFileSync(
+    resolve(import.meta.dirname, '../src/components/hi0-browser.css'),
+    'utf8',
+  );
+  assert.match(browserWinSrc, /<span className="hi0-browser-url-text">/);
+  assert.match(browserCss, /\.hi0-browser-url-text\s*\{[^}]*gap:\s*0;/s);
 });
 

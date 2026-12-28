@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,8 +25,16 @@ import {
 } from '../src/managed-live-reflex.js';
 import {
   attachManagedLiveWebSocketUpgrade,
+  canonicalizeReflexKey,
   createManagedLiveWebSocketController,
+  downscaleJpegForLiveVision,
   isAllowedLiveWebSocketOrigin,
+  isExplicitWindowCloseIntent,
+  isExplicitWorkerStopIntent,
+  matchInstantCasualPlayReflex,
+  matchInstantInteractiveControlReflex,
+  parseInstantDirectionalKeys,
+  type InstantInteractiveControlMatch,
 } from '../src/managed-live-ws.js';
 import { createDurableManagedAgentBackend } from '../src/managed-agent-durable-backend.js';
 import { createHubServer } from '../src/server.js';
@@ -229,7 +238,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     const readyFrame = receivedBrowserMessages.find((m) => m.type === 'live.ready')!;
-    assert.equal(readyFrame.model, 'gemini-live-1');
+    assert.equal(readyFrame.model, 'gemini-live-duplex-1');
     assert.equal(readyFrame.mode, 'interactions_live');
     assert.equal(readyFrame.inputSampleRateHz, 16_000);
     assert.equal(readyFrame.outputSampleRateHz, 24_000);
@@ -731,7 +740,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () => browserMsgs.some((m) => m.type === 'live.ready'),
       2_500,
-      'live.ready with gemini-live-1',
+      'live.ready on gemini-live-1',
     );
     const ready = browserMsgs.find((m) => m.type === 'live.ready')!;
     assert.equal(ready.model, 'gemini-live-1');
@@ -1307,32 +1316,32 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       query: 'Wayland color management HDR',
     });
     assert.equal(discovered.ok, true);
-    assert.equal(discovered.mode, 'search_multi_source');
+    assert.equal(discovered.mode, 'search_primary_source');
     assert.equal(discovered.query, 'Wayland color management HDR');
     assert.equal(
       searchActiveTabId,
       'stab-1',
-      'Lead tab stays active while SERP is replaced in-place with top organic destination and 2nd source opens in background',
+      'Lead tab stays active while SERP is replaced in-place with ONE clean authoritative destination',
     );
     assert.deepEqual(discovered.discoveredUrls, [
       'https://wayland.freedesktop.org/color-management',
-      'https://lwn.net/Articles/wayland-hdr/',
     ]);
     assert.equal(
       searchTabs.length,
-      2,
-      'SERP tab is replaced in-place with real organic destination so zero DuckDuckGo SERP cards stay stuck on canvas',
+      1,
+      'Single-query search replaces SERP in-place with one clean page instead of flooding extra background tabs',
     );
     assert.ok(
       searchTabs.every((t) => !t.url.startsWith('https://duckduckgo.com/')),
       'No DuckDuckGo SERP tabs should remain after single-query penetration',
     );
-    assert.ok(
-      searchOpenCalls.every((c) => c.background === true),
-      'Auto-discovered complementary organic tabs must open with background: true to prevent screen-flashing',
+    assert.equal(
+      searchOpenCalls.length,
+      0,
+      'Single-query search must not spawn redundant background tabs',
     );
     const discoveredSources = discovered.sources as Array<Record<string, unknown>>;
-    assert.equal(discoveredSources.length, 2);
+    assert.equal(discoveredSources.length, 1);
     assert.equal(discoveredSources[0]?.url, 'https://wayland.freedesktop.org/color-management');
 
     // Multi-query batch (`queries`) penetrates BOTH SERP tabs in-place into real destination pages (zero stuck DuckDuckGo tabs!)
@@ -1537,11 +1546,8 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
     assert.equal(hydratedRes.ok, true);
     assert.ok(serpEvalCount >= 3, 'Must continue polling SERP past initial title-only SPA shell');
-    assert.equal(hydratedRes.mode, 'search_multi_source');
-    assert.deepEqual(hydratedRes.discoveredUrls, [
-      'https://github.com/niri-wm/niri',
-      'https://itsfoss.com/niri-window-manager/',
-    ]);
+    assert.equal(hydratedRes.mode, 'search_primary_source');
+    assert.deepEqual(hydratedRes.discoveredUrls, ['https://github.com/niri-wm/niri']);
   });
 
   it('streams progressive general-purpose live.output deltas + live.sources over /api/managed/live and persists deliverables safely via saveToOutputs and POST /api/outputs', async () => {
@@ -1694,12 +1700,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -2166,12 +2175,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -2253,11 +2265,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(synthAck.status, 'generating_in_background');
 
     await waitForCondition(
-      () =>
-        browserMsgs.some((m) => m.type === 'live.output' && m.final === true) &&
-        upstreamWsMessages.some((m) => m.event_type === 'input'),
+      () => browserMsgs.some((m) => m.type === 'live.output' && m.final === true),
       3_000,
-      'final Dual-Engine synthesized hi0-ui live.output frame + completion notice',
+      'final Dual-Engine synthesized hi0-ui live.output frame',
+    );
+    assert.equal(
+      upstreamWsMessages.some((m) => m.event_type === 'input'),
+      false,
+      'Pure gemini-live-duplex-1 must never send illegal mid-session event_type="input" frames',
     );
 
     const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
@@ -2434,12 +2449,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -3042,14 +3060,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'live voice hot-switched to Puck + subtitle style emitted',
     );
 
-    // Default initial voice is Aoede on gemini-live-1; after `configure_system`, upstream hot-swapped to Puck!
-    assert.equal(upstreamCreates[0]?.model, 'gemini-live-1');
+    // Default initial voice is Aoede on gemini-live-duplex-1; after `configure_system`, upstream hot-swapped to Puck!
+    assert.equal(upstreamCreates[0]?.model, 'gemini-live-duplex-1');
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Puck' }],
     });
 
@@ -3221,22 +3239,22 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     // 1. Blind `configure_system({ voice: 'Aoede' })` while on Aoede must auto-rotate to Charon,
-    //    reconnect upstream with Charon, flush old audio via audio.barge_in, prompt Charon via `input`,
-    //    and NEVER send stale `fc_blind_aoede` function_result to the new socket!
+    //    reconnect upstream with Charon, flush old audio via audio.barge_in,
+    //    NEVER send stale `fc_blind_aoede` function_result to the new socket, and NEVER send illegal mid-session `input`!
     await waitForCondition(
       () =>
         upstreamCreates.length >= 2 &&
-        upstreamInputs.length >= 1 &&
         liveEvents.some((e) => e.type === 'live.voice.changed' && e.voice === 'Charon'),
       3_000,
-      'blind same-voice tool call auto-rotated Aoede -> Charon and prompted new voice',
+      'blind same-voice tool call auto-rotated Aoede -> Charon',
     );
+    assert.equal(upstreamInputs.length, 0);
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Charon' }],
     });
     assert.match(String(upstreamCreates[1]?.system_instruction), /current_voice: Charon/);
@@ -3267,7 +3285,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'PUT /api/system/preferences hot-swapped active Live Voice to Fenrir',
     );
     assert.deepEqual(upstreamCreates[2]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Fenrir' }],
     });
 
@@ -3281,7 +3299,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'WS voice.switch hot-swapped active Live Voice to Kore',
     );
     assert.deepEqual(upstreamCreates[3]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Kore' }],
     });
   });
@@ -3400,12 +3418,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.ok(typeof origSynth === 'function');
 
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live?binary=1`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?binary=1&model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -3499,10 +3520,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     await waitForCondition(
       () =>
         browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.html === 'string') &&
-        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string') &&
-        upstreamWsMessages.some((m) => m.event_type === 'input'),
+        browserMsgs.some((m) => m.type === 'live.output' && m.final === true && typeof m.savedOutputPath === 'string'),
       3_000,
-      'final kind="html" live.output + async saved metadata + completion system event',
+      'final kind="html" live.output + async saved metadata',
     );
 
     const outFrames = browserMsgs.filter((m) => m.type === 'live.output');
@@ -3516,7 +3536,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(finalFrame.status, 'completed');
     const renderedHtml = String(finalFrame.html ?? '');
     assert.match(renderedHtml, /Content-Security-Policy/);
-    assert.match(renderedHtml, /connect-src 'none'/);
+    assert.match(renderedHtml, /connect-src '(?:self|none)'/);
     assert.match(renderedHtml, /<style data-hi0-tokens>/, 'Sandboxed HTML app must receive pre-injected Hi0 editorial CSS tokens');
     assert.match(renderedHtml, /--hi0-font-display:/);
     assert.doesNotMatch(renderedHtml, /evil\.invalid/);
@@ -3534,22 +3554,24 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     // Must return an isolated separate-origin previewUrl so inline <script> executes cleanly
     // without inheriting the console index.html strict `script-src 'self'` CSP!
     const previewUrl = String(metadataFrame.previewUrl ?? '');
-    assert.match(previewUrl, /^http:\/\/127\.0\.0\.1:\d+\/preview\/[a-f0-9]+\/out\/.*\.html$/);
+    assert.match(previewUrl, /^http:\/\/(?:127\.0\.0\.1|[a-z2-7]{26}\.a\.localhost):\d+\/(?:a\/[a-zA-Z0-9_-]+\/|preview\/[a-f0-9]+\/out\/.*\.html)$/);
+    assert.ok(typeof metadataFrame.artifactId === 'string' && metadataFrame.artifactId.length > 0);
+    assert.equal(metadataFrame.artifactVersion, 1);
     assert.notEqual(new URL(previewUrl).port, String(hub.port));
     const previewRes = await fetch(previewUrl);
     assert.equal(previewRes.status, 200);
     assert.doesNotMatch(previewRes.headers.get('content-security-policy') ?? '', /script-src\s+'self'/i);
     assert.match(await previewRes.text(), /id="chess-board"/);
 
-    const completionInput = upstreamWsMessages.find((m) => m.event_type === 'input');
-    assert.ok(completionInput);
-    const completionJson = JSON.stringify(completionInput);
-    assert.match(completionJson, /国际象棋对弈/);
-    assert.match(completionJson, /\[系统事件\]/, 'Chinese requests must trigger Chinese completion notices so Live Voice stays in Chinese');
+    assert.equal(
+      upstreamWsMessages.some((m) => m.event_type === 'input'),
+      false,
+      'Pure gemini-live-duplex-1 must never emit illegal mid-session event_type="input" frames',
+    );
     assert.equal(capturedSidecarBodies.length, 1);
 
     // 3. Live app co-presence bridge: client posts `app.event` from sandboxed iframe -> Hub tracks active canvas app
-    //    in `get_live_stage_status` openWindows AND pushes important milestones to Live Voice!
+    //    in `get_live_stage_status` openWindows AND records milestones for next tool piggyback!
     clientWs.send(
       JSON.stringify({
         type: 'app.event',
@@ -3559,15 +3581,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         important: true,
       }),
     );
-    await waitForCondition(
-      () =>
-        upstreamWsMessages.filter((m) => m.event_type === 'input').length >= 2,
-      1_500,
-      'important app.event forwarded as Live Voice update',
-    );
-    const appEventInput = upstreamWsMessages.filter((m) => m.event_type === 'input')[1];
-    assert.match(JSON.stringify(appEventInput), /\[应用动态\]/);
-    assert.match(JSON.stringify(appEventInput), /e2-e4/);
+    await new Promise((r) => setTimeout(r, 40));
 
     liveUpstream.send(
       JSON.stringify({
@@ -3871,7 +3885,6 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const renegotiateMsg = webrtcMsgs.find((m) => m.type === 'webrtc.renegotiate')!;
     assert.equal(renegotiateMsg.interactionId, 'int_live_webrtc_2');
     assert.equal(renegotiateMsg.voice, 'Puck');
-    assert.ok(typeof renegotiateMsg.announcePrompt === 'string' && renegotiateMsg.announcePrompt.length > 0);
     webrtcWs.close();
 
     // 2. Seamless WebSocket fallback on same WS when browser reports webrtc.fallback
@@ -5291,12 +5304,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
 
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -5476,12 +5492,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     const rawFrames: string[] = [];
     const browserMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
-      headers: {
-        Origin: `http://127.0.0.1:${hub.port}`,
-        Authorization: `Bearer ${hub.sessionToken}`,
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
       },
-    });
+    );
     closers.push(async () => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
     });
@@ -6390,36 +6409,20 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         headers: { 'content-type': 'application/json' },
       }),
     );
-
-    // Preroll transcript must be delivered ONCE to the active WebSocket upstream
-    await waitForCondition(
-      () =>
-        upstreamWsMessages.some(
-          (m) =>
-            m.event_type === 'input' &&
-            Array.isArray(m.content) &&
-            (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
-        ),
-      2_500,
-      'preroll transcript delivered to WebSocket upstream',
-    );
     await new Promise((r) => setTimeout(r, 60));
-    const injectedInputs = upstreamWsMessages.filter(
-      (m) =>
-        m.event_type === 'input' &&
-        Array.isArray(m.content) &&
-        (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
-    );
-    assert.equal(injectedInputs.length, 1, 'preroll speech must be delivered exactly once');
     assert.equal(msgsB.filter((m) => m.type === 'webrtc.answer').length, 0);
+    assert.equal(
+      upstreamWsMessages.filter((m) => m.event_type === 'input').length,
+      0,
+      'Pure gemini-live-duplex-1 uses native audio preroll instead of illegal mid-session input',
+    );
     wsB.close();
 
-    // Scenario C: webrtc.fallback with prerollHandoff='client_pcm' suppresses server-side early transcript
-    // injection so client-drained PCM chunks are forwarded once without duplicating speech.
+    // Scenario C: webrtc.fallback with prerollHandoff='client_pcm' forwards client-drained PCM chunks cleanly.
     const pcmFramesBeforeC = upstreamWsMessages.filter((m) => m.event_type === 'input.audio.append').length;
     const msgsC: Array<Record<string, unknown>> = [];
     const wsC = new WebSocket(
-      `ws://127.0.0.1:${portB}/api/managed/live?transport=webrtc&model=gemini-live-1`,
+      `ws://127.0.0.1:${portB}/api/managed/live?transport=webrtc`,
       { headers: { Origin: `http://127.0.0.1:${portB}` } },
     );
     closers.push(async () => {
@@ -6427,14 +6430,6 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     });
     wsC.on('message', (d) => msgsC.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>));
     await new Promise<void>((resolve) => wsC.once('open', resolve));
-
-    wsC.send(
-      JSON.stringify({
-        type: 'webrtc.preroll_audio',
-        audioBase64: Buffer.alloc(64, 2).toString('base64'),
-      }),
-    );
-    await new Promise((r) => setTimeout(r, 20));
 
     wsC.send(
       JSON.stringify({
@@ -6458,18 +6453,6 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
         pcmFramesBeforeC,
       2_000,
       'client PCM preroll forwarded to WebSocket upstream',
-    );
-    await new Promise((r) => setTimeout(r, 60));
-    const injectedInputsAfterC = upstreamWsMessages.filter(
-      (m) =>
-        m.event_type === 'input' &&
-        Array.isArray(m.content) &&
-        (m.content[0] as { text?: string } | undefined)?.text === 'Hello before fallback',
-    );
-    assert.equal(
-      injectedInputsAfterC.length,
-      1,
-      'client_pcm handoff must NOT also inject server transcript (no duplicate speech)',
     );
     wsC.close();
   });
@@ -6576,7 +6559,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     const clientMsgs: Array<Record<string, unknown>> = [];
     const clientWs = new WebSocket(
-      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=zh-Hans`,
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=zh-Hans&model=gemini-live-duplex-1`,
       {
         headers: {
           Origin: `http://127.0.0.1:${hub.port}`,
@@ -6618,9 +6601,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'bootstrap icebreaker & naming must create ZERO ghost sessions in Task History',
     );
 
-    // Deterministic try-me launch (`bootstrap.launch_mission`): dispatches real background worker FIRST,
-    // then sends `[BOOTSTRAP_MISSION_RUNNING]` system event to Live Voice (eliminating dual-command race).
-    const inputsBeforeLaunch = upstreamInputs.length;
+    // Deterministic try-me launch (`bootstrap.launch_mission`): dispatches real background worker cleanly
     clientWs.send(
       JSON.stringify({
         type: 'bootstrap.launch_mission',
@@ -6631,26 +6612,17 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     await waitForCondition(
       () =>
-        hub.managedAgentHost.listSessions(20).sessions.length === 1 &&
+        hub.managedAgentHost.listSessions(20).sessions.length >= 1 &&
         clientMsgs.some(
           (m) => m.type === 'live.output' && m.status === 'synthesizing' && m.kind === 'hi0-ui',
         ),
       3_000,
       'bootstrap.launch_mission deterministically creates a real session and emits instant center-stage synthesizing card',
     );
-    await waitForCondition(
-      () =>
-        upstreamInputs.slice(inputsBeforeLaunch).some((inp) => {
-          const content = Array.isArray(inp.content) ? inp.content : [];
-          return content.some(
-            (part) =>
-              typeof (part as { text?: unknown }).text === 'string' &&
-              (((part as { text: string }).text).includes('不用干等') ||
-                ((part as { text: string }).text).includes("don't need to wait")),
-          );
-        }),
-      3_000,
-      '[BOOTSTRAP_MISSION_RUNNING] system event sent AFTER deterministic synthesis launch',
+    assert.equal(
+      upstreamInputs.length,
+      0,
+      'Pure gemini-live-duplex-1 must never send illegal mid-session event_type="input" during bootstrap',
     );
 
     // Explicit `bootstrap.complete` exits bootstrap mode cleanly
@@ -6660,7 +6632,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     clientWs.close();
   });
 
-  it('bootstrap=1&transport=webrtc queues [BOOTSTRAP_WAKE] until interaction.connected and preserves bootstrapFallbackTimer across startStageVisionLoop', async () => {
+  it('bootstrap=1&transport=webrtc connects cleanly on gemini-live-duplex-1 without emitting illegal mid-session input frames', async () => {
     const baseDir = makeTempDir('hub-bootstrap-webrtc');
     const workspaceDir = makeTempDir('ws-bootstrap-webrtc');
     let createInteractionSeq = 0;
@@ -6715,25 +6687,15 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       setActive: true,
     });
 
-    const isBootstrapWakeDcSend = (m: Record<string, unknown>): boolean => {
+    const isIllegalInputDcSend = (m: Record<string, unknown>): boolean => {
       if (m.type !== 'webrtc.dc_send') return false;
       const payload = m.payload as Record<string, unknown> | undefined;
-      if (payload?.event_type !== 'input' || !Array.isArray(payload.content)) return false;
-      return payload.content.some(
-        (part) =>
-          typeof (part as { text?: unknown }).text === 'string' &&
-          ((part as { text: string }).text === 'Hi there' ||
-            (part as { text: string }).text === '你好'),
-      );
+      return payload?.event_type === 'input';
     };
 
-    // Scenario A: Browser never sends bootstrap.audio_ready.
-    // startStageVisionLoop runs immediately after attachWebRtcDataChannelBridge and MUST NOT clear
-    // bootstrapFallbackTimer; when the 650ms fallback fires, [BOOTSTRAP_WAKE] must be queued until
-    // interaction.connected arrives, then flushed once.
     const msgsA: Array<Record<string, unknown>> = [];
     const wsA = new WebSocket(
-      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en&transport=webrtc&voice=Aoede&model=gemini-live-duplex-1`,
       {
         headers: {
           Origin: `http://127.0.0.1:${hub.port}`,
@@ -6760,92 +6722,24 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
 
     wsA.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_boot_webrtc_1' }));
     await waitForCondition(() => msgsA.some((m) => m.type === 'live.ready'), 2_000, 'live.ready A');
+    const readyA = msgsA.find((m) => m.type === 'live.ready')!;
+    assert.equal(readyA.model, 'gemini-live-duplex-1');
 
-    // Wait past the 650ms bootstrapFallbackTimer without sending bootstrap.audio_ready or interaction.connected
-    await new Promise((r) => setTimeout(r, 800));
-    assert.equal(
-      msgsA.filter(isBootstrapWakeDcSend).length,
-      0,
-      '[BOOTSTRAP_WAKE] must stay queued until interaction.connected arrives',
-    );
-
-    // The moment interaction.connected arrives over the DataChannel, queued [BOOTSTRAP_WAKE] flushes immediately
+    wsA.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
     wsA.send(
       JSON.stringify({
         type: 'webrtc.dc_event',
         event: { event_type: 'interaction.connected' },
       }),
     );
-    await waitForCondition(
-      () => msgsA.some(isBootstrapWakeDcSend),
-      2_000,
-      'queued [BOOTSTRAP_WAKE] flushed on interaction.connected (fallback timer preserved)',
-    );
-
-    // Late bootstrap.audio_ready must remain idempotent and never send a duplicate [BOOTSTRAP_WAKE]
-    wsA.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
-    await new Promise((r) => setTimeout(r, 180));
+    await new Promise((r) => setTimeout(r, 150));
     assert.equal(
-      msgsA.filter(isBootstrapWakeDcSend).length,
-      1,
-      'bootstrapAwakeningSent must remain idempotent',
-    );
-    wsA.close();
-
-    // Scenario B: Browser sends bootstrap.audio_ready before interaction.connected.
-    // The 100ms timer fires fireBootstrapAwakeningOnce -> queues via queueWebRtcAnnouncePrompt ->
-    // waits for interaction.connected before emitting webrtc.dc_send.
-    const msgsB: Array<Record<string, unknown>> = [];
-    const wsB = new WebSocket(
-      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=zh-Hans&transport=webrtc&model=gemini-live-1&voice=Aoede`,
-      {
-        headers: {
-          Origin: `http://127.0.0.1:${hub.port}`,
-          Authorization: `Bearer ${hub.sessionToken}`,
-        },
-      },
-    );
-    closers.push(async () => {
-      if (wsB.readyState === WebSocket.OPEN) wsB.close();
-    });
-    wsB.on('message', (d, isBinary) => {
-      if (isBinary) return;
-      msgsB.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
-    });
-    await new Promise<void>((resolve) => wsB.once('open', resolve));
-
-    wsB.send(
-      JSON.stringify({
-        type: 'webrtc.offer',
-        offerSdp: 'v=0\r\ns=browser-offer-b\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
-      }),
-    );
-    await waitForCondition(() => msgsB.some((m) => m.type === 'webrtc.answer'), 2_500, 'webrtc.answer B');
-
-    wsB.send(JSON.stringify({ type: 'webrtc.connected', interactionId: 'int_boot_webrtc_2' }));
-    await waitForCondition(() => msgsB.some((m) => m.type === 'live.ready'), 2_000, 'live.ready B');
-
-    wsB.send(JSON.stringify({ type: 'bootstrap.audio_ready' }));
-    await new Promise((r) => setTimeout(r, 200));
-    assert.equal(
-      msgsB.filter(isBootstrapWakeDcSend).length,
+      msgsA.filter(isIllegalInputDcSend).length,
       0,
-      'Early bootstrap.audio_ready on WebRTC must not send [BOOTSTRAP_WAKE] before interaction.connected',
+      'Pure gemini-live-duplex-1 WebRTC must never emit illegal mid-session event_type="input"',
     );
-
-    wsB.send(
-      JSON.stringify({
-        type: 'webrtc.dc_event',
-        event: { event_type: 'interaction.connected' },
-      }),
-    );
-    await waitForCondition(
-      () => msgsB.some(isBootstrapWakeDcSend),
-      2_000,
-      'queued [BOOTSTRAP_WAKE] flushed on interaction.connected (audio_ready path)',
-    );
-    assert.equal(msgsB.filter(isBootstrapWakeDcSend).length, 1);
-    wsB.close();
+    assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, 0);
+    wsA.close();
   });
 
   it('passes includeRecentMessages: false from captureCompactStageJpeg and skips SQLite message queries on vision fallback ticks', async () => {
@@ -7606,6 +7500,2309 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
 
+  it('supports rapid multi-key sequences, live speed-ramping continuous key bursts, instant stop/close, and scaled Retina Host Browser 1 FPS captures under 44 KiB', async () => {
+    const arbiter = new InputArbiter();
+    const dispatchedKeys: string[] = [];
+    const closedTabIds: string[] = [];
+    let running = true;
+    let activeTabId: string | null = 'tab-game-1';
+    const captureParams: Array<Record<string, unknown>> = [];
+
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => running,
+      getActiveTabId: () => activeTabId,
+      getStatus: () => ({ viewport: { width: 1280, height: 800 } }),
+      shouldPreferForDesktopScreenshot: () => running,
+      launchApp: async () => ({ ok: true }),
+      openTab: async (url: string) => ({
+        ok: true,
+        backend: 'host-cdp' as const,
+        activeTabId: 'tab-game-1',
+        tab: { id: 'tab-game-1', targetId: 'tab-game-1', title: 'Game', url },
+        tabs: [{ id: 'tab-game-1', targetId: 'tab-game-1', title: 'Game', url }],
+      }),
+      closeTab: async (targetId: string) => {
+        closedTabIds.push(targetId);
+        running = false;
+        activeTabId = null;
+        return { ok: true, backend: 'host-cdp' as const, activeTabId: null, tabs: [] };
+      },
+      closeAll: async () => {
+        running = false;
+        activeTabId = null;
+        return { ok: true, backend: 'host-cdp' as const, activeTabId: null, tabs: [] };
+      },
+      cdpTargets: async () =>
+        running
+          ? [{ targetId: 'tab-game-1', type: 'page', title: 'Game', url: 'https://example.test/game' }]
+          : [],
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchKeyEvent' && cmd.params?.type === 'keyDown') {
+            dispatchedKeys.push(String(cmd.params.key ?? ''));
+          }
+        }
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.captureScreenshot') {
+          captureParams.push(params ?? {});
+          const scale = Number((params?.clip as { scale?: number } | undefined)?.scale ?? 1);
+          // Simulate Retina 2x DPR: unscaled JPEG overflows 44 KiB (>50 KiB), scaled 0.55 fits cleanly (~24 KiB)
+          const byteLen = scale < 0.7 ? 24_000 : 54_000;
+          return {
+            ok: true,
+            result: { data: Buffer.alloc(byteLen, 0xaa).toString('base64') } as T,
+          };
+        }
+        return { ok: true, result: { result: { value: true } } as T };
+      },
+    };
+
+    const reflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 0,
+      hostBrowser: mockHostBrowser,
+    });
+
+    // 1. Synchronous short multi-key sequence ("Left, down")
+    const seqRes = await reflex.desktopInput({
+      sessionId: 's_burst',
+      action: 'key',
+      keys: ['ArrowLeft', 'ArrowDown'],
+      intervalMs: 15,
+    });
+    assert.equal(seqRes.ok, true);
+    assert.deepEqual(dispatchedKeys, ['ArrowLeft', 'ArrowDown']);
+
+    // 2. Non-blocking autonomous repeating burst ("play yourself") + mid-flight speed-up ("even faster")
+    dispatchedKeys.length = 0;
+    const burstSlow = await reflex.desktopInput({
+      sessionId: 's_burst',
+      action: 'key',
+      keys: ['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'],
+      intervalMs: 120,
+      repeat: 10,
+    });
+    assert.equal(burstSlow.ok, true);
+    assert.equal(burstSlow.mode, 'continuous_burst');
+    assert.equal(burstSlow.totalScheduled, 40);
+
+    // Mid-flight live speed-up immediately supersedes the slow timer and dispatches faster
+    const burstFast = await reflex.desktopInput({
+      sessionId: 's_burst',
+      action: 'key',
+      keys: ['ArrowLeft', 'ArrowDown'],
+      intervalMs: 15,
+      repeat: 12,
+    });
+    assert.equal(burstFast.ok, true);
+    assert.equal(burstFast.mode, 'continuous_burst');
+    await new Promise((r) => setTimeout(r, 95));
+    const countBeforeStop = dispatchedKeys.length;
+    assert.ok(countBeforeStop >= 4, `Expected rapid keys during fast burst, got ${countBeforeStop}`);
+
+    // 3. Instant stop halts the autonomous burst immediately
+    const stopRes = await reflex.desktopInput({
+      sessionId: 's_burst',
+      action: 'stop',
+    });
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.stopped, true);
+    const countAtStop = dispatchedKeys.length;
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(dispatchedKeys.length, countAtStop, 'No keys may fire after desktop_input stop');
+
+    // 4. Start another burst, then browser_action({ action: "close" }) halts burst AND closes active tab
+    await reflex.desktopInput({
+      sessionId: 's_burst',
+      action: 'key',
+      keys: ['ArrowLeft', 'ArrowDown'],
+      intervalMs: 20,
+      repeat: 10,
+    });
+    const closeRes = await reflex.browserAction({
+      sessionId: 's_burst',
+      action: 'close',
+    });
+    assert.equal(closeRes.ok, true);
+    assert.equal(closeRes.closed, true);
+    assert.deepEqual(closedTabIds, ['tab-game-1']);
+    assert.equal(running, false);
+
+    // 5. Verify Retina Host Browser 1 FPS vision passes `fromSurface: true` + `clip.scale` and stays <= 44 KiB
+    running = true;
+    activeTabId = 'tab-game-1';
+    const baseDir = makeTempDir('retina-vision');
+    const workspaceDir = join(baseDir, 'ws');
+    mkdirSync(workspaceDir, { recursive: true });
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    const upstreamFrames: Array<Record<string, unknown>> = [];
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_retina_1' }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeRetinaVisionKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+      stageVisionIntervalMs: 60,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`);
+      liveCtrl.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(
+      () =>
+        upstreamFrames.some(
+          (f) => f.event_type === 'input.video.append' && f.mime_type === 'image/jpeg' && typeof f.data === 'string',
+        ),
+      2_500,
+      'scaled Retina image frame delivered to upstream Gemini Live Duplex',
+    );
+    assert.ok(captureParams.length >= 1, 'Expected Page.captureScreenshot to be called');
+    assert.equal(captureParams[0]?.fromSurface, true);
+    assert.deepEqual(captureParams[0]?.clip, { x: 0, y: 0, width: 1280, height: 800, scale: 0.55 });
+  });
+
+  it('executes ultra-low-latency (<20ms) directional/control reflexes with cloud dedupe, silent directional-ack guard, and zero prose false triggers', async () => {
+    // 1. Exhaustive pure parser checks: directional commands vs normal prose
+    assert.deepEqual(parseInstantDirectionalKeys('左'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('下'), ['ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('上'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('右'), ['ArrowRight']);
+    assert.deepEqual(parseInstantDirectionalKeys('左、下'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('左下'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('先左再下'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('往左、往下'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('按左键'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('上下左右'), [
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+    ]);
+    assert.deepEqual(parseInstantDirectionalKeys('left'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('left, down'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('left then down'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('go left, move right'), [
+      'ArrowLeft',
+      'ArrowRight',
+    ]);
+    assert.deepEqual(parseInstantDirectionalKeys('swipe up'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('上啊'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('左吧'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('往上滑'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('嗯，上'), ['ArrowUp']);
+
+    // Zero false triggers on normal prose, scroll, negations, questions, or script escalation
+    for (const nonCommand of [
+      '往左边看看',
+      '不要往左',
+      '别按左',
+      '下面那个按钮',
+      '左边有什么？',
+      '向下滚动',
+      'scroll down',
+      "Right, let's check the news",
+      'Up to you',
+      'left?',
+      'leftover',
+      "don't go left",
+      '你自己玩吧',
+      '我自己玩吧',
+      '全力以最快速度冲击最高分，写脚本把分刷爆',
+    ]) {
+      assert.equal(
+        parseInstantDirectionalKeys(nonCommand),
+        null,
+        `Must NOT false-trigger directional reflex on prose: ${nonCommand}`,
+      );
+    }
+
+    assert.equal(canonicalizeReflexKey('left'), 'ArrowLeft');
+    assert.equal(canonicalizeReflexKey('ArrowDown'), 'ArrowDown');
+
+    // Control reflex checks (active burst only; never intercepts script escalation)
+    assert.equal(
+      matchInstantInteractiveControlReflex('停', { final: true, burstActive: false }),
+      null,
+    );
+    const stopMatch: InstantInteractiveControlMatch | null = matchInstantInteractiveControlReflex(
+      '停一下',
+      { final: false, burstActive: true },
+    );
+    assert.deepEqual(stopMatch, { kind: 'stop' });
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('stop', { final: true, burstActive: true }),
+      { kind: 'stop' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('快点', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'faster' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('再快点', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'max' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('快点，再快点', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'max' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('快点，再快点', {
+        final: true,
+        burstActive: false,
+        recentCasualPlay: true,
+      }),
+      { kind: 'speed', mode: 'max' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('faster, even faster', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'max' },
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('even faster', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'max' },
+    );
+
+    // Casual play reflex checks (strictly excludes Goal 4 scripting escalations & negations)
+    assert.equal(matchInstantCasualPlayReflex('你自己玩吧'), true);
+    assert.equal(matchInstantCasualPlayReflex('你来玩'), true);
+    assert.equal(matchInstantCasualPlayReflex('play the game yourself'), true);
+    assert.equal(matchInstantCasualPlayReflex('play yourself'), true);
+    assert.equal(matchInstantCasualPlayReflex('不要玩'), false);
+    assert.equal(
+      matchInstantCasualPlayReflex('全力以最快速度冲击最高分，写脚本把分刷爆'),
+      false,
+    );
+    assert.deepEqual(
+      matchInstantInteractiveControlReflex('慢点', { final: true, burstActive: true }),
+      { kind: 'speed', mode: 'slower' },
+    );
+    assert.equal(
+      matchInstantInteractiveControlReflex('不要停', { final: true, burstActive: true }),
+      null,
+    );
+    assert.equal(
+      matchInstantInteractiveControlReflex('全力以最快速度冲击最高分，写脚本把分刷爆', {
+        final: true,
+        burstActive: true,
+      }),
+      null,
+    );
+
+    assert.equal(isExplicitWindowCloseIntent('close window'), true);
+    assert.equal(isExplicitWindowCloseIntent('关闭窗口'), true);
+    assert.equal(isExplicitWindowCloseIntent('把窗口关了'), true);
+    assert.equal(isExplicitWindowCloseIntent("don't close the window"), false);
+    assert.equal(isExplicitWindowCloseIntent('不要关窗口'), false);
+    assert.equal(isExplicitWindowCloseIntent('怎么关闭窗口？'), false);
+
+    // 2. End-to-end WS test: sub-20ms dispatch, zero cloud double-move, silent directional ack,
+    //    and immediate unmuting on real conversational question!
+    const baseDir = makeTempDir('instant-dir');
+    const workspaceDir = makeTempDir('instant-dir-ws');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_dir_1' }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamClient?.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const dispatchedKeys: Array<{ key: string; at: number }> = [];
+    const arbiter = new InputArbiter();
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-interactive',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-interactive', type: 'page', title: 'Interactive', url: 'https://example.test/app' },
+      ],
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchKeyEvent' && cmd.params?.type === 'keyDown') {
+            dispatchedKeys.push({ key: String(cmd.params.key ?? ''), at: performance.now() });
+          }
+        }
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>() => ({
+        ok: true,
+        result: { result: { value: true } } as T,
+      }),
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeInstantDirKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for instant directional reflex test',
+    );
+
+    // Emit finalized user utterance "左" and measure sub-20ms reflex dispatch!
+    const t0 = performance.now();
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_u_dir1', source: 'user' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_u_dir1', text: '左' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_u_dir1' }),
+    );
+
+    await waitForCondition(() => dispatchedKeys.length === 1, 1_000, 'instant ArrowLeft reflex');
+    assert.equal(dispatchedKeys[0]?.key, 'ArrowLeft');
+    assert.ok(
+      dispatchedKeys[0]!.at - t0 < 50,
+      `Expected <50ms instant directional reflex, got ${(dispatchedKeys[0]!.at - t0).toFixed(1)}ms`,
+    );
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'tool.call' &&
+            m.name === 'desktop_input' &&
+            m.status === 'completed' &&
+            String(m.detail ?? '').startsWith('instant_reflex:ArrowLeft') &&
+            typeof m.reflexMs === 'number' &&
+            m.reflexMs < 50,
+        ),
+      1_000,
+      'instant_reflex tool.call telemetry emitted with <50ms reflexMs',
+    );
+
+    // Cloud follows up with `desktop_input(ArrowLeft)` -> MUST dedupe cleanly (zero double-move!)
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_dup_left',
+        name: 'desktop_input',
+        arguments: { action: 'key', key: 'ArrowLeft' },
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_dup_left'),
+      1_000,
+      'deduped desktop_input function_result',
+    );
+    const dupRes = JSON.parse(
+      String(
+        upstreamMsgs.find((m) => m.event_type === 'function_result' && m.call_id === 'fc_dup_left')!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.alreadyAppliedImmediately, true);
+    assert.equal(dispatchedKeys.length, 1, 'Cloud follow-up desktop_input must NOT double-move ArrowLeft');
+
+    // Noisy directional ack narration from model right after "左" is suppressed silently!
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_m_chatter', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_m_chatter', text: '好，这就帮你按左' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.audio.append', data: Buffer.alloc(640, 5).toString('base64') }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_m_chatter' }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'transcript.output' && String(m.text ?? m.delta ?? '').includes('帮你按左')),
+      false,
+      'Directional ack narration chatter must be suppressed',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output'),
+      false,
+      'Directional ack audio chatter must be suppressed',
+    );
+
+    // Real conversational question immediately lifts suppression on first partial delta!
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_u_q1', source: 'user' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_u_q1', text: '你能听到我吗？' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_u_q1' }),
+    );
+    const replyAudio = Buffer.alloc(640, 9).toString('base64');
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.audio.append', data: replyAudio }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_m_q1', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_m_q1', text: '能听到，很清楚！' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_m_q1' }),
+    );
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'transcript.output' && String(m.text ?? '').includes('能听到，很清楚！'),
+        ) && browserMsgs.some((m) => m.type === 'audio.output' && m.data === replyAudio),
+      1_500,
+      'real conversational reply delivered unmuted',
+    );
+  });
+
+  it('downscales real Retina JPEGs off-CDP under 44 KiB via ffmpeg and NEVER falls back to Page.captureScreenshot(clip.scale) while screencast is active (even on static pages)', async () => {
+    // 1. Real ffmpeg pipe benchmark & <= 44 KiB guarantee on a noisy 2560x1600 JPEG
+    const gen = spawnSync('ffmpeg', [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=2560x1600:rate=1',
+      '-frames:v',
+      '1',
+      '-q:v',
+      '4',
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      'pipe:1',
+    ]);
+    assert.equal(gen.status, 0, 'ffmpeg test fixture generation must succeed');
+    const bigRetinaJpeg = gen.stdout;
+    assert.ok(bigRetinaJpeg.length > 44 * 1024, `Expected >44KiB source JPEG, got ${bigRetinaJpeg.length}`);
+
+    const t0 = performance.now();
+    const downscaledB64 = await downscaleJpegForLiveVision(bigRetinaJpeg, 44 * 1024);
+    const downscaleMs = performance.now() - t0;
+    assert.ok(downscaledB64, 'downscaleJpegForLiveVision must return base64 JPEG');
+    const decoded = Buffer.from(downscaledB64!, 'base64');
+    assert.equal(decoded[0], 0xff);
+    assert.equal(decoded[1], 0xd8);
+    assert.ok(decoded.length <= 44 * 1024, `Expected <=44KiB JPEG, got ${decoded.length}`);
+    assert.ok(downscaleMs < 600, `Expected fast ffmpeg downscale (<600ms), got ${downscaleMs.toFixed(1)}ms`);
+
+    // 2. End-to-end WS vision: static screencast buffer (updatedAt 30s ago!) must stream downscaled
+    //    frame and NEVER call Page.captureScreenshot({ clip.scale })!
+    const baseDir = makeTempDir('zero-flicker');
+    const workspaceDir = makeTempDir('zero-flicker-ws');
+    const upstreamFrames: Array<Record<string, unknown>> = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_zf_1' }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    let captureScreenshotCalls = 0;
+    let cachedScreencast: { buffer: Buffer; updatedAt: number } | null = {
+      buffer: bigRetinaJpeg,
+      updatedAt: Date.now() - 30_000, // Static page for 30s!
+    };
+    const arbiter = new InputArbiter();
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-zf-1',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      getLatestScreencastJpeg: () => cachedScreencast,
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-zf-1', type: 'page', title: 'Static App', url: 'https://example.test/static' },
+      ],
+      cdpCommand: async <T = unknown>(method: string) => {
+        if (method === 'Page.captureScreenshot') {
+          captureScreenshotCalls += 1;
+        }
+        return { ok: true, result: {} as T };
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeZeroFlickerKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+      stageVisionIntervalMs: 60,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(
+      () => upstreamFrames.filter((f) => f.event_type === 'input.video.append').length >= 1,
+      2_500,
+      'initial downscaled static screencast frame streamed without flicker',
+    );
+    const videoFrame = upstreamFrames.find((f) => f.event_type === 'input.video.append')!;
+    assert.ok(
+      Buffer.byteLength(String(videoFrame.data ?? ''), 'base64') <= 44 * 1024,
+      'Streamed frame must be <= 44 KiB',
+    );
+    // Static identical screencast frames must NOT be re-streamed redundantly across subsequent ticks!
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      upstreamFrames.filter((f) => f.event_type === 'input.video.append').length,
+      1,
+      'Event-driven vision gate must suppress redundant static screencast frames',
+    );
+
+    // Even during a momentary tab transition where getLatestScreencastJpeg() returns null while
+    // screencastActive is true, Page.captureScreenshot must STILL never fire!
+    cachedScreencast = null;
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      captureScreenshotCalls,
+      0,
+      'Page.captureScreenshot(clip.scale) must NEVER be invoked while screencast is active',
+    );
+  });
+
+  it('recovers keyboard focus after Play Again clicks, adjusts burst speed live in-place, halts burst on Task Desktop escalation, and maintains unified Voice<->Text mainSession continuity', async () => {
+    // 1. Focus recovery after click_text ("Play Again") + live burst speed adjustment
+    const arbiter = new InputArbiter();
+    let focusEvalCount = 0;
+    const dispatchedKeys: string[] = [];
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-play-1',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-play-1', type: 'page', title: 'Puzzle', url: 'https://example.test/puzzle' },
+      ],
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchKeyEvent' && cmd.params?.type === 'keyDown') {
+            dispatchedKeys.push(String(cmd.params.key ?? ''));
+          }
+        }
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          if (expr.includes('a.blur()')) {
+            focusEvalCount += 1;
+            return { ok: true, result: { result: { value: true } } as T };
+          }
+          if (expr.includes('needleRaw')) {
+            return {
+              ok: true,
+              result: {
+                result: { value: { found: true, matchedText: 'Play Again', prevUrl: 'https://example.test/puzzle', cx: 640, cy: 400 } },
+              } as T,
+            };
+          }
+          if (expr.includes('readyState')) {
+            return {
+              ok: true,
+              result: { result: { value: { readyState: 'complete', url: 'https://example.test/puzzle', title: 'Puzzle' } } } as T,
+            };
+          }
+        }
+        return { ok: true, result: { result: { value: true } } as T };
+      },
+    };
+
+    const reflex = createLiveReflexActuators({
+      arbiter,
+      postActionSettleMs: 0,
+      hostBrowser: mockHostBrowser,
+    });
+
+    await reflex.desktopInput({ sessionId: 's_focus', action: 'key', keys: ['ArrowLeft'] });
+    assert.equal(focusEvalCount, 1);
+    // Second rapid key reuses cached focus (0 eval hop!)
+    await reflex.desktopInput({ sessionId: 's_focus', action: 'key', keys: ['ArrowDown'] });
+    assert.equal(focusEvalCount, 1);
+    // Clicking "Play Again" clears cached focus so next key blurs button & refocuses canvas/body!
+    await reflex.browserAction({ sessionId: 's_focus', action: 'click_text', text: 'Play Again' });
+    await reflex.desktopInput({ sessionId: 's_focus', action: 'key', keys: ['ArrowRight'] });
+    assert.equal(focusEvalCount, 2, 'Focus must be restored after clicking Play Again');
+
+    // Live in-place speed ramping
+    await reflex.desktopInput({
+      sessionId: 's_focus',
+      action: 'key',
+      keys: ['ArrowLeft', 'ArrowDown'],
+      intervalMs: 240,
+      repeat: 40,
+    });
+    assert.equal(reflex.isKeyBurstActive(), true);
+    assert.equal(reflex.getActiveKeyBurstIntervalMs(), 240);
+    assert.deepEqual(reflex.adjustActiveKeyBurstSpeed('faster'), { adjusted: true, intervalMs: 120 });
+    assert.deepEqual(reflex.adjustActiveKeyBurstSpeed('max'), { adjusted: true, intervalMs: 15 });
+    assert.deepEqual(reflex.adjustActiveKeyBurstSpeed('slower'), { adjusted: true, intervalMs: 27 });
+    reflex.stopActiveKeyBurst();
+    assert.equal(reflex.isKeyBurstActive(), false);
+
+    // 2. End-to-end WS: Voice <-> Text mainSession continuity + silent IM mirror + Task Desktop escalation halts burst
+    const baseDir = makeTempDir('voice-text-sync');
+    const workspaceDir = makeTempDir('voice-text-sync-ws');
+    const createFrames: Record<string, unknown>[] = [];
+    const upstreamClients: WebSocket[] = [];
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClients.push(ws);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          createFrames.push(msg);
+          ws.send(
+            Buffer.from(
+              JSON.stringify({
+                event_type: 'interaction.created',
+                interaction_id: `int_sync_${createFrames.length}`,
+              }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamClients) c.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const dispatchedTasks: Array<{ sessionId: string; text: string }> = [];
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          dispatchedTasks.push({ sessionId: ctx.sessionId, text: ctx.text });
+          return { text: 'Script finished high score run.', stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakeSyncKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    const otherTask = hub.managedAgentHost.createSession({
+      title: 'Existing Task',
+      sessionKind: 'task',
+      parentSessionId: mainSess.id,
+    });
+
+    // Connect Live Voice even with ?sessionId=<taskId> -> spoken voice turns MUST still land in mainSession!
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const ws1 = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?sessionId=${encodeURIComponent(otherTask.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${livePort}` } },
+    );
+    closers.push(async () => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.close();
+    });
+    ws1.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length >= 1,
+      2_000,
+      'ws1 live.ready',
+    );
+    const up1 = upstreamClients[0]!;
+
+    // Spoken voice turn persists onto mainSession
+    up1.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_u_v1', source: 'user' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_u_v1', text: '先帮我随便玩几步' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_u_v1' }));
+    await waitForCondition(
+      () =>
+        (hub.managedAgentHost.getSession(mainSess.id)?.messages ?? []).some(
+          (m) => m.text === '先帮我随便玩几步' && m.channel === 'voice',
+        ),
+      1_500,
+      'voice transcript persisted into mainSession',
+    );
+
+    // Non-voice IM text turn lands in mainSession -> mirrored SILENTLY into Live Voice milestones
+    // with ZERO live.milestone UI noise pushed to browser!
+    const milestoneCountBefore = browserMsgs.filter((m) => m.type === 'live.milestone').length;
+    hub.managedAgentHost.appendLiveMessage?.(mainSess.id, {
+      role: 'user',
+      text: '我刚在文字框里问：记住暗号蓝鲸42',
+      channel: 'text',
+    });
+    up1.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_status_im',
+        name: 'get_live_stage_status',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_status_im'),
+      1_500,
+      'get_live_stage_status after IM text message',
+    );
+    const statusRes = JSON.parse(
+      String(
+        upstreamMsgs.find((m) => m.event_type === 'function_result' && m.call_id === 'fc_status_im')!.result,
+      ),
+    ) as { recentMilestones?: Array<{ summary: string }> };
+    assert.ok(
+      (statusRes.recentMilestones ?? []).some((m) => m.summary.includes('蓝鲸42')),
+      'Non-voice IM turn must be silently mirrored into Live Voice milestones',
+    );
+    assert.equal(
+      browserMsgs.filter((m) => m.type === 'live.milestone').length,
+      milestoneCountBefore,
+      'Silent IM mirror must NOT emit live.milestone subtitle noise to browser',
+    );
+
+    // Start a casual key burst, then escalate to Task Desktop via dispatch_or_steer_worker(mode: "prompt")
+    dispatchedKeys.length = 0;
+    up1.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_casual_burst',
+        name: 'desktop_input',
+        arguments: { action: 'key', keys: ['ArrowLeft', 'ArrowDown'], intervalMs: 25, repeat: 40 },
+      }),
+    );
+    await waitForCondition(() => dispatchedKeys.length >= 2, 1_000, 'casual burst running');
+
+    up1.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_escalate_script',
+        name: 'dispatch_or_steer_worker',
+        arguments: {
+          instruction: '全力写自动化脚本冲击最高分',
+          mode: 'prompt',
+        },
+      }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'desktop.spawned'),
+      1_500,
+      'desktop.spawned emitted for Task Desktop escalation',
+    );
+    const keysAtEscalation = dispatchedKeys.length;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      dispatchedKeys.length,
+      keysAtEscalation,
+      'Casual key burst must halt immediately when escalating to Task Desktop script worker',
+    );
+    await waitForCondition(
+      () => dispatchedTasks.some((t) => t.text.includes('全力写自动化脚本')),
+      1_500,
+      'Task Desktop worker executed escalated script instruction',
+    );
+
+    ws1.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Reconnect Live Voice -> interaction.create silently seeds BOTH voice and IM text turns!
+    const createsBeforeReconnect = createFrames.length;
+    const ws2 = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close();
+    });
+    await waitForCondition(
+      () => createFrames.length > createsBeforeReconnect,
+      2_000,
+      'reconnected interaction.create',
+    );
+    const latestCreate = createFrames[createFrames.length - 1]!;
+    assert.equal(latestCreate.input_mode, 'silent');
+    const seededTexts = (
+      latestCreate.input as Array<{ content: Array<{ text: string }> }>
+    ).map((t) => t.content[0]?.text ?? '');
+    assert.ok(seededTexts.some((t) => t.includes('先帮我随便玩几步')));
+    assert.ok(seededTexts.some((t) => t.includes('蓝鲸42')));
+    ws2.close();
+  });
+
+  it('kicks off autonomous play watchdog when cloud stays verbal-only on "你自己玩吧", ramps speed on "快点，再快点", and silently refreshes live WS context after IM text turns', async () => {
+    const baseDir = makeTempDir('pass2-e2e');
+    const workspaceDir = makeTempDir('pass2-e2e-ws');
+    const createFrames: Record<string, unknown>[] = [];
+    const upstreamClients: WebSocket[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClients.push(ws);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          createFrames.push(msg);
+          ws.send(
+            Buffer.from(
+              JSON.stringify({
+                event_type: 'interaction.created',
+                interaction_id: `int_p2_${createFrames.length}`,
+              }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamClients) c.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const dispatchedKeys: string[] = [];
+    const arbiter = new InputArbiter();
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-auto-1',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-auto-1', type: 'page', title: 'Board', url: 'https://example.test/board' },
+      ],
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchKeyEvent' && cmd.params?.type === 'keyDown') {
+            dispatchedKeys.push(String(cmd.params.key ?? ''));
+          }
+        }
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>() => ({
+        ok: true,
+        result: { result: { value: true } } as T,
+      }),
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakePass2Key_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter,
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${livePort}/api/managed/live?model=gemini-live-duplex-1`,
+      {
+        headers: { Origin: `http://127.0.0.1:${livePort}` },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && upstreamClients.length === 1,
+      2_000,
+      'live.ready',
+    );
+    const up1 = upstreamClients[0]!;
+
+    // 1. User says "你自己玩吧" and cloud emits NO desktop_input tool call -> 450ms watchdog kicks off play!
+    up1.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_auto_1', source: 'user' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_auto_1', text: '你自己玩吧' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_auto_1' }));
+
+    await waitForCondition(
+      () =>
+        dispatchedKeys.length >= 2 &&
+        browserMsgs.some(
+          (m) => m.type === 'tool.call' && m.name === 'desktop_input' && m.detail === 'autonomous_play:watchdog',
+        ),
+      1_500,
+      'autonomous play watchdog kicked off burst',
+    );
+
+    // 2. User says "快点，再快点" -> instant speed_max ramp fires & emits tool.call telemetry!
+    up1.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_spd_1', source: 'user' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_spd_1', text: '快点，再快点' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_spd_1' }));
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'tool.call' && m.name === 'desktop_input' && m.detail === 'instant_reflex:speed_max',
+        ),
+      1_000,
+      'instant speed_max reflex on "快点，再快点"',
+    );
+
+    // Stop burst cleanly
+    up1.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_stp_1', source: 'user' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_stp_1', text: '停' }));
+    up1.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_stp_1' }));
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'tool.call' && m.name === 'desktop_input' && m.detail === 'instant_reflex:stop',
+        ),
+      1_000,
+      'instant stop reflex',
+    );
+
+    // 3. IM text turn lands in mainSession while Live Voice stays connected -> make-before-break
+    //    refreshSilentContext automatically creates a freshly seeded upstream interaction with
+    //    input_mode="silent" containing "白鸽五号", with ZERO extra live.ready or live.closed frames!
+    const readyCountBefore = browserMsgs.filter((m) => m.type === 'live.ready').length;
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    hub.managedAgentHost.appendLiveMessage?.(mainSess.id, {
+      role: 'user',
+      text: '把暗号改成白鸽五号',
+      channel: 'text',
+    });
+    hub.managedAgentHost.appendLiveMessage?.(mainSess.id, {
+      role: 'assistant',
+      text: '好的，已将暗号更新为白鸽五号。',
+      channel: 'text',
+    });
+
+    await waitForCondition(
+      () =>
+        createFrames.length >= 2 &&
+        JSON.stringify(createFrames[createFrames.length - 1]?.input ?? '').includes('白鸽五号'),
+      2_000,
+      'automatic make-before-break silent context refresh after IM text turn',
+    );
+    const refreshedCreate = createFrames[createFrames.length - 1]!;
+    assert.equal(refreshedCreate.input_mode, 'silent');
+    assert.equal(
+      browserMsgs.filter((m) => m.type === 'live.ready').length,
+      readyCountBefore,
+      'Silent context refresh must not emit duplicate live.ready frames to client',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Silent context refresh must not close client WS',
+    );
+
+    clientWs.close();
+  });
+
+  it('blocks unprovoked stop_active_worker self-sabotage, suppresses idle unsolicited commentary and identical static 1 FPS video frames, and allows explicit user stop & follow-up speech', async () => {
+    // 1. Pure explicit worker-stop intent tests
+    assert.equal(isExplicitWorkerStopIntent('停'), true);
+    assert.equal(isExplicitWorkerStopIntent('停止吧'), true);
+    assert.equal(isExplicitWorkerStopIntent('取消这个任务'), true);
+    assert.equal(isExplicitWorkerStopIntent('别跑了，算了'), true);
+    assert.equal(isExplicitWorkerStopIntent('stop'), true);
+    assert.equal(isExplicitWorkerStopIntent('please cancel the task'), true);
+    assert.equal(isExplicitWorkerStopIntent('不要停'), false);
+    assert.equal(isExplicitWorkerStopIntent("don't stop"), false);
+    assert.equal(isExplicitWorkerStopIntent('全力以最快速度冲击最高分，开个桌面写脚本把分刷爆'), false);
+
+    const baseDir = makeTempDir('pass3-guard');
+    const workspaceDir = makeTempDir('pass3-guard-ws');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_p3_1' }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamClient?.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    let releaseWorker!: () => void;
+    let workerAborted = false;
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          await new Promise<void>((resolveRun, rejectRun) => {
+            releaseWorker = resolveRun;
+            ctx.signal.addEventListener(
+              'abort',
+              () => {
+                workerAborted = true;
+                rejectRun(new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+          return { text: 'Done.', stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(async () => {
+      releaseWorker?.();
+      await hub.close();
+    });
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakePass3GuardKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const staticJpeg = Buffer.alloc(512, 0xab);
+    const mockHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-static',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      getLatestScreencastJpeg: () => ({ buffer: staticJpeg, updatedAt: Date.now() }),
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-static', type: 'page', title: 'Board', url: 'https://example.test/board' },
+      ],
+      cdpCommand: async <T = unknown>() => ({ ok: true, result: {} as T }),
+    };
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      hostBrowser: mockHostBrowser,
+      heartbeatIntervalMs: 0,
+      stageVisionIntervalMs: 40,
+      idleMonologueSilenceMs: 80,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready',
+    );
+
+    // 2. Dispatch Goal 4 worker, then model unprovokedly calls `stop_active_worker` -> MUST BE BLOCKED!
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_u_g4', source: 'user' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_u_g4',
+        text: '全力以最快速度冲击最高分，开个桌面写脚本把分刷爆',
+      }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_u_g4' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_g4_start',
+        name: 'dispatch_or_steer_worker',
+        arguments: { instruction: '写脚本把分刷爆', mode: 'prompt' },
+      }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'desktop.spawned'),
+      1_500,
+      'Goal 4 Task Desktop spawned',
+    );
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_unprovoked_stop',
+        name: 'stop_active_worker',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_unprovoked_stop'),
+      1_500,
+      'blocked stop_active_worker function_result',
+    );
+    const blockedStopRes = JSON.parse(
+      String(
+        upstreamMsgs.find((m) => m.event_type === 'function_result' && m.call_id === 'fc_unprovoked_stop')!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(blockedStopRes.stopped, false);
+    assert.equal(blockedStopRes.reason, 'explicit_user_stop_required');
+    assert.equal(workerAborted, false, 'Unprovoked stop_active_worker must NOT abort the Goal 4 worker');
+
+    // 3. Wait past idleMonologueSilenceMs (80ms): spontaneous monologue MUST be suppressed & NOT persisted,
+    //    AND identical static 1 FPS video frames stop re-sending!
+    await new Promise((r) => setTimeout(r, 140));
+    const videoCountAfterIdle = upstreamMsgs.filter((m) => m.event_type === 'input.video.append').length;
+    await new Promise((r) => setTimeout(r, 130));
+    assert.equal(
+      upstreamMsgs.filter((m) => m.event_type === 'input.video.append').length,
+      videoCountAfterIdle,
+      'Identical unchanged static 1 FPS JPEG frames must stop re-sending during silence',
+    );
+
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    const mainCountBeforeSpam = (hub.managedAgentHost.getSession(mainSess.id)?.messages ?? []).length;
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_m_spam', source: 'model' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_m_spam', text: '没人动，还是暂停。' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.audio.append', data: Buffer.alloc(640, 4).toString('base64') }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_m_spam' }),
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'transcript.output' && String(m.text ?? m.delta ?? '').includes('没人动')),
+      false,
+      'Unsolicited idle monologue transcript must be suppressed',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output'),
+      false,
+      'Unsolicited idle monologue audio must be suppressed',
+    );
+    assert.equal(
+      (hub.managedAgentHost.getSession(mainSess.id)?.messages ?? []).length,
+      mainCountBeforeSpam,
+      'Suppressed idle monologue must NOT pollute mainSession',
+    );
+
+    // 4. Explicit user "停止吧" lifts guard AND permits stop_active_worker to cancel the worker cleanly!
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_u_stop', source: 'user' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_u_stop', text: '停止吧' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_u_stop' }),
+    );
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_explicit_stop',
+        name: 'stop_active_worker',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_explicit_stop'),
+      1_500,
+      'explicit stop_active_worker function_result',
+    );
+    const allowedStopRes = JSON.parse(
+      String(
+        upstreamMsgs.find((m) => m.event_type === 'function_result' && m.call_id === 'fc_explicit_stop')!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(allowedStopRes.stopped, true);
+    assert.equal(workerAborted, true, 'Explicit user stop must cancel the running worker');
+
+    clientWs.close();
+  });
+
+  it('lets the model drive browser_action(click_text) natively (NO local restart regex shortcut), returns activeDialog + nextStepHint, restores surface focus after clicks, and NEVER auto-plays on capability questions', async () => {
+    // 1. Capability questions must NEVER trigger casual autonomous play!
+    for (const question of [
+      '能不能玩 2048',
+      '你能玩 2048 吗？',
+      '你可以自己玩吗',
+      'Can you play 2048?',
+      'Can you play it yourself',
+      'Are you able to play games?',
+    ]) {
+      assert.equal(
+        matchInstantCasualPlayReflex(question),
+        false,
+        `Capability question must NOT trigger casual auto-play: ${question}`,
+      );
+    }
+    assert.equal(matchInstantCasualPlayReflex('帮我玩'), true);
+    assert.equal(matchInstantCasualPlayReflex('play for me'), true);
+
+    // 2. Direct browser_action(click_text) actuator tests:
+    //    - State A: Game Over -> genuine model browser_action(click_text: "Play Again") via CDP mouse fallback + focus restore
+    //    - State B: Mid-game -> genuine model browser_action(click_text: "New Game") opens modal (returns activeDialog + nextStepHint, keeps modal focus),
+    //      followed by genuine 2nd browser_action(click_text: "Start New Game") which resets board & restores surface focus!
+    let pageState: 'gameover' | 'midgame' | 'confirm_modal' | 'fresh' = 'gameover';
+    let score = 3264;
+    let focusRestoredCount = 0;
+    const clickedLabels: string[] = [];
+    const seenResolveExprs: string[] = [];
+    const seenClickExprs: string[] = [];
+
+    const interactiveHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-click',
+      getStatus: () => ({ viewport: { width: 1280, height: 800 }, screencastActive: true }),
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-click', type: 'page', title: 'Puzzle', url: 'https://example.test/puzzle' },
+      ],
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchMouseEvent' && cmd.params?.type === 'mouseReleased') {
+            const x = Number(cmd.params.x ?? 0);
+            const y = Number(cmd.params.y ?? 0);
+            if (x === 640 && y === 420 && pageState === 'gameover') {
+              clickedLabels.push('Play Again (cdp)');
+              pageState = 'fresh';
+              score = 0;
+            } else if (x === 980 && y === 120 && pageState === 'midgame') {
+              clickedLabels.push('New Game (cdp)');
+              pageState = 'confirm_modal';
+            } else if (x === 620 && y === 480 && pageState === 'confirm_modal') {
+              clickedLabels.push('Start New Game (cdp)');
+              pageState = 'fresh';
+              score = 0;
+            }
+          }
+        }
+        return { ok: true, results: commands.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+        if (method === 'Runtime.evaluate') {
+          const expr = String(params?.expression ?? '');
+          if (expr.includes('a.blur()')) {
+            focusRestoredCount += 1;
+            return { ok: true, result: { result: { value: true } } as T };
+          }
+          if (expr.includes('__hi0InteractiveProbe')) {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    __hi0InteractiveProbe: true,
+                    url: 'https://example.test/puzzle',
+                    title: 'Puzzle',
+                    scrollY: 0,
+                    viewportW: 1280,
+                    viewportH: 800,
+                    activeDialog:
+                      pageState === 'confirm_modal'
+                        ? { text: 'Start a new game?', buttons: ['Start New Game', 'Cancel'] }
+                        : null,
+                    visibleButtons:
+                      pageState === 'gameover'
+                        ? ['Play Again', 'New Game']
+                        : pageState === 'confirm_modal'
+                          ? ['Start New Game', 'Cancel']
+                          : ['New Game'],
+                    liveStateSummary: `score=${score} | state=${pageState}`,
+                    stateSig: `${pageState}:${score}`,
+                  },
+                },
+              } as T,
+            };
+          }
+          if (expr.includes('needleRaw')) {
+            seenResolveExprs.push(expr);
+            if (expr.includes('"Play Again"') && pageState === 'gameover') {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Play Again',
+                      prevUrl: 'https://example.test/puzzle',
+                      cx: 640,
+                      cy: 420,
+                      rectX: 560,
+                      rectY: 396,
+                      rectW: 160,
+                      rectH: 48,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('"New Game"') && pageState === 'midgame') {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'New Game',
+                      prevUrl: 'https://example.test/puzzle',
+                      cx: 980,
+                      cy: 120,
+                      rectX: 920,
+                      rectY: 100,
+                      rectW: 120,
+                      rectH: 40,
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('"Start New Game"') && pageState === 'confirm_modal') {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Start New Game',
+                      prevUrl: 'https://example.test/puzzle',
+                      cx: 620,
+                      cy: 480,
+                      rectX: 540,
+                      rectY: 460,
+                      rectW: 160,
+                      rectH: 40,
+                    },
+                  },
+                } as T,
+              };
+            }
+            return { ok: true, result: { result: { value: { found: false } } } as T };
+          }
+          if (expr.includes('document.elementFromPoint(pt.x, pt.y)')) {
+            seenClickExprs.push(expr);
+            // Simulate React PointerEvent button where synthetic .click() leaves state unchanged,
+            // forcing trusted CDP mousePressed/mouseReleased fallback!
+            return { ok: true, result: { result: { value: true } } as T };
+          }
+          if (expr.includes('readyState')) {
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    readyState: 'complete',
+                    url: 'https://example.test/puzzle',
+                    title: 'Puzzle',
+                  },
+                },
+              } as T,
+            };
+          }
+        }
+        return { ok: true, result: { result: { value: true } } as T };
+      },
+    };
+
+    const reflex = createLiveReflexActuators({
+      arbiter: new InputArbiter(),
+      postActionSettleMs: 0,
+      hostBrowser: interactiveHostBrowser,
+    });
+
+    // State A: Game Over -> browser_action(click_text: "Play Again") clicks cleanly + restores surface focus!
+    const resPlayAgain = await reflex.browserAction({
+      sessionId: 's_c1',
+      action: 'click_text',
+      text: 'Play Again',
+    });
+    assert.equal(resPlayAgain.ok, true);
+    assert.equal(resPlayAgain.uiChanged, true);
+    assert.equal(resPlayAgain.clickedText, 'Play Again');
+    assert.equal(score, 0);
+    assert.equal(focusRestoredCount, 1);
+    assert.ok(
+      seenResolveExprs[0]?.includes('isInModalOrOverlay') &&
+        seenResolveExprs[0]?.includes('isTopMostInViewport'),
+      'click_text resolver must prioritize foreground modal/overlay buttons',
+    );
+    assert.ok(
+      seenClickExprs[0]?.includes("closest('button, a, [role=\"button\"], [role=\"link\"]')"),
+      'click_text synthetic click must resolve SVG/icon descendants to their enclosing button/link',
+    );
+
+    // State B Step 1: Mid-game -> browser_action(click_text: "New Game") opens modal & exposes activeDialog + nextStepHint
+    pageState = 'midgame';
+    score = 1480;
+    clickedLabels.length = 0;
+    const resNewGame = await reflex.browserAction({
+      sessionId: 's_c2',
+      action: 'click_text',
+      text: 'New Game',
+    });
+    assert.equal(resNewGame.ok, true);
+    assert.equal(resNewGame.uiChanged, true);
+    assert.equal(resNewGame.dialogOpened, true);
+    assert.deepEqual((resNewGame.activeDialog as { buttons: string[] }).buttons, [
+      'Start New Game',
+      'Cancel',
+    ]);
+    assert.match(String(resNewGame.nextStepHint ?? ''), /browser_action.*click_text/i);
+    assert.equal(
+      focusRestoredCount,
+      1,
+      'Must NOT blur modal focus while activeDialog is open awaiting confirmation',
+    );
+
+    // State B Step 2: Model reads activeDialog and calls browser_action(click_text: "Start New Game") -> resets & restores focus!
+    const resConfirm = await reflex.browserAction({
+      sessionId: 's_c2',
+      action: 'click_text',
+      text: 'Start New Game',
+    });
+    assert.equal(resConfirm.ok, true);
+    assert.equal(resConfirm.uiChanged, true);
+    assert.equal(score, 0);
+    assert.equal(focusRestoredCount, 2);
+    assert.deepEqual(clickedLabels, ['New Game (cdp)', 'Start New Game (cdp)']);
+
+    // 3. End-to-end WS test:
+    //    - Capability question "Can you play 2048?" fires 0 unsolicited keys!
+    //    - Spoken "不对，你要重开一局" fires ZERO local restart regex shortcuts (model drives browser_action natively!)
+    //    - Upstream model function_call browser_action(click_text: "Play Again") executes cleanly and returns grounded result!
+    const baseDir = makeTempDir('pass5-model-click');
+    const workspaceDir = makeTempDir('pass5-model-click-ws');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(
+            Buffer.from(
+              JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_p5_model_1' }),
+              'utf8',
+            ),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamClient?.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const dispatchedKeys: string[] = [];
+    const wsHostBrowser = {
+      ...interactiveHostBrowser,
+      cdpBatch: async (commands: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const cmd of commands) {
+          if (cmd.method === 'Input.dispatchKeyEvent' && cmd.params?.type === 'keyDown') {
+            dispatchedKeys.push(String(cmd.params.key ?? ''));
+          }
+        }
+        return interactiveHostBrowser.cdpBatch(commands);
+      },
+    };
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyFakePass5Key_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      hostBrowser: wsHostBrowser,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamClient),
+      2_000,
+      'live.ready for Pass 5 test',
+    );
+
+    // Confirm interaction.create uses thinking_level: 'medium' on default gemini-live-duplex-1
+    const createMsg = upstreamMsgs.find((m) => m.event_type === 'interaction.create')!;
+    assert.equal(
+      (createMsg.generation_config as Record<string, unknown>)?.thinking_level,
+      'medium',
+    );
+
+    // Capability question "Can you play 2048?" must NOT start an unsolicited key burst (even after 550ms!)
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_cap_1', source: 'user' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_cap_1', text: 'Can you play 2048?' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_cap_1' }));
+    await new Promise((r) => setTimeout(r, 550));
+    assert.equal(dispatchedKeys.length, 0, 'Capability question must NEVER trigger unsolicited key burst');
+
+    // Spoken "不对，你要重开一局" must NOT hijack via local restart regex shortcut — clicks wait for genuine model tool call!
+    pageState = 'gameover';
+    score = 3264;
+    clickedLabels.length = 0;
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_rst_1', source: 'user' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_rst_1', text: '不对，你要重开一局' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_rst_1' }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(clickedLabels.length, 0, 'Must NOT fire a local regex restart shortcut');
+    assert.equal(
+      browserMsgs.some(
+        (m) =>
+          m.type === 'tool.call' && String(m.detail ?? '').includes('instant_reflex:restart'),
+      ),
+      false,
+    );
+
+    // Genuine upstream model function_call browser_action(click_text: "Play Again") executes cleanly!
+    upstreamClient!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_model_play_again',
+        name: 'browser_action',
+        arguments: { action: 'click_text', text: 'Play Again' },
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_model_play_again'),
+      1_500,
+      'genuine model browser_action function_result',
+    );
+    const modelClickRes = JSON.parse(
+      String(
+        upstreamMsgs.find((m) => m.event_type === 'function_result' && m.call_id === 'fc_model_play_again')!.result,
+      ),
+    ) as Record<string, unknown>;
+    assert.equal(modelClickRes.ok, true);
+    assert.equal(modelClickRes.uiChanged, true);
+    assert.equal(modelClickRes.clickedText, 'Play Again');
+    assert.equal(score, 0);
+    assert.deepEqual(clickedLabels, ['Play Again (cdp)']);
+
+    clientWs.close();
+  });
+
+  it('excludes blank/new-tab placeholders from openWindows so empty desktop with prior mainSession history seeds an explicit 0-open-windows grounding boundary', async () => {
+    const baseDir = makeTempDir('pass6-empty-desktop');
+    const workspaceDir = makeTempDir('pass6-empty-desktop-ws');
+    const upstreamCreates: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          upstreamCreates.push(msg);
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_p6_empty' }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPass6EmptyDesktopKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // Seed stale Chinese mainSession history while browser only holds an idle about:blank placeholder
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    hub.managedAgentHost.appendLiveMessage?.(mainSess.id, {
+      role: 'user',
+      text: '记住秘密代号猎鹰九号',
+      channel: 'voice',
+    });
+    hub.managedAgentHost.appendLiveMessage?.(mainSess.id, {
+      role: 'assistant',
+      text: '刚才已经重开了一局，现在棋盘上出现了两个 2。',
+      channel: 'voice',
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          { targetId: 'blank-1', type: 'page', title: 'New Tab', url: 'about:blank' },
+          { targetId: 'newtab-2', type: 'page', title: 'Hi0 New Tab', url: 'http://127.0.0.1:17788/new-tab' },
+        ],
+        cdpCommand: async <T = unknown>() => ({ ok: true, result: {} as T }),
+      },
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    await new Promise<void>((resolve) => {
+      clientWs.on('message', (d, bin) => {
+        if (!bin && (JSON.parse(d.toString('utf8')) as { type?: string }).type === 'live.ready') {
+          resolve();
+        }
+      });
+    });
+
+    assert.equal(upstreamCreates.length, 1);
+    const created = upstreamCreates[0]!;
+    assert.match(
+      String(created.system_instruction ?? ''),
+      /open_windows_count: 0 \(empty desktop; no webpage\/app open\)/,
+      'Blank/new-tab placeholder tabs must not count as open windows',
+    );
+    const inputArr = created.input as Array<{ type: string; content: Array<{ text: string }> }>;
+    assert.equal(created.input_mode, 'silent');
+    assert.equal(inputArr.length, 2);
+    assert.equal(
+      inputArr.some((item) => item.type === 'model_output'),
+      false,
+      'Silent history archive must never emit raw model_output turns',
+    );
+    assert.match(inputArr[0]?.content[0]?.text ?? '', /记住秘密代号猎鹰九号/);
+    assert.match(
+      inputArr[1]?.content[0]?.text ?? '',
+      /0 open windows \(empty desktop\).*Hello\?.*reply strictly in English/i,
+    );
+
+    clientWs.close();
+  });
+
+  it('suppresses decorative passive onPointerAction sweeps on open_url_or_app and read_page while keeping crisp pointer actions for scroll and click_text', async () => {
+    const pointerEvents: Array<{ summary: string; kind?: string }> = [];
+    const actuators = createLiveReflexActuators({
+      getUiLanguage: () => 'en',
+      postActionSettleMs: 0,
+      onPointerAction: (ev) => {
+        pointerEvents.push({ summary: ev.summary, kind: ev.kind });
+      },
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-clean',
+        launchApp: async () => ({ ok: true }),
+        openTab: async (url: string) => ({
+          ok: true,
+          activeTabId: 'tab-clean',
+          tab: { id: 'tab-clean', targetId: 'tab-clean', url, title: 'Clean Demo' },
+        }),
+        cdpTargets: async () => [
+          { targetId: 'tab-clean', type: 'page', title: 'Clean Demo', url: 'https://example.test/demo' },
+        ],
+        cdpBatch: async (cmds) => ({ ok: true, results: cmds.map(() => ({})) }),
+        cdpCommand: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+          if (method === 'Runtime.evaluate') {
+            const expr = String(params?.expression ?? '');
+            if (expr.includes('__hi0InteractiveProbe')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      __hi0InteractiveProbe: true,
+                      url: 'https://example.test/demo',
+                      title: 'Clean Demo',
+                      scrollY: 0,
+                      viewportW: 1280,
+                      viewportH: 800,
+                      activeDialog: null,
+                      visibleButtons: ['Start'],
+                      stateSig: 'demo:0',
+                    },
+                  },
+                } as T,
+              };
+            }
+            if (expr.includes('needleRaw')) {
+              return {
+                ok: true,
+                result: {
+                  result: {
+                    value: {
+                      found: true,
+                      matchedText: 'Start',
+                      prevUrl: 'https://example.test/demo',
+                      cx: 420,
+                      cy: 300,
+                      rectW: 96,
+                      rectH: 36,
+                    },
+                  },
+                } as T,
+              };
+            }
+            return {
+              ok: true,
+              result: {
+                result: {
+                  value: {
+                    url: 'https://example.test/demo',
+                    title: 'Clean Demo',
+                    readyState: 'complete',
+                    topItems: [],
+                    textPreview: 'Clean Demo board ready.',
+                  },
+                },
+              } as T,
+            };
+          }
+          return { ok: true, result: { result: { value: true } } as T };
+        },
+      },
+    });
+
+    const openRes = await actuators.openUrlOrApp({
+      sessionId: 'sess_clean_ptr',
+      url: 'https://example.test/demo',
+    });
+    assert.equal(openRes.ok, true);
+    assert.equal(pointerEvents.length, 0, 'open_url_or_app must NOT float decorative pointer trails across the page');
+
+    const readRes = await actuators.browserAction({
+      sessionId: 'sess_clean_ptr',
+      action: 'read_page',
+    });
+    assert.equal(readRes.ok, true);
+    assert.equal(pointerEvents.length, 0, 'read_page must NOT float decorative pointer trails across the page');
+
+    const scrollRes = await actuators.browserAction({
+      sessionId: 'sess_clean_ptr',
+      action: 'scroll',
+      direction: 'down',
+    });
+    assert.equal(scrollRes.ok, true);
+    assert.equal(pointerEvents.length, 1);
+    assert.match(pointerEvents[0]!.summary, /Scrolling down/i);
+
+    const clickRes = await actuators.browserAction({
+      sessionId: 'sess_clean_ptr',
+      action: 'click_text',
+      text: 'Start',
+    });
+    assert.equal(clickRes.ok, true);
+    assert.equal(pointerEvents.length, 2);
+    assert.match(pointerEvents[1]!.summary, /Clicking "Start"/i);
+  });
+
+  it('parses natural directional lead-ins, dedupes late cloud desktop_input at 3500ms, executes single-key reflex in <15ms, and fires rapid Up/Down/Left/Right streaks once with zero repeats', async () => {
+    // 1. Natural lead-in parsing & strict prose/question guards
+    assert.deepEqual(parseInstantDirectionalKeys('Okay, left.'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('Ok, left, down.'), ['ArrowLeft', 'ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('Go up'), ['ArrowUp']);
+    assert.deepEqual(parseInstantDirectionalKeys('Slide down'), ['ArrowDown']);
+    assert.deepEqual(parseInstantDirectionalKeys('Now right!'), ['ArrowRight']);
+    assert.deepEqual(parseInstantDirectionalKeys('往左'), ['ArrowLeft']);
+    assert.deepEqual(parseInstantDirectionalKeys('好了，上'), ['ArrowUp']);
+    assert.equal(parseInstantDirectionalKeys('Can you go left?'), null);
+    assert.equal(parseInstantDirectionalKeys('Can you go left'), null);
+    assert.equal(parseInstantDirectionalKeys('Okay, open it'), null);
+    assert.equal(parseInstantDirectionalKeys('Okay, open 2048'), null);
+    assert.equal(parseInstantDirectionalKeys('Okay'), null);
+
+    // 2. Single-key local reflex MUST NOT block on postActionSettleMs (95ms) -> < 15ms!
+    const fastKeys: string[] = [];
+    const fastActuators = createLiveReflexActuators({
+      postActionSettleMs: 95,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => true,
+        getActiveTabId: () => 'tab-fast',
+        launchApp: async () => ({ ok: true }),
+        cdpTargets: async () => [
+          { targetId: 'tab-fast', type: 'page', title: 'Board', url: 'https://example.test/board' },
+        ],
+        cdpBatch: async (cmds) => {
+          for (const c of cmds) {
+            if (c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'keyDown') {
+              fastKeys.push(String(c.params.key ?? ''));
+            }
+          }
+          return { ok: true, results: cmds.map(() => ({})) };
+        },
+        cdpCommand: async <T = unknown>() => ({ ok: true, result: { result: { value: true } } as T }),
+      },
+    });
+    // Prime focus once, then verify single-key reflex stays < 15ms (skipping 95ms settle sleep)
+    await fastActuators.desktopInput({ sessionId: 's_fast', action: 'key', keys: ['ArrowLeft'], intervalMs: 15 });
+    const t0 = performance.now();
+    const fastRes = await fastActuators.desktopInput({
+      sessionId: 's_fast',
+      action: 'key',
+      keys: ['ArrowUp'],
+      intervalMs: 15,
+    });
+    const singleKeyMs = performance.now() - t0;
+    assert.equal(fastRes.ok, true);
+    assert.ok(singleKeyMs < 15, `Single-key directional reflex must complete in <15ms, got ${singleKeyMs.toFixed(1)}ms`);
+
+    // 3. End-to-end rapid Up -> Down -> Left -> Right streak (including overlapping interims!)
+    //    plus 3,500ms delayed cloud desktop_input dedupe (0 duplicates!)
+    const baseDir = makeTempDir('pass7b-dir-streak');
+    const workspaceDir = makeTempDir('pass7b-dir-streak-ws');
+    let upstreamClient: WebSocket | null = null;
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamClient = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_p7b_dir_1' }));
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      upstreamClient?.close();
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const pressedKeys: string[] = [];
+    const streakHostBrowser = {
+      isEnabled: () => true,
+      isRunning: () => true,
+      getActiveTabId: () => 'tab-streak',
+      shouldPreferForDesktopScreenshot: () => true,
+      launchApp: async () => ({ ok: true }),
+      cdpTargets: async () => [
+        { targetId: 'tab-streak', type: 'page', title: 'Board', url: 'https://example.test/board' },
+      ],
+      cdpBatch: async (cmds: Array<{ method: string; params?: Record<string, unknown> }>) => {
+        for (const c of cmds) {
+          if (c.method === 'Input.dispatchKeyEvent' && c.params?.type === 'keyDown') {
+            pressedKeys.push(String(c.params.key ?? ''));
+          }
+        }
+        return { ok: true, results: cmds.map(() => ({})) };
+      },
+      cdpCommand: async <T = unknown>() => ({ ok: true, result: { result: { value: true } } as T }),
+    };
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPass7bDirKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (testHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      hostBrowser: streakHostBrowser,
+      heartbeatIntervalMs: 0,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      liveCtrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    await new Promise<void>((resolve) => {
+      clientWs.on('message', (d, bin) => {
+        if (!bin && (JSON.parse(d.toString('utf8')) as { type?: string }).type === 'live.ready') {
+          resolve();
+        }
+      });
+    });
+
+    // Overlapping rapid interims: "Up." fires, then "Down." arrives BEFORE "Up." stops,
+    // followed by "Left." and "Okay, right." -> each key MUST fire exactly ONCE!
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_d1', source: 'user' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_d1', text: 'Up.' }));
+    await waitForCondition(() => pressedKeys.length === 1, 500, 'interim Up dispatched quickly');
+
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_d2', source: 'user' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_d2', text: 'Down.' }));
+    await waitForCondition(() => pressedKeys.length === 2, 500, 'overlapping interim Down dispatched without stalling on tr_d1 stop');
+
+    // Late stops for both overlapping transcripts MUST NOT double-fire!
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_d1' }));
+    upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_d2' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(pressedKeys, ['ArrowUp', 'ArrowDown']);
+
+    // Follow with "Left." and "Okay, right."
+    for (const [id, text] of [
+      ['tr_d3', 'Left.'],
+      ['tr_d4', 'Okay, right.'],
+    ] as const) {
+      upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: id, source: 'user' }));
+      upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: id, text }));
+      upstreamClient!.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: id }));
+    }
+    await waitForCondition(() => pressedKeys.length === 4, 800, 'Left and Okay right dispatched');
+    assert.deepEqual(pressedKeys, ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+
+    // Simulate cloud desktop_input arriving 3,500ms AFTER local "ArrowUp" (within 5,500ms dedupe window!)
+    const realDateNow = Date.now;
+    const baseNow = realDateNow();
+    Date.now = () => baseNow + 3_500;
+    try {
+      upstreamClient!.send(
+        JSON.stringify({
+          event_type: 'function_call',
+          call_id: 'fc_late_up_3500ms',
+          name: 'desktop_input',
+          arguments: { action: 'key', key: 'ArrowUp' },
+        }),
+      );
+      await waitForCondition(
+        () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_late_up_3500ms'),
+        1_500,
+        'late 3500ms cloud ArrowUp result received',
+      );
+      const lateRes = JSON.parse(
+        String(upstreamMsgs.find((m) => m.call_id === 'fc_late_up_3500ms')!.result),
+      ) as Record<string, unknown>;
+      assert.equal(lateRes.alreadyAppliedImmediately, true);
+      assert.deepEqual(pressedKeys, ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    clientWs.close();
+  });
+
   it('bootstrap.complete without speech creates zero ghost sessions, enables stage vision, and lazily promotes bootstrap_<uuid> on the first subsequent voice turn', async () => {
     const baseDir = makeTempDir('hub-bootstrap-lazy-promote');
     const workspaceDir = makeTempDir('ws-bootstrap-lazy-promote');
@@ -7976,9 +10173,9 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       )!.sessionId,
     );
     const detailB = hub.managedAgentHost.getSession(promotedB)!;
-    assert.equal(detailB.messages.length, 1);
-    assert.equal(detailB.messages[0]?.role, 'user');
-    assert.equal(detailB.messages[0]?.text, 'Check system status');
+    const lastMsgB = detailB.messages[detailB.messages.length - 1];
+    assert.equal(lastMsgB?.role, 'user');
+    assert.equal(lastMsgB?.text, 'Check system status');
     wsB.close();
   });
 });

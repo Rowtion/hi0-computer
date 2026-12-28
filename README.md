@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hi0.app">
+  <a href="https://hi0.dev">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-mark-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/hi0-mark-light.svg" />
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://hi0.app">Website</a> ·
+  <a href="https://hi0.dev">Website</a> ·
   <a href="https://github.com/Rowtion/hi0-computer/releases/latest">Download</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
@@ -35,7 +35,7 @@ Already using **Claude Code, Codex, Antigravity, Grok Build, or another MCP clie
 
 - **Spirit Orb & Real-Time Duplex Voice.** Tap the Spirit Orb to start a live voice session (`Gemini Live`) with streaming bilingual subtitles, natural barge-in interruption, echo gating, 8 selectable voices, and instant local system reflexes (resize subtitles, switch voices, or toggle themes hands-free). Prefer typing? Press `⌘K` for a distraction-free single-line input capsule with ephemeral replies.
 - **Generative Interactive UI & Visual Cards.** Instead of walls of chat logs, Hi0 streams structured visual cards (backed by real web sources) and synthesizes playable HTML5 interactive apps in the background — keep talking or working while they build, then focus, interact, or stash them into Outputs.
-- **Barless Spatial Desktop & Niri-Style Stage.** A wallpaper-first matte desktop (*Cloud & Abyss*) with a top-edge morphing Notch that opens a centered Bento Workspace Dashboard, auto-receding ambient desktop cards (`Clock & Date`, `System Stats`, `Quick Launch`, custom cards), and a horizontal scrollable strip for live web pages and native Linux windows.
+- **Material Design 3 Spatial Desktop & Stacked Window Cards.** A calm, zero-clutter Material Design 3 desktop (`packages/design-system/DESIGN.md`): a top-left floating `Activity` card stream with in-place execution timelines and scheduled tasks, a hover-revealed 2-row floating chat dock beside the Spirit Orb, a bottom-right `⋯` quick menu (`Chromium`, `Terminal`, `Shuffle Wallpaper`, `Settings`), and live browser/Linux windows that step cleanly between exclusive focus, tiled canvas, and 1:1 optically scaled stacked miniature cards on the desktop.
 - **Real Isolated Linux Desktop (`wland`, up to 120 FPS).** Windows stream individually from a headless pure-Wayland compositor (`STREAM v2`) — no flat VNC framebuffer — running Chromium, VS Code, LibreOffice, Inkscape, GIMP, and Foot inside a local micro-VM.
 - **Works With Any MCP Agent Too.** Connect Claude Code, Codex, Antigravity, Grok Build, Windsurf, OpenCode, or any custom client over Streamable HTTP (`http://127.0.0.1:1108/mcp`) or stdio (`@hi0/mcp-server`) using 4 Code Mode tools (`hi0_search`, `hi0_execute`, `hi0_screenshot`, `human_takeover`).
 - **Defense-in-Depth Local Security.** Host-private `.hi0/` memory and preferences isolated from guest-writable `/workspace`, zero host clipboard read access, zero-permission Node `--permission` preflight sandbox for synthesized HTML apps, automatic password redaction with epoch-gated human takeover (`InputArbiter`), separated `guiuser`/`shelluser`, RFC1918 egress firewall, and explicit human approval for host folder mounts (`/host/<name>`) and GitHub pushes.
@@ -53,8 +53,8 @@ Already using **Claude Code, Codex, Antigravity, Grok Build, or another MCP clie
 As soon as the desktop environment is ready, onboarding prompts for a single API key:
 
 1. **Gemini API Key (recommended):** One key from [Google AI Studio](https://aistudio.google.com/apikey) unlocks **Live Duplex Voice + Desktop Agent + Generative Interactive UI** immediately.
-2. **Other Models:** You can also use **OpenAI, Anthropic, OpenRouter, DeepSeek, Qwen, Moonshot, Ollama, LM Studio, or custom OpenAI/Anthropic relays** in onboarding or **Settings → Agent & Models** (and add a Gemini key anytime later for Live Voice).
-3. **Optional — Connect External MCP Agents:** Click the secondary **Connect AI apps** link in onboarding (or open **Settings → AI Users & MCP**) to wire up Claude Code, Codex, Antigravity, or Grok Build in one click.
+2. **Other Models:** You can also use **OpenAI, Anthropic, OpenRouter, DeepSeek, Qwen, Moonshot, Ollama, LM Studio, or custom OpenAI/Anthropic relays** in onboarding or inline inside **Settings → Models & Services**.
+3. **Optional — Connect External MCP Agents:** Toggle **External Agent Access** directly inside **Settings → Preferences & Connections** (or click **Connect AI apps** in onboarding) to wire up Claude Code, Codex, Antigravity, or Grok Build.
 
 ### 3. Things to Try Right Away
 

@@ -28,6 +28,7 @@ import {
   type ManagedSessionDetail,
   type ManagedSessionEvent,
   type ManagedSessionEventInput,
+  type ManagedSessionKind,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedTaskPriority,
@@ -54,6 +55,11 @@ import {
   mintCustomProfileId,
   normalizeRelayProtocol,
 } from './providers.js';
+import {
+  FLUSH_MAX_TRANSIENT_RETRIES,
+  computeTransientBackoffMs,
+  isTransientSqliteError,
+} from './sqlite-retry.js';
 import {
   createDurableSessionId,
   hardenSqliteFilePermissions,
@@ -203,6 +209,8 @@ const STRUCTURAL_UNSCRUBBED_KEYS = new Set<string>([
   'id',
   'profileId',
   'sessionId',
+  'linkedSessionId',
+  'channel',
   'agentId',
   'turnId',
   'activeTurnId',
@@ -310,6 +318,7 @@ interface PendingSessionDeltas {
   entries: PendingDeltaEntry[];
   bytes: number;
   timer: ReturnType<typeof setTimeout> | null;
+  retryCount: number;
 }
 
 interface ProviderCredentialRow {
@@ -344,6 +353,10 @@ interface SessionRow {
   status: string;
   provider: string;
   model: string;
+  session_kind: string | null;
+  desktop_slot: number | null;
+  parent_session_id: string | null;
+  desktop_closed_at: number | null;
   last_message_preview: string | null;
   pending_question_json: string | null;
   input_tokens: number | null;
@@ -369,6 +382,8 @@ interface MessageRow {
   mode: string | null;
   is_sidecar: number | null;
   query_id: string | null;
+  linked_session_id: string | null;
+  channel: string | null;
   tool_traces_json: string | null;
   usage_json: string | null;
   estimated_cost_usd: number | null;
@@ -377,13 +392,38 @@ interface MessageRow {
 }
 
 const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
+  session_kind, desktop_slot, parent_session_id, desktop_closed_at,
   last_message_preview, pending_question_json,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
   estimated_cost_usd, step_count, max_steps, max_spend_usd,
   created_at, updated_at`;
 
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
-  query_id, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+  query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
+
+export interface ManagedSessionFxContext {
+  sessionId: string;
+  fxSessionId: string;
+  compactionSummary: string | null;
+  compactionCount: number;
+  compactedThroughSeq: number;
+  fxEpochStartedAt: number;
+  lastTurnPromptTokens: number;
+  lastActivityAt: number;
+  epochTurnCount: number;
+  epochImageStepCount: number;
+}
+
+export interface ManagedSequencedMessage {
+  seq: number;
+  message: ManagedMessage;
+}
+
+const IMAGE_BEARING_TOOL_NAMES = new Set<string>([
+  'hi0_screenshot',
+  'hi0_execute',
+  'hi0_artifact_check',
+]);
 
 interface EventRow {
   seq: number;
@@ -423,6 +463,7 @@ export class ManagedSessionStore {
   private readonly deltaCoalesceWindowMs: number;
   private readonly liveDeltaCoalesceWindowMs: number;
   private readonly deltaCoalesceMaxBytes: number;
+  private readonly maxPendingDeltaBytes: number;
   private readonly stmtGetSession: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
@@ -446,6 +487,7 @@ export class ManagedSessionStore {
       1,
       options.deltaCoalesceMaxBytes ?? DEFAULT_DELTA_COALESCE_MAX_BYTES,
     );
+    this.maxPendingDeltaBytes = Math.max(this.deltaCoalesceMaxBytes * 64, 512 * 1024);
     if (!options.db && !options.dbPath) {
       this.db = openManagedSqliteDb(':memory:');
       this.dbPath = null;
@@ -546,6 +588,10 @@ export class ManagedSessionStore {
         status TEXT NOT NULL,
         provider TEXT NOT NULL,
         model TEXT NOT NULL,
+        session_kind TEXT NOT NULL DEFAULT 'task',
+        desktop_slot INTEGER,
+        parent_session_id TEXT,
+        desktop_closed_at INTEGER,
         last_message_preview TEXT,
         pending_question_json TEXT,
         input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -574,6 +620,8 @@ export class ManagedSessionStore {
         mode TEXT,
         is_sidecar INTEGER NOT NULL DEFAULT 0,
         query_id TEXT,
+        linked_session_id TEXT,
+        channel TEXT,
         tool_traces_json TEXT,
         usage_json TEXT,
         estimated_cost_usd REAL,
@@ -704,6 +752,16 @@ export class ManagedSessionStore {
       ['step_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['max_steps', 'INTEGER'],
       ['max_spend_usd', 'REAL'],
+      ['fx_session_id', 'TEXT'],
+      ['compaction_summary', 'TEXT'],
+      ['compaction_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['compacted_through_seq', 'INTEGER NOT NULL DEFAULT 0'],
+      ['fx_epoch_started_at', 'INTEGER'],
+      ['last_turn_prompt_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+      ['session_kind', "TEXT NOT NULL DEFAULT 'task'"],
+      ['desktop_slot', 'INTEGER'],
+      ['parent_session_id', 'TEXT'],
+      ['desktop_closed_at', 'INTEGER'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -723,6 +781,8 @@ export class ManagedSessionStore {
     const addMsgCols: Array<[string, string]> = [
       ['is_sidecar', 'INTEGER NOT NULL DEFAULT 0'],
       ['query_id', 'TEXT'],
+      ['linked_session_id', 'TEXT'],
+      ['channel', 'TEXT'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
     ];
@@ -1007,13 +1067,15 @@ export class ManagedSessionStore {
 
   /**
    * Eagerly migrates any legacy plaintext API keys or OAuth tokens in `provider_credentials`
-   * into `secretStore` on store open, scrubs the SQLite columns to NULL, and compacts the
-   * database + WAL so residual plaintext bytes are not left behind on disk.
+   * into `secretStore`, scrubs the SQLite columns to NULL, and compacts the database + WAL so
+   * residual plaintext bytes are not left behind on disk. Safe to call repeatedly (idempotent)
+   * once `secretStore.isReady()` transitions to true after async vault warmup.
    */
-  private migrateLegacyPlaintextSecrets(): void {
-    if (!this.secretStore) return;
-    if (this.dbPath && this.secretStore.isPersistent === false) return;
-    if (this.secretStore.isReady?.() === false) return;
+  migrateLegacyPlaintextSecrets(): boolean {
+    if (this.closed) return false;
+    if (!this.secretStore) return false;
+    if (this.dbPath && this.secretStore.isPersistent === false) return false;
+    if (this.secretStore.isReady?.() === false) return false;
     let scrubbedAny = false;
     for (const row of this.listRawCredentialRows()) {
       if (!isValidManagedProviderId(row.provider_id)) continue;
@@ -1075,6 +1137,7 @@ export class ManagedSessionStore {
         this.hardenPermissions();
       }
     }
+    return scrubbedAny;
   }
 
   private resolveStoredApiKey(
@@ -1096,7 +1159,10 @@ export class ManagedSessionStore {
       }
       const legacy = row?.api_key?.trim();
       if (legacy) {
-        if (!this.dbPath || this.secretStore.isPersistent !== false) {
+        if (
+          (!this.dbPath || this.secretStore.isPersistent !== false) &&
+          this.secretStore.isReady?.() !== false
+        ) {
           try {
             this.secretStore.set(providerId, legacy);
             this.db
@@ -1147,7 +1213,10 @@ export class ManagedSessionStore {
       const legacyAccess = row?.oauth_access_token?.trim();
       const legacyRefresh = row?.oauth_refresh_token?.trim() || undefined;
       if (legacyAccess) {
-        if (!this.dbPath || this.secretStore!.isPersistent !== false) {
+        if (
+          (!this.dbPath || this.secretStore!.isPersistent !== false) &&
+          this.secretStore!.isReady?.() !== false
+        ) {
           try {
             this.secretStore!.setOAuth!(providerId, {
               accessToken: legacyAccess,
@@ -2116,6 +2185,19 @@ export class ManagedSessionStore {
           }
         : undefined;
 
+    const sessionKind: ManagedSessionKind =
+      row.session_kind === 'main' ? 'main' : 'task';
+    const desktopSlot =
+      typeof row.desktop_slot === 'number' && Number.isFinite(row.desktop_slot)
+        ? Math.floor(row.desktop_slot)
+        : null;
+    const desktopClosedAt =
+      typeof row.desktop_closed_at === 'number' &&
+      Number.isFinite(row.desktop_closed_at) &&
+      row.desktop_closed_at > 0
+        ? row.desktop_closed_at
+        : null;
+
     const summary: ManagedSessionSummary = {
       id: row.id,
       agentId: row.agent_id,
@@ -2127,6 +2209,10 @@ export class ManagedSessionStore {
         ? row.provider
         : 'anthropic') as ManagedProviderId,
       model: row.model,
+      sessionKind,
+      desktopSlot,
+      ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
+      ...(desktopClosedAt !== null ? { desktopClosedAt } : {}),
       ...(row.last_message_preview
         ? { lastMessagePreview: this.scrubString(row.last_message_preview) }
         : {}),
@@ -2187,6 +2273,8 @@ export class ManagedSessionStore {
         : {}),
       ...(isSidecar ? { sidecar: true } : {}),
       ...(row.query_id ? { queryId: row.query_id } : {}),
+      ...(row.linked_session_id ? { linkedSessionId: row.linked_session_id } : {}),
+      ...(row.channel === 'voice' || row.channel === 'text' ? { channel: row.channel } : {}),
       ...(toolTraces ? { toolTraces } : {}),
       ...(usage ? { usage } : {}),
       ...(estimatedCostUsd !== undefined ? { estimatedCostUsd } : {}),
@@ -2196,6 +2284,97 @@ export class ManagedSessionStore {
     return msg;
   }
 
+  allocateDesktopSlot(): number {
+    const rows = this.db
+      .prepare(
+        `SELECT desktop_slot
+         FROM managed_sessions
+         WHERE session_kind = 'task'
+           AND desktop_closed_at IS NULL
+           AND desktop_slot IS NOT NULL
+           AND desktop_slot > 0`,
+      )
+      .all() as Array<{ desktop_slot?: number | null }>;
+    const used = new Set<number>();
+    for (const r of rows) {
+      if (typeof r.desktop_slot === 'number' && Number.isFinite(r.desktop_slot)) {
+        used.add(Math.floor(r.desktop_slot));
+      }
+    }
+    let slot = 1;
+    while (used.has(slot)) {
+      slot += 1;
+    }
+    return slot;
+  }
+
+  getOrCreateMainSession(input?: {
+    provider?: ManagedProviderId;
+    model?: string;
+    emitEvent?: boolean;
+  }): ManagedSessionSummary {
+    const existing = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE session_kind = 'main'
+         ORDER BY created_at ASC
+         LIMIT 1`,
+      )
+      .get() as SessionRow | undefined;
+    if (existing) {
+      return this.hydrateSessionRow(existing);
+    }
+    return this.createSession({
+      title: 'Hi0',
+      sessionKind: 'main',
+      desktopSlot: 0,
+      ...(input?.provider ? { provider: input.provider } : {}),
+      ...(input?.model ? { model: input.model } : {}),
+      emitEvent: input?.emitEvent,
+    });
+  }
+
+  listOpenTaskDesktops(limit = 20): ManagedSessionSummary[] {
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${SESSION_SELECT_COLUMNS}
+         FROM managed_sessions
+         WHERE session_kind = 'task'
+           AND desktop_closed_at IS NULL
+           AND desktop_slot IS NOT NULL
+           AND desktop_slot > 0
+         ORDER BY desktop_slot ASC, created_at ASC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as unknown as SessionRow[];
+    return rows.map((row) => this.hydrateSessionRow(row));
+  }
+
+  closeDesktopSession(sessionId: string): ManagedSessionSummary | null {
+    const existing = this.getSession(sessionId);
+    if (!existing || existing.sessionKind === 'main') return existing;
+    const now = Date.now();
+    return this.updateSession(sessionId, {
+      desktopSlot: null,
+      desktopClosedAt: now,
+    });
+  }
+
+  reopenDesktopSession(sessionId: string): ManagedSessionSummary | null {
+    const existing = this.getSession(sessionId);
+    if (!existing || existing.sessionKind === 'main') return existing;
+    const slot =
+      typeof existing.desktopSlot === 'number' && existing.desktopSlot > 0
+        ? existing.desktopSlot
+        : this.allocateDesktopSlot();
+    return this.updateSession(sessionId, {
+      desktopSlot: slot,
+      desktopClosedAt: null,
+    });
+  }
+
   createSession(input?: {
     id?: string;
     agentId?: string;
@@ -2203,6 +2382,9 @@ export class ManagedSessionStore {
     provider?: ManagedProviderId;
     model?: string;
     status?: ManagedSessionStatus;
+    sessionKind?: ManagedSessionKind;
+    desktopSlot?: number | null;
+    parentSessionId?: string | null;
     budget?: ManagedSessionBudget;
     emitEvent?: boolean;
   }): ManagedSessionSummary {
@@ -2218,6 +2400,17 @@ export class ManagedSessionStore {
     const scrubbedRawTitle = input?.title ? this.scrubString(input.title.trim()) : '';
     const title = scrubbedRawTitle || 'New Session';
     const status = input?.status ?? 'idle';
+    const sessionKind: ManagedSessionKind = input?.sessionKind === 'main' ? 'main' : 'task';
+    const desktopSlot =
+      input?.desktopSlot !== undefined
+        ? input.desktopSlot
+        : sessionKind === 'main'
+          ? 0
+          : this.allocateDesktopSlot();
+    const parentSessionId =
+      typeof input?.parentSessionId === 'string' && input.parentSessionId.trim()
+        ? input.parentSessionId.trim()
+        : null;
     const maxSteps =
       typeof input?.budget?.maxSteps === 'number' &&
       Number.isFinite(input.budget.maxSteps) &&
@@ -2241,12 +2434,29 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_sessions (
             id, agent_id, title, status, provider, model,
+            session_kind, desktop_slot, parent_session_id, desktop_closed_at,
             last_message_preview, pending_question_json,
             max_steps, max_spend_usd, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)`,
         )
-        .run(id, agentId, title, status, provider, model, maxSteps, maxSpendUsd, now, now);
-      this.setSetting('active_session_id', id);
+        .run(
+          id,
+          agentId,
+          title,
+          status,
+          provider,
+          model,
+          sessionKind,
+          desktopSlot,
+          parentSessionId,
+          maxSteps,
+          maxSpendUsd,
+          now,
+          now,
+        );
+      if (sessionKind !== 'main' || !this.getSetting('active_session_id')) {
+        this.setSetting('active_session_id', id);
+      }
     });
 
     const created = this.getSession(id)!;
@@ -2338,6 +2548,8 @@ export class ManagedSessionStore {
       status?: ManagedSessionStatus;
       provider?: ManagedProviderId;
       model?: string;
+      desktopSlot?: number | null;
+      desktopClosedAt?: number | null;
       lastMessagePreview?: string | null;
       pendingQuestion?: ManagedQuestionRequest | null;
       budget?: ManagedSessionBudget | null;
@@ -2397,6 +2609,11 @@ export class ManagedSessionStore {
       }
     }
 
+    const nextDesktopSlot =
+      patch.desktopSlot === undefined ? existing.desktop_slot : patch.desktopSlot;
+    const nextDesktopClosedAt =
+      patch.desktopClosedAt === undefined ? existing.desktop_closed_at : patch.desktopClosedAt;
+
     this.db
       .prepare(
         `UPDATE managed_sessions
@@ -2404,6 +2621,8 @@ export class ManagedSessionStore {
              status = ?,
              provider = ?,
              model = ?,
+             desktop_slot = ?,
+             desktop_closed_at = ?,
              last_message_preview = ?,
              pending_question_json = ?,
              max_steps = ?,
@@ -2416,6 +2635,8 @@ export class ManagedSessionStore {
         nextStatus,
         nextProvider,
         nextModel,
+        nextDesktopSlot,
+        nextDesktopClosedAt,
         nextPreview,
         nextPendingQuestionJson,
         nextMaxSteps,
@@ -2483,32 +2704,66 @@ export class ManagedSessionStore {
       costDelta !== null
         ? Math.round(((existing.estimated_cost_usd ?? 0) + costDelta) * 1_000_000) / 1_000_000
         : existing.estimated_cost_usd;
+    const turnPromptTokens = normalized
+      ? (normalized.inputTokens ?? 0) +
+        (normalized.cacheReadTokens ?? 0) +
+        (normalized.cacheWriteTokens ?? 0)
+      : 0;
     const now = Date.now();
 
-    this.db
-      .prepare(
-        `UPDATE managed_sessions
-         SET input_tokens = ?,
-             output_tokens = ?,
-             cache_read_tokens = ?,
-             cache_write_tokens = ?,
-             reasoning_tokens = ?,
-             estimated_cost_usd = ?,
-             step_count = ?,
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        nextInput,
-        nextOutput,
-        nextCacheRead,
-        nextCacheWrite,
-        nextReasoning,
-        nextCost,
-        nextSteps,
-        now,
-        sessionId,
-      );
+    if (turnPromptTokens > 0) {
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET input_tokens = ?,
+               output_tokens = ?,
+               cache_read_tokens = ?,
+               cache_write_tokens = ?,
+               reasoning_tokens = ?,
+               estimated_cost_usd = ?,
+               step_count = ?,
+               last_turn_prompt_tokens = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextInput,
+          nextOutput,
+          nextCacheRead,
+          nextCacheWrite,
+          nextReasoning,
+          nextCost,
+          nextSteps,
+          turnPromptTokens,
+          now,
+          sessionId,
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET input_tokens = ?,
+               output_tokens = ?,
+               cache_read_tokens = ?,
+               cache_write_tokens = ?,
+               reasoning_tokens = ?,
+               estimated_cost_usd = ?,
+               step_count = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextInput,
+          nextOutput,
+          nextCacheRead,
+          nextCacheWrite,
+          nextReasoning,
+          nextCost,
+          nextSteps,
+          now,
+          sessionId,
+        );
+    }
 
     const updated = this.getSession(sessionId)!;
     if (delta.emitEvent === true) {
@@ -2672,6 +2927,8 @@ export class ManagedSessionStore {
     mode?: 'prompt' | 'steer' | 'followup' | 'ask';
     sidecar?: boolean;
     queryId?: string;
+    linkedSessionId?: string;
+    channel?: 'voice' | 'text';
     toolTraces?: ManagedToolTrace[];
     usage?: ManagedTurnUsage;
     estimatedCostUsd?: number | null;
@@ -2685,6 +2942,11 @@ export class ManagedSessionStore {
     const safeThought = input.thought !== undefined ? this.scrubString(input.thought) : null;
     const isSidecar = input.sidecar === true || input.mode === 'ask';
     const queryId = typeof input.queryId === 'string' && input.queryId.trim() ? input.queryId.trim() : null;
+    const linkedSessionId =
+      typeof input.linkedSessionId === 'string' && input.linkedSessionId.trim()
+        ? input.linkedSessionId.trim()
+        : null;
+    const channel = input.channel === 'voice' || input.channel === 'text' ? input.channel : null;
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
@@ -2709,9 +2971,9 @@ export class ManagedSessionStore {
       const insertRes = this.db
         .prepare(
           `INSERT INTO managed_messages (
-            id, session_id, role, text, thought, mode, is_sidecar, query_id, tool_traces_json,
+            id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, tool_traces_json,
             usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2722,6 +2984,8 @@ export class ManagedSessionStore {
           input.mode ?? null,
           isSidecar ? 1 : 0,
           queryId,
+          linkedSessionId,
+          channel,
           toolTracesJson,
           usageJson,
           estimatedCostUsd,
@@ -2924,6 +3188,160 @@ export class ManagedSessionStore {
     return rows.map((row) => this.hydrateMessageRow(row));
   }
 
+  listMessagesWithSeqAfter(
+    sessionId: string,
+    afterSeq = 0,
+    limit = 200,
+  ): ManagedSequencedMessage[] {
+    const safeAfter = Math.max(0, Math.floor(afterSeq));
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT ${MESSAGE_SELECT_COLUMNS}
+         FROM managed_messages
+         WHERE session_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(sessionId, safeAfter, safeLimit) as unknown as MessageRow[];
+
+    return rows.map((row) => ({
+      seq: Number(row.seq),
+      message: this.hydrateMessageRow(row),
+    }));
+  }
+
+  getFxSessionContext(sessionId: string): ManagedSessionFxContext | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, fx_session_id, compaction_summary, compaction_count,
+                compacted_through_seq, fx_epoch_started_at, last_turn_prompt_tokens,
+                created_at, updated_at
+         FROM managed_sessions
+         WHERE id = ?`,
+      )
+      .get(sessionId) as
+      | {
+          id: string;
+          fx_session_id: string | null;
+          compaction_summary: string | null;
+          compaction_count: number | null;
+          compacted_through_seq: number | null;
+          fx_epoch_started_at: number | null;
+          last_turn_prompt_tokens: number | null;
+          created_at: number;
+          updated_at: number;
+        }
+      | undefined;
+
+    if (!row) return null;
+
+    const compactedThroughSeq = Math.max(0, Number(row.compacted_through_seq ?? 0));
+    const msgRows = this.db
+      .prepare(
+        `SELECT role, is_sidecar, tool_traces_json, created_at
+         FROM managed_messages
+         WHERE session_id = ? AND seq > ?
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId, compactedThroughSeq) as Array<{
+      role: string;
+      is_sidecar: number | null;
+      tool_traces_json: string | null;
+      created_at: number;
+    }>;
+
+    let epochTurnCount = 0;
+    let epochImageStepCount = 0;
+    let lastMsgAt = 0;
+
+    for (const m of msgRows) {
+      if (m.created_at > lastMsgAt) lastMsgAt = m.created_at;
+      if (m.is_sidecar === 1) continue;
+      if (m.role === 'user') {
+        epochTurnCount += 1;
+      }
+      if (m.tool_traces_json) {
+        try {
+          const traces = JSON.parse(m.tool_traces_json) as Array<{
+            toolName?: string;
+            screenshots?: unknown[];
+          }>;
+          if (Array.isArray(traces)) {
+            for (const tr of traces) {
+              if (
+                (Array.isArray(tr.screenshots) && tr.screenshots.length > 0) ||
+                (typeof tr.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(tr.toolName))
+              ) {
+                epochImageStepCount += 1;
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+    }
+
+    return {
+      sessionId: row.id,
+      fxSessionId: row.fx_session_id?.trim() || row.id,
+      compactionSummary: row.compaction_summary?.trim() || null,
+      compactionCount: Math.max(0, Number(row.compaction_count ?? 0)),
+      compactedThroughSeq,
+      fxEpochStartedAt: Number(row.fx_epoch_started_at ?? row.created_at),
+      lastTurnPromptTokens: Math.max(0, Number(row.last_turn_prompt_tokens ?? 0)),
+      lastActivityAt: Math.max(Number(row.updated_at), lastMsgAt),
+      epochTurnCount,
+      epochImageStepCount,
+    };
+  }
+
+  setFxSessionId(sessionId: string, fxSessionId: string): void {
+    const cleanFxId = fxSessionId.trim();
+    if (!cleanFxId) return;
+    this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET fx_session_id = ?,
+             fx_epoch_started_at = COALESCE(fx_epoch_started_at, created_at)
+         WHERE id = ?`,
+      )
+      .run(cleanFxId, sessionId);
+  }
+
+  rotateFxSessionContext(
+    sessionId: string,
+    input: {
+      fxSessionId: string;
+      compactionSummary: string;
+      compactedThroughSeq: number;
+      now?: number;
+    },
+  ): ManagedSessionFxContext | null {
+    const cleanFxId = input.fxSessionId.trim();
+    if (!cleanFxId) return null;
+    const now = input.now ?? Date.now();
+    const safeSummary = this.scrubString(input.compactionSummary).trim();
+    const nextWatermark = Math.max(0, Math.floor(input.compactedThroughSeq));
+
+    const res = this.db
+      .prepare(
+        `UPDATE managed_sessions
+         SET fx_session_id = ?,
+             compaction_summary = ?,
+             compaction_count = COALESCE(compaction_count, 0) + 1,
+             compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
+             fx_epoch_started_at = ?,
+             last_turn_prompt_tokens = 0
+         WHERE id = ?`,
+      )
+      .run(cleanFxId, safeSummary || null, nextWatermark, now, sessionId);
+
+    if (Number(res.changes) === 0) return null;
+    return this.getFxSessionContext(sessionId);
+  }
+
   private sanitizeEventPayload<T extends ManagedSessionEventInput>(input: T): T {
     return this.scrubStructured(input);
   }
@@ -2966,9 +3384,23 @@ export class ManagedSessionStore {
     } as ManagedSessionEvent;
   }
 
+  private emitChannelSafely(channel: string, fullEvent: ManagedSessionEvent): void {
+    const listeners = this.emitter.listeners(channel);
+    for (const listener of listeners) {
+      try {
+        (listener as (event: ManagedSessionEvent) => void)(fullEvent);
+      } catch (err) {
+        console.error(
+          `[hi0-session-store] event subscriber threw on channel "${channel}" for session ${fullEvent.sessionId} (seq=${fullEvent.seq}):`,
+          err,
+        );
+      }
+    }
+  }
+
   private emitPersistedEvent(fullEvent: ManagedSessionEvent): void {
-    this.emitter.emit('event', fullEvent);
-    this.emitter.emit(`session:${fullEvent.sessionId}`, fullEvent);
+    this.emitChannelSafely('event', fullEvent);
+    this.emitChannelSafely(`session:${fullEvent.sessionId}`, fullEvent);
   }
 
   private discardPendingDeltas(sessionId: string): void {
@@ -3070,16 +3502,16 @@ export class ManagedSessionStore {
         (isOutsideCooldown && !this.endsWithPartialSecretPrefix(deltaEvent.delta));
 
       if (canLeadingEdgeFlush) {
-        this.lastDeltaFlushAtBySession.set(sessionId, now);
         const persisted = this.persistEventRow({
           ...deltaEvent,
           timestamp,
         });
+        this.lastDeltaFlushAtBySession.set(sessionId, now);
         this.emitPersistedEvent(persisted);
         return;
       }
 
-      bucket = { entries: [], bytes: 0, timer: null };
+      bucket = { entries: [], bytes: 0, timer: null, retryCount: 0 };
       this.pendingDeltasBySession.set(sessionId, bucket);
     }
 
@@ -3101,18 +3533,60 @@ export class ManagedSessionStore {
     }
     bucket.bytes += deltaBytes;
 
-    if (windowMs <= 0 || bucket.bytes >= this.deltaCoalesceMaxBytes) {
+    if (bucket.bytes > this.maxPendingDeltaBytes) {
+      while (bucket.bytes > this.maxPendingDeltaBytes && bucket.entries.length > 1) {
+        const dropped = bucket.entries.shift()!;
+        bucket.bytes = Math.max(0, bucket.bytes - Buffer.byteLength(dropped.event.delta, 'utf8'));
+      }
+      console.warn(
+        `[hi0-session-store] pending delta buffer for session ${sessionId} exceeded ${this.maxPendingDeltaBytes} bytes; trimmed oldest buffered deltas`,
+      );
+    }
+
+    if (
+      windowMs <= 0 ||
+      (bucket.bytes >= this.deltaCoalesceMaxBytes && bucket.retryCount === 0)
+    ) {
       this.flushPendingDeltas(sessionId);
       return;
     }
 
-    if (bucket.timer === null) {
-      bucket.timer = setTimeout(() => {
-        if (this.closed) return;
+    this.scheduleDeltaFlush(sessionId, bucket, windowMs);
+  }
+
+  private scheduleDeltaFlush(
+    sessionId: string,
+    bucket: PendingSessionDeltas,
+    delayMs: number,
+  ): void {
+    if (this.closed || bucket.timer !== null) return;
+    bucket.timer = setTimeout(() => {
+      bucket.timer = null;
+      if (this.closed) return;
+      try {
         this.flushPendingDeltas(sessionId);
-      }, windowMs);
-      bucket.timer.unref?.();
-    }
+      } catch (err) {
+        if (this.closed) return;
+        const current = this.pendingDeltasBySession.get(sessionId);
+        if (!current || current.entries.length === 0) return;
+        if (isTransientSqliteError(err) && current.retryCount < FLUSH_MAX_TRANSIENT_RETRIES) {
+          const retryDelayMs = computeTransientBackoffMs(current.retryCount);
+          current.retryCount += 1;
+          console.warn(
+            `[hi0-session-store] transient SQLite error flushing pending deltas for session ${sessionId} (retry ${current.retryCount}/${FLUSH_MAX_TRANSIENT_RETRIES}); retrying in ${retryDelayMs}ms:`,
+            err,
+          );
+          this.scheduleDeltaFlush(sessionId, current, retryDelayMs);
+          return;
+        }
+        console.error(
+          `[hi0-session-store] failed to flush pending deltas for session ${sessionId}; dropping ${current.entries.length} buffered delta(s) (${current.bytes} bytes):`,
+          err,
+        );
+        this.discardPendingDeltas(sessionId);
+      }
+    }, delayMs);
+    bucket.timer.unref?.();
   }
 
   /**
@@ -3122,29 +3596,33 @@ export class ManagedSessionStore {
   flushPendingDeltas(sessionId?: string): ManagedSessionEvent[] {
     if (this.closed) return [];
 
+    const snapshots: Array<{
+      sid: string;
+      bucket: PendingSessionDeltas;
+      count: number;
+      bytes: number;
+    }> = [];
     const toFlush: PendingDeltaEntry[] = [];
     const flushAt = Date.now();
     if (sessionId !== undefined) {
       const bucket = this.pendingDeltasBySession.get(sessionId);
       if (!bucket || bucket.entries.length === 0) return [];
-      if (bucket.timer !== null) {
-        clearTimeout(bucket.timer);
-        bucket.timer = null;
+      const count = bucket.entries.length;
+      const bytes = bucket.bytes;
+      snapshots.push({ sid: sessionId, bucket, count, bytes });
+      for (let i = 0; i < count; i += 1) {
+        toFlush.push(bucket.entries[i]!);
       }
-      this.pendingDeltasBySession.delete(sessionId);
-      this.lastDeltaFlushAtBySession.set(sessionId, flushAt);
-      toFlush.push(...bucket.entries);
     } else {
       if (this.pendingDeltasBySession.size === 0) return [];
       for (const [sid, bucket] of [...this.pendingDeltasBySession.entries()]) {
-        if (bucket.timer !== null) {
-          clearTimeout(bucket.timer);
-          bucket.timer = null;
-        }
-        this.pendingDeltasBySession.delete(sid);
         if (bucket.entries.length > 0) {
-          this.lastDeltaFlushAtBySession.set(sid, flushAt);
-          toFlush.push(...bucket.entries);
+          const count = bucket.entries.length;
+          const bytes = bucket.bytes;
+          snapshots.push({ sid, bucket, count, bytes });
+          for (let i = 0; i < count; i += 1) {
+            toFlush.push(bucket.entries[i]!);
+          }
         }
       }
       if (toFlush.length === 0) return [];
@@ -3154,6 +3632,24 @@ export class ManagedSessionStore {
       toFlush.length === 1
         ? [this.persistEventRow(toFlush[0]!.event)]
         : this.runInSavepoint(() => toFlush.map((entry) => this.persistEventRow(entry.event)));
+
+    // Commit succeeded: remove only the committed snapshot from pendingDeltasBySession.
+    for (const { sid, bucket, count, bytes } of snapshots) {
+      if (this.pendingDeltasBySession.get(sid) === bucket) {
+        if (bucket.entries.length <= count) {
+          if (bucket.timer !== null) {
+            clearTimeout(bucket.timer);
+            bucket.timer = null;
+          }
+          this.pendingDeltasBySession.delete(sid);
+        } else {
+          bucket.entries.splice(0, count);
+          bucket.bytes = Math.max(0, bucket.bytes - bytes);
+          bucket.retryCount = 0;
+        }
+      }
+      this.lastDeltaFlushAtBySession.set(sid, flushAt);
+    }
 
     for (const ev of persisted) {
       this.emitPersistedEvent(ev);
@@ -3528,23 +4024,41 @@ export class ManagedSessionStore {
     return rows.map(rowToQueuedTask);
   }
 
-  peekNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+  peekNextReadyTask(
+    now: number = Date.now(),
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null {
+    const excluded = Array.from(
+      new Set(
+        (options?.excludeSessionIds ?? [])
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    const excludeClause =
+      excluded.length > 0
+        ? ` AND (session_id IS NULL OR session_id NOT IN (${excluded.map(() => '?').join(', ')}))`
+        : '';
     const row = this.db
       .prepare(
         `SELECT *
          FROM managed_task_queue
          WHERE status = 'queued'
            AND (scheduled_for IS NULL OR scheduled_for <= ?)
+           ${excludeClause}
          ORDER BY ${PRIORITY_ORDER_SQL} ASC, queued_at ASC, created_at ASC
          LIMIT 1`,
       )
-      .get(now) as RawQueuedTaskRow | undefined;
+      .get(now, ...excluded) as RawQueuedTaskRow | undefined;
     return row ? rowToQueuedTask(row) : null;
   }
 
-  claimNextReadyTask(now: number = Date.now()): ManagedQueuedTask | null {
+  claimNextReadyTask(
+    now: number = Date.now(),
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null {
     return this.runInSavepoint(() => {
-      const next = this.peekNextReadyTask(now);
+      const next = this.peekNextReadyTask(now, options);
       if (!next) return null;
       const res = this.db
         .prepare(

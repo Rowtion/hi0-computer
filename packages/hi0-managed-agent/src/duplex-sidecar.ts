@@ -30,6 +30,7 @@ import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
+import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import type {
   ManagedDriverEvent,
   ManagedInputImage,
@@ -71,6 +72,8 @@ export interface ManagedLiveExecutionSnapshot {
   recentMessages: readonly ManagedMessage[];
   activeTurn?: ManagedActiveTurnTelemetry | null;
   stageFrame?: ManagedStageFrame | null;
+  /** Compact cross-desktop digest of open Hi0 task desktops and connected external MCP agents. */
+  activeDesktops?: readonly ManagedDesktopDigestItem[];
 }
 
 export interface ManagedPcmAudioFrame {
@@ -109,6 +112,8 @@ export type ManagedDuplexAudioEvent =
   | {
       type: 'audio.transcript.input';
       sessionId: string;
+      queryId?: string;
+      transcriptionType?: 'interim' | 'final';
       text: string;
       final: boolean;
       timestamp: number;
@@ -124,6 +129,22 @@ export type ManagedDuplexAudioEvent =
   | {
       type: 'audio.barge_in';
       sessionId: string;
+      timestamp: number;
+    }
+  | {
+      type: 'audio.turn_idle';
+      sessionId: string;
+      timestamp: number;
+    }
+  | {
+      type: 'audio.usage';
+      sessionId: string;
+      interactionId?: string;
+      responseId?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+      partial?: boolean;
       timestamp: number;
     }
   | {
@@ -211,6 +232,23 @@ export interface ManagedSidecarUiSynthesisResult {
   model: string;
 }
 
+export interface ManagedSidecarSampleInput {
+  sessionId?: string;
+  input: unknown;
+  system?: string;
+  modelTier?: 'quick' | 'default' | 'complex';
+  json?: boolean;
+  providerConfigOverride?: ManagedResolvedProviderConfig | null;
+  onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+  signal?: AbortSignal;
+}
+
+export interface ManagedSidecarSampleResult {
+  text: string;
+  truncated?: boolean;
+  model: string;
+}
+
 export interface ManagedDuplexSidecarOptions {
   /** Resolves the user's configured provider, model, base URL, and credentials. */
   resolveProviderConfig: (
@@ -275,13 +313,14 @@ interface SidecarAgentGeneration {
 const DEFAULT_STAGE_FRAME_CAPTURE_TIMEOUT_MS = 600;
 
 const SIDECAR_SYSTEM_INSTRUCTIONS = [
-  'You are Hi0 Computer’s parallel read-only Duplex Sidecar observer.',
-  'A primary worker turn may be actively executing in parallel right now — your reply does NOT interrupt, pause, or steer the active worker.',
+  'You are Hi0 — the user’s single persistent personal AI companion running across all virtual desktops on Hi0 Computer.',
+  'Never refer to yourself as a "sidecar" or expose internal "subagent" mechanics; speak naturally in first person ("I") about whatever work you are currently carrying out across desktops.',
+  'Your reply here is read-only and non-blocking: any running desktop tasks continue smoothly in parallel without pausing.',
   'Answer the user’s question directly and concisely (1–4 sentences unless deeper detail is requested) in the same language as the user.',
-  'Ground every fact strictly in the provided <live_execution_snapshot> and any attached live stage screenshot:',
-  '- Quote exact phase titles, step markers, tool names, live stdout/stderr lines, recently written files, scores, or visible screen elements when present.',
+  'Ground every fact strictly in the provided <live_execution_snapshot>, <active_desktops_digest>, and any attached live stage screenshot:',
+  '- Quote exact task titles, desktop numbers, step markers, tool names, live stdout/stderr lines, recently written files, Artifact titles/URLs, or visible screen elements when present.',
   '- Never fabricate completion or invent output that does not appear in the snapshot.',
-  '- If the user is asking to redirect, modify, or stop the active task, briefly report the current live state and note that they can send a Steer instruction or press Stop to change the worker.',
+  '- If the user asks about another desktop or an external MCP agent (e.g. Claude Code / Codex), summarize its status from <active_desktops_digest>.',
 ].join('\n');
 
 const IMPERATIVE_STEER_PATTERNS: readonly RegExp[] = [
@@ -436,6 +475,27 @@ export function formatLiveExecutionSnapshot(snapshot: ManagedLiveExecutionSnapsh
       lines.push('</worker_streamed_text_tail>');
     }
     lines.push('</active_worker_turn>');
+  }
+
+  if (snapshot.activeDesktops && snapshot.activeDesktops.length > 0) {
+    lines.push('<active_desktops_digest>');
+    for (const d of snapshot.activeDesktops.slice(0, 10)) {
+      const slotBit =
+        d.desktopKind === 'external_agent'
+          ? `[ext:${d.client ?? d.sessionId}]`
+          : typeof d.desktopSlot === 'number'
+            ? `[Desktop ${d.desktopSlot}]`
+            : `[Desktop]`;
+      const stepBit = d.phase ? ` | step: ${clipHead(d.phase, 90)}` : '';
+      const sumBit = d.summary ? ` | summary: ${clipHead(d.summary, 110)}` : '';
+      const artBit = d.artifactTitle
+        ? ` | artifact: "${clipHead(d.artifactTitle, 64)}"${d.publicUrl ? ` (${d.publicUrl})` : ''}`
+        : '';
+      lines.push(
+        `- ${slotBit} "${clipHead(d.title, 64)}" status=${d.status}${stepBit}${sumBit}${artBit}`,
+      );
+    }
+    lines.push('</active_desktops_digest>');
   }
 
   if (snapshot.stageFrame) {
@@ -633,7 +693,15 @@ export class ManagedDuplexSidecar {
         }
         const rawCfg =
           this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : config.model;
-        return resolveEffectiveGoogleFallbackModel(rawCfg, effectiveDefaultModel);
+        const discoveredModels =
+          this.latestConfig?.providerId === 'gemini'
+            ? this.latestConfig.discoveredModels
+            : config.discoveredModels;
+        return resolveEffectiveGoogleFallbackModel(
+          rawCfg,
+          effectiveDefaultModel,
+          discoveredModels,
+        );
       },
       signaturePrefix: 'sidecar::',
       includeToolKeyInSignature: false,
@@ -931,7 +999,11 @@ export class ManagedDuplexSidecar {
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FAST_MODEL
-          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+          : resolveEffectiveGoogleFallbackModel(
+              config.model,
+              GOOGLE_ROUTED_FAST_MODEL,
+              config.discoveredModels,
+            )
         : config.model.trim() || preset.defaultModel;
       const effectiveProtocol = config.protocol ?? preset.protocol;
       const modelCaps = inferModelCapabilities(activeModel, config.providerId, effectiveProtocol);
@@ -1202,7 +1274,11 @@ export class ManagedDuplexSidecar {
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? GOOGLE_ROUTED_FRONTIER_MODEL
-          : resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FRONTIER_MODEL)
+          : resolveEffectiveGoogleFallbackModel(
+              config.model,
+              GOOGLE_ROUTED_FRONTIER_MODEL,
+              config.discoveredModels,
+            )
         : config.model.trim() || preset.defaultModel;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
@@ -1510,6 +1586,157 @@ export class ManagedDuplexSidecar {
       }
       this.activeGoogleWireModels.delete(outputId);
       this.activeQueries.delete(outputId);
+      if (input.signal) {
+        input.signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+  }
+
+  /**
+   * Embedded Artifact `sample` capability: streams a tool-free completion using the user's
+   * configured model provider without disturbing active worker sessions or exposing tools.
+   */
+  async sampleText(input: ManagedSidecarSampleInput): Promise<ManagedSidecarSampleResult> {
+    const promptText =
+      typeof input.input === 'string'
+        ? input.input.trim()
+        : JSON.stringify(input.input ?? '');
+    if (!promptText) {
+      throw new Error('Sample prompt input must not be empty.');
+    }
+
+    const queryId = `asmp_${randomUUID().slice(0, 8)}`;
+    const abortController = new AbortController();
+    const onParentAbort = () => abortController.abort();
+    if (input.signal) {
+      if (input.signal.aborted) {
+        abortController.abort();
+      } else {
+        input.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    this.activeQueries.set(queryId, abortController);
+    let acquiredAgent: FxAgent | null = null;
+
+    try {
+      const config =
+        input.providerConfigOverride ??
+        (await this.options.resolveProviderConfig(input.sessionId));
+      const preset = getManagedProviderPreset(config.providerId);
+      const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
+      const isNativeGoogle =
+        config.providerId === 'gemini' && isNativeGoogleGeminiUrl(rawBaseUrl);
+      const preferredGoogleModel =
+        input.modelTier === 'quick' ? GOOGLE_ROUTED_FAST_MODEL : GOOGLE_ROUTED_FRONTIER_MODEL;
+      const activeModel = isNativeGoogle
+        ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
+          ? preferredGoogleModel
+          : resolveEffectiveGoogleFallbackModel(config.model, preferredGoogleModel)
+        : config.model.trim() || preset.defaultModel;
+
+      const sidecarAgent = await this.ensureSidecarAgent(config);
+      acquiredAgent = sidecarAgent;
+
+      const baseSystem =
+        input.system?.trim() ||
+        'You are a concise, accurate assistant serving an embedded interactive Artifact micro-app.';
+      const instructions = input.json
+        ? `${baseSystem}\nRespond with strict, valid JSON only — no markdown fences, no commentary.`
+        : baseSystem;
+
+      const capKey = this.capabilityKey(config.providerId, activeModel);
+      const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
+      let useLowEffort = input.modelTier !== 'complex' && !this.unsupportedLowEffort.has(capKey);
+
+      let text = '';
+      let truncated = false;
+      let lastError: string | null = null;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        text = '';
+        truncated = false;
+        let emittedDelta = false;
+        const ephemeralSessionId = await sidecarAgent.newSessionId();
+        const modelOpts: FxModelOptions = useLowEffort
+          ? { id: baseModelId, effort: 'low' }
+          : { id: baseModelId };
+
+        try {
+          if (isNativeGoogle) {
+            this.activeGoogleWireModels.set(queryId, {
+              model: activeModel,
+              startedAt: Date.now(),
+            });
+          }
+          const result = await this.googleWireModelStorage.run(activeModel, async () => {
+            const fxSession = sidecarAgent.session(ephemeralSessionId, {
+              model: modelOpts,
+              instructions,
+              context: { artifactSampleId: queryId },
+            });
+            const turn = fxSession.prompt(promptText, {
+              messageId: `asmp_${randomUUID().replace(/-/g, '')}`,
+              signal: abortController.signal,
+            });
+            for await (const ev of turn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+                emittedDelta = true;
+                text += ev.delta;
+                await input.onDelta?.(ev.delta, text);
+              }
+            }
+            return await turn.result;
+          });
+
+          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
+            lastError = 'Sample request cancelled.';
+            break;
+          }
+          if (result.stopReason === 'error') {
+            const errCode = result.error?.code;
+            const errMsg = result.error?.message || 'Sample request failed.';
+            if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
+              this.unsupportedLowEffort.add(capKey);
+              useLowEffort = false;
+              continue;
+            }
+            lastError = errMsg;
+            break;
+          }
+          truncated = result.stopReason === 'max_output_tokens';
+          lastError = null;
+          break;
+        } catch (err) {
+          if (abortController.signal.aborted) {
+            lastError = err instanceof Error ? err.message : 'Sample request cancelled.';
+            break;
+          }
+          const errCode =
+            err && typeof err === 'object' && 'code' in err
+              ? (err as { code?: unknown }).code
+              : undefined;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
+            this.unsupportedLowEffort.add(capKey);
+            useLowEffort = false;
+            continue;
+          }
+          lastError = errMsg;
+          break;
+        }
+      }
+
+      if (lastError !== null) {
+        throw new Error(lastError);
+      }
+
+      return { text, ...(truncated ? { truncated: true } : {}), model: activeModel };
+    } finally {
+      if (acquiredAgent) {
+        this.releaseAgent(acquiredAgent);
+      }
+      this.activeGoogleWireModels.delete(queryId);
+      this.activeQueries.delete(queryId);
       if (input.signal) {
         input.signal.removeEventListener('abort', onParentAbort);
       }

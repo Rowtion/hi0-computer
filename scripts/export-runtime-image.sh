@@ -12,7 +12,7 @@ OCI_COMPRESSION="${HI0_OCI_COMPRESSION:-gzip}"
 # Virtual disk size in MiB for dynamic ext4.vhdx (sparse on disk)
 VHDX_SIZE_MB="${HI0_VHDX_SIZE_MB:-32768}"
 VERSION="${HI0_RUNTIME_VERSION:-1.1.0}"
-BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.app/runtime/v1}"
+BASE_URL="${HI0_RELEASE_BASE_URL:-https://dl.hi0.dev/runtime/v1}"
 OUT_DIR="${HI0_RELEASE_OUT_DIR:-$ROOT_DIR/dist/release/runtime/v1}"
 
 case "$OCI_COMPRESSION" in

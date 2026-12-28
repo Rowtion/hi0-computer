@@ -3305,3 +3305,53 @@ test('ui_type falls back to sequential cdpCommand dispatch in exact order when c
     'key:keyUp:Enter',
   ]);
 });
+
+test('cdp-dom-engine resolveAccessibleName names icon-only SVG close buttons inside modal dialogs', () => {
+  const topDoc = makeFakeRoot({
+    styleFor: () => ({ display: 'flex', visibility: 'visible', opacity: '1' }),
+  });
+  const dialogHeading = { innerText: 'Welcome to 2048', textContent: 'Welcome to 2048' };
+  const dialogEl = {
+    getBoundingClientRect: () => ({
+      left: 400,
+      top: 150,
+      right: 880,
+      bottom: 520,
+      width: 480,
+      height: 370,
+    }),
+    querySelector: (sel: string) => (sel.includes('h1') ? dialogHeading : null),
+  };
+  const svgEl = {
+    getAttribute: (name: string) => (name === 'class' ? 'lucide lucide-x' : null),
+    querySelector: () => null,
+  };
+  const closeBtn = Object.assign(
+    makeFakeEl({
+      tagName: 'button',
+      textContent: '',
+      rect: { left: 836, top: 164, width: 32, height: 32 },
+      ownerDocument: topDoc,
+    }),
+    {
+      querySelector: (sel: string) => (sel === 'svg' ? svgEl : null),
+      closest: (sel: string) => (sel.includes('dialog') ? dialogEl : null),
+    },
+  );
+  topDoc.querySelectorAll = (sel: string) =>
+    sel === '*' || sel.includes('button') ? [closeBtn] : [];
+
+  const fakeWindow: Record<string, unknown> = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: topDoc.defaultView!.getComputedStyle,
+  };
+  const observed = runObserveInProcess(topDoc, fakeWindow, 'snap-icon-dialog', 20);
+  assert.equal(observed.nodes.length, 1);
+  assert.equal(observed.nodes[0]?.role, 'button');
+  assert.match(
+    observed.nodes[0]?.name ?? '',
+    /close icon button in "Welcome to 2048"/i,
+    'Unlabeled SVG close button inside modal dialog must receive an actionable accessible name',
+  );
+});

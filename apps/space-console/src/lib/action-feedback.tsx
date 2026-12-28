@@ -14,6 +14,8 @@ export interface DesktopToastPayload {
   title: string;
   body?: string;
   tone: 'info' | 'success' | 'warning';
+  actionLabel?: string;
+  onAction?: () => void;
   createdAt?: string;
 }
 
@@ -27,9 +29,11 @@ interface ActionFeedbackContextValue {
   pushToast: (toast: DesktopToastInput, durationMs?: number) => string;
   dismissToast: (id: string) => void;
   notifyWarning: (title: string, body?: string, durationMs?: number) => string;
+  setTrayPaused: (paused: boolean) => void;
 }
 
 const DEFAULT_TOAST_DURATION_MS = 5500;
+const MIN_RESUMED_TOAST_DURATION_MS = 1800;
 
 let fallbackToastSeq = 0;
 
@@ -43,21 +47,81 @@ const DEFAULT_CONTEXT: ActionFeedbackContextValue = {
   pushToast: (toast) => toast.id ?? createToastId(),
   dismissToast: () => undefined,
   notifyWarning: () => createToastId('warn'),
+  setTrayPaused: () => undefined,
 };
 
 const ActionFeedbackContext = createContext<ActionFeedbackContextValue>(DEFAULT_CONTEXT);
 
+interface ToastScheduleEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  remainingMs: number;
+  startedAtMs: number;
+}
+
 export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<DesktopToastPayload[]>([]);
-  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const schedulesRef = useRef<Map<string, ToastScheduleEntry>>(new Map());
+  const pausedRef = useRef(false);
 
   const clearTimer = useCallback((id: string) => {
-    const existing = timersRef.current.get(id);
+    const existing = schedulesRef.current.get(id);
     if (existing !== undefined) {
-      clearTimeout(existing);
-      timersRef.current.delete(id);
+      if (existing.timer !== null) {
+        clearTimeout(existing.timer);
+      }
+      schedulesRef.current.delete(id);
     }
   }, []);
+
+  const scheduleExpiry = useCallback((id: string, delayMs: number) => {
+    const existing = schedulesRef.current.get(id);
+    if (existing?.timer !== null && existing?.timer !== undefined) {
+      clearTimeout(existing.timer);
+    }
+    if (pausedRef.current) {
+      schedulesRef.current.set(id, {
+        timer: null,
+        remainingMs: delayMs,
+        startedAtMs: Date.now(),
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      schedulesRef.current.delete(id);
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, delayMs);
+    schedulesRef.current.set(id, {
+      timer,
+      remainingMs: delayMs,
+      startedAtMs: Date.now(),
+    });
+  }, []);
+
+  const setTrayPaused = useCallback(
+    (paused: boolean) => {
+      if (pausedRef.current === paused) return;
+      pausedRef.current = paused;
+      const now = Date.now();
+      if (paused) {
+        for (const [id, entry] of schedulesRef.current.entries()) {
+          if (entry.timer !== null) {
+            clearTimeout(entry.timer);
+          }
+          const elapsed = Math.max(0, now - entry.startedAtMs);
+          schedulesRef.current.set(id, {
+            timer: null,
+            remainingMs: Math.max(MIN_RESUMED_TOAST_DURATION_MS, entry.remainingMs - elapsed),
+            startedAtMs: now,
+          });
+        }
+      } else {
+        for (const [id, entry] of Array.from(schedulesRef.current.entries())) {
+          scheduleExpiry(id, Math.max(MIN_RESUMED_TOAST_DURATION_MS, entry.remainingMs));
+        }
+      }
+    },
+    [scheduleExpiry],
+  );
 
   const dismissToast = useCallback(
     (id: string) => {
@@ -81,15 +145,11 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
         return [...filtered.slice(-2), entry];
       });
       if (durationMs > 0) {
-        const timer = setTimeout(() => {
-          timersRef.current.delete(id);
-          setToasts((prev) => prev.filter((item) => item.id !== id));
-        }, durationMs);
-        timersRef.current.set(id, timer);
+        scheduleExpiry(id, durationMs);
       }
       return id;
     },
-    [clearTimer],
+    [clearTimer, scheduleExpiry],
   );
 
   const notifyWarning = useCallback(
@@ -99,12 +159,14 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    const timers = timersRef.current;
+    const schedules = schedulesRef.current;
     return () => {
-      for (const timer of timers.values()) {
-        clearTimeout(timer);
+      for (const entry of schedules.values()) {
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer);
+        }
       }
-      timers.clear();
+      schedules.clear();
     };
   }, []);
 
@@ -114,8 +176,9 @@ export function ActionFeedbackProvider({ children }: { children: ReactNode }) {
       pushToast,
       dismissToast,
       notifyWarning,
+      setTrayPaused,
     }),
-    [toasts, pushToast, dismissToast, notifyWarning],
+    [toasts, pushToast, dismissToast, notifyWarning, setTrayPaused],
   );
 
   return (

@@ -94,7 +94,7 @@ export function buildHi0SystemSettingsParametersSchema(
         wallpaper: {
           type: 'string',
           description:
-            'Wallpaper preset ("alpine-mist", "abyss-sea", "amber-dusk", "forest-veil", "glacier-silk", "paper-morning", "solid-dark", "solid-light", "random") or a /workspace image path.',
+            'Wallpaper choice ("random" for curated scenic photography, "solid-dark", "solid-light") or a /workspace image path.',
         },
         wallpaperPath: {
           type: 'string',
@@ -147,6 +147,33 @@ export function buildHi0SystemSettingsParametersSchema(
           type: 'string',
           enum: [...ORB_EYE_STYLES],
           description: 'Spirit Orb eye expression.',
+        },
+        shellForm: {
+          type: 'string',
+          enum: ['material', 'outlined'],
+          description:
+            'Material Design 3 shell navigation rail surface style: "material" (elevated tonal surface-container) or "outlined" (crisp outlined surface).',
+        },
+        shellEdge: {
+          type: 'string',
+          enum: ['left', 'right'],
+          description: 'Screen edge where the Hi0 navigation rail docks ("left" or "right").',
+        },
+        shellLayout: {
+          type: 'string',
+          enum: ['floating', 'docked', 'split'],
+          description:
+            'Navigation rail layout ("floating" = M3 rounded floating capsule rail, "docked" = full-height edge rail, "split" = separated desktop and utility capsules).',
+        },
+        shellMarkers: {
+          type: 'string',
+          enum: ['numeral', 'kanji', 'dot'],
+          description:
+            'Virtual desktop slot marker style ("numeral" = 1/2/3, "kanji" = 一/二/三, "dot" = minimal geometric indicator).',
+        },
+        shellReset: {
+          type: 'boolean',
+          description: 'Set true to reset the navigation rail back to default Material Design 3 styling.',
         },
         openSettings: {
           type: 'string',

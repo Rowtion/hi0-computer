@@ -411,7 +411,7 @@ test('P0-5/P0-8/P1-4/P2: APFS case blacklist, codesign anchor, readonly RBAC, ed
     });
     const spoofSnap = await updater.downloadAndStage({
       version: '0.2.0',
-      url: 'https://dl.hi0.app/Hi0-0.2.0.dmg',
+      url: 'https://dl.hi0.dev/Hi0-0.2.0.dmg',
     });
     assert.equal(spoofSnap.phase, 'error');
     assert.match(spoofSnap.error ?? '', /bundle identifier|Team ID/i);

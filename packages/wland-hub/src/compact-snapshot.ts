@@ -54,6 +54,8 @@ export interface CompactObserveNodeInput {
 
 export interface CompactObserveSnapshotMeta {
   snapshotId: string;
+  captureId?: string;
+  elapsedMs?: number;
   channel: 'cdp' | 'atspi';
   coordinateSpace: 'viewport' | 'desktop';
   appName?: string;
@@ -160,6 +162,10 @@ export function formatCompactObserveSnapshot(
     '#',
     'snapshot',
     meta.snapshotId,
+    ...(meta.captureId ? [`capture=${meta.captureId}`] : []),
+    ...(typeof meta.elapsedMs === 'number' && Number.isFinite(meta.elapsedMs)
+      ? [`elapsed_ms=${Math.max(0, Math.round(meta.elapsedMs))}`]
+      : []),
     `channel=${meta.channel}`,
     `space=${meta.coordinateSpace}`,
   ];

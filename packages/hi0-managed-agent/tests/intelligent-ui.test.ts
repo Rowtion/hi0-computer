@@ -209,7 +209,7 @@ test('evaluateHi0UiExpression computes arithmetic/ternary/math safely and reject
 });
 
 test('action-button strictly allowlists intents and enforces ^https?:// on open_url', () => {
-  assert.equal(isValidHi0UiActionUrl('https://hi0.app/docs'), true);
+  assert.equal(isValidHi0UiActionUrl('https://hi0.dev/docs'), true);
   assert.equal(isValidHi0UiActionUrl('http://127.0.0.1:5173/demo'), true);
   assert.equal(isValidHi0UiActionUrl('javascript:alert(1)'), false);
   assert.equal(isValidHi0UiActionUrl('JAVASCRIPT:evil()'), false);
@@ -238,7 +238,7 @@ test('action-button strictly allowlists intents and enforces ^https?:// on open_
     type: 'action-button',
     label: 'Open Docs',
     intent: 'open_url',
-    url: 'https://hi0.app/docs',
+    url: 'https://hi0.dev/docs',
   });
   assert.equal(validBtn?.type, 'action-button');
 });
@@ -417,4 +417,18 @@ test('freeform HTML track unlocks creative visual intents, injects Hi0 editorial
   });
   assert.equal(timeline?.type, 'timeline');
   assert.equal(timeline?.weight, 1);
+
+  // Offline /__hi0_libs/ assets are preserved by HTML sanitizer while external https:// CDNs are stripped
+  const withLibsHtml =
+    '<!DOCTYPE html><html><head>' +
+    '<link rel="stylesheet" href="/__hi0_libs/fonts.css">' +
+    '<script src="/__hi0_libs/chart.js"></script>' +
+    '<script src="https://cdn.example.com/evil.js"></script>' +
+    '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter">' +
+    '</head><body><canvas id="c"></canvas></body></html>';
+  const sanitizedLibs = sanitizeInteractiveHtmlApp(withLibsHtml, 'dark');
+  assert.match(sanitizedLibs, /\/__hi0_libs\/fonts\.css/);
+  assert.match(sanitizedLibs, /\/__hi0_libs\/chart\.js/);
+  assert.equal(sanitizedLibs.includes('cdn.example.com'), false);
+  assert.equal(sanitizedLibs.includes('fonts.googleapis.com'), false);
 });

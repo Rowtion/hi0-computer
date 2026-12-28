@@ -331,12 +331,86 @@ test('pnpm release:manifest executes end-to-end with signing key and --require-s
   }
 });
 
-test('release workflow enforces --require-signature and verifies latest.json before publishing', () => {
+test('release workflow enforces --require-signature, pins HI0_UPDATE_PUBLIC_KEY in builds, and verifies DEFAULT_UPDATE_PUBLIC_KEYS parity before publishing', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
   assert.match(workflow, /SHOULD_PUBLISH:\s*\$\{\{\s*needs\.validate\.outputs\.should_publish\s*\}\}/);
   assert.match(workflow, /MANIFEST_ARGS\+=\(--require-signature\)/);
+  assert.match(workflow, /Verify pinned Ed25519 update public key in macOS bundle/);
+  assert.match(workflow, /Verify pinned Ed25519 update public key in Windows bundle/);
+  assert.match(workflow, /Verify pinned DEFAULT_UPDATE_PUBLIC_KEYS parity with signed latest\.json/);
   assert.match(workflow, /Verify latest\.json signature before publishing/);
+  const parityIdx = workflow.indexOf('Verify pinned DEFAULT_UPDATE_PUBLIC_KEYS parity with signed latest.json');
   const verifyIdx = workflow.indexOf('Verify latest.json signature before publishing');
   const publishIdx = workflow.indexOf('Create or update GitHub Release and upload assets');
-  assert.ok(verifyIdx > 0 && publishIdx > verifyIdx);
+  assert.ok(parityIdx > 0 && verifyIdx > parityIdx && publishIdx > verifyIdx);
+});
+
+test('pin-update-keys.mjs pins valid Ed25519 keys (including rotation lists and escaped PEM) and rejects invalid keys', async () => {
+  const pinScriptPath = join(ROOT, 'packages/wland-hub/scripts/pin-update-keys.mjs');
+  const mod = await import(pathToFileURL(pinScriptPath).href);
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-pin-keys-'));
+
+  try {
+    const outFile = join(tmpDir, 'pinned-update-keys.json');
+    const emptyRes = mod.writePinnedUpdateKeys({ outFile, rawPublicKey: '' });
+    assert.deepEqual(emptyRes.keys, []);
+    assert.deepEqual(JSON.parse(readFileSync(outFile, 'utf8')), { keys: [] });
+
+    const kp1 = generateUpdateSigningKeyPair();
+    const kp2 = generateUpdateSigningKeyPair();
+    const pem2 = createPublicKey(
+      createPrivateKey({ key: kp2.privateKeyPem, format: 'pem', type: 'pkcs8' }),
+    )
+      .export({ format: 'pem', type: 'spki' })
+      .toString()
+      .trim()
+      .replace(/\n/g, '\\n');
+
+    const rotatedRes = mod.writePinnedUpdateKeys({
+      outFile,
+      rawPublicKey: `${kp1.publicKeyBase64},${pem2}`,
+      requireKey: true,
+    });
+    assert.equal(rotatedRes.keys.length, 2);
+    const written = JSON.parse(readFileSync(outFile, 'utf8')) as { keys: string[] };
+    assert.equal(written.keys.length, 2);
+
+    assert.throws(
+      () => mod.writePinnedUpdateKeys({ outFile, rawPublicKey: '', requireKey: true }),
+      /require-key|HI0_UPDATE_PUBLIC_KEY/i,
+    );
+    assert.throws(
+      () => mod.writePinnedUpdateKeys({ outFile, rawPublicKey: 'not-a-valid-ed25519-key' }),
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('release workflow gates macOS and Windows packaging behind Ubuntu verify-workspace job', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+
+  const verifyMatch = workflow.match(/^  verify-workspace:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(verifyMatch, 'expected verify-workspace job in release.yml');
+  const verifyJob = verifyMatch[1];
+  assert.match(verifyJob, /^\s+needs:\s*\[validate\]/m);
+  assert.match(verifyJob, /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyJob, /^\s+timeout-minutes:\s*20/m);
+  assert.match(verifyJob, /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(verifyJob, /run:\s*pnpm build/);
+  assert.match(verifyJob, /run:\s*pnpm typecheck:only/);
+  assert.match(verifyJob, /run:\s*pnpm design:check/);
+  assert.match(verifyJob, /run:\s*pnpm deadcode:check/);
+  assert.match(verifyJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyJob, /run:\s*pnpm -r test/);
+
+  const macMatch = workflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(macMatch, 'expected package-macos job in release.yml');
+  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.doesNotMatch(macMatch[1], /pnpm typecheck:only/);
+
+  const winMatch = workflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(winMatch, 'expected package-windows job in release.yml');
+  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
 });

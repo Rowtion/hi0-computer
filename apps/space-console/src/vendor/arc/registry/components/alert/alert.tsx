@@ -7,7 +7,7 @@ import { Check, Info as InfoCircle, TriangleAlert as WarningTriangle, CircleX as
 import { motionTokens } from "../../../../../components/arc/motion-tokens";
 import styles from "./alert.module.css";
 
-export type AlertTone = "info" | "success" | "warning" | "danger";
+type AlertTone = "info" | "success" | "warning" | "danger";
 export interface AlertProps extends HTMLAttributes<HTMLDivElement> {
   tone?: AlertTone;
   title: string;

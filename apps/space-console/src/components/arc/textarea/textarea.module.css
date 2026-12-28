@@ -1,4 +1,4 @@
-/* Hi0 HIG 2.0 Textarea — Matte Cloud & Abyss parity, 8px radius, desktop density */
+/* Hi0 Material Design 3 Outlined Textarea — 12px M3 Corner, Outlined Container */
 .field {
   display: grid;
   min-width: 0;
@@ -6,7 +6,7 @@
 
 .label {
   margin-bottom: 6px;
-  color: var(--hi0-ink, var(--foreground));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
   font-size: var(--text-control, 13px);
   font-weight: 500;
   line-height: var(--leading-ui, 1.42);
@@ -14,22 +14,26 @@
 
 .textarea {
   width: 100%;
-  min-height: 68px;
-  padding: 8px 11px;
+  min-height: 72px;
+  padding: 10px 14px;
   box-sizing: border-box;
-  border: 1px solid var(--hi0-border, var(--border));
-  border-radius: var(--radius-control, 8px);
-  background: var(--hi0-control, var(--surface));
-  color: var(--hi0-ink, var(--foreground));
+  border: 1px solid var(--md-sys-color-outline, var(--hi0-border));
+  border-radius: var(--md-sys-shape-corner-md, var(--radius-control, 12px));
+  background: var(--md-sys-color-surface-container-lowest, var(--hi0-control));
+  color: var(--md-sys-color-on-surface, var(--hi0-ink));
   font: inherit;
   font-size: var(--text-control, 13px);
   line-height: 1.5;
-  resize: vertical;
+  resize: none;
+  field-sizing: content;
   outline: none;
   transition:
     border-color var(--duration-fast, 120ms) var(--ease-standard),
-    background-color var(--duration-fast, 120ms) var(--ease-standard),
-    box-shadow var(--duration-fast, 120ms) var(--ease-standard);
+    background-color var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.textarea::-webkit-resizer {
+  display: none;
 }
 
 .compact {
@@ -38,36 +42,38 @@
 }
 
 .textarea::placeholder {
-  color: var(--hi0-ink-tertiary, var(--text-muted));
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
 }
 
 @media (hover: hover) and (pointer: fine) {
   .textarea:hover:not(:disabled, [aria-invalid="true"]) {
-    border-color: var(--hi0-border-strong, var(--border-strong));
+    border-color: var(--md-sys-color-on-surface, var(--hi0-border-strong));
   }
 }
 
 .textarea:focus-visible {
-  border-color: var(--hi0-accent, var(--accent));
-  background: var(--hi0-card, var(--surface));
-  box-shadow: 0 0 0 2px var(--hi0-accent-soft, var(--accent-subtle));
+  border-color: var(--md-sys-color-primary, var(--hi0-accent));
+  background: var(--md-sys-color-surface-container-lowest, var(--hi0-card));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .textarea[aria-invalid="true"] {
-  border-color: var(--hi0-danger, var(--danger));
+  border-color: var(--md-sys-color-error, var(--hi0-danger));
 }
 
 .textarea[aria-invalid="true"]:focus-visible {
-  border-color: var(--hi0-danger, var(--danger));
-  box-shadow: 0 0 0 2px var(--hi0-danger-soft, rgba(201, 56, 56, 0.14));
+  border-color: var(--md-sys-color-error, var(--hi0-danger));
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-danger, var(--danger));
+  outline-offset: var(--hi0-focus-ring-offset, 2px);
 }
 
 .textarea:disabled {
   cursor: not-allowed;
   opacity: 1;
-  color: var(--hi0-ink-tertiary, var(--text-muted));
-  background: var(--hi0-sunken, var(--surface-muted));
-  border-color: var(--hi0-border, var(--border));
+  color: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 38%, transparent);
+  background: var(--md-sys-color-surface-container, var(--hi0-sunken));
+  border-color: var(--md-sys-color-outline-variant, var(--hi0-border-subtle));
 }
 
 .description,
@@ -79,11 +85,11 @@
 }
 
 .description {
-  color: var(--hi0-ink-tertiary, var(--text-muted));
+  color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-tertiary));
 }
 
 .error {
-  color: var(--hi0-danger, var(--danger));
+  color: var(--md-sys-color-error, var(--hi0-danger));
 }
 
 .srOnly {

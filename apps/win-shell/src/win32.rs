@@ -82,9 +82,26 @@ pub fn is_valid_wake_payload(bytes: &[u8]) -> bool {
     trimmed == "WAKE"
 }
 
+/// Convert an `(r, g, b, _a)` tuple into a Win32 `COLORREF` (`0x00BBGGRR`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const fn rgba_to_colorref((r, g, b, _a): (u8, u8, u8, u8)) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// Canonical Win32 `COLORREF` (`0x00BBGGRR`) matching `ThemePreference::webview_background_rgba`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn window_background_colorref(is_dark: bool) -> u32 {
+    rgba_to_colorref(crate::runtime::ThemePreference::webview_background_rgba(
+        is_dark,
+    ))
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{classify_end_session, EndSessionAction, EndSessionReason, MonitorWorkArea};
+    use super::{
+        classify_end_session, window_background_colorref, EndSessionAction, EndSessionReason,
+        MonitorWorkArea,
+    };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -98,7 +115,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
         ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
+        INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -106,7 +123,8 @@ mod imp {
         DWMWCP_ROUND,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, InvalidateRect,
+        MonitorFromWindow, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -138,11 +156,13 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
     };
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FlashWindowEx, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO, FLASHW_TIMERNOFG,
-        FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE, WM_ENDSESSION, WM_NCDESTROY,
-        WM_QUERYENDSESSION,
+        FlashWindowEx, GetClientRect, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO,
+        FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE,
+        WM_ENDSESSION, WM_ERASEBKGND, WM_NCDESTROY, WM_QUERYENDSESSION,
     };
 
     use super::{
@@ -151,6 +171,47 @@ mod imp {
 
     const END_SESSION_SUBCLASS_ID: usize = 0x4869_3001;
     type EndSessionCallback = Box<dyn Fn(EndSessionReason) + Send + 'static>;
+
+    struct WindowSubclassState {
+        on_end_session: EndSessionCallback,
+        is_dark: AtomicBool,
+        dark_brush: HBRUSH,
+        light_brush: HBRUSH,
+    }
+
+    impl WindowSubclassState {
+        fn new(on_end_session: EndSessionCallback, initial_is_dark: bool) -> Self {
+            let dark_brush = unsafe { CreateSolidBrush(window_background_colorref(true)) };
+            let light_brush = unsafe { CreateSolidBrush(window_background_colorref(false)) };
+            Self {
+                on_end_session,
+                is_dark: AtomicBool::new(initial_is_dark),
+                dark_brush,
+                light_brush,
+            }
+        }
+
+        fn active_brush(&self) -> HBRUSH {
+            if self.is_dark.load(Ordering::Relaxed) {
+                self.dark_brush
+            } else {
+                self.light_brush
+            }
+        }
+    }
+
+    impl Drop for WindowSubclassState {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.dark_brush.is_null() {
+                    let _ = DeleteObject(self.dark_brush);
+                }
+                if !self.light_brush.is_null() {
+                    let _ = DeleteObject(self.light_brush);
+                }
+            }
+        }
+    }
 
     unsafe extern "system" fn end_session_subclass_proc(
         hwnd: HWND,
@@ -161,6 +222,21 @@ mod imp {
         ref_data: usize,
     ) -> LRESULT {
         match msg {
+            WM_ERASEBKGND => {
+                if ref_data != 0 && wparam != 0 {
+                    let state = &*(ref_data as *const WindowSubclassState);
+                    let brush = state.active_brush();
+                    if !brush.is_null() {
+                        let hdc = wparam as HDC;
+                        let mut rect: RECT = std::mem::zeroed();
+                        if GetClientRect(hwnd, &mut rect) != 0 {
+                            let _ = FillRect(hdc, &rect, brush);
+                            return 1;
+                        }
+                    }
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
             WM_QUERYENDSESSION => {
                 // Return TRUE (1) so Windows Restart Manager / OS shutdown proceeds to WM_ENDSESSION.
                 1
@@ -170,8 +246,8 @@ mod imp {
                     classify_end_session(wparam != 0, lparam as usize)
                 {
                     if ref_data != 0 {
-                        let cb = &*(ref_data as *const EndSessionCallback);
-                        cb(reason);
+                        let state = &*(ref_data as *const WindowSubclassState);
+                        (state.on_end_session)(reason);
                     }
                 }
                 0
@@ -179,7 +255,7 @@ mod imp {
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(end_session_subclass_proc), subclass_id);
                 if ref_data != 0 {
-                    drop(Box::from_raw(ref_data as *mut EndSessionCallback));
+                    drop(Box::from_raw(ref_data as *mut WindowSubclassState));
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -187,7 +263,11 @@ mod imp {
         }
     }
 
-    pub fn install_end_session_handler<F>(hwnd: isize, on_end_session: F) -> bool
+    pub fn install_end_session_handler<F>(
+        hwnd: isize,
+        initial_is_dark: bool,
+        on_end_session: F,
+    ) -> bool
     where
         F: Fn(EndSessionReason) + Send + 'static,
     {
@@ -195,9 +275,19 @@ mod imp {
         if hwnd_ptr.is_null() {
             return false;
         }
-        let boxed: Box<EndSessionCallback> = Box::new(Box::new(on_end_session));
-        let raw_ptr = Box::into_raw(boxed) as usize;
+        let state = Box::new(WindowSubclassState::new(
+            Box::new(on_end_session),
+            initial_is_dark,
+        ));
+        let raw_ptr = Box::into_raw(state) as usize;
         unsafe {
+            let mut prev_ref_data: usize = 0;
+            let had_prev = GetWindowSubclass(
+                hwnd_ptr,
+                Some(end_session_subclass_proc),
+                END_SESSION_SUBCLASS_ID,
+                &mut prev_ref_data,
+            ) != 0;
             let ok = SetWindowSubclass(
                 hwnd_ptr,
                 Some(end_session_subclass_proc),
@@ -205,8 +295,11 @@ mod imp {
                 raw_ptr,
             );
             if ok == 0 {
-                drop(Box::from_raw(raw_ptr as *mut EndSessionCallback));
+                drop(Box::from_raw(raw_ptr as *mut WindowSubclassState));
                 return false;
+            }
+            if had_prev && prev_ref_data != 0 {
+                drop(Box::from_raw(prev_ref_data as *mut WindowSubclassState));
             }
             true
         }
@@ -404,14 +497,16 @@ mod imp {
                 if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                     return None;
                 }
-                let (pipe_name, user_sid) = current_user_wake_pipe_info();
-                if GetLastError() == ERROR_ALREADY_EXISTS {
+                let last_error = GetLastError();
+                if last_error == ERROR_ALREADY_EXISTS {
                     CloseHandle(handle);
                     if wake_existing {
+                        let (pipe_name, _) = current_user_wake_pipe_info();
                         send_wake_signal(&pipe_name);
                     }
                     return None;
                 }
+                let (pipe_name, user_sid) = current_user_wake_pipe_info();
                 let pipe_handle = create_wake_pipe(&pipe_name, user_sid.as_deref());
                 Some(Self {
                     handle,
@@ -541,6 +636,9 @@ mod imp {
     pub fn set_window_dark_mode(hwnd: isize, is_dark: bool) {
         unsafe {
             let hwnd_ptr = hwnd as HWND;
+            if hwnd_ptr.is_null() {
+                return;
+            }
             let dark: i32 = if is_dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
                 hwnd_ptr,
@@ -548,6 +646,21 @@ mod imp {
                 (&dark as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
+            let mut ref_data: usize = 0;
+            if GetWindowSubclass(
+                hwnd_ptr,
+                Some(end_session_subclass_proc),
+                END_SESSION_SUBCLASS_ID,
+                &mut ref_data,
+            ) != 0
+                && ref_data != 0
+            {
+                let state = &*(ref_data as *const WindowSubclassState);
+                let prev = state.is_dark.swap(is_dark, Ordering::Relaxed);
+                if prev != is_dark {
+                    let _ = InvalidateRect(hwnd_ptr, std::ptr::null(), 1);
+                }
+            }
         }
     }
 
@@ -810,7 +923,11 @@ mod imp {
     }
 
     #[allow(dead_code)]
-    pub fn install_end_session_handler<F>(_hwnd: isize, _on_end_session: F) -> bool
+    pub fn install_end_session_handler<F>(
+        _hwnd: isize,
+        _initial_is_dark: bool,
+        _on_end_session: F,
+    ) -> bool
     where
         F: Fn(super::EndSessionReason) + Send + 'static,
     {
@@ -837,5 +954,87 @@ pub use imp::{
 pub fn assign_child_to_job(job: &Option<JobObjectGuard>, child: &Child) {
     if let Some(guard) = job {
         guard.assign_child(child);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::SingleInstanceGuard;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn single_instance_guard_rejects_duplicate_and_wakes_primary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mutex_name = format!(
+            "Local\\Hi0ComputerTestSingleInstance-{}-{nanos}",
+            std::process::id()
+        );
+
+        let mut primary = SingleInstanceGuard::acquire(&mutex_name, false)
+            .expect("primary instance should acquire unique mutex");
+
+        let terminating = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        primary.start_wake_listener(Arc::clone(&terminating), move || {
+            let _ = tx.send(());
+        });
+
+        assert!(
+            SingleInstanceGuard::acquire(&mutex_name, false).is_none(),
+            "duplicate acquire without wake should return None"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "wake callback should not fire when wake_existing is false"
+        );
+
+        assert!(
+            SingleInstanceGuard::acquire(&mutex_name, true).is_none(),
+            "duplicate acquire with wake should return None"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "wake callback should fire when duplicate acquire requests wake"
+        );
+
+        terminating.store(true, Ordering::SeqCst);
+        assert!(SingleInstanceGuard::acquire(&mutex_name, true).is_none());
+        drop(primary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rgba_to_colorref, window_background_colorref};
+    use crate::runtime::ThemePreference;
+
+    #[test]
+    fn rgba_to_colorref_encodes_bbggrr_order_and_ignores_alpha() {
+        assert_eq!(rgba_to_colorref((0x12, 0x34, 0x56, 0xFF)), 0x0056_3412);
+        assert_eq!(rgba_to_colorref((0x12, 0x34, 0x56, 0x00)), 0x0056_3412);
+        assert_eq!(rgba_to_colorref((0xFF, 0x00, 0x00, 0x80)), 0x0000_00FF);
+        assert_eq!(rgba_to_colorref((0x00, 0xFF, 0x00, 0x80)), 0x0000_FF00);
+        assert_eq!(rgba_to_colorref((0x00, 0x00, 0xFF, 0x80)), 0x00FF_0000);
+    }
+
+    #[test]
+    fn window_background_colorref_matches_dark_and_light_canvas_surfaces() {
+        assert_eq!(
+            rgba_to_colorref(ThemePreference::webview_background_rgba(true)),
+            0x000A_0705
+        );
+        assert_eq!(
+            rgba_to_colorref(ThemePreference::webview_background_rgba(false)),
+            0x00FA_F9F9
+        );
+        assert_eq!(window_background_colorref(true), 0x000A_0705);
+        assert_eq!(window_background_colorref(false), 0x00FA_F9F9);
     }
 }

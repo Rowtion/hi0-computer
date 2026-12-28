@@ -18,6 +18,8 @@ import {
   computeFileSha256,
   downloadParallelRanges,
   downloadSingleStream,
+  removeFileWithRetry,
+  renameFileWithRetry,
   type DownloadParallelRangesResult,
 } from './download-manager.js';
 import { proxyFetch } from './proxy-fetch.js';
@@ -34,7 +36,7 @@ import {
   type RuntimeImageFormat,
 } from './vm-driver.js';
 
-export type RuntimeBootstrapPhase =
+type RuntimeBootstrapPhase =
   | 'idle'
   | 'checking'
   | 'need_container_cli'
@@ -46,7 +48,7 @@ export type RuntimeBootstrapPhase =
   | 'ready'
   | 'error';
 
-export type RuntimeBootstrapErrorCode =
+type RuntimeBootstrapErrorCode =
   | 'CONTAINER_CLI_MISSING'
   | 'ENGINE_START_FAILED'
   | 'MANIFEST_FETCH_FAILED'
@@ -82,7 +84,7 @@ interface BundledRuntimeImageSpec {
   isGzip: boolean;
 }
 
-export type RuntimeBackgroundUpdateStatus =
+type RuntimeBackgroundUpdateStatus =
   | 'idle'
   | 'checking'
   | 'downloading'
@@ -158,8 +160,10 @@ export interface RuntimeBootstrapDriver {
   readonly runtime?: VmRuntimeKind;
   readonly guestArch?: GuestArch;
   readonly imageFormat?: RuntimeImageFormat;
-  /** Optional runtime check for whether direct VHDX in-place import is supported (false on legacy Win10 WSL kernels). */
+  /** Optional runtime check for whether direct VHDX in-place import is supported (false on legacy Win10 WSL kernels or WSL < 0.67.6). */
   supportsVhdxImport?(): boolean;
+  /** Optional hook to disable VHDX import for the remainder of the session after an import failure. */
+  disableVhdxImportForSession?(): void;
   /** When true, `loadImageArchive` accepts `.tar.gz` and `.vhdx.gz` directly without pre-extracting in cacheDir. */
   readonly supportsGzipArchive?: boolean;
   /** When true, `loadImageArchive` accepts `.tar.zst` directly without pre-extracting to `.tar`. */
@@ -206,10 +210,10 @@ export interface RuntimeBootstrapManagerOptions {
   onChange?: (snapshot: RuntimeBootstrapSnapshot) => void;
 }
 
-export const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.app/runtime/v1/manifest.json';
+const DEFAULT_RUNTIME_MANIFEST_URL = 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
 const ALLOWED_RUNTIME_DOWNLOAD_HOSTS = new Set([
-  'dl.hi0.app',
+  'dl.hi0.dev',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);
@@ -235,11 +239,11 @@ function isAllowedRuntimeDownloadUrl(rawUrl: string): boolean {
 }
 export const RUNTIME_IMAGE_STATE_FILENAME = 'runtime-image-state.json';
 export const STAGED_RUNTIME_UPDATE_FILENAME = 'runtime-staged-update.json';
-export const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
+const MIN_RECOMMENDED_RUNTIME_VERSION = '1.1.0';
 export const APPLE_CONTAINER_RELEASES_URL = 'https://github.com/apple/container/releases';
-export const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
-export const DOCKER_DOWNLOAD_URL = 'https://www.docker.com/products/docker-desktop/';
-export const PODMAN_DOWNLOAD_URL = 'https://podman-desktop.io/';
+const WSL2_INSTALL_DOCS_URL = 'https://learn.microsoft.com/windows/wsl/install';
+const DOCKER_DOWNLOAD_URL = 'https://www.docker.com/products/docker-desktop/';
+const PODMAN_DOWNLOAD_URL = 'https://podman-desktop.io/';
 
 function defaultEngineDownloadUrl(runtime: VmRuntimeKind): string {
   switch (runtime) {
@@ -685,6 +689,38 @@ export function isRuntimeImageOutdated(
   return false;
 }
 
+function readPartProgressBytes(partPath: string, chunksMetaPath: string): number {
+  if (existsSync(chunksMetaPath)) {
+    try {
+      const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
+        totalBytes?: number;
+        chunkSize?: number;
+        done?: number[];
+      };
+      if (
+        typeof saved.totalBytes === 'number' &&
+        saved.totalBytes > 0 &&
+        typeof saved.chunkSize === 'number' &&
+        saved.chunkSize > 0 &&
+        Array.isArray(saved.done)
+      ) {
+        let bytes = 0;
+        for (const idx of saved.done) {
+          if (Number.isInteger(idx) && idx >= 0) {
+            const start = idx * saved.chunkSize;
+            const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
+            if (end >= start) bytes += end - start + 1;
+          }
+        }
+        return bytes;
+      }
+    } catch {
+      // Fall back to raw file size below
+    }
+  }
+  return existsSync(partPath) ? statSync(partPath).size : 0;
+}
+
 export class RuntimeBootstrapManager {
   private readonly driver: RuntimeBootstrapDriver;
   private readonly cacheDir: string;
@@ -707,6 +743,7 @@ export class RuntimeBootstrapManager {
   private activeAbortController: AbortController | null = null;
   private runGeneration = 0;
   private vmReconfiguring = false;
+  private vhdxDisabledForSession = false;
   private backgroundUpdateAbortController: AbortController | null = null;
   private backgroundUpdatePromise: Promise<void> | null = null;
   private backgroundUpdateGeneration = 0;
@@ -1275,13 +1312,18 @@ export class RuntimeBootstrapManager {
       }
       const hasCli = diag.available;
       if (isStale()) return this.getSnapshot();
-      const syncedFormat: RuntimeImageFormat =
+      const rawSyncedFormat: RuntimeImageFormat =
         this.driver.imageFormat ??
         (this.state.runtimeEngine === 'wsl2'
           ? this.driver.supportsVhdxImport?.() === false
             ? 'wsl-rootfs'
             : this.state.runtimeImageFormat
           : this.state.runtimeImageFormat);
+      const syncedFormat: RuntimeImageFormat =
+        rawSyncedFormat === 'wsl-vhdx' &&
+        (this.vhdxDisabledForSession || this.driver.supportsVhdxImport?.() === false)
+          ? 'wsl-rootfs'
+          : rawSyncedFormat;
       this.patch({
         containerCliInstalled: hasCli,
         needsReboot: Boolean(diag.needsReboot),
@@ -1634,25 +1676,33 @@ export class RuntimeBootstrapManager {
         }
       }
     } else if (needsImageImport) {
-      this.patch({ sourceKind: 'remote' });
-      // 4. Resolve manifest & download runtime archive with HTTP Range resume
-      let manifest: RuntimeImageManifest;
-      try {
-        manifest = await this.resolveManifest(opts, signal);
-      } catch (err) {
-        if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
-          errorCode: 'MANIFEST_FETCH_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
-      }
-      if (isStale()) return this.getSnapshot();
+      let attemptedVhdxRootfsFallback = false;
+      let preResolvedManifest: RuntimeImageManifest | null = null;
+      for (;;) {
+        this.patch({ sourceKind: 'remote' });
+        // 4. Resolve manifest & download runtime archive with HTTP Range resume
+        let manifest: RuntimeImageManifest;
+        if (preResolvedManifest) {
+          manifest = preResolvedManifest;
+          preResolvedManifest = null;
+        } else {
+          try {
+            manifest = await this.resolveManifest(opts, signal);
+          } catch (err) {
+            if (isStale()) return this.getSnapshot();
+            this.patch({
+              phase: 'error',
+              ready: false,
+              error: `无法获取运行环境清单：${formatErrorMessage(err)}`,
+              errorCode: 'MANIFEST_FETCH_FAILED',
+              canRetry: true,
+              speedBps: 0,
+              etaSec: null,
+            });
+            return this.getSnapshot();
+          }
+          if (isStale()) return this.getSnapshot();
+        }
 
       const mirrors = (manifest.mirrors ?? [])
         .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
@@ -1733,38 +1783,6 @@ export class RuntimeBootstrapManager {
         }
       }
 
-      const readPartProgressBytes = (): number => {
-        if (existsSync(chunksMetaPath)) {
-          try {
-            const saved = JSON.parse(readFileSync(chunksMetaPath, 'utf8')) as {
-              totalBytes?: number;
-              chunkSize?: number;
-              done?: number[];
-            };
-            if (
-              typeof saved.totalBytes === 'number' &&
-              saved.totalBytes > 0 &&
-              typeof saved.chunkSize === 'number' &&
-              saved.chunkSize > 0 &&
-              Array.isArray(saved.done)
-            ) {
-              let bytes = 0;
-              for (const idx of saved.done) {
-                if (Number.isInteger(idx) && idx >= 0) {
-                  const start = idx * saved.chunkSize;
-                  const end = Math.min(saved.totalBytes - 1, start + saved.chunkSize - 1);
-                  if (end >= start) bytes += end - start + 1;
-                }
-              }
-              return bytes;
-            }
-          } catch {
-            // Fall back to raw file size below
-          }
-        }
-        return existsSync(partPath) ? statSync(partPath).size : 0;
-      };
-
       const expectedSha = manifest.sha256?.trim().toLowerCase() || '';
       let downloaded = false;
       let verifiedCachedPart = false;
@@ -1810,7 +1828,7 @@ export class RuntimeBootstrapManager {
           if (isStale()) return this.getSnapshot();
           for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
             if (isStale() || signal.aborted) break;
-            const beforeBytes = readPartProgressBytes();
+            const beforeBytes = readPartProgressBytes(partPath, chunksMetaPath);
             try {
               inlineSha256 = undefined;
               inlineDownloadedBytes = 0;
@@ -1828,7 +1846,7 @@ export class RuntimeBootstrapManager {
             } catch (err) {
               lastDownloadError = err as Error;
               if (signal.aborted || isStale()) break;
-              const afterBytes = readPartProgressBytes();
+              const afterBytes = readPartProgressBytes(partPath, chunksMetaPath);
               const madeProgress = afterBytes > beforeBytes;
               // Silently auto-resume on transient mid-stream EOF/disconnects when progress was made
               // (or once when there is no alternate mirror to fail over to).
@@ -1906,6 +1924,7 @@ export class RuntimeBootstrapManager {
       let importInputPath = partPath;
       let createdDecompressedFile = false;
       let importSucceeded = false;
+      let shouldRetryWithRootfs = false;
       try {
         if (
           (compression === 'gzip' && !supportsGzipArchive) ||
@@ -1930,16 +1949,57 @@ export class RuntimeBootstrapManager {
         });
       } catch (err) {
         if (isStale()) return this.getSnapshot();
-        this.patch({
-          phase: 'error',
-          ready: false,
-          error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
-          errorCode: 'IMPORT_FAILED',
-          canRetry: true,
-          speedBps: 0,
-          etaSec: null,
-        });
-        return this.getSnapshot();
+        if (
+          !attemptedVhdxRootfsFallback &&
+          !signal.aborted &&
+          this.state.runtimeEngine === 'wsl2' &&
+          isVhdx &&
+          !this.directTarballUrl
+        ) {
+          try {
+            rmSync(partPath, { force: true });
+            rmSync(chunksMetaPath, { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+          this.vhdxDisabledForSession = true;
+          this.driver.disableVhdxImportForSession?.();
+          let fallbackManifest: RuntimeImageManifest | null = null;
+          try {
+            fallbackManifest = await this.resolveManifest(opts, signal, 15_000, {
+              strictFormat: 'wsl-rootfs',
+            });
+          } catch {
+            fallbackManifest = null;
+          }
+          if (isStale()) return this.getSnapshot();
+          if (fallbackManifest) {
+            attemptedVhdxRootfsFallback = true;
+            preResolvedManifest = fallbackManifest;
+            shouldRetryWithRootfs = true;
+            this.patch({
+              runtimeImageFormat: 'wsl-rootfs',
+              sourceUrl: null,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              percent: 0,
+              speedBps: 0,
+              etaSec: null,
+            });
+          }
+        }
+        if (!shouldRetryWithRootfs) {
+          this.patch({
+            phase: 'error',
+            ready: false,
+            error: `导入隔离桌面镜像失败：${formatErrorMessage(err)}`,
+            errorCode: 'IMPORT_FAILED',
+            canRetry: true,
+            speedBps: 0,
+            etaSec: null,
+          });
+          return this.getSnapshot();
+        }
       } finally {
         if (createdDecompressedFile) {
           try {
@@ -1956,6 +2016,11 @@ export class RuntimeBootstrapManager {
             // Ignore
           }
         }
+      }
+      if (shouldRetryWithRootfs) {
+        continue;
+      }
+      break;
       }
     }
 
@@ -2052,11 +2117,13 @@ export class RuntimeBootstrapManager {
     opts: RuntimeBootstrapStartOptions,
     signal: AbortSignal,
     timeoutMs = 15_000,
+    options?: { strictFormat?: RuntimeImageFormat },
   ): Promise<RuntimeImageManifest> {
     const targetArch = this.state.guestArch;
-    const rawTargetFormat = this.state.runtimeImageFormat;
+    const rawTargetFormat = options?.strictFormat ?? this.state.runtimeImageFormat;
     const targetFormat: RuntimeImageFormat =
-      rawTargetFormat === 'wsl-vhdx' && this.driver.supportsVhdxImport?.() === false
+      rawTargetFormat === 'wsl-vhdx' &&
+      (this.vhdxDisabledForSession || this.driver.supportsVhdxImport?.() === false)
         ? 'wsl-rootfs'
         : rawTargetFormat;
     if (this.directTarballUrl) {
@@ -2089,19 +2156,24 @@ export class RuntimeBootstrapManager {
       throw new Error(`HTTP ${res.status} (${manifestUrl})`);
     }
     const parsed = (await res.json()) as Partial<RuntimeImageManifest>;
-    let chosen: Partial<RuntimeImageManifest> = parsed;
+    let chosen: Partial<RuntimeImageManifest> | undefined = parsed;
     if (parsed?.platforms && typeof parsed.platforms === 'object') {
       const candidates: string[] = [];
       for (const fmt of getPreferredFormats(targetFormat)) {
         candidates.push(`linux/${targetArch}:${fmt}`, `${targetArch}:${fmt}`);
       }
       candidates.push(`linux/${targetArch}`, targetArch);
+      let matchedPlatform = false;
       for (const key of candidates) {
         const entry = parsed.platforms[key];
         if (entry && typeof entry.url === 'string' && entry.url.trim().length > 0) {
           chosen = { ...parsed, ...entry };
+          matchedPlatform = true;
           break;
         }
+      }
+      if (options?.strictFormat && !matchedPlatform) {
+        chosen = undefined;
       }
     }
     if (!chosen || typeof chosen.url !== 'string' || chosen.url.trim().length === 0) {
@@ -2125,6 +2197,9 @@ export class RuntimeBootstrapManager {
             /\.(?:tar(?:\.(?:gz|zst))?|tgz|tzst)($|\?)/i.test(resolvedPrimaryUrl)
           ? 'wsl-rootfs'
           : targetFormat;
+    if (options?.strictFormat && resolvedFormat !== options.strictFormat) {
+      throw new Error(`清单中缺少 ${targetArch} (${options.strictFormat}) 对应镜像条目`);
+    }
     return {
       image: chosen.image || this.driver.image,
       arch: chosen.arch || targetArch,
@@ -2393,7 +2468,7 @@ export class RuntimeBootstrapManager {
         if (isBgStale()) return;
         for (let attempt = 1; attempt <= MAX_URL_AUTO_RESUMES; attempt += 1) {
           if (isBgStale()) return;
-          const beforeBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+          const beforeBytes = readPartProgressBytes(partPath, chunksMetaPath);
           try {
             inlineSha256 = undefined;
             inlineDownloadedBytes = 0;
@@ -2437,7 +2512,7 @@ export class RuntimeBootstrapManager {
             break;
           } catch {
             if (isBgStale()) return;
-            const afterBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+            const afterBytes = readPartProgressBytes(partPath, chunksMetaPath);
             const madeProgress = afterBytes > beforeBytes;
             if (
               attempt < MAX_URL_AUTO_RESUMES &&
@@ -2484,9 +2559,9 @@ export class RuntimeBootstrapManager {
 
       // Atomically promote verified .part file to staged archive and write metadata
       const previousArchiveFilename = existingStaged?.archiveFilename ?? null;
-      renameSync(partPath, stagedPath);
+      await renameFileWithRetry(partPath, stagedPath);
       try {
-        rmSync(chunksMetaPath, { force: true });
+        await removeFileWithRetry(chunksMetaPath);
       } catch {
         // Ignore cleanup failure
       }

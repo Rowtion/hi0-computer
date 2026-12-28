@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   CalendarClock,
@@ -199,9 +199,20 @@ export function ManagedQueueScheduleView({
   const { t, tp, formatDate } = useI18n();
   const [activeTab, setActiveTab] = useState<'queue' | 'schedules'>('queue');
   const [refreshing, setRefreshing] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [queueErrors, setQueueErrors] = useState<{ prompt?: string; runAt?: string }>({});
+  const [scheduleErrors, setScheduleErrors] = useState<{
+    prompt?: string;
+    cron?: string;
+    runAt?: string;
+  }>({});
   const [submitting, setSubmitting] = useState(false);
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+
+  const queuePromptRef = useRef<HTMLTextAreaElement>(null);
+  const queueRunAtRef = useRef<HTMLInputElement>(null);
+  const schedPromptRef = useRef<HTMLTextAreaElement>(null);
+  const schedCronRef = useRef<HTMLInputElement>(null);
+  const schedRunAtRef = useRef<HTMLInputElement>(null);
 
   // Queue form state
   const [queueTitle, setQueueTitle] = useState('');
@@ -279,17 +290,25 @@ export function ManagedQueueScheduleView({
 
   const handleEnqueueSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
-    setFormError(null);
     const prompt = queuePrompt.trim();
-    if (!prompt) {
-      setFormError(t('activity.queue.validationPrompt'));
-      return;
-    }
     const scheduledFor = queueRunAt.trim() ? parseDatetimeLocalValue(queueRunAt) : null;
+    const nextErrors: { prompt?: string; runAt?: string } = {};
+    if (!prompt) {
+      nextErrors.prompt = t('activity.queue.validationPrompt');
+    }
     if (queueRunAt.trim() && scheduledFor === null) {
-      setFormError(t('activity.queue.validationRunAt'));
+      nextErrors.runAt = t('activity.queue.validationRunAt');
+    }
+    if (nextErrors.prompt || nextErrors.runAt) {
+      setQueueErrors(nextErrors);
+      if (nextErrors.prompt) {
+        queuePromptRef.current?.focus();
+      } else if (nextErrors.runAt) {
+        queueRunAtRef.current?.focus();
+      }
       return;
     }
+    setQueueErrors({});
     setSubmitting(true);
     try {
       const created = await onEnqueueTask({
@@ -303,6 +322,7 @@ export function ManagedQueueScheduleView({
         setQueuePrompt('');
         setQueuePriority('MEDIUM');
         setQueueRunAt('');
+        setQueueErrors({});
       }
     } finally {
       setSubmitting(false);
@@ -319,7 +339,7 @@ export function ManagedQueueScheduleView({
     setSchedCron('0 8 * * 1-5');
     setSchedTimezone(getDefaultTimezone());
     setSchedMisfire('coalesce');
-    setFormError(null);
+    setScheduleErrors({});
   };
 
   const startEditSchedule = (sched: ManagedTaskSchedule) => {
@@ -333,23 +353,32 @@ export function ManagedQueueScheduleView({
     setSchedCron(sched.cronExpression || '0 8 * * 1-5');
     setSchedTimezone(sched.timezone || getDefaultTimezone());
     setSchedMisfire(sched.misfirePolicy);
-    setFormError(null);
+    setScheduleErrors({});
   };
 
   const handleScheduleSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
-    setFormError(null);
     const prompt = schedPrompt.trim();
+    const nextErrors: { prompt?: string; cron?: string; runAt?: string } = {};
     if (!prompt) {
-      setFormError(t('activity.queue.validationPrompt'));
-      return;
+      nextErrors.prompt = t('activity.queue.validationPrompt');
     }
+
     if (schedType === 'once') {
       const scheduledFor = parseDatetimeLocalValue(schedRunAt, schedTimezone.trim() || 'UTC');
       if (scheduledFor === null) {
-        setFormError(t('activity.queue.validationRunAt'));
+        nextErrors.runAt = t('activity.queue.validationRunAt');
+      }
+      if (nextErrors.prompt || nextErrors.runAt) {
+        setScheduleErrors(nextErrors);
+        if (nextErrors.prompt) {
+          schedPromptRef.current?.focus();
+        } else if (nextErrors.runAt) {
+          schedRunAtRef.current?.focus();
+        }
         return;
       }
+      setScheduleErrors({});
       setSubmitting(true);
       try {
         const res = editingScheduleId
@@ -381,9 +410,18 @@ export function ManagedQueueScheduleView({
 
     const cronExpr = schedCron.trim();
     if (!cronExpr) {
-      setFormError(t('activity.queue.validationCron'));
+      nextErrors.cron = t('activity.queue.validationCron');
+    }
+    if (nextErrors.prompt || nextErrors.cron) {
+      setScheduleErrors(nextErrors);
+      if (nextErrors.prompt) {
+        schedPromptRef.current?.focus();
+      } else if (nextErrors.cron) {
+        schedCronRef.current?.focus();
+      }
       return;
     }
+    setScheduleErrors({});
     setSubmitting(true);
     try {
       const res = editingScheduleId
@@ -412,8 +450,6 @@ export function ManagedQueueScheduleView({
     }
   };
 
-  const activeError = formError || lastError;
-
   return (
     <div className="hi0-qs-view">
       <header className="hi0-qs-header">
@@ -433,7 +469,8 @@ export function ManagedQueueScheduleView({
               data-active={activeTab === 'queue' ? 'true' : 'false'}
               onClick={() => {
                 setActiveTab('queue');
-                setFormError(null);
+                setQueueErrors({});
+                setScheduleErrors({});
               }}
             >
               <Clock size={13.5} aria-hidden="true" />
@@ -452,7 +489,8 @@ export function ManagedQueueScheduleView({
               data-active={activeTab === 'schedules' ? 'true' : 'false'}
               onClick={() => {
                 setActiveTab('schedules');
-                setFormError(null);
+                setQueueErrors({});
+                setScheduleErrors({});
               }}
             >
               <CalendarClock size={13.5} aria-hidden="true" />
@@ -489,16 +527,16 @@ export function ManagedQueueScheduleView({
         </div>
       ) : null}
 
-      {activeError ? (
+      {lastError ? (
         <div className="hi0-qs-banner hi0-qs-banner--error" role="alert">
           <XCircle size={14} aria-hidden="true" />
-          <span>{activeError}</span>
+          <span>{lastError}</span>
         </div>
       ) : null}
 
       {activeTab === 'queue' ? (
         <div className="hi0-qs-body">
-          <form className="hi0-qs-form" onSubmit={(ev) => void handleEnqueueSubmit(ev)}>
+          <form className="hi0-qs-form" noValidate onSubmit={(ev) => void handleEnqueueSubmit(ev)}>
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">{t('activity.queue.form.addTitle')}</span>
             </div>
@@ -506,12 +544,19 @@ export function ManagedQueueScheduleView({
             <div className="hi0-qs-form__grid">
               <div className="hi0-qs-field hi0-qs-field--wide">
                 <Textarea
+                  ref={queuePromptRef}
                   label={t('activity.queue.form.promptLabel')}
                   className="hi0-qs-textarea"
                   rows={2}
                   value={queuePrompt}
-                  onChange={(ev) => setQueuePrompt(ev.target.value)}
+                  onChange={(ev) => {
+                    setQueuePrompt(ev.target.value);
+                    if (queueErrors.prompt) {
+                      setQueueErrors((prev) => ({ ...prev, prompt: undefined }));
+                    }
+                  }}
                   placeholder={t('activity.queue.form.promptPlaceholder')}
+                  error={queueErrors.prompt}
                   required
                 />
               </div>
@@ -540,11 +585,18 @@ export function ManagedQueueScheduleView({
 
               <div className="hi0-qs-field">
                 <Input
+                  ref={queueRunAtRef}
                   label={t('activity.queue.form.runAfterLabel')}
                   type="datetime-local"
                   className="hi0-qs-input"
                   value={queueRunAt}
-                  onChange={(ev) => setQueueRunAt(ev.target.value)}
+                  onChange={(ev) => {
+                    setQueueRunAt(ev.target.value);
+                    if (queueErrors.runAt) {
+                      setQueueErrors((prev) => ({ ...prev, runAt: undefined }));
+                    }
+                  }}
+                  error={queueErrors.runAt}
                 />
               </div>
             </div>
@@ -732,7 +784,7 @@ export function ManagedQueueScheduleView({
         </div>
       ) : (
         <div className="hi0-qs-body">
-          <form className="hi0-qs-form" onSubmit={(ev) => void handleScheduleSubmit(ev)}>
+          <form className="hi0-qs-form" noValidate onSubmit={(ev) => void handleScheduleSubmit(ev)}>
             <div className="hi0-qs-form__head">
               <span className="hi0-qs-form__title">
                 {editingScheduleId
@@ -755,12 +807,19 @@ export function ManagedQueueScheduleView({
             <div className="hi0-qs-form__grid">
               <div className="hi0-qs-field hi0-qs-field--wide">
                 <Textarea
+                  ref={schedPromptRef}
                   label={t('activity.queue.form.promptLabel')}
                   className="hi0-qs-textarea"
                   rows={2}
                   value={schedPrompt}
-                  onChange={(ev) => setSchedPrompt(ev.target.value)}
+                  onChange={(ev) => {
+                    setSchedPrompt(ev.target.value);
+                    if (scheduleErrors.prompt) {
+                      setScheduleErrors((prev) => ({ ...prev, prompt: undefined }));
+                    }
+                  }}
                   placeholder={t('activity.queue.form.promptPlaceholder')}
+                  error={scheduleErrors.prompt}
                   required
                 />
               </div>
@@ -794,19 +853,34 @@ export function ManagedQueueScheduleView({
                   size="sm"
                   value={schedType}
                   options={scheduleTypeOptions}
-                  onValueChange={(val) => setSchedType(val as ManagedTaskScheduleType)}
+                  onValueChange={(val) => {
+                    setSchedType(val as ManagedTaskScheduleType);
+                    setScheduleErrors((prev) => ({
+                      ...prev,
+                      cron: undefined,
+                      runAt: undefined,
+                    }));
+                  }}
                 />
               </div>
 
               {schedType === 'cron' ? (
                 <div className="hi0-qs-field hi0-qs-field--wide">
                   <Input
+                    ref={schedCronRef}
                     label={t('activity.queue.scheduleForm.cronLabel')}
                     type="text"
                     className="hi0-qs-input hi0-qs-input--mono"
                     value={schedCron}
-                    onChange={(ev) => setSchedCron(ev.target.value)}
+                    onChange={(ev) => {
+                      setSchedCron(ev.target.value);
+                      if (scheduleErrors.cron) {
+                        setScheduleErrors((prev) => ({ ...prev, cron: undefined }));
+                      }
+                    }}
                     placeholder={t('activity.queue.scheduleForm.cronPlaceholder')}
+                    description={t('activity.queue.scheduleForm.cronHint')}
+                    error={scheduleErrors.cron}
                     required
                   />
                   <div className="hi0-qs-presets">
@@ -818,7 +892,12 @@ export function ManagedQueueScheduleView({
                         size="sm"
                         className="hi0-qs-preset-chip"
                         data-active={schedCron.trim() === preset.expr ? 'true' : 'false'}
-                        onClick={() => setSchedCron(preset.expr)}
+                        onClick={() => {
+                          setSchedCron(preset.expr);
+                          if (scheduleErrors.cron) {
+                            setScheduleErrors((prev) => ({ ...prev, cron: undefined }));
+                          }
+                        }}
                       >
                         {t(preset.labelKey)}
                       </Button>
@@ -828,11 +907,18 @@ export function ManagedQueueScheduleView({
               ) : (
                 <div className="hi0-qs-field">
                   <Input
+                    ref={schedRunAtRef}
                     label={t('activity.queue.form.runAfterLabel')}
                     type="datetime-local"
                     className="hi0-qs-input"
                     value={schedRunAt}
-                    onChange={(ev) => setSchedRunAt(ev.target.value)}
+                    onChange={(ev) => {
+                      setSchedRunAt(ev.target.value);
+                      if (scheduleErrors.runAt) {
+                        setScheduleErrors((prev) => ({ ...prev, runAt: undefined }));
+                      }
+                    }}
+                    error={scheduleErrors.runAt}
                     required
                   />
                 </div>
@@ -845,6 +931,7 @@ export function ManagedQueueScheduleView({
                   className="hi0-qs-input hi0-qs-input--mono"
                   value={schedTimezone}
                   onChange={(ev) => setSchedTimezone(ev.target.value)}
+                  description={t('activity.queue.scheduleForm.timezoneHint')}
                 />
               </div>
 

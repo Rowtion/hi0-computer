@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,18 +9,23 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   installHi0Skill,
+  makeDefaultCliExecFn,
   parseCliArgs,
   resolveBundledSkillSourceDir,
   runCli,
   runDoctor,
   runInit,
+  type DoctorReport,
   type ExecResult,
+  type Hi0CliDeps,
 } from '../src/hi0-cli.js';
+import { createSystemRouteHandler } from '../src/routes/system-routes.js';
 import { createHubServer } from '../src/server.js';
 
 function makeTempHome(prefix = 'hi0-cli-test-'): string {
@@ -35,6 +41,8 @@ test('bundled skills/hi0-computer/SKILL.md exists with valid frontmatter and SDK
   assert.ok(skillMd.includes('hi0_search'));
   assert.ok(skillMd.includes('hi0_execute'));
   assert.ok(skillMd.includes('human_takeover'));
+  assert.ok(skillMd.includes('/projects/<name>'));
+  assert.doesNotMatch(skillMd, /\bhi0_present\b|\bhi0\.studio\b|\/host\/<project>/);
   assert.ok(existsSync(join(dir, 'references', 'sdk-and-recipes.md')));
 
   // Verify bundled Tier-1 plugin manifests (Antigravity, ChatGPT/Codex, Claude Desktop) are valid JSON with zero personal paths
@@ -230,6 +238,33 @@ test('runDoctor reports pass when runtime, hub, clients, and skill are healthy',
     const parsed = JSON.parse(cliJson.stdout) as { ok: boolean; checks: Array<{ status: string }> };
     assert.equal(parsed.ok, true);
     assert.equal(parsed.checks.length, 5);
+
+    // Also verify the real production `/api/status` shape where `vmRunning` and `waylandReady` live under `data.vm`
+    const nestedStatusFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          control: { state: 'HUMAN_TAKEOVER', locked: false },
+          vm: {
+            vmRunning: true,
+            waylandReady: true,
+            lifecycleState: 'running',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as unknown as typeof fetch;
+    const nestedReport = await runDoctor({
+      platform: 'darwin',
+      arch: 'arm64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      execFn: mockExec,
+      fetchFn: nestedStatusFetch,
+    });
+    const nestedHubCheck = nestedReport.checks.find((c) => c.id === 'hub-health');
+    assert.equal(nestedHubCheck?.status, 'pass');
+    assert.equal(nestedHubCheck?.code, 'hub_ready');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -640,3 +675,584 @@ test('GET /api/system/support-bundle requires auth, redacts secrets from logs, a
   }
 });
 
+test('runDoctor propagates AbortSignal to VM and Hub probes and skips remaining work when aborted', async () => {
+  const home = makeTempHome();
+  try {
+    // Pre-aborted signal rejects immediately without calling probes or fs checks
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already aborted'));
+    let execCalled = 0;
+    let fetchCalled = 0;
+    let pathExistsCalled = 0;
+    await assert.rejects(
+      runDoctor({
+        platform: 'linux',
+        homeDir: home,
+        env: { HI0_VM_RUNTIME: 'docker' },
+        signal: preAborted.signal,
+        execFn: async () => {
+          execCalled += 1;
+          return { ok: true, stdout: '', stderr: '' };
+        },
+        fetchFn: (async () => {
+          fetchCalled += 1;
+          return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch,
+        pathExists: () => {
+          pathExistsCalled += 1;
+          return false;
+        },
+      }),
+      /already aborted/,
+    );
+    assert.equal(execCalled, 0);
+    assert.equal(fetchCalled, 0);
+    assert.equal(pathExistsCalled, 0);
+
+    // Mid-flight abort stops sequential VM CLI commands and aborts checkHubStatus fetch signal
+    const controller = new AbortController();
+    const execCalls: Array<{ file: string; args: string[]; hasSignal: boolean }> = [];
+    let hubSignalAborted = false;
+    let notifyFetchStarted: (() => void) | null = null;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+
+    const mockExec = async (
+      file: string,
+      args: string[],
+      _timeoutMs?: number,
+      signal?: AbortSignal,
+    ): Promise<ExecResult> => {
+      execCalls.push({ file, args, hasSignal: signal === controller.signal });
+      // Wait until checkHubStatus is in-flight, then abort during the first sequential VM command
+      await fetchStarted;
+      controller.abort(new Error('cancelled mid-probe'));
+      return { ok: true, stdout: 'Docker version 27.0.0', stderr: '' };
+    };
+
+    const mockFetch = (async (_input: unknown, init?: RequestInit) => {
+      const fetchSignal = init?.signal;
+      assert.ok(fetchSignal, 'checkHubStatus must pass an AbortSignal to fetchFn');
+      assert.equal(fetchSignal.aborted, false);
+      notifyFetchStarted?.();
+      return await new Promise<Response>((_, reject) => {
+        const onAbort = () => {
+          hubSignalAborted = true;
+          reject(new Error('aborted'));
+        };
+        if (fetchSignal.aborted) {
+          onAbort();
+          return;
+        }
+        fetchSignal.addEventListener('abort', onAbort, { once: true });
+      });
+    }) as unknown as typeof fetch;
+
+    await assert.rejects(
+      runDoctor({
+        platform: 'linux',
+        homeDir: home,
+        env: { HI0_VM_RUNTIME: 'docker' },
+        signal: controller.signal,
+        execFn: mockExec,
+        fetchFn: mockFetch,
+        pathExists: () => {
+          pathExistsCalled += 1;
+          return false;
+        },
+      }),
+      /cancelled mid-probe/,
+    );
+
+    assert.equal(execCalls.length, 1, 'second sequential VM CLI command must not run after abort');
+    assert.deepEqual(execCalls[0], {
+      file: 'docker',
+      args: ['--version'],
+      hasSignal: true,
+    });
+    assert.equal(hubSignalAborted, true, 'checkHubStatus fetch signal must abort with caller signal');
+    assert.equal(pathExistsCalled, 0, 'MCP and skill filesystem checks must be skipped after abort');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor defaultExecFn terminates a real CLI subprocess when AbortSignal fires', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX shell stub test runs on Unix platforms');
+    return;
+  }
+
+  const home = makeTempHome();
+  const binDir = join(home, 'bin');
+  const pidFile = join(home, 'stub-docker.pid');
+  mkdirSync(binDir, { recursive: true });
+
+  const stubDocker = join(binDir, 'docker');
+  writeFileSync(
+    stubDocker,
+    `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 30\n`,
+    'utf8',
+  );
+  chmodSync(stubDocker, 0o755);
+
+  const originalPath = process.env.PATH ?? '';
+  process.env.PATH = `${binDir}:${originalPath}`;
+  const controller = new AbortController();
+
+  try {
+    const doctorPromise = runDoctor({
+      platform: 'linux',
+      homeDir: home,
+      env: { HI0_VM_RUNTIME: 'docker' },
+      signal: controller.signal,
+      fetchFn: (async () => {
+        throw new Error('ECONNREFUSED');
+      }) as unknown as typeof fetch,
+    });
+
+    // Wait for the real subprocess to start and write its PID
+    const deadline = Date.now() + 5_000;
+    let childPid = 0;
+    while (Date.now() < deadline) {
+      if (existsSync(pidFile)) {
+        const raw = readFileSync(pidFile, 'utf8').trim();
+        if (/^\d+$/.test(raw)) {
+          childPid = Number(raw);
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(childPid > 0, 'expected stub docker subprocess to start and write PID');
+
+    controller.abort(new Error('Doctor diagnostics timed out'));
+    await assert.rejects(doctorPromise, /timed out/);
+
+    // Verify the child process exited rather than remaining alive
+    let alive = true;
+    const exitDeadline = Date.now() + 3_000;
+    while (Date.now() < exitDeadline) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+          alive = false;
+          break;
+        }
+        throw err;
+      }
+    }
+    assert.equal(alive, false, `expected subprocess PID ${childPid} to exit on AbortSignal`);
+  } finally {
+    process.env.PATH = originalPath;
+    if (existsSync(pidFile)) {
+      const raw = readFileSync(pidFile, 'utf8').trim();
+      if (/^\d+$/.test(raw)) {
+        try {
+          process.kill(Number(raw), 'SIGKILL');
+        } catch {
+          // already exited
+        }
+      }
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+async function startMinimalSystemRouteServer(options: {
+  homeDir: string;
+  logsDir: string;
+  runDoctor: (deps?: Hi0CliDeps) => Promise<DoctorReport>;
+  doctorTimeoutMs?: number;
+}) {
+  const handleSystemRoute = createSystemRouteHandler({
+    wallpaperDir: null,
+    preferencesStorePath: null,
+    hostCpuCores: 4,
+    hostMemoryGb: 8,
+    appUpdater: {} as never,
+    runDoctor: options.runDoctor,
+    getDoctorDeps: () => ({ homeDir: options.homeDir, hubUrl: 'http://127.0.0.1:1108' }),
+    doctorTimeoutMs: options.doctorTimeoutMs,
+    logsDir: options.logsDir,
+    egressProxy: null,
+    spaceConfig: null,
+    devPortProxy: {} as never,
+    recentMcpClients: new Map(),
+    getSystemPreferences: () => ({} as never),
+    saveSystemPreferences: () => {},
+    normalizeLanguage: (_v, fallback) => fallback,
+    normalizeNetworkPrefs: (_v, fallback) => fallback,
+    normalizeScenes: (_v, fallback) => fallback,
+    getAppliedQuota: () => ({ cpuCores: 4, memoryGb: 8 }),
+    getLastEgressStatus: () => ({} as never),
+    isQuotaRestartRequired: () => false,
+    applyAndRecordEgressPolicy: async () => ({} as never),
+    buildUninstallerDeps: () => ({} as never),
+    abortActiveCodeModeRuns: () => {},
+    setCurrentSpaceState: () => {},
+    readJsonBody: async () => ({}),
+    sendJson: (res, status, payload) => {
+      const body = JSON.stringify(payload);
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(body);
+    },
+  });
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    void handleSystemRoute(req, res, url).then((handled) => {
+      if (!handled && !res.writableEnded) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = `http://127.0.0.1:${addr.port}`;
+  return {
+    url,
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+  };
+}
+
+function makeStubDoctorReport(version = '0.4.0-test'): DoctorReport {
+  return {
+    ok: true,
+    version,
+    platform: process.platform,
+    arch: process.arch,
+    runtimeKind: 'docker',
+    hubUrl: 'http://127.0.0.1:1108',
+    checks: [
+      { id: 'node-version', label: 'Node.js', status: 'pass', detail: 'v22.0.0' },
+    ],
+    clients: { detected: 0, connected: 0, items: [] },
+  };
+}
+
+test('system-routes doctor timeout aborts AbortSignal, returns HTTP 504, and suppresses late unhandledRejection', async () => {
+  const home = makeTempHome();
+  const logsDir = join(home, 'logs');
+  mkdirSync(logsDir, { recursive: true });
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  let observedSignal: AbortSignal | undefined;
+  let lateRejectionEmitted = false;
+
+  const srv = await startMinimalSystemRouteServer({
+    homeDir: home,
+    logsDir,
+    doctorTimeoutMs: 40,
+    runDoctor: async (deps) => {
+      observedSignal = deps?.signal;
+      await new Promise((r) => setTimeout(r, 80));
+      lateRejectionEmitted = true;
+      throw new Error('late doctor failure after timeout');
+    },
+  });
+
+  try {
+    const res = await fetch(`${srv.url}/api/system/doctor`);
+    assert.equal(res.status, 504);
+    const body = (await res.json()) as { ok: boolean; error: string };
+    assert.equal(body.ok, false);
+    assert.match(body.error, /timed out/i);
+    assert.ok(observedSignal, 'executeDoctorWithTimeout must pass an AbortSignal to doctorFn');
+    assert.equal(observedSignal.aborted, true, 'AbortSignal must be aborted when timeout expires');
+
+    // Wait past the late rejection and verify Node emits no unhandledRejection
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(lateRejectionEmitted, true);
+    assert.equal(unhandledRejections.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor skips wsl.exe when WSL precheck reports absent runtime, and uses modern or legacy binary when present', async () => {
+  const home = makeTempHome();
+  try {
+    const failingFetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+
+    // 1. Absent WSL 2 -> vm_wsl2_unavailable with ZERO wsl.exe calls
+    const absentCalls: Array<{ file: string; args: string[] }> = [];
+    const absentReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: false,
+      }),
+      execFn: async (file, args) => {
+        absentCalls.push({ file, args });
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    });
+    const absentVm = absentReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(absentVm);
+    assert.equal(absentVm.status, 'fail');
+    assert.equal(absentVm.code, 'vm_wsl2_unavailable');
+    assert.equal(absentCalls.length, 0, 'wsl.exe must not be invoked when precheck reports absent WSL 2');
+
+    // 2. Modern WSL 2 detected with explicit %ProgramFiles%\WSL\wsl.exe path -> invokes resolved binary
+    const modernWslPath = 'C:\\Program Files\\WSL\\wsl.exe';
+    const modernCalls: Array<{ file: string; args: string[] }> = [];
+    const modernReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+        modernWslExePath: modernWslPath,
+      }),
+      execFn: async (file, args) => {
+        modernCalls.push({ file, args });
+        if (args[0] === '--status') {
+          return { ok: true, stdout: 'Default Version: 2', stderr: '' };
+        }
+        return { ok: true, stdout: 'Hi0Computer\n', stderr: '' };
+      },
+    });
+    const modernVm = modernReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(modernVm);
+    assert.equal(modernVm.status, 'pass');
+    assert.equal(modernVm.code, 'vm_wsl2_ready');
+    assert.deepEqual(
+      modernCalls.map((c) => c.file),
+      [modernWslPath, modernWslPath],
+    );
+
+    // 3. Legacy Windows 10 kernel -> invokes bare wsl.exe
+    const legacyCalls: Array<{ file: string; args: string[] }> = [];
+    const legacyReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execFn: async (file, args) => {
+        legacyCalls.push({ file, args });
+        if (args[0] === '--status') {
+          return { ok: true, stdout: 'Default Version: 2', stderr: '' };
+        }
+        return { ok: true, stdout: 'Ubuntu\n', stderr: '' };
+      },
+    });
+    const legacyVm = legacyReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(legacyVm);
+    assert.equal(legacyVm.status, 'warn');
+    assert.equal(legacyVm.code, 'vm_wsl2_distro_missing');
+    assert.deepEqual(
+      legacyCalls.map((c) => c.file),
+      ['wsl.exe', 'wsl.exe'],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('system-routes coalesces concurrent doctor and support-bundle requests and clears slot after completion or timeout', async () => {
+  const home = makeTempHome();
+  const logsDir = join(home, 'logs');
+  mkdirSync(logsDir, { recursive: true });
+
+  let doctorCalls = 0;
+  const deferred: { resolve: ((report: DoctorReport) => void) | null } = { resolve: null };
+  let mode: 'deferred' | 'timeout' | 'immediate' = 'deferred';
+  const signals: Array<AbortSignal | undefined> = [];
+
+  const srv = await startMinimalSystemRouteServer({
+    homeDir: home,
+    logsDir,
+    doctorTimeoutMs: 50,
+    runDoctor: async (deps) => {
+      doctorCalls += 1;
+      signals.push(deps?.signal);
+      if (mode === 'deferred') {
+        return await new Promise<DoctorReport>((resolve) => {
+          deferred.resolve = resolve;
+        });
+      }
+      if (mode === 'timeout') {
+        await new Promise((r) => setTimeout(r, 120));
+        throw new Error('stalled run');
+      }
+      return makeStubDoctorReport(`call-${doctorCalls}`);
+    },
+  });
+
+  try {
+    // 1. Concurrent /api/system/doctor and /api/system/support-bundle share a single runDoctor execution
+    const doctorReq = fetch(`${srv.url}/api/system/doctor`);
+    const bundleReq = fetch(`${srv.url}/api/system/support-bundle`);
+
+    const waitDeadline = Date.now() + 2_000;
+    while (!deferred.resolve && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(deferred.resolve, 'expected runDoctor to start');
+    // Give the second HTTP request a moment to attach to the in-flight promise
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(doctorCalls, 1, 'concurrent doctor and support-bundle requests must coalesce');
+
+    deferred.resolve(makeStubDoctorReport('coalesced-1'));
+
+    const [doctorRes, bundleRes] = await Promise.all([doctorReq, bundleReq]);
+    assert.equal(doctorRes.status, 200);
+    assert.equal(bundleRes.status, 200);
+    const doctorJson = (await doctorRes.json()) as DoctorReport;
+    const bundleJson = (await bundleRes.json()) as { ok: boolean; doctor: DoctorReport };
+    assert.equal(doctorJson.version, 'coalesced-1');
+    assert.equal(bundleJson.ok, true);
+    assert.equal(bundleJson.doctor.version, 'coalesced-1');
+    assert.equal(doctorCalls, 1);
+
+    // 2. Subsequent request after completion runs fresh (no post-completion caching)
+    mode = 'immediate';
+    const nextRes = await fetch(`${srv.url}/api/system/doctor`);
+    assert.equal(nextRes.status, 200);
+    const nextJson = (await nextRes.json()) as DoctorReport;
+    assert.equal(nextJson.version, 'call-2');
+    assert.equal(doctorCalls, 2);
+
+    // 3. Concurrent requests during a timeout coalesce, both get 504, and slot clears afterwards
+    mode = 'timeout';
+    const [timeoutDoctorRes, timeoutBundleRes] = await Promise.all([
+      fetch(`${srv.url}/api/system/doctor`),
+      fetch(`${srv.url}/api/system/support-bundle`),
+    ]);
+    assert.equal(timeoutDoctorRes.status, 504);
+    assert.equal(timeoutBundleRes.status, 504);
+    assert.equal(doctorCalls, 3);
+    assert.equal(signals[2]?.aborted, true);
+
+    mode = 'immediate';
+    const afterTimeoutRes = await fetch(`${srv.url}/api/system/doctor`);
+    assert.equal(afterTimeoutRes.status, 200);
+    assert.equal(doctorCalls, 4);
+  } finally {
+    await srv.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor and makeDefaultCliExecFn decode UTF-16LE WSL errors (with and without BOM) without NUL bytes', async () => {
+  const home = makeTempHome();
+  try {
+    const failingFetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as unknown as typeof fetch;
+
+    const seenOpts: Array<{
+      file: string;
+      encoding: unknown;
+      wslUtf8: unknown;
+      windowsHide: unknown;
+    }> = [];
+
+    // 1. UTF-16LE with BOM on stderr (localized Chinese + error code)
+    const bomErrExec = makeDefaultCliExecFn('win32', {}, async (file, _args, options) => {
+      seenOpts.push({
+        file,
+        encoding: options?.encoding,
+        wslUtf8: options?.env?.WSL_UTF8,
+        windowsHide: options?.windowsHide,
+      });
+      const err = Object.assign(new Error('raw utf8 garbled'), {
+        code: 1,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.concat([
+          Buffer.from([0xff, 0xfe]),
+          Buffer.from('请启用虚拟机平台功能 (0x80370102)\r\n', 'utf16le'),
+        ]),
+      });
+      throw err;
+    });
+
+    const bomReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+        modernWslExePath: 'C:\\Program Files\\WSL\\wsl.exe',
+      }),
+      execFn: bomErrExec,
+    });
+    const bomVm = bomReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(bomVm);
+    assert.equal(bomVm.status, 'fail');
+    assert.equal(bomVm.code, 'vm_wsl2_unavailable');
+    assert.equal(bomVm.detail, '请启用虚拟机平台功能 (0x80370102)');
+    assert.equal(bomVm.detail.includes('\u0000'), false);
+    assert.equal(seenOpts[0]?.file, 'C:\\Program Files\\WSL\\wsl.exe');
+    assert.equal(seenOpts[0]?.encoding, 'buffer');
+    assert.equal(seenOpts[0]?.wslUtf8, '1');
+    assert.equal(seenOpts[0]?.windowsHide, true);
+
+    // 2. BOM-less UTF-16LE on stdout (some wsl.exe errors print to stdout)
+    const bomlessErrExec = makeDefaultCliExecFn('win32', {}, async () => {
+      const err = Object.assign(new Error('raw utf8 garbled'), {
+        code: 1,
+        stdout: Buffer.from('WSL 2 requires an update to its kernel component.\r\n', 'utf16le'),
+        stderr: Buffer.alloc(0),
+      });
+      throw err;
+    });
+
+    const bomlessReport = await runDoctor({
+      platform: 'win32',
+      arch: 'x64',
+      nodeVersion: 'v22.14.0',
+      homeDir: home,
+      env: {},
+      fetchFn: failingFetch,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execFn: bomlessErrExec,
+    });
+    const bomlessVm = bomlessReport.checks.find((c) => c.id === 'vm-runtime');
+    assert.ok(bomlessVm);
+    assert.equal(bomlessVm.status, 'fail');
+    assert.equal(bomlessVm.code, 'vm_wsl2_unavailable');
+    assert.equal(bomlessVm.detail, 'WSL 2 requires an update to its kernel component.');
+    assert.equal(bomlessVm.detail.includes('\u0000'), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

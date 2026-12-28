@@ -12,18 +12,22 @@ import type {
   LiveVoiceRecentToolCall,
   LiveVoiceStartOptions,
   LiveVoiceStatus,
+  LiveVoiceTurnTranscript,
   PreferredLiveVoiceModel,
 } from './live-voice-preferences';
-import { useLiveDuplexVoice } from './useLiveDuplexVoice';
+import {
+  useLiveDuplexVoice,
+  type LiveVoiceDesktopSpawnedInfo,
+} from './useLiveDuplexVoice';
 import { registerLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
 
 export interface LiveVoiceRuntimeState {
   active: boolean;
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
-  caption: LiveVoiceCaption | null;
   userCaption: LiveVoiceCaption | null;
-  assistantCaption: LiveVoiceCaption | null;
+  hasAssistantCaption: boolean;
+  turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
   errorCode: string | null;
   playbackBlocked: boolean;
@@ -59,19 +63,30 @@ export interface LiveVoiceRuntimeBridgeProps {
   sessionId: string | null;
   configured: boolean;
   onOpenAgentSettings?: () => void;
+  onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
+  preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
   onStateChange: (next: LiveVoiceRuntimeState) => void;
   onReady: (controller: LiveVoiceRuntimeController) => void;
   visible: boolean;
   ambientProps: LiveVoiceAmbientOverlayProps;
-  subtitleProps: LiveSubtitleOverlayProps;
+  subtitleProps: Omit<
+    LiveSubtitleOverlayProps,
+    'userCaption' | 'assistantCaption' | 'fallbackCaption'
+  > & {
+    userCaption?: LiveVoiceCaption | null;
+    assistantCaption?: LiveVoiceCaption | null;
+    fallbackCaption?: LiveVoiceCaption | null;
+  };
 }
 
 export function LiveVoiceRuntimeBridge({
   sessionId,
   configured,
   onOpenAgentSettings,
+  onDesktopSpawned,
   controllerRef,
+  preUnlockedAudioCtxRef,
   onStateChange,
   onReady,
   visible,
@@ -82,6 +97,8 @@ export function LiveVoiceRuntimeBridge({
     sessionId,
     configured,
     onOpenAgentSettings,
+    onDesktopSpawned,
+    preUnlockedAudioCtxRef,
   });
 
   const readyNotifiedRef = useRef(false);
@@ -117,14 +134,16 @@ export function LiveVoiceRuntimeBridge({
     };
   }, [controllerRef]);
 
+  const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);
+
   useEffect(() => {
     onStateChangeRef.current({
       active: liveVoice.active,
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
-      caption: liveVoice.caption,
       userCaption: liveVoice.userCaption,
-      assistantCaption: liveVoice.assistantCaption,
+      hasAssistantCaption,
+      turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
       errorCode: liveVoice.errorCode,
       playbackBlocked: liveVoice.playbackBlocked,
@@ -137,9 +156,9 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.active,
     liveVoice.status,
     liveVoice.voiceLevelChannel,
-    liveVoice.caption,
     liveVoice.userCaption,
-    liveVoice.assistantCaption,
+    hasAssistantCaption,
+    liveVoice.turnTranscript,
     liveVoice.error,
     liveVoice.errorCode,
     liveVoice.playbackBlocked,
@@ -149,15 +168,29 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.bootstrapSignal,
   ]);
 
+  const resolvedSubtitleProps: LiveSubtitleOverlayProps = {
+    ...subtitleProps,
+    userCaption:
+      subtitleProps.userCaption !== undefined ? subtitleProps.userCaption : liveVoice.userCaption,
+    assistantCaption:
+      subtitleProps.assistantCaption !== undefined
+        ? subtitleProps.assistantCaption
+        : liveVoice.assistantCaption,
+    fallbackCaption:
+      subtitleProps.fallbackCaption !== undefined
+        ? subtitleProps.fallbackCaption
+        : liveVoice.caption,
+  };
+
   if (!visible) {
-    if (!subtitleProps.active) return null;
-    return <LiveSubtitleOverlay {...subtitleProps} />;
+    if (!resolvedSubtitleProps.active) return null;
+    return <LiveSubtitleOverlay {...resolvedSubtitleProps} />;
   }
 
   return (
     <>
       <LiveVoiceAmbientOverlay {...ambientProps} />
-      <LiveSubtitleOverlay {...subtitleProps} />
+      <LiveSubtitleOverlay {...resolvedSubtitleProps} />
     </>
   );
 }

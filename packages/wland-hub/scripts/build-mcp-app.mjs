@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -11,6 +11,8 @@ const distDir = join(pkgRoot, 'dist');
 const liveOutHtmlFile = join(distDir, 'mcp-app-live.html');
 const firewallSrcFile = resolve(pkgRoot, '..', '..', 'container', 'firewall.sh');
 const firewallOutFile = join(distDir, 'firewall.sh');
+const artifactLibsSrcDir = join(pkgRoot, 'assets', 'artifact-libs');
+const artifactLibsOutDir = join(distDir, 'artifact-libs');
 
 async function bundleEntry(entry) {
   const result = await build({
@@ -173,3 +175,14 @@ try {
   // Non-fatal on Windows
 }
 console.log(`[build-mcp-app] copied ${firewallSrcFile} -> ${firewallOutFile}`);
+
+if (existsSync(artifactLibsSrcDir)) {
+  mkdirSync(artifactLibsOutDir, { recursive: true });
+  let copiedLibs = 0;
+  for (const name of readdirSync(artifactLibsSrcDir)) {
+    if (name.startsWith('.')) continue;
+    copyFileSync(join(artifactLibsSrcDir, name), join(artifactLibsOutDir, name));
+    copiedLibs += 1;
+  }
+  console.log(`[build-mcp-app] synced ${copiedLibs} offline artifact libs -> ${artifactLibsOutDir}`);
+}

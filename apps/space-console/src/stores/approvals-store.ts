@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import type { NeedsYouApprovalItem } from '../agent-island/NeedsYouTray';
+import type { NeedsYouApprovalItem } from '../agent-island/needs-you-count';
 import { hubFetch } from '../lib/hub-auth';
 import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
 

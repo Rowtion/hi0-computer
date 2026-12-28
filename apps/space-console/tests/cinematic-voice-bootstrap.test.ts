@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BOOTSTRAP_TRY_MISSIONS,
   DAWN_ABYSS_GREETING_BEAT_MS,
+  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
   DAWN_REVEAL_DURATION_MS,
   canStartDirectWake,
   evaluateAbyssBootstrapPoll,
@@ -204,12 +205,11 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.ok(dockSrc.includes('launchBootstrapMission:'));
   assert.ok(voiceSrc.includes("type: 'bootstrap.launch_mission'"));
 
-  // Fix 3: Stage occlusion (including Hi0BrowserWindow & spatial deliverables) suppresses text reply & completed sidecar
+  // Fix 3: Stage occlusion adapts unified top subtitle receipt & suppresses completed sidecar
   assert.ok(dockSrc.includes('const effectiveBackdropOccluded = backdropOccluded || spatialDeliverables.length > 0;'));
   assert.ok(dockSrc.includes('deliverableOpenedTurnKeyRef'));
-  const ephemeralIdx = dockSrc.indexOf('const ephemeralReply = useMemo(');
-  assert.ok(ephemeralIdx >= 0);
-  assert.ok(dockSrc.slice(ephemeralIdx, ephemeralIdx + 360).includes('effectiveBackdropOccluded'));
+  assert.ok(dockSrc.includes('className="hi0-spirit-text-receipt"'));
+  assert.ok(dockSrc.includes("data-occluded={effectiveBackdropOccluded ? 'true' : undefined}"));
   const sidecarIdx = dockSrc.indexOf('const showOverheadSidecarCard =');
   assert.ok(sidecarIdx >= 0);
   assert.ok(
@@ -624,6 +624,126 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
   assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
 });
 
+test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-error, and startup-timeout fallback', () => {
+  // Never unveil before runtimeReady even when voiceFallbackReady is true
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: false,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    false,
+  );
+
+  // Unveil as soon as runtimeReady becomes true when voiceFallbackReady is true (without speech/turn signals)
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    true,
+  );
+
+  // Still waits for greeting beat / turn / tool signals when voiceFallbackReady is false
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: false,
+    }),
+    false,
+  );
+
+  // Never re-triggers outside abyss phase
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'revealing',
+      runtimeReady: true,
+      greetingBeatElapsed: false,
+      firstTurnCompleted: false,
+      identitySaved: false,
+      dawnApplied: false,
+      voiceFallbackReady: true,
+    }),
+    false,
+  );
+
+  assert.ok(DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS > DAWN_ABYSS_GREETING_BEAT_MS);
+});
+
+test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gated error toast exit are wired', () => {
+  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+
+  // Hi0Onboarding passes skipLiveVoice from handleAct0BrainSaved (!summary.includesLiveVoice) and handleSkipAct0 (true)
+  const brainSavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
+  const skipAct0Idx = onboardingSrc.indexOf('const handleSkipAct0 = useCallback(');
+  assert.ok(brainSavedIdx >= 0 && skipAct0Idx > brainSavedIdx);
+  const brainSavedSlice = onboardingSrc.slice(brainSavedIdx, skipAct0Idx);
+  assert.ok(brainSavedSlice.includes('skipLiveVoice: !summary.includesLiveVoice'));
+  const skipAct0Slice = onboardingSrc.slice(skipAct0Idx, skipAct0Idx + 500);
+  assert.ok(skipAct0Slice.includes('skipLiveVoice: true'));
+
+  // App.tsx forwards skipLiveVoice to SpiritOrbDock.startBootstrapVoice
+  const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  assert.ok(startIdx >= 0);
+  const startSlice = appSrc.slice(startIdx, startIdx + 800);
+  assert.ok(startSlice.includes('skipLiveVoice: Boolean(opts.skipLiveVoice)'));
+
+  // SpiritOrbDock.startBootstrapVoice returns before liveStartVoice when skipLiveVoice is true
+  const imperativeIdx = dockSrc.indexOf('useImperativeHandle(');
+  assert.ok(imperativeIdx >= 0);
+  const dockStartIdx = dockSrc.indexOf('startBootstrapVoice:', imperativeIdx);
+  const dockLaunchIdx = dockSrc.indexOf('launchBootstrapMission:', dockStartIdx);
+  assert.ok(dockStartIdx >= 0 && dockLaunchIdx > dockStartIdx);
+  const dockStartSlice = dockSrc.slice(dockStartIdx, dockLaunchIdx);
+  const skipReturnIdx = dockStartSlice.indexOf('if (skipLiveVoice)');
+  const liveStartIdx = dockStartSlice.indexOf('void liveStartVoice(');
+  assert.ok(skipReturnIdx >= 0 && liveStartIdx > skipReturnIdx);
+  assert.ok(dockStartSlice.includes('setBootstrapVoiceFallbackReady(skipLiveVoice)'));
+
+  // SpiritOrbDock arms voiceFallbackReady on skipLiveVoice, voice error, or bounded timeout and passes it to shouldTriggerDawnReveal
+  assert.ok(dockSrc.includes('DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS'));
+  assert.ok(dockSrc.includes('voiceFallbackReady: bootstrapVoiceFallbackReady'));
+
+  // Runtime progress ring shows during unready abyss in no-voice mode or on voice error / fallback
+  const progressIdx = dockSrc.indexOf('const showBootstrapProgressRing =');
+  assert.ok(progressIdx >= 0);
+  const progressSlice = dockSrc.slice(progressIdx, progressIdx + 260);
+  assert.ok(progressSlice.includes('bootstrapSkipLiveVoice'));
+  assert.ok(progressSlice.includes('visibleVoiceError'));
+  assert.ok(progressSlice.includes('bootstrapVoiceFallbackReady'));
+
+  // Voice error toast Continue to desktop button routes through handleBootstrapExitAction (resolveBootstrapEscapeAction),
+  // never calling onCompleteVoiceBootstrap directly before runtime readiness
+  const exitActionIdx = dockSrc.indexOf('const handleBootstrapExitAction = useCallback(');
+  assert.ok(exitActionIdx >= 0);
+  const exitActionSlice = dockSrc.slice(exitActionIdx, exitActionIdx + 420);
+  assert.ok(exitActionSlice.includes('resolveBootstrapEscapeAction'));
+  assert.ok(exitActionSlice.includes("action === 'return_to_onboarding'"));
+  assert.ok(exitActionSlice.includes('onAbortVoiceBootstrapToOnboarding?.()'));
+
+  const alertIdx = dockSrc.indexOf('className="hi0-spirit-dock__voice-alert"');
+  assert.ok(alertIdx >= 0);
+  const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
+  assert.ok(alertSlice.includes('onClick={handleBootstrapExitAction}'));
+  assert.equal(alertSlice.includes('onClick={onCompleteVoiceBootstrap}'), false);
+});
+
 test('Act 2 dawn reveal persists onboarding once per run and resolves reload gate to done', () => {
   // Never persist during abyss or revealing, or before runtime is ready
   assert.equal(
@@ -687,7 +807,7 @@ test('Act 2 dawn reveal persists onboarding once per run and resolves reload gat
   // handleReplayVoiceBootstrap resets the per-run guard without removing hi0.onboarding.v1.done
   const replayIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(');
   assert.ok(replayIdx >= 0);
-  const replaySlice = appSrc.slice(replayIdx, replayIdx + 450);
+  const replaySlice = appSrc.slice(replayIdx, replayIdx + 700);
   assert.ok(replaySlice.includes('onboardingCompletionPersistedRef.current = false'));
   assert.equal(replaySlice.includes("localStorage.removeItem('hi0.onboarding.v1.done')"), false);
 });

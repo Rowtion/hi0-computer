@@ -37,7 +37,7 @@ test('AppleContainerInstaller downloads from R2 mirror, verifies SHA-256, opens 
 
     const installer = new AppleContainerInstaller({
       cacheDir,
-      mirrorUrl: 'https://dl.hi0.app/test/container.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/test/container.pkg',
       upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/container.pkg',
       expectedSha256: expectedSha,
       expectedSizeBytes: payload.byteLength,
@@ -54,7 +54,7 @@ test('AppleContainerInstaller downloads from R2 mirror, verifies SHA-256, opens 
     assert.equal(snap.phase, 'opened');
     assert.equal(snap.percent, 100);
     assert.equal(snap.error, null);
-    assert.deepEqual(fetchedUrls, ['https://dl.hi0.app/test/container.pkg']);
+    assert.deepEqual(fetchedUrls, ['https://dl.hi0.dev/test/container.pkg']);
     assert.equal(openedPaths.length, 1);
     assert.ok(snap.pkgPath && existsSync(snap.pkgPath));
 
@@ -79,7 +79,7 @@ test('AppleContainerInstaller falls back to upstream when mirror fails or mismat
 
     const installer = new AppleContainerInstaller({
       cacheDir,
-      mirrorUrl: 'https://dl.hi0.app/test/corrupt.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/test/corrupt.pkg',
       upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/good.pkg',
       expectedSha256: expectedSha,
       expectedSizeBytes: goodPayload.byteLength,
@@ -96,7 +96,7 @@ test('AppleContainerInstaller falls back to upstream when mirror fails or mismat
     const snap = await installer.installAndOpen();
     assert.equal(snap.phase, 'opened');
     assert.deepEqual(fetchedUrls, [
-      'https://dl.hi0.app/test/corrupt.pkg',
+      'https://dl.hi0.dev/test/corrupt.pkg',
       'https://github.com/apple/container/releases/download/1.7.1/good.pkg',
     ]);
     assert.equal(openedPaths.length, 1);
@@ -113,8 +113,8 @@ test('AppleContainerInstaller refuses to open pkg and cleans up on SHA-256 misma
 
     const installer = new AppleContainerInstaller({
       cacheDir,
-      mirrorUrl: 'https://dl.hi0.app/test/bad.pkg',
-      upstreamUrl: 'https://dl.hi0.app/test/bad.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/test/bad.pkg',
+      upstreamUrl: 'https://dl.hi0.dev/test/bad.pkg',
       expectedSha256: '0'.repeat(64),
       expectedSizeBytes: tampered.byteLength,
       fetchFn: async () => makeByteResponse(tampered),
@@ -175,7 +175,7 @@ test('ensureAppleContainerKernelFromMirror verifies archive and binary SHA-256 t
 
     const res = await ensureAppleContainerKernelFromMirror({
       homeDir: fakeHome,
-      mirrorUrl: 'https://dl.hi0.app/test/vmlinux.tar.gz',
+      mirrorUrl: 'https://dl.hi0.dev/test/vmlinux.tar.gz',
       expectedArchiveSha256: sha256Hex(archiveBytes),
       binaryName: 'vmlinux-6.18.56-208-debug',
       expectedBinarySha256: sha256Hex(kernelBytes),
@@ -210,8 +210,8 @@ test('Hub HTTP endpoints expose Apple Container installer status and trigger ins
   const opened: string[] = [];
   const installer = new AppleContainerInstaller({
     cacheDir,
-    mirrorUrl: 'https://dl.hi0.app/test/hub.pkg',
-    upstreamUrl: 'https://dl.hi0.app/test/hub.pkg',
+    mirrorUrl: 'https://dl.hi0.dev/test/hub.pkg',
+    upstreamUrl: 'https://dl.hi0.dev/test/hub.pkg',
     expectedSha256: sha256Hex(payload),
     expectedSizeBytes: payload.byteLength,
     fetchFn: async () => makeByteResponse(payload),
@@ -263,7 +263,7 @@ test('AppleContainerInstaller and ensureAppleContainerKernelFromMirror reject di
 
     const installer = new AppleContainerInstaller({
       cacheDir,
-      mirrorUrl: 'https://dl.hi0.app/deps/apple-container/container.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/container.pkg',
       upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/container.pkg',
       expectedSha256: sha256Hex(pkgPayload),
       expectedSizeBytes: pkgPayload.byteLength,
@@ -271,7 +271,7 @@ test('AppleContainerInstaller and ensureAppleContainerKernelFromMirror reject di
         assert.equal(init?.redirect, 'manual');
         const url = String(input);
         pkgRequested.push(url);
-        if (url.startsWith('https://dl.hi0.app/')) {
+        if (url.startsWith('https://dl.hi0.dev/')) {
           return new Response(null, {
             status: 302,
             headers: { location: 'http://127.0.0.1:9999/internal-probe-canary' },
@@ -305,7 +305,7 @@ test('AppleContainerInstaller and ensureAppleContainerKernelFromMirror reject di
       () =>
         ensureAppleContainerKernelFromMirror({
           homeDir: fakeHome,
-          mirrorUrl: 'https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz',
+          mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/vmlinux.tar.gz',
           expectedArchiveSha256: '0'.repeat(64),
           expectedBinarySha256: '0'.repeat(64),
           fetchFn: async (input, init) => {
@@ -321,7 +321,7 @@ test('AppleContainerInstaller and ensureAppleContainerKernelFromMirror reject di
         }),
       /disallowed host: evil\.example/i,
     );
-    assert.deepEqual(kernelRequested, ['https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz']);
+    assert.deepEqual(kernelRequested, ['https://dl.hi0.dev/deps/apple-container/vmlinux.tar.gz']);
   } finally {
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
@@ -349,7 +349,7 @@ test('AppleContainerInstaller uses parallel range downloads when supported, fall
     const opened: string[] = [];
     const parallelInstaller = new AppleContainerInstaller({
       cacheDir,
-      mirrorUrl: 'https://dl.hi0.app/deps/apple-container/container.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/container.pkg',
       upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/container.pkg',
       expectedSha256: expectedSha,
       expectedSizeBytes: payload.length,
@@ -397,7 +397,7 @@ test('AppleContainerInstaller uses parallel range downloads when supported, fall
     let fallbackGetCalls = 0;
     const fallbackInstaller = new AppleContainerInstaller({
       cacheDir: fallbackDir,
-      mirrorUrl: 'https://dl.hi0.app/deps/apple-container/container.pkg',
+      mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/container.pkg',
       upstreamUrl: 'https://github.com/apple/container/releases/download/1.7.1/container.pkg',
       expectedSha256: expectedSha,
       expectedSizeBytes: payload.length,
@@ -444,7 +444,7 @@ test('ensureAppleContainerKernelFromMirror skips computeFileSha256 for fresh arc
 
     const res = await ensureAppleContainerKernelFromMirror({
       homeDir: fakeHome,
-      mirrorUrl: 'https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz',
+      mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/vmlinux.tar.gz',
       expectedArchiveSha256: sha256Hex(archiveBytes),
       binaryName: 'vmlinux-6.18.56-208-debug',
       expectedBinarySha256: sha256Hex(kernelBytes),
@@ -472,7 +472,7 @@ test('ensureAppleContainerKernelFromMirror skips computeFileSha256 for fresh arc
       () =>
         ensureAppleContainerKernelFromMirror({
           homeDir: fakeHome,
-          mirrorUrl: 'https://dl.hi0.app/deps/apple-container/vmlinux.tar.gz',
+          mirrorUrl: 'https://dl.hi0.dev/deps/apple-container/vmlinux.tar.gz',
           expectedArchiveSha256: sha256Hex(archiveBytes),
           binaryName: 'vmlinux-6.18.56-208-debug',
           expectedBinarySha256: sha256Hex(kernelBytes),

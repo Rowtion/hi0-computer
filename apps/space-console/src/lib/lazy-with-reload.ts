@@ -77,8 +77,12 @@ export function lazyWithReload<T extends ComponentType<any>>(
   return lazy(() =>
     factory().catch((err: unknown) => {
       if (isStaleChunkError(err) && requestAppReload(false)) {
-        // Keep Suspense mounted quietly while the new bundle loads
-        return new Promise<{ default: T }>(() => {});
+        // Keep Suspense mounted briefly while the reload takes effect, but fail safely into
+        // SurfaceErrorBoundary if the browser cancels or blocks the navigation so the user
+        // is never trapped behind an infinite "Loading…" pill.
+        return new Promise<{ default: T }>((_resolve, reject) => {
+          window.setTimeout(() => reject(err), 4_000);
+        });
       }
       throw err;
     }),
