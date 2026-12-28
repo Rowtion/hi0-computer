@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, promises as fsPromises, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,7 @@ import {
   MCP_APP_EXTENSION_ID,
   MCP_APP_MIME_TYPE,
   McpViewerGrantStore,
+  readHi0McpAppResourceByUriAsync,
 } from '../src/mcp-app.js';
 import { createHubServer, type VmController } from '../src/server.js';
 import {
@@ -101,7 +102,16 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
     };
     assert.deepEqual(
       plainToolsBody.result.tools.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
     assert.equal(plainToolsBody.result.tools.some((t) => t._meta !== undefined), false);
 
@@ -150,7 +160,19 @@ test('Single-stack MCP Apps: SEP-1865 negotiation, zero hidden polling tools, sl
       };
     };
     const toolsByName = new Map(uiToolsBody.result.tools.map((t) => [t.name, t]));
-    assert.deepEqual([...toolsByName.keys()], ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover']);
+    assert.deepEqual(
+      [...toolsByName.keys()],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
+    );
 
     const execTool = toolsByName.get('hi0_execute');
     assert.equal(execTool?.title, 'Hi0 Computer');
@@ -377,7 +399,7 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
       result: { tools: Array<{ name: string; inputSchema?: { required?: string[] }; _meta?: Record<string, unknown> }> };
     };
     const toolsByName = new Map(listBody.result.tools.map((t) => [t.name, t]));
-    assert.equal(toolsByName.size, 4);
+    assert.equal(toolsByName.size, 8);
     assert.equal(toolsByName.get('hi0_execute')?._meta, undefined);
     assert.equal(toolsByName.get('hi0_execute')?.inputSchema?.required?.includes('code'), true);
     assert.deepEqual(toolsByName.get('hi0_screenshot')?._meta?.ui, { resourceUri: HI0_MCP_APP_RESOURCE_URI });
@@ -419,7 +441,7 @@ test('MCP Apps host profile routing distinguishes Antigravity, OpenAI (ChatGPT/C
       result: { tools: Array<{ name: string; title?: string; _meta?: Record<string, unknown> }> };
     };
     const oaiTools = new Map(oaiListBody.result.tools.map((t) => [t.name, t]));
-    assert.equal(oaiTools.size, 4);
+    assert.equal(oaiTools.size, 8);
     assert.equal(oaiTools.get('hi0_execute')?.title, 'Hi0 Computer');
     const oaiEntrypoints = (
       oaiTools.get('hi0_execute')?._meta?.['openai/ui'] as { entrypoints?: Array<{ type: string }> }
@@ -577,7 +599,7 @@ test('McpAppClient performs SEP-1865 ui/initialize handshake, correlates JSON-RP
 
   // 2. Concurrent JSON-RPC request correlation (out-of-order responses) + error handling
   const toolCallPromise = client.callServerTool({ name: 'hi0_execute', arguments: {} });
-  const openLinkPromise = client.openLink({ url: 'https://hi0.app' });
+  const openLinkPromise = client.openLink({ url: 'https://hi0.dev' });
   const errCallPromise = client.callServerTool({ name: 'missing_tool', arguments: {} });
 
   const toolReq = postedToParent[2] as { id: number; method: string; params: unknown };
@@ -586,7 +608,7 @@ test('McpAppClient performs SEP-1865 ui/initialize handshake, correlates JSON-RP
   assert.equal(toolReq.method, 'tools/call');
   assert.deepEqual(toolReq.params, { name: 'hi0_execute', arguments: {} });
   assert.equal(linkReq.method, 'ui/open-link');
-  assert.deepEqual(linkReq.params, { url: 'https://hi0.app' });
+  assert.deepEqual(linkReq.params, { url: 'https://hi0.dev' });
 
   // Respond out of order: openLink first, then errCall, then toolCall
   emitMessage({ jsonrpc: '2.0', id: linkReq.id, result: { isError: false } });
@@ -1056,5 +1078,71 @@ test('Live viewer WebSockets (not unexpired grants) control liveViewerOpen, Shad
     }
     await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('readHi0McpAppResourceByUriAsync caches HTML across repeated reads, reloads on change, and returns null when removed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-mcp-app-cache-'));
+  const htmlPath = join(dir, 'custom-live.html');
+  const prevEnv = process.env.HI0_MCP_APP_HTML;
+  try {
+    writeFileSync(htmlPath, '<!doctype html><html><body>v1</body></html>', 'utf8');
+    process.env.HI0_MCP_APP_HTML = htmlPath;
+
+    const readFileSpy = t.mock.method(fsPromises, 'readFile');
+
+    const first = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(first);
+    assert.equal(first.contents[0]?.text, '<!doctype html><html><body>v1</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 1);
+
+    // Repeated read hits in-memory cache without re-reading file contents
+    const second = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(second);
+    assert.equal(second.contents[0]?.text, '<!doctype html><html><body>v1</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 1);
+
+    // Changing content size triggers cache reload
+    writeFileSync(htmlPath, '<!doctype html><html><body>v2-updated</body></html>', 'utf8');
+    const third = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(third);
+    assert.equal(third.contents[0]?.text, '<!doctype html><html><body>v2-updated</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 2);
+
+    // Changing mtimeMs with identical byte size also triggers cache reload
+    writeFileSync(htmlPath, '<!doctype html><html><body>v3-updated</body></html>', 'utf8');
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(htmlPath, future, future);
+    const fourth = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.ok(fourth);
+    assert.equal(fourth.contents[0]?.text, '<!doctype html><html><body>v3-updated</body></html>');
+    assert.equal(readFileSpy.mock.callCount(), 3);
+
+    // Removing the file evicts the cache and returns null
+    rmSync(htmlPath);
+    const missing = await readHi0McpAppResourceByUriAsync(
+      HI0_MCP_APP_RESOURCE_URI,
+      'http://127.0.0.1:1108',
+    );
+    assert.equal(missing, null);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.HI0_MCP_APP_HTML;
+    } else {
+      process.env.HI0_MCP_APP_HTML = prevEnv;
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
 });

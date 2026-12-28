@@ -140,7 +140,7 @@ export function isWindowsDriveRoot(inputPath: string): boolean {
  * directly by host OS from Space ("reveal" in file manager instead), regardless of
  * whether the target is a regular file or a macOS bundle directory (e.g. `.app`).
  */
-export const UNSAFE_DIRECT_OPEN_EXT_RE =
+const UNSAFE_DIRECT_OPEN_EXT_RE =
   /\.(sh|bash|zsh|command|tool|terminal|inetloc|webloc|fileloc|app|dmg|pkg|mpkg|xip|deb|appimage|run|bin|exe|msi|msix|bat|cmd|com|cpl|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|hta|lnk|url|pif|scr|reg|scpt|scptd|applescript|workflow|action|osax|prefpane|qlgenerator|saver|wdgt|plugin|bundle|kext|jar|desktop|appref-ms|gadget|inf|msc|msp|mst|ocx|dll|dylib|so)$/i;
 
 export function isUnsafeDirectOpenFile(filePath: string): boolean {

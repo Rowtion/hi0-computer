@@ -1596,7 +1596,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   };
 
   assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 0);
-  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
+  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 95);
 
   const mgr = new HostBrowserManager({
     profileDir: profileA,
@@ -1642,7 +1642,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
 
     const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc, 'Expected Page.startScreencast to be sent');
-    assert.equal(startSc.params?.quality, 82);
+    assert.equal(startSc.params?.quality, 95);
     assert.equal(startSc.params?.maxWidth, 1200);
     assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
 
@@ -3722,6 +3722,141 @@ test('HostBrowserManager: pipelined input preserves FIFO wire order and serializ
     );
     assert.equal(attachCalls, 2, 'Must never duplicate Target.attachToTarget during pipelined recovery');
     assert.equal(dispatchedOnS2.length, 4, 'All 4 inputs must be delivered on recovered session S2');
+  } finally {
+    await mgr.stop();
+    await new Promise<void>((r) => wss.close(() => r()));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HostBrowserManager isolates tab ownership, prevents background desktops from hijacking viewer focus, and scopes default CDP commands by owner', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hb-owner-'));
+  const profileDir = join(root, 'profile');
+  const downloadsDir = join(root, 'space', 'downloads');
+  mkdirSync(profileDir, { recursive: true });
+  mkdirSync(downloadsDir, { recursive: true });
+
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+  const cdpPort = (wss.address() as AddressInfo).port;
+
+  let nextTargetNum = 1;
+  const targetInfos = new Map<string, { targetId: string; type: string; title: string; url: string }>();
+  const sessionByTarget = new Map<string, string>();
+  const targetBySession = new Map<string, string>();
+  const evalCalls: Array<{ targetId: string; expr: string }> = [];
+  const createTargetFlags: Array<{ targetId: string; background?: boolean }> = [];
+
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as {
+        id: number;
+        method: string;
+        sessionId?: string;
+        params?: Record<string, unknown>;
+      };
+      if (msg.method === 'Target.getTargets') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos: Array.from(targetInfos.values()) } }));
+        return;
+      }
+      if (msg.method === 'Target.createTarget') {
+        const tid = `T${nextTargetNum++}`;
+        const sid = `S_${tid}`;
+        const url = typeof msg.params?.url === 'string' ? msg.params.url : 'about:blank';
+        createTargetFlags.push({
+          targetId: tid,
+          ...(msg.params?.background !== undefined ? { background: Boolean(msg.params.background) } : {}),
+        });
+        targetInfos.set(tid, { targetId: tid, type: 'page', title: tid, url });
+        sessionByTarget.set(tid, sid);
+        targetBySession.set(sid, tid);
+        ws.send(
+          JSON.stringify({
+            method: 'Target.attachedToTarget',
+            params: { sessionId: sid, targetInfo: targetInfos.get(tid), waitingForDebugger: false },
+          }),
+        );
+        ws.send(JSON.stringify({ id: msg.id, result: { targetId: tid } }));
+        return;
+      }
+      if (msg.method === 'Page.navigate' && msg.sessionId) {
+        const tid = targetBySession.get(msg.sessionId);
+        if (tid && targetInfos.has(tid) && typeof msg.params?.url === 'string') {
+          targetInfos.get(tid)!.url = msg.params.url;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'F1' } }));
+        return;
+      }
+      if (msg.method === 'Runtime.evaluate' && msg.sessionId) {
+        const tid = targetBySession.get(msg.sessionId) ?? '';
+        evalCalls.push({ targetId: tid, expr: String(msg.params?.expression ?? '') });
+        ws.send(JSON.stringify({ id: msg.id, result: { result: { value: tid } } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+
+  const mgr = new HostBrowserManager({
+    profileDir,
+    downloadsDir,
+    spaceDir: join(root, 'space'),
+    egressBrowserPort: 19999,
+    binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+    launchImpl: async (opts) => ({
+      binary: { path: '/mock/chrome', name: 'Mock Chrome', kind: 'chrome', source: 'env' },
+      pid: 41004,
+      wsUrl: `ws://127.0.0.1:${cdpPort}`,
+      debugPort: cdpPort,
+      profileDir: opts.profileDir,
+      process: {} as unknown as import('node:child_process').ChildProcess,
+      isAlive: () => true,
+      stop: async () => undefined,
+      onExit: () => () => undefined,
+    }),
+  });
+
+  try {
+    // Desktop A opens its tab and viewer focuses on Desktop A
+    const tabA = await mgr.newTab('https://example.com/a', { ownerSessionId: 'sess-a' });
+    assert.equal(tabA.ok, true);
+    const tidA = tabA.tab!.targetId;
+    assert.equal(tabA.tab?.ownerSessionId, 'sess-a');
+    assert.equal(tabA.activeTabId, tidA);
+
+    await mgr.setViewerFocusOwner('session:sess-a');
+
+    // Background Desktop B opens a tab -> MUST open in background and NEVER steal activeTabId from Desktop A
+    const tabB = await mgr.newTab('https://example.com/b', { ownerSessionId: 'sess-b' });
+    assert.equal(tabB.ok, true);
+    const tidB = tabB.tab!.targetId;
+    assert.equal(tabB.tab?.ownerSessionId, 'sess-b');
+    assert.equal(tabB.activeTabId, tidA, 'Background Desktop B must not steal activeTabId from focused Desktop A');
+    assert.equal(
+      createTargetFlags.find((f) => f.targetId === tidB)?.background,
+      true,
+      'Desktop B tab must be created with background=true while viewer focuses Desktop A',
+    );
+
+    // External agent (claude-code) opens a tab -> tagged with ownerClient, also non-hijacking
+    const tabExt = await mgr.newTab('https://example.com/ext', { ownerClient: 'claude-code' });
+    assert.equal(tabExt.ok, true);
+    assert.equal(tabExt.tab?.ownerClient, 'claude-code');
+    assert.equal(tabExt.activeTabId, tidA);
+
+    // Default CDP command without explicit targetId routes to caller's own desktop tab!
+    const evalB = await mgr.cdpCommand(
+      'Runtime.evaluate',
+      { expression: 'location.href' },
+      undefined,
+      { ownerSessionId: 'sess-b' },
+    );
+    assert.equal(evalB.ok, true);
+    assert.equal(evalB.targetId, tidB, 'CDP command owned by sess-b must resolve to sess-b tab, not active tab A');
+
+    // Switching viewer focus to Desktop B activates Desktop B's tab cleanly
+    await mgr.setViewerFocusOwner('session:sess-b');
+    assert.equal(mgr.getStatus().activeTabId, tidB);
   } finally {
     await mgr.stop();
     await new Promise<void>((r) => wss.close(() => r()));

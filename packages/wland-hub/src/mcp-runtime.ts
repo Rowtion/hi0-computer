@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import {
   formatNodeRef,
@@ -753,6 +754,119 @@ export function createMcpRuntime(options: {
     return Boolean(vm?.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.());
   }
 
+  const VM_CDP_TARGETS_CACHE_TTL_MS = 500;
+  type VmCdpTargetsCacheKey = number | 'default';
+  interface VmCdpTargetsCacheEntry {
+    commitSeq: number;
+    fetchedAt: number;
+    targets: CdpTarget[];
+  }
+  const vmCdpTargetsCache = new Map<VmCdpTargetsCacheKey, VmCdpTargetsCacheEntry>();
+  const vmCdpTargetsInFlight = new Map<
+    VmCdpTargetsCacheKey,
+    { commitSeq: number; promise: Promise<CdpTarget[]> }
+  >();
+  let vmCdpTargetsCacheEpoch = 0;
+
+  function vmCdpTargetsCacheKey(cdpPort?: number): VmCdpTargetsCacheKey {
+    return cdpPort === undefined ? 'default' : cdpPort;
+  }
+
+  function getShadowCommitSeq(): number {
+    return shadow && typeof shadow.getCommitSeq === 'function' ? shadow.getCommitSeq() : -1;
+  }
+
+  function invalidateVmCdpTargetsCache(cdpPort?: number): void {
+    vmCdpTargetsCacheEpoch += 1;
+    if (cdpPort !== undefined) {
+      const key = vmCdpTargetsCacheKey(cdpPort);
+      vmCdpTargetsCache.delete(key);
+      vmCdpTargetsInFlight.delete(key);
+    } else {
+      vmCdpTargetsCache.clear();
+      vmCdpTargetsInFlight.clear();
+    }
+  }
+
+  function isCdpTargetNotFoundError(error: string | undefined): boolean {
+    if (!error) return false;
+    return /no target with given id|target closed|target .*not found|session with given id|not attached to an active page/i.test(
+      error,
+    );
+  }
+
+  function isVmTabMutatingCdpMethod(method: string): boolean {
+    return (
+      method === 'Target.createTarget' ||
+      method === 'Target.closeTarget' ||
+      method === 'Page.navigate'
+    );
+  }
+
+  function hasFreshVmCdpTargetsCache(cdpPort?: number): boolean {
+    const key = vmCdpTargetsCacheKey(cdpPort);
+    const curSeq = getShadowCommitSeq();
+    const cached = vmCdpTargetsCache.get(key);
+    return Boolean(
+      cached &&
+        (curSeq < 0 || cached.commitSeq === curSeq) &&
+        Date.now() - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS,
+    );
+  }
+
+  async function getCachedVmCdpTargets(
+    cdpPort?: number,
+    options?: { forceRefresh?: boolean },
+  ): Promise<CdpTarget[]> {
+    if (!canProbeVmCdpTargets()) {
+      return [];
+    }
+    const key = vmCdpTargetsCacheKey(cdpPort);
+    const curSeq = getShadowCommitSeq();
+    const now = Date.now();
+    if (options?.forceRefresh) {
+      vmCdpTargetsCacheEpoch += 1;
+      vmCdpTargetsCache.delete(key);
+    } else {
+      const cached = vmCdpTargetsCache.get(key);
+      if (
+        cached &&
+        (curSeq < 0 || cached.commitSeq === curSeq) &&
+        now - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS
+      ) {
+        return cached.targets;
+      }
+      const existing = vmCdpTargetsInFlight.get(key);
+      if (existing && (curSeq < 0 || existing.commitSeq === curSeq)) {
+        return existing.promise;
+      }
+    }
+    const startEpoch = vmCdpTargetsCacheEpoch;
+    let entry: { commitSeq: number; promise: Promise<CdpTarget[]> };
+    const promise = (async () => {
+      const targets = await vm!.cdpTargets!(cdpPort);
+      if (
+        startEpoch === vmCdpTargetsCacheEpoch &&
+        canProbeVmCdpTargets() &&
+        (curSeq < 0 || getShadowCommitSeq() === curSeq)
+      ) {
+        vmCdpTargetsCache.set(key, {
+          commitSeq: curSeq,
+          fetchedAt: Date.now(),
+          targets,
+        });
+      }
+      return targets;
+    })().finally(() => {
+      if (vmCdpTargetsInFlight.get(key) === entry) {
+        vmCdpTargetsInFlight.delete(key);
+      }
+    });
+    entry = { commitSeq: curSeq, promise };
+    vmCdpTargetsInFlight.set(key, entry);
+    return promise;
+  }
+
   async function resolveUseHostBrowserForCdp(
     cdpPort?: number,
     targetId?: string,
@@ -766,16 +880,25 @@ export function createMcpRuntime(options: {
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
-          const vmTargets = await vm!.cdpTargets!().catch(() => []);
+          const hadCachedVmTargets = hasFreshVmCdpTargetsCache();
+          const vmTargets = await getCachedVmCdpTargets().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
+          }
+          if (hadCachedVmTargets) {
+            const freshVmTargets = await getCachedVmCdpTargets(undefined, {
+              forceRefresh: true,
+            }).catch(() => []);
+            if (freshVmTargets.some((t) => t.targetId === targetId)) {
+              return false;
+            }
           }
         }
       }
       return true;
     }
     if (canProbeVmCdpTargets()) {
-      const vmTargets = await vm!.cdpTargets!().catch(() => []);
+      const vmTargets = await getCachedVmCdpTargets().catch(() => []);
       if (vmTargets.length > 0) {
         return false;
       }
@@ -801,7 +924,7 @@ export function createMcpRuntime(options: {
 
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
-      return canProbeVmCdpTargets() ? vm!.cdpTargets!(cdpPort) : [];
+      return canProbeVmCdpTargets() ? getCachedVmCdpTargets(cdpPort) : [];
     }
     if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
       if (!canProbeVmCdpTargets()) {
@@ -809,13 +932,13 @@ export function createMcpRuntime(options: {
       }
       const [hostTargets, vmTargets] = await Promise.all([
         hostBrowser.cdpTargets().catch(() => []),
-        vm!.cdpTargets!().catch(() => []),
+        getCachedVmCdpTargets().catch(() => []),
       ]);
       if (vmTargets.length === 0) return hostTargets;
       const seen = new Set(hostTargets.map((t) => t.targetId));
       return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
     }
-    return canProbeVmCdpTargets() ? vm!.cdpTargets!() : [];
+    return canProbeVmCdpTargets() ? getCachedVmCdpTargets() : [];
   }
 
   const snapshotStore = createGuiSnapshotStore({
@@ -829,6 +952,11 @@ export function createMcpRuntime(options: {
     lastClickAtByRef,
     nextSnapshotId,
     recordSnapshot,
+    validateElementToken,
+    peekStaticFrame,
+    getOrRecordStaticFrame,
+    invalidateStaticFrames,
+    getInvalidatedSnapshotIds,
     recordLastClickAt,
     recordIsolatedWorld,
     recordWindowSensitiveRects,
@@ -842,6 +970,11 @@ export function createMcpRuntime(options: {
   let unsubscribeHostBrowserNavigation: (() => void) | undefined =
     hostBrowser?.subscribeNavigation?.((event) => {
       invalidateCdpSnapshots(event.targetId);
+    });
+  let unsubscribeHostBrowserScreencast: (() => void) | undefined =
+    hostBrowser?.onScreencastFrame?.((info) => {
+      invalidateStaticFrames(`cdp:pipe:${info.targetId}`);
+      invalidateStaticFrames('cdp:pipe:default');
     });
 
   let atspiAppsCache: { commitSeq: number; fetchedAt: number; apps: AtspiAppInfo[] } | null = null;
@@ -1032,12 +1165,20 @@ export function createMcpRuntime(options: {
       cdpPort?: number,
     ): Promise<CdpCommandResult<T>> => {
       if (await resolveUseHostBrowserForCdp(cdpPort, targetId)) {
-        return hostBrowser!.cdpCommand<T>(method, params, targetId);
+        const res = await hostBrowser!.cdpCommand<T>(method, params, targetId);
+        if (!res.ok && isCdpTargetNotFoundError(res.error)) {
+          await hostBrowser!.cdpTargets({ forceRefresh: true }).catch(() => []);
+        }
+        return res;
       }
       if (!vm?.cdpCommand) {
         throw new Error('CDP bridge is not configured');
       }
-      return vm.cdpCommand<T>(method, params, targetId, cdpPort);
+      const res = await vm.cdpCommand<T>(method, params, targetId, cdpPort);
+      if (isVmTabMutatingCdpMethod(method) || (!res.ok && isCdpTargetNotFoundError(res.error))) {
+        invalidateVmCdpTargetsCache(cdpPort);
+      }
+      return res;
     };
   }
 
@@ -1054,6 +1195,9 @@ export function createMcpRuntime(options: {
         const slice = commands.slice(i, i + MAX_CDP_BATCH_SLICE);
         const batchRes = await hostBrowser!.cdpBatch(slice, resolvedTargetId ?? undefined);
         if (!batchRes.ok) {
+          if (isCdpTargetNotFoundError(batchRes.error)) {
+            await hostBrowser!.cdpTargets({ forceRefresh: true }).catch(() => []);
+          }
           throw new Error(batchRes.error ?? 'CDP batch command failed');
         }
         resolvedTargetId = batchRes.targetId ?? resolvedTargetId;
@@ -1069,7 +1213,13 @@ export function createMcpRuntime(options: {
       for (let i = 0; i < commands.length; i += MAX_CDP_BATCH_SLICE) {
         const slice = commands.slice(i, i + MAX_CDP_BATCH_SLICE);
         const batchRes = await vm.cdpBatch(slice, resolvedTargetId ?? undefined, cdpPort);
+        if (slice.some((cmd) => isVmTabMutatingCdpMethod(cmd.method))) {
+          invalidateVmCdpTargetsCache(cdpPort);
+        }
         if (!batchRes.ok) {
+          if (isCdpTargetNotFoundError(batchRes.error)) {
+            invalidateVmCdpTargetsCache(cdpPort);
+          }
           throw new Error(batchRes.error ?? 'CDP batch command failed');
         }
         resolvedTargetId = batchRes.targetId ?? resolvedTargetId;
@@ -1316,10 +1466,13 @@ export function createMcpRuntime(options: {
     if (!shadow) return undefined;
     if (query.windowId) {
       if (typeof shadow.windows === 'function') {
-        const byShortRef = resolveCompactWindowRef(query.windowId, shadow.windows());
-        if (byShortRef) return byShortRef;
+        const list = shadow.windows();
+        const exact = list.find((w) => w.key === query.windowId);
+        if (exact) return exact;
+        return resolveCompactWindowRef(query.windowId, list);
       }
-      return shadow.findWindow({ windowId: query.windowId });
+      const found = shadow.findWindow({ windowId: query.windowId });
+      return found?.key === query.windowId ? found : undefined;
     }
     if (query.app && typeof shadow.windows === 'function') {
       const list = shadow.windows();
@@ -1396,7 +1549,7 @@ export function createMcpRuntime(options: {
       win = shadow.findWindow({ windowId: hint.windowId });
     }
     if (!win && canProbeVmCdpTargets()) {
-      const targets = await vm!.cdpTargets!(cdpPort).catch(() => []);
+      const targets = await getCachedVmCdpTargets(cdpPort).catch(() => []);
       const target = resolvedTargetId
         ? targets.find((t) => t.targetId === resolvedTargetId)
         : selectCdpTargetForApp(targets, {
@@ -1956,6 +2109,19 @@ export function createMcpRuntime(options: {
     let res = await executeToolInner(tool, input, hooks);
 
     if (
+      tool === 'ui_act' ||
+      tool === 'ui_pointer' ||
+      tool === 'ui_type' ||
+      tool === 'ui_wait' ||
+      tool === 'app_launch' ||
+      tool === 'app_window' ||
+      tool === 'shell_exec'
+    ) {
+      // Any mutating or state-changing tool invalidates static-frame ui_observe caches immediately
+      invalidateStaticFrames();
+    }
+
+    if (
       res.ok &&
       (tool === 'ui_act' ||
         tool === 'ui_pointer' ||
@@ -2177,7 +2343,7 @@ export function createMcpRuntime(options: {
         if (activePorts.size > 0 && canProbeVmCdpTargets()) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
-              const list = await vm!.cdpTargets!(p).catch(() => []);
+              const list = await getCachedVmCdpTargets(p).catch(() => []);
               portTargetsMap.set(p, list);
             }),
           );
@@ -2290,13 +2456,20 @@ export function createMcpRuntime(options: {
 
       if (tool === 'app_launch') {
         invalidateAtspiAppsCache();
+        invalidateVmCdpTargetsCache();
         const app = String(input.app ?? '').trim();
         if (!app) {
           return makeFail('ACTION_BLOCKED', 'app id is required');
         }
         const args = Array.isArray(input.args) ? input.args.map(String) : undefined;
         if (hostBrowser?.isEnabled()) {
-          const hostRes = await hostBrowser.launchApp(app, args);
+          const tabOwner = {
+            ...(hooks?.sessionId ? { ownerSessionId: hooks.sessionId } : {}),
+            ...(hooks?.userId && hooks.userId !== 'hi0-builtin'
+              ? { ownerClient: hooks.userId }
+              : {}),
+          };
+          const hostRes = await hostBrowser.launchApp(app, args, tabOwner);
           if (hostRes) {
             if (!hostRes.ok) {
               return makeFail('ACTION_BLOCKED', hostRes.error ?? `Failed to launch ${app}`);
@@ -2515,6 +2688,7 @@ export function createMcpRuntime(options: {
             );
           }
           invalidateCdpSnapshots(nav.targetId ?? targetId, effectivePort);
+          invalidateVmCdpTargetsCache(effectivePort);
           const summary = await waitCdpNavigateSummary(
             nav.targetId ?? targetId,
             effectivePort,
@@ -2531,15 +2705,42 @@ export function createMcpRuntime(options: {
           );
         }
 
-        if (action === 'close' && targetId) {
-          invalidateAtspiAppsCache();
-          const cdp = await requireCdp();
-          const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
-          const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
-          const res = await cdp('Target.closeTarget', { targetId }, undefined, effectivePort);
-          if (!res.ok) return makeFail('WINDOW_NOT_FOUND', res.error ?? 'Close failed');
-          invalidateCdpSnapshots(targetId, effectivePort);
-          return makeOk({ closed: true, targetId });
+        if (action === 'close') {
+          let closeTargetId = targetId;
+          const matchedWaylandWin =
+            !closeTargetId && shadow && (windowId || app)
+              ? await shadow
+                  .ensureConnected()
+                  .then(() => findMatchingWindow({ windowId, app }))
+                  .catch(() => undefined)
+              : undefined;
+          if (!closeTargetId && windowId && !matchedWaylandWin) {
+            const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
+            const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
+            const liveTargets = await listCdpTargets(effectivePort).catch(() => []);
+            const matchedCdp = liveTargets.find((t) => t.targetId === windowId);
+            if (matchedCdp) {
+              closeTargetId = matchedCdp.targetId;
+            }
+          }
+          if (closeTargetId) {
+            invalidateAtspiAppsCache();
+            const cdp = await requireCdp();
+            const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
+            const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
+            invalidateVmCdpTargetsCache(effectivePort);
+            const res = await cdp('Target.closeTarget', { targetId: closeTargetId }, undefined, effectivePort);
+            if (!res.ok) return makeFail('WINDOW_NOT_FOUND', res.error ?? 'Close failed');
+            invalidateCdpSnapshots(closeTargetId, effectivePort);
+            invalidateVmCdpTargetsCache(effectivePort);
+            return makeOk({ closed: true, targetId: closeTargetId });
+          }
+          if ((windowId || app) && !matchedWaylandWin) {
+            return makeFail(
+              'WINDOW_NOT_FOUND',
+              `Window not found (${windowId ?? app})`,
+            );
+          }
         }
 
         if (
@@ -2554,7 +2755,10 @@ export function createMcpRuntime(options: {
             action === 'bounds')
         ) {
           await shadow.ensureConnected();
-          if (action === 'close') invalidateAtspiAppsCache();
+          if (action === 'close') {
+            invalidateAtspiAppsCache();
+            invalidateVmCdpTargetsCache();
+          }
           const reqLayout =
             input.layout === 'maximize' ||
             input.layout === 'left' ||
@@ -2634,6 +2838,10 @@ export function createMcpRuntime(options: {
         const reqIncludeOffscreen =
           typeof input.includeOffscreen === 'boolean' ? input.includeOffscreen : undefined;
         const reqFormat = input.format === 'compact' ? 'compact' : 'json';
+        const reqIncludeTextSample =
+          typeof input.includeTextSample === 'boolean'
+            ? input.includeTextSample
+            : reqFormat !== 'compact';
 
         for (const [key, rec] of snapshots.entries()) {
           if (rec.epoch !== currentEpoch) snapshots.delete(key);
@@ -2659,6 +2867,90 @@ export function createMcpRuntime(options: {
             Boolean(reqApp || matchedWin) &&
             !cdpRoute.useCdp);
 
+        const safeGetDesktopFrameDigest = (): { commitSeq: number; hash: string } | null => {
+          if (!shadow || typeof shadow.getDesktopFrameDigest !== 'function') return null;
+          try {
+            return shadow.getDesktopFrameDigest() ?? null;
+          } catch {
+            return null;
+          }
+        };
+
+        const computeAtspiStaticFrameDigest = (): string | null => {
+          const winTag = matchedWin
+            ? `${matchedWin.key}:${matchedWin.x},${matchedWin.y},${matchedWin.width}x${matchedWin.height}:${matchedWin.title ?? ''}`
+            : `${reqApp ?? 'default'}`;
+          const deskDigest = safeGetDesktopFrameDigest();
+          if (deskDigest && deskDigest.hash && deskDigest.commitSeq > 0) {
+            return `e=${currentEpoch}|atspi|seq=${deskDigest.commitSeq}|h=${deskDigest.hash}|win=${winTag}`;
+          }
+          const seq = shadow && typeof shadow.getCommitSeq === 'function' ? shadow.getCommitSeq() : 0;
+          if (seq > 0 && matchedWin) {
+            return `e=${currentEpoch}|atspi|seq=${seq}|win=${winTag}`;
+          }
+          return null;
+        };
+
+        const STATIC_FRAME_CACHE_TTL_MS = 10_000;
+
+        const computeCdpStaticFrameDigest = (targetId?: string): string | null => {
+          const portTag = reqCdpPort ?? cdpRoute.cdpPort;
+          if (portTag === undefined && hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
+            const latestShot = hostBrowser.getLatestScreencastJpeg?.(targetId);
+            // Host native Chromium runs outside Wayland; ONLY trust an actively-streaming
+            // screencast frame for the matching tab, and NEVER fall through to Wayland shadow digest!
+            if (
+              latestShot &&
+              latestShot.live === true &&
+              latestShot.buffer.length > 0 &&
+              typeof latestShot.seq === 'number' &&
+              latestShot.seq > 0 &&
+              (!targetId || !latestShot.targetId || latestShot.targetId === targetId)
+            ) {
+              const frameSha1 = createHash('sha1').update(latestShot.buffer).digest('hex');
+              const frameTarget = latestShot.targetId ?? targetId ?? 'default';
+              return `e=${currentEpoch}|hb|t=${frameTarget}|seq=${latestShot.seq}|h=${frameSha1}`;
+            }
+            return null;
+          }
+          const deskDigest = safeGetDesktopFrameDigest();
+          if (deskDigest && deskDigest.hash && deskDigest.commitSeq > 0) {
+            return `e=${currentEpoch}|wl|p=${portTag ?? 'pipe'}|t=${targetId ?? 'default'}|seq=${deskDigest.commitSeq}|h=${deskDigest.hash}`;
+          }
+          return null;
+        };
+
+        const tryReadCachedStaticObserve = (
+          cacheScopeKey: string,
+          digest: string | null,
+        ): Record<string, unknown> | null => {
+          if (!digest) return null;
+          const peeked = peekStaticFrame(cacheScopeKey, digest, STATIC_FRAME_CACHE_TTL_MS);
+          if (!peeked) return null;
+          try {
+            const parsed = JSON.parse(peeked.payload) as Record<string, unknown>;
+            const cachedSnapId = typeof parsed?.snapshotId === 'string' ? parsed.snapshotId : '';
+            const snapRec = cachedSnapId ? snapshots.get(cachedSnapId) : undefined;
+            if (!snapRec || snapRec.epoch !== currentEpoch) {
+              invalidateStaticFrames(cacheScopeKey);
+              return null;
+            }
+            const hit = getOrRecordStaticFrame(
+              cacheScopeKey,
+              digest,
+              () => peeked.payload,
+              { captureId: snapRec.captureId, maxAgeMs: STATIC_FRAME_CACHE_TTL_MS },
+            );
+            if (!hit.hit) return null;
+            return { ...parsed, staticFrameCacheHit: true };
+          } catch {
+            invalidateStaticFrames(cacheScopeKey);
+            return null;
+          }
+        };
+
+        const observeVariantTag = `f=${reqFormat}|q=${reqQuery ?? ''}|m=${Math.round(maxNodes)}|off=${reqIncludeOffscreen ? 1 : 0}`;
+
         const runAtspiObserve = async () => {
           hostBrowser?.markWaylandActive();
           if (!vm?.atspiObserve) {
@@ -2680,6 +2972,17 @@ export function createMcpRuntime(options: {
                 shadow.findWindow({ windowId: matchedWin.key }) ?? focusedWin ?? matchedWin;
             }
           }
+
+          const preAtspiScopeKey = matchedWin?.key
+            ? `atspi:${matchedWin.key}`
+            : `atspi:${reqApp ?? 'default'}:${matchedWin?.title || 'main'}`;
+          const preAtspiCacheKey = `${preAtspiScopeKey}|${observeVariantTag}`;
+          const atspiStaticDigest = computeAtspiStaticFrameDigest();
+          const cachedAtspi = tryReadCachedStaticObserve(preAtspiCacheKey, atspiStaticDigest);
+          if (cachedAtspi) {
+            return makeOk(cachedAtspi);
+          }
+
           const res = await vm.atspiObserve({
             app: reqApp ?? matchedWin?.appId,
             windowTitle: matchedWin?.title || undefined,
@@ -2768,7 +3071,10 @@ export function createMcpRuntime(options: {
             ? `atspi:${matchedWin.key}`
             : `atspi:${res.appName ?? reqApp ?? 'default'}:${res.windowTitle || 'main'}`;
           invalidateScopeSnapshots(atspiScopeKey);
-          recordSnapshot(snapId, {
+          if (preAtspiScopeKey !== atspiScopeKey) {
+            invalidateStaticFrames(preAtspiScopeKey);
+          }
+          const atspiCaptureId = recordSnapshot(snapId, {
             epoch: currentEpoch,
             channel: 'atspi',
             scopeKey: atspiScopeKey,
@@ -2785,6 +3091,16 @@ export function createMcpRuntime(options: {
               : {}),
             ...(res.modalBlocking ? { modalBlocking: true, ...(res.modalTitle ? { modalTitle: res.modalTitle } : {}) } : {}),
             ...(reqQuery ? { query: reqQuery } : {}),
+          };
+          const postAtspiStaticDigest = computeAtspiStaticFrameDigest();
+          const recordAtspiStaticResult = (payload: Record<string, unknown>): void => {
+            if (!atspiStaticDigest || postAtspiStaticDigest !== atspiStaticDigest) return;
+            const serialized = JSON.stringify(payload);
+            const cacheOpts = { captureId: atspiCaptureId, maxAgeMs: STATIC_FRAME_CACHE_TTL_MS };
+            getOrRecordStaticFrame(`${atspiScopeKey}|${observeVariantTag}`, postAtspiStaticDigest, () => serialized, cacheOpts);
+            if (preAtspiScopeKey !== atspiScopeKey) {
+              getOrRecordStaticFrame(preAtspiCacheKey, postAtspiStaticDigest, () => serialized, cacheOpts);
+            }
           };
           if (reqFormat === 'compact') {
             const snapshotText = formatCompactObserveSnapshot(
@@ -2808,12 +3124,13 @@ export function createMcpRuntime(options: {
                 actions: filterAtspiActions(n.actions),
               })),
             );
-            return makeOk({
+            const compactResult = {
               channel: 'atspi',
               coordinateSpace: 'desktop',
               bboxAnchor: 'center',
               windowOrigin: { x: winOriginX, y: winOriginY },
               snapshotId: snapId,
+              capture_id: atspiCaptureId,
               appName: res.appName,
               windowTitle: atspiWindowTitle,
               windowId: matchedWin?.key ?? null,
@@ -2827,24 +3144,29 @@ export function createMcpRuntime(options: {
               ...atspiMetaFields,
               format: 'compact',
               snapshotText,
-            });
+            };
+            recordAtspiStaticResult(compactResult);
+            return makeOk(compactResult);
           }
 
           const filteredAtspiNodes = filteredAtspiRaw.map(compactObservedNode);
 
-          return makeOk({
+          const jsonAtspiResult = {
             channel: 'atspi',
             coordinateSpace: 'desktop',
             bboxAnchor: 'center',
             windowOrigin: { x: winOriginX, y: winOriginY },
             snapshotId: snapId,
+            capture_id: atspiCaptureId,
             appName: res.appName,
             windowTitle: atspiWindowTitle,
             windowId: matchedWin?.key ?? null,
             totalNodes: nodes.length,
             ...atspiMetaFields,
             nodes: filteredAtspiNodes,
-          });
+          };
+          recordAtspiStaticResult(jsonAtspiResult);
+          return makeOk(jsonAtspiResult);
         };
 
         if (useAtspi) {
@@ -2882,19 +3204,46 @@ export function createMcpRuntime(options: {
           };
         };
 
+        const preResolvedTargetId =
+          reqTargetId ??
+          (effectiveCdpPort === undefined && hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()
+            ? hostBrowser.getActiveTabId?.() ?? undefined
+            : undefined);
+        const preCdpScopeKey = `cdp:${effectiveCdpPort ?? 'pipe'}:${preResolvedTargetId ?? 'default'}`;
+        const preCdpCacheKey = `${preCdpScopeKey}|${observeVariantTag}`;
+        const preCdpStaticDigest = computeCdpStaticFrameDigest(preResolvedTargetId);
+        const cachedCdp = tryReadCachedStaticObserve(preCdpCacheKey, preCdpStaticDigest);
+        if (cachedCdp) {
+          return makeOk(cachedCdp);
+        }
+
         const snapId = nextSnapshotId();
         const maxCdpAttempts = effectiveCdpPort !== undefined ? 4 : 1;
         let lastCdpErr: unknown;
+        let preEvalCdpDigest: string | null = preCdpStaticDigest;
         for (let attempt = 0; attempt < maxCdpAttempts; attempt += 1) {
           try {
             effectiveTargetId = await resolveCdpTargetId(reqTargetId, cdpRoute, {
               app: reqApp,
               win: matchedWin,
             });
+            if (effectiveTargetId && effectiveTargetId !== preResolvedTargetId) {
+              const resolvedDigest = computeCdpStaticFrameDigest(effectiveTargetId);
+              const resolvedHit = tryReadCachedStaticObserve(
+                `cdp:${effectiveCdpPort ?? 'pipe'}:${effectiveTargetId}|${observeVariantTag}`,
+                resolvedDigest,
+              );
+              if (resolvedHit) {
+                return makeOk(resolvedHit);
+              }
+              preEvalCdpDigest = resolvedDigest;
+            } else {
+              preEvalCdpDigest = computeCdpStaticFrameDigest(effectiveTargetId ?? preResolvedTargetId);
+            }
             evaluated = await evalPageHelper(
               OBSERVE_HELPER_KEY,
               OBSERVE_EXPRESSION,
-              [snapId, Math.round(maxNodes), reqQuery ?? '', reqFormat !== 'compact'],
+              [snapId, Math.round(maxNodes), reqQuery ?? '', reqIncludeTextSample],
               effectiveTargetId,
               effectiveCdpPort,
             );
@@ -2965,7 +3314,7 @@ export function createMcpRuntime(options: {
           recordWindowSensitiveRects(matchedWin.key, currentEpoch, cdpSensitiveDesktopRects);
         }
 
-        recordSnapshot(snapId, {
+        const cdpCaptureId = recordSnapshot(snapId, {
           epoch: currentEpoch,
           channel: 'cdp',
           scopeKey: cdpScopeKey,
@@ -2977,6 +3326,17 @@ export function createMcpRuntime(options: {
 
         const effectiveTitle =
           evaluated.value.title || matchedWin?.title || evaluated.value.url || '';
+
+        const cdpStaticDigest = computeCdpStaticFrameDigest(resolvedTargetId);
+        const recordCdpStaticResult = (payload: Record<string, unknown>): void => {
+          if (!cdpStaticDigest || !preEvalCdpDigest || cdpStaticDigest !== preEvalCdpDigest) return;
+          const serialized = JSON.stringify(payload);
+          const cacheOpts = { captureId: cdpCaptureId, maxAgeMs: STATIC_FRAME_CACHE_TTL_MS };
+          getOrRecordStaticFrame(`${cdpScopeKey}|${observeVariantTag}`, cdpStaticDigest, () => serialized, cacheOpts);
+          if (preCdpScopeKey !== cdpScopeKey) {
+            getOrRecordStaticFrame(preCdpCacheKey, cdpStaticDigest, () => serialized, cacheOpts);
+          }
+        };
 
         const filteredCdpRaw = filterObservedNodes(nodes, reqQuery, reqIncludeOffscreen);
         if (reqFormat === 'compact') {
@@ -2992,13 +3352,14 @@ export function createMcpRuntime(options: {
             },
             filteredCdpRaw,
           );
-          return makeOk({
+          const compactCdpResult = {
             channel: 'cdp',
             coordinateSpace: 'viewport',
             bboxAnchor: 'center',
             targetId: resolvedTargetId ?? null,
             ...(effectiveCdpPort !== undefined ? { cdpPort: effectiveCdpPort } : {}),
             snapshotId: snapId,
+            capture_id: cdpCaptureId,
             url: evaluated.value.url,
             title: effectiveTitle,
             viewport: evaluated.value.viewport,
@@ -3007,21 +3368,25 @@ export function createMcpRuntime(options: {
             ...(reqQuery ? { query: reqQuery } : {}),
             format: 'compact',
             snapshotText,
-          });
+          };
+          recordCdpStaticResult(compactCdpResult);
+          return makeOk(compactCdpResult);
         }
 
-        const safeTextSample = evaluated.value.textSample
-          ? redactSecretText(evaluated.value.textSample)
-          : undefined;
+        const safeTextSample =
+          reqIncludeTextSample && evaluated.value.textSample
+            ? redactSecretText(evaluated.value.textSample)
+            : undefined;
         const filteredCdpNodes = filteredCdpRaw.map(compactObservedNode);
 
-        return makeOk({
+        const jsonCdpResult = {
           channel: 'cdp',
           coordinateSpace: 'viewport',
           bboxAnchor: 'center',
           targetId: resolvedTargetId ?? null,
           ...(effectiveCdpPort !== undefined ? { cdpPort: effectiveCdpPort } : {}),
           snapshotId: snapId,
+          capture_id: cdpCaptureId,
           url: evaluated.value.url,
           title: effectiveTitle,
           ...(safeTextSample ? { textSample: safeTextSample } : {}),
@@ -3029,7 +3394,9 @@ export function createMcpRuntime(options: {
           totalNodes: nodes.length,
           ...(reqQuery ? { query: reqQuery } : {}),
           nodes: filteredCdpNodes,
-        });
+        };
+        recordCdpStaticResult(jsonCdpResult);
+        return makeOk(jsonCdpResult);
       }
 
       if (tool === 'ui_act') {
@@ -3044,6 +3411,33 @@ export function createMcpRuntime(options: {
         let cdpPort: number | undefined = reqCdpPort;
 
         let effectiveRef = ref;
+        const rawElementToken =
+          typeof input.element_token === 'string'
+            ? input.element_token
+            : typeof input.elementToken === 'string'
+              ? input.elementToken
+              : undefined;
+        const reqCaptureId =
+          typeof input.capture_id === 'string'
+            ? input.capture_id
+            : typeof input.captureId === 'string'
+              ? input.captureId
+              : undefined;
+        if (rawElementToken !== undefined) {
+          const tokenCheck = validateElementToken(rawElementToken, {
+            consume: true,
+            ...(reqCaptureId ? { requireCaptureId: reqCaptureId } : {}),
+          });
+          if (!tokenCheck.ok) {
+            return makeFail('STALE_REF', tokenCheck.reason, 'reobserve_first', 'not_delivered', {
+              details: {
+                reasonCode: tokenCheck.code,
+                invalidated_snapshot_ids: tokenCheck.invalidated_snapshot_ids,
+              },
+            });
+          }
+          effectiveRef = `${tokenCheck.snapshotId}:${tokenCheck.ref}`;
+        }
         const reqQuery = typeof input.query === 'string' ? input.query.trim() : '';
         if (
           effectiveRef === undefined &&
@@ -3060,6 +3454,7 @@ export function createMcpRuntime(options: {
               ...(reqChannel === 'cdp' || reqChannel === 'atspi' ? { channel: reqChannel } : {}),
               query: reqQuery,
               maxNodes: 20,
+              includeTextSample: false,
             },
             hooks,
           );
@@ -3160,14 +3555,24 @@ export function createMcpRuntime(options: {
           snapRecord = parsed ? snapshots.get(parsed.snapId) : undefined;
           const currentEpoch = arbiter.getSnapshot().epoch;
           if (!parsed || !snapRecord || snapRecord.epoch !== currentEpoch) {
-            return makeFail('STALE_REF', `Snapshot ref is missing or expired: ${effectiveRef}`, 'reobserve_first');
+            const invalidated = getInvalidatedSnapshotIds();
+            return makeFail(
+              'STALE_REF',
+              `Snapshot ref is missing or expired: ${effectiveRef}`,
+              'reobserve_first',
+              'not_delivered',
+              invalidated.length > 0 ? { details: { invalidated_snapshot_ids: invalidated } } : undefined,
+            );
           }
           const latestForScope = latestSnapByScope.get(snapRecord.scopeKey);
           if (latestForScope && latestForScope !== parsed.snapId) {
+            const invalidated = getInvalidatedSnapshotIds();
             return makeFail(
               'STALE_REF',
               `Snapshot ref ${effectiveRef} was superseded by ${latestForScope}; call ui_observe again.`,
               'reobserve_first',
+              'not_delivered',
+              invalidated.length > 0 ? { details: { invalidated_snapshot_ids: invalidated } } : undefined,
             );
           }
           resolvedNode = snapRecord.nodes.get(parsed.nodeId);
@@ -3571,11 +3976,13 @@ export function createMcpRuntime(options: {
                 }
               : undefined,
         });
-        const before =
+        const before: {
+          value: { url: string; title: string; width?: number; height?: number };
+        } | null =
           input.returnDelta !== false
-            ? action === 'fill' && typeof scrolledRefMeta?.url === 'string'
+            ? typeof scrolledRefMeta?.url === 'string'
               ? { value: { url: scrolledRefMeta.url, title: scrolledRefMeta.title ?? '' } }
-              : await evalPage<{ url: string; title: string }>(
+              : await evalPage<{ url: string; title: string; width?: number; height?: number }>(
                   `(${PAGE_SUMMARY_EXPRESSION})()`,
                   targetId,
                   cdpPort,
@@ -3587,11 +3994,19 @@ export function createMcpRuntime(options: {
             return makeFail('ACTION_BLOCKED', `${action} requires either a valid @e ref or numeric x/y coordinates`);
           }
           if (effectiveRef === undefined) {
-            const vp = await evalPage<{ width: number; height: number }>(
-              `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
-              targetId,
-              cdpPort,
-            ).catch(() => null);
+            const beforeWidth = before?.value?.width;
+            const beforeHeight = before?.value?.height;
+            const vp =
+              typeof beforeWidth === 'number' &&
+              beforeWidth > 0 &&
+              typeof beforeHeight === 'number' &&
+              beforeHeight > 0
+                ? { value: { width: beforeWidth, height: beforeHeight } }
+                : await evalPage<{ width: number; height: number }>(
+                    `(() => ({ width: window.innerWidth || 0, height: window.innerHeight || 0 }))()`,
+                    targetId,
+                    cdpPort,
+                  ).catch(() => null);
             if (
               vp?.value &&
               vp.value.width > 0 &&
@@ -3668,13 +4083,14 @@ export function createMcpRuntime(options: {
               'Password and payment card fields are physically protected from AI input. Call human_takeover so the user can enter credentials directly.',
             );
           }
-          const cdp = await requireCdp();
+          const fillCmds: CdpBatchCommand[] = [];
           if (text) {
-            await cdp('Input.insertText', { text }, targetId, cdpPort);
+            fillCmds.push({ method: 'Input.insertText', params: { text } });
           }
           if (input.submit || input.pressEnter || input.press_enter) {
-            await dispatchCdpKey('Enter', targetId, cdpPort);
+            fillCmds.push(...buildCdpKeyCommands('Enter'));
           }
+          await cdpBatchOrSequential(fillCmds, targetId, cdpPort);
         } else if (action === 'type') {
           const activeSecret = await evalPageHelper<{ protected?: boolean }>(
             DETECT_DOM_SECRET_FIELD_HELPER_KEY,
@@ -3690,11 +4106,13 @@ export function createMcpRuntime(options: {
             );
           }
           const text = typeof input.text === 'string' ? input.text : '';
-          const cdp = await requireCdp();
-          await cdp('Input.insertText', { text }, targetId, cdpPort);
+          const typeCmds: CdpBatchCommand[] = [
+            { method: 'Input.insertText', params: { text } },
+          ];
           if (input.submit || input.pressEnter || input.press_enter) {
-            await dispatchCdpKey('Enter', targetId, cdpPort);
+            typeCmds.push(...buildCdpKeyCommands('Enter'));
           }
+          await cdpBatchOrSequential(typeCmds, targetId, cdpPort);
         } else if (action === 'press') {
           const key = typeof input.key === 'string' ? input.key : 'Enter';
           await dispatchCdpKey(key, targetId, cdpPort);
@@ -4340,13 +4758,22 @@ export function createMcpRuntime(options: {
           win: activeWin,
         });
         await requireCdp();
-        const typeSecret = await evalPageHelper<{ protected?: boolean }>(
-          DETECT_DOM_SECRET_FIELD_HELPER_KEY,
-          DETECT_DOM_SECRET_FIELD_EXPRESSION,
-          [null],
-          targetId,
-          typeCdpPort,
-        ).catch(() => null);
+        const typeSecret =
+          input.clear === true
+            ? await evalPageHelper<{ protected?: boolean }>(
+                CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_HELPER_KEY,
+                CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION,
+                [],
+                targetId,
+                typeCdpPort,
+              ).catch(() => null)
+            : await evalPageHelper<{ protected?: boolean }>(
+                DETECT_DOM_SECRET_FIELD_HELPER_KEY,
+                DETECT_DOM_SECRET_FIELD_EXPRESSION,
+                [null],
+                targetId,
+                typeCdpPort,
+              ).catch(() => null);
         if (typeSecret?.value?.protected) {
           return makeFail(
             'ACTION_BLOCKED',
@@ -4355,11 +4782,6 @@ export function createMcpRuntime(options: {
         }
         const batchCmds: CdpBatchCommand[] = [];
         if (input.clear === true) {
-          await evalPage(
-            `(() => { const el = document.activeElement; if (el && 'value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()`,
-            targetId,
-            typeCdpPort,
-          ).catch(() => null);
           batchCmds.push(...buildCdpKeyCommands('Control+A'), ...buildCdpKeyCommands('Backspace'));
         }
         const cdpLines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
@@ -4596,14 +5018,16 @@ export function createMcpRuntime(options: {
         if (!shot.ok || !shot.result?.data) {
           return makeFail('SEMANTIC_UNAVAILABLE', shot.error ?? 'Failed to capture screenshot');
         }
-        let finalImgBuf: Buffer = Buffer.from(shot.result.data, 'base64');
+        const rawShotBase64 = shot.result.data;
         const cdpSensitiveRects = Array.isArray(vpEval?.value?.sensitiveRects)
           ? vpEval!.value.sensitiveRects
           : [];
         const vp = vpEval?.value && vpEval.value.width > 0 ? vpEval.value : undefined;
+        let finalImgBuf: Buffer | null = null;
+        let finalBase64: string = rawShotBase64;
         let redactedCount = 0;
         if (useLocalRegionCrop && cdpRegion) {
-          const processed = await redactAndCropPngAsync(finalImgBuf, {
+          const processed = await redactAndCropPngAsync(Buffer.from(rawShotBase64, 'base64'), {
             regions: cdpSensitiveRects,
             cropRegion: cdpRegion,
             viewport: vp ? { width: vp.width, height: vp.height } : undefined,
@@ -4611,14 +5035,16 @@ export function createMcpRuntime(options: {
             quality: cdpQuality,
           });
           finalImgBuf = processed.data;
+          finalBase64 = finalImgBuf.toString('base64');
           cdpFinalFormat = processed.format;
           redactedCount = processed.redactedCount;
         } else if (cdpSensitiveRects.length > 0) {
           // cdpFinalFormat is guaranteed to be 'png' here (probed upfront for JPEG requests,
           // or captured directly as PNG for explicit PNG requests).
           try {
-            const redacted = await redactPngRegionsAsync(finalImgBuf, cdpSensitiveRects);
+            const redacted = await redactPngRegionsAsync(Buffer.from(rawShotBase64, 'base64'), cdpSensitiveRects);
             finalImgBuf = redacted.png;
+            finalBase64 = finalImgBuf.toString('base64');
             redactedCount = redacted.redactedCount;
           } catch (err) {
             return makeFail(
@@ -4627,7 +5053,11 @@ export function createMcpRuntime(options: {
             );
           }
         }
-        const savedPath = rawCdpSaveAs ? await saveOutPng(finalImgBuf, rawCdpSaveAs) : undefined;
+        let savedPath: string | undefined;
+        if (rawCdpSaveAs) {
+          finalImgBuf ??= Buffer.from(rawShotBase64, 'base64');
+          savedPath = await saveOutPng(finalImgBuf, rawCdpSaveAs);
+        }
         return makeOk({
           mimeType: cdpFinalFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
           scope: 'cdp',
@@ -4646,8 +5076,8 @@ export function createMcpRuntime(options: {
           ...(matchedShotWin
             ? { bounds: { x: matchedShotWin.x, y: matchedShotWin.y, width: matchedShotWin.width, height: matchedShotWin.height } }
             : {}),
-          dataBase64: finalImgBuf.toString('base64'),
-          bytes: finalImgBuf.length,
+          dataBase64: finalBase64,
+          bytes: finalImgBuf ? finalImgBuf.length : Buffer.byteLength(rawShotBase64, 'base64'),
           ...(redactedCount > 0 ? { redactedRegions: redactedCount } : {}),
           ...(savedPath ? { savedPath } : {}),
         });
@@ -4869,6 +5299,14 @@ export function createMcpRuntime(options: {
         effectiveTargetId,
         effectiveCdpPort,
       );
+      // Browser JS evaluation may mutate the live DOM without triggering a navigation event
+      const evalPortTag = effectiveCdpPort === undefined ? 'pipe' : String(effectiveCdpPort);
+      if (effectiveTargetId) {
+        invalidateStaticFrames(`cdp:${evalPortTag}:${effectiveTargetId}`);
+        invalidateStaticFrames(`cdp:${evalPortTag}:default`);
+      } else {
+        invalidateStaticFrames(`cdp:${evalPortTag}:`);
+      }
       if (!res.ok) {
         return makeFail('ACTION_BLOCKED', redactSecretText(res.error ?? 'CDP Runtime.evaluate failed'));
       }
@@ -4937,8 +5375,11 @@ export function createMcpRuntime(options: {
   function close(): void {
     const unsub = unsubscribeHostBrowserNavigation;
     unsubscribeHostBrowserNavigation = undefined;
+    const unsubScreencast = unsubscribeHostBrowserScreencast;
+    unsubscribeHostBrowserScreencast = undefined;
     try {
       unsub?.();
+      unsubScreencast?.();
     } catch {
       // Ignore cleanup errors
     }

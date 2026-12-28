@@ -1,19 +1,30 @@
-const DEFAULT_MAX_INLINE_TOOL_SCREENSHOTS = 2;
-const DEFAULT_MAX_INLINE_TOOL_SCREENSHOT_BASE64_BYTES = 4 * 1024 * 1024; // 4 MiB base64 (~3 MiB raw)
+const DEFAULT_MAX_INLINE_TOOL_SCREENSHOTS = 5;
+const DEFAULT_MAX_INLINE_TOOL_SCREENSHOT_BASE64_BYTES = 6 * 1024 * 1024; // 6 MiB base64 (~4.5 MiB raw)
+const DEFAULT_RETENTION_MODE = 'epoch' as const;
+
+export type ScreenshotRetentionMode = 'epoch' | 'sliding';
 
 export interface ScreenshotRetentionPolicy {
-  /** Maximum newest tool-result image groups to retain inline per request (default 2, minimum 1). */
+  /** Maximum tool-result image groups to retain inline per epoch or window (default 5, minimum 1). */
   maxInlineToolScreenshots?: number;
   /**
-   * Maximum total base64 bytes across retained inline tool-result image groups (default 4 MiB).
+   * Maximum total base64 bytes across retained inline tool-result image groups (default 6 MiB).
    * The newest tool-result image group is always retained even if it alone exceeds this budget.
    */
   maxInlineToolScreenshotBase64Bytes?: number;
+  /**
+   * Retention strategy (default `'epoch'`).
+   * - `'epoch'`: forward greedy epoch packing for prompt-prefix cache stability; compacts all
+   *   prior epochs at once when the next screenshot exceeds the count or byte ceiling.
+   * - `'sliding'`: legacy backward sliding window keeping the newest suffix within limits.
+   */
+  retentionMode?: ScreenshotRetentionMode;
 }
 
 interface ResolvedScreenshotRetentionPolicy {
   maxInlineToolScreenshots: number;
   maxInlineToolScreenshotBase64Bytes: number;
+  retentionMode: ScreenshotRetentionMode;
 }
 
 export interface ToolScreenshotGroup {
@@ -36,27 +47,21 @@ export function resolveScreenshotRetentionPolicy(
       ? Math.max(1, Math.floor(rawMaxBytes))
       : DEFAULT_MAX_INLINE_TOOL_SCREENSHOT_BASE64_BYTES;
 
+  const retentionMode: ScreenshotRetentionMode =
+    policy?.retentionMode === 'sliding' ? 'sliding' : DEFAULT_RETENTION_MODE;
+
   return {
     maxInlineToolScreenshots,
     maxInlineToolScreenshotBase64Bytes,
+    retentionMode,
   };
 }
 
-/**
- * Selects the newest contiguous suffix of tool-result screenshot groups that fit within the
- * configured count and total inline base64 byte budget.
- *
- * The newest group (`groups[groups.length - 1]`) is always retained regardless of its size so
- * current-step coordinate targeting and visual reasoning are never degraded.
- */
-export function selectRetainedToolScreenshotGroups(
+function selectRetainedSlidingGroups(
   groups: readonly ToolScreenshotGroup[],
-  policy?: ScreenshotRetentionPolicy,
+  resolved: ResolvedScreenshotRetentionPolicy,
 ): Set<number> {
   const retained = new Set<number>();
-  if (groups.length === 0) return retained;
-
-  const resolved = resolveScreenshotRetentionPolicy(policy);
   let retainedCount = 0;
   let usedBytes = 0;
 
@@ -85,6 +90,52 @@ export function selectRetainedToolScreenshotGroups(
   }
 
   return retained;
+}
+
+/**
+ * Selects which tool-result screenshot groups to retain inline.
+ *
+ * In the default `'epoch'` mode, groups are packed forward greedily from index `0` to
+ * `groups.length - 1` into strictly causal epochs bounded by `maxInlineToolScreenshots` and
+ * `maxInlineToolScreenshotBase64Bytes`, and only the active final epoch is retained. This keeps
+ * the prompt prefix byte-identical across steps within an epoch so provider prompt caches hit.
+ *
+ * The newest group (`groups[groups.length - 1]`) is always retained regardless of its size so
+ * current-step coordinate targeting and visual reasoning are never degraded.
+ */
+export function selectRetainedToolScreenshotGroups(
+  groups: readonly ToolScreenshotGroup[],
+  policy?: ScreenshotRetentionPolicy,
+): Set<number> {
+  if (groups.length === 0) return new Set<number>();
+
+  const resolved = resolveScreenshotRetentionPolicy(policy);
+  if (resolved.retentionMode === 'sliding') {
+    return selectRetainedSlidingGroups(groups, resolved);
+  }
+
+  let epochIds: number[] = [];
+  let epochBytes = 0;
+
+  for (let i = 0; i < groups.length; i += 1) {
+    const group = groups[i];
+    const groupBytes = Math.max(0, group.base64Bytes);
+
+    if (
+      epochIds.length === 0 ||
+      epochIds.length >= resolved.maxInlineToolScreenshots ||
+      epochBytes + groupBytes > resolved.maxInlineToolScreenshotBase64Bytes
+    ) {
+      epochIds = [group.id];
+      epochBytes = groupBytes;
+      continue;
+    }
+
+    epochIds.push(group.id);
+    epochBytes += groupBytes;
+  }
+
+  return new Set(epochIds);
 }
 
 export function formatOmittedToolScreenshotsPlaceholder(omittedCount: number): string {

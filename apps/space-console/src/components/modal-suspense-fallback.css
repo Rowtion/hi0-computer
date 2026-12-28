@@ -26,12 +26,14 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 14px;
-  border-radius: var(--radius-md);
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border);
-  box-shadow: var(--hi0-shadow-raised);
-  color: var(--hi0-ink-secondary);
+  padding: 8px 15px;
+  border-radius: var(--radius-pill);
+  background: var(--hi0-os-surface-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
+  border: 1px solid var(--hi0-os-surface-border);
+  box-shadow: var(--hi0-os-surface-shadow);
+  color: var(--hi0-os-ink-secondary);
   font-size: 13px;
   line-height: 1.3;
 }

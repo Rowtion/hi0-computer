@@ -1,0 +1,137 @@
+import { memo } from 'react';
+import { X } from 'lucide-react';
+import { useI18n } from '../i18n';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ChromeButton } from '../ui';
+import { Hi0ImPanel, type Hi0ImLinkedArtifactInfo } from './Hi0ImPanel';
+import type {
+  ManagedInputMode,
+  ManagedSessionDetail,
+  ManagedSessionSummary,
+  ManagedStreamingTurnState,
+} from './types';
+import type { ManagedPromptImageAttachment } from './useManagedAgent';
+import './right-companion-drawer.css';
+
+export interface RightCompanionDrawerProps {
+  visible: boolean;
+  open: boolean;
+  hideHandle?: boolean;
+  shellEdge?: 'left' | 'right';
+  focusInputSeq?: number;
+  prefillDraft?: { text: string; seq: number } | null;
+  configured: boolean;
+  session: ManagedSessionDetail | ManagedSessionSummary | null;
+  streaming: ManagedStreamingTurnState | null;
+  artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
+  sending?: boolean;
+  lastError?: string | null;
+  onOpenChange: (open: boolean) => void;
+  onOpenLinkedArtifact?: (
+    artifactId: string,
+    meta?: { title?: string; previewUrl?: string | null },
+  ) => void;
+  onSendPrompt: (
+    text: string,
+    mode?: ManagedInputMode,
+    sessionId?: string | null,
+    images?: readonly ManagedPromptImageAttachment[],
+  ) => void | Promise<unknown>;
+  onCancel: (sessionId?: string | null) => void | Promise<unknown>;
+  onAnswerQuestion: (
+    requestId: string,
+    answers: Record<string, string | string[]>,
+    action?: 'answered' | 'declined',
+    sessionId?: string | null,
+  ) => void | Promise<unknown>;
+  onOpenAgentSettings?: () => void;
+}
+
+/**
+ * Single Persistent Borderless Right IM Drawer for Hi0.
+ * Voice (bottom Spirit Orb) = face-to-face conversation;
+ * This Cloud × Abyss + M3 Gemini matte Right IM Sheet = the single persistent text messaging venue sharing
+ * the exact same long-lived session (100% decoupled from ManagedSessionDetailView).
+ */
+export const RightCompanionDrawer = memo(function RightCompanionDrawer({
+  visible,
+  open,
+  hideHandle = false,
+  shellEdge = 'left',
+  focusInputSeq = 0,
+  prefillDraft = null,
+  configured,
+  session,
+  streaming,
+  artifactsBySessionId,
+  sending,
+  lastError,
+  onOpenChange,
+  onOpenLinkedArtifact,
+  onSendPrompt,
+  onCancel,
+  onAnswerQuestion,
+  onOpenAgentSettings,
+}: RightCompanionDrawerProps) {
+  const { t } = useI18n();
+
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
+    onOpenChange(false);
+    return true;
+  });
+
+  if (!visible) return null;
+
+  const dockSide = shellEdge === 'right' ? 'left' : 'right';
+
+  return (
+    <>
+      {!open && !hideHandle ? (
+        <ChromeButton
+          className="hi0-companion-handle"
+          data-companion-handle="true"
+          aria-label={t('companionDrawer.handleAria' as never)}
+          aria-expanded={false}
+          onClick={() => onOpenChange(true)}
+        >
+          <span className="hi0-companion-handle__pill" aria-hidden="true" />
+        </ChromeButton>
+      ) : null}
+
+      <aside
+        className="hi0-companion-sheet"
+        data-companion-drawer="true"
+        data-open={open ? 'true' : 'false'}
+        data-dock-side={dockSide}
+        aria-label={t('companionDrawer.aria' as never)}
+        aria-hidden={!open}
+      >
+        <ChromeButton
+          className="hi0-companion-sheet__close"
+          aria-label={t('companionDrawer.closeAria' as never)}
+          onClick={() => onOpenChange(false)}
+        >
+          <X size={15} strokeWidth={2} aria-hidden="true" />
+        </ChromeButton>
+
+        {open ? (
+          <Hi0ImPanel
+            configured={configured}
+            session={session}
+            streaming={streaming}
+            artifactsBySessionId={artifactsBySessionId}
+            focusInputSeq={focusInputSeq}
+            prefillDraft={prefillDraft}
+            sending={sending}
+            lastError={lastError}
+            onOpenArtifact={onOpenLinkedArtifact}
+            onSendPrompt={onSendPrompt}
+            onCancel={onCancel}
+            onAnswerQuestion={onAnswerQuestion}
+            onOpenAgentSettings={onOpenAgentSettings}
+          />
+        ) : null}
+      </aside>
+    </>
+  );
+});

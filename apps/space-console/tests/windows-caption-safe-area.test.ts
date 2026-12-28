@@ -206,7 +206,7 @@ function buildFixtureHtml(): string {
 <html lang="en" data-theme="dark" data-hi0-shell="windows">
   <head>
     <meta charset="utf-8" />
-    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}\n${managedStageCss}\n${liveVoiceOverlaysCss}</style>
+    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${islandCss}\n${handoffCss}\n${managedStageCss}\n${liveVoiceOverlaysCss}\n*, *::before, *::after { transition: none !important; animation: none !important; }</style>
   </head>
   <body>
     <div class="hi0-shell-drag-strip" aria-hidden="true"></div>
@@ -302,6 +302,7 @@ test(
           hitAtWinClose: string | null;
           hitAtExitZone: string | null;
         }>(`(() => {
+          void document.body.offsetHeight;
           const toRect = (el) => {
             const r = el.getBoundingClientRect();
             return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };

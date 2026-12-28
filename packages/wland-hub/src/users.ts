@@ -1,12 +1,12 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { maskSecretToken } from '@hi0/managed-agent';
 
-export type OsUserRole = 'admin' | 'agent';
+type OsUserRole = 'admin' | 'agent';
 export type OsUserTrustLevel = 'collaborator' | 'readonly';
 
-export interface OsUserPermissions {
+interface OsUserPermissions {
   desktopControl: boolean;
   shellExec: boolean;
   systemAdmin: boolean;
@@ -86,9 +86,9 @@ const FALLBACK_USER_COLORS = [
   '#06b6d4',
 ];
 
-export const DEFAULT_TOUCH_FLUSH_MS = 60_000;
+const DEFAULT_TOUCH_FLUSH_MS = 60_000;
 
-export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPermissions>> = {
+const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPermissions>> = {
   collaborator: {
     desktopControl: true,
     shellExec: true,
@@ -101,14 +101,25 @@ export const TRUST_LEVEL_PERMISSIONS: Record<OsUserTrustLevel, Readonly<OsUserPe
   },
 };
 
-export const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
+const ADMIN_PERMISSIONS: Readonly<OsUserPermissions> = {
   desktopControl: true,
   shellExec: true,
   systemAdmin: true,
 };
 
-export function generateUserToken(): string {
+function generateUserToken(): string {
   return `hi0_u_${randomBytes(12).toString('hex')}`;
+}
+
+interface TokenIndexEntry {
+  userId: string;
+  tokenBuf: Buffer;
+}
+
+const DUMMY_TOKEN_BUF = Buffer.from('hi0_u_000000000000000000000000', 'utf8');
+
+function hashTokenDigest(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
 export function maskUserToken(token: string): string {
@@ -125,7 +136,7 @@ export function maskUserToken(token: string): string {
   );
 }
 
-export function resolveUserColor(id: string): string {
+function resolveUserColor(id: string): string {
   if (id === 'admin') return '#64748b';
   const known = TIER1_AGENT_PROFILES.find((p) => p.id === id);
   if (known) return known.color;
@@ -137,7 +148,7 @@ export function resolveUserColor(id: string): string {
   return FALLBACK_USER_COLORS[Math.abs(hash) % FALLBACK_USER_COLORS.length]!;
 }
 
-export function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsUserTrustLevel {
+function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsUserTrustLevel {
   if (role === 'admin') return 'collaborator';
   return !perms.desktopControl && !perms.shellExec ? 'readonly' : 'collaborator';
 }
@@ -207,8 +218,20 @@ export class OsUserManager {
   private readonly storePath: string | null;
   private readonly touchFlushMs: number;
   private users = new Map<string, OsUser>();
+  private tokenIndex = new Map<string, TokenIndexEntry>();
   private dirtyTouch = false;
   private touchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private indexUserToken(user: OsUser): void {
+    this.tokenIndex.set(hashTokenDigest(user.token), {
+      userId: user.id,
+      tokenBuf: Buffer.from(user.token, 'utf8'),
+    });
+  }
+
+  private unindexUserToken(token: string): void {
+    this.tokenIndex.delete(hashTokenDigest(token));
+  }
 
   constructor(options: { storePath?: string | null; touchFlushMs?: number } = {}) {
     this.storePath = options.storePath ?? null;
@@ -221,6 +244,7 @@ export class OsUserManager {
 
   private load(): void {
     this.users.clear();
+    this.tokenIndex.clear();
     if (this.storePath && existsSync(this.storePath)) {
       try {
         const raw = JSON.parse(readFileSync(this.storePath, 'utf8')) as {
@@ -305,6 +329,9 @@ export class OsUserManager {
 
     if (!this.users.has('admin')) {
       this.users.set('admin', makeDefaultAdmin());
+    }
+    for (const user of this.users.values()) {
+      this.indexUserToken(user);
     }
   }
 
@@ -418,22 +445,32 @@ export class OsUserManager {
     const clean = (rawToken || '').trim();
     if (!clean || !clean.startsWith('hi0_u_')) return null;
     const cleanBuf = Buffer.from(clean, 'utf8');
-    let matchedId: string | null = null;
-    for (const user of this.users.values()) {
-      const userBuf = Buffer.from(user.token, 'utf8');
-      if (userBuf.length === cleanBuf.length && timingSafeEqual(userBuf, cleanBuf)) {
-        matchedId = user.id;
-      }
+    const entry = this.tokenIndex.get(hashTokenDigest(clean));
+    if (!entry) {
+      const dummy =
+        cleanBuf.length === DUMMY_TOKEN_BUF.length ? DUMMY_TOKEN_BUF : Buffer.alloc(cleanBuf.length);
+      timingSafeEqual(cleanBuf, dummy);
+      return null;
     }
-    return matchedId ? this.get(matchedId) : null;
+    if (entry.tokenBuf.length !== cleanBuf.length) {
+      const dummy = Buffer.alloc(cleanBuf.length);
+      timingSafeEqual(cleanBuf, dummy);
+      return null;
+    }
+    if (!timingSafeEqual(entry.tokenBuf, cleanBuf)) {
+      return null;
+    }
+    return this.get(entry.userId);
   }
 
   rotateToken(userId: string): { user: PublicOsUser; token: string } | null {
     const existing = this.users.get(userId);
     if (!existing) return null;
+    this.unindexUserToken(existing.token);
     const nextToken = generateUserToken();
     existing.token = nextToken;
     existing.tokenPreview = maskUserToken(nextToken);
+    this.indexUserToken(existing);
     this.save();
     return { user: toPublicOsUser(existing), token: nextToken };
   }
@@ -512,6 +549,7 @@ export class OsUserManager {
       actionCount: 0,
     };
     this.users.set(user.id, user);
+    this.indexUserToken(user);
     this.save();
     return this.get(user.id)!;
   }
@@ -647,9 +685,11 @@ export class OsUserManager {
     if (userId === 'admin') {
       return { ok: false, error: 'Cannot delete built-in admin user' };
     }
-    if (!this.users.has(userId)) {
+    const existing = this.users.get(userId);
+    if (!existing) {
       return { ok: false, error: `User not found: ${userId}` };
     }
+    this.unindexUserToken(existing.token);
     this.users.delete(userId);
     this.save();
     return { ok: true };
@@ -684,6 +724,17 @@ export class OsUserManager {
     }
     if (tool === 'human_takeover' && isReadonly) {
       return { allowed: false, reason: `只读用户「${user.displayName}」不能触发人类接管` };
+    }
+    if (tool === 'hi0_artifact_publish' && isReadonly) {
+      return { allowed: false, reason: `只读用户「${user.displayName}」不能发布或修改 Artifact` };
+    }
+    if (
+      tool === 'hi0_artifact_data' &&
+      isReadonly &&
+      typeof input?.op === 'string' &&
+      ['set', 'update', 'add', 'delete', 'batch'].includes(input.op)
+    ) {
+      return { allowed: false, reason: `只读用户「${user.displayName}」禁止写入 Artifact 数据库` };
     }
     if (
       (tool === 'app_launch' ||

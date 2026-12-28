@@ -1,10 +1,8 @@
 import {
-  BookOpen,
-  Bug,
+  Activity,
   Check,
   Copy,
   Download,
-  ExternalLink,
   FolderOpen,
   RefreshCw,
 } from 'lucide-react';
@@ -14,13 +12,11 @@ import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { formatRuntimeEnvironmentSummary, presentDoctorCheck } from '../lib/diagnostics-copy';
 import { hubFetch } from '../lib/hub-auth';
-import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import { Badge, Button, useLiveAnnouncer } from '../ui';
 import {
-  buildPrefilledIssueUrl,
   formatDoctorReportText,
-  HI0_DOCS_URL,
   resolvePlatformLogPath,
+  type DoctorCheckItem,
   type DoctorCheckStatus,
   type DoctorReport,
 } from './diagnostics-helpers';
@@ -30,9 +26,18 @@ interface DiagnosticsSettingsSectionProps {
   onOpenMcpSettings?: () => void;
 }
 
-function badgeToneForStatus(status: DoctorCheckStatus): 'success' | 'warning' | 'danger' {
-  if (status === 'pass') return 'success';
-  if (status === 'warn') return 'warning';
+function isOptionalMcpUnconnectedCheck(item: DoctorCheckItem): boolean {
+  return (
+    item.id === 'mcp-clients' &&
+    item.status === 'warn' &&
+    (item.code === 'mcp_none_connected' || item.code === 'mcp_none_detected')
+  );
+}
+
+function badgeToneForCheck(item: DoctorCheckItem): 'success' | 'warning' | 'danger' | 'neutral' {
+  if (isOptionalMcpUnconnectedCheck(item)) return 'neutral';
+  if (item.status === 'pass') return 'success';
+  if (item.status === 'warn') return 'warning';
   return 'danger';
 }
 
@@ -155,7 +160,9 @@ export function DiagnosticsSettingsSection({
     typeof window !== 'undefined' && typeof window.hi0Native?.openLogsFolder === 'function';
   const fallbackLogPath = resolvePlatformLogPath(report?.platform);
 
-  const statusLabel = (status: DoctorCheckStatus) => {
+  const statusLabel = (item: DoctorCheckItem) => {
+    if (isOptionalMcpUnconnectedCheck(item)) return t('settings.mcp.status.notConnected');
+    const status: DoctorCheckStatus = item.status;
     if (status === 'pass') return t('settings.diagnostics.statusPass');
     if (status === 'warn') return t('settings.diagnostics.statusWarn');
     return t('settings.diagnostics.statusFail');
@@ -221,13 +228,18 @@ export function DiagnosticsSettingsSection({
         <div className="hi0-macset__group">
           {report ? (
             <div className="hi0-macset__row hi0-macset__diag-meta">
-              <div className="hi0-macset__row-text">
-                <span className="hi0-macset__row-title">
-                  {t('settings.diagnostics.envSummary')}
+              <div className="hi0-macset__row-left">
+                <span className="hi0-macset__row-icon" aria-hidden="true">
+                  <Activity size={17} strokeWidth={1.9} />
                 </span>
-                <span className="hi0-macset__row-sub">
-                  {formatRuntimeEnvironmentSummary(report, locale)}
-                </span>
+                <div className="hi0-macset__row-text">
+                  <span className="hi0-macset__row-title">
+                    {t('settings.diagnostics.envSummary')}
+                  </span>
+                  <span className="hi0-macset__row-sub">
+                    {formatRuntimeEnvironmentSummary(report, locale)}
+                  </span>
+                </div>
               </div>
               <div className="hi0-macset__row-right">
                 <Badge size="sm" tone={report.ok ? 'success' : 'danger'}>
@@ -266,8 +278,8 @@ export function DiagnosticsSettingsSection({
                   <div className="hi0-macset__diag-item-main">
                     <div className="hi0-macset__diag-item-top">
                       <span className="hi0-macset__row-title">{presented.title}</span>
-                      <Badge size="sm" tone={badgeToneForStatus(item.status)}>
-                        {statusLabel(item.status)}
+                      <Badge size="sm" tone={badgeToneForCheck(item)}>
+                        {statusLabel(item)}
                       </Badge>
                     </div>
                     <p className="hi0-macset__diag-detail">{presented.summary}</p>
@@ -296,15 +308,20 @@ export function DiagnosticsSettingsSection({
         <h3 className="hi0-macset__section-label">{t('settings.diagnostics.sectionLogs')}</h3>
         <div className="hi0-macset__group">
           <div className="hi0-macset__row">
-            <div className="hi0-macset__row-text">
-              <span className="hi0-macset__row-title">
-                {t('settings.diagnostics.logsFolderTitle')}
+            <div className="hi0-macset__row-left">
+              <span className="hi0-macset__row-icon" aria-hidden="true">
+                <FolderOpen size={17} strokeWidth={1.9} />
               </span>
-              <span className="hi0-macset__row-sub hi0-macset__mono">
-                {canOpenNativeLogs
-                  ? t('settings.diagnostics.logsFolderDesc')
-                  : fallbackLogPath}
-              </span>
+              <div className="hi0-macset__row-text">
+                <span className="hi0-macset__row-title">
+                  {t('settings.diagnostics.logsFolderTitle')}
+                </span>
+                <span className="hi0-macset__row-sub hi0-macset__mono">
+                  {canOpenNativeLogs
+                    ? t('settings.diagnostics.logsFolderDesc')
+                    : fallbackLogPath}
+                </span>
+              </div>
             </div>
             <div className="hi0-macset__row-right">
               {canOpenNativeLogs ? (
@@ -336,53 +353,6 @@ export function DiagnosticsSettingsSection({
               )}
             </div>
           </div>
-        </div>
-      </section>
-
-      <section className="hi0-macset__section">
-        <h3 className="hi0-macset__section-label">{t('settings.diagnostics.sectionSupport')}</h3>
-        <div className="hi0-macset__group">
-          <button
-            type="button"
-            className="hi0-macset__row hi0-macset__row--drill"
-            onClick={() => void openUpdateExternalUrl(HI0_DOCS_URL)}
-          >
-            <span className="hi0-macset__row-text">
-              <span className="hi0-macset__row-title-line">
-                <BookOpen size={14} aria-hidden="true" />
-                <span className="hi0-macset__row-title">
-                  {t('settings.support.documentation')}
-                </span>
-              </span>
-              <span className="hi0-macset__row-sub">
-                {t('settings.support.documentationDesc')}
-              </span>
-            </span>
-            <span className="hi0-macset__row-right">
-              <ExternalLink size={14} aria-hidden="true" />
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="hi0-macset__row hi0-macset__row--drill"
-            onClick={() => void openUpdateExternalUrl(buildPrefilledIssueUrl(report))}
-          >
-            <span className="hi0-macset__row-text">
-              <span className="hi0-macset__row-title-line">
-                <Bug size={14} aria-hidden="true" />
-                <span className="hi0-macset__row-title">
-                  {t('settings.support.reportIssue')}
-                </span>
-              </span>
-              <span className="hi0-macset__row-sub">
-                {t('settings.support.reportIssueDesc')}
-              </span>
-            </span>
-            <span className="hi0-macset__row-right">
-              <ExternalLink size={14} aria-hidden="true" />
-            </span>
-          </button>
         </div>
       </section>
     </>

@@ -1935,3 +1935,544 @@ test('DisplayMux backpressure-checks deferred shadow FRAME_ACK up to 320ms ceili
     await new Promise<void>((r) => mockUpstream.close(() => r()));
   }
 });
+
+test('DisplayMux sheds pixel frames per slow viewer above 4 MiB while delivering full frames to fast peers and metadata to slow peers', async () => {
+  let upstreamSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(1),
+              encodeSurface(1, 10),
+              encodeRectBuffer(1, 10, 4, 4, 0, 0, 4, 4, 0x10),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    pixelShedDrainCheckMs: 25,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  let slowBufferedAmount = 0;
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const clientId = u.searchParams.get('clientId') ?? 'fast-viewer';
+    if (clientId === 'slow-viewer') {
+      Object.defineProperty(ws, 'bufferedAmount', {
+        get: () => slowBufferedAmount,
+        configurable: true,
+      });
+    }
+    mux.attachViewer(ws, clientId);
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  let fastWs: WebSocket | null = null;
+  let slowWs: WebSocket | null = null;
+  try {
+    fastWs = await connectAndSync('fast-viewer');
+    slowWs = await connectAndSync('slow-viewer');
+
+    const fastFrames: Buffer[] = [];
+    const slowFrames: Buffer[] = [];
+    let slowCloseCode: number | null = null;
+    fastWs.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      fastFrames.push(...splitStreamV2Frames(b));
+    });
+    slowWs.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      slowFrames.push(...splitStreamV2Frames(b));
+    });
+    slowWs.on('close', (code) => {
+      slowCloseCode = code;
+    });
+
+    // Hold slow viewer above the 4 MiB high-water shedding threshold
+    slowBufferedAmount = 5 * 1024 * 1024;
+
+    const totalPixelFrames = 110;
+    for (let i = 0; i < totalPixelFrames; i++) {
+      const fill = (i % 250) + 1;
+      const pixelFrame =
+        i % 2 === 0
+          ? encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 128, fill)
+          : encodeRectBuffer(1, 10, 4, 4, 0, 0, 4, 4, fill);
+      upstreamSocket!.send(Buffer.concat([pixelFrame, encodeCommit(1, 10)]), { binary: true });
+    }
+
+    // Send surface creation + geometry/title FRAME_EVENT coalesced with a pixel frame
+    const titlePayload = Buffer.alloc(12 + 4);
+    titlePayload.writeUInt32LE(2, 0);
+    titlePayload.writeUInt32LE(20, 4);
+    titlePayload.writeUInt32LE(4, 8);
+    titlePayload.write('term', 12, 'utf8');
+    const titleEvent = encodeEvent(2, titlePayload);
+    const sentinelEvent = encodeEvent(99, Buffer.from([1, 2, 3, 4]));
+    upstreamSocket!.send(
+      Buffer.concat([
+        encodeConnOpen(2),
+        encodeSurface(2, 20),
+        titleEvent,
+        encodeRectBufferLz(2, 20, 8, 8, 0, 0, 8, 8, 96, 0x77),
+        encodeCommit(2, 20),
+        sentinelEvent,
+      ]),
+      { binary: true },
+    );
+
+    await waitForCondition(
+      () =>
+        fastFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 99) &&
+        slowFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 99),
+    );
+
+    // Fast viewer must receive every pixel frame and commit
+    const fastPixelCount = fastFrames.filter((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ).length;
+    const fastCommitCount = fastFrames.filter((f) => f[0] === FRAME_COMMIT).length;
+    assert.equal(fastPixelCount, totalPixelFrames + 1, 'Fast viewer must receive all pixel frames');
+    assert.equal(fastCommitCount, totalPixelFrames + 1, 'Fast viewer must receive all commit frames');
+
+    // Slow viewer must stay connected beyond 100 frames without code 1008 eviction
+    assert.equal(slowCloseCode, null, 'Slow viewer must remain connected without code 1008 eviction');
+    assert.equal(mux.viewerCount(), 2, 'Both fast and slow viewers must remain attached');
+
+    // Slow viewer must skip all pixel/commit frames while keeping surface and control frames
+    assert.equal(
+      slowFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ || f[0] === FRAME_COMMIT),
+      false,
+      'Slow viewer must skip FRAME_BUFFER, FRAME_BUFFER_LZ, and FRAME_COMMIT while shedding',
+    );
+    assert.ok(
+      slowFrames.some((f) => f[0] === FRAME_CONN_OPEN && f.readUInt32LE(1) === 2),
+      'Slow viewer must still receive FRAME_CONN_OPEN while shedding',
+    );
+    assert.ok(
+      slowFrames.some((f) => f[0] === FRAME_SURFACE && f.readUInt32LE(1) === 2 && f.readUInt32LE(5) === 20),
+      'Slow viewer must still receive FRAME_SURFACE while shedding',
+    );
+    assert.ok(
+      slowFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 2),
+      'Slow viewer must still receive FRAME_EVENT control frames while shedding',
+    );
+  } finally {
+    fastWs?.close();
+    slowWs?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux maintains pixel-shedding hysteresis between 1 MiB and 4 MiB and resyncs via drain check when upstream is idle', async () => {
+  let upstreamSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(1),
+              encodeSurface(1, 10),
+              encodeRectBuffer(1, 10, 4, 4, 0, 0, 4, 4, 0x11),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    pixelShedDrainCheckMs: 25,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  let slowBufferedAmount = 0;
+  frontWss.on('connection', (ws) => {
+    Object.defineProperty(ws, 'bufferedAmount', {
+      get: () => slowBufferedAmount,
+      configurable: true,
+    });
+    mux.attachViewer(ws, 'slow-viewer');
+  });
+
+  const connectAndSync = () =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  let slowWs: WebSocket | null = null;
+  try {
+    slowWs = await connectAndSync();
+    const slowFrames: Buffer[] = [];
+    slowWs.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      slowFrames.push(...splitStreamV2Frames(b));
+    });
+
+    // 1. Cross high-water (> 4 MiB) -> enter shedding mode
+    slowBufferedAmount = 5 * 1024 * 1024;
+    const frameWhileHigh = encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 64, 0x22);
+    upstreamSocket!.send(Buffer.concat([frameWhileHigh, encodeEvent(91)]), { binary: true });
+    await waitForCondition(() => slowFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 91));
+    assert.equal(
+      slowFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ),
+      false,
+      'Must shed pixel frame above 4 MiB high-water threshold',
+    );
+
+    // 2. Drop to 2 MiB (between 1 MiB low-water and 4 MiB high-water) -> must remain shedding due to hysteresis
+    slowFrames.length = 0;
+    slowBufferedAmount = 2 * 1024 * 1024;
+    const latestSurfaceBuf = encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 64, 0x33);
+    upstreamSocket!.send(Buffer.concat([latestSurfaceBuf, encodeCommit(1, 10), encodeEvent(92)]), { binary: true });
+    await waitForCondition(() => slowFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 92));
+    assert.equal(
+      slowFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ || f[0] === FRAME_COMMIT),
+      false,
+      'Must remain in shedding mode while bufferedAmount stays between 1 MiB and 4 MiB',
+    );
+
+    // 3. Drop to <= 1 MiB while upstream sends NO new frames -> periodic drain check must resync from ledger
+    slowFrames.length = 0;
+    slowBufferedAmount = 1 * 1024 * 1024;
+    await waitForCondition(() => slowFrames.some((f) => f[0] === FRAME_BUFFER_LZ), 1000);
+    assert.equal(slowFrames.length, 1, 'Idle drain resync must replay the latest surface buffer');
+    assert.equal(
+      slowFrames[0].equals(latestSurfaceBuf),
+      true,
+      'Replayed buffer must match latest surface buffer in DisplayProtocolLedger',
+    );
+
+    // 4. Subsequent live pixel frames flow normally
+    slowFrames.length = 0;
+    const postRecoveryBuf = encodeRectBuffer(1, 10, 4, 4, 0, 0, 4, 4, 0x44);
+    const postRecoveryCommit = encodeCommit(1, 10);
+    upstreamSocket!.send(Buffer.concat([postRecoveryBuf, postRecoveryCommit]), { binary: true });
+    await waitForCondition(() => slowFrames.some((f) => f[0] === FRAME_COMMIT));
+    assert.equal(slowFrames.filter((f) => f[0] === FRAME_BUFFER).length, 1);
+    assert.equal(slowFrames.filter((f) => f[0] === FRAME_COMMIT).length, 1);
+  } finally {
+    slowWs?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux keeps explicit suspend independent from pixel shedding until resume and drain below low-water', async () => {
+  let upstreamSocket: WebSocket | null = null;
+  let sentinelCalls = 0;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(1),
+              encodeSurface(1, 10),
+              encodeRectBuffer(1, 10, 4, 4, 0, 0, 4, 4, 0x10),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        } else if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 33) {
+          sentinelCalls += 1;
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    pixelShedDrainCheckMs: 25,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  let tabBufferedAmount = 0;
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const clientId = u.searchParams.get('clientId') ?? 'local-console';
+    if (clientId === 'local-console') {
+      Object.defineProperty(ws, 'bufferedAmount', {
+        get: () => tabBufferedAmount,
+        configurable: true,
+      });
+    }
+    mux.attachViewer(ws, clientId);
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  const encodeSuspend = (flag: number) => {
+    const p = Buffer.alloc(4);
+    p.writeUInt32LE(flag, 0);
+    return encodeCall(5, p);
+  };
+
+  let tabWs: WebSocket | null = null;
+  let shadowWs: WebSocket | null = null;
+  try {
+    tabWs = await connectAndSync('local-console');
+    shadowWs = await connectAndSync('__hi0_shadow__');
+
+    const tabFrames: Buffer[] = [];
+    tabWs.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      tabFrames.push(...splitStreamV2Frames(b));
+    });
+
+    // Part A: Enter pixel shedding, then explicitly suspend -> draining while suspended must NOT replay
+    tabBufferedAmount = 5 * 1024 * 1024;
+    const bufA = encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 64, 0x51);
+    upstreamSocket!.send(Buffer.concat([bufA, encodeEvent(93)]), { binary: true });
+    await waitForCondition(() => tabFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 93));
+
+    tabFrames.length = 0;
+    tabWs.send(Buffer.concat([encodeSuspend(1), encodeCall(33, Buffer.alloc(4))]), { binary: true });
+    await waitForCondition(() => sentinelCalls === 1);
+
+    // Drain to 0 while still suspended -> must NOT replay until set_suspended(0)
+    tabBufferedAmount = 0;
+    await new Promise<void>((r) => setTimeout(r, 80));
+    assert.equal(
+      tabFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ),
+      false,
+      'Explicitly suspended viewer must not receive buffer replay when socket drains',
+    );
+
+    // Resume (set_suspended(0)) while already drained -> replays immediately
+    tabWs.send(encodeSuspend(0), { binary: true });
+    await waitForCondition(() => tabFrames.some((f) => f[0] === FRAME_BUFFER_LZ));
+    assert.equal(tabFrames[0].equals(bufA), true, 'Resume after drain must replay latest surface buffer');
+
+    // Part B: Suspend, become backpressured (> 4 MiB), then send set_suspended(0) while still backpressured
+    tabFrames.length = 0;
+    tabWs.send(Buffer.concat([encodeSuspend(1), encodeCall(33, Buffer.alloc(4))]), { binary: true });
+    await waitForCondition(() => sentinelCalls === 2);
+
+    tabBufferedAmount = 5 * 1024 * 1024;
+    const bufB = encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 64, 0x62);
+    upstreamSocket!.send(Buffer.concat([bufB, encodeEvent(94)]), { binary: true });
+    await waitForCondition(() => tabFrames.some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 94));
+    tabFrames.length = 0;
+
+    // Send set_suspended(0) while bufferedAmount is still 5 MiB -> must defer replay until drained <= 1 MiB
+    tabWs.send(Buffer.concat([encodeSuspend(0), encodeCall(33, Buffer.alloc(4))]), { binary: true });
+    await waitForCondition(() => sentinelCalls === 3);
+    await new Promise<void>((r) => setTimeout(r, 60));
+    assert.equal(
+      tabFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ),
+      false,
+      'Backpressured viewer must not receive replay immediately on set_suspended(0) while above high-water',
+    );
+
+    // Drop to 2 MiB (still above 1 MiB low-water) -> still no replay
+    tabBufferedAmount = 2 * 1024 * 1024;
+    await new Promise<void>((r) => setTimeout(r, 60));
+    assert.equal(
+      tabFrames.some((f) => f[0] === FRAME_BUFFER || f[0] === FRAME_BUFFER_LZ),
+      false,
+      'Backpressured viewer must not receive replay while still above 1 MiB low-water',
+    );
+
+    // Drain below 1 MiB low-water -> drain check replays latest buffer
+    tabBufferedAmount = 512 * 1024;
+    await waitForCondition(() => tabFrames.some((f) => f[0] === FRAME_BUFFER_LZ), 1000);
+    assert.equal(tabFrames[0].equals(bufB), true, 'Viewer must receive replay once resumed and drained <= 1 MiB');
+  } finally {
+    tabWs?.close();
+    shadowWs?.close();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});
+
+test('DisplayMux never sheds pixels for shadow viewer and clears drain check timers on viewer disconnect and upstream close', async () => {
+  let upstreamServerSocket: WebSocket | null = null;
+  const mockUpstream = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => mockUpstream.once('listening', r));
+  const upPort = (mockUpstream.address() as { port: number }).port;
+
+  mockUpstream.on('connection', (ws) => {
+    upstreamServerSocket = ws;
+    ws.on('message', (data) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      for (const f of splitStreamV2Frames(buf)) {
+        if (f[0] === FRAME_CALL && f.readUInt16LE(1) === 1) {
+          ws.send(
+            Buffer.concat([
+              encodeFeature(4),
+              encodeConnOpen(1),
+              encodeSurface(1, 10),
+              encodeEvent(13),
+            ]),
+            { binary: true },
+          );
+        }
+      }
+    });
+  });
+
+  const mux = new DisplayMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upPort}/ws`,
+    canForwardInput: () => true,
+    pixelShedDrainCheckMs: 10_000,
+  });
+
+  const frontWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as { port: number }).port;
+
+  frontWss.on('connection', (ws, req) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const clientId = u.searchParams.get('clientId') ?? 'slow-a';
+    // Hold ALL viewers (including shadow) above 4 MiB
+    Object.defineProperty(ws, 'bufferedAmount', {
+      get: () => 5 * 1024 * 1024,
+      configurable: true,
+    });
+    mux.attachViewer(ws, clientId);
+  });
+
+  const connectAndSync = (clientId: string) =>
+    new Promise<WebSocket>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${frontPort}/ws/display?clientId=${clientId}`);
+      ws.on('open', () => ws.send(encodeCall(1, Buffer.alloc(12)), { binary: true }));
+      ws.on('message', (d) => {
+        const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+        if (splitStreamV2Frames(b).some((f) => f[0] === FRAME_EVENT && f.readUInt16LE(1) === 13)) {
+          resolve(ws);
+        }
+      });
+    });
+
+  let shadowWs: WebSocket | null = null;
+  let slowA: WebSocket | null = null;
+  let slowB: WebSocket | null = null;
+  try {
+    shadowWs = await connectAndSync('__hi0_shadow__');
+    slowA = await connectAndSync('slow-a');
+    slowB = await connectAndSync('slow-b');
+
+    const shadowFrames: Buffer[] = [];
+    shadowWs.on('message', (d) => {
+      const b = Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer);
+      shadowFrames.push(...splitStreamV2Frames(b));
+    });
+
+    const pixelFrame = encodeRectBufferLz(1, 10, 8, 8, 0, 0, 8, 8, 64, 0x88);
+    upstreamServerSocket!.send(Buffer.concat([pixelFrame, encodeCommit(1, 10)]), { binary: true });
+
+    await waitForCondition(() => shadowFrames.some((f) => f[0] === FRAME_COMMIT));
+    assert.equal(
+      shadowFrames.filter((f) => f[0] === FRAME_BUFFER_LZ).length,
+      1,
+      'Shadow viewer must never shed pixel frames even when bufferedAmount > 4 MiB',
+    );
+
+    const internals = mux as unknown as {
+      sheddingDrainTimers: Map<number, ReturnType<typeof setTimeout>>;
+    };
+    await waitForCondition(() => internals.sheddingDrainTimers.size === 2);
+    assert.equal(
+      internals.sheddingDrainTimers.size,
+      2,
+      'Only the two non-shadow slow viewers must have drain check timers',
+    );
+
+    // Disconnect one slow viewer -> removeViewer must clear its drain check timer
+    slowA.close();
+    await waitForCondition(() => internals.sheddingDrainTimers.size === 1);
+
+    // Close upstream -> resetUpstreamState must clear remaining drain check timers
+    upstreamServerSocket!.close(1011, 'upstream closed');
+    await waitForCondition(() => !mux.hasUpstream());
+    assert.equal(
+      internals.sheddingDrainTimers.size,
+      0,
+      'All shedding drain check timers must be cleared on upstream close',
+    );
+  } finally {
+    shadowWs?.terminate();
+    slowA?.terminate();
+    slowB?.terminate();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => mockUpstream.close(() => r()));
+  }
+});

@@ -21,16 +21,17 @@ import {
   disposeSmokeTestWorkerPool,
   extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
-  GEMINI_BIDI_FALLBACK_MODELS,
+  GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
-  GEMINI_LIVE_MULTILINGUAL_MODEL,
   GEMINI_LIVE_SILENCE_20MS_BASE64,
   GEMINI_LIVE_SILENCE_20MS_BYTES,
   GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
   GEMINI_LIVE_VAD_PRIME_MS,
   GeminiLiveDuplexTransport,
+  GeminiLiveTransport,
+  LivePreconnectPool,
   inferIntelligentUiSynthesisMode,
   INTERACTIVE_HTML_APP_CSP,
   ManagedDuplexSidecar,
@@ -279,7 +280,7 @@ function waitForCondition(
   });
 }
 
-describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + BidiGenerateContent fallback)', () => {
+describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live)', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   after(async () => {
@@ -317,6 +318,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const toolTelemetries: GeminiLiveToolCallTelemetry[] = [];
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeTestLiveDuplexKey_001',
         baseUrl: mockServer.baseUrl,
@@ -407,16 +409,19 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     assert.equal(transport.connected, true);
     assert.equal(transport.protocolMode, 'interactions_live');
-    assert.equal(transport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
+    assert.equal(transport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
     assert.equal(transport.currentInteractionId, 'v1_live_test_001');
     assert.equal(events[0]?.type, 'audio.ready');
 
-    // Verify wire URL and `interaction.create` structure + anti-hallucination system_instruction invariants
+    // Verify wire URL and `interaction.create` structure + pure Duplex 1 invariants
     const createWire = receivedWireMessages[0]!;
     assert.match(createWire.url, /^\/v1beta\/interactions\/live\?key=/);
     assert.equal(createWire.msg.event_type, 'interaction.create');
-    assert.equal(createWire.msg.model, 'gemini-live-1');
+    assert.equal(createWire.msg.model, 'gemini-live-duplex-1');
     assert.equal(createWire.msg.store, false);
+    assert.deepEqual(createWire.msg.generation_config, {
+      thinking_level: 'medium',
+    });
     const sysInst = String(createWire.msg.system_instruction ?? '');
     assert.equal(
       /per turn/i.test(sysInst),
@@ -429,13 +434,17 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       'system_instruction must stay lean with zero bloated uppercase RULE: prompt banners',
     );
     assert.ok(
-      sysInst.length < 950,
-      `Expected concise system_instruction (<950 chars), got ${sysInst.length} chars`,
+      sysInst.length < 1400,
+      `Expected concise system_instruction (<1400 chars), got ${sysInst.length} chars`,
     );
     assert.ok(
-      sysInst.includes('resourcefully') &&
-        sysInst.includes('ground claims in tool results'),
-      'system_instruction must stay minimal, resourceful, and grounded in tool results',
+      sysInst.includes('real-time full-duplex co-pilot') &&
+        sysInst.includes('Ground every factual claim in tool results'),
+      'system_instruction must stay proactive, full-duplex, and grounded in tool results',
+    );
+    assert.ok(
+      sysInst.includes('Model backchannel frequency: LOW'),
+      'Duplex 1 system_instruction must include Google verbatim backchannel tuning block',
     );
     assert.ok(sysInst.includes('worker_running: false'));
     assert.ok(sysInst.includes('open_windows_count: 1'));
@@ -822,31 +831,23 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.connected, false);
   });
 
-  it('falls back automatically to BidiGenerateContent (models/gemini-4-live) when gemini-live-duplex-1 is unavailable and scrubs API keys on failure', async () => {
-    const setupMessages: Array<{ url: string; msg: Record<string, unknown> }> = [];
-    let activeBidiPeer: MockWsPeer | null = null;
-
+  it('seeds recent main-session conversation silently via create-time input_mode="silent", sends interaction.complete on detach, never falls back to Bidi, and scrubs API keys on failure', async () => {
+    const wireMessages: Array<{ url: string; msg: Record<string, unknown> }> = [];
     const mockServer = await startMockWsServer((peer, hooks) => {
       hooks.onJson((msg) => {
-        setupMessages.push({ url: peer.url, msg });
-        if (peer.url.includes('/interactions/live')) {
+        wireMessages.push({ url: peer.url, msg });
+        if (msg.event_type === 'interaction.create') {
           peer.sendJson({
-            event_type: 'error',
-            error: { message: 'Model gemini-live-duplex-1 not enabled for this key' },
+            event_type: 'interaction.created',
+            interaction_id: 'v1_duplex_seed_01',
           });
-          peer.close(1007, 'Unsupported model');
-          return;
-        }
-        if ('setup' in msg) {
-          activeBidiPeer = peer;
-          peer.sendJson({ setupComplete: {} });
         }
       });
     });
     cleanups.push(() => mockServer.close());
 
-    const events: ManagedDuplexAudioEvent[] = [];
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySecretKeyNeverLeak_999',
         baseUrl: mockServer.baseUrl,
@@ -863,84 +864,60 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           sessionId,
           status: 'cancelled',
         }),
+        getStageExtras: () => ({
+          openWindows: [],
+          recentConversationTurns: [
+            { role: 'user', text: '帮我做个暗夜幸存者小游戏' },
+            { role: 'model', text: '好，已经在新空间帮你开工了。' },
+          ],
+        }),
       },
     });
     cleanups.push(() => transport.detach());
-    transport.subscribe((e) => events.push(e));
 
-    await transport.attach({ sessionId: 'msess_bidi_01', voiceName: 'Aoede' }, () => ({
-      sessionId: 'msess_bidi_01',
+    await transport.attach({ sessionId: 'msess_seed_01', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_seed_01',
       isRunning: false,
       recentMessages: [],
     }));
 
     assert.equal(transport.connected, true);
-    assert.equal(transport.protocolMode, 'bidi');
-    assert.equal(transport.modelId, GEMINI_BIDI_FALLBACK_MODELS[0]);
-
-    // Verify `realtimeInput` audio + `serverContent` + `toolCall` -> `toolResponse` on Bidi fallback
-    transport.sendAudioFrame({
-      pcm16: Buffer.alloc(640, 2),
-      sampleRateHz: 16_000,
-      channels: 1,
-      timestamp: Date.now(),
-    });
-    await waitForCondition(
-      () => setupMessages.some((m) => 'realtimeInput' in m.msg),
-      1_500,
-      'bidi realtimeInput',
+    assert.equal(transport.protocolMode, 'interactions_live');
+    assert.equal(transport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
+    const createMsg = wireMessages.find((m) => m.msg.event_type === 'interaction.create')?.msg;
+    assert.ok(createMsg);
+    assert.equal(createMsg.input_mode, 'silent');
+    const seededInput = createMsg.input as Array<{
+      type: string;
+      content: Array<{ type: string; text: string }>;
+    }>;
+    assert.equal(seededInput.length, 2);
+    assert.equal(seededInput[0]?.type, 'user_input');
+    assert.equal(
+      seededInput.some((item) => item.type === 'model_output'),
+      false,
+      'Archived silent history must never emit raw model_output turns that lock the voice language prior',
+    );
+    assert.match(seededInput[0]?.content[0]?.text ?? '', /User: 帮我做个暗夜幸存者小游戏/);
+    assert.match(seededInput[0]?.content[0]?.text ?? '', /Assistant: 好，已经在新空间帮你开工了。/);
+    assert.equal(seededInput[1]?.type, 'user_input');
+    assert.match(
+      seededInput[1]?.content[0]?.text ?? '',
+      /0 open windows \(empty desktop\).*Hello\?.*reply strictly in English/i,
     );
 
-    assert.ok(activeBidiPeer);
-    (activeBidiPeer as MockWsPeer).sendJson({
-      toolCall: {
-        functionCalls: [
-          {
-            id: 'bidi_call_1',
-            name: 'get_live_stage_status',
-            args: {},
-          },
-        ],
-      },
-    });
-
-    await waitForCondition(
-      () => setupMessages.some((m) => 'toolResponse' in m.msg),
-      1_500,
-      'bidi toolResponse',
-    );
-
-    (activeBidiPeer as MockWsPeer).sendJson({
-      serverContent: {
-        inputTranscription: { text: 'Hello there', finished: true },
-        outputTranscription: { text: 'Hi from Gemini 4 Live!', finished: false },
-        modelTurn: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'audio/pcm;rate=24000',
-                data: Buffer.alloc(960, 5).toString('base64'),
-              },
-            },
-          ],
-        },
-        turnComplete: true,
-      },
-    });
-
-    await waitForCondition(
-      () => events.some((e) => e.type === 'audio.output'),
-      1_500,
-      'bidi audio.output',
-    );
-    assert.ok(
-      events.some((e) => e.type === 'audio.transcript.output' && e.delta.includes('Gemini 4 Live')),
-    );
     await transport.detach();
+    await waitForCondition(
+      () => wireMessages.some((m) => m.msg.event_type === 'interaction.complete'),
+      1_000,
+      'interaction.complete sent on clean WS detach',
+    );
 
-    // Also verify zero raw API key leakage when both primary & fallback reject
+    // Zero Bidi fallback & zero raw API key leakage when Duplex 1 rejects
     const secretKey = 'AIzaSyTopSecretMustBeScrubbed123456';
+    const seenUrls: string[] = [];
     const rejectServer = await startMockWsServer((peer) => {
+      seenUrls.push(peer.url);
       peer.close(1008, `Rejected key ${secretKey}`);
     });
     cleanups.push(() => rejectServer.close());
@@ -967,6 +944,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         return true;
       },
     );
+    assert.equal(seenUrls.length, 1, 'Must never fall back to BidiGenerateContent');
+    assert.equal(seenUrls[0]?.includes('BidiGenerateContent'), false);
     for (const ev of failEvents) {
       assert.equal(JSON.stringify(ev).includes(secretKey), false);
     }
@@ -1324,74 +1303,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     void attachPromise;
   });
 
-  it('accumulates BidiGenerateContent multi-chunk inputTranscription deltas across turns without overwriting earlier words', async () => {
-    let serverPeer: MockWsPeer | null = null;
-    const server = await startMockWsServer((peer, hooks) => {
-      serverPeer = peer;
-      hooks.onJson((msg) => {
-        if ('setup' in msg) {
-          peer.sendJson({ setupComplete: {} });
-        }
-      });
-    });
-    cleanups.push(() => server.close());
-
-    const inputEvents: Array<{ text: string; final: boolean }> = [];
-    const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'bidi',
-      model: 'models/gemini-4-live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyBidiInputAccumTest_01',
-        baseUrl: `${server.baseUrl}/v1beta`,
-      }),
-    });
-    cleanups.push(() => transport.detach());
-
-    transport.subscribe((ev) => {
-      if (ev.type === 'audio.transcript.input') {
-        inputEvents.push({ text: ev.text, final: ev.final });
-      }
-    });
-
-    await transport.attach({ sessionId: 'msess_bidi_input' }, () => ({
-      sessionId: 'msess_bidi_input',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    assert.ok(serverPeer);
-
-    // Turn 1: incremental ASR delta chunks
-    (serverPeer as MockWsPeer).sendJson({
-      serverContent: { inputTranscription: { text: '今天', finished: false } },
-    });
-    (serverPeer as MockWsPeer).sendJson({
-      serverContent: { inputTranscription: { text: '科技圈', finished: false } },
-    });
-    (serverPeer as MockWsPeer).sendJson({
-      serverContent: { inputTranscription: { text: '有什么事', finished: true } },
-    });
-    (serverPeer as MockWsPeer).sendJson({
-      serverContent: {
-        outputTranscription: { text: '我来帮你看看。', finished: true },
-        turnComplete: true,
-      },
-    });
-    // Turn 2: fresh user utterance starts cleanly without Turn 1 prefix
-    (serverPeer as MockWsPeer).sendJson({
-      serverContent: { inputTranscription: { text: '点开第二个', finished: true } },
-    });
-
-    await waitForCondition(() => inputEvents.length >= 4, 1_500, '4 Bidi input transcript events');
-    assert.deepEqual(inputEvents, [
-      { text: '今天', final: false },
-      { text: '今天科技圈', final: false },
-      { text: '今天科技圈有什么事', final: true },
-      { text: '点开第二个', final: true },
-    ]);
-
-    await transport.detach();
-  });
-
   it('supports configure_subtitles fast-reflex voice styling and dual-engine synthesize_intelligent_ui (zero plain-markdown shortcut, zero single-scenario prompt anchors)', async () => {
     // 1. Subtitle style patch normalization & reducer (English + Chinese voice commands + bounds)
     assert.equal(normalizeSubtitleStylePatch(null), null);
@@ -1718,39 +1629,29 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
-  it('buffers pre-handshake user speech (even across candidate fallback) and flushes FIFO on setupComplete + caches verified fallback candidate across clicks', async () => {
+  it('buffers pre-handshake user speech and flushes FIFO losslessly on interaction.created', async () => {
     let interactionsCreateCount = 0;
-    let bidiSetupCount = 0;
     const receivedPcmChunks: Buffer[] = [];
+    let vadPrimeCount = 0;
 
     const mockServer = await startMockWsServer((peer, hooks) => {
       hooks.onJson((msg) => {
         if (msg.event_type === 'interaction.create') {
           interactionsCreateCount += 1;
-          // Simulate unavailable primary interactions_live endpoint on first click
-          peer.sendJson({
-            event_type: 'error',
-            error: { message: 'Model gemini-live-duplex-1 unavailable in region' },
-          });
-          return;
-        }
-        if ('setup' in msg) {
-          bidiSetupCount += 1;
-          // Delay setupComplete by 120ms while user speech frames are actively arriving!
           setTimeout(() => {
-            peer.sendJson({ setupComplete: {} });
-          }, 120);
+            peer.sendJson({
+              event_type: 'interaction.created',
+              interaction_id: `int_preroll_${interactionsCreateCount}`,
+            });
+          }, 80);
           return;
         }
-        const rt = msg.realtimeInput as
-          | { mediaChunks?: Array<{ mimeType?: string; data?: string }> }
-          | undefined;
-        if (rt?.mediaChunks) {
-          for (const ch of rt.mediaChunks) {
-            if (typeof ch.data === 'string' && ch.data) {
-              receivedPcmChunks.push(Buffer.from(ch.data, 'base64'));
-            }
+        if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
+          if (vadPrimeCount < 8 && msg.data === GEMINI_LIVE_VAD_PRIME_40MS_BASE64) {
+            vadPrimeCount += 1;
+            return;
           }
+          receivedPcmChunks.push(Buffer.from(msg.data, 'base64'));
         }
       });
     });
@@ -1785,8 +1686,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       recentMessages: [],
     }));
 
-    // 2 more speech frames arrive mid-handshake while waiting for delayed setupComplete
-    await new Promise((r) => setTimeout(r, 40));
+    // 2 more speech frames arrive mid-handshake while waiting for interaction.created
+    await new Promise((r) => setTimeout(r, 30));
     for (let idx = 7; idx < 9; idx += 1) {
       const frame = Buffer.alloc(640, idx + 1);
       sentFrames.push(frame);
@@ -1800,9 +1701,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     await attachPromise;
     assert.equal(interactionsCreateCount, 1);
-    assert.equal(bidiSetupCount, 1);
 
-    // 1 live post-handshake frame arrives after setupComplete
+    // 1 live post-handshake frame arrives after interaction.created
     const postFrame = Buffer.alloc(640, 0x7f);
     sentFrames.push(postFrame);
     transport1.sendAudioFrame({
@@ -1824,27 +1724,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       'Flushed PCM bytes must match original user speech bit-for-bit from syllable #1',
     );
     await transport1.detach();
-
-    // Click #2 on a brand-new transport instance skips the failing primary candidate immediately via verified candidate cache!
-    const transport2 = new GeminiLiveDuplexTransport({
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyPreRollAndCacheTest_01',
-        baseUrl: `${mockServer.baseUrl}/v1beta`,
-      }),
-    });
-    cleanups.push(() => transport2.detach());
-    await transport2.attach({ sessionId: 'msess_preroll_2' }, () => ({
-      sessionId: 'msess_preroll_2',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    assert.equal(
-      interactionsCreateCount,
-      1,
-      'Second voice click must promote verified Bidi candidate without re-failing on dead primary endpoint',
-    );
-    assert.equal(bidiSetupCount, 2);
-    await transport2.detach();
   });
 
   it('passes Interactions Live speech_config voice, hot-switches voice mid-call, and normalizes bilingual system & subtitle patches', async () => {
@@ -1874,6 +1753,14 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.deepEqual(matchInstantLiveSystemReflex('换一张壁纸', 'Aoede')?.patch, {
       wallpaper: 'random',
     });
+    assert.deepEqual(
+      matchInstantLiveSystemReflex('打开设置', 'Aoede', { final: false })?.patch,
+      { openSettings: 'general' },
+    );
+    assert.deepEqual(
+      matchInstantLiveSystemReflex('关闭设置', 'Aoede', { final: false })?.patch,
+      { openSettings: 'close' },
+    );
     assert.equal(
       matchInstantLiveSystemReflex('换个男声', 'Aoede', { final: false }),
       null,
@@ -1923,14 +1810,14 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       voice: 'Puck',
       subtitles: { sizeAction: 'increase' },
       theme: 'dark',
-      wallpaper: 'alpine-mist',
+      wallpaper: 'random',
       language: 'zh-Hans',
       orbPreset: 'nebula',
     });
 
-    // Concise system instruction: under 500 chars, zero RULE: bloat, no awkward "system settings" self-advertisement
-    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 300);
-    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:|System Settings|configure_system/i);
+    // Concise system instruction: under 1200 chars, includes verbatim Duplex 1 backchannel tuning
+    assert.ok(LIVE_VOICE_SYSTEM_INSTRUCTION.length < 1200);
+    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /RULE:|System Settings/i);
 
     const createPayloads: Array<Record<string, unknown>> = [];
     const inputPayloads: Array<Record<string, unknown>> = [];
@@ -1968,6 +1855,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySystemVoiceTest_01',
         baseUrl: `${mockServer.baseUrl}/v1beta`,
@@ -1996,11 +1884,11 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }));
     assert.equal(transport.currentVoiceName, 'Aoede');
     assert.deepEqual(createPayloads[0]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.match(String(createPayloads[0]?.system_instruction), /current_voice: Aoede/);
-    assert.ok(String(createPayloads[0]?.system_instruction).length < 950);
+    assert.ok(String(createPayloads[0]?.system_instruction).length < 1400);
 
     await waitForCondition(
       () => appliedSystemPatches.length === 1,
@@ -2018,7 +1906,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(transport.currentVoiceName, 'Puck');
     assert.equal(createPayloads.length, 2);
     assert.deepEqual(createPayloads[1]?.generation_config, {
-      thinking_level: 'minimal',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Puck' }],
     });
     assert.match(String(createPayloads[1]?.system_instruction), /current_voice: Puck/);
@@ -2026,21 +1914,16 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       emittedEvents.some((ev) => ev.type === 'audio.barge_in'),
       'switchVoice must emit audio.barge_in to clear stale old-voice playback',
     );
-    await waitForCondition(
-      () => inputPayloads.length === 1,
-      1_000,
-      'interactions_live input confirmation prompt sent on new voice socket',
-    );
-    assert.ok(
-      Array.isArray(inputPayloads[0]?.content) &&
-        String((inputPayloads[0]?.content as Array<{ text?: string }>)[0]?.text ?? '').includes('Puck'),
-      'New interactions_live socket must receive confirmation prompt naming the new voice',
+    assert.equal(
+      inputPayloads.length,
+      0,
+      'Pure gemini-live-duplex-1 must never emit illegal mid-session event_type="input" frames',
     );
     await transport.detach();
   });
 
-  it('primes gemini-live-1 Interactions Live with 320ms VAD silence before 0ms-burst flushing multi-second pre-roll speech', async () => {
-    assert.equal(GEMINI_LIVE_VAD_PRIME_MS, 320);
+  it('primes gemini-live-duplex-1 Interactions Live with 160ms VAD silence before paced lossless flushing of multi-second pre-roll speech', async () => {
+    assert.equal(GEMINI_LIVE_VAD_PRIME_MS, 160);
     const audioAppends: string[] = [];
 
     const mockServer = await startMockWsServer((peer, hooks) => {
@@ -2060,8 +1943,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyVadPrimeBurstTest_01',
         baseUrl: `${mockServer.baseUrl}/v1beta`,
@@ -2089,13 +1970,13 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       recentMessages: [],
     }));
 
-    // All 8 VAD prime frames (320ms) + 10 burst-flushed 1280B speech frames arrive immediately!
+    // All 4 VAD prime frames (160ms) + 10 paced 1280B speech frames arrive losslessly!
     await waitForCondition(
-      () => audioAppends.length >= 18,
-      500,
-      '8 VAD prime frames + 10 burst-flushed pre-roll frames on gemini-live-1',
+      () => audioAppends.length >= 14,
+      1_500,
+      '4 VAD prime frames + 10 paced pre-roll frames on gemini-live-duplex-1',
     );
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       assert.equal(
         audioAppends[i],
         GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
@@ -2103,12 +1984,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       );
     }
     const flushedSpeech = Buffer.concat(
-      audioAppends.slice(8, 18).map((b64) => Buffer.from(b64, 'base64')),
+      audioAppends.slice(4, 14).map((b64) => Buffer.from(b64, 'base64')),
     );
     assert.equal(
       Buffer.compare(flushedSpeech, expectedSpeech),
       0,
-      'Pre-roll speech must burst-flush bit-for-bit immediately after 320ms VAD prime',
+      'Pre-roll speech must flush bit-for-bit immediately after 160ms VAD prime',
     );
     await transport.detach();
   });
@@ -2179,9 +2060,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.doesNotMatch(hardened, /evil\.example|cdn\.example|phish\.example|<iframe\b/i);
     assert.match(hardened, /dataset\.ready="1"/);
 
-    // 4. End-to-end wire check: stripped output transcript + notifySystemEvent over interactions_live
+    // 4. End-to-end wire check: stripped output transcript + milestone piggyback (zero illegal mid-session `input` frames)
     const sentInputs: Record<string, unknown>[] = [];
+    const fnResults: Record<string, unknown>[] = [];
+    let activePeer: MockWsPeer | null = null;
     const mockServer = await startMockWsServer((peer, hooks) => {
+      activePeer = peer;
       hooks.onJson((msg) => {
         if (msg.event_type === 'interaction.create') {
           peer.sendJson({
@@ -2201,14 +2085,15 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
           }, 15);
         } else if (msg.event_type === 'input') {
           sentInputs.push(msg);
+        } else if (msg.event_type === 'function_result') {
+          fnResults.push(msg);
         }
       });
     });
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
-      preferredMode: 'interactions_live',
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySanitizeLiveTest_01',
         baseUrl: `${mockServer.baseUrl}/v1beta`,
@@ -2241,12 +2126,30 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       transport.notifySystemEvent('[System event] Interactive app is now rendered on screen.'),
       true,
     );
-    await waitForCondition(
-      () => sentInputs.length >= 1,
-      500,
-      'notifySystemEvent input frame on interactions_live',
+    assert.equal(
+      sentInputs.length,
+      0,
+      'notifySystemEvent must never emit illegal mid-session event_type="input" on gemini-live-duplex-1',
     );
-    assert.match(JSON.stringify(sentInputs[0]), /Interactive app is now rendered on screen/);
+    activePeer!.sendJson({
+      event_type: 'function_call',
+      call_id: 'fc_piggyback_1',
+      name: 'get_current_time',
+      arguments: {},
+    });
+    await waitForCondition(
+      () => fnResults.some((r) => r.call_id === 'fc_piggyback_1'),
+      1_000,
+      'function_result piggybacks pending system updates',
+    );
+    const piggyResult = JSON.parse(String(fnResults[0]?.result ?? '{}')) as {
+      recentBackgroundUpdates?: string[];
+    };
+    assert.ok(
+      piggyResult.recentBackgroundUpdates?.some((n) =>
+        n.includes('Interactive app is now rendered on screen'),
+      ),
+    );
     await transport.detach();
   });
 
@@ -2440,7 +2343,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.equal(typeof synth.safeHtml, 'string');
     assert.ok(synth.safeHtml && synth.safeHtml.length > 0, 'Must return pre-sanitized safeHtml');
     assert.match(synth.safeHtml, /Content-Security-Policy/);
-    assert.match(synth.safeHtml, /connect-src 'none'/);
+    assert.match(synth.safeHtml, /connect-src 'self'/);
     assert.doesNotMatch(synth.safeHtml, /evil\.invalid/, 'Must strip external scripts and nested iframes');
     assert.doesNotMatch(synth.safeHtml, /<iframe\b/i, 'Must strip nested iframes');
 
@@ -2521,11 +2424,46 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }
   });
 
-  it('smokeTestInteractiveHtmlApp isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+  it('smokeTestInteractiveHtmlApp pre-warms two default workers with synchronous refill, isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+    const listSmokeWorkerPids = async (): Promise<number[]> => {
+      const psOutput = await new Promise<string>((resolve) => {
+        execFile(
+          'ps',
+          ['-ww', '-A', '-o', 'pid=,ppid=,args='],
+          { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+          (_err, stdout) => {
+            resolve(stdout ?? '');
+          },
+        );
+      });
+      return psOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((trimmed) => {
+          if (!trimmed) return false;
+          const parts = trimmed.split(/\s+/);
+          const ppid = Number(parts[1]);
+          return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
+        })
+        .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
+    };
+
     try {
-      // 1. Pre-warm standby pool and verify strict single-use isolation across consecutive calls
-      warmSmokeTestWorkerPool(2);
+      disposeSmokeTestWorkerPool();
+
+      // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
+      //    back-to-back checkouts stay isolated while consuming pre-warmed workers with sync refill
+      warmSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 150));
+
+      const initialStandbyPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
+      if (process.platform !== 'win32') {
+        assert.equal(
+          initialStandbyPids.length,
+          2,
+          `Expected default warmSmokeTestWorkerPool() to pre-warm 2 standby workers, found: ${initialStandbyPids.join(', ')}`,
+        );
+      }
 
       const mutatorHtml = [
         '<!DOCTYPE html><html><head><title>Mutator</title></head><body>',
@@ -2539,6 +2477,23 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
       assert.equal(mutatorCheck.ok, true);
 
+      if (process.platform !== 'win32') {
+        const afterFirstPids = await listSmokeWorkerPids();
+        assert.equal(
+          afterFirstPids.length,
+          2,
+          `Expected synchronous refill to maintain 2 standby workers after first checkout, found: ${afterFirstPids.join(', ')}`,
+        );
+        const remainingInitialAfterFirst = initialStandbyPids.filter((pid) =>
+          afterFirstPids.includes(pid),
+        );
+        assert.equal(
+          remainingInitialAfterFirst.length,
+          1,
+          `Expected first checkout to consume 1 pre-warmed worker and keep 1 warm standby ready (initial: ${initialStandbyPids.join(', ')}, after first: ${afterFirstPids.join(', ')})`,
+        );
+      }
+
       const verifierHtml = [
         '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
         '<script>',
@@ -2550,6 +2505,23 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       ].join('\n');
       const verifierCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
       assert.equal(verifierCheck.ok, true, verifierCheck.error);
+
+      if (process.platform !== 'win32') {
+        const afterSecondPids = await listSmokeWorkerPids();
+        assert.equal(
+          afterSecondPids.length,
+          2,
+          `Expected synchronous refill to maintain 2 standby workers after second checkout, found: ${afterSecondPids.join(', ')}`,
+        );
+        const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
+          afterSecondPids.includes(pid),
+        );
+        assert.equal(
+          remainingInitialAfterSecond.length,
+          0,
+          `Expected back-to-back checkouts to consume both pre-warmed workers without cold fallback (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+        );
+      }
 
       // 2. Cold-spawn fallback when pool is empty and under concurrent burst
       disposeSmokeTestWorkerPool();
@@ -2570,29 +2542,16 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       assert.equal(r3.ok, true);
 
       // 3. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
-      warmSmokeTestWorkerPool(2);
+      warmSmokeTestWorkerPool();
       disposeSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       if (process.platform !== 'win32') {
-        const psOutput = await new Promise<string>((resolve) => {
-          execFile('ps', ['-o', 'pid=,ppid=,args=', '-A'], { encoding: 'utf8' }, (_err, stdout) => {
-            resolve(stdout ?? '');
-          });
-        });
-        const leftoverWorkers = psOutput
-          .split(/\r?\n/)
-          .filter((line) => {
-            const trimmed = line.trim();
-            if (!trimmed) return false;
-            const parts = trimmed.split(/\s+/);
-            const ppid = Number(parts[1]);
-            return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
-          });
+        const leftoverWorkers = await listSmokeWorkerPids();
         assert.equal(
           leftoverWorkers.length,
           0,
-          `Expected zero leftover smoke-test workers after disposeSmokeTestWorkerPool(), found: ${leftoverWorkers.join('; ')}`,
+          `Expected zero leftover smoke-test workers after disposeSmokeTestWorkerPool(), found: ${leftoverWorkers.join(', ')}`,
         );
       }
     } finally {
@@ -2600,7 +2559,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     }
   });
 
-  it('configures high-sensitivity auto VAD on gemini-live-1 WebRTC and emits deduped barge-in on post-stop user speech start', async () => {
+  it('configures pure gemini-live-duplex-1 WebRTC with thinking_level="medium" default (and supports explicit override) without hard-cutting overlapping full-duplex speech', async () => {
     const createBodies: Array<Record<string, unknown>> = [];
     const fetchMock: typeof fetch = async (_input, init) => {
       const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -2611,48 +2570,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       );
     };
 
-    const liveTransport = new GeminiLiveDuplexTransport({
-      model: 'gemini-live-1',
-      fetchImpl: fetchMock,
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyFakeWebRtcKey_01',
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-      }),
-    });
-    const events: ManagedDuplexAudioEvent[] = [];
-    liveTransport.subscribe((ev) => events.push(ev));
-
-    await liveTransport.prepareWebRtcInteraction(
-      { sessionId: 'msess_barge', voiceName: 'Aoede' },
-      () => ({ sessionId: 'msess_barge', isRunning: false, recentMessages: [] }),
-    );
-    liveTransport.attachWebRtcDataChannelBridge(() => true);
-
-    const genCfg = createBodies[0]?.generation_config as Record<string, unknown>;
-    assert.equal(
-      'audio_config' in (genCfg ?? {}),
-      false,
-      'Must use Google calibrated default VAD (omitting aggressive start_of_speech_sensitivity: high that triggers phantom barge-ins on laptop acoustics)',
-    );
-
-    // Normal user follow-up after `output.audio.stop` must NOT emit spurious `audio.barge_in`
-    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.start' });
-    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.stop' });
-    liveTransport.handleExternalUpstreamEvent({
-      event_type: 'output.transcript.start',
-      transcript_id: 'tr_u1',
-      source: 'user',
-    });
-    assert.equal(events.filter((e) => e.type === 'audio.barge_in').length, 0);
-
-    // Authoritative `output.interrupted` emits exactly one deduped `audio.barge_in`
-    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.interrupted' });
-    liveTransport.handleExternalUpstreamEvent({ event_type: 'output.interrupted' });
-
-    const bargeIns = events.filter((e) => e.type === 'audio.barge_in');
-    assert.equal(bargeIns.length, 1, 'Expected exactly one deduped audio.barge_in event');
-
-    // Verify gemini-live-duplex-1 omits custom VAD audio_config and does NOT force turn-based cut-off
     const duplexTransport = new GeminiLiveDuplexTransport({
       model: 'gemini-live-duplex-1',
       fetchImpl: fetchMock,
@@ -2669,8 +2586,13 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       () => ({ sessionId: 'msess_duplex', isRunning: false, recentMessages: [] }),
     );
     duplexTransport.attachWebRtcDataChannelBridge(() => true);
-    const duplexGenCfg = createBodies[1]?.generation_config as Record<string, unknown>;
-    assert.equal('audio_config' in (duplexGenCfg ?? {}), false);
+    assert.equal(createBodies[0]?.model, 'gemini-live-duplex-1');
+    const duplexGenCfg = createBodies[0]?.generation_config as Record<string, unknown>;
+    assert.equal(duplexGenCfg?.thinking_level, 'medium');
+    assert.deepEqual(duplexGenCfg?.audio_config, {
+      standby_config: { idle_timeout_seconds: 30 },
+    });
+    assert.equal('vad_mode' in ((duplexGenCfg?.audio_config as Record<string, unknown>) ?? {}), false);
 
     duplexTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.start' });
     duplexTransport.handleExternalUpstreamEvent({
@@ -2685,7 +2607,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
   });
 
-  it('holds WebRTC voice-switch announce prompt until interaction.connected and does not prematurely mute old voice during prepareWebRtcInteraction', async () => {
+  it('renegotiates WebRTC voice switches cleanly without prematurely muting old voice or emitting illegal mid-session input frames', async () => {
     let resolveSecondCreate: (() => void) | null = null;
     let createCalls = 0;
     const fetchMock: typeof fetch = async () => {
@@ -2706,7 +2628,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const events: ManagedDuplexAudioEvent[] = [];
 
     const transport = new GeminiLiveDuplexTransport({
-      model: 'gemini-live-1',
       fetchImpl: fetchMock,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeVoiceSwitchKey',
@@ -2740,9 +2661,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     resolveSecondCreate!();
     assert.equal(await switchPromise, true);
     assert.equal(renegotiates.length, 1);
-    assert.ok(renegotiates[0]?.announcePrompt);
 
-    // Simulate new DataChannel opening BEFORE `interaction.connected` arrives
     transport.attachWebRtcDataChannelBridge(
       (p) => {
         sentDcPayloads.push(p);
@@ -2750,17 +2669,12 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       },
       { emitReady: false },
     );
-    transport.queueWebRtcAnnouncePrompt(renegotiates[0]!.announcePrompt!);
-    assert.equal(
-      sentDcPayloads.length,
-      0,
-      'Announce prompt must wait for interaction.connected so Google does not drop it',
-    );
-
-    // The exact moment Google emits `interaction.connected`, announce prompt fires cleanly
     transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
-    assert.equal(sentDcPayloads.length, 1);
-    assert.equal(sentDcPayloads[0]?.event_type, 'input');
+    assert.equal(
+      sentDcPayloads.filter((p) => p.event_type === 'input').length,
+      0,
+      'Duplex 1 WebRTC must never emit illegal mid-session event_type="input" frames',
+    );
     await transport.detach();
   });
 
@@ -2784,8 +2698,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      allowBidiFallback: false,
       maxReconnectAttempts: 3,
       reconnectBaseDelayMs: 20,
       reconnectMaxDelayMs: 60,
@@ -2873,9 +2785,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_MULTILINGUAL_MODEL,
-      preferredMode: 'interactions_live',
-      allowBidiFallback: false,
       maxReconnectAttempts: 3,
       reconnectBaseDelayMs: 25,
       reconnectMaxDelayMs: 80,
@@ -2935,100 +2844,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
-  it('handles goAway through bounded reconnect with candidate fallback, preserves buffered speech, and emits audio.ready', async () => {
-    let firstPeer: MockWsPeer | null = null;
-    const bidiAudioChunks: string[] = [];
-
-    const mockServer = await startMockWsServer((peer, hooks) => {
-      hooks.onJson((msg) => {
-        if (peer.url.includes('/interactions/live')) {
-          if (!firstPeer && msg.event_type === 'interaction.create') {
-            firstPeer = peer;
-            peer.sendJson({ interaction_id: 'v1_goaway_1', event_type: 'interaction.created' });
-            return;
-          }
-          // After goAway, interactions_live endpoint rejects so reconnect falls back to bidi
-          peer.sendJson({
-            event_type: 'error',
-            error: { message: 'Interactions live temporarily unavailable' },
-          });
-          peer.close(1011, 'Temporarily unavailable');
-          return;
-        }
-        // BidiGenerateContent fallback succeeds
-        if ('setup' in msg) {
-          peer.sendJson({ setupComplete: {} });
-          return;
-        }
-        const rt = msg.realtimeInput as { mediaChunks?: Array<{ data?: string }> } | undefined;
-        for (const chunk of rt?.mediaChunks ?? []) {
-          if (typeof chunk.data === 'string') {
-            bidiAudioChunks.push(chunk.data);
-          }
-        }
-      });
-    });
-    cleanups.push(() => mockServer.close());
-
-    const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'auto',
-      allowBidiFallback: true,
-      fallbackBidiModels: [GEMINI_BIDI_FALLBACK_MODELS[0]],
-      maxReconnectAttempts: 2,
-      reconnectBaseDelayMs: 20,
-      reconnectMaxDelayMs: 50,
-      reconnectJitterRatio: 0,
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyFakeGoAwayKey',
-        baseUrl: mockServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => transport.detach());
-
-    const events: ManagedDuplexAudioEvent[] = [];
-    transport.subscribe((ev) => events.push(ev));
-
-    await transport.attach(
-      { sessionId: 'msess_goaway_01' },
-      () => ({ sessionId: 'msess_goaway_01', isRunning: false, recentMessages: [] }),
-    );
-    assert.equal(transport.protocolMode, 'interactions_live');
-
-    // Trigger goAway and wait until transport enters reconnecting, then buffer speech
-    firstPeer!.sendJson({ goAway: { timeLeft: '0s' } });
-    await waitForCondition(
-      () => events.some((e) => e.type === 'audio.reconnecting'),
-      1_500,
-      'audio.reconnecting emitted on goAway',
-    );
-    const speechFrame = Buffer.alloc(1_280, 0x55);
-    transport.sendAudioFrame({
-      pcm16: speechFrame,
-      sampleRateHz: 16_000,
-      channels: 1,
-      timestamp: Date.now(),
-    });
-
-    await waitForCondition(
-      () => events.filter((e) => e.type === 'audio.ready').length >= 2,
-      2_500,
-      'audio.ready emitted after goAway candidate fallback',
-    );
-
-    assert.equal(transport.connected, true);
-    assert.equal(transport.state, 'connected');
-    assert.equal(transport.protocolMode, 'bidi');
-    assert.ok(events.some((e) => e.type === 'audio.reconnecting'));
-    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
-    await waitForCondition(
-      () => bidiAudioChunks.includes(speechFrame.toString('base64')),
-      1_500,
-      'buffered speech drained to fallback bidi socket',
-    );
-
-    await transport.detach();
-  });
-
   it('does not retry non-retryable auth failures (1008 / invalid API key) and emits abnormal audio.closed immediately', async () => {
     let wsAttempts = 0;
     let firstPeer: MockWsPeer | null = null;
@@ -3045,8 +2860,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      allowBidiFallback: false,
       maxReconnectAttempts: 3,
       reconnectBaseDelayMs: 20,
       resolveCredentials: () => ({
@@ -3096,8 +2909,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const wsTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      allowBidiFallback: false,
       handshakeTimeoutMs: 5_000,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeDetachSwitchKey',
@@ -3134,7 +2945,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     };
 
     const rtcTransport = new GeminiLiveDuplexTransport({
-      model: 'gemini-live-1',
       fetchImpl: fetchMock,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeDetachRtcKey',
@@ -3184,8 +2994,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      allowBidiFallback: false,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeSwitchFailKey',
         baseUrl: mockServer.baseUrl,
@@ -3246,7 +3054,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyOverlapMetadataTest_01',
         baseUrl: mockServer.baseUrl,
@@ -3329,6 +3136,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     assert.match(sysInst, /active_tool: shell/);
     assert.match(sysInst, /open_windows_count: 1/);
     assert.match(sysInst, /User prefers concise technical answers\./);
+    assert.doesNotMatch(sysInst, /Usual language:/i);
+    assert.match(sysInst, /bilingual in Chinese and English/i);
     assert.match(sysInst, /approximate_location: San Francisco, CA/);
 
     // 2. handleRequiresReconnection: parallel metadata + { includeStageFrame: false }
@@ -3369,7 +3178,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     // 4. Backward compatibility: custom getSnapshot ignoring options and returning stageFrame
     // delivers stageFrame asynchronously via sendVideoFrame(frame, { force: true }) after handshake
     const legacyTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyLegacyStageFrameTest_01',
         baseUrl: mockServer.baseUrl,
@@ -3391,404 +3199,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     );
     assert.equal(videoPayloads[0]?.data, tinyJpegB64);
     await legacyTransport.detach();
-  });
-
-  it('staggers Happy Eyeballs fallback probes when primary stalls, cleans up every losing mock socket with close(1000), and emits zero duplicate events', async () => {
-    interface TrackedMockSocket {
-      url: string;
-      readyState: number;
-      binaryType?: string;
-      activeListeners: Map<string, Set<(ev: unknown) => void>>;
-      addedCount: number;
-      removedCount: number;
-      closeCalls: Array<{ code?: number; reason?: string }>;
-      sent: string[];
-      addEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
-      removeEventListener(type: 'open' | 'message' | 'close' | 'error', fn: (ev: unknown) => void): void;
-      send(data: string | Uint8Array | ArrayBuffer): void;
-      close(code?: number, reason?: string): void;
-      emitEvent(type: 'open' | 'message' | 'close' | 'error', ev: unknown): void;
-    }
-
-    const createdSockets: TrackedMockSocket[] = [];
-    const createdAt: number[] = [];
-
-    const transport = new GeminiLiveDuplexTransport({
-      handshakeTimeoutMs: 2_000,
-      probeStaggerMs: 80,
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyStaggerCleanupMock_01',
-        baseUrl: 'https://mock.local/v1beta',
-      }),
-      createWebSocket: (url) => {
-        const sock: TrackedMockSocket = {
-          url,
-          readyState: 0,
-          activeListeners: new Map(),
-          addedCount: 0,
-          removedCount: 0,
-          closeCalls: [],
-          sent: [],
-          addEventListener(type, fn) {
-            if (!this.activeListeners.has(type)) {
-              this.activeListeners.set(type, new Set());
-            }
-            this.activeListeners.get(type)!.add(fn);
-            this.addedCount += 1;
-          },
-          removeEventListener(type, fn) {
-            if (this.activeListeners.get(type)?.delete(fn)) {
-              this.removedCount += 1;
-            }
-          },
-          send(data) {
-            this.sent.push(String(data));
-            // Candidate 0 (interactions_live) stalls forever; candidate 1 (bidi) replies in 25ms
-            if (this.url.includes('BidiGenerateContent')) {
-              setTimeout(() => {
-                if (this.readyState === 1) {
-                  this.emitEvent('message', { data: JSON.stringify({ setupComplete: {} }) });
-                }
-              }, 25);
-            }
-          },
-          close(code, reason) {
-            this.closeCalls.push({ code, reason });
-            this.readyState = 3;
-          },
-          emitEvent(type, ev) {
-            for (const fn of [...(this.activeListeners.get(type) ?? [])]) {
-              fn(ev);
-            }
-          },
-        };
-
-        createdSockets.push(sock);
-        createdAt.push(Date.now());
-        setTimeout(() => {
-          if (sock.readyState === 0) {
-            sock.readyState = 1;
-            sock.emitEvent('open', {});
-          }
-        }, 5);
-        return sock;
-      },
-    });
-    cleanups.push(() => transport.detach());
-
-    const events: ManagedDuplexAudioEvent[] = [];
-    transport.subscribe((ev) => events.push(ev));
-
-    const startedAt = Date.now();
-    await transport.attach({ sessionId: 'msess_stagger_mock' }, () => ({
-      sessionId: 'msess_stagger_mock',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    const elapsedMs = Date.now() - startedAt;
-
-    assert.equal(transport.connected, true);
-    assert.equal(transport.protocolMode, 'bidi');
-    assert.equal(transport.modelId, GEMINI_BIDI_FALLBACK_MODELS[0]);
-    assert.equal(createdSockets.length, 2, 'Candidate 2 must never be launched once Candidate 1 wins');
-    assert.ok(
-      elapsedMs < 600,
-      `Staggered fallback must settle near staggerMs + handshake (~110ms), not timeout (2000ms); got ${elapsedMs}ms`,
-    );
-    assert.ok(
-      createdAt[1]! - createdAt[0]! >= 60,
-      `Candidate 1 must launch after stagger delay (~80ms), delta=${createdAt[1]! - createdAt[0]!}ms`,
-    );
-
-    // Verify losing Candidate 0 socket had all listeners removed and close(1000) called
-    const loser = createdSockets[0]!;
-    assert.equal(loser.closeCalls.length, 1);
-    assert.equal(loser.closeCalls[0]?.code, 1000);
-    assert.equal(loser.addedCount, 4);
-    assert.equal(loser.removedCount, 4);
-    for (const set of loser.activeListeners.values()) {
-      assert.equal(set.size, 0, 'Every listener on losing probe socket must be removed');
-    }
-
-    // Even if losing socket tries to emit late close/error events, zero duplicate events occur
-    loser.emitEvent('error', { message: 'late error from loser' });
-    loser.emitEvent('close', { code: 1006, reason: 'late close from loser' });
-    assert.equal(events.filter((e) => e.type === 'audio.ready').length, 1);
-    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
-    assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
-
-    await transport.detach();
-  });
-
-  it('defaults to gemini-live-1 with 0ms pre-roll burst flush while preserving 16ms paced flushing for explicit gemini-live-duplex-1', async () => {
-    const createModels: string[] = [];
-    const flushTimestampsByConn: number[][] = [];
-    const audioChunksByConn: string[][] = [];
-
-    const mockServer = await startMockWsServer((peer, hooks) => {
-      const connIdx = flushTimestampsByConn.length;
-      flushTimestampsByConn.push([]);
-      audioChunksByConn.push([]);
-      hooks.onJson((msg) => {
-        if (msg.event_type === 'interaction.create') {
-          createModels.push(String(msg.model ?? ''));
-          peer.sendJson({
-            interaction_id: `int_preroll_mode_${connIdx}`,
-            event_type: 'interaction.created',
-          });
-        } else if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
-          flushTimestampsByConn[connIdx]!.push(Date.now());
-          audioChunksByConn[connIdx]!.push(msg.data);
-        }
-      });
-    });
-    cleanups.push(() => mockServer.close());
-
-    // Build 12,800 bytes (400 ms > 6,400 B paced threshold) of pre-roll speech
-    const makePreRollFrames = () => {
-      const frames: Buffer[] = [];
-      for (let i = 0; i < 20; i += 1) {
-        frames.push(Buffer.alloc(640, (i % 90) + 5));
-      }
-      return frames;
-    };
-
-    // 1. Default transport (no explicit model) -> selects gemini-live-1 & bursts in 0ms
-    const defaultTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyDefaultModelBurst_01',
-        baseUrl: mockServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => defaultTransport.detach());
-
-    const defaultFrames = makePreRollFrames();
-    for (let i = 0; i < defaultFrames.length; i += 1) {
-      defaultTransport.sendAudioFrame({
-        pcm16: new Uint8Array(defaultFrames[i]!),
-        sampleRateHz: 16_000,
-        channels: 1,
-        timestamp: Date.now() + i * 20,
-      });
-    }
-
-    await defaultTransport.attach({ sessionId: 'msess_default_burst' }, () => ({
-      sessionId: 'msess_default_burst',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    // Live frame right after attach must stay strictly after buffered pre-roll
-    const liveFrame = Buffer.alloc(640, 0x7e);
-    defaultTransport.sendAudioFrame({
-      pcm16: new Uint8Array(liveFrame),
-      sampleRateHz: 16_000,
-      channels: 1,
-      timestamp: Date.now() + 500,
-    });
-
-    await waitForCondition(
-      () => audioChunksByConn[0]!.length >= 19,
-      500,
-      '8 VAD prime + 10 burst pre-roll + 1 live frame on default gemini-live-1',
-    );
-    assert.equal(defaultTransport.modelId, GEMINI_LIVE_MULTILINGUAL_MODEL);
-    assert.equal(createModels[0], 'gemini-live-1');
-    for (let i = 0; i < 8; i += 1) {
-      assert.equal(audioChunksByConn[0]![i], GEMINI_LIVE_VAD_PRIME_40MS_BASE64);
-    }
-    const defaultSpeechOut = Buffer.concat(
-      audioChunksByConn[0]!.slice(8, 19).map((b64) => Buffer.from(b64, 'base64')),
-    );
-    assert.equal(
-      Buffer.compare(defaultSpeechOut, Buffer.concat([...defaultFrames, liveFrame])),
-      0,
-      'Default gemini-live-1 must flush VAD prime -> pre-roll FIFO -> live frame bit-for-bit',
-    );
-    const defaultSpanMs = flushTimestampsByConn[0]![17]! - flushTimestampsByConn[0]![8]!;
-    assert.ok(
-      defaultSpanMs < 100,
-      `Default gemini-live-1 pre-roll flush must burst immediately (span=${defaultSpanMs}ms)`,
-    );
-    await defaultTransport.detach();
-
-    // 2. Explicit gemini-live-duplex-1 transport -> retains 16 ms paced flushing
-    const duplexTransport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
-      preferredMode: 'interactions_live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyExplicitDuplexPaced_01',
-        baseUrl: mockServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => duplexTransport.detach());
-
-    const duplexFrames = makePreRollFrames();
-    for (let i = 0; i < duplexFrames.length; i += 1) {
-      duplexTransport.sendAudioFrame({
-        pcm16: new Uint8Array(duplexFrames[i]!),
-        sampleRateHz: 16_000,
-        channels: 1,
-        timestamp: Date.now() + i * 20,
-      });
-    }
-
-    await duplexTransport.attach({ sessionId: 'msess_duplex_paced' }, () => ({
-      sessionId: 'msess_duplex_paced',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    await waitForCondition(
-      () => audioChunksByConn[1]!.length >= 18,
-      1_500,
-      '8 VAD prime + 10 paced pre-roll frames on explicit gemini-live-duplex-1',
-    );
-    assert.equal(duplexTransport.modelId, GEMINI_LIVE_DUPLEX_DEFAULT_MODEL);
-    assert.equal(createModels[1], 'gemini-live-duplex-1');
-    const duplexSpanMs = flushTimestampsByConn[1]![17]! - flushTimestampsByConn[1]![8]!;
-    assert.ok(
-      duplexSpanMs >= 100,
-      `Explicit gemini-live-duplex-1 must retain 16ms paced flushing (span=${duplexSpanMs}ms)`,
-    );
-    await duplexTransport.detach();
-  });
-
-  it('benchmark: confirms staggered cold-start stall reduction and 3-second pre-roll flush speedup', async () => {
-    // Part 1: Cold-start stall reduction (primary stalls forever, fallback responds in 40ms)
-    // Production defaults: handshakeTimeoutMs = 3,800ms, probeStaggerMs = 900ms
-    const stallServer = await startMockWsServer((peer, hooks) => {
-      hooks.onJson((msg) => {
-        if (msg.event_type === 'interaction.create') {
-          // Intentionally stall primary candidate (never reply)
-          return;
-        }
-        if ('setup' in msg) {
-          setTimeout(() => {
-            peer.sendJson({ setupComplete: {} });
-          }, 40);
-        }
-      });
-    });
-    cleanups.push(() => stallServer.close());
-
-    const staggeredTransport = new GeminiLiveDuplexTransport({
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyBenchStaggerCold_01',
-        baseUrl: stallServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => staggeredTransport.detach());
-
-    const coldStartMs = Date.now();
-    await staggeredTransport.attach({ sessionId: 'msess_bench_cold' }, () => ({
-      sessionId: 'msess_bench_cold',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    const staggeredConnectMs = Date.now() - coldStartMs;
-    assert.equal(staggeredTransport.protocolMode, 'bidi');
-    // Serial probing would wait 3,800ms + 40ms = 3,840ms; staggered finishes around 940ms
-    assert.ok(
-      staggeredConnectMs < 1_800,
-      `Staggered cold start must beat 3,800ms serial timeout window cleanly (took ${staggeredConnectMs}ms)`,
-    );
-    await staggeredTransport.detach();
-
-    // Part 2: 3-second pre-roll buffer (96,000 bytes @ 16 kHz Int16LE = 75 x 1,280B chunks)
-    // Compare default gemini-live-1 (0ms burst) vs legacy gemini-live-duplex-1 (16ms pacing)
-    const receivedBytesByConn: number[] = [];
-    const prerollServer = await startMockWsServer((peer, hooks) => {
-      const idx = receivedBytesByConn.length;
-      receivedBytesByConn.push(0);
-      let vadPrimeSeen = 0;
-      hooks.onJson((msg) => {
-        if (msg.event_type === 'interaction.create') {
-          peer.sendJson({
-            interaction_id: `int_bench_preroll_${idx}`,
-            event_type: 'interaction.created',
-          });
-        } else if (msg.event_type === 'input.audio.append' && typeof msg.data === 'string') {
-          if (vadPrimeSeen < 8) {
-            vadPrimeSeen += 1;
-            return;
-          }
-          receivedBytesByConn[idx] =
-            (receivedBytesByConn[idx] ?? 0) + Buffer.from(msg.data, 'base64').byteLength;
-        }
-      });
-    });
-    cleanups.push(() => prerollServer.close());
-
-    const threeSecBytes = 3 * 16_000 * 2; // 96,000 bytes (150 x 640B 20ms frames)
-    const enqueueThreeSecPreRoll = (t: GeminiLiveDuplexTransport) => {
-      for (let i = 0; i < 150; i += 1) {
-        t.sendAudioFrame({
-          pcm16: new Uint8Array(Buffer.alloc(640, (i % 120) + 1)),
-          sampleRateHz: 16_000,
-          channels: 1,
-          timestamp: Date.now() + i * 20,
-        });
-      }
-    };
-
-    // Before: explicit gemini-live-duplex-1 with 16ms paced flush
-    const beforeTransport = new GeminiLiveDuplexTransport({
-      model: GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
-      preferredMode: 'interactions_live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyBenchPreRollBefore_01',
-        baseUrl: prerollServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => beforeTransport.detach());
-    enqueueThreeSecPreRoll(beforeTransport);
-    const beforeStart = Date.now();
-    await beforeTransport.attach({ sessionId: 'msess_bench_before' }, () => ({
-      sessionId: 'msess_bench_before',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    await waitForCondition(
-      () => (receivedBytesByConn[0] ?? 0) >= threeSecBytes,
-      3_500,
-      '3-second pre-roll paced flush on gemini-live-duplex-1',
-    );
-    const beforeFlushMs = Date.now() - beforeStart;
-    await beforeTransport.detach();
-
-    // After: default gemini-live-1 with 0ms burst flush
-    const afterTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyBenchPreRollAfter_01',
-        baseUrl: prerollServer.baseUrl,
-      }),
-    });
-    cleanups.push(() => afterTransport.detach());
-    enqueueThreeSecPreRoll(afterTransport);
-    const afterStart = Date.now();
-    await afterTransport.attach({ sessionId: 'msess_bench_after' }, () => ({
-      sessionId: 'msess_bench_after',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    await waitForCondition(
-      () => (receivedBytesByConn[1] ?? 0) >= threeSecBytes,
-      1_000,
-      '3-second pre-roll immediate flush on default gemini-live-1',
-    );
-    const afterFlushMs = Date.now() - afterStart;
-    await afterTransport.detach();
-
-    const flushSpeedupMs = beforeFlushMs - afterFlushMs;
-    assert.ok(
-      afterFlushMs < 200,
-      `Default gemini-live-1 must flush 3s pre-roll immediately (took ${afterFlushMs}ms)`,
-    );
-    assert.ok(
-      flushSpeedupMs >= 1_000,
-      `Expected >=1,000ms pre-roll flush speedup for 3s buffer (before=${beforeFlushMs}ms, after=${afterFlushMs}ms, speedup=${flushSpeedupMs}ms)`,
-    );
   });
 
   it('clears buffered transcripts on output.interrupted with zero leaked text on subsequent turns', async () => {
@@ -3853,180 +3263,14 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transport.detach();
   });
 
-  it('handles Bidi toolCallCancellation and tool_call_cancellation by suppressing toolResponse for cancelled calls', async () => {
-    const upstreamPayloads: Record<string, unknown>[] = [];
-    let peerRef: MockWsPeer | null = null;
-    let releaseCancelledCall1!: () => void;
-    let releaseCancelledCall2!: () => void;
-    const gate1 = new Promise<void>((r) => {
-      releaseCancelledCall1 = r;
-    });
-    const gate2 = new Promise<void>((r) => {
-      releaseCancelledCall2 = r;
-    });
-
-    const server = await startMockWsServer((peer, hooks) => {
-      peerRef = peer;
-      hooks.onJson((msg) => {
-        upstreamPayloads.push(msg);
-        if ('setup' in msg) {
-          peer.sendJson({ setupComplete: {} });
-        }
-      });
-    });
-    cleanups.push(() => server.close());
-
-    const transport = new GeminiLiveDuplexTransport({
-      model: 'models/gemini-4-live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyFakeBidiCancelKey',
-        baseUrl: server.baseUrl,
-      }),
-      workerBridge: {
-        dispatchOrSteer: async ({ instruction }) => {
-          if (instruction === 'slow-cancel-1') await gate1;
-          if (instruction === 'slow-cancel-2') await gate2;
-          return {
-            accepted: true,
-            sessionId: 'sess_bidi_cancel',
-            action: 'dispatched',
-            status: 'running',
-          };
-        },
-        stopWorker: async () => ({
-          stopped: true,
-          sessionId: 'sess_bidi_cancel',
-          status: 'cancelled',
-        }),
-      },
-    });
-
-    await transport.attach(
-      { sessionId: 'sess_bidi_cancel', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
-      () => ({ sessionId: 'sess_bidi_cancel', isRunning: false, recentMessages: [] }),
-    );
-    const activePeer = peerRef as MockWsPeer | null;
-    assert.ok(activePeer);
-
-    // Send 3 tool calls: call_cancel_camel, call_cancel_snake, and call_keep
-    activePeer.sendJson({
-      toolCall: {
-        functionCalls: [
-          { id: 'call_cancel_camel', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-1' } },
-          { id: 'call_cancel_snake', name: 'dispatch_or_steer_worker', args: { instruction: 'slow-cancel-2' } },
-          { id: 'call_keep', name: 'dispatch_or_steer_worker', args: { instruction: 'fast-keep' } },
-        ],
-      },
-    });
-
-    // Wait briefly so all 3 calls are registered in-flight
-    await new Promise((r) => setTimeout(r, 30));
-
-    // Cancel via camelCase and snake_case cancellation frames
-    activePeer.sendJson({ toolCallCancellation: { ids: ['call_cancel_camel'] } });
-    activePeer.sendJson({ tool_call_cancellation: { ids: ['call_cancel_snake'] } });
-    await new Promise((r) => setTimeout(r, 20));
-
-    // Now let the cancelled tools finish — their toolResponses must be suppressed!
-    releaseCancelledCall1();
-    releaseCancelledCall2();
-    await new Promise((r) => setTimeout(r, 60));
-
-    const toolResponses = upstreamPayloads.filter((m) => 'toolResponse' in m);
-    const responseIds = toolResponses.flatMap((m) => {
-      const tr = m.toolResponse as { functionResponses?: Array<{ id?: string }> };
-      return (tr.functionResponses ?? []).map((fr) => fr.id);
-    });
-    assert.deepEqual(
-      responseIds,
-      ['call_keep'],
-      'Only the non-cancelled call_keep may emit a toolResponse frame',
-    );
-
-    await transport.detach();
-  });
-
-  it('reconciles non-prefix Bidi inputTranscription revisions without duplicating words', async () => {
-    const events: ManagedDuplexAudioEvent[] = [];
-    let peerRef: MockWsPeer | null = null;
-    const server = await startMockWsServer((peer, hooks) => {
-      peerRef = peer;
-      hooks.onJson((msg) => {
-        if ('setup' in msg) {
-          peer.sendJson({ setupComplete: {} });
-        }
-      });
-    });
-    cleanups.push(() => server.close());
-
-    const transport = new GeminiLiveDuplexTransport({
-      model: 'models/gemini-4-live',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyFakeBidiTranscriptKey',
-        baseUrl: server.baseUrl,
-      }),
-    });
-    transport.subscribe((ev) => events.push(ev));
-
-    await transport.attach(
-      { sessionId: 'sess_bidi_tr', inputSampleRateHz: 16000, outputSampleRateHz: 24000 },
-      () => ({ sessionId: 'sess_bidi_tr', isRunning: false, recentMessages: [] }),
-    );
-    const activePeer = peerRef as MockWsPeer | null;
-    assert.ok(activePeer);
-
-    // 1. Non-prefix revision (word corrected mid-utterance) + exact duplicate + final revision
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'show me beat coin' } },
-    });
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'show me beat coin' } },
-    });
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'show me bitcoin price', finished: true } },
-    });
-
-    // 2. Suffix-prefix overlap revision on a new turn
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'open the weather' } },
-    });
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'weather app', finished: true } },
-    });
-
-    // 3. Disjoint incremental chunks still concatenate cleanly
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'Hello ' } },
-    });
-    activePeer.sendJson({
-      serverContent: { inputTranscription: { text: 'world', finished: true } },
-    });
-
-    await new Promise((r) => setTimeout(r, 80));
-
-    const finals = events
-      .filter((e): e is Extract<ManagedDuplexAudioEvent, { type: 'audio.transcript.input' }> =>
-        e.type === 'audio.transcript.input' && e.final,
-      )
-      .map((e) => e.text);
-
-    assert.deepEqual(finals, [
-      'show me bitcoin price',
-      'open the weather app',
-      'Hello world',
-    ]);
-
-    await transport.detach();
-  });
-
   it('aborts in-flight prepareWebRtcInteraction fetch via options.signal and prevents late responses from overwriting WebSocket fallback state', async () => {
     let fetchSignalAborted = false;
     let resolveLateFetch: ((res: Response) => void) | null = null;
 
     const mockWs = await startMockWsServer((peer, hooks) => {
       hooks.onJson((msg) => {
-        if (msg.setup) {
-          peer.sendJson({ setupComplete: {} }, false);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ event_type: 'interaction.created', interaction_id: 'int_ws_fallback_1' }, false);
         }
       });
     });
@@ -4035,12 +3279,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     });
 
     const transport = new GeminiLiveDuplexTransport({
-      model: 'gemini-live-1',
-      preferredMode: 'bidi',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyTestAbortGuardKey',
         baseUrl: mockWs.baseUrl,
-        model: 'models/gemini-4-live',
       }),
       fetchImpl: (async (_url, init) => {
         const sig = init?.signal;
@@ -4076,7 +3317,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const triggerLateFetchResolve = resolveLateFetch as ((res: Response) => void) | null;
     assert.ok(triggerLateFetchResolve, 'prepareWebRtcInteraction fetch should be in flight');
 
-    // Simulate fallback: abort setup, advance epoch, reset WebRTC bridge, and attach WebSocket (bidi mode)
+    // Simulate fallback: abort setup, advance epoch, reset WebRTC bridge, and attach WebSocket
     activeEpoch = 2;
     abortController.abort(new Error('webrtc_fallback'));
     assert.equal(fetchSignalAborted, true, 'aborting options.signal must abort the in-flight REST fetch');
@@ -4086,7 +3327,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       () => ({ sessionId: 'msess_late_guard', isRunning: false, recentMessages: [] }),
     );
     assert.equal(transport.transportKind, 'websocket');
-    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.protocolMode, 'interactions_live');
     const modelBeforeLateResolve = transport.modelId;
     const interactionBeforeLateResolve = transport.currentInteractionId;
 
@@ -4100,72 +3341,9 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     await assert.rejects(prepPromise, /aborted/i);
     assert.equal(transport.transportKind, 'websocket');
-    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.protocolMode, 'interactions_live');
     assert.equal(transport.modelId, modelBeforeLateResolve);
     assert.equal(transport.currentInteractionId, interactionBeforeLateResolve);
-    await transport.detach();
-  });
-
-  it('queueWebRtcAnnouncePrompt holds [BOOTSTRAP_WAKE] until interaction.connected and flushes after 2,800ms fallback if interaction.connected never arrives', async (t) => {
-    const transport = new GeminiLiveDuplexTransport({
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyFakeBootstrapWebRtcKey',
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-      }),
-    });
-    cleanups.push(() => transport.detach());
-
-    // Part 1: queued [BOOTSTRAP_WAKE] waits for interaction.connected and flushes immediately on arrival
-    const sentImmediate: Array<Record<string, unknown>> = [];
-    transport.attachWebRtcDataChannelBridge(
-      (payload) => {
-        sentImmediate.push(payload);
-        return true;
-      },
-      { emitReady: false },
-    );
-
-    const wakePrompt = '[BOOTSTRAP_WAKE] You have just awakened for the first time.';
-    assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
-    assert.equal(
-      sentImmediate.length,
-      0,
-      '[BOOTSTRAP_WAKE] must be buffered before interaction.connected arrives',
-    );
-
-    transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
-    assert.equal(sentImmediate.length, 1);
-    assert.equal(sentImmediate[0]?.event_type, 'input');
-    const content = sentImmediate[0]?.content as Array<{ type?: string; text?: string }> | undefined;
-    assert.equal(content?.[0]?.text, wakePrompt);
-
-    // Part 2: if interaction.connected never arrives, bounded 2,800ms fallback flushes once
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    try {
-      const sentFallback: Array<Record<string, unknown>> = [];
-      transport.attachWebRtcDataChannelBridge(
-        (payload) => {
-          sentFallback.push(payload);
-          return true;
-        },
-        { emitReady: false },
-      );
-
-      assert.equal(transport.queueWebRtcAnnouncePrompt(wakePrompt), true);
-      t.mock.timers.tick(2_799);
-      assert.equal(sentFallback.length, 0, 'Must not flush before 2,800ms fallback elapses');
-
-      t.mock.timers.tick(1);
-      assert.equal(sentFallback.length, 1, 'Must flush queued prompt at 2,800ms bounded fallback');
-      assert.equal(sentFallback[0]?.event_type, 'input');
-
-      // Late interaction.connected must NOT duplicate the already-flushed prompt
-      transport.handleExternalUpstreamEvent({ event_type: 'interaction.connected' });
-      assert.equal(sentFallback.length, 1);
-    } finally {
-      t.mock.timers.reset();
-    }
-
     await transport.detach();
   });
 
@@ -4186,8 +3364,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
         apiKey: 'AIzaSyFakeMetadataTimeoutKey00001',
         baseUrl: server.baseUrl,
       }),
-      preferredMode: 'interactions_live',
-      model: 'gemini-live-1',
       connectMetadataTimeoutMs: 80,
       workerBridge: {
         dispatchOrSteer: async ({ sessionId }) => ({
@@ -4270,7 +3446,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     const events: ManagedDuplexAudioEvent[] = [];
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeMidConnectWsKey',
         baseUrl: server.baseUrl,
@@ -4443,7 +3618,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       'queued Fenrir voice switch applied after Puck renegotiation completed',
     );
     assert.equal(renegotiations[2]?.voice, 'Fenrir');
-    assert.ok(renegotiations[2]?.announcePrompt, 'Final voice switch should include announcePrompt');
     assert.deepEqual(requestedVoices, ['Aoede', 'Kore', 'Puck', 'Fenrir']);
     await transport.detach();
   });
@@ -4484,7 +3658,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     const wsEvents: ManagedDuplexAudioEvent[] = [];
     const wsTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       sharedCapabilities: sharedCapabilities as never,
       onToolCall: (t) => toolTelemetry.push(t),
       resolveCredentials: () => ({
@@ -4612,7 +3785,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     const eventsA: ManagedDuplexAudioEvent[] = [];
     const transportA = new GeminiLiveDuplexTransport({
-      preferredMode: 'auto',
       handshakeTimeoutMs: 1_500,
       maxReconnectAttempts: 3,
       maxReconnectElapsedMs: 550,
@@ -4702,7 +3874,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     let credCallsB = 0;
     const eventsB: ManagedDuplexAudioEvent[] = [];
     const transportB = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       maxReconnectAttempts: 2,
       maxReconnectElapsedMs: 2_000,
       reconnectBaseDelayMs: 20,
@@ -4739,7 +3910,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     await transportB.detach();
   });
 
-  it('guards synchronous ws.send errors in sendAudioFrame and sendVideoFrame across interactions_live, bidi, and webrtc modes', async () => {
+  it('guards synchronous ws.send errors in sendAudioFrame and sendVideoFrame across interactions_live and webrtc modes', async () => {
     const tinyJpegB64 = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
     const pcmFrame = {
       pcm16: new Uint8Array(Buffer.alloc(640, 0x1a)),
@@ -4748,7 +3919,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       timestamp: Date.now(),
     };
 
-    const createThrowingSocketFactory = (mode: 'interactions_live' | 'bidi') => {
+    const createThrowingSocketFactory = () => {
       let shouldThrow = false;
       let throwCount = 0;
       const factory = () => {
@@ -4774,7 +3945,7 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
               throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
             }
             const parsed = JSON.parse(String(data)) as Record<string, unknown>;
-            if (mode === 'interactions_live' && parsed.event_type === 'interaction.create') {
+            if (parsed.event_type === 'interaction.create') {
               queueMicrotask(() => {
                 if (sock.readyState === 1) {
                   emit('message', {
@@ -4783,12 +3954,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
                       event_type: 'interaction.created',
                     }),
                   });
-                }
-              });
-            } else if (mode === 'bidi' && 'setup' in parsed) {
-              queueMicrotask(() => {
-                if (sock.readyState === 1) {
-                  emit('message', { data: JSON.stringify({ setupComplete: {} }) });
                 }
               });
             }
@@ -4815,9 +3980,8 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     };
 
     // 1. interactions_live mode
-    const ilMock = createThrowingSocketFactory('interactions_live');
+    const ilMock = createThrowingSocketFactory();
     const ilTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyCloseRaceTestIL_01',
         baseUrl: 'https://mock.local/v1beta',
@@ -4836,37 +4000,10 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       ilTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
       false,
     );
-    assert.equal(ilTransport.notifySystemEvent('close race check'), false);
-    assert.equal(ilMock.getThrowCount(), 3);
+    assert.equal(ilMock.getThrowCount(), 2);
     await ilTransport.detach();
 
-    // 2. bidi mode
-    const bidiMock = createThrowingSocketFactory('bidi');
-    const bidiTransport = new GeminiLiveDuplexTransport({
-      preferredMode: 'bidi',
-      resolveCredentials: () => ({
-        apiKey: 'AIzaSyCloseRaceTestBidi_01',
-        baseUrl: 'https://mock.local/v1beta',
-      }),
-      createWebSocket: bidiMock.factory,
-    });
-    cleanups.push(() => bidiTransport.detach());
-    await bidiTransport.attach({ sessionId: 'msess_close_race_bidi' }, () => ({
-      sessionId: 'msess_close_race_bidi',
-      isRunning: false,
-      recentMessages: [],
-    }));
-    bidiMock.enableThrow();
-    assert.doesNotThrow(() => bidiTransport.sendAudioFrame(pcmFrame));
-    assert.equal(
-      bidiTransport.sendVideoFrame({ mimeType: 'image/jpeg', data: tinyJpegB64 }, { force: true }),
-      false,
-    );
-    assert.equal(bidiTransport.notifySystemEvent('close race check'), false);
-    assert.equal(bidiMock.getThrowCount(), 3);
-    await bidiTransport.detach();
-
-    // 3. webrtc mode externalEventSender throw
+    // 2. webrtc mode externalEventSender throw
     const webrtcTransport = new GeminiLiveDuplexTransport({
       resolveCredentials: () => ({
         apiKey: 'AIzaSyCloseRaceTestWebRtc_01',
@@ -4893,7 +4030,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     const deliveredAudioBase64: string[] = [];
 
     const transport = new GeminiLiveDuplexTransport({
-      preferredMode: 'interactions_live',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyPreConnectThrowTest_01',
         baseUrl: 'https://mock.local/v1beta',
@@ -5024,7 +4160,6 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
 
     try {
       const transport = new GeminiLiveDuplexTransport({
-        preferredMode: 'interactions_live',
         resolveCredentials: () => ({
           apiKey: 'AIzaSyStageMicrotaskThrow_01',
           baseUrl: 'https://mock.local/v1beta',
@@ -5100,6 +4235,706 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
       await transport.detach();
     } finally {
       process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  it('enforces concise (<1200 char) silent-command prompt, latest-utterance language matching, Task Desktop script escalation, repeat<=80 clamping, and 10-turn silent seeding', async () => {
+    assert.ok(
+      LIVE_VOICE_SYSTEM_INSTRUCTION.length < 1_200,
+      `LIVE_VOICE_SYSTEM_INSTRUCTION must stay < 1200 chars, got ${LIVE_VOICE_SYSTEM_INSTRUCTION.length}`,
+    );
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /latest spoken language/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /completely silent/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /dispatch_or_steer_worker/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /Task Desktop/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /CAN directly see and control/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /never say you cannot play games/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /cannot see the screen/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /open it themselves/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /open_url_or_app/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /never press unsolicited keys/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /Never claim to open, click, restart, play, or speed up/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /browser_action.*click_text/i);
+    assert.match(LIVE_VOICE_SYSTEM_INSTRUCTION, /activeDialog/i);
+    assert.doesNotMatch(LIVE_VOICE_SYSTEM_INSTRUCTION, /\b2048\b|play2048/i);
+
+    const wireFrames: Record<string, unknown>[] = [];
+    const seenDesktopInputs: Array<Record<string, unknown>> = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        wireFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_skydive_01', event_type: 'interaction.created' });
+          peer.sendJson({
+            event_type: 'function_call',
+            call_id: 'fc_repeat_cap',
+            name: 'desktop_input',
+            arguments: {
+              action: 'key',
+              keys: ['ArrowLeft', 'ArrowDown'],
+              intervalMs: 10,
+              repeat: 120,
+            },
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const twelveTurns = Array.from({ length: 12 }, (_, idx) => ({
+      role: (idx % 2 === 0 ? 'user' : 'model') as 'user' | 'model',
+      text: `Turn ${idx + 1}`,
+    }));
+
+    const transport = new GeminiLiveDuplexTransport({
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSySkyDivePromptTest_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        desktopInput: async (input) => {
+          seenDesktopInputs.push(input as unknown as Record<string, unknown>);
+          return { ok: true };
+        },
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
+        getStageExtras: () => ({
+          openWindows: [],
+          recentConversationTurns: twelveTurns,
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_skydive_01' }, () => ({
+      sessionId: 'msess_skydive_01',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    await waitForCondition(
+      () => seenDesktopInputs.length === 1,
+      1_500,
+      'desktop_input repeat clamp call',
+    );
+    assert.equal(seenDesktopInputs[0]?.repeat, 80);
+    assert.equal(seenDesktopInputs[0]?.intervalMs, 15);
+
+    const createFrame = wireFrames.find((m) => m.event_type === 'interaction.create')!;
+    assert.equal(createFrame.input_mode, 'silent');
+    const seeded = createFrame.input as Array<{ type: string; content: Array<{ text: string }> }>;
+    assert.equal(
+      seeded.length,
+      2,
+      'Must pack last 10 turns into 1 archived user_input memory block plus 1 live-desktop grounding boundary',
+    );
+    const archiveText = seeded[0]?.content[0]?.text ?? '';
+    assert.equal(archiveText.includes('Turn 2'), false, 'Only last 10 turns (Turn 3..Turn 12) must be kept');
+    assert.equal(archiveText.includes('Turn 3'), true);
+    assert.equal(archiveText.includes('Turn 12'), true);
+    assert.match(seeded[1]?.content[0]?.text ?? '', /Live session boundary.*0 open windows/i);
+
+    const tools = createFrame.tools as Array<{ name: string; description: string }>;
+    const dispatchTool = tools.find((t) => t.name === 'dispatch_or_steer_worker')!;
+    assert.match(dispatchTool.description, /Task Desktop/i);
+    assert.match(dispatchTool.description, /script/i);
+    const browserActionTool = tools.find((t) => t.name === 'browser_action')!;
+    assert.match(browserActionTool.description, /PRIMARY tool to click any visible webpage button/i);
+    assert.match(browserActionTool.description, /activeDialog/i);
+    const desktopInputTool = tools.find((t) => t.name === 'desktop_input')!;
+    assert.match(desktopInputTool.description, /ALWAYS use `browser_action` \(`click_text`\)/i);
+
+    await transport.detach();
+  });
+
+  it('refreshes live WebSocket context via make-before-break input_mode="silent" without disrupting client audio or emitting illegal mid-session input frames', async () => {
+    let connSeq = 0;
+    let rejectNextRefresh = false;
+    const peers: MockWsPeer[] = [];
+    const seenCreates: Record<string, unknown>[] = [];
+    const seenMsgsByConn: Array<Array<Record<string, unknown>>> = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      const idx = connSeq++;
+      peers.push(peer);
+      seenMsgsByConn[idx] = [];
+      hooks.onJson((msg) => {
+        seenMsgsByConn[idx]!.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          seenCreates.push(msg);
+          if (rejectNextRefresh) {
+            rejectNextRefresh = false;
+            peer.sendJson({ event_type: 'error', error: { message: 'transient refresh error' } });
+            peer.close(1011, 'transient');
+            return;
+          }
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `v1_mbb_${idx + 1}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const liveTurns: Array<{ role: 'user' | 'model'; text: string }> = [
+      { role: 'user', text: '记住暗号蓝鲸3号' },
+      { role: 'model', text: '好的，记住了蓝鲸3号。' },
+    ];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeMbbRefreshKey_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
+        getStageExtras: () => ({
+          openWindows: [],
+          recentConversationTurns: [...liveTurns],
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach({ sessionId: 'msess_mbb_01', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_mbb_01',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(transport.currentInteractionId, 'v1_mbb_1');
+
+    // Simulate an IM text turn completing in mainSession
+    liveTurns.push(
+      { role: 'user', text: '把暗号改成白鸽五号' },
+      { role: 'model', text: '好的，暗号已更新为白鸽五号。' },
+    );
+
+    const readyBefore = events.filter((e) => e.type === 'audio.ready').length;
+    const bargeInBefore = events.filter((e) => e.type === 'audio.barge_in').length;
+    const closedBefore = events.filter((e) => e.type === 'audio.closed').length;
+
+    const swapped = await transport.refreshSilentContext();
+    assert.equal(swapped, true);
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentInteractionId, 'v1_mbb_2');
+    assert.equal(events.filter((e) => e.type === 'audio.ready').length, readyBefore);
+    assert.equal(events.filter((e) => e.type === 'audio.barge_in').length, bargeInBefore);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, closedBefore);
+
+    // Old socket received clean interaction.complete; new socket received input_mode="silent" with updated IM turn
+    await waitForCondition(
+      () => (seenMsgsByConn[0] ?? []).some((m) => m.event_type === 'interaction.complete'),
+      1_000,
+      'old socket closed cleanly with interaction.complete',
+    );
+    const secondCreate = seenCreates[1]!;
+    assert.equal(secondCreate.input_mode, 'silent');
+    assert.equal(
+      JSON.stringify(secondCreate.input).includes('白鸽五号'),
+      true,
+      'Refreshed interaction.create must include latest IM text turn silently',
+    );
+    // Zero illegal mid-session event_type="input" frames on any socket
+    for (const connMsgs of seenMsgsByConn) {
+      assert.equal(
+        connMsgs.some((m) => m.event_type === 'input'),
+        false,
+        'Must never emit illegal mid-session event_type="input"',
+      );
+    }
+
+    // Events from the newly promoted socket flow through cleanly
+    peers[1]!.sendJson({ event_type: 'output.transcript.start', transcript_id: 'tr_m_new', source: 'model' });
+    peers[1]!.sendJson({ event_type: 'output.transcript.delta', transcript_id: 'tr_m_new', text: '现在是白鸽五号。' });
+    peers[1]!.sendJson({ event_type: 'output.transcript.stop', transcript_id: 'tr_m_new' });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.transcript.output' && e.delta.includes('白鸽五号')),
+      1_000,
+      'transcript from promoted socket received',
+    );
+
+    // Failed make-before-break refresh must leave the active socket 100% intact!
+    rejectNextRefresh = true;
+    const failedSwap = await transport.refreshSilentContext();
+    assert.equal(failedSwap, false);
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentInteractionId, 'v1_mbb_2');
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, closedBefore);
+
+    await transport.detach();
+  });
+
+  it('appends an explicit live-desktop grounding boundary after seeded history for BOTH empty desktop (openWindows=[]) and active windows (openWindows=[...]) while keeping system_instruction concise', async () => {
+    const seenCreates: Record<string, unknown>[] = [];
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          seenCreates.push(msg);
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `v1_boundary_${seenCreates.length}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    let mockOpenWindows: Array<{ appId?: string; title?: string; active?: boolean }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBoundaryTestKey_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async ({ sessionId }) => ({
+          accepted: true,
+          sessionId,
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async (sessionId) => ({ stopped: true, sessionId, status: 'cancelled' }),
+        getStageExtras: () => ({
+          openWindows: mockOpenWindows,
+          recentConversationTurns: [
+            { role: 'user', text: '记住秘密代号猎鹰九号' },
+            { role: 'model', text: '好的，已经记住了猎鹰九号，刚才的网页已经关闭。' },
+          ],
+        }),
+      },
+    });
+    cleanups.push(() => transport.detach());
+
+    // Case 1: Empty desktop (openWindows = []) -> empty-desktop boundary + concise SI
+    await transport.attach({ sessionId: 'msess_boundary_empty', voiceName: 'Aoede' }, () => ({
+      sessionId: 'msess_boundary_empty',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    const emptyCreate = seenCreates[0]!;
+    const emptySi = String(emptyCreate.system_instruction ?? '');
+    assert.ok(emptySi.length < 1400, `Expected sysInst < 1400 chars, got ${emptySi.length}`);
+    assert.match(emptySi, /open_windows_count: 0 \(empty desktop; no webpage\/app open\)/);
+    assert.equal(emptyCreate.input_mode, 'silent');
+    const emptyInput = emptyCreate.input as Array<{
+      type: string;
+      content: Array<{ text: string }>;
+    }>;
+    assert.equal(emptyInput.length, 2);
+    assert.equal(emptyInput[0]?.type, 'user_input');
+    assert.equal(
+      emptyInput.some((item) => item.type === 'model_output'),
+      false,
+      'Must never inject Chinese model_output dialogue turns that bias single-word English greetings',
+    );
+    assert.match(emptyInput[0]?.content[0]?.text ?? '', /记住秘密代号猎鹰九号/);
+    assert.equal(emptyInput[1]?.type, 'user_input');
+    assert.match(
+      emptyInput[1]?.content[0]?.text ?? '',
+      /0 open windows \(empty desktop\).*No previously discussed webpage, app, or game is open right now.*Hello\?.*reply strictly in English/i,
+    );
+
+    // Case 2: Active window open (openWindows = [{ appId: 'chromium', title: 'Docs Portal', active: true }])
+    mockOpenWindows = [{ appId: 'chromium', title: 'Docs Portal', active: true }];
+    const refreshed = await transport.refreshSilentContext();
+    assert.equal(refreshed, true);
+    const activeCreate = seenCreates[1]!;
+    const activeSi = String(activeCreate.system_instruction ?? '');
+    assert.ok(activeSi.length < 1400, `Expected active sysInst < 1400 chars, got ${activeSi.length}`);
+    assert.match(activeSi, /open_windows_count: 1/);
+    assert.match(activeSi, /open_windows: Docs Portal/);
+    const activeInput = activeCreate.input as Array<{
+      type: string;
+      content: Array<{ text: string }>;
+    }>;
+    assert.equal(activeInput.length, 2);
+    assert.equal(activeInput[1]?.type, 'user_input');
+    assert.match(
+      activeInput[1]?.content[0]?.text ?? '',
+      /current open desktop windows right now \(1\): "Docs Portal" \(chromium\).*Hello\?.*reply strictly in English/i,
+    );
+
+    await transport.detach();
+  });
+
+  it('defaults to gemini-live-duplex-1 and supports explicit gemini-live-1 (store:false, thinking_level:"minimal", array speech_config), sends ZERO idle silence keepalive, preserves user transcript source across output.interrupted, and delivers mid-session input (queue/immediate) over WebSocket without reconnect', async () => {
+    assert.equal(GEMINI_LIVE_DEFAULT_MODEL, 'gemini-live-duplex-1');
+    const sentFrames: Record<string, unknown>[] = [];
+    let activePeer: MockWsPeer | null = null;
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      activePeer = peer;
+      hooks.onJson((msg) => {
+        sentFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: 'v1_live_default_01',
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      silenceThresholdMs: 40,
+      keepaliveCheckIntervalMs: 15,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyLiveV1DefaultKey_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach({ sessionId: 'msess_live_v1_ws', voiceName: 'Fola' }, () => ({
+      sessionId: 'msess_live_v1_ws',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport.modelId, 'gemini-live-1');
+    assert.equal(transport.capabilities.supportsMidSessionInput, true);
+    assert.equal(transport.capabilities.supportsIdleAutoSuspend, true);
+    assert.equal(transport.capabilities.requiresSilenceKeepalive, false);
+
+    const createFrame = sentFrames.find((f) => f.event_type === 'interaction.create');
+    assert.ok(createFrame);
+    assert.equal(createFrame.model, 'gemini-live-1');
+    assert.equal(createFrame.store, false);
+    assert.deepEqual(createFrame.generation_config, {
+      thinking_level: 'minimal',
+      speech_config: [{ voice: 'Fola' }],
+    });
+    assert.doesNotMatch(String(createFrame.system_instruction), /Model backchannel frequency/i);
+
+    // Regression guard: `output.interrupted` during user barge-in must NEVER wipe an in-flight
+    // `source: 'user'` transcript track (otherwise subsequent deltas without `source` mislabel
+    // user speech as assistant output!).
+    const bargeEvents: ManagedDuplexAudioEvent[] = [];
+    const unsubBarge = transport.subscribe((ev) => bargeEvents.push(ev));
+    activePeer!.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_model_active',
+      source: 'model',
+    });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_user_barge',
+      source: 'user',
+    });
+    activePeer!.sendJson({ event_type: 'output.interrupted' });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_user_barge',
+      text: 'Can you open it?',
+    });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_user_barge',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    unsubBarge();
+    assert.ok(
+      bargeEvents.some(
+        (ev) => ev.type === 'audio.transcript.input' && ev.text.includes('Can you open it?'),
+      ),
+      'User transcript must remain audio.transcript.input even after output.interrupted',
+    );
+    assert.equal(
+      bargeEvents.some(
+        (ev) => ev.type === 'audio.transcript.output' && ev.delta.includes('Can you open it?'),
+      ),
+      false,
+      'User speech must NEVER be mislabeled as audio.transcript.output',
+    );
+
+    // Wait > 3x silenceThresholdMs: gemini-live-1 MUST emit ZERO silence keepalive frames
+    await new Promise((r) => setTimeout(r, 140));
+    const silenceFrames = sentFrames.filter((f) => f.event_type === 'input.audio.append');
+    assert.equal(
+      silenceFrames.length,
+      0,
+      'gemini-live-1 must never emit idle zero-PCM keepalive frames so server auto-suspend works',
+    );
+
+    // Mid-session input via notifySystemEvent (queue and immediate) emits native event_type="input"
+    assert.equal(
+      transport.notifySystemEvent('[IM] User asked for summary.'),
+      true,
+    );
+    assert.equal(
+      transport.notifySystemEvent('[Approval] Confirm deleting draft?', { immediate: true }),
+      true,
+    );
+    await waitForCondition(
+      () => sentFrames.filter((f) => f.event_type === 'input').length === 2,
+      1_000,
+      'two mid-session input frames over WS',
+    );
+    const inputFrames = sentFrames.filter((f) => f.event_type === 'input');
+    assert.equal(inputFrames[0]?.mode, 'queue');
+    assert.equal(inputFrames[1]?.mode, 'immediate');
+
+    // refreshSilentContext must be a no-op (0 reconnects) on gemini-live-1
+    assert.equal(await transport.refreshSilentContext(), false);
+    assert.equal(sentFrames.filter((f) => f.event_type === 'interaction.create').length, 1);
+
+    // interaction.status_update deduplicates usage & emits audio.turn_idle on status === 'idle'
+    activePeer!.sendJson({
+      event_type: 'interaction.status_update',
+      interaction_id: 'v1_live_default_01',
+      response_id: 'resp_1',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    activePeer!.sendJson({
+      event_type: 'interaction.status_update',
+      interaction_id: 'v1_live_default_01',
+      response_id: 'resp_1',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.turn_idle'),
+      1_000,
+      'audio.turn_idle event',
+    );
+    const usageEvents = events.filter((e) => e.type === 'audio.usage');
+    assert.equal(usageEvents.length, 1, 'Duplicate response_id usage snapshots must be deduplicated');
+    assert.equal(usageEvents[0]?.totalTokens, 165);
+    assert.equal(usageEvents[0]?.partial, false);
+
+    // output.interrupted triggers audio.barge_in immediately
+    activePeer!.sendJson({ event_type: 'output.interrupted' });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.barge_in'),
+      1_000,
+      'audio.barge_in on output.interrupted',
+    );
+
+    await transport.detach();
+  });
+
+  it('delivers native mid-session input (queue/immediate) over WebRTC DataChannel on gemini-live-1, and enforces Duplex 1 thinking + standby_config constraints', async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      createBodies.push(body);
+      return new Response(
+        JSON.stringify({ id: `int_v1_rtc_${createBodies.length}`, status: 'idle' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const dcSent: Array<Record<string, unknown>> = [];
+    const liveV1 = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcV1Key_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const events: ManagedDuplexAudioEvent[] = [];
+    liveV1.subscribe((ev) => events.push(ev));
+
+    await liveV1.prepareWebRtcInteraction(
+      { sessionId: 'msess_v1_rtc', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_v1_rtc', isRunning: false, recentMessages: [] }),
+    );
+    liveV1.attachWebRtcDataChannelBridge((payload) => {
+      dcSent.push(payload);
+      return true;
+    });
+
+    assert.equal(createBodies[0]?.model, 'gemini-live-1');
+    assert.equal(
+      (createBodies[0]?.generation_config as Record<string, unknown>)?.thinking_level,
+      'minimal',
+    );
+    assert.equal(
+      liveV1.notifySystemEvent('[Task] Report finished.'),
+      true,
+    );
+    assert.equal(
+      liveV1.notifySystemEvent('[Question] Proceed with export?', { immediate: true }),
+      true,
+    );
+    assert.equal(dcSent.length, 2);
+    assert.equal(dcSent[0]?.event_type, 'input');
+    assert.equal(dcSent[0]?.mode, 'queue');
+    assert.equal(dcSent[1]?.event_type, 'input');
+    assert.equal(dcSent[1]?.mode, 'immediate');
+
+    // Abnormal WebRTC cancel before terminal usage emits honest partial:true usage event
+    liveV1.handleExternalUpstreamEvent({ event_type: 'interaction.cancelled' });
+    assert.ok(
+      events.some((e) => e.type === 'audio.usage' && e.partial === true),
+      'Abnormal close without terminal usage must emit partial=true usage event',
+    );
+
+    // Experimental gemini-live-duplex-1 must reject "minimal" thinking (coercing to "medium")
+    // and nest `audio_config.standby_config` inside `generation_config` (clamped to [5, 60]s)
+    const duplexExp = new GeminiLiveTransport({
+      model: 'gemini-live-duplex-1',
+      thinkingLevel: 'minimal',
+      standbyIdleTimeoutSec: 120,
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcDuplexKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    await duplexExp.prepareWebRtcInteraction(
+      { sessionId: 'msess_duplex_rtc', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_duplex_rtc', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(createBodies[1]?.model, 'gemini-live-duplex-1');
+    assert.equal(createBodies[1]?.audio_config, undefined, 'audio_config must be nested inside generation_config');
+    const duplexGenCfg = createBodies[1]?.generation_config as Record<string, unknown>;
+    assert.equal(duplexGenCfg?.thinking_level, 'medium');
+    assert.deepEqual(duplexGenCfg?.audio_config, {
+      standby_config: { idle_timeout_seconds: 60 },
+    });
+    await duplexExp.detach();
+  });
+
+  it('gemini-live-1 marks terminal usage across deduplicated idle status and consumes preconnectPool tickets', async () => {
+    let fetchCalls = 0;
+    const fetchMock: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ id: `int_fallback_${fetchCalls}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const pool = new LivePreconnectPool();
+    pool.storeTicket({
+      interactionId: 'int_prewarmed_99',
+      model: 'gemini-live-1',
+      voice: 'Fola',
+      sessionId: 'msess_barge',
+    });
+
+    const live = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      preconnectPool: pool,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBargeKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const events: ManagedDuplexAudioEvent[] = [];
+    live.subscribe((ev) => events.push(ev));
+
+    const prep = await live.prepareWebRtcInteraction(
+      { sessionId: 'msess_barge', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_barge', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(prep.interactionId, 'int_prewarmed_99');
+    assert.equal(fetchCalls, 0, 'Valid preconnectPool ticket should bypass POST /v1beta/interactions');
+    live.attachWebRtcDataChannelBridge(() => true);
+
+    // Deduplicated usage on in_progress followed by identical cumulative usage on idle must mark terminal
+    live.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      interaction_id: 'int_prewarmed_99',
+      status: 'in_progress',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    live.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      interaction_id: 'int_prewarmed_99',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    live.handleExternalUpstreamEvent({ event_type: 'interaction.cancelled' });
+    assert.equal(
+      events.some((e) => e.type === 'audio.usage' && e.partial === true),
+      false,
+      'Terminal idle status with matching cumulative usage must not emit spurious partial=true on close',
+    );
+    pool.dispose();
+    await live.detach();
+  });
+
+  it('LivePreconnectPool rotates warm slots every 10s and enforces single-use ticket TTL and network generation invalidation', async () => {
+    let nowMs = 1_000;
+    let warmCalls = 0;
+    const pool = new LivePreconnectPool({
+      maxPreconnectAgeMs: 10_000,
+      ticketTtlMs: 25_000,
+      now: () => nowMs,
+      warmEndpoint: async () => {
+        warmCalls += 1;
+      },
+    });
+    try {
+      assert.equal(await pool.ensureWarm(), true);
+      assert.equal(warmCalls, 1);
+      // Within 10s window -> does not re-warm
+      nowMs += 5_000;
+      assert.equal(await pool.ensureWarm(), false);
+      assert.equal(warmCalls, 1);
+      // Past 10s window -> rotates proactively
+      nowMs += 5_001;
+      assert.equal(await pool.ensureWarm(), true);
+      assert.equal(warmCalls, 2);
+
+      // Single-use ticket consumption
+      pool.storeTicket({
+        interactionId: 'int_pre_1',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+        sessionId: 'sess_1',
+      });
+      const taken = pool.takeTicket({
+        sessionId: 'sess_1',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+      });
+      assert.equal(taken?.interactionId, 'int_pre_1');
+      assert.equal(
+        pool.takeTicket({ sessionId: 'sess_1', model: 'gemini-live-1', voice: 'Fola' }),
+        null,
+        'Ticket must be strictly single-use',
+      );
+
+      // Network switch invalidates ticket
+      pool.storeTicket({
+        interactionId: 'int_pre_2',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+        sessionId: 'sess_1',
+      });
+      pool.invalidateAll();
+      assert.equal(
+        pool.takeTicket({ sessionId: 'sess_1', model: 'gemini-live-1', voice: 'Fola' }),
+        null,
+      );
+    } finally {
+      pool.dispose();
     }
   });
 });

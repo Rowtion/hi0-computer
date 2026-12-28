@@ -8,7 +8,7 @@
  *   2. Generated runtime targets (space-console CSS tokens & Foot light/dark configs) exist and match build-tokens.mjs byte-for-byte.
  *   3. First-party icons in AppIcon.tsx follow borderless Switch 2 sculpted grammar (no Hi0IconPlate base plate).
  *   4. Foot light/dark configs remain Foot 1.21-safe.
- *   5. Cloud & Abyss v2.2 MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
+ *   5. Material Design 3 Matte MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
  *   6. Bilingual i18n MUST rules: strictly `zh-Hans` & `en` locale directories with 1:1 namespace key parity.
  *   7. Dark-capable CSS foreground declarations (`color`, `--badge-foreground`, `--badge-color`) use `--hi0-accent-text` (or `--hi0-accent-on`), never fill-only `--hi0-accent`.
  */
@@ -615,6 +615,32 @@ export function runDesignSystemChecks(opts = {}) {
             ['handoff.secondaryInk on surface.card', t.handoff.secondaryInk, t.surface.card, 4.5],
           ]
         : []),
+      ...(t.m3
+        ? [
+            ['m3.onPrimary on m3.primary', t.m3.onPrimary, t.m3.primary, 4.5],
+            ['m3.onPrimaryContainer on m3.primaryContainer', t.m3.onPrimaryContainer, t.m3.primaryContainer, 4.5],
+            ['m3.onSecondary on m3.secondary', t.m3.onSecondary, t.m3.secondary, 4.5],
+            ['m3.onSecondaryContainer on m3.secondaryContainer', t.m3.onSecondaryContainer, t.m3.secondaryContainer, 4.5],
+            ['m3.onTertiary on m3.tertiary', t.m3.onTertiary, t.m3.tertiary, 4.5],
+            ['m3.onTertiaryContainer on m3.tertiaryContainer', t.m3.onTertiaryContainer, t.m3.tertiaryContainer, 4.5],
+            ['m3.onError on m3.error', t.m3.onError, t.m3.error, 4.5],
+            ['m3.onErrorContainer on m3.errorContainer', t.m3.onErrorContainer, t.m3.errorContainer, 4.5],
+            ['m3.onSurface on m3.surface', t.m3.onSurface, t.m3.surface, 4.5],
+            ['m3.onSurface on m3.surfaceContainerLowest', t.m3.onSurface, t.m3.surfaceContainerLowest, 4.5],
+            ['m3.onSurface on m3.surfaceContainerLow', t.m3.onSurface, t.m3.surfaceContainerLow, 4.5],
+            ['m3.onSurface on m3.surfaceContainer', t.m3.onSurface, t.m3.surfaceContainer, 4.5],
+            ['m3.onSurface on m3.surfaceContainerHigh', t.m3.onSurface, t.m3.surfaceContainerHigh, 4.5],
+            ['m3.onSurface on m3.surfaceContainerHighest', t.m3.onSurface, t.m3.surfaceContainerHighest, 4.5],
+            ['m3.onSurfaceVariant on m3.surface', t.m3.onSurfaceVariant, t.m3.surface, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainer', t.m3.onSurfaceVariant, t.m3.surfaceContainer, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainerHigh', t.m3.onSurfaceVariant, t.m3.surfaceContainerHigh, 4.5],
+            ['m3.onSurfaceVariant on m3.surfaceContainerHighest', t.m3.onSurfaceVariant, t.m3.surfaceContainerHighest, 4.5],
+            ['m3.inverseOnSurface on m3.inverseSurface', t.m3.inverseOnSurface, t.m3.inverseSurface, 4.5],
+            ['m3.outline on m3.surface', t.m3.outline, t.m3.surface, 3.0],
+            ['m3.outline on m3.surfaceContainerLowest', t.m3.outline, t.m3.surfaceContainerLowest, 3.0],
+            ['m3.outline on m3.surfaceContainer', t.m3.outline, t.m3.surfaceContainer, 3.0],
+          ]
+        : []),
     ];
 
     for (const [label, fg, bg, min, backdrop] of checks) {
@@ -645,7 +671,32 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 2. Verify generated artifacts exist and match build-tokens.mjs byte-for-byte (ZERO BYTE DRIFT)
+  // 1b. Enforce glassBlur: "0px" on standard UI cards while allowing the sanctioned OS frosted token
+  // (`osSurfaceBlur: "blur(24px) saturate(155%)"`) exclusively for floating OS shell layers.
+  if (typeof tokens.signature?.glassBlur === 'string' && tokens.signature.glassBlur !== '0px' && tokens.signature.glassBlur !== 'none') {
+    failures.push(
+      `[MATTE SURFACE] tokens.json signature.glassBlur="${tokens.signature.glassBlur}" must be "0px" or "none"`,
+    );
+  }
+
+  // 2. Verify canonical DESIGN.md & generated artifacts exist and match build-tokens.mjs byte-for-byte
+  if (repoRoot === defaultRepoRoot) {
+    const pkgDesignMdPath = resolve(pkgRoot, 'DESIGN.md');
+    const rootDesignMdPath = resolve(repoRoot, 'DESIGN.md');
+    if (!existsSync(pkgDesignMdPath)) {
+      failures.push('[MISSING DESIGN.MD] packages/design-system/DESIGN.md specification file is missing');
+    } else {
+      const designMd = readFileSync(pkgDesignMdPath, 'utf8');
+      for (const heading of ['## Overview', '## Colors', '## Typography', '## Layout', '## Shapes', '## Components']) {
+        if (!designMd.includes(heading)) {
+          failures.push(`[DESIGN.MD SCHEMA] packages/design-system/DESIGN.md missing required section "${heading}"`);
+        }
+      }
+      if (existsSync(rootDesignMdPath) && readFileSync(rootDesignMdPath, 'utf8') !== designMd) {
+        failures.push('[DESIGN.MD DRIFT] Root DESIGN.md differs from packages/design-system/DESIGN.md');
+      }
+    }
+  }
   const expectedOutputs = Object.keys(expectedTargets);
   for (const [rel, expectedContent] of Object.entries(expectedTargets)) {
     const full = resolve(repoRoot, rel);
@@ -810,7 +861,9 @@ export function runDesignSystemChecks(opts = {}) {
     if (existsSync(extraFull)) matteCheckFiles.push(extraFull);
   }
 
+  // Forbid raw `backdrop-filter: blur(...)` literals; OS shell overlays use the sanctioned `--hi0-os-surface-blur` token.
   const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i;
+  const nestedHasPerfRe = /:is\([^)]*:has\([^)]*\)\s*\)[^;{]*:has\(|:has\([^)]*:has\(/i;
   for (const full of matteCheckFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
     if (relPath.startsWith('apps/space-console/src/components/liquid-glass/')) {
@@ -818,7 +871,10 @@ export function runDesignSystemChecks(opts = {}) {
     }
     const src = readFileSync(full, 'utf8');
     if (backdropBlurRe.test(src)) {
-      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter: blur(...) (glassBlur: 0px)`);
+      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden raw backdrop-filter: blur(...) (use --hi0-os-surface-blur for OS shell surfaces or glassBlur: 0px)`);
+    }
+    if (relPath.endsWith('.css') && nestedHasPerfRe.test(src)) {
+      failures.push(`[CSS PERF] ${relPath} uses forbidden nested :is(:has()):has() / :has(:has()) selector`);
     }
     if (src.includes('\u2728')) {
       failures.push(`[ANTI-SLOP] ${relPath} contains forbidden AI sparkle character (✨)`);

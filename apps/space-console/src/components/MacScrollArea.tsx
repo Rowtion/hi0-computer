@@ -1,5 +1,8 @@
-import type { CSSProperties, ReactNode, WheelEventHandler } from 'react';
-import { OverlayScrollbarsComponent } from 'overlayscrollbars-react';
+import { useEffect, useRef, type CSSProperties, type ReactNode, type WheelEventHandler } from 'react';
+import {
+  OverlayScrollbarsComponent,
+  type OverlayScrollbarsComponentRef,
+} from 'overlayscrollbars-react';
 import 'overlayscrollbars/overlayscrollbars.css';
 
 export interface MacScrollAreaProps {
@@ -7,6 +10,8 @@ export interface MacScrollAreaProps {
   style?: CSSProperties;
   children: ReactNode;
   ariaLabel?: string;
+  scrollPaddingBlockStart?: string;
+  scrollPaddingBlockEnd?: string;
   onWheel?: WheelEventHandler<HTMLDivElement>;
   onScrollNearBottom?: () => void;
   nearBottomThreshold?: number;
@@ -17,10 +22,14 @@ export function MacScrollArea({
   style,
   children,
   ariaLabel,
+  scrollPaddingBlockStart,
+  scrollPaddingBlockEnd,
   onWheel,
   onScrollNearBottom,
   nearBottomThreshold = 120,
 }: MacScrollAreaProps) {
+  const osRef = useRef<OverlayScrollbarsComponentRef<'div'>>(null);
+
   const applyViewportA11y = (viewport: HTMLElement | null | undefined) => {
     if (!viewport) return;
     if (viewport.tabIndex !== 0) {
@@ -33,10 +42,23 @@ export function MacScrollArea({
       viewport.removeAttribute('role');
       viewport.removeAttribute('aria-label');
     }
+    viewport.style.setProperty(
+      'scroll-padding-block-start',
+      scrollPaddingBlockStart ?? 'var(--hi0-scroll-padding-start, 0px)',
+    );
+    viewport.style.setProperty(
+      'scroll-padding-block-end',
+      scrollPaddingBlockEnd ?? 'var(--hi0-scroll-padding-end, 0px)',
+    );
   };
+
+  useEffect(() => {
+    applyViewportA11y(osRef.current?.osInstance()?.elements().viewport);
+  }, [ariaLabel, scrollPaddingBlockStart, scrollPaddingBlockEnd]);
 
   return (
     <OverlayScrollbarsComponent
+      ref={osRef}
       defer
       className={className}
       style={style}

@@ -14,7 +14,11 @@ import type {
   LiveTracePhase,
 } from '../types/activity';
 import { formatDuration, useI18n, type LocaleId } from '../i18n';
-import { formatActivitySummary, formatMcpToolName } from '../lib/activity-summary';
+import {
+  formatActivitySummary,
+  formatMcpToolName,
+  localizePhaseTitle,
+} from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { BUILTIN_AGENT_META, type BuiltinClientId } from '../onboarding/ai-agents';
 import {
@@ -135,7 +139,7 @@ function parseAnsiSpans(input: string): AnsiSpan[] {
   return spans;
 }
 
-export function formatClockElapsed(ms: number): string {
+function formatClockElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
@@ -156,7 +160,7 @@ export function computeRingSegments(
   return items.slice(-8).map((p) => (p.status === 'running' ? 'active' : 'done'));
 }
 
-export function phaseSegmentStatus(
+function phaseSegmentStatus(
   status: LiveTracePhase['status'],
 ): 'active' | 'error' | 'blocked' | 'done' {
   return status === 'running' ? 'active' : 'done';
@@ -278,15 +282,20 @@ function AgentAvatarSmall({
   );
 }
 
-export interface CompactActivityTimelineProps {
+interface CompactActivityTimelineProps {
   variant: 'compact';
+  /** Chromeless inline presentation for in-place expanded task cards (omits duplicate hero title, avatar dot, username, and footer box). */
+  embedded?: boolean;
+  hierarchy?: LiveActivityHierarchy | null;
   hierarchies?: readonly LiveActivityHierarchy[];
   entries?: readonly LiveActivityEntry[];
+  layoutGroupId?: string;
+  maxPhases?: number;
   onOpenRun?: (traceId: string) => void;
   onOpenOutput: (path: string) => void;
 }
 
-export interface FullActivityTimelineProps {
+interface FullActivityTimelineProps {
   variant: 'full';
   runId: string;
   phases: readonly LiveTracePhase[];
@@ -311,8 +320,12 @@ export function ActivityTimeline(props: ActivityTimelineProps) {
 }
 
 function CompactActivityTimeline({
+  embedded = false,
+  hierarchy: hierarchyProp,
   hierarchies: hierarchiesProp,
   entries: entriesProp,
+  layoutGroupId,
+  maxPhases = 8,
   onOpenRun,
   onOpenOutput,
 }: CompactActivityTimelineProps) {
@@ -326,7 +339,7 @@ function CompactActivityTimeline({
   const { copiedKeys: copiedCmds, copyKey: copyCmd } = useKeyedCopyFeedback(1400);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  const active = hierarchies[0] ?? null;
+  const active = hierarchyProp ?? hierarchies[0] ?? null;
   const isRunning = active?.turnStatus === 'running';
 
   useEffect(() => {
@@ -350,7 +363,7 @@ function CompactActivityTimeline({
     if (!active) return map;
     for (const e of entries) {
       if (e.traceId && e.traceId !== active.traceId) continue;
-      if (e.turnId && e.turnId !== active.turnId) continue;
+      if (!embedded && e.turnId && e.turnId !== active.turnId) continue;
       if (!e.phaseId) continue;
       const list = map.get(e.phaseId) ?? [];
       list.push(e);
@@ -360,7 +373,7 @@ function CompactActivityTimeline({
       list.sort((a, b) => a.startedAt - b.startedAt);
     }
     return map;
-  }, [active, entries]);
+  }, [active, embedded, entries]);
 
   if (!active) return null;
 
@@ -376,7 +389,7 @@ function CompactActivityTimeline({
     active.turnTitle &&
     active.turnTitle !== active.traceTitle &&
     active.turnTitle !== heroTitle;
-  const visiblePhases = active.phases.slice(-8);
+  const visiblePhases = active.phases.slice(-Math.max(1, maxPhases));
   const segmentPhases = active.phases.slice(-12);
   const ringSegments = computeRingSegments(active.phases);
   const showBreadcrumbSessionTitle = Boolean(
@@ -388,87 +401,92 @@ function CompactActivityTimeline({
   };
 
   return (
-    <div className="hi0-hier">
-      <div className="hi0-hier__hero">
-        <div className="hi0-hier__hero-left">
-          <div className="hi0-hier__avatar-ring" data-running={isRunning}>
-            <AgentAvatarSmall userId={active.userId} client={active.client} color={active.userColor} />
+    <div className="hi0-hier" data-embedded={embedded ? 'true' : undefined}>
+      {!embedded ? (
+        <>
+          <div className="hi0-hier__hero">
+            <div className="hi0-hier__hero-left">
+              <div className="hi0-hier__avatar-ring" data-running={isRunning}>
+                <AgentAvatarSmall userId={active.userId} client={active.client} color={active.userColor} />
+              </div>
+              <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
+            </div>
+            <div className="hi0-hier__hero-right">
+              <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
+              {isRunning ? (
+                <RunCompletionRing
+                  segments={ringSegments}
+                  status="running"
+                  size={22}
+                  reducedMotion={reducedMotion}
+                />
+              ) : null}
+            </div>
           </div>
-          <MorphingLabel text={heroTitle} className="hi0-hier__hero-title" title={heroTitle} multiline />
-        </div>
-        <div className="hi0-hier__hero-right">
-          <RollingNumber value={formatClockElapsed(elapsedMs)} className="hi0-hier__clock" />
-          {isRunning ? (
-            <RunCompletionRing
-              segments={ringSegments}
-              status="running"
-              size={22}
-              reducedMotion={reducedMotion}
-            />
-          ) : null}
-        </div>
-      </div>
 
-      <div className="hi0-hier__subbar">
-        <div className="hi0-hier__breadcrumb">
-          <span className="hi0-hier__agent-name">{displayAgent}</span>
-          {showBreadcrumbSessionTitle ? (
-            <>
-              <span className="hi0-hier__sep">›</span>
-              <span className="hi0-hier__session-title-text" title={active.traceTitle}>
-                {active.traceTitle}
-              </span>
-            </>
-          ) : null}
-        </div>
-        <span className="hi0-hier__step-counter">
-          {isRunning
-            ? tp('activity.run.phasesRecorded', active.phases.length)
-            : tp('activity.run.phases', active.phases.length)}
-        </span>
-      </div>
+          <div className="hi0-hier__subbar">
+            <div className="hi0-hier__breadcrumb">
+              <span className="hi0-hier__agent-name">{displayAgent}</span>
+              {showBreadcrumbSessionTitle ? (
+                <>
+                  <span className="hi0-hier__sep">›</span>
+                  <span className="hi0-hier__session-title-text" title={active.traceTitle}>
+                    {active.traceTitle}
+                  </span>
+                </>
+              ) : null}
+            </div>
+            <span className="hi0-hier__step-counter">
+              {isRunning
+                ? tp('activity.run.phasesRecorded', active.phases.length)
+                : tp('activity.run.phases', active.phases.length)}
+            </span>
+          </div>
 
-      {segmentPhases.length > 0 ? (
-        <div
-          className="hi0-hier__segments"
-          style={{
-            gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(var(--hi0-target-min, 24px), 1fr))`,
-          }}
-          aria-label={t('activity.run.phaseProgressAria')}
-        >
-          {segmentPhases.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className="hi0-hier__segment"
-              data-status={phaseSegmentStatus(p.status)}
-              data-active={expandedPhaseId === p.id}
-              title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
-              aria-label={p.title}
-              onClick={() => setExpandedPhaseId((cur) => (cur === p.id ? null : p.id))}
+          {segmentPhases.length > 0 ? (
+            <div
+              className="hi0-hier__segments"
+              style={{
+                gridTemplateColumns: `repeat(${segmentPhases.length}, minmax(var(--hi0-target-min, 24px), 1fr))`,
+              }}
+              aria-label={t('activity.run.phaseProgressAria')}
             >
-              <span className="hi0-hier__segment-track" aria-hidden="true" />
-            </button>
-          ))}
-        </div>
-      ) : (
-        <div className="hi0-hier__flow-bar" aria-hidden="true">
-          <div className="hi0-hier__flow-fill" data-running={isRunning} />
-        </div>
-      )}
+              {segmentPhases.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="hi0-hier__segment"
+                  data-status={phaseSegmentStatus(p.status)}
+                  data-active={expandedPhaseId === p.id}
+                  title={`${p.title} (${formatDurationMs(p.elapsedMs, p.status === 'running')})`}
+                  aria-label={p.title}
+                  onClick={() => setExpandedPhaseId((cur) => (cur === p.id ? null : p.id))}
+                >
+                  <span className="hi0-hier__segment-track" aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="hi0-hier__flow-bar" aria-hidden="true">
+              <div className="hi0-hier__flow-fill" data-running={isRunning} />
+            </div>
+          )}
+        </>
+      ) : null}
 
-      {showTurnSubtitle ? (
+      {!embedded && showTurnSubtitle ? (
         <div className="hi0-hier__turn-note" title={active.turnTitle}>
           {active.turnTitle}
         </div>
       ) : null}
 
-      <LayoutGroup id={`hi0-hier-di-${active.traceId}`}>
+      <LayoutGroup id={layoutGroupId || `hi0-hier-di-${active.traceId}`}>
         <ul className="hi0-hier__phases">
           {visiblePhases.map((phase) => {
             const isExp = expandedPhaseId === phase.id;
             const phaseSteps = stepsByPhase.get(phase.id) ?? [];
             const phaseRunning = phase.status === 'running';
+            const localizedPhaseTitle = localizePhaseTitle(phase.title, locale);
             return (
               <m.li
                 key={phase.id}
@@ -497,17 +515,19 @@ function CompactActivityTimeline({
                       <PhaseKindIcon kind={phase.kind} size={13.5} />
                     )}
                   </span>
-                  <span className="hi0-hier__phase-title" title={phase.title}>
-                    {phase.title}
+                  <span className="hi0-hier__phase-title" title={localizedPhaseTitle}>
+                    {localizedPhaseTitle}
                   </span>
-                  {phase.stepCount > 1 ? (
+                  {!embedded && phase.stepCount > 1 ? (
                     <span className="hi0-hier__phase-count">
                       <RollingNumber value={phase.stepCount} />
                     </span>
                   ) : null}
-                  <span className="hi0-hier__phase-elapsed">
-                    {formatDurationMs(phase.elapsedMs, phaseRunning)}
-                  </span>
+                  {!embedded ? (
+                    <span className="hi0-hier__phase-elapsed">
+                      {formatDurationMs(phase.elapsedMs, phaseRunning)}
+                    </span>
+                  ) : null}
                   <ChevronRight
                     size={12}
                     className="hi0-hier__phase-chev"
@@ -558,7 +578,7 @@ function CompactActivityTimeline({
                                 <span className="hi0-hier__l4-summary" title={step.summary}>
                                   {formatActivitySummary(step, locale)}
                                 </span>
-                                {typeof step.elapsedMs === 'number' ? (
+                                {!embedded && typeof step.elapsedMs === 'number' ? (
                                   <span className="hi0-hier__l4-ms">
                                     {formatDurationMs(step.elapsedMs, false)}
                                   </span>
@@ -584,13 +604,27 @@ function CompactActivityTimeline({
                                   </button>
                                 </div>
                               ) : null}
-                              {step.workspaceDiff && step.workspaceDiff.length > 0 ? (
-                                <div className="hi0-hier__l4-files">
-                                  {step.workspaceDiff.slice(0, 4).map((rawPath) => {
-                                    const cleanPath = rawPath.replace(/^[+-~?]\s+/, '').trim();
-                                    return (
+                              {(() => {
+                                const fileList: string[] = [];
+                                const seenFiles = new Set<string>();
+                                const pushFile = (raw: string | undefined) => {
+                                  if (!raw) return;
+                                  const cleaned = raw.replace(/^[+-~?]\s+/, '').trim();
+                                  if (!cleaned || seenFiles.has(cleaned)) return;
+                                  seenFiles.add(cleaned);
+                                  fileList.push(cleaned);
+                                };
+                                for (const rawPath of step.workspaceDiff ?? []) pushFile(rawPath);
+                                pushFile(step.savedPath);
+                                for (const delivered of step.deliveredOutputs ?? []) {
+                                  pushFile(delivered.path);
+                                }
+                                if (fileList.length === 0) return null;
+                                return (
+                                  <div className="hi0-hier__l4-files">
+                                    {fileList.slice(0, 4).map((cleanPath) => (
                                       <button
-                                        key={rawPath}
+                                        key={cleanPath}
                                         type="button"
                                         className="hi0-hier__l4-file"
                                         onClick={(ev) => {
@@ -601,10 +635,10 @@ function CompactActivityTimeline({
                                         <FileText size={10.5} aria-hidden="true" />
                                         <span>{cleanPath.split('/').pop() || cleanPath}</span>
                                       </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : null}
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </m.div>
                           ))
                         ) : (
@@ -626,21 +660,23 @@ function CompactActivityTimeline({
         </ul>
       </LayoutGroup>
 
-      <div className="hi0-hier__footer">
-        <span className="hi0-hier__footer-meta">
-          {tp('activity.run.steps', active.stepCount)}
-        </span>
-        {onOpenRun ? (
-          <button
-            type="button"
-            className="hi0-hier__open-run"
-            onClick={() => onOpenRun(active.traceId)}
-          >
-            <span>{t('activity.run.openRun')}</span>
-            <ArrowUpRight size={13} aria-hidden="true" />
-          </button>
-        ) : null}
-      </div>
+      {!embedded ? (
+        <div className="hi0-hier__footer">
+          <span className="hi0-hier__footer-meta">
+            {tp('activity.run.steps', active.stepCount)}
+          </span>
+          {onOpenRun ? (
+            <button
+              type="button"
+              className="hi0-hier__open-run"
+              onClick={() => onOpenRun(active.traceId)}
+            >
+              <span>{t('activity.run.openRun')}</span>
+              <ArrowUpRight size={13} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -960,7 +996,7 @@ function FullActivityTimeline({
   copiedKeys,
   onCopy,
 }: FullActivityTimelineProps) {
-  const { t, tp } = useI18n();
+  const { t, tp, locale } = useI18n();
   const reducedMotion = useReducedMotion() ?? false;
   const [toggledPhases, setToggledPhases] = useState<Record<string, boolean>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
@@ -1073,7 +1109,11 @@ function FullActivityTimeline({
                   )}
 
                   <span className="hi0-act-phase__title">
-                    {phaseRunning ? <MorphingLabel text={phase.title} /> : phase.title}
+                    {phaseRunning ? (
+                      <MorphingLabel text={localizePhaseTitle(phase.title, locale)} />
+                    ) : (
+                      localizePhaseTitle(phase.title, locale)
+                    )}
                   </span>
 
                   <span className="hi0-act-phase__right">

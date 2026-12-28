@@ -1,0 +1,685 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { InputArbiter } from '../src/arbiter.js';
+import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import {
+  type OffscreenPageVerificationResult,
+  verifyDeliverableFileBeforePresent,
+} from '../src/deliverable-quality-gate.js';
+import { HostBrowserManager } from '../src/host-browser-manager.js';
+import { createManagedAgentHost } from '../src/managed-agent-host.js';
+import { ShellRunRegistry } from '../src/shell-stream.js';
+import { OsUserManager } from '../src/users.js';
+
+function createTestManagedAgentHost(options: {
+  baseDataDir: string;
+  workspaceDir: string;
+  verifyHtmlDeliverableOffscreen?: (
+    wsRoot: string,
+    relPath: string,
+  ) => Promise<OffscreenPageVerificationResult | null>;
+}) {
+  let seq = 0;
+  return createManagedAgentHost({
+    workspaceDir: options.workspaceDir,
+    baseDataDir: options.baseDataDir,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: options.workspaceDir,
+      defaultSpaceDir: options.workspaceDir,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    getSessionTracker: () => null,
+    listOutputsWithOwners: async () => [],
+    recordMcpClient: () => 'hi0-builtin',
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    settleExternalAgentIdle: () => false,
+    runMcpTool: async () => ({
+      ok: true,
+      data: {},
+      epoch: 0,
+      controlState: 'AGENT_CONTROL',
+      disposition: { delivery: 'confirmed', retry: 'safe' },
+    }),
+    nextSeq: () => {
+      seq += 1;
+      return seq;
+    },
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 0,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: () => {},
+    broadcastActivityEvent: () => {},
+    activityLog: [],
+    osUsers: new OsUserManager(),
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => options.workspaceDir }),
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    verifyHtmlDeliverableOffscreen: options.verifyHtmlDeliverableOffscreen,
+    vm: {
+      status: async () => ({
+        runtime: 'apple-container',
+        vmName: 'hi0-test-vm',
+        image: 'hi0-runtime:v1',
+        guestArch: 'arm64',
+        vmRunning: true,
+        waylandReady: false,
+        firewallActive: true,
+        blockedCidrs: [],
+        workspaceDir: options.workspaceDir,
+        apps: [],
+      }),
+      execShell: async () => ({
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+        cwd: '/workspace',
+        user: 'guiuser' as const,
+      }),
+    },
+  });
+}
+
+function getHi0PresentTool(host: ReturnType<typeof createManagedAgentHost>) {
+  const tool = host.tools.find((t) => t.name === 'hi0_present');
+  assert.ok(tool, 'hi0_present tool must be registered');
+  return tool;
+}
+
+const TOOL_CTX = {
+  sessionId: 'sess_test_verify',
+  executionId: 'exec_test_verify',
+  signal: new AbortController().signal,
+};
+
+test('verifyDeliverableFileBeforePresent skips stat when fileStat is supplied and calls stat when omitted', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-stat-reuse-'));
+  try {
+    const htmlPath = join(tmp, 'report.html');
+    writeFileSync(htmlPath, '<!doctype html><html><body><h1>Hello</h1></body></html>', 'utf8');
+    const realStat = await stat(htmlPath);
+
+    let statCalls = 0;
+    const spyStat = async (p: string) => {
+      statCalls += 1;
+      return stat(p);
+    };
+
+    // With fileStat provided: zero stat calls
+    const reusedRes = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/report.html',
+      fileStat: realStat,
+      statFn: spyStat,
+    });
+    assert.equal(reusedRes.ok, true);
+    assert.equal(statCalls, 0);
+
+    // Without fileStat: falls back to stat(absPath)
+    const fallbackRes = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/report.html',
+      statFn: spyStat,
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(statCalls, 1);
+
+    // Non-existent non-text path with pre-fetched fileStat succeeds without touching stat
+    const phantomTxt = join(tmp, 'does-not-exist.txt');
+    const phantomRes = await verifyDeliverableFileBeforePresent(phantomTxt, {
+      relOrDisplayPath: '/workspace/does-not-exist.txt',
+      fileStat: { isDirectory: () => false, size: 128 },
+    });
+    assert.equal(phantomRes.ok, true);
+
+    // Same phantom path without fileStat fails with Cannot stat
+    const missingRes = await verifyDeliverableFileBeforePresent(phantomTxt, {
+      relOrDisplayPath: '/workspace/does-not-exist.txt',
+    });
+    assert.equal(missingRes.ok, false);
+    assert.match(missingRes.reason ?? '', /Cannot stat deliverable/);
+
+    // Directory and 0-byte checks still trigger when using fileStat
+    const dirRes = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/dir',
+      fileStat: { isDirectory: () => true, size: 0 },
+      statFn: spyStat,
+    });
+    assert.equal(dirRes.ok, false);
+    assert.match(dirRes.reason ?? '', /is a directory/);
+    assert.equal(statCalls, 1);
+
+    const zeroRes = await verifyDeliverableFileBeforePresent(htmlPath, {
+      relOrDisplayPath: '/workspace/empty.html',
+      fileStat: { isDirectory: () => false, size: 0 },
+      statFn: spyStat,
+    });
+    assert.equal(zeroRes.ok, false);
+    assert.match(zeroRes.reason ?? '', /empty \(0 bytes\)/);
+    assert.equal(statCalls, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('hi0_present verifies 4 HTML deliverables concurrently under bounded concurrency', async () => {
+  const baseDataDir = mkdtempSync(join(tmpdir(), 'hi0-present-parallel-'));
+  const workspaceDir = join(baseDataDir, 'workspace');
+  mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+
+  try {
+    const files = ['a.html', 'b.html', 'c.html', 'd.html', 'e.html', 'f.html'];
+    for (const name of files) {
+      writeFileSync(
+        join(workspaceDir, 'out', name),
+        `<!doctype html><html><body><h1>${name}</h1></body></html>`,
+        'utf8',
+      );
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const perFileDelayMs = 60;
+
+    const host = createTestManagedAgentHost({
+      baseDataDir,
+      workspaceDir,
+      verifyHtmlDeliverableOffscreen: async () => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, perFileDelayMs));
+        inFlight -= 1;
+        return {
+          ok: true,
+          exceptions: [],
+          visibleTextLength: 10,
+          visualElementCount: 1,
+          bodyHeight: 120,
+        };
+      },
+    });
+    const present = getHi0PresentTool(host);
+
+    // 4 HTML deliverables run concurrently (not serially)
+    const startedAt = Date.now();
+    const res4 = await present.execute(
+      {
+        outputs: files.slice(0, 4).map((f) => ({ path: `/workspace/out/${f}`, title: f })),
+        openOnStage: false,
+      },
+      TOOL_CTX,
+    );
+    const elapsed4 = Date.now() - startedAt;
+    assert.equal(typeof res4, 'string');
+    assert.equal(maxInFlight, 4, `Expected 4 concurrent verifications, saw ${maxInFlight}`);
+    assert.ok(
+      elapsed4 < perFileDelayMs * 3,
+      `Expected 4 concurrent verifications to complete much faster than serial (${elapsed4}ms vs ${perFileDelayMs * 4}ms)`,
+    );
+
+    // 6 HTML deliverables stay capped at concurrency 4
+    inFlight = 0;
+    maxInFlight = 0;
+    const res6 = await present.execute(
+      {
+        outputs: files.map((f) => ({ path: `/workspace/out/${f}`, title: f })),
+        openOnStage: false,
+      },
+      TOOL_CTX,
+    );
+    assert.equal(typeof res6, 'string');
+    assert.equal(maxInFlight, 4, `Expected concurrency cap of 4 for 6 items, saw ${maxInFlight}`);
+  } finally {
+    rmSync(baseDataDir, { recursive: true, force: true });
+  }
+});
+
+test('hi0_present preserves deterministic first-index error ordering and upfront path confinement', async () => {
+  const baseDataDir = mkdtempSync(join(tmpdir(), 'hi0-present-order-'));
+  const workspaceDir = join(baseDataDir, 'workspace');
+  mkdirSync(join(workspaceDir, 'out'), { recursive: true });
+
+  try {
+    writeFileSync(
+      join(workspaceDir, 'out', 'slow-fail.html'),
+      '<!doctype html><html><body><h1>Slow</h1></body></html>',
+      'utf8',
+    );
+    writeFileSync(
+      join(workspaceDir, 'out', 'fast-fail.html'),
+      '<!doctype html><html><body><h1>Fast</h1></body></html>',
+      'utf8',
+    );
+    writeFileSync(
+      join(workspaceDir, 'out', 'good.html'),
+      '<!doctype html><html><body><h1>Good</h1></body></html>',
+      'utf8',
+    );
+
+    const offscreenCalls: string[] = [];
+    const host = createTestManagedAgentHost({
+      baseDataDir,
+      workspaceDir,
+      verifyHtmlDeliverableOffscreen: async (_wsRoot, relPath) => {
+        offscreenCalls.push(relPath);
+        if (relPath.endsWith('slow-fail.html')) {
+          await new Promise((r) => setTimeout(r, 70));
+          return {
+            ok: false,
+            exceptions: ['ReferenceError: slowFail'],
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight: 0,
+            reason: 'Uncaught JS exception: ReferenceError: slowFail',
+          };
+        }
+        if (relPath.endsWith('fast-fail.html')) {
+          await new Promise((r) => setTimeout(r, 5));
+          return {
+            ok: false,
+            exceptions: ['TypeError: fastFail'],
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight: 0,
+            reason: 'Uncaught JS exception: TypeError: fastFail',
+          };
+        }
+        return {
+          ok: true,
+          exceptions: [],
+          visibleTextLength: 10,
+          visualElementCount: 1,
+          bodyHeight: 100,
+        };
+      },
+    });
+    const present = getHi0PresentTool(host);
+
+    // 1. Index 0 fails slowly (70ms), index 1 fails quickly (5ms) -> must report index 0
+    const resOrder = (await present.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/slow-fail.html', title: 'Slow' },
+          { path: '/workspace/out/fast-fail.html', title: 'Fast' },
+        ],
+        openOnStage: false,
+      },
+      TOOL_CTX,
+    )) as { isError?: boolean; text?: string };
+    assert.equal(resOrder.isError, true);
+    assert.match(resOrder.text ?? '', /^\[DELIVERABLE_RENDER_ERROR\].*slow-fail\.html/);
+
+    // 2. Index 0 is NOT_FOUND, index 1 is ACTION_BLOCKED -> must report index 0 [NOT_FOUND]
+    const resNotFoundFirst = (await present.execute(
+      {
+        outputs: [
+          { path: '/workspace/out/missing.html', title: 'Missing' },
+          { path: '/workspace/../../etc/passwd', title: 'Escape' },
+        ],
+        openOnStage: false,
+      },
+      TOOL_CTX,
+    )) as { isError?: boolean; text?: string };
+    assert.equal(resNotFoundFirst.isError, true);
+    assert.match(resNotFoundFirst.text ?? '', /^\[NOT_FOUND\].*missing\.html/);
+
+    // 3. Index 0 is ACTION_BLOCKED, index 1 is valid HTML -> zero offscreen verification calls
+    offscreenCalls.length = 0;
+    const resBlockedFirst = (await present.execute(
+      {
+        outputs: [
+          { path: '/workspace/../../etc/passwd', title: 'Escape' },
+          { path: '/workspace/out/good.html', title: 'Good' },
+        ],
+        openOnStage: false,
+      },
+      TOOL_CTX,
+    )) as { isError?: boolean; text?: string };
+    assert.equal(resBlockedFirst.isError, true);
+    assert.match(resBlockedFirst.text ?? '', /^\[ACTION_BLOCKED\]/);
+    assert.deepEqual(
+      offscreenCalls,
+      [],
+      'No offscreen preview verification should run when an earlier item fails path confinement',
+    );
+  } finally {
+    rmSync(baseDataDir, { recursive: true, force: true });
+  }
+});
+
+interface HostBrowserInternal {
+  ensureStarted: () => Promise<void>;
+  sendRaw: (
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+    timeoutMs?: number,
+  ) => Promise<unknown>;
+  waitForTargetSession: (targetId: string, timeoutMs?: number) => Promise<string>;
+  handleCdpEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
+  cleanupDisconnectedState: () => void;
+  sessionToTarget: Map<string, string>;
+  targetToSession: Map<string, string>;
+  offscreenProbeTargets: Set<string>;
+  offscreenLoadWaiters: Map<string, unknown>;
+  offscreenLoadedTargets: Set<string>;
+  offscreenProbeMainFrames: Map<string, string>;
+  activeOffscreenProbes: number;
+  offscreenProbeQueue: Array<() => void>;
+}
+
+function createMockedHostBrowser() {
+  const manager = new HostBrowserManager({
+    profileDir: '/tmp/hi0-offscreen-probe-test-profile',
+    downloadsDir: '/tmp/hi0-offscreen-probe-test-downloads',
+    isAllowedLoopbackUrl: () => true,
+  });
+  const internal = manager as unknown as HostBrowserInternal;
+  internal.ensureStarted = async () => {};
+  return { manager, internal };
+}
+
+function assertZeroOffscreenLeaks(internal: HostBrowserInternal) {
+  assert.equal(internal.offscreenProbeTargets.size, 0, 'offscreenProbeTargets must be empty');
+  assert.equal(internal.offscreenLoadWaiters.size, 0, 'offscreenLoadWaiters must be empty');
+  assert.equal(internal.offscreenLoadedTargets.size, 0, 'offscreenLoadedTargets must be empty');
+  assert.equal(
+    internal.offscreenProbeMainFrames.size,
+    0,
+    'offscreenProbeMainFrames must be empty',
+  );
+  assert.equal(internal.activeOffscreenProbes, 0, 'activeOffscreenProbes must be 0');
+  assert.equal(internal.offscreenProbeQueue.length, 0, 'offscreenProbeQueue must be empty');
+}
+
+test('HostBrowserManager.verifyOffscreenPageUrl fast-path resolves immediately when already complete', async () => {
+  const { manager, internal } = createMockedHostBrowser();
+  let evalCount = 0;
+  let closeCount = 0;
+
+  internal.waitForTargetSession = async (targetId: string) => {
+    const sid = `sid-${targetId}`;
+    internal.sessionToTarget.set(sid, targetId);
+    internal.targetToSession.set(targetId, sid);
+    return sid;
+  };
+  internal.sendRaw = async (method: string) => {
+    if (method === 'Target.createTarget') return { targetId: 'tid-fast' };
+    if (method === 'Runtime.evaluate') {
+      evalCount += 1;
+      return {
+        result: {
+          value: {
+            readyState: 'complete',
+            visibleTextLength: 42,
+            visualElementCount: 2,
+            bodyHeight: 320,
+          },
+        },
+      };
+    }
+    if (method === 'Target.closeTarget') {
+      closeCount += 1;
+      return { success: true };
+    }
+    return {};
+  };
+
+  const startedAt = Date.now();
+  const res = await manager.verifyOffscreenPageUrl('http://127.0.0.1:19999/preview/fast.html', {
+    timeoutMs: 950,
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(res.ok, true);
+  assert.equal(res.visibleTextLength, 42);
+  assert.equal(res.visualElementCount, 2);
+  assert.equal(evalCount, 1, 'Fast-path should only run a single Runtime.evaluate');
+  assert.equal(closeCount, 1);
+  assert.ok(
+    elapsedMs < 40,
+    `Fast-path should resolve without 60ms poll or 45ms sleep (took ${elapsedMs}ms)`,
+  );
+  assertZeroOffscreenLeaks(internal);
+});
+
+test('HostBrowserManager.verifyOffscreenPageUrl waits on CDP load events, catches exceptions and blank pages, and cleans up', async () => {
+  const { manager, internal } = createMockedHostBrowser();
+  let nextId = 0;
+  const evalCallsBySession = new Map<string, number>();
+
+  internal.waitForTargetSession = async (targetId: string) => {
+    const sid = `sid-${targetId}`;
+    internal.sessionToTarget.set(sid, targetId);
+    internal.targetToSession.set(targetId, sid);
+    return sid;
+  };
+
+  // 1. Event-driven load via Page.loadEventFired (ignores child iframe frameStoppedLoading)
+  internal.sendRaw = async (method: string, _params, sessionId) => {
+    if (method === 'Target.createTarget') {
+      nextId += 1;
+      return { targetId: `tid-ev-${nextId}` };
+    }
+    if (method === 'Runtime.evaluate' && sessionId) {
+      const n = (evalCallsBySession.get(sessionId) ?? 0) + 1;
+      evalCallsBySession.set(sessionId, n);
+      if (n === 1) {
+        // Record main frame, emit child iframe stopped (must be ignored), then emit loadEventFired after 15ms
+        internal.handleCdpEvent(
+          'Page.frameNavigated',
+          { frame: { id: 'main-frame-1', url: 'http://127.0.0.1:19999/preview/a.html' } },
+          sessionId,
+        );
+        setTimeout(() => {
+          internal.handleCdpEvent('Page.frameStoppedLoading', { frameId: 'child-iframe-9' }, sessionId);
+        }, 5);
+        setTimeout(() => {
+          internal.handleCdpEvent('Page.loadEventFired', { timestamp: 123 }, sessionId);
+        }, 15);
+        return {
+          result: {
+            value: {
+              readyState: 'loading',
+              visibleTextLength: 0,
+              visualElementCount: 0,
+              bodyHeight: 0,
+            },
+          },
+        };
+      }
+      return {
+        result: {
+          value: {
+            readyState: 'complete',
+            visibleTextLength: 100,
+            visualElementCount: 3,
+            bodyHeight: 400,
+          },
+        },
+      };
+    }
+    if (method === 'Target.closeTarget') return { success: true };
+    return {};
+  };
+
+  const t0 = Date.now();
+  const okRes = await manager.verifyOffscreenPageUrl('http://127.0.0.1:19999/preview/a.html', {
+    timeoutMs: 950,
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.visibleTextLength, 100);
+  assert.ok(elapsed >= 12 && elapsed < 55, `Expected immediate wakeup after 15ms load event (took ${elapsed}ms)`);
+  assertZeroOffscreenLeaks(internal);
+
+  // 2. Uncaught JS exception caught via Runtime.exceptionThrown
+  evalCallsBySession.clear();
+  internal.sendRaw = async (method: string, _params, sessionId) => {
+    if (method === 'Target.createTarget') return { targetId: 'tid-exc' };
+    if (method === 'Runtime.evaluate' && sessionId) {
+      internal.handleCdpEvent(
+        'Runtime.exceptionThrown',
+        { exceptionDetails: { text: 'Uncaught ReferenceError: chartLib is not defined' } },
+        sessionId,
+      );
+      return {
+        result: {
+          value: {
+            readyState: 'complete',
+            visibleTextLength: 20,
+            visualElementCount: 1,
+            bodyHeight: 100,
+          },
+        },
+      };
+    }
+    return { success: true };
+  };
+  const excRes = await manager.verifyOffscreenPageUrl('http://127.0.0.1:19999/preview/exc.html', {
+    timeoutMs: 950,
+  });
+  assert.equal(excRes.ok, false);
+  assert.match(excRes.reason ?? '', /Uncaught JS exception/);
+  assertZeroOffscreenLeaks(internal);
+
+  // 3. Blank page caught after load
+  internal.sendRaw = async (method: string) => {
+    if (method === 'Target.createTarget') return { targetId: 'tid-blank' };
+    if (method === 'Runtime.evaluate') {
+      return {
+        result: {
+          value: {
+            readyState: 'complete',
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight: 0,
+          },
+        },
+      };
+    }
+    return { success: true };
+  };
+  const blankRes = await manager.verifyOffscreenPageUrl(
+    'http://127.0.0.1:19999/preview/blank.html',
+    { timeoutMs: 950 },
+  );
+  assert.equal(blankRes.ok, false);
+  assert.match(blankRes.reason ?? '', /completely blank/);
+  assertZeroOffscreenLeaks(internal);
+
+  // 4. Timeout cleanup (never fires loadEventFired)
+  internal.sendRaw = async (method: string) => {
+    if (method === 'Target.createTarget') return { targetId: 'tid-timeout' };
+    if (method === 'Runtime.evaluate') {
+      return {
+        result: {
+          value: {
+            readyState: 'loading',
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight: 0,
+          },
+        },
+      };
+    }
+    return { success: true };
+  };
+  const timeoutRes = await manager.verifyOffscreenPageUrl(
+    'http://127.0.0.1:19999/preview/hang.html',
+    { timeoutMs: 250 },
+  );
+  assert.equal(timeoutRes.ok, true);
+  assertZeroOffscreenLeaks(internal);
+
+  // 5. Browser disconnect cleanup while waiting for load
+  internal.sendRaw = async (method: string) => {
+    if (method === 'Target.createTarget') return { targetId: 'tid-disc' };
+    if (method === 'Runtime.evaluate') {
+      setTimeout(() => {
+        internal.cleanupDisconnectedState();
+      }, 15);
+      return {
+        result: {
+          value: {
+            readyState: 'loading',
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight: 0,
+          },
+        },
+      };
+    }
+    return { success: true };
+  };
+  const discRes = await manager.verifyOffscreenPageUrl(
+    'http://127.0.0.1:19999/preview/disconnect.html',
+    { timeoutMs: 950 },
+  );
+  assert.equal(discRes.ok, true);
+  assertZeroOffscreenLeaks(internal);
+});
+
+test('HostBrowserManager.verifyOffscreenPageUrl bounds concurrent probes to 3 and releases slots cleanly', async () => {
+  const { manager, internal } = createMockedHostBrowser();
+  let seq = 0;
+  let activeTargets = 0;
+  let maxActiveTargets = 0;
+
+  internal.waitForTargetSession = async (targetId: string) => {
+    const sid = `sid-${targetId}`;
+    internal.sessionToTarget.set(sid, targetId);
+    internal.targetToSession.set(targetId, sid);
+    return sid;
+  };
+  internal.sendRaw = async (method: string) => {
+    if (method === 'Target.createTarget') {
+      seq += 1;
+      activeTargets += 1;
+      maxActiveTargets = Math.max(maxActiveTargets, activeTargets);
+      return { targetId: `tid-conc-${seq}` };
+    }
+    if (method === 'Runtime.evaluate') {
+      await new Promise((r) => setTimeout(r, 35));
+      return {
+        result: {
+          value: {
+            readyState: 'complete',
+            visibleTextLength: 12,
+            visualElementCount: 1,
+            bodyHeight: 100,
+          },
+        },
+      };
+    }
+    if (method === 'Target.closeTarget') {
+      activeTargets -= 1;
+      return { success: true };
+    }
+    return {};
+  };
+
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, i) =>
+      manager.verifyOffscreenPageUrl(`http://127.0.0.1:19999/preview/p${i}.html`, {
+        timeoutMs: 950,
+      }),
+    ),
+  );
+
+  assert.equal(results.length, 6);
+  for (const r of results) {
+    assert.equal(r.ok, true);
+  }
+  assert.equal(maxActiveTargets, 3, `Expected max 3 concurrent CDP targets, saw ${maxActiveTargets}`);
+  assertZeroOffscreenLeaks(internal);
+});

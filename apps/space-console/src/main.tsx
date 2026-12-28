@@ -1,4 +1,4 @@
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { LazyMotion, MotionConfig } from 'motion/react';
 import './styles/global.css';
@@ -11,6 +11,22 @@ import { ActionFeedbackProvider } from './lib/action-feedback';
 import { initHubAuth } from './lib/hub-auth';
 import { requestAppReload } from './lib/lazy-with-reload';
 import { LiveAnnouncerProvider } from './ui';
+
+const StandaloneArtifactViewer = lazy(() =>
+  import('./artifacts/StandaloneArtifactViewer').then((m) => ({
+    default: m.StandaloneArtifactViewer,
+  })),
+);
+
+function getStandaloneArtifactIdFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = new URLSearchParams(window.location.search).get('artifact')?.trim() ?? '';
+    return /^[a-z2-7]{26}$/.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
 
 if (typeof window !== 'undefined') {
   window.addEventListener('vite:preloadError', (ev) => {
@@ -49,6 +65,8 @@ applyInitialTheme();
 const loadMotionFeatures = () =>
   import('./lib/motion-features').then((mod) => mod.default);
 
+const standaloneArtifactId = getStandaloneArtifactIdFromLocation();
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AppErrorBoundary>
@@ -57,7 +75,13 @@ createRoot(document.getElementById('root')!).render(
           <MotionConfig reducedMotion="user">
             <LiveAnnouncerProvider>
               <ActionFeedbackProvider>
-                <App />
+                {standaloneArtifactId ? (
+                  <Suspense fallback={null}>
+                    <StandaloneArtifactViewer artifactId={standaloneArtifactId} />
+                  </Suspense>
+                ) : (
+                  <App />
+                )}
               </ActionFeedbackProvider>
             </LiveAnnouncerProvider>
           </MotionConfig>

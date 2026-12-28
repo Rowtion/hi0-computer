@@ -1190,6 +1190,16 @@ export abstract class BaseHttpGuestVmDriver {
         // Non-fatal in read-only test contexts
       }
     }
+    const workspaceMetaDir = join(this.workspaceDir, '.hi0');
+    const workspaceMountIdPath = join(workspaceMetaDir, '.hi0-mount-id');
+    if (!existsSync(workspaceMountIdPath)) {
+      try {
+        mkdirSync(workspaceMetaDir, { recursive: true });
+        writeFileSync(workspaceMountIdPath, `${randomBytes(8).toString('hex')}\n`, 'utf8');
+      } catch {
+        // Non-fatal in read-only test contexts
+      }
+    }
   }
 
   setMappedPorts(displayPort: number, launcherPort: number, audioPort?: number): void {
@@ -1680,7 +1690,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.shellDispatcher?.reset();
   }
 
-  async warmupShellDispatcher(): Promise<void> {
+  async warmupShellDispatcher(options?: { keepAlive?: boolean }): Promise<void> {
     if (
       this.localMode ||
       !this.canUsePersistentShellDispatcher() ||
@@ -1689,7 +1699,7 @@ export abstract class BaseHttpGuestVmDriver {
     ) {
       return;
     }
-    await this.getOrCreateShellDispatcher().warmup();
+    await this.getOrCreateShellDispatcher().warmup(options);
   }
 
   closeShellDispatcher(): void {
@@ -1801,7 +1811,7 @@ export abstract class BaseHttpGuestVmDriver {
             }
           }
           this.setPausedState(false);
-          void this.warmupShellDispatcher();
+          void this.warmupShellDispatcher({ keepAlive: false });
           return this.recordCachedStatus({
             runtime: this.runtime,
             vmName: this.vmName,
@@ -3693,18 +3703,24 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (already) {
-      const hostMountIdPath = join(this.appsDir, '.hi0-mount-id');
-      if (existsSync(hostMountIdPath)) {
+      const mountChecks: Array<[string, string]> = [
+        [join(this.appsDir, '.hi0-mount-id'), '/opt/hi0-apps/.hi0-mount-id'],
+        [join(this.workspaceDir, '.hi0', '.hi0-mount-id'), '/workspace/.hi0/.hi0-mount-id'],
+      ];
+      for (const [hostMountIdPath, guestMountIdPath] of mountChecks) {
+        if (!existsSync(hostMountIdPath)) continue;
         try {
           const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
           const guestId = (
-            await this.execContainerCli(['exec', this.vmName, 'cat', '/opt/hi0-apps/.hi0-mount-id'], 8_000)
+            await this.execContainerCli(['exec', this.vmName, 'cat', guestMountIdPath], 8_000)
           ).trim();
           if (expectedId && guestId !== expectedId) {
             already = false;
+            break;
           }
         } catch {
           already = false;
+          break;
         }
       }
     }
@@ -3840,6 +3856,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateContainerStateCache();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      if (this.readPersistedContainerConfigFingerprint() === null) {
+        await this.refreshEgressProxyEndpoint();
+        this.writePersistedContainerConfigFingerprint(this.computeContainerConfigFingerprint());
+      }
     } catch (err) {
       if (!isContainerNotFoundError(err)) {
         throw err;
@@ -3857,7 +3877,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     await this.refreshEgressProxyEndpoint();
     const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
     const fingerprintMatches =
-      persistedFingerprint === null ||
+      persistedFingerprint !== null &&
       persistedFingerprint === this.computeContainerConfigFingerprint();
     if (state.exists && !state.paused && !this.hasPendingQuotaChange() && fingerprintMatches) {
       this.rotateLauncherToken();
@@ -3868,10 +3888,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         this.appliedMemory = this.memory;
         this.invalidateContainerStateCache();
         return;
-      } catch (err) {
+      } catch {
         this.cleanupLauncherSecretFile();
+        this.clearPersistedContainerConfigFingerprint();
         this.invalidateContainerStateCache();
-        throw err;
       }
     }
     await this.ensureGuestStartedUnlocked();
@@ -4537,23 +4557,31 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
     let timedOut = false;
     let aborted = false;
+    const pipeAbortController = new AbortController();
     const timer = setTimeout(() => {
       timedOut = true;
+      pipeAbortController.abort(new Error(`container image load timed out after ${timeoutMs}ms`));
       killProcessTree(child, process.platform, { graceMs: 200 });
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
+      pipeAbortController.abort(signal?.reason);
       killProcessTree(child, process.platform, { graceMs: 200 });
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
+        child.once('error', (err) => {
+          pipeAbortController.abort(err);
+          rejectExit(err);
+        });
         child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
       },
     );
+    // Prevent unhandledRejection if child emits 'error' before exitPromise is awaited
+    exitPromise.catch(() => undefined);
 
     let pipeError: Error | null = null;
     try {
@@ -4561,7 +4589,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
         compression === 'zstd' ? createZstdDecompressorStream() : zlib.createGunzip(),
         child.stdin,
-        ...(signal ? [{ signal }] : []),
+        { signal: pipeAbortController.signal },
       );
     } catch (err) {
       pipeError = err instanceof Error ? err : new Error(String(err));

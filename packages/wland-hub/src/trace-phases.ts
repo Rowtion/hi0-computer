@@ -170,10 +170,44 @@ export function classifyStepForPhase(
   }
 
   if (tool === 'workspace_files') {
-    if (action === 'edit' || action === 'write' || action === 'mkdir' || action === 'copy') {
-      const target = pathArg ? compactPath(pathArg) : producedArtifact ? compactPath(producedArtifact) : undefined;
+    const summaryText = (entry.summary ?? '').trim();
+    const inferredAction =
+      action ||
+      (/^(?:write_file|wrote)\b/i.test(summaryText)
+        ? 'write'
+        : /^(?:edit_file|patch_file|edited)\b/i.test(summaryText)
+          ? 'edit'
+          : /^mkdir\b/i.test(summaryText)
+            ? 'mkdir'
+            : /^(?:copy_file|copied)\b/i.test(summaryText)
+              ? 'copy'
+              : /^(?:list_files?|listed)\b/i.test(summaryText)
+                ? 'list'
+                : '');
+    const summaryTargetMatch = summaryText.match(
+      /^(?:write_file|edit_file|patch_file|read_file|list_files?|mkdir|copy_file)\s+(.+)$/i,
+    );
+    const inferredTarget = pathArg || summaryTargetMatch?.[1]?.trim() || '';
+    if (
+      inferredAction === 'edit' ||
+      inferredAction === 'write' ||
+      inferredAction === 'mkdir' ||
+      inferredAction === 'copy'
+    ) {
+      const target = inferredTarget
+        ? compactPath(inferredTarget)
+        : producedArtifact
+          ? compactPath(producedArtifact)
+          : undefined;
       const isTestFile = Boolean(target && TEST_FILE_RE.test(target));
-      const verb = action === 'write' ? 'Wrote' : action === 'mkdir' ? 'Created folder' : action === 'copy' ? 'Copied' : 'Edited';
+      const verb =
+        inferredAction === 'write'
+          ? 'Wrote'
+          : inferredAction === 'mkdir'
+            ? 'Created folder'
+            : inferredAction === 'copy'
+              ? 'Copied'
+              : 'Edited';
       return {
         kind: 'edit',
         groupKey: isTestFile ? 'edit:test' : 'edit',
@@ -181,8 +215,8 @@ export function classifyStepForPhase(
         ...(target ? { target } : {}),
       };
     }
-    const target = pathArg ? compactPath(pathArg) : undefined;
-    if (action === 'list') {
+    const target = inferredTarget ? compactPath(inferredTarget) : undefined;
+    if (inferredAction === 'list') {
       return {
         kind: 'read',
         groupKey: 'read',
@@ -407,6 +441,97 @@ export function classifyStepForPhase(
       groupKey: 'wait',
       singleTitle: 'Waited for UI to settle',
       absorbIntoGui: true,
+    };
+  }
+
+  const toolName: string = tool;
+  if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'patch_file') {
+    const rawTarget =
+      (typeof input?.path === 'string' && input.path.trim()) ||
+      (typeof input?.file_path === 'string' && input.file_path.trim()) ||
+      producedArtifact ||
+      '';
+    const base = rawTarget ? basename(rawTarget) : '';
+    const isTestFile = Boolean(rawTarget && TEST_FILE_RE.test(rawTarget));
+    return {
+      kind: 'edit',
+      groupKey: isTestFile ? 'edit:test' : 'edit',
+      singleTitle: base
+        ? entry.status === 'running'
+          ? `Updating ${base}`
+          : toolName === 'write_file'
+            ? `Wrote ${base}`
+            : `Edited ${base}`
+        : entry.status === 'running'
+          ? 'Updating workspace files'
+          : 'Updated workspace files',
+      ...(base ? { target: base } : {}),
+    };
+  }
+
+  if (
+    toolName === 'read_file' ||
+    toolName === 'glob_files' ||
+    toolName === 'grep_files' ||
+    toolName === 'list_dir'
+  ) {
+    const rawTarget =
+      (typeof input?.path === 'string' && input.path.trim()) ||
+      (typeof input?.pattern === 'string' && input.pattern.trim()) ||
+      '';
+    const base = rawTarget ? basename(rawTarget) : '';
+    const isSearch = toolName === 'glob_files' || toolName === 'grep_files';
+    return {
+      kind: isSearch ? 'search' : 'read',
+      groupKey: isSearch ? 'search' : 'read',
+      singleTitle: isSearch
+        ? base
+          ? `Searched ${base}`
+          : 'Searched workspace'
+        : base
+          ? `Read ${base}`
+          : 'Read workspace file',
+      ...(base ? { target: base } : {}),
+    };
+  }
+
+  if (tool === 'hi0_artifact_read') {
+    return {
+      kind: 'read',
+      groupKey: 'artifact:read',
+      singleTitle: input?.guide ? 'Prepared artifact runtime' : 'Inspected artifact',
+    };
+  }
+
+  if (tool === 'hi0_artifact_publish') {
+    const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim() : '';
+    return {
+      kind: 'custom',
+      groupKey: 'artifact:publish',
+      singleTitle: title
+        ? entry.status === 'running'
+          ? `Publishing ${title}`
+          : `Published ${title}`
+        : entry.status === 'running'
+          ? 'Publishing artifact'
+          : 'Updated artifact',
+    };
+  }
+
+  if (tool === 'hi0_artifact_check') {
+    return {
+      kind: 'inspect',
+      groupKey: 'artifact:check',
+      singleTitle:
+        entry.status === 'running' ? 'Verifying artifact visuals' : 'Verified artifact visuals',
+    };
+  }
+
+  if (tool === 'hi0_artifact_data') {
+    return {
+      kind: 'edit',
+      groupKey: 'artifact:data',
+      singleTitle: 'Updated artifact data',
     };
   }
 

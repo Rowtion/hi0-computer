@@ -1,10 +1,20 @@
 "use client";
 
-import { useId } from "react";
-import type { ComponentProps, Ref, SelectHTMLAttributes } from "react";
+import { useId, useRef, useState } from "react";
+import type { ComponentProps, HTMLAttributes, Ref } from "react";
 import { Select as SelectPrimitive } from "radix-ui";
-import { ChevronDown } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 import styles from "./select.module.css";
+
+const EMPTY_VALUE_SENTINEL = "__hi0_empty_select_value__";
+
+function encodeSelectValue(raw: string): string {
+  return raw === "" ? EMPTY_VALUE_SENTINEL : raw;
+}
+
+function decodeSelectValue(encoded: string): string {
+  return encoded === EMPTY_VALUE_SENTINEL ? "" : encoded;
+}
 
 export interface SelectOption {
   value: string;
@@ -13,16 +23,18 @@ export interface SelectOption {
 }
 
 export interface SelectProps
-  extends Omit<SelectHTMLAttributes<HTMLSelectElement>, "size" | "onChange"> {
+  extends Omit<HTMLAttributes<HTMLButtonElement>, "onChange"> {
   label: string;
   hideLabel?: boolean;
   options: readonly SelectOption[];
   value: string;
   onValueChange: (value: string) => void;
   size?: "sm" | "md" | "lg";
+  disabled?: boolean;
+  name?: string;
   description?: string;
   error?: string;
-  ref?: Ref<HTMLSelectElement>;
+  ref?: Ref<HTMLButtonElement>;
 }
 
 function SelectField({
@@ -32,6 +44,8 @@ function SelectField({
   value,
   onValueChange,
   size = "md",
+  disabled = false,
+  name,
   description,
   error,
   id,
@@ -41,38 +55,99 @@ function SelectField({
 }: SelectProps) {
   const generatedId = useId();
   const controlId = id ?? generatedId;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [darkScoped, setDarkScoped] = useState(false);
 
   const hintId = description ? `${controlId}-description` : undefined;
   const errorId = error ? `${controlId}-error` : undefined;
   const describedBy =
     [props["aria-describedby"], hintId, errorId].filter(Boolean).join(" ") || undefined;
 
+  const selectedOption = options.find((opt) => opt.value === value);
+
   return (
-    <div className={styles.field}>
+    <div ref={wrapRef} className={styles.field}>
       <label className={hideLabel ? styles.srOnly : styles.label} htmlFor={controlId}>
         {label}
       </label>
-      <div className={styles.controlWrap}>
-        <select
-          {...props}
-          id={controlId}
-          ref={ref}
-          value={value}
-          onChange={(ev) => onValueChange(ev.target.value)}
-          className={[styles.select, styles[size], className].filter(Boolean).join(" ")}
-          aria-invalid={error ? true : props["aria-invalid"]}
-          aria-describedby={describedBy}
-        >
-          {options.map((opt) => (
-            <option key={opt.value} value={opt.value} disabled={opt.disabled}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
-        <span className={styles.chevron} aria-hidden="true">
-          <ChevronDown size={14} strokeWidth={1.9} />
-        </span>
-      </div>
+      <span hidden aria-hidden="true">
+        {options.map((opt) => opt.label).join(" · ")}
+      </span>
+      <SelectPrimitive.Root
+        value={encodeSelectValue(value)}
+        disabled={disabled}
+        name={name}
+        onOpenChange={(nextOpen) => {
+          if (nextOpen && wrapRef.current) {
+            const docDark =
+              typeof document !== "undefined" &&
+              document.documentElement.getAttribute("data-theme") === "dark";
+            setDarkScoped(
+              Boolean(
+                docDark ||
+                  wrapRef.current.closest(
+                    '[data-hi0-scope="dark-obsidian"], [data-hi0-theme="dark"], [data-theme="dark"]',
+                  ),
+              ),
+            );
+          }
+        }}
+        onValueChange={(nextEncoded) => onValueChange(decodeSelectValue(nextEncoded))}
+      >
+        <div className={styles.controlWrap}>
+          <SelectPrimitive.Trigger
+            {...props}
+            id={controlId}
+            ref={ref}
+            aria-label={props["aria-label"] ?? (hideLabel ? label : undefined)}
+            aria-invalid={error ? true : props["aria-invalid"]}
+            aria-describedby={describedBy}
+            className={[styles.select, styles[size], className].filter(Boolean).join(" ")}
+          >
+            <span className={styles.valueText}>
+              <SelectPrimitive.Value>
+                {selectedOption ? selectedOption.label : ""}
+              </SelectPrimitive.Value>
+            </span>
+            <SelectPrimitive.Icon asChild>
+              <span className={styles.chevron} aria-hidden="true">
+                <ChevronDown size={14} strokeWidth={1.9} />
+              </span>
+            </SelectPrimitive.Icon>
+          </SelectPrimitive.Trigger>
+        </div>
+
+        <SelectPrimitive.Portal>
+          <SelectPrimitive.Content
+            position="popper"
+            sideOffset={6}
+            collisionPadding={12}
+            align="end"
+            className={`${styles.content} arc-ui`}
+            data-hi0-scope={darkScoped ? "dark-obsidian" : undefined}
+            data-hi0-theme={darkScoped ? "dark" : undefined}
+          >
+            <SelectPrimitive.Viewport className={styles.viewport}>
+              {options.map((opt) => (
+                <SelectPrimitive.Item
+                  key={encodeSelectValue(opt.value)}
+                  value={encodeSelectValue(opt.value)}
+                  disabled={opt.disabled}
+                  className={styles.item}
+                >
+                  <span className={styles.itemIndicatorSlot} aria-hidden="true">
+                    <SelectPrimitive.ItemIndicator>
+                      <Check size={14} strokeWidth={2.2} />
+                    </SelectPrimitive.ItemIndicator>
+                  </span>
+                  <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                </SelectPrimitive.Item>
+              ))}
+            </SelectPrimitive.Viewport>
+          </SelectPrimitive.Content>
+        </SelectPrimitive.Portal>
+      </SelectPrimitive.Root>
+
       {description ? (
         <span id={hintId} className={styles.description}>
           {description}

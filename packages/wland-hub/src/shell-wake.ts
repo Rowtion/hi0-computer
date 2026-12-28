@@ -77,7 +77,7 @@ export function decideShellWindowWake(input: {
   };
 }
 
-export function formatShellWindowCommand(cmd: ShellWindowWakeCommand): string {
+function formatShellWindowCommand(cmd: ShellWindowWakeCommand): string {
   return `${HI0_SHELL_CMD_PREFIX}${JSON.stringify(cmd)}\n`;
 }
 

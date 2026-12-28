@@ -1,4 +1,4 @@
-export const OUTPUTS_SEEN_AT_KEY = 'hi0.outputs.seenAtMs';
+const OUTPUTS_SEEN_AT_KEY = 'hi0.outputs.seenAtMs';
 
 export interface OutputTimestampItem {
   mtimeMs: number;

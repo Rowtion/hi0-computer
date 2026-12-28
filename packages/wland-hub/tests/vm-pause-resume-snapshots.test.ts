@@ -2153,6 +2153,206 @@ test('DockerVmDriver: pending quota change while paused recreates container on r
   }
 });
 
+test('DockerVmDriver: failed unpause on resume logs warning and falls back to cold restart', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-unpause-fallback-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const warnings: string[] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  });
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: 'Error response from daemon: cannot unpause container: cgroup freezer error',
+          });
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          containerPaused = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          containerPaused = false;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+
+    calls.length = 0;
+    warnings.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.equal(
+      calls.filter((c) => c[0] === 'unpause').length,
+      1,
+      'failed unpause must be attempted once without retrying inside ensureGuestStartedUnlocked',
+    );
+    const unpauseIdx = calls.findIndex((c) => c[0] === 'unpause' && c[1] === vm.vmName);
+    const rmIdx = calls.findIndex((c) => c.join(' ') === `rm -f ${vm.vmName}`);
+    const runIdx = calls.findIndex((c) => c[0] === 'run');
+    assert.ok(unpauseIdx >= 0, 'unpause must be attempted first');
+    assert.ok(rmIdx > unpauseIdx, 'fallback must rm -f the paused container after unpause fails');
+    assert.ok(runIdx > rmIdx, 'fallback must recreate the container with run after rm -f');
+    assert.ok(
+      warnings.some(
+        (w) => w.includes('[hi0-vm]') && w.includes('unpause') && w.includes('cgroup freezer error'),
+      ),
+      'failed unpause must log a [hi0-vm] warning with the CLI error detail',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver: failed unpause propagates error when cold restart fallback also fails', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-unpause-fallback-fail-'));
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  let containerPaused = false;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  t.mock.method(console, 'warn', () => {});
+
+  try {
+    const vm: DockerVmDriver = new DockerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      execCli: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'info') return '27.0.0';
+        if (args[0] === 'inspect') {
+          if (!containerExists) {
+            throw Object.assign(new Error('Command failed'), {
+              stderr: `Error: No such object: ${vm.vmName}`,
+            });
+          }
+          return JSON.stringify([
+            {
+              State: {
+                Running: containerRunning,
+                Paused: containerPaused,
+                Status: containerPaused ? 'paused' : containerRunning ? 'running' : 'exited',
+              },
+              NetworkSettings: {
+                Ports: {
+                  '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                  '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                },
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'pause') {
+          containerPaused = true;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'unpause') {
+          throw Object.assign(new Error('unpause failed'), {
+            stderr: 'Error response from daemon: cannot unpause container',
+          });
+        }
+        if (args[0] === 'rm') {
+          containerExists = false;
+          containerRunning = false;
+          containerPaused = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          throw Object.assign(new Error('docker run failed'), {
+            stderr: 'Error response from daemon: unable to start container',
+          });
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+
+    calls.length = 0;
+    await assert.rejects(() => vm.resume(), /docker run failed/);
+    assert.equal(calls.filter((c) => c[0] === 'unpause').length, 1);
+    assert.ok(calls.some((c) => c.join(' ') === `rm -f ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+    assert.equal((await vm.status()).lifecycleState, 'paused');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot succeed while paused', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-paused-ops-'));
   let guestHealthy = true;
@@ -2289,6 +2489,298 @@ test('DockerVmDriver: restart, stopAndRemove, ensureRunning, and restoreSnapshot
     const snapStopIdx = calls.findIndex((c) => c[0] === 'stop' && c.includes(vm.vmName));
     const snapRenameIdx = calls.findIndex((c) => c[0] === 'rename' && c[1] === vm.vmName);
     assert.ok(snapUnpauseIdx >= 0 && snapStopIdx > snapUnpauseIdx && snapRenameIdx > snapStopIdx);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: resume falls back to delete --force and run when container start fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-resume-start-fail-'));
+  const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'start') {
+          throw new Error('container start failed: stale runtime state');
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+    assert.equal(existsSync(fingerprintFile), true, 'pause should persist missing config fingerprint');
+
+    calls.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.vmRunning, true);
+    assert.equal(resumed.waylandReady, true);
+    assert.equal(resumed.lifecycleState, 'running');
+
+    const startIdx = calls.findIndex((c) => c[0] === 'start' && c[1] === vm.vmName);
+    const deleteIdx = calls.findIndex((c) => c.join(' ') === `delete --force ${vm.vmName}`);
+    const runIdx = calls.findIndex((c) => c[0] === 'run');
+    assert.ok(startIdx >= 0, 'resume should attempt start first when fingerprint matches');
+    assert.ok(deleteIdx > startIdx, 'resume should fall back to delete --force after start fails');
+    assert.ok(runIdx > deleteIdx, 'resume should recreate container with run after delete --force');
+    assert.equal(
+      calls.filter((c) => c[0] === 'start').length,
+      1,
+      'ensureGuestStartedUnlocked must not retry start after fingerprint was cleared',
+    );
+    assert.equal(existsSync(fingerprintFile), true, 'recreation should persist fresh config fingerprint');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: resume recreates stopped container when config fingerprint is missing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-resume-no-fp-'));
+  const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          containerExists = true;
+          containerRunning = true;
+          guestHealthy = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    await vm.pause();
+    rmSync(fingerprintFile, { force: true });
+    assert.equal(existsSync(fingerprintFile), false);
+
+    calls.length = 0;
+    const resumed = await vm.resume();
+    assert.equal(resumed.vmRunning, true);
+    assert.equal(resumed.waylandReady, true);
+    assert.equal(resumed.lifecycleState, 'running');
+    assert.equal(
+      calls.some((c) => c[0] === 'start'),
+      false,
+      'resume must not start stopped container in-place when persisted fingerprint is missing',
+    );
+    const deleteIdx = calls.findIndex((c) => c.join(' ') === `delete --force ${vm.vmName}`);
+    const runIdx = calls.findIndex((c) => c[0] === 'run');
+    assert.ok(deleteIdx >= 0, 'resume must remove stopped container when fingerprint is missing');
+    assert.ok(runIdx > deleteIdx, 'resume must recreate container with run when fingerprint is missing');
+    assert.equal(existsSync(fingerprintFile), true, 'recreation should persist fresh config fingerprint');
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: dual start and run failure on resume keeps lifecycleState paused and cleans launcher secret', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-resume-dual-fail-'));
+  const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+  const secretFile = join(dir, '.launcher-secrets', 'token');
+  let guestHealthy = true;
+  let containerExists = true;
+  let containerRunning = true;
+  const calls: string[][] = [];
+  const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          if (!containerExists) return '[]';
+          return JSON.stringify([
+            {
+              id: vm.vmName,
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'stop') {
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'start') {
+          throw new Error('container start failed');
+        }
+        if (args[0] === 'delete') {
+          containerExists = false;
+          containerRunning = false;
+          guestHealthy = false;
+          return '';
+        }
+        if (args[0] === 'run') {
+          throw new Error('container run failed');
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+
+    calls.length = 0;
+    await assert.rejects(() => vm.resume(), /container run failed/);
+
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vm.vmName}`));
+    assert.ok(calls.some((c) => c[0] === 'run'));
+    assert.equal(existsSync(secretFile), false, 'launcher secret file must be cleaned up when fallback run fails');
+    assert.equal(existsSync(fingerprintFile), false, 'fingerprint must remain cleared when fallback run fails');
+
+    const statusAfterFailure = await vm.status();
+    assert.equal(statusAfterFailure.lifecycleState, 'paused');
+    assert.equal(statusAfterFailure.vmRunning, false);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: pause does not write config fingerprint when stop reports container not found', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-pause-not-found-'));
+  const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+  const launcher = await startFakeGuestLauncher(() => false);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args): Promise<string> => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return '[]';
+        if (args[0] === 'stop') {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: `Error: container "${vm.vmName}" not found`,
+          });
+        }
+        return '';
+      },
+    });
+
+    const paused = await vm.pause();
+    assert.equal(paused.lifecycleState, 'paused');
+    assert.equal(
+      existsSync(fingerprintFile),
+      false,
+      'pause must not persist a fingerprint when stop fails with container-not-found',
+    );
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });

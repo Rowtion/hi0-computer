@@ -49,7 +49,7 @@ import { ManagedLiveThought } from '../managed-agent/ManagedLiveThought';
 import { InertLayer } from '../ui';
 import '../native-apps/hi0-activity.css';
 
-export const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
+const SPATIAL_TASK_WINDOW_CARD_ID = '__hi0_task__:active';
 
 export interface SpatialTaskWindowData {
   runId: string;
@@ -88,6 +88,7 @@ export interface SpatialTaskWindowData {
   onDismissBlocked?: () => void;
   onHandback?: () => void;
   onUnlockHuman?: () => void;
+  onResumeAgent?: () => Promise<unknown> | void;
   onStop?: () => void;
   onOpenOutput: (path: string) => void;
   onMinimize: () => void;
@@ -311,6 +312,7 @@ export function SpatialTaskWindowCard({
     countNeedsYouDecisions({
       pendingQuestion: task.pendingQuestion ?? null,
       awaitingHuman: task.controlState === 'AWAITING_HUMAN',
+      paused: task.controlState === 'PAUSED',
       blockedNotice: task.controlState === 'HUMAN_TAKEOVER' ? task.blockedNotice ?? null : null,
       blockedEgressDomain: task.blockedEgressDomain ?? null,
       pendingApprovals: task.pendingApprovals ?? [],
@@ -459,7 +461,9 @@ export function SpatialTaskWindowCard({
               awaitingHuman={task.controlState === 'AWAITING_HUMAN'}
               takeoverReason={task.takeoverReason ?? null}
               onHandback={() => task.onHandback?.()}
-              blockedNotice={task.blockedNotice ?? null}
+              paused={task.controlState === 'PAUSED'}
+              onResumeAgent={task.onResumeAgent}
+              blockedNotice={task.controlState === 'HUMAN_TAKEOVER' ? (task.blockedNotice ?? null) : null}
               controlLocked={Boolean(task.controlLocked)}
               onResolveBlockedNotice={() => {
                 task.onDismissBlocked?.();

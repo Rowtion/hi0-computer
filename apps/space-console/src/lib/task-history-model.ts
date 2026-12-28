@@ -6,8 +6,8 @@ import { deliverableBoardKind, isImageOutputItem, normalizeWorkspaceRel } from '
 
 const TRIVIAL_VOICE_PATTERNS: RegExp[] = [
   /^live\s*voice$/i,
-  /^(?:你好|您好|哈喽|哈罗|喂|在吗|嗨|嘿|早安|早上好|下午好|晚上好|谢谢|好的|收到|停一下|别说了|听得到吗|测试|测试一下)+$/i,
-  /^(?:hello|hi|hey|halo|hallo|test|testing|ok|okay|yes|no|thanks|thank you|good morning|good evening|ué|uh|um)+$/i,
+  /^(?:你好|您好|哈喽|哈罗|喂|在吗|嗨|嘿|早安|早上好|下午好|晚上好|谢谢|好的|收到|停一下|别说了|听得到吗|测试|测试一下|嗯|嗯嗯|啊|呃|哦|啥|什么|等一下|算了)+$/i,
+  /^(?:hello|hi|hey|halo|hallo|test|testing|ok|okay|yes|no|yeah|yep|nope|what|huh|hmm|mhm|wait|sorry|thanks|thank you|good morning|good evening|ué|uh|um)+$/i,
 ];
 
 function stripGreetingPunctuation(raw: string): string {
@@ -21,7 +21,7 @@ function stripGreetingPunctuation(raw: string): string {
  * Identifies low-signal voice mic-check or greeting-only session titles (e.g. "Live Voice", "你好。",
  * "Hello hello.", "晚上好。") so real tasks stay clearly scannable in Task History.
  */
-export function isTrivialVoiceGreetingTitle(rawTitle: string): boolean {
+function isTrivialVoiceGreetingTitle(rawTitle: string): boolean {
   const clean = stripGreetingPunctuation(rawTitle);
   if (!clean) return true;
   const compact = clean.replace(/\s+/g, '');
@@ -121,6 +121,25 @@ export function isSubstantiveTask(
   }
   if ('messages' in session && Array.isArray(session.messages)) {
     if (session.messages.some((m) => (m.toolTraces?.length ?? 0) > 0)) return true;
+    // An idle session with zero tools, zero outputs, and zero non-empty assistant replies
+    // (e.g. an orphaned Live Voice ASR glitch like "what" or an abandoned turn) is NEVER a completed task.
+    const hasAssistantReply = session.messages.some(
+      (m) => m.role === 'assistant' && m.text.trim().length > 0,
+    );
+    if (!hasAssistantReply) return false;
+    // Pure ephemeral Live Voice chatter (every message is `mmsg_live_*`) without any tool call
+    // or deliverable belongs to voice conversation, not a completed desktop task card.
+    const allLiveTranscripts =
+      session.messages.length > 0 &&
+      session.messages.every((m) => m.id.startsWith('mmsg_live_'));
+    if (allLiveTranscripts) return false;
+  } else if (
+    session.status === 'idle' &&
+    session.usage !== undefined &&
+    (session.stepCount ?? 0) === 0 &&
+    (session.usage.outputTokens ?? 0) === 0
+  ) {
+    return false;
   }
   const rawTitle = session.title?.trim() ?? '';
   if (rawTitle && !isTrivialVoiceGreetingTitle(rawTitle)) {
@@ -149,20 +168,6 @@ export function indexOutputsBySession(
     else bySession.set(sid, [item]);
   }
   return bySession;
-}
-
-/**
- * Selects up to `limit` visual-first preview deliverables for compact task rows (e.g., Desktop Card).
- */
-export function selectTaskThumbDeliverables(
-  outputs: readonly LiveWorkspaceOutput[],
-  limit = 3,
-): LiveWorkspaceOutput[] {
-  if (outputs.length <= limit) return outputs.slice();
-  const images = outputs.filter((o) => isImageOutputItem(o));
-  const web = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) === 'web');
-  const rest = outputs.filter((o) => !isImageOutputItem(o) && deliverableBoardKind(o.name) !== 'web');
-  return [...images, ...web, ...rest].slice(0, limit);
 }
 
 export type DayBucketId = 'today' | 'yesterday' | 'earlier';
@@ -208,8 +213,27 @@ function firstMeaningfulLine(text: string, maxLen = 78): string {
 function humanizeToolAction(toolName: string, locale: string): string {
   const resolvedLocale = normalizeLocale(locale) ?? undefined;
   const lower = toolName.trim().toLowerCase();
-  if (lower === 'shell' || lower === 'shell_exec' || lower === 'bash' || lower === 'run_command') {
+  if (
+    lower === 'shell' ||
+    lower === 'shell_exec' ||
+    lower === 'bash' ||
+    lower === 'run_command' ||
+    lower === 'hi0_execute' ||
+    lower === 'execute_code'
+  ) {
     return t('taskHistory.action.runCommand', undefined, resolvedLocale);
+  }
+  if (lower === 'hi0_artifact_check') {
+    return resolvedLocale === 'en' ? 'Verify artifact' : '视觉验收';
+  }
+  if (lower === 'hi0_artifact_read') {
+    return resolvedLocale === 'en' ? 'Read artifact' : '读取产物';
+  }
+  if (lower === 'hi0_artifact_data') {
+    return resolvedLocale === 'en' ? 'Artifact data' : '读写产物数据';
+  }
+  if (lower === 'hi0_screenshot') {
+    return resolvedLocale === 'en' ? 'Capture screen' : '截取画面';
   }
   if (
     lower.includes('deliver') ||
@@ -241,10 +265,13 @@ function humanizeToolAction(toolName: string, locale: string): string {
   if (lower.includes('dispatch') || lower.includes('worker') || lower.includes('steer')) {
     return t('taskHistory.action.dispatchTask', undefined, resolvedLocale);
   }
+  if (lower.includes('timer') || lower.includes('reminder') || lower.includes('schedule')) {
+    return t('activitySidebar.scheduledTitle', undefined, resolvedLocale);
+  }
   return toolName.replace(/_/g, ' ');
 }
 
-const WORKSPACE_PATH_RE = /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;]+/g;
+const WORKSPACE_PATH_RE = /(?:\/workspace\/|(?<![a-zA-Z0-9_.-])(?:out|downloads)\/)[^\s"'`<>|,)}\\;‘’“”]+/g;
 
 function extractWorkspaceRels(text: string): string[] {
   if (!text) return [];
@@ -279,7 +306,57 @@ function cleanTruncatedJsonDisplay(raw: string, preferredFields: readonly string
     const val = extractTruncatedJsonField(raw, field);
     if (val) return val;
   }
-  return raw;
+  return '';
+}
+
+function extractHi0PhaseTitle(codeText: string): string {
+  if (!codeText) return '';
+  const exact = codeText.match(/hi0\.phase\(\s*["']([^"'\n]{2,120})["']/);
+  if (exact?.[1]?.trim()) return exact[1].trim();
+  // Handle truncated preview right inside hi0.phase("打开浏览器访...
+  const partial = codeText.match(/hi0\.phase\(\s*["']([^"'\n]{2,120})$/);
+  if (partial?.[1]?.trim()) return `${partial[1].trim().replace(/\\+$/, '')}…`;
+  return '';
+}
+
+function compactWorkspaceFileLabel(rawPath: string): string {
+  const clean = normalizeWorkspaceRel(rawPath).replace(/^\/+/, '');
+  if (!clean) return '';
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : clean;
+}
+
+function summarizeShellCommand(rawCommand: string, locale: string): string {
+  const isZh = normalizeLocale(locale) === 'zh-Hans';
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return '';
+
+  // Recognize heredoc writes like `cat << 'EOF' > /tmp/luad/run_analysis.py` or `cat > file << 'EOF'`
+  const heredocWrite =
+    trimmed.match(/^cat\s+<<\s*['"]?[A-Za-z0-9_-]+['"]?\s*>{1,2}\s*([^\s\n]+)/) ??
+    trimmed.match(/^cat\s+>{1,2}\s*([^\s\n]+)\s+<<\s*['"]?[A-Za-z0-9_-]+['"]?/);
+  if (heredocWrite?.[1]) {
+    const fileLabel = compactWorkspaceFileLabel(heredocWrite[1]) || heredocWrite[1];
+    return isZh ? `写入 ${fileLabel}` : `Write ${fileLabel}`;
+  }
+
+  // Recognize multiline inline Python scripts whose first line is just `python3 -c '` or `/path/python -c '`
+  const firstLine = firstMeaningfulLine(trimmed, 78);
+  if (/^(?:\S*\/)?python3?(?:\.\d+)?\s+-c\s+['"]?\s*$/.test(firstLine)) {
+    const commentHint = trimmed
+      .split(/\r?\n/)
+      .slice(1)
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('#') && !l.startsWith('#!'))
+      ?.replace(/^#+\s*/, '')
+      .trim();
+    if (commentHint && commentHint.length <= 44) {
+      return isZh ? `Python 脚本（${commentHint}）` : `Python script (${commentHint})`;
+    }
+    return isZh ? 'Python 脚本' : 'Python script';
+  }
+
+  return firstLine;
 }
 
 /**
@@ -292,6 +369,8 @@ export function parseManagedToolTrace(
   locale = 'zh-Hans',
 ): ParsedToolStep {
   const actionLabel = humanizeToolAction(trace.toolName, locale);
+  const lowerToolName = trace.toolName.trim().toLowerCase();
+  const isArtifactTool = lowerToolName.startsWith('hi0_artifact_');
   const parsedIn = tryParseJson(trace.inputPreview);
   const parsedOut = tryParseJson(trace.outputPreview);
 
@@ -300,24 +379,58 @@ export function parseManagedToolTrace(
 
   if (parsedIn && typeof parsedIn === 'object' && !Array.isArray(parsedIn)) {
     const rec = parsedIn as Record<string, unknown>;
-    if (typeof rec.command === 'string' && rec.command.trim()) {
-      summary = firstMeaningfulLine(rec.command);
+    if (lowerToolName === 'hi0_artifact_publish' && typeof rec.title === 'string' && rec.title.trim()) {
+      summary = rec.title.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (
+      lowerToolName === 'hi0_artifact_read' &&
+      Array.isArray(rec.guide) &&
+      rec.guide.length > 0
+    ) {
+      summary = rec.guide.map((g) => String(g).trim()).filter(Boolean).join(', ');
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (
+      lowerToolName === 'hi0_artifact_check' &&
+      typeof rec.version === 'number' &&
+      Number.isFinite(rec.version)
+    ) {
+      summary = `v${rec.version}`;
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (typeof rec.description === 'string' && rec.description.trim()) {
+      summary = rec.description.trim();
+      inputBlock =
+        typeof rec.command === 'string' && rec.command.trim()
+          ? `$ ${rec.command.trim()}`
+          : typeof rec.code === 'string' && rec.code.trim()
+            ? rec.code.trim()
+            : JSON.stringify(rec, null, 2);
+    } else if (typeof rec.title === 'string' && rec.title.trim()) {
+      summary = rec.title.trim();
+      inputBlock =
+        typeof rec.code === 'string' && rec.code.trim()
+          ? rec.code.trim()
+          : JSON.stringify(rec, null, 2);
+    } else if (typeof rec.command === 'string' && rec.command.trim()) {
+      summary = summarizeShellCommand(rec.command, locale);
       inputBlock = `$ ${rec.command.trim()}`;
     } else if (typeof rec.code === 'string' && rec.code.trim()) {
-      summary = firstMeaningfulLine(rec.code);
+      summary = extractHi0PhaseTitle(rec.code) || firstMeaningfulLine(rec.code);
       inputBlock = rec.code.trim();
+    } else if (typeof rec.path === 'string' && rec.path.trim()) {
+      summary = compactWorkspaceFileLabel(rec.path) || rec.path.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
     } else if (typeof rec.query === 'string' && rec.query.trim()) {
       summary = firstMeaningfulLine(rec.query);
       inputBlock = rec.query.trim();
     } else if (typeof rec.url === 'string' && rec.url.trim()) {
       summary = firstMeaningfulLine(rec.url);
       inputBlock = rec.url.trim();
-    } else if (typeof rec.title === 'string' && rec.title.trim()) {
-      summary = rec.title.trim();
+    } else if (typeof rec.pattern === 'string' && rec.pattern.trim()) {
+      summary = rec.pattern.trim();
       inputBlock = JSON.stringify(rec, null, 2);
-    } else if (typeof rec.path === 'string' && rec.path.trim()) {
-      summary = rec.path.trim();
-      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (typeof rec.expression === 'string' && rec.expression.trim()) {
+      summary = firstMeaningfulLine(rec.expression);
+      inputBlock = rec.expression.trim();
     } else if (Array.isArray(rec.outputs) && rec.outputs.length > 0) {
       const firstOut = rec.outputs[0] as Record<string, unknown> | undefined;
       summary =
@@ -334,25 +447,80 @@ export function parseManagedToolTrace(
     } else if (typeof rec.prompt === 'string' && rec.prompt.trim()) {
       summary = firstMeaningfulLine(rec.prompt);
       inputBlock = rec.prompt.trim();
+    } else if (typeof rec.action === 'string' && rec.action.trim()) {
+      summary = rec.action.trim();
+      inputBlock = JSON.stringify(rec, null, 2);
+    } else if (Object.keys(rec).length === 0) {
+      summary = '';
+      inputBlock = '';
     } else {
+      const firstScalar = Object.values(rec).find(
+        (val): val is string | number =>
+          (typeof val === 'string' && val.trim().length > 0) || typeof val === 'number',
+      );
       const pretty = JSON.stringify(rec, null, 2);
-      summary = firstMeaningfulLine(pretty);
+      summary =
+        firstScalar !== undefined ? firstMeaningfulLine(String(firstScalar)) : '';
       inputBlock = pretty;
     }
   } else if (inputBlock) {
     if (inputBlock.startsWith('{')) {
-      const extracted = cleanTruncatedJsonDisplay(inputBlock, [
-        'command',
-        'title',
-        'contextNotes',
-        'instruction',
-        'prompt',
-        'query',
-        'url',
-        'path',
-      ]);
-      summary = firstMeaningfulLine(extracted);
-      inputBlock = extracted === inputBlock ? inputBlock : extracted;
+      const lowerTool = trace.toolName.trim().toLowerCase();
+      const isShellLike =
+        lowerTool === 'shell' ||
+        lowerTool === 'shell_exec' ||
+        lowerTool === 'bash' ||
+        lowerTool === 'run_command';
+      const outputRelFallback =
+        isShellLike || isArtifactTool
+          ? ''
+          : (extractWorkspaceRels(trace.outputPreview ?? '')
+              .map((rel) => compactWorkspaceFileLabel(rel))
+              .find(Boolean) ?? '');
+      const extractedDesc = cleanTruncatedJsonDisplay(
+        inputBlock,
+        lowerToolName === 'hi0_artifact_publish'
+          ? ['title', 'label']
+          : ['description', 'title'],
+      );
+      const extractedCmd = extractTruncatedJsonField(inputBlock, 'command');
+      const extracted =
+        extractedDesc ||
+        (isShellLike && extractedCmd
+          ? summarizeShellCommand(extractedCmd, locale)
+          : lowerToolName === 'hi0_artifact_publish'
+            ? ''
+            : cleanTruncatedJsonDisplay(inputBlock, [
+                'path',
+                'command',
+                'contextNotes',
+                'instruction',
+                'prompt',
+                'query',
+                'url',
+              ]));
+      const extractedLooksTruncated =
+        !isShellLike &&
+        !extractedDesc &&
+        Boolean(extracted) &&
+        (extracted.endsWith('…') || extracted.endsWith('...')) &&
+        Boolean(outputRelFallback);
+      const phaseFromCode = extracted
+        ? ''
+        : extractHi0PhaseTitle(extractTruncatedJsonField(inputBlock, 'code'));
+      const best =
+        (extractedLooksTruncated ? outputRelFallback : extracted) ||
+        phaseFromCode ||
+        outputRelFallback;
+      summary = best ? (isShellLike && !extractedDesc ? best : firstMeaningfulLine(best)) : '';
+      if (extractedCmd) {
+        inputBlock = `$ ${extractedCmd}`;
+      } else if (extracted) {
+        inputBlock = extracted;
+      } else {
+        const extractedCode = extractTruncatedJsonField(inputBlock, 'code');
+        if (extractedCode) inputBlock = extractedCode;
+      }
     } else {
       summary = firstMeaningfulLine(inputBlock);
     }
@@ -361,6 +529,25 @@ export function parseManagedToolTrace(
   let outputBlock = trace.outputPreview?.trim() ?? '';
   if (parsedOut && typeof parsedOut === 'object' && !Array.isArray(parsedOut)) {
     const rec = parsedOut as Record<string, unknown>;
+    const dataRec =
+      rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
+        ? (rec.data as Record<string, unknown>)
+        : null;
+    if (!summary) {
+      const outTitle =
+        (typeof dataRec?.title === 'string' && dataRec.title.trim()) ||
+        (typeof rec.title === 'string' && rec.title.trim()) ||
+        '';
+      if (outTitle) {
+        summary = firstMeaningfulLine(outTitle);
+      } else if (
+        lowerToolName === 'hi0_artifact_check' &&
+        typeof dataRec?.version === 'number' &&
+        Number.isFinite(dataRec.version)
+      ) {
+        summary = `v${dataRec.version}`;
+      }
+    }
     const chunks: string[] = [];
     if (typeof rec.stdout === 'string' && rec.stdout.trim()) chunks.push(rec.stdout.trim());
     if (typeof rec.stderr === 'string' && rec.stderr.trim()) chunks.push(rec.stderr.trim());
@@ -369,6 +556,9 @@ export function parseManagedToolTrace(
     if (typeof rec.summary === 'string' && rec.summary.trim()) chunks.push(rec.summary.trim());
     if (typeof rec.message === 'string' && rec.message.trim()) chunks.push(rec.message.trim());
     if (typeof rec.title === 'string' && rec.title.trim()) chunks.push(rec.title.trim());
+    if (typeof dataRec?.title === 'string' && dataRec.title.trim()) {
+      chunks.push(dataRec.title.trim());
+    }
     if (typeof rec.savedOutputPath === 'string' && rec.savedOutputPath.trim()) {
       chunks.push(rec.savedOutputPath.trim());
     }
@@ -387,16 +577,39 @@ export function parseManagedToolTrace(
       'savedOutputPath',
       'error',
     ]);
-    if (extracted !== outputBlock) {
+    if (!summary) {
+      const outTitle = cleanTruncatedJsonDisplay(outputBlock, ['title']);
+      if (outTitle) {
+        summary = firstMeaningfulLine(outTitle);
+      } else if (lowerToolName === 'hi0_artifact_check') {
+        const verM = /"version"\s*:\s*(\d+)/.exec(outputBlock);
+        if (verM?.[1]) summary = `v${verM[1]}`;
+      }
+    }
+    if (extracted) {
       outputBlock = extracted;
+    }
+  }
+  if (!summary && lowerToolName === 'hi0_artifact_publish' && inputBlock.startsWith('{')) {
+    const fallbackDesc = cleanTruncatedJsonDisplay(inputBlock, ['description']);
+    if (fallbackDesc) summary = firstMeaningfulLine(fallbackDesc);
+  }
+  if (lowerToolName === 'hi0_artifact_publish' && summary) {
+    const rawOut = trace.outputPreview ?? '';
+    const verM = /"version"\s*:\s*(\d+)/.exec(rawOut);
+    const verNum = verM?.[1] ? Number(verM[1]) : 0;
+    if (verNum >= 2 && !/\bv\d+\b/i.test(summary)) {
+      summary = `${summary} (v${verNum})`;
     }
   }
 
   // Collect clickable previewable workspace outputs mentioned in this step's input or output
-  const candidateRels = [
-    ...extractWorkspaceRels(trace.outputPreview ?? ''),
-    ...extractWorkspaceRels(trace.inputPreview ?? ''),
-  ];
+  const candidateRels = isArtifactTool
+    ? []
+    : [
+        ...extractWorkspaceRels(trace.outputPreview ?? ''),
+        ...extractWorkspaceRels(trace.inputPreview ?? ''),
+      ];
   const producedOutputs: LiveWorkspaceOutput[] = [];
   const seenOut = new Set<string>();
   for (const rel of candidateRels) {

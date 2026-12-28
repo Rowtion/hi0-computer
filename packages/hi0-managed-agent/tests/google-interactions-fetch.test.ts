@@ -83,14 +83,14 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
         item.content.some((part) => (part as { type?: string }).type === 'image'),
     );
 
-    // Only the newest 3 tool results (`call_3`, `call_4`, `call_5`) carry inline images
-    assert.equal(injectedBlocks.length, 3);
+    // Epoch retention with maxInlineToolResults=3 packs call_1..call_3 in epoch 1 and retains epoch 2 (`call_4`, `call_5`).
+    assert.equal(injectedBlocks.length, 2);
     const firstInjectedText =
       (injectedBlocks[0].content as Array<{ type: string; text?: string }>)[0]?.text ?? '';
     const lastInjectedImg = (
-      injectedBlocks[2].content as Array<{ type: string; mime_type?: string; data?: string }>
+      injectedBlocks[1].content as Array<{ type: string; mime_type?: string; data?: string }>
     )[1];
-    assert.match(firstInjectedText, /call_3/);
+    assert.match(firstInjectedText, /call_4/);
     assert.equal(lastInjectedImg.mime_type, 'image/jpeg');
     assert.equal(lastInjectedImg.data, TINY_PNG);
   });
@@ -236,7 +236,7 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
     assert.equal(preWrappedAttempts, 2);
   });
 
-  it('bounds a 10-step Gemini visual turn to the default shared retention count (2) and preserves function_result ordering', async () => {
+  it('bounds a 10-step Gemini visual turn to the default shared epoch retention count (5) and preserves function_result ordering', async () => {
     const registry = new GoogleToolImageRegistry(32);
     for (let step = 1; step <= 10; step += 1) {
       registry.record(`call_${step}`, [
@@ -286,19 +286,133 @@ describe('GoogleToolImageRegistry + createGoogleInteractionsFetch bridge', () =>
       Array.from({ length: 10 }, (_, idx) => `call_${idx + 1}`),
     );
 
-    // Default retention injects only the 2 newest screenshot groups (call_9 and call_10).
+    // Default epoch retention (max 5 screenshots, 6 MiB) packs call_1..call_5 in epoch 1 and retains epoch 2 (call_6..call_10).
     const injectedBlocks = items.filter(
       (item) =>
         item.type === 'user_input' &&
         Array.isArray(item.content) &&
         item.content.some((part) => (part as { type?: string }).type === 'image'),
     );
-    assert.equal(injectedBlocks.length, 2);
+    assert.equal(injectedBlocks.length, 5);
     const injectedHeaders = injectedBlocks.map(
       (blk) => (blk.content as Array<{ text?: string }>)[0]?.text ?? '',
     );
-    assert.match(injectedHeaders[0], /call_9/);
-    assert.match(injectedHeaders[1], /call_10/);
+    assert.match(injectedHeaders[0], /call_6/);
+    assert.match(injectedHeaders[1], /call_7/);
+    assert.match(injectedHeaders[2], /call_8/);
+    assert.match(injectedHeaders[3], /call_9/);
+    assert.match(injectedHeaders[4], /call_10/);
+  });
+
+  it('maintains byte-identical Gemini input prefixes within each epoch across a 10-step 1.2 MiB screenshot workflow', async () => {
+    const MIB = 1024 * 1024;
+    const screenshotBytes = Math.floor(1.2 * MIB);
+    const makeScreenshot = (step: number) => {
+      const prefix = `STEP_${step}_`;
+      return prefix + 'B'.repeat(screenshotBytes - prefix.length);
+    };
+
+    const runScenario = async (
+      policy:
+        | {
+            maxInlineToolScreenshots?: number;
+            maxInlineToolScreenshotBase64Bytes?: number;
+            retentionMode?: 'epoch' | 'sliding';
+          }
+        | undefined,
+      byteCeiling: number,
+    ) => {
+      const registry = new GoogleToolImageRegistry(32);
+      let capturedInput: Array<Record<string, unknown>> | null = null;
+      const googleFetch = createGoogleInteractionsFetch({
+        registry,
+        ...(policy ? { screenshotRetention: policy } : {}),
+        upstreamFetch: async (_url: string | URL | Request, init?: RequestInit) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+            input: Array<Record<string, unknown>>;
+          };
+          capturedInput = parsed.input;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+
+      const baseInput: Array<Record<string, unknown>> = [
+        { type: 'user_input', content: [{ type: 'text', text: 'Run 10 visual steps' }] },
+      ];
+      let prevInput: Array<Record<string, unknown>> | null = null;
+      let cacheHits = 0;
+      const divergedSteps: number[] = [];
+
+      for (let step = 1; step <= 10; step += 1) {
+        registry.record(`call_${step}`, [
+          { type: 'image', mimeType: 'image/png', data: makeScreenshot(step) },
+        ]);
+        baseInput.push(
+          { type: 'function_call', id: `call_${step}`, name: 'hi0_execute', arguments: { step } },
+          {
+            type: 'function_result',
+            call_id: `call_${step}`,
+            name: 'hi0_execute',
+            result: { content: `{"step":${step}}` },
+            is_error: false,
+          },
+        );
+
+        await googleFetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+          method: 'POST',
+          body: JSON.stringify({ model: 'gemini-4-neon', input: baseInput }),
+        });
+
+        const curInput = capturedInput as Array<Record<string, unknown>> | null;
+        assert.ok(curInput);
+
+        // Verify retained inline screenshot bytes stay within ceiling when >1 screenshot is retained.
+        const injectedImages = curInput
+          .filter((item) => item.type === 'user_input' && Array.isArray(item.content))
+          .flatMap((item) => item.content as Array<{ type?: string; data?: string }>)
+          .filter((part) => part.type === 'image');
+        if (injectedImages.length > 1) {
+          const totalBytes = injectedImages.reduce((sum, img) => sum + (img.data?.length ?? 0), 0);
+          assert.ok(
+            totalBytes <= byteCeiling,
+            `Step ${step}: retained ${totalBytes} bytes > ceiling ${byteCeiling}`,
+          );
+        }
+
+        if (prevInput !== null) {
+          const prefixMatches =
+            curInput.length >= prevInput.length &&
+            JSON.stringify(curInput.slice(0, prevInput.length)) === JSON.stringify(prevInput);
+          if (prefixMatches) {
+            cacheHits += 1;
+          } else {
+            divergedSteps.push(step);
+          }
+        }
+
+        prevInput = curInput;
+      }
+
+      return { cacheHits, divergedSteps };
+    };
+
+    // 4 MiB budget: epochs [1,2,3], [4,5,6], [7,8,9], [10] -> 6/9 hits, divergence ONLY at steps 4, 7, 10.
+    const at4MiB = await runScenario({ maxInlineToolScreenshotBase64Bytes: 4 * MIB }, 4 * MIB);
+    assert.equal(at4MiB.cacheHits, 6);
+    assert.deepEqual(at4MiB.divergedSteps, [4, 7, 10]);
+
+    // Default 6 MiB budget: epochs [1..5], [6..10] -> 8/9 hits, divergence ONLY at step 6.
+    const at6MiB = await runScenario(undefined, 6 * MIB);
+    assert.equal(at6MiB.cacheHits, 8);
+    assert.deepEqual(at6MiB.divergedSteps, [6]);
+
+    // Legacy sliding mode with maxInlineToolScreenshots=2 still evicts on every step after step 2 (1/9 hits).
+    const legacySliding = await runScenario(
+      { maxInlineToolScreenshots: 2, maxInlineToolScreenshotBase64Bytes: 4 * MIB, retentionMode: 'sliding' },
+      4 * MIB,
+    );
+    assert.equal(legacySliding.cacheHits, 1);
+    assert.deepEqual(legacySliding.divergedSteps, [3, 4, 5, 6, 7, 8, 9, 10]);
   });
 
   it('enforces the total inline base64 byte budget while never dropping the newest tool-result screenshot', async () => {
