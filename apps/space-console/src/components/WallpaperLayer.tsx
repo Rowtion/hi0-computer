@@ -115,7 +115,9 @@ export function WallpaperCredit() {
 
   return (
     <a
-      className="hi0-wallpaper-credit"
+      className="hi0-wallpaper-credit arc-ui"
+      data-hi0-scope="dark-obsidian"
+      data-hi0-theme="dark"
       href={photoCreditUrl(photo)}
       target="_blank"
       rel="noopener noreferrer"

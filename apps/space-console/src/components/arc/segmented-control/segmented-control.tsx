@@ -6,7 +6,7 @@ import { motionTokens } from "../motion-tokens";
 import { RadioGroup } from "../radio-group/radio-group";
 import styles from "./segmented-control.module.css";
 
-export interface Segment { value: string; label: string; /** Optional content after the label, such as a badge. */ accessory?: ReactNode; }
+interface Segment { value: string; label: string; /** Optional content after the label, such as a badge. */ accessory?: ReactNode; }
 export interface SegmentedControlProps {
   options: Segment[];
   value: string;

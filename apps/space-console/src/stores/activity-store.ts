@@ -2,7 +2,7 @@ import { useCallback, useSyncExternalStore } from 'react';
 import type { LiveActivityEntry, LiveActivityHierarchy } from '../types/activity';
 
 export const MAX_ACTIVITY_ENTRIES = 500;
-export const MAX_LIVE_HIERARCHIES = 12;
+const MAX_LIVE_HIERARCHIES = 12;
 export const MAX_OUTPUT_TAIL_CHARS = 16_000;
 
 export interface ActivitySummaryMeta {

@@ -132,7 +132,33 @@ test('resolveOnboardingFromServer requires agentConfigured when present and pres
     'skip',
   );
 
-  // Explicit persisted Skip for now (onboardingCompleted: true) skips key gate when runtime is ready,
+  // Already-completed workspace (`onboardingCompleted: true`) or Hub without BootstrapManager (`bootstrap: undefined`)
+  // skips onboarding immediately instead of hanging 19s on idle VM or reopening legacy runtime install UI
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        onboardingCompleted: true,
+        agentConfigured: true,
+        bootstrap: { phase: 'idle', ready: false },
+      },
+    }),
+    'skip',
+  );
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        agentConfigured: true,
+        vm: { waylandReady: false, vmRunning: false },
+      },
+    }),
+    'skip',
+  );
+
+  // Explicit persisted Skip for now (`agentConfigured: false, onboardingCompleted: true`) skips key gate when runtime is ready,
   // while still reopening if container engine is missing or errored.
   assert.equal(
     resolveOnboardingFromServer({
@@ -153,6 +179,20 @@ test('resolveOnboardingFromServer requires agentConfigured when present and pres
         spaceInitialized: true,
         agentConfigured: false,
         onboardingCompleted: true,
+        bootstrap: { phase: 'need_container_cli' },
+      },
+    }),
+    'open',
+  );
+
+  // Even when onboardingCompleted is true, active engine recovery or error still surfaces recovery UI
+  assert.equal(
+    resolveOnboardingFromServer({
+      status: {
+        ok: true,
+        spaceInitialized: true,
+        onboardingCompleted: true,
+        agentConfigured: true,
         bootstrap: { phase: 'need_container_cli' },
       },
     }),

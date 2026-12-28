@@ -9,7 +9,7 @@ import {
 } from '../lib/markdown-blocks';
 import { StatusBadge } from '../ui/a11y-primitives';
 
-export type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
+type SyntaxTokenKind = 'plain' | 'kw' | 'str' | 'num' | 'cmt' | 'key' | 'tag' | 'op';
 
 export interface SyntaxToken {
   kind: SyntaxTokenKind;
@@ -302,7 +302,7 @@ export function renderHighlightedCode(code: string, lang: EditorLanguage): React
   return lines.map((line, idx) => renderHighlightedLine(line, idx, idx < lines.length - 1, lang));
 }
 
-export function renderInlineMarkdown(text: string): ReactNode[] {
+function renderInlineMarkdown(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const re = /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(~~[^~]+~~)|(\*[^*\n]+\*)|(\[([^\]]+)\]\(([^)]+)\))/g;
   let last = 0;

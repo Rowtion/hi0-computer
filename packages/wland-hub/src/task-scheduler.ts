@@ -1,13 +1,15 @@
 import { computeNextCronRunAt } from '@hi0/managed-agent';
-import type {
-  ManagedQueuedTask,
-  ManagedQueuedTaskStatus,
-  ManagedScheduleMisfirePolicy,
-  ManagedSessionDetail,
-  ManagedTaskPriority,
-  ManagedTaskSchedule,
-  ManagedTaskScheduleStatus,
-  ManagedTaskScheduleType,
+import {
+  MAX_CONCURRENT_TASK_DESKTOPS,
+  type ManagedQueuedTask,
+  type ManagedQueuedTaskStatus,
+  type ManagedScheduleMisfirePolicy,
+  type ManagedSessionDetail,
+  type ManagedSessionKind,
+  type ManagedTaskPriority,
+  type ManagedTaskSchedule,
+  type ManagedTaskScheduleStatus,
+  type ManagedTaskScheduleType,
 } from '@hi0/protocol';
 import { logEmitterError } from './emitter-lifecycle.js';
 
@@ -92,7 +94,10 @@ export interface ManagedTaskSchedulerBackend {
   enqueueTask(input: ManagedTaskEnqueueInput): ManagedQueuedTask;
   updateQueuedTask(taskId: string, patch: ManagedTaskUpdatePatch): ManagedQueuedTask | null;
   deleteQueuedTask(taskId: string): boolean;
-  claimNextReadyTask(now?: number): ManagedQueuedTask | null;
+  claimNextReadyTask(
+    now?: number,
+    options?: { excludeSessionIds?: readonly string[] },
+  ): ManagedQueuedTask | null;
   hasPendingTaskForSchedule(scheduleId: string): boolean;
   listSchedules(options?: { limit?: number }): ManagedTaskSchedule[];
   getSchedule(scheduleId: string): ManagedTaskSchedule | null;
@@ -112,10 +117,18 @@ export interface ManagedTaskSchedulerBackend {
   ): ManagedSchedulePromoteResult | null;
   deleteSchedule(scheduleId: string): boolean;
   isConfigured?(): boolean;
+  ensureVaultReady?(): Promise<boolean>;
   hasActiveTurn(): boolean;
   getRunningSessionId(): string | null;
+  getActiveTaskSessionCount?(): number;
+  getMaxConcurrentTaskDesktops?(): number;
+  isSessionActive?(sessionId: string): boolean;
+  listActiveSessionIds?(): string[];
   getSession(sessionId: string): ManagedSessionDetail | null;
-  createSession(input?: { title?: string }): ManagedSessionDetail;
+  createSession(input?: {
+    title?: string;
+    sessionKind?: ManagedSessionKind;
+  }): ManagedSessionDetail;
   startQueuedTaskTurn(sessionId: string, prompt: string, taskId?: string): Promise<void>;
 }
 
@@ -123,8 +136,10 @@ interface ManagedTaskSchedulerOptions {
   backend: ManagedTaskSchedulerBackend;
   isHumanLocked: () => boolean;
   acquireAgentControlIfUnlocked: () => boolean;
+  ensureVaultReady?: () => Promise<boolean>;
   tickIntervalMs?: number;
   maxBackoffMs?: number;
+  maxConcurrentTaskDesktops?: number;
   now?: () => number;
   logger?: (message: string) => void;
 }
@@ -141,8 +156,10 @@ export class ManagedTaskScheduler {
   private readonly backend: ManagedTaskSchedulerBackend;
   private readonly isHumanLocked: () => boolean;
   private readonly acquireAgentControlIfUnlocked: () => boolean;
+  private readonly ensureVaultReady?: () => Promise<boolean>;
   private readonly tickIntervalMs: number;
   private readonly maxBackoffMs: number;
+  private readonly explicitMaxConcurrent?: number;
   private readonly nowFn: () => number;
   private readonly logger: (message: string) => void;
   private readonly runningTaskBySessionId = new Map<string, string>();
@@ -157,11 +174,17 @@ export class ManagedTaskScheduler {
     this.backend = options.backend;
     this.isHumanLocked = options.isHumanLocked;
     this.acquireAgentControlIfUnlocked = options.acquireAgentControlIfUnlocked;
+    this.ensureVaultReady = options.ensureVaultReady;
     this.tickIntervalMs = Math.max(50, Math.floor(options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS));
     this.maxBackoffMs = Math.max(
       this.tickIntervalMs,
       Math.floor(options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS),
     );
+    this.explicitMaxConcurrent =
+      typeof options.maxConcurrentTaskDesktops === 'number' &&
+      Number.isFinite(options.maxConcurrentTaskDesktops)
+        ? Math.max(1, Math.floor(options.maxConcurrentTaskDesktops))
+        : undefined;
     this.nowFn = options.now ?? (() => Date.now());
     this.logger = options.logger ?? console.error;
 
@@ -254,9 +277,45 @@ export class ManagedTaskScheduler {
         );
       }
     }
-    if (!info.hasRemainingActiveTurns) {
+    if (!info.hasRemainingActiveTurns || this.getActiveTaskCount() < this.resolveMaxConcurrent()) {
       this.nudge();
     }
+  }
+
+  private resolveMaxConcurrent(): number {
+    if (this.explicitMaxConcurrent !== undefined) {
+      return this.explicitMaxConcurrent;
+    }
+    if (typeof this.backend.getMaxConcurrentTaskDesktops === 'function') {
+      return Math.max(1, Math.floor(this.backend.getMaxConcurrentTaskDesktops()));
+    }
+    if (typeof this.backend.getActiveTaskSessionCount === 'function') {
+      return MAX_CONCURRENT_TASK_DESKTOPS;
+    }
+    return 1;
+  }
+
+  private getActiveTaskCount(): number {
+    if (typeof this.backend.getActiveTaskSessionCount === 'function') {
+      return Math.max(this.runningTaskBySessionId.size, this.backend.getActiveTaskSessionCount());
+    }
+    if (this.backend.hasActiveTurn()) {
+      return Math.max(1, this.runningTaskBySessionId.size);
+    }
+    return this.runningTaskBySessionId.size;
+  }
+
+  private listActiveSessionIds(): string[] {
+    const ids = new Set<string>(this.runningTaskBySessionId.keys());
+    if (typeof this.backend.listActiveSessionIds === 'function') {
+      for (const id of this.backend.listActiveSessionIds()) {
+        if (id) ids.add(id);
+      }
+    } else {
+      const single = this.backend.getRunningSessionId();
+      if (single) ids.add(single);
+    }
+    return Array.from(ids);
   }
 
   async tick(explicitNow?: number): Promise<void> {
@@ -433,12 +492,13 @@ export class ManagedTaskScheduler {
   }
 
   private reconcileOrphanedRunningTasks(now: number): boolean {
-    if (this.runningTaskBySessionId.size > 0) {
-      return false;
-    }
     let hadFailure = false;
+    const activeIds = new Set(this.listActiveSessionIds());
     const runningTasks = this.backend.listQueuedTasks({ statuses: ['running'] });
     for (const task of runningTasks) {
+      if (task.sessionId && (this.runningTaskBySessionId.has(task.sessionId) || activeIds.has(task.sessionId))) {
+        continue;
+      }
       try {
         const sess = task.sessionId ? this.backend.getSession(task.sessionId) : null;
         if (sess?.status === 'running' || sess?.status === 'waiting_question') {
@@ -478,10 +538,15 @@ export class ManagedTaskScheduler {
   }
 
   private async dispatchNextReadyTask(now: number): Promise<boolean> {
-    if (this.backend.hasActiveTurn()) {
+    const maxConcurrent = this.resolveMaxConcurrent();
+    if (this.getActiveTaskCount() >= maxConcurrent) {
       return false;
     }
     const orphanFailure = this.reconcileOrphanedRunningTasks(now);
+    const ensureReady = this.ensureVaultReady ?? this.backend.ensureVaultReady?.bind(this.backend);
+    if (ensureReady) {
+      await ensureReady().catch(() => false);
+    }
     if (this.backend.isConfigured && !this.backend.isConfigured()) {
       return orphanFailure;
     }
@@ -489,83 +554,110 @@ export class ManagedTaskScheduler {
       return orphanFailure;
     }
 
-    const claimed = this.backend.claimNextReadyTask(now);
-    if (!claimed) {
-      return orphanFailure;
-    }
-
-    let targetSessionId: string | null = null;
-    try {
-      // Re-check human lock right before handing control to the agent
+    let storageFailure = orphanFailure;
+    while (this.getActiveTaskCount() < maxConcurrent) {
       if (this.isHumanLocked()) {
+        break;
+      }
+      const activeIds = this.listActiveSessionIds();
+      const claimed = this.backend.claimNextReadyTask(
+        now,
+        activeIds.length > 0 ? { excludeSessionIds: activeIds } : undefined,
+      );
+      if (!claimed) {
+        break;
+      }
+
+      // Defensive guard: if a custom backend ignores excludeSessionIds and hands back a task
+      // for a session that is already active, restore it to queued and stop this pass.
+      if (
+        claimed.sessionId &&
+        (this.runningTaskBySessionId.has(claimed.sessionId) ||
+          this.backend.isSessionActive?.(claimed.sessionId))
+      ) {
         this.backend.updateQueuedTask(claimed.id, {
           status: 'queued',
           startedAt: null,
         });
-        return false;
+        break;
       }
 
-      this.acquireAgentControlIfUnlocked();
-
-      targetSessionId = claimed.sessionId;
-      if (!targetSessionId || !this.backend.getSession(targetSessionId)) {
-        const created = this.backend.createSession({ title: claimed.title });
-        targetSessionId = created.id;
-        this.backend.updateQueuedTask(claimed.id, { sessionId: targetSessionId });
-      }
-
-      if (claimed.scheduleId) {
-        const sched = this.backend.getSchedule(claimed.scheduleId);
-        if (sched) {
-          this.backend.markScheduleDispatched(sched.id, {
-            dispatchedAt: now,
-            nextRunAt: sched.nextRunAt,
-            status: sched.status,
-            queuedTaskId: claimed.id,
-            sessionId: targetSessionId,
-            incrementRunCount: false,
-          });
-        }
-      }
-
-      this.runningTaskBySessionId.set(targetSessionId, claimed.id);
-      await this.backend.startQueuedTaskTurn(targetSessionId, claimed.prompt, claimed.id);
-      return false;
-    } catch (err) {
-      if (targetSessionId) {
-        this.runningTaskBySessionId.delete(targetSessionId);
-      }
-      logEmitterError(
-        {
-          subsystem: 'task-scheduler',
-          operation: 'dispatchNextReadyTask',
-          detail: `taskId=${claimed.id}${targetSessionId ? ` sessionId=${targetSessionId}` : ''}`,
-        },
-        err,
-        this.logger,
-      );
-      const errMsg = err instanceof Error ? err.message : String(err);
+      let targetSessionId: string | null = null;
       try {
-        this.backend.updateQueuedTask(claimed.id, {
-          status: 'failed',
-          error: errMsg,
-          completedAt: this.safeNow(),
-        });
-        this.pendingNudge = true;
-        return false;
-      } catch (recoveryErr) {
+        // Re-check human lock right before handing control to the agent
+        if (this.isHumanLocked()) {
+          this.backend.updateQueuedTask(claimed.id, {
+            status: 'queued',
+            startedAt: null,
+          });
+          break;
+        }
+
+        this.acquireAgentControlIfUnlocked();
+
+        targetSessionId = claimed.sessionId;
+        if (!targetSessionId || !this.backend.getSession(targetSessionId)) {
+          const created = this.backend.createSession({
+            title: claimed.title,
+            sessionKind: 'task',
+          });
+          targetSessionId = created.id;
+          this.backend.updateQueuedTask(claimed.id, { sessionId: targetSessionId });
+        }
+
+        if (claimed.scheduleId) {
+          const sched = this.backend.getSchedule(claimed.scheduleId);
+          if (sched) {
+            this.backend.markScheduleDispatched(sched.id, {
+              dispatchedAt: now,
+              nextRunAt: sched.nextRunAt,
+              status: sched.status,
+              queuedTaskId: claimed.id,
+              sessionId: targetSessionId,
+              incrementRunCount: false,
+            });
+          }
+        }
+
+        this.runningTaskBySessionId.set(targetSessionId, claimed.id);
+        await this.backend.startQueuedTaskTurn(targetSessionId, claimed.prompt, claimed.id);
+      } catch (err) {
+        if (targetSessionId) {
+          this.runningTaskBySessionId.delete(targetSessionId);
+        }
         logEmitterError(
           {
             subsystem: 'task-scheduler',
-            operation: 'dispatchNextReadyTask.recovery',
-            detail: `taskId=${claimed.id}`,
+            operation: 'dispatchNextReadyTask',
+            detail: `taskId=${claimed.id}${targetSessionId ? ` sessionId=${targetSessionId}` : ''}`,
           },
-          recoveryErr,
+          err,
           this.logger,
         );
-        return true;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        try {
+          this.backend.updateQueuedTask(claimed.id, {
+            status: 'failed',
+            error: errMsg,
+            completedAt: this.safeNow(),
+          });
+          this.pendingNudge = true;
+        } catch (recoveryErr) {
+          logEmitterError(
+            {
+              subsystem: 'task-scheduler',
+              operation: 'dispatchNextReadyTask.recovery',
+              detail: `taskId=${claimed.id}`,
+            },
+            recoveryErr,
+            this.logger,
+          );
+          storageFailure = true;
+          break;
+        }
       }
     }
+    return storageFailure;
   }
 
   close(): void {

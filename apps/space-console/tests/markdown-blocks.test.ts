@@ -30,9 +30,9 @@ test('parseCodeLang normalizes aliases and falls back to text', () => {
 });
 
 test('isSafeHref allows safe protocols and anchors while rejecting javascript: and other unsafe URLs', () => {
-  assert.equal(isSafeHref('https://hi0.app/docs'), true);
+  assert.equal(isSafeHref('https://hi0.dev/docs'), true);
   assert.equal(isSafeHref('  HTTP://example.com  '), true);
-  assert.equal(isSafeHref('mailto:team@hi0.app'), true);
+  assert.equal(isSafeHref('mailto:team@hi0.dev'), true);
   assert.equal(isSafeHref('#section-1'), true);
 
   assert.equal(isSafeHref('javascript:alert(1)'), false);
@@ -154,7 +154,7 @@ test('parseMarkdownBlocksIncremental matches full parseMarkdownBlocks across 1-b
   const fixture = [
     '# Streaming Report',
     '',
-    'Intro paragraph with **bold**, *italic*, `code`, and [Hi0](https://hi0.app).',
+    'Intro paragraph with **bold**, *italic*, `code`, and [Hi0](https://hi0.dev).',
     'Second line before horizontal rule.',
     '---',
     '',

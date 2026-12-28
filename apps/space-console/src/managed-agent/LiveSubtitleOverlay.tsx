@@ -25,6 +25,7 @@ export interface LiveSubtitleOverlayProps {
   assistantCaption: LiveVoiceCaption | null;
   fallbackCaption?: LiveVoiceCaption | null;
   topBannerVisible?: boolean;
+  hiddenByTopPopover?: boolean;
   orbAnchor?:
     | 'top-left'
     | 'top-center'
@@ -33,6 +34,8 @@ export interface LiveSubtitleOverlayProps {
     | 'bottom-center'
     | 'bottom-right';
   extraBottomOffsetPx?: number;
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
   usePortal?: boolean;
 }
 
@@ -58,6 +61,15 @@ function extractUnannouncedSubtitleDelta(previousText: string, nextText: string)
   return next;
 }
 
+function sanitizeSpokenSubtitleText(raw: string): string {
+  return raw
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function LiveSubtitleOverlay({
   active,
   style,
@@ -68,8 +80,11 @@ export function LiveSubtitleOverlay({
   assistantCaption,
   fallbackCaption = null,
   topBannerVisible = false,
+  hiddenByTopPopover = false,
   orbAnchor = 'bottom-center',
   extraBottomOffsetPx = 0,
+  companionOpen = false,
+  companionSide = 'right',
   usePortal = true,
 }: LiveSubtitleOverlayProps) {
   const { t } = useI18n();
@@ -84,7 +99,7 @@ export function LiveSubtitleOverlay({
   // Pure Skydive AI-only screen subtitles: never echo the user's own spoken ASR text on screen
   // (vocal waveform on the Spirit Orb handles user mic feedback; `transcript.input` stays internal for barge-in & archiving).
   const aiTrack = active && style.visible ? tracks.assistantTrack : null;
-  const displayText = aiTrack?.text?.trim() ? aiTrack.text : '';
+  const displayText = aiTrack?.text?.trim() ? sanitizeSpokenSubtitleText(aiTrack.text) : '';
   const isFinal = Boolean(aiTrack?.final);
 
   const tokens = useMemo(() => tokenizeStreamingSubtitle(displayText), [displayText]);
@@ -218,9 +233,21 @@ export function LiveSubtitleOverlay({
       (commonPrefix === prevTokens.length ||
         (commonPrefix >= 2 && commonPrefix >= Math.floor(prevTokens.length * 0.45)));
 
+    // Defensive full-duplex guard: if a finalized transcript arrives whose tokens are already a
+    // suffix/subset of the currently displayed utterance (e.g. minor punctuation/prefix trim),
+    // show it settled immediately instead of replaying the entire typewriter reveal a second time.
+    const isFinalRedundantReplay =
+      !isContinuation &&
+      isFinal &&
+      prevTokens.length > 0 &&
+      tokens.length > 0 &&
+      prevTokens.join('').includes(tokens.join(''));
+
     let startCount: number;
     if (isContinuation) {
       startCount = Math.min(revealedRef.current, commonPrefix);
+    } else if (isFinalRedundantReplay) {
+      startCount = tokens.length;
     } else {
       epochRef.current += 1;
       startCount = 0;
@@ -283,120 +310,139 @@ export function LiveSubtitleOverlay({
   const renderVisibleCount = isSameSentence ? Math.min(revealState.count, prefixMatch) : 0;
   const renderEpoch = isSameSentence ? revealState.epoch : revealState.epoch + 1;
 
-  // Smoothly roll the 3-line subtitle viewport upward line-by-line as long utterances wrap,
-  // like macOS Live Captions / Chrome Live Caption — never abruptly deleting earlier sentences.
+  const windowBelow = Boolean(backdropOccluded);
+  const lastScrollTargetRef = useRef<number>(0);
+
+  // Roll the subtitle viewport upward line-by-line (3 lines on empty desktop, strictly capped to
+  // 2 exact whole lines when a window sits below) so long replies never collide with browser chrome
+  // and scrolled-off lines never peek half-sliced at the top edge.
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     if (!displayText || renderVisibleCount === 0) {
       vp.scrollTop = 0;
+      lastScrollTargetRef.current = 0;
       setScrolledTopMask(false);
       return;
     }
     const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
     if (maxScroll <= 2) {
       if (vp.scrollTop !== 0) vp.scrollTop = 0;
+      lastScrollTargetRef.current = 0;
       setScrolledTopMask(false);
       return;
     }
     setScrolledTopMask(true);
-    if (typeof vp.scrollTo === 'function' && isBrowserMotion) {
-      vp.scrollTo({ top: maxScroll, behavior: 'smooth' });
-    } else {
-      vp.scrollTop = maxScroll;
+    let targetTop = maxScroll;
+    if (windowBelow) {
+      const lineEl = vp.querySelector<HTMLElement>('.hi0-live-subtitles__line');
+      const rawLineH =
+        lineEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? Number.parseFloat(window.getComputedStyle(lineEl).lineHeight)
+          : NaN;
+      const lineH =
+        Number.isFinite(rawLineH) && rawLineH > 0 ? rawLineH : style.fontSizePx * 1.42;
+      const snapped = Math.round(maxScroll / lineH) * lineH;
+      if (snapped > 0) {
+        targetTop = Math.min(maxScroll, snapped);
+      }
+      if (Math.abs(vp.scrollTop - targetTop) > 0.5) {
+        vp.scrollTop = targetTop;
+      }
+      lastScrollTargetRef.current = targetTop;
+      return;
     }
-  }, [displayText, renderVisibleCount, renderEpoch, isBrowserMotion]);
+    if (Math.abs(lastScrollTargetRef.current - targetTop) <= 1) {
+      return;
+    }
+    lastScrollTargetRef.current = targetTop;
+    if (typeof vp.scrollTo === 'function' && isBrowserMotion) {
+      vp.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+      vp.scrollTop = targetTop;
+    }
+  }, [displayText, renderVisibleCount, renderEpoch, isBrowserMotion, windowBelow, companionOpen, style.fontSizePx]);
 
   if (!aiTrack || !displayText) {
     return null;
   }
 
+  // One unified borderless floating cinema subtitle style everywhere: never morph into a dark
+  // box, shrink font size, or jump placement when a browser or desktop window opens/closes.
   const palette = resolveSubtitleDisplayPalette(style, docTheme, {
     wallpaperTone,
-    backdropOccluded,
+    backdropOccluded: false,
   });
 
-  const topOccludedCompact =
-    backdropOccluded &&
-    style.placement === 'top' &&
-    !topBannerVisible &&
-    orbAnchor !== 'top-center';
-
-  const effectiveFontSizePx = topOccludedCompact
-    ? Math.min(style.fontSizePx, 20)
-    : style.fontSizePx;
+  const effectivePlacement: 'top' | 'bottom' = style.placement;
+  const effectiveFontSizePx = style.fontSizePx;
 
   const topOffsetPx =
-    style.placement === 'top'
+    effectivePlacement === 'top'
       ? orbAnchor === 'top-center'
         ? 132
         : topBannerVisible
-          ? 70
-          : topOccludedCompact
-            ? 16
-            : 54
+          ? 56
+          : windowBelow
+            ? 10
+            : 18
       : undefined;
 
   const bottomOffsetPx =
-    style.placement === 'bottom'
-      ? (orbAnchor === 'bottom-center' ? 98 : 34) + Math.max(0, extraBottomOffsetPx)
+    effectivePlacement === 'bottom'
+      ? (orbAnchor === 'bottom-center' ? 116 : 34) + Math.max(0, extraBottomOffsetPx)
       : undefined;
 
   const visibleTokens = isBrowserMotion ? tokens.slice(0, renderVisibleCount) : tokens;
 
   const overlayNode = (
-    <>
-      {palette.scrimTone !== 'none' ? (
-        <div
-          className="hi0-live-subtitles__scrim"
-          data-placement={style.placement}
-          data-tone={palette.scrimTone}
-          aria-hidden="true"
-        />
-      ) : null}
+    <div
+      className="hi0-live-subtitles"
+      data-placement={effectivePlacement}
+      data-window-below={windowBelow ? 'true' : undefined}
+      data-top-banner={topBannerVisible ? 'true' : undefined}
+      data-hidden-by-popover={hiddenByTopPopover ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
+      data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
+      data-custom-color={style.color !== 'auto' ? 'true' : undefined}
+      role="region"
+      aria-label={t('managed.subtitles.regionAria')}
+      aria-hidden={hiddenByTopPopover ? true : undefined}
+      style={{
+        ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
+        ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
+      }}
+    >
       <div
-        className="hi0-live-subtitles"
-        data-placement={style.placement}
-        data-occluded={topOccludedCompact ? 'true' : undefined}
-        data-scrim={palette.scrimTone}
-        data-custom-color={style.color !== 'auto' ? 'true' : undefined}
-        role="region"
-        aria-label={t('managed.subtitles.regionAria')}
-        style={{
-          ...(topOffsetPx !== undefined ? { top: `${topOffsetPx}px` } : {}),
-          ...(bottomOffsetPx !== undefined ? { bottom: `${bottomOffsetPx}px` } : {}),
-        }}
+        ref={viewportRef}
+        className="hi0-live-subtitles__viewport"
+        data-scrolled={scrolledTopMask ? 'true' : undefined}
+        style={{ fontSize: `${effectiveFontSizePx}px` }}
       >
-        <div
-          ref={viewportRef}
-          className="hi0-live-subtitles__viewport"
-          data-scrolled={scrolledTopMask ? 'true' : undefined}
-          style={{ fontSize: `${effectiveFontSizePx}px` }}
+        <p
+          className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
+          data-speaker={aiTrack.speaker}
+          data-final={aiTrack.final ? 'true' : undefined}
+          style={{
+            fontSize: `${effectiveFontSizePx}px`,
+            color: palette.primaryColor,
+            textShadow: palette.textShadow,
+          }}
         >
-          <p
-            className="hi0-live-subtitles__line hi0-live-subtitles__line--primary"
-            data-speaker={aiTrack.speaker}
-            data-final={aiTrack.final ? 'true' : undefined}
-            style={{
-              fontSize: `${effectiveFontSizePx}px`,
-              color: palette.primaryColor,
-              textShadow: palette.textShadow,
-            }}
-          >
-            {isBrowserMotion
-              ? visibleTokens.map((tok, idx) => (
-                  <span
-                    key={`${renderEpoch}:${idx}`}
-                    className="hi0-live-subtitles__token hi0-live-subtitles__token--enter"
-                  >
-                    {tok}
-                  </span>
-                ))
-              : displayText}
-          </p>
-        </div>
+          {isBrowserMotion
+            ? visibleTokens.map((tok, idx) => (
+                <span
+                  key={`${renderEpoch}:${idx}`}
+                  className="hi0-live-subtitles__token hi0-live-subtitles__token--enter"
+                >
+                  {tok}
+                </span>
+              ))
+            : displayText}
+        </p>
       </div>
-    </>
+    </div>
   );
 
   if (usePortal && typeof document !== 'undefined' && document.body) {

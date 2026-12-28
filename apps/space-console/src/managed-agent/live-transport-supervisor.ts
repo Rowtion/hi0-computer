@@ -8,14 +8,14 @@
  * - One-shot WebRTC -> WebSocket fallback transition tracking and `webrtc.dc_send` failure dispatch.
  */
 
-export const DEFAULT_WS_OPEN_TIMEOUT_MS = 8_000;
-export const DEFAULT_LIVE_READY_TIMEOUT_MS = 12_000;
-export const DEFAULT_WS_MAX_RETRIES = 3;
-export const DEFAULT_WS_RETRY_BASE_DELAY_MS = 600;
-export const DEFAULT_WS_RETRY_MAX_DELAY_MS = 4_000;
-export const DEFAULT_WS_RETRY_JITTER_RATIO = 0.25;
+const DEFAULT_WS_OPEN_TIMEOUT_MS = 8_000;
+const DEFAULT_LIVE_READY_TIMEOUT_MS = 12_000;
+const DEFAULT_WS_MAX_RETRIES = 3;
+const DEFAULT_WS_RETRY_BASE_DELAY_MS = 600;
+const DEFAULT_WS_RETRY_MAX_DELAY_MS = 4_000;
+const DEFAULT_WS_RETRY_JITTER_RATIO = 0.25;
 
-export const FATAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
+const FATAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
   'gemini_api_key_required',
   'auth_required',
   'unauthorized',
@@ -27,7 +27,7 @@ export const FATAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
   'audiocontext_failed',
 ]);
 
-export type HandshakeDeadlinePhase = 'ws_open' | 'live_ready';
+type HandshakeDeadlinePhase = 'ws_open' | 'live_ready';
 
 export type WebSocketDisconnectOutcome =
   | 'ignored'
@@ -87,7 +87,8 @@ export function isFatalLiveErrorCode(code: string | null | undefined): boolean {
 }
 
 export function isNormalWebSocketCloseCode(code: number): boolean {
-  return code === 1000;
+  // 1000 = clean close; 4409 = explicitly superseded by a newer Live Voice tab/connection (never retry!).
+  return code === 1000 || code === 4409;
 }
 
 /**
@@ -319,6 +320,11 @@ export class LiveTransportSupervisor {
     this.clearLiveReadyTimer();
 
     if (this.fatalErrorCode && isFatalLiveErrorCode(this.fatalErrorCode)) {
+      return 'fatal';
+    }
+    if (!params.isTimeout && params.code === 4400) {
+      this.fatalErrorCode = 'gemini_api_key_required';
+      this.clearRetryTimer();
       return 'fatal';
     }
     if (!params.isTimeout && isNormalWebSocketCloseCode(params.code)) {

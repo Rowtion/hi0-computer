@@ -17,6 +17,7 @@ import {
   resolveCftPlatform,
   resolveCftRelativeBinaryPath,
   resolveInstalledCftBinary,
+  resolveWindowsTarExecutable,
   type CftInstallerLike,
 } from '../src/cft-installer.js';
 import { CODE_MODE_ALLOWED_RPC_TOOLS } from '../src/code-mode-bridge.js';
@@ -35,6 +36,7 @@ import {
 } from '../src/host-browser-launcher.js';
 import { HostBrowserManager } from '../src/host-browser-manager.js';
 import { createHostBrowserRouteController } from '../src/host-browser-routes.js';
+import { proxyFetch } from '../src/proxy-fetch.js';
 import {
   buildSensitiveRectsProbeExpression,
   CDP_WAIT_CONDITION_EXPRESSION,
@@ -1001,5 +1003,77 @@ test('CftInstaller uses parallel range downloads when supported, falls back to s
     rmSync(parallelCache, { recursive: true, force: true });
     rmSync(fallbackCache, { recursive: true, force: true });
     rmSync(tamperCache, { recursive: true, force: true });
+  }
+});
+
+test('resolveWindowsTarExecutable prefers SystemRoot/WINDIR System32 tar.exe and falls back to bare tar when absent', () => {
+  const seenPaths: string[] = [];
+  const existsAlways = (p: string): boolean => {
+    seenPaths.push(p);
+    return true;
+  };
+
+  assert.equal(
+    resolveWindowsTarExecutable({ SystemRoot: 'D:\\Windows', WINDIR: 'E:\\Windows' }, existsAlways),
+    'D:\\Windows\\System32\\tar.exe',
+  );
+  assert.equal(
+    resolveWindowsTarExecutable({ SYSTEMROOT: 'E:\\WinNT' }, existsAlways),
+    'E:\\WinNT\\System32\\tar.exe',
+  );
+  assert.equal(
+    resolveWindowsTarExecutable({ WINDIR: 'F:\\Windows' }, existsAlways),
+    'F:\\Windows\\System32\\tar.exe',
+  );
+  assert.equal(
+    resolveWindowsTarExecutable({ windir: 'G:\\Windows' }, existsAlways),
+    'G:\\Windows\\System32\\tar.exe',
+  );
+  assert.equal(
+    resolveWindowsTarExecutable({ SystemRoot: '   ' }, existsAlways),
+    'C:\\Windows\\System32\\tar.exe',
+  );
+  assert.equal(resolveWindowsTarExecutable({}, existsAlways), 'C:\\Windows\\System32\\tar.exe');
+  assert.deepEqual(seenPaths, [
+    'D:\\Windows\\System32\\tar.exe',
+    'E:\\WinNT\\System32\\tar.exe',
+    'F:\\Windows\\System32\\tar.exe',
+    'G:\\Windows\\System32\\tar.exe',
+    'C:\\Windows\\System32\\tar.exe',
+    'C:\\Windows\\System32\\tar.exe',
+  ]);
+
+  // Missing tar.exe (e.g., older Windows builds before 1803) falls back safely to bare `tar`
+  assert.equal(resolveWindowsTarExecutable({ SystemRoot: 'C:\\Windows' }, () => false), 'tar');
+});
+
+test('CftInstaller defaults fetchFn to proxyFetch when omitted and preserves explicit overrides', () => {
+  const cacheDir = makeTempDir('hi0-cft-proxy-default-');
+  try {
+    const defaultInstaller = new CftInstaller({
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+    });
+    assert.equal(
+      (defaultInstaller as unknown as { fetchFn: typeof fetch }).fetchFn,
+      proxyFetch,
+      'CftInstaller must default fetchFn to proxyFetch',
+    );
+
+    const customFetch: typeof fetch = async () => new Response('ok', { status: 200 });
+    const customInstaller = new CftInstaller({
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+      fetchFn: customFetch,
+    });
+    assert.equal(
+      (customInstaller as unknown as { fetchFn: typeof fetch }).fetchFn,
+      customFetch,
+      'CftInstaller must preserve explicit fetchFn override',
+    );
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
   }
 });

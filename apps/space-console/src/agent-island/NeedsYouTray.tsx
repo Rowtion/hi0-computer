@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronUp, Hand, ShieldAlert, Wrench, X } from 'lucide-react';
+import { Check, ChevronUp, Hand, LockOpen, ShieldAlert, Wrench, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
@@ -15,40 +15,12 @@ import type { ManagedQuestionItem, ManagedQuestionRequest } from '../managed-age
 import type { BlockedAgentNotice } from '../types/activity';
 import { Alert, Badge, Button, Input, useLiveAnnouncer } from '../ui';
 import { RollingNumber } from './MotionPrimitives';
+import {
+  countNeedsYouDecisions,
+  type NeedsYouApprovalItem,
+} from './needs-you-count';
 
-export interface NeedsYouApprovalItem {
-  id: string;
-  connector?: string;
-  tool?: string;
-  toolName?: string;
-  summary?: string;
-  description?: string;
-  argsPreview?: string;
-  args?: Record<string, unknown>;
-  argHash?: string;
-  argumentHash?: string;
-  createdAt?: number;
-}
-
-export interface NeedsYouCountInput {
-  pendingQuestion?: ManagedQuestionRequest | null;
-  awaitingHuman?: boolean;
-  blockedNotice?: BlockedAgentNotice | null;
-  blockedEgressDomain?: string | null;
-  pendingApprovals?: readonly NeedsYouApprovalItem[] | null;
-}
-
-export function countNeedsYouDecisions(input: NeedsYouCountInput): number {
-  let count = 0;
-  if (input.pendingQuestion) count += 1;
-  if (input.awaitingHuman) count += 1;
-  if (input.blockedNotice) count += 1;
-  if (input.blockedEgressDomain) count += 1;
-  if (input.pendingApprovals && input.pendingApprovals.length > 0) {
-    count += input.pendingApprovals.length;
-  }
-  return count;
-}
+export { countNeedsYouDecisions, type NeedsYouApprovalItem };
 
 /**
  * Security gate: every human authorization / takeover / firewall / question mutation inside
@@ -78,6 +50,8 @@ export interface NeedsYouTrayProps {
   awaitingHuman?: boolean;
   takeoverReason?: string | null;
   onHandback?: () => void;
+  paused?: boolean;
+  onResumeAgent?: () => Promise<unknown> | void;
   blockedNotice?: BlockedAgentNotice | null;
   controlLocked?: boolean;
   onResolveBlockedNotice?: () => void;
@@ -102,6 +76,8 @@ export function NeedsYouTray({
   awaitingHuman = false,
   takeoverReason = null,
   onHandback,
+  paused = false,
+  onResumeAgent,
   blockedNotice = null,
   controlLocked = false,
   onResolveBlockedNotice,
@@ -122,6 +98,8 @@ export function NeedsYouTray({
   const [freeformByQ, setFreeformByQ] = useState<Record<string, string>>({});
   const [submittingQuestion, setSubmittingQuestion] = useState(false);
   const [questionError, setQuestionError] = useState<string | null>(null);
+  const [resumingAgent, setResumingAgent] = useState(false);
+  const [resumeError, setResumeError] = useState<string | null>(null);
   const [localDecidingApprovalId, setLocalDecidingApprovalId] = useState<string | null>(null);
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
 
@@ -129,9 +107,17 @@ export function NeedsYouTray({
     setQuestionError(null);
   }, [pendingQuestion?.requestId]);
 
+  useEffect(() => {
+    if (!paused) {
+      setResumingAgent(false);
+      setResumeError(null);
+    }
+  }, [paused]);
+
   const announcedQuestionIdRef = useRef<string | null>(null);
   const announcedApprovalIdsRef = useRef<Set<string>>(new Set());
   const prevAwaitingHumanRef = useRef(false);
+  const prevPausedRef = useRef(false);
   const announcedBlockedNoticeKeyRef = useRef<string | null>(null);
   const prevBlockedDomainRef = useRef<string | null>(null);
 
@@ -193,6 +179,17 @@ export function NeedsYouTray({
   }, [announce, awaitingHuman, takeoverReason, t]);
 
   useEffect(() => {
+    if (paused && !prevPausedRef.current) {
+      announce(t('drawer.state.pausedBanner'), {
+        politeness: 'assertive',
+        dedupeKey: 'needs-you:paused',
+        throttleMs: 2000,
+      });
+    }
+    prevPausedRef.current = paused;
+  }, [announce, paused, t]);
+
+  useEffect(() => {
     if (!blockedNotice) {
       announcedBlockedNoticeKeyRef.current = null;
       return;
@@ -222,6 +219,7 @@ export function NeedsYouTray({
   const totalCount = countNeedsYouDecisions({
     pendingQuestion,
     awaitingHuman,
+    paused,
     blockedNotice,
     blockedEgressDomain,
     pendingApprovals,
@@ -302,6 +300,27 @@ export function NeedsYouTray({
   };
 
   const effectiveDecidingApprovalId = decidingApprovalId ?? localDecidingApprovalId;
+
+  const resumeAgentTrusted = async (ev: React.MouseEvent) => {
+    if (!isTrustedPhysicalEvent(ev) || !onResumeAgent || resumingAgent) {
+      return;
+    }
+    setResumingAgent(true);
+    setResumeError(null);
+    const fallbackError = t('feedback.agentControlFailed');
+    try {
+      const result = await Promise.resolve(onResumeAgent());
+      const outcome = normalizeMutationOutcome(result, fallbackError);
+      if (!outcome.ok) {
+        setResumeError(outcome.error);
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message.trim().length > 0 ? err.message.trim() : '';
+      setResumeError(msg || fallbackError);
+    } finally {
+      setResumingAgent(false);
+    }
+  };
 
   const decideApprovalTrusted = async (
     ev: React.MouseEvent,
@@ -501,6 +520,46 @@ export function NeedsYouTray({
                 </button>
               ) : null}
             </div>
+          </section>
+        ) : null}
+
+        {/* 2b. Agent Paused (`PAUSED`) */}
+        {paused ? (
+          <section
+            className="hi0-di-decision-card"
+            data-decision-kind="paused"
+            aria-label={t('drawer.state.paused')}
+          >
+            <div className="hi0-di-decision-card__row">
+              <span className="hi0-di-alert__ring" aria-hidden="true">
+                <LockOpen size={14} />
+              </span>
+              <div className="hi0-di-decision-card__copy">
+                <strong className="hi0-di-decision-card__label">
+                  {t('drawer.state.pausedBanner')}
+                </strong>
+              </div>
+              {onResumeAgent ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={resumingAgent}
+                  data-action="resume-agent"
+                  aria-label={t('drawer.action.resume')}
+                  onClick={(ev) => void resumeAgentTrusted(ev)}
+                >
+                  <LockOpen size={12} aria-hidden="true" />
+                  <span>{t('drawer.action.resume')}</span>
+                </Button>
+              ) : null}
+            </div>
+            {resumeError ? (
+              <Alert
+                tone="danger"
+                title={resumeError}
+                onDismiss={() => setResumeError(null)}
+              />
+            ) : null}
           </section>
         ) : null}
 

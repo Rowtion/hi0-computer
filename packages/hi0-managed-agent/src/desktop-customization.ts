@@ -3,12 +3,14 @@ import { dirname, join, resolve } from 'node:path';
 import type { FxAgentHostTool } from 'libfx/node';
 import {
   DEFAULT_ORB_STYLE,
+  DEFAULT_SHELL_STYLE,
   MAX_CUSTOM_HTML_CHARS,
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
   ORB_SILHOUETTES,
   normalizeOrbSilhouette,
   sanitizeCustomWidgetHtml,
+  sanitizeShellScopedCss,
   type AgentOrbEyeStyle,
   type AgentOrbPreset,
   type AgentOrbSilhouette,
@@ -20,6 +22,13 @@ import {
   type DesktopWidgetKind,
   type DesktopWidgetSlot,
   type DesktopWidgetTone,
+  type Hi0ShellEdge,
+  type Hi0ShellForm,
+  type Hi0ShellLayout,
+  type Hi0ShellMarkerStyle,
+  type Hi0ShellStyleInput,
+  type Hi0ShellStyleSpec,
+  type Hi0ShellStyleTokens,
   type NormalizedAgentOrbStyle,
   type OrbPresetDefinition,
 } from '@hi0/protocol';
@@ -31,12 +40,14 @@ import {
 
 export {
   DEFAULT_ORB_STYLE,
+  DEFAULT_SHELL_STYLE,
   MAX_CUSTOM_HTML_CHARS,
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
   ORB_SILHOUETTES,
   normalizeOrbSilhouette,
   sanitizeCustomWidgetHtml,
+  sanitizeShellScopedCss,
   type AgentOrbEyeStyle,
   type AgentOrbPreset,
   type AgentOrbSilhouette,
@@ -47,6 +58,13 @@ export {
   type DesktopWidgetKind,
   type DesktopWidgetSlot,
   type DesktopWidgetTone,
+  type Hi0ShellEdge,
+  type Hi0ShellForm,
+  type Hi0ShellLayout,
+  type Hi0ShellMarkerStyle,
+  type Hi0ShellStyleInput,
+  type Hi0ShellStyleSpec,
+  type Hi0ShellStyleTokens,
   type NormalizedAgentOrbStyle,
   type OrbPresetDefinition,
 };
@@ -57,11 +75,14 @@ export interface DesktopCustomizationState {
   version: 1;
   updatedAt: number;
   orbStyle: AgentOrbStyle;
+  shellStyle: Hi0ShellStyleSpec;
   widgets: DesktopWidgetItem[];
 }
 
 export interface DesktopCustomizationPatch {
   orbStyle?: AgentOrbStyleInput;
+  shellStyle?: Hi0ShellStyleInput;
+  resetShellStyle?: boolean;
   upsertWidget?: Partial<DesktopWidgetItem> & { id?: string; kind?: string };
   widgets?: Array<Partial<DesktopWidgetItem>>;
   removeWidgetId?: string;
@@ -75,6 +96,7 @@ const VALID_WIDGET_KINDS = new Set<DesktopWidgetKind>([
   'clock-card',
   'custom-html',
   'intelligent-ui',
+  'artifact-card',
 ]);
 
 const VALID_WIDGET_SLOTS = new Set<DesktopWidgetSlot>([
@@ -90,6 +112,100 @@ const VALID_WIDGET_TONES = new Set<DesktopWidgetTone>(['auto', 'dark', 'light'])
 
 const MAX_WIDGETS = 12;
 const MAX_FEED_ITEMS = 12;
+
+const VALID_SHELL_FORMS = new Set<Hi0ShellForm>(['material', 'outlined']);
+const VALID_SHELL_EDGES = new Set<Hi0ShellEdge>(['left', 'right']);
+const VALID_SHELL_LAYOUTS = new Set<Hi0ShellLayout>(['floating', 'docked', 'split']);
+const VALID_SHELL_MARKERS = new Set<Hi0ShellMarkerStyle>(['numeral', 'kanji', 'dot']);
+
+function coerceLegacyShellForm(raw: unknown): Hi0ShellForm | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_FORMS.has(raw as Hi0ShellForm)) return raw as Hi0ShellForm;
+  if (raw === 'light' || raw === 'paper') return 'material';
+  return null;
+}
+
+function coerceLegacyShellLayout(raw: unknown): Hi0ShellLayout | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_LAYOUTS.has(raw as Hi0ShellLayout)) return raw as Hi0ShellLayout;
+  if (raw === 'merged') return 'docked';
+  return null;
+}
+
+function coerceLegacyShellMarkers(raw: unknown): Hi0ShellMarkerStyle | null {
+  if (typeof raw !== 'string') return null;
+  if (VALID_SHELL_MARKERS.has(raw as Hi0ShellMarkerStyle)) return raw as Hi0ShellMarkerStyle;
+  if (raw === 'stroke') return 'dot';
+  return null;
+}
+
+export function normalizeShellStyle(
+  patch?: Hi0ShellStyleInput | null,
+  previous: Hi0ShellStyleSpec = DEFAULT_SHELL_STYLE,
+): Hi0ShellStyleSpec {
+  if (!patch || typeof patch !== 'object') {
+    return {
+      ...previous,
+      ...(previous.tokens ? { tokens: { ...previous.tokens } } : {}),
+    };
+  }
+  const form: Hi0ShellForm = coerceLegacyShellForm(patch.form) ?? previous.form;
+  const edge: Hi0ShellEdge =
+    typeof patch.edge === 'string' && VALID_SHELL_EDGES.has(patch.edge as Hi0ShellEdge)
+      ? (patch.edge as Hi0ShellEdge)
+      : previous.edge;
+  const layout: Hi0ShellLayout = coerceLegacyShellLayout(patch.layout) ?? previous.layout;
+  const markers: Hi0ShellMarkerStyle = coerceLegacyShellMarkers(patch.markers) ?? previous.markers;
+  const railWidthPx =
+    typeof patch.railWidthPx === 'number' && Number.isFinite(patch.railWidthPx)
+      ? Math.round(Math.max(48, Math.min(72, patch.railWidthPx)))
+      : previous.railWidthPx;
+
+  let nextTokens: Hi0ShellStyleTokens | undefined = previous.tokens
+    ? { ...previous.tokens }
+    : undefined;
+  if (patch.tokens === null) {
+    nextTokens = undefined;
+  } else if (patch.tokens && typeof patch.tokens === 'object') {
+    const merged: Hi0ShellStyleTokens = { ...(nextTokens ?? {}) };
+    const t = patch.tokens;
+    const plate = normalizeHexColor(t.plate);
+    if (plate) merged.plate = plate;
+    const plateHover = normalizeHexColor(t.plateHover);
+    if (plateHover) merged.plateHover = plateHover;
+    const ink = normalizeHexColor(t.ink);
+    if (ink) merged.ink = ink;
+    const muted = normalizeHexColor(t.muted);
+    if (muted) merged.muted = muted;
+    const border = normalizeHexColor(t.border);
+    if (border) merged.border = border;
+    const rim = normalizeHexColor(t.rim);
+    if (rim) merged.rim = rim;
+    const cord = normalizeHexColor(t.cord);
+    if (cord) merged.cord = cord;
+    const accent = normalizeHexColor(t.accent);
+    if (accent) merged.accent = accent;
+    nextTokens = Object.keys(merged).length > 0 ? merged : undefined;
+  }
+
+  let nextScopedCss: string | undefined = previous.scopedCss;
+  if (patch.scopedCss === '') {
+    nextScopedCss = undefined;
+  } else if (typeof patch.scopedCss === 'string') {
+    const clean = sanitizeShellScopedCss(patch.scopedCss);
+    nextScopedCss = clean || undefined;
+  }
+
+  return {
+    form,
+    edge,
+    layout,
+    markers,
+    railWidthPx,
+    ...(nextTokens ? { tokens: nextTokens } : {}),
+    ...(nextScopedCss ? { scopedCss: nextScopedCss } : {}),
+  };
+}
 
 export function normalizeHexColor(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -230,13 +346,15 @@ export function normalizeDesktopWidget(
       ? raw.badge.trim().slice(0, 32) || undefined
       : existing?.badge;
 
+  const maxWidth = rawKind === 'artifact-card' ? 520 : 420;
+  const maxHeight = rawKind === 'artifact-card' ? 640 : 460;
   const width =
     typeof raw.width === 'number' && Number.isFinite(raw.width)
-      ? Math.round(Math.max(160, Math.min(420, raw.width)))
+      ? Math.round(Math.max(160, Math.min(maxWidth, raw.width)))
       : existing?.width;
   const height =
     typeof raw.height === 'number' && Number.isFinite(raw.height)
-      ? Math.round(Math.max(64, Math.min(460, raw.height)))
+      ? Math.round(Math.max(64, Math.min(maxHeight, raw.height)))
       : existing?.height;
   const offsetX =
     typeof raw.offsetX === 'number' && Number.isFinite(raw.offsetX)
@@ -303,6 +421,16 @@ export function normalizeDesktopWidget(
     return null;
   }
 
+  const rawArtifactId =
+    typeof raw.artifactId === 'string'
+      ? raw.artifactId.trim()
+      : existing?.artifactId;
+  const artifactId =
+    rawArtifactId && /^[a-z0-9_-]{4,64}$/i.test(rawArtifactId) ? rawArtifactId : undefined;
+  if (rawKind === 'artifact-card' && !artifactId) {
+    return null;
+  }
+
   return {
     id,
     kind: rawKind,
@@ -319,6 +447,7 @@ export function normalizeDesktopWidget(
     ...(items ? { items } : {}),
     ...(html ? { html } : {}),
     ...(ui ? { ui } : {}),
+    ...(artifactId ? { artifactId } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -339,6 +468,7 @@ export class DesktopCustomizationStore {
       version: 1,
       updatedAt: 0,
       orbStyle: { ...DEFAULT_ORB_STYLE },
+      shellStyle: { ...DEFAULT_SHELL_STYLE },
       widgets: [],
     };
     this.reloadIfPathChanged();
@@ -352,6 +482,7 @@ export class DesktopCustomizationStore {
     try {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<DesktopCustomizationState>;
       const orbStyle = normalizeOrbStyle(parsed.orbStyle, DEFAULT_ORB_STYLE);
+      const shellStyle = normalizeShellStyle(parsed.shellStyle, DEFAULT_SHELL_STYLE);
       const widgets: DesktopWidgetItem[] = [];
       if (Array.isArray(parsed.widgets)) {
         for (const rawW of parsed.widgets.slice(0, MAX_WIDGETS)) {
@@ -364,6 +495,7 @@ export class DesktopCustomizationStore {
         version: 1,
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
         orbStyle,
+        shellStyle,
         widgets,
       };
     } catch {
@@ -401,6 +533,10 @@ export class DesktopCustomizationStore {
       version: 1,
       updatedAt: this.state.updatedAt,
       orbStyle: { ...this.state.orbStyle },
+      shellStyle: {
+        ...this.state.shellStyle,
+        ...(this.state.shellStyle.tokens ? { tokens: { ...this.state.shellStyle.tokens } } : {}),
+      },
       widgets: this.state.widgets.map((w) => ({
         ...w,
         ...(w.apps ? { apps: [...w.apps] } : {}),
@@ -415,6 +551,24 @@ export class DesktopCustomizationStore {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  updateShellStyle(patch: Hi0ShellStyleInput): DesktopCustomizationState {
+    this.reloadIfPathChanged();
+    this.state = {
+      ...this.state,
+      shellStyle: normalizeShellStyle(patch, this.state.shellStyle),
+    };
+    return this.persistAndNotify();
+  }
+
+  resetShellStyle(): DesktopCustomizationState {
+    this.reloadIfPathChanged();
+    this.state = {
+      ...this.state,
+      shellStyle: { ...DEFAULT_SHELL_STYLE },
+    };
+    return this.persistAndNotify();
   }
 
   updateOrbStyle(patch: AgentOrbStyleInput): DesktopCustomizationState {
@@ -482,10 +636,16 @@ export class DesktopCustomizationStore {
   applyPatch(patch: DesktopCustomizationPatch): DesktopCustomizationState {
     this.reloadIfPathChanged();
     let nextOrb = this.state.orbStyle;
+    let nextShell = this.state.shellStyle;
     let nextWidgets = [...this.state.widgets];
 
     if (patch.orbStyle && typeof patch.orbStyle === 'object') {
       nextOrb = normalizeOrbStyle(patch.orbStyle, nextOrb);
+    }
+    if (patch.resetShellStyle === true) {
+      nextShell = { ...DEFAULT_SHELL_STYLE };
+    } else if (patch.shellStyle && typeof patch.shellStyle === 'object') {
+      nextShell = normalizeShellStyle(patch.shellStyle, nextShell);
     }
     if (patch.clearWidgets === true) {
       nextWidgets = [];
@@ -526,6 +686,7 @@ export class DesktopCustomizationStore {
     this.state = {
       ...this.state,
       orbStyle: nextOrb,
+      shellStyle: nextShell,
       widgets: nextWidgets,
     };
     return this.persistAndNotify();
@@ -634,8 +795,21 @@ export function createDesktopCustomizationTools(
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'upsert_widget', 'remove_widget', 'clear_widgets'],
-          description: 'Action to perform on the wallpaper-level Desktop Widget Layer.',
+          enum: [
+            'list',
+            'upsert_widget',
+            'remove_widget',
+            'clear_widgets',
+            'set_shell_style',
+            'reset_shell_style',
+          ],
+          description:
+            'Action to perform on the Desktop Widget Layer or Hi0 Material Design 3 Navigation Rail (`set_shell_style` / `reset_shell_style` customizes form material|outlined, edge left|right, layout floating|docked|split, markers numeral|kanji|dot, tokens, and scopedCss).',
+        },
+        shellStyle: {
+          type: 'object',
+          description:
+            'For `set_shell_style`: { form?: "material"|"outlined", edge?: "left"|"right", layout?: "floating"|"docked"|"split", markers?: "numeral"|"kanji"|"dot", railWidthPx?: number, tokens?: { plate?, plateHover?, ink?, muted?, border?, rim?, accent? }, scopedCss?: string }.',
         },
         id: {
           type: 'string',
@@ -645,6 +819,7 @@ export function createDesktopCustomizationTools(
           type: 'string',
           enum: [
             'intelligent-ui',
+            'artifact-card',
             'system-stats',
             'quick-apps',
             'feed-card',
@@ -652,7 +827,7 @@ export function createDesktopCustomizationTools(
             'custom-html',
           ],
           description:
-            'Widget kind: "intelligent-ui" (native interactive Hi0 component tree with metrics, SVG charts, sliders, toggles, checklists, and host action buttons — preferred!), "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher), "feed-card" (digest list), "clock-card" (date/time status card), or "custom-html" (scriptless static HTML+CSS card).',
+            'Widget kind: "artifact-card" (live sandboxed interactive Artifact pinned directly on the desktop via `artifactId`), "intelligent-ui" (native interactive Hi0 component tree), "system-stats" (live OS/VM/window telemetry), "quick-apps" (vertical launcher), "feed-card" (digest list), "clock-card" (date/time status card), or "custom-html" (scriptless static HTML+CSS card).',
         },
         slot: {
           type: 'string',
@@ -713,6 +888,11 @@ export function createDesktopCustomizationTools(
           description:
             'For "intelligent-ui": declarative Hi0UiDocument { id?, title?, subtitle?, badge?, initialState?, root: Hi0UiNode } using layout (card/stack/row/grid/tabs/divider), data (metric/sparkline/bar-chart/progress/key-value/table/badge/text/code), and stateful controls (slider/toggle/segmented/select/checklist/action-button).',
         },
+        artifactId: {
+          type: 'string',
+          description:
+            'For "artifact-card": published Hi0 Artifact ID to pin directly onto the desktop wallpaper layer as a live interactive card.',
+        },
         width: {
           type: 'number',
           description: 'Optional card width in px (160..420).',
@@ -740,8 +920,30 @@ export function createDesktopCustomizationTools(
         const snap = store.getState();
         return JSON.stringify({
           ok: true,
+          shellStyle: snap.shellStyle,
           widgetCount: snap.widgets.length,
           widgets: snap.widgets,
+        });
+      }
+
+      if (action === 'set_shell_style') {
+        const nested =
+          input.shellStyle && typeof input.shellStyle === 'object' && !Array.isArray(input.shellStyle)
+            ? (input.shellStyle as Hi0ShellStyleInput)
+            : (input as unknown as Hi0ShellStyleInput);
+        const snap = store.updateShellStyle(nested);
+        return JSON.stringify({
+          ok: true,
+          shellStyle: snap.shellStyle,
+        });
+      }
+
+      if (action === 'reset_shell_style') {
+        const snap = store.resetShellStyle();
+        return JSON.stringify({
+          ok: true,
+          reset: true,
+          shellStyle: snap.shellStyle,
         });
       }
 

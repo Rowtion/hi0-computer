@@ -84,6 +84,12 @@ test('formatUserError maps network, timeout, auth, not-found, disk, permission, 
       expectedRaw: 'Apple container daemon is not running',
     },
     {
+      raw: 'VM driver not configured',
+      enSummary: /Desktop runtime isn’t ready/,
+      zhSummary: /桌面运行环境尚未就绪/,
+      expectedRaw: 'VM driver not configured',
+    },
+    {
       raw: 'nftables egress rule update failed',
       enSummary: /internet access settings/,
       zhSummary: /联网权限设置/,
@@ -163,7 +169,23 @@ test('TechnicalDetailsDisclosure stays collapsed by default and reveals diagnost
   await setLocale('en', { persist: false });
 });
 
-test('Settings and Onboarding views route raw errors and technical identifiers through formatUserError and TechnicalDetailsDisclosure', () => {
+test('Settings and Onboarding views route raw errors and technical identifiers through formatUserError and TechnicalDetailsDisclosure', async () => {
+  const { formatUserError } = await import('../src/lib/error-format');
+
+  const zhInvalidKey = formatUserError('API key not valid. Please pass a valid API key.', {
+    locale: 'zh-Hans',
+  });
+  assert.equal(zhInvalidKey.summary, 'API 密钥无效');
+  const enInvalidKey = formatUserError('API key not valid. Please pass a valid API key.', {
+    locale: 'en',
+  });
+  assert.equal(enInvalidKey.summary, 'Invalid API key');
+
+  const zhQuota = formatUserError('HTTP 429 RESOURCE_EXHAUSTED: quota exceeded', {
+    locale: 'zh-Hans',
+  });
+  assert.equal(zhQuota.summary, '请求额度或频率已达上限');
+
   const uninstallSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/UninstallSection.tsx'),
     'utf8',
@@ -174,6 +196,14 @@ test('Settings and Onboarding views route raw errors and technical identifiers t
   );
   const externalRowSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
+    'utf8',
+  );
+  const agentModelsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/AgentModelsSettingsSection.tsx'),
+    'utf8',
+  );
+  const connectorsSrc = readFileSync(
+    resolve(consoleRoot, 'src/settings/ConnectorsSettingsSection.tsx'),
     'utf8',
   );
   const onboardingSrc = readFileSync(
@@ -194,6 +224,8 @@ test('Settings and Onboarding views route raw errors and technical identifiers t
       `${name} should render TechnicalDetailsDisclosure`,
     );
   }
+  assert.match(agentModelsSrc, /\bformatUserError\(/);
+  assert.match(connectorsSrc, /\bformatUserError\(/);
 
   assert.doesNotMatch(
     uninstallSrc,

@@ -4,6 +4,13 @@ import { createPortal } from 'react-dom';
 import { useReducedMotion } from 'motion/react';
 import type { SpiritOrbAnchor } from './SpiritOrbDock';
 import type { LiveVoiceLevelChannel, LiveVoiceStatus } from './live-voice-preferences';
+import {
+  buildGlslFbm,
+  FULLSCREEN_QUAD_VERT,
+  GLSL_HASH_NOISE,
+  linkProgram,
+  readClampedVoiceLevel,
+} from '../lib/webgl-utils';
 
 export interface LiveVoiceAmbientOverlayProps {
   active: boolean;
@@ -25,15 +32,6 @@ const SPARK_COUNT = 26;
 // Program 1: Restrained single-edge horizon light beam + living aurora mist (inspired by Kites Motion
 // `voice-dictation-glow-along-the-screen-edge` & `ai-voice-input-with-a-living-glow`).
 // Pure ASCII GLSL (Metal & WKWebView ANGLE compliant; zero negative-base pow; filmic dithered).
-const VERT_HORIZON = [
-  'attribute vec2 aPos;',
-  'varying vec2 vUv;',
-  'void main() {',
-  '  vUv = aPos * 0.5 + 0.5;',
-  '  gl_Position = vec4(aPos, 0.0, 1.0);',
-  '}',
-].join('\n');
-
 const FRAG_HORIZON = [
   'precision highp float;',
   'varying vec2 vUv;',
@@ -50,30 +48,8 @@ const FRAG_HORIZON = [
   'uniform float uDark;',
   'uniform float uReducedMotion;',
   '',
-  'float hash(vec2 p) {',
-  '  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);',
-  '}',
-  'float noise(vec2 p) {',
-  '  vec2 i = floor(p);',
-  '  vec2 f = fract(p);',
-  '  vec2 u = f * f * (3.0 - 2.0 * f);',
-  '  return mix(',
-  '    mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),',
-  '    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),',
-  '    u.y',
-  '  );',
-  '}',
-  'float fbm(vec2 p) {',
-  '  float v = 0.0;',
-  '  float a = 0.5;',
-  '  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);',
-  '  for (int i = 0; i < 3; i++) {',
-  '    v += a * noise(p);',
-  '    p = m * p * 2.03 + vec2(2.7, 6.1);',
-  '    a *= 0.5;',
-  '  }',
-  '  return v;',
-  '}',
+  GLSL_HASH_NOISE,
+  buildGlslFbm(2.03, 2.7, 6.1),
   '',
   'vec3 sampleHorizonSpectrum(float u, float t, float speaking, float dark) {',
   '  // Silky horizontal chromatic spectrum (cyan -> azure -> iris-violet -> rose -> hint of warm peach)',
@@ -236,44 +212,6 @@ const FRAG_SPARKS = [
   '}',
 ].join('\n');
 
-function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
-  const sh = gl.createShader(type);
-  if (!sh) return null;
-  gl.shaderSource(sh, src);
-  gl.compileShader(sh);
-  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    gl.deleteShader(sh);
-    return null;
-  }
-  return sh;
-}
-
-function linkProgram(gl: WebGLRenderingContext, vsSrc: string, fsSrc: string): WebGLProgram | null {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
-  if (!vs || !fs) {
-    if (vs) gl.deleteShader(vs);
-    if (fs) gl.deleteShader(fs);
-    return null;
-  }
-  const prog = gl.createProgram();
-  if (!prog) {
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    return null;
-  }
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    gl.deleteProgram(prog);
-    return null;
-  }
-  return prog;
-}
-
 function buildDeterministicSparkSeeds(count: number): Float32Array {
   const out = new Float32Array(count * 4);
   for (let i = 0; i < count; i += 1) {
@@ -327,13 +265,8 @@ export function LiveVoiceAmbientOverlay({
   controlledVoiceLevelRef.current = voiceLevel;
   const voiceLevelChannelRef = useRef<LiveVoiceLevelChannel | undefined>(voiceLevelChannel);
   voiceLevelChannelRef.current = voiceLevelChannel;
-  const readVoiceLevel = (): number => {
-    const raw =
-      controlledVoiceLevelRef.current !== undefined
-        ? controlledVoiceLevelRef.current
-        : voiceLevelChannelRef.current?.current;
-    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
-  };
+  const readVoiceLevel = (): number =>
+    readClampedVoiceLevel(controlledVoiceLevelRef.current, voiceLevelChannelRef.current);
   const originRef = useRef({ x: originX, y: originY });
   originRef.current = { x: originX, y: originY };
   const topEdgeRef = useRef(anchor.startsWith('top'));
@@ -389,7 +322,7 @@ export function LiveVoiceAmbientOverlay({
     }
     setWebglReady(true);
 
-    const horizonProg = linkProgram(gl, VERT_HORIZON, FRAG_HORIZON);
+    const horizonProg = linkProgram(gl, FULLSCREEN_QUAD_VERT, FRAG_HORIZON);
     const sparkProg = linkProgram(gl, VERT_SPARKS, FRAG_SPARKS);
     if (!horizonProg) {
       if (sparkProg) gl.deleteProgram(sparkProg);

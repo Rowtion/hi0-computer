@@ -52,6 +52,136 @@ register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const consoleRoot = resolve(__dirname, '..');
 
+test('Cold-start SpiritOrbDock unlocks AudioContext synchronously without pre-importing LiveVoiceRuntimeBridge', async () => {
+  const { getRegisteredLiveVoiceRuntimeBridge } = await import(
+    '../src/managed-agent/live-voice-bridge-registry.js'
+  );
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'Cold-start UI test must run before LiveVoiceRuntimeBridge is imported',
+  );
+
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock.js');
+  const { I18nProvider } = await import('../src/i18n/index.js');
+  const { disposePreUnlockedAudioContext, preUnlockAudioContext } = await import(
+    '../src/managed-agent/live-audio-preunlock.js'
+  );
+
+  // 1. Cold render of SpiritOrbDock must not eagerly import/register LiveVoiceRuntimeBridge
+  const noop = () => {};
+  const coldHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        visible: true,
+        configured: true,
+        session: null,
+        streaming: null,
+        lastError: null,
+        liveVoiceActive: false,
+        bootstrapPhase: 'inactive',
+        onSendPrompt: noop,
+        onCancel: noop,
+        onAnswerQuestion: noop,
+        onCreateNewSession: noop,
+        onOpenFullActivitySession: noop,
+        onOpenAgentSettings: noop,
+      }),
+    ),
+  );
+  assert.match(coldHtml, /hi0-spirit-orb-btn/);
+  assert.equal(
+    getRegisteredLiveVoiceRuntimeBridge(),
+    null,
+    'Cold-start SpiritOrbDock render must leave LiveVoiceRuntimeBridge unloaded',
+  );
+
+  // 2. Verify pre-unlock helper has zero React or voice-runtime imports (protects bundle splitting)
+  const preUnlockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/live-audio-preunlock.ts'),
+    'utf8',
+  );
+  assert.equal(
+    /^\s*import\b/m.test(preUnlockSrc),
+    false,
+    'live-audio-preunlock.ts must have zero runtime or React imports',
+  );
+
+  // 3. Verify SpiritOrbDock synchronously unlocks/disposes AudioContext and hands off preUnlockedAudioCtxRef to Bridge
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.ok(
+    dockSrc.includes('preUnlockedAudioCtxRef = useRef<AudioContext | null>(null)'),
+    'SpiritOrbDock must own preUnlockedAudioCtxRef in a component ref (not a module singleton)',
+  );
+  assert.ok(
+    dockSrc.includes('preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}'),
+    'SpiritOrbDock must pass preUnlockedAudioCtxRef to the lazy LiveVoiceRuntimeBridge',
+  );
+  for (const fnName of ['livePrepareBootstrapAudio', 'liveStartVoice', 'liveToggleVoice']) {
+    const startIdx = dockSrc.indexOf(`const ${fnName} =`);
+    const queueIdx = dockSrc.indexOf('pendingVoiceCommandsRef.current.push(', startIdx);
+    const unlockIdx = dockSrc.indexOf('preUnlockAudioContext(preUnlockedAudioCtxRef)', startIdx);
+    assert.ok(
+      startIdx >= 0 && unlockIdx > startIdx && unlockIdx < queueIdx,
+      `${fnName} must synchronously pre-unlock AudioContext before queuing commands`,
+    );
+  }
+  assert.ok(
+    dockSrc.includes('disposePreUnlockedAudioContext(preUnlockedAudioCtxRef)'),
+    'SpiritOrbDock must dispose unclaimed pre-unlocked AudioContext on cancel/stop/unmount',
+  );
+
+  // 4. Exercise synchronous unlock & disposal while LiveVoiceRuntimeBridge remains unloaded
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    let createdCount = 0;
+    let resumeCount = 0;
+    let closeCount = 0;
+    class ColdMockAudioContext {
+      state: AudioContextState = 'suspended';
+      constructor() {
+        createdCount += 1;
+      }
+      resume() {
+        resumeCount += 1;
+        this.state = 'running';
+        return Promise.resolve();
+      }
+      close() {
+        closeCount += 1;
+        this.state = 'closed';
+        return Promise.resolve();
+      }
+    }
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: ColdMockAudioContext,
+    };
+
+    const ref: { current: AudioContext | null } = { current: null };
+    const ctx = preUnlockAudioContext(ref);
+    assert.ok(ctx);
+    assert.equal(createdCount, 1);
+    assert.equal(resumeCount, 1);
+    assert.equal(ctx.state, 'running');
+
+    disposePreUnlockedAudioContext(ref);
+    assert.equal(ref.current, null);
+    assert.equal(closeCount, 1);
+    assert.equal(
+      getRegisteredLiveVoiceRuntimeBridge(),
+      null,
+      'LiveVoiceRuntimeBridge must still be unloaded after cold pre-unlock test',
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
 test('December 2026 frontier presets, capability inference, latency tone, and relay slug helpers are accurate and free of stale 2024/2025 defaults', async () => {
   const {
     classifyLatencyTone,
@@ -679,7 +809,6 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
     loadI18nNamespace('settings', 'en'),
     loadI18nNamespace('settings', 'zh-Hans'),
   ]);
-  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const { ManagedSessionDetailView } = await import('../src/managed-agent/ManagedSessionDetailView');
   const { StageModelPopover } = await import('../src/managed-agent/StageModelPopover');
@@ -692,59 +821,6 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
 
   resetManagedAgentStoreForTest();
   await setLocale('en', { persist: false, syncStorage: false });
-
-  // 1. SpaceIdleHome unconfigured shows clean status label on left + EXACTLY ONE Configure Model CTA on right
-  const idleUnconfHtml = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [],
-      mcpClientsLoaded: true,
-      managedConfigured: false,
-      onOpenAgentSettings: () => undefined,
-      onSubmitManagedPrompt: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.match(idleUnconfHtml, /No model configured/);
-  assert.equal(
-    (idleUnconfHtml.match(/Configure Model/g) ?? []).length,
-    1,
-    'Unconfigured SpaceIdleHome must render exactly ONE Configure Model button (zero duplicate buttons)',
-  );
-
-  // 2. SpaceIdleHome configured renders StageModelPopover trigger pill + latest session quick reopen pill
-  const idleConfHtml = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [],
-      mcpClientsLoaded: true,
-      managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-5-5',
-      managedLatestSession: {
-        id: 'sess_prev',
-        agentId: 'default-operator',
-        title: 'Quarterly Revenue Chart',
-        status: 'idle',
-        provider: 'anthropic',
-        model: 'claude-sonnet-5-5',
-        createdAt: 1000,
-        updatedAt: 2000,
-      },
-      onOpenAgentSettings: () => undefined,
-      onSubmitManagedPrompt: () => undefined,
-      onReopenManagedSession: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-  assert.match(idleConfHtml, /data-action="stage-model-trigger"/);
-  assert.match(idleConfHtml, /claude-sonnet-5-5/);
-  assert.match(idleConfHtml, /Resume: Quarterly Revenue Chart/);
 
   // 3. StageModelPopover open popover lists multi-provider grouped models, latency badge, Effort selector, and Manage Providers CTA
   const multiProviderConfig = {
@@ -797,6 +873,24 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(popoverOpenHtml, /138 ms/);
   assert.match(popoverOpenHtml, />Auto</);
   assert.match(popoverOpenHtml, /Manage Providers…/);
+  assert.doesNotMatch(
+    popoverOpenHtml,
+    /hi0-stmp__item-caps|hi0-stmp__cap/,
+    'StageModelPopover must not spam identical 1M/Thinking/Vision pills on every model row',
+  );
+
+  const settingsScopedPopoverHtml = renderToStaticMarkup(
+    React.createElement(StageModelPopover, {
+      defaultOpen: true,
+      showEffort: false,
+      configOverride: multiProviderConfig,
+    }),
+  );
+  assert.doesNotMatch(
+    settingsScopedPopoverHtml,
+    /hi0-stmp__footer|hi0-stmp__effort-row/,
+    'StageModelPopover inside Settings must omit duplicate effort footer',
+  );
 
   // 4. Unified Searchable ModelPickerCombobox renders capability badges + Fetch Models button + live model list
   const comboboxOpenHtml = renderToStaticMarkup(
@@ -924,7 +1018,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   );
   assert.match(runningOrbHtml, /data-visual="acting"/);
 
-  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal status row with zero marketing banners or Anthropic drawers,
+  // 7. AgentModelsSettingsSection (unconfigured) renders a single minimal M3 status row with inline setup toggle (zero kick-out to full-screen Onboarding),
   // while Hi0Onboarding renders the Account-first Login Hero ("Bring your own agent, bring your own key") & clean 3-step wizard
   const settingsUnconfHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
@@ -938,11 +1032,11 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   ]) {
     assert.ok(settingsUnconfHtml.includes(label), `AgentModelsSettingsSection missing "${label}"`);
   }
-  assert.match(settingsUnconfHtml, /data-action="open-onboarding-login"/);
+  assert.match(settingsUnconfHtml, /data-action="toggle-add-provider"/);
   assert.doesNotMatch(
     settingsUnconfHtml,
-    /Save &amp; Use|data-drawer-provider|Recommended Model|Model ID/,
-    'Settings Account & Models must not render inline configuration drawers or auto-expand Anthropic',
+    /open-onboarding-login|open-onboarding-byok|Save &amp; Use/,
+    'Collapsed unconfigured AgentModelsSettingsSection must stay clean and never kick out to full-screen Onboarding',
   );
 
   const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
@@ -1053,7 +1147,7 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
   assert.match(obVoiceHtml, /Live Duplex Voice/);
   assert.match(obVoiceHtml, /Skip, text only/);
 
-  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders clean Brain + Voice rows + Saved Credentials
+  // 8. AgentModelsSettingsSection (multi-provider BYOK configured) renders unified Default Model + Reasoning + single-row Provider cards (zero duplicate Gemini Voice block or Onboarding kick-out)
   await refreshManagedStatus(async () =>
     new Response(
       JSON.stringify({
@@ -1071,21 +1165,27 @@ test('Pure Stage First UI, ModelPickerCombobox, CC Switch Provider Cards, and St
       active: false,
     }),
   );
-  assert.match(settingsCardsHtml, /Live Duplex Voice/);
+  assert.match(settingsCardsHtml, /Default Model/);
+  assert.match(settingsCardsHtml, /Live Voice/);
   assert.match(settingsCardsHtml, /Active/);
-  assert.match(settingsCardsHtml, /Add provider/);
+  assert.doesNotMatch(
+    settingsCardsHtml,
+    /data-action="toggle-add-provider"/,
+    'v0.4.0 hides + Add provider once Google Gemini is configured so built-in Personal Agent stays unified',
+  );
   assert.match(settingsCardsHtml, /data-action="stage-model-trigger"/);
   assert.match(settingsCardsHtml, />Auto</);
   assert.match(settingsCardsHtml, />Standard</);
   assert.match(settingsCardsHtml, />Deep</);
-  assert.match(settingsCardsHtml, /data-action="open-onboarding-byok"/);
-  assert.doesNotMatch(settingsCardsHtml, /data-action="open-onboarding-models"/);
-  assert.match(settingsCardsHtml, /data-action="update-gemini-voice-key"/);
-  assert.match(settingsCardsHtml, /data-action="remove-gemini-voice-key"/);
+  assert.doesNotMatch(
+    settingsCardsHtml,
+    /open-onboarding-byok|open-onboarding-voice|remove-gemini-voice-key/,
+    'Settings must manage provider keys inline and never duplicate Gemini into separate Voice and Provider cards',
+  );
   assert.match(settingsCardsHtml, /data-action="use-provider"/);
+  assert.match(settingsCardsHtml, /data-action="edit-provider"/);
   assert.match(settingsCardsHtml, /data-action="test-provider"/);
   assert.match(settingsCardsHtml, /data-action="remove-provider"/);
-  assert.doesNotMatch(settingsCardsHtml, /data-action="configure-provider"/);
   assert.match(settingsCardsHtml, /138 ms/);
   assert.match(settingsCardsHtml, /620 ms/);
   assert.match(settingsCardsHtml, /1180 ms/);
@@ -1319,32 +1419,6 @@ test('formatSessionTitlePreview appends ellipsis cleanly and sendManagedPrompt a
   assert.equal(createBodies[0]?.title, undefined);
 });
 
-test('SpaceIdleHome shows built-in Hi0 Managed Agent pill alongside external MCP Connect CTA when configured', async () => {
-  const { SpaceIdleHome } = await import('../src/components/SpaceIdleHome');
-
-  const html = renderToStaticMarkup(
-    React.createElement(SpaceIdleHome, {
-      visible: true,
-      embedMode: false,
-      connectedAgents: [{ id: 'hi0-managed', name: 'Hi0 (claude-sonnet-5-5)' }],
-      mcpClientsLoaded: true,
-      managedConfigured: true,
-      managedModelLabel: 'claude-sonnet-5-5',
-      managedLatestSession: null,
-      managedSending: false,
-      onSubmitManagedPrompt: () => undefined,
-      onOpenAgentSettings: () => undefined,
-      onReopenManagedSession: () => undefined,
-      onOpenActivity: () => undefined,
-      onOpenMcpSettings: () => undefined,
-      onOpenServiceUrl: () => undefined,
-    }),
-  );
-
-  assert.match(html, /Hi0 \(claude-sonnet-5-5\)/);
-  assert.match(html, /Connect Agent/);
-});
-
 test('ProviderBrandIcon renders authentic SVG brand marks for every builtin provider and custom relay without 2-letter text monograms', async () => {
   const { ProviderBrandIcon } = await import('../src/managed-agent/ProviderBrandIcon');
   const { DEFAULT_MANAGED_PROVIDER_PRESETS } = await import('../src/managed-agent/types');
@@ -1402,7 +1476,7 @@ test('ManagedMarkdown renders full nested GFM without raw ** or 3-line clamp and
   assert.doesNotMatch(stageCss, /-webkit-line-clamp:\s*3/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /const dockHidden\s*=\s*[\s\S]*?!embedMode/);
+  assert.match(appSrc, /\{embedMode && !setupModalOpen \?[\s\S]{0,400}className="hi0-dock"/);
 });
 
 test('Day-0 clean desktop: DesktopWidgetLayer renders zero nodes when empty and grows Linux-ricing widgets when populated', async () => {
@@ -1496,10 +1570,10 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     snapPointToSafeEdgeRail,
   } = await import('../src/managed-agent/SpiritOrbDock');
   const {
-    AgentActivityDrawer,
     countNeedsYouDecisions,
     isTrustedPhysicalEvent,
   } = await import('../src/agent-island');
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
 
   // 1. Default silhouette is 1:1 'sphere' (E-v13), legacy 'spirit' normalizes to 'sphere', and 'nebula' (Archetype 4) is supported
   assert.equal(DEFAULT_ORB_STYLE.silhouette, 'sphere');
@@ -1637,10 +1711,11 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(duplexPanelHtml, /data-mode-option="ask"/);
-  assert.match(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.doesNotMatch(duplexPanelHtml, /data-mode-option="ask"/);
+  assert.doesNotMatch(duplexPanelHtml, /data-mode-option="steer"/);
+  assert.match(duplexPanelHtml, /hi0-spirit-text-receipt/);
   assert.match(duplexPanelHtml, /PHASE_ALPHA_4921/);
-  assert.match(duplexPanelHtml, /Sidecar/);
+  assert.match(duplexPanelHtml, /data-action="switch-to-voice"/);
 
   // 5. Top Dynamic Island single-source Managed Agent running capsule + NeedsYouTray physical-click gate
   assert.equal(isTrustedPhysicalEvent({ isTrusted: false }), false);
@@ -1661,55 +1736,8 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     4,
   );
 
-  const sereneIdleIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: false,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(sereneIdleIslandHtml, /data-serene="true"/);
-
-  const managedRunningIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      managedRunning: true,
-      managedStatusSummary: 'hi0_execute · PHASE_ALPHA',
-      onStopManaged: () => undefined,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(managedRunningIslandHtml, /data-state="working"/);
-  assert.match(managedRunningIslandHtml, /PHASE_ALPHA/);
-  assert.match(managedRunningIslandHtml, /data-action="stop-agent"/);
-
-  const needsYouIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
+  const needsYouTrayHtml = renderToStaticMarkup(
+    React.createElement(NeedsYouTray, {
       pendingQuestion: {
         requestId: 'rq_77',
         sessionId: 's_77',
@@ -1735,27 +1763,18 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
           argHash: '9f86d081884c7d65',
         },
       ],
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onDecideApproval: () => undefined,
     }),
   );
-  assert.match(needsYouIslandHtml, /data-mode="needs-you"/);
-  assert.match(needsYouIslandHtml, /Needs You/);
-  assert.match(needsYouIslandHtml, /Which report format do you prefer\?/);
-  assert.match(needsYouIslandHtml, /Merge a pull request on GitHub/);
-  assert.match(needsYouIslandHtml, /Merge PR #42 into main/);
-  assert.match(needsYouIslandHtml, /Technical details/);
-  assert.doesNotMatch(needsYouIslandHtml, /github_merge_pr/);
-  assert.doesNotMatch(needsYouIslandHtml, /#9f86d081/);
-  assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
+  assert.match(needsYouTrayHtml, /Needs You/);
+  assert.match(needsYouTrayHtml, /Which report format do you prefer\?/);
+  assert.match(needsYouTrayHtml, /Merge a pull request on GitHub/);
+  assert.match(needsYouTrayHtml, /Merge PR #42 into main/);
+  assert.match(needsYouTrayHtml, /Technical details/);
+  assert.doesNotMatch(needsYouTrayHtml, /github_merge_pr/);
+  assert.doesNotMatch(needsYouTrayHtml, /#9f86d081/);
+  assert.match(needsYouTrayHtml, /data-action="approve-connector"/);
 });
 
 test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active worker turn without interruption', async () => {
@@ -1909,11 +1928,8 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
   setMcpViewerTokenForTest(null);
 });
 
-test('Shell convergence: ambient top Dynamic Island hides during idle & built-in Agent runs, surfaces on Needs You/intervention, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
-  const {
-    AgentActivityDrawer,
-    shouldShowAmbientDynamicIsland,
-  } = await import('../src/agent-island/AgentActivityDrawer');
+test('Shell convergence: retires legacy AgentActivityDrawer, surfaces NeedsYouTray interventions cleanly, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
   );
@@ -1927,73 +1943,14 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
     snapPointToMagneticAnchor,
   } = await import('../src/managed-agent/SpiritOrbDock');
 
-  // 1. Dynamic Island ambient quiet mode: hidden during idle & built-in Agent runs, surfaces on Needs You / Takeover / Blocked / Paused / Locked / Toast / Open
-  assert.equal(
-    shouldShowAmbientDynamicIsland({
-      ambientHidden: true,
-      open: false,
-      needsYouCount: 0,
-      hasBlockedDomain: false,
-      isBlocked: false,
-      isPaused: false,
-      isLockedMode: false,
-      toastCount: 0,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldShowAmbientDynamicIsland({
-      ambientHidden: true,
-      open: false,
-      needsYouCount: 1,
-      hasBlockedDomain: false,
-      isBlocked: false,
-      isPaused: false,
-      isLockedMode: false,
-      toastCount: 0,
-    }),
-    true,
-  );
-
-  const baseDrawerProps = {
-    open: false,
-    onOpenChange: () => undefined,
-    controlState: 'AGENT_CONTROL' as const,
-    entries: [],
-    recentOutputs: [],
-    recentClientCount: 0,
-    mcpClientsLoaded: true,
-    connectedAgentCount: 1,
-    managedRunning: true,
-    managedStatusSummary: 'hi0_execute · fetching sources',
-    blockedNotice: null,
-    onDismissBlocked: () => undefined,
-    onHandback: () => undefined,
-    onLockHuman: () => undefined,
-    onOpenOutput: () => undefined,
-  };
-
-  const quietRunningHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseDrawerProps,
-      ambientHidden: true,
-    }),
-  );
-  assert.equal(
-    quietRunningHtml,
-    '',
-    'Top Dynamic Island must stay completely hidden during built-in Agent execution when ambientHidden=true',
-  );
-
+  // 1. NeedsYouTray surfaces explicit human takeover interventions cleanly
   const interventionHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseDrawerProps,
-      ambientHidden: true,
-      controlState: 'AWAITING_HUMAN',
+    React.createElement(NeedsYouTray, {
+      awaitingHuman: true,
       takeoverReason: 'Complete CAPTCHA to continue',
+      onHandback: () => undefined,
     }),
   );
-  assert.match(interventionHtml, /hi0-di-shell/);
   assert.match(interventionHtml, /Complete CAPTCHA to continue/);
 
   // 2. Spirit Orb E-v13 restrained 9-state machine (speaking uses floating 3D capsule eyes; zero ^ ^ celebrate crescent eyes and zero top specular glare)
@@ -2090,7 +2047,7 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
   );
   assert.match(runningCapsuleHtml, /hi0-spirit-capsule__stop-btn/);
 
-  // Verify pure minimal typing capsule: only '+' attach button + unobstructed input (zero send button, orb avatar, or chat-history chevron)
+  // Verify unified single-layer typing capsule: '+' attach button + auto-growing input + M3 circular send button (zero inner pill box, mic button, or orb avatar)
   const idleCapsuleHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -2122,7 +2079,9 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
   );
   assert.match(idleCapsuleHtml, /hi0-spirit-capsule__add-btn/);
   assert.match(idleCapsuleHtml, /hi0-spirit-capsule__input/);
-  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.match(idleCapsuleHtml, /hi0-spirit-capsule__send-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-voice-btn/);
+  assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-panel/);
   assert.doesNotMatch(idleCapsuleHtml, /hi0-spirit-capsule__orb/);
   assert.doesNotMatch(idleCapsuleHtml, /Old question/);
 
@@ -2159,8 +2118,9 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
+  assert.match(streamingReplyHtml, /hi0-spirit-text-receipt/);
   assert.match(streamingReplyHtml, /Earth is an oblate spheroid\./);
+  assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-ephemeral-reply/);
   assert.doesNotMatch(streamingReplyHtml, /hi0-spirit-shell--panel/);
 });
 
@@ -3260,7 +3220,7 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
     ),
   );
 
-  // 3. SpiritOrbDock panel stage mounts StageModelPopover trigger when configured
+  // 3. SpiritOrbDock normalizes legacy 'panel' requests to unified single-layer 'capsule' and mounts StageModelPopover trigger when configured
   const panelConfiguredHtml = renderToStaticMarkup(
     React.createElement(SpiritOrbDock, {
       visible: true,
@@ -3277,9 +3237,11 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
       onOpenAgentSettings: () => undefined,
     }),
   );
-  assert.match(panelConfiguredHtml, /hi0-spirit-panel__header/);
-  assert.match(panelConfiguredHtml, /data-action="stage-model-trigger"/);
-  assert.match(panelConfiguredHtml, /claude-sonnet-5-5/);
+  assert.doesNotMatch(panelConfiguredHtml, /hi0-spirit-panel__header/);
+  assert.match(panelConfiguredHtml, /hi0-spirit-shell--capsule/);
+  assert.doesNotMatch(panelConfiguredHtml, /data-action="stage-model-trigger"/);
+  assert.doesNotMatch(panelConfiguredHtml, /hi0-spirit-duplex-switch/);
+  assert.match(panelConfiguredHtml, /data-action="switch-to-voice"/);
 
   // 4. SpiritOrbDock panel stage omits StageModelPopover when unconfigured
   const panelUnconfiguredHtml = renderToStaticMarkup(
@@ -3300,7 +3262,7 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   );
   assert.doesNotMatch(panelUnconfiguredHtml, /data-action="stage-model-trigger"/);
 
-  // 5. AgentModelsSettingsSection renders single connected provider card with Test & Remove + inline model & effort controls
+  // 5. AgentModelsSettingsSection renders single connected provider card with inline Edit, Test & Remove + cleanly separated Default Model & Reasoning rows
   const singleSettingsHtml = renderToStaticMarkup(
     React.createElement(AgentModelsSettingsSection, {
       active: false,
@@ -3312,17 +3274,16 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
   assert.match(singleSettingsHtml, />Standard</);
   assert.match(singleSettingsHtml, />Deep</);
   assert.match(singleSettingsHtml, /Add provider/);
-  assert.match(singleSettingsHtml, /data-action="open-onboarding-byok"/);
-  assert.doesNotMatch(singleSettingsHtml, /data-action="open-onboarding-models"/);
+  assert.match(singleSettingsHtml, /data-action="toggle-add-provider"/);
+  assert.doesNotMatch(singleSettingsHtml, /data-action="open-onboarding-byok"/);
   assert.match(singleSettingsHtml, /data-provider-id="anthropic"/);
   assert.match(singleSettingsHtml, /api\.anthropic\.com/);
   assert.match(singleSettingsHtml, /142 ms/);
+  assert.match(singleSettingsHtml, /data-action="edit-provider"/);
   assert.match(singleSettingsHtml, /data-action="test-provider"/);
   assert.match(singleSettingsHtml, /data-action="remove-provider"/);
-  assert.match(singleSettingsHtml, />Remove</);
-  assert.doesNotMatch(singleSettingsHtml, /data-action="update-gemini-voice-key"/);
 
-  // 6. AgentModelsSettingsSection with geminiVoiceReady renders Update key and Remove actions alongside Ready
+  // 6. AgentModelsSettingsSection with Gemini connected unifies Live Voice badge onto the single Gemini provider row (zero duplicate Gemini Voice card)
   await refreshManagedStatus(async () =>
     new Response(
       JSON.stringify({
@@ -3351,10 +3312,44 @@ test('SpiritOrbDock mounts StageModelPopover in panel header, clamps popover wit
       active: false,
     }),
   );
-  assert.match(voiceReadySettingsHtml, />Ready</);
-  assert.match(voiceReadySettingsHtml, /data-action="update-gemini-voice-key"/);
-  assert.match(voiceReadySettingsHtml, />Update key</);
-  assert.match(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
+  assert.match(voiceReadySettingsHtml, /data-provider-id="gemini"/);
+  assert.match(voiceReadySettingsHtml, /Live Voice ready/);
+  assert.match(voiceReadySettingsHtml, />Live Voice</);
+  assert.doesNotMatch(voiceReadySettingsHtml, /data-action="remove-gemini-voice-key"/);
+
+  // 7. Gemini Auto Model Routing renders as an independent Switch (never as a fake "auto" dropdown model)
+  await refreshManagedStatus(async () =>
+    new Response(
+      JSON.stringify({
+        ok: true,
+        configured: true,
+        config: {
+          ...singleProviderConfig,
+          activeProvider: 'gemini',
+          model: 'auto',
+          configuredProviders: {
+            gemini: {
+              model: 'auto',
+              baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+              hasApiKey: true,
+              oauthConnected: false,
+            },
+          },
+        },
+        activeSession: null,
+        recentSessions: [],
+      }),
+      { status: 200 },
+    ),
+  );
+  const autoRouteSettingsHtml = renderToStaticMarkup(
+    React.createElement(AgentModelsSettingsSection, {
+      active: false,
+    }),
+  );
+  assert.match(autoRouteSettingsHtml, /data-setting-row="auto-model-routing"/);
+  assert.match(autoRouteSettingsHtml, /Auto Model Routing/);
+  assert.doesNotMatch(autoRouteSettingsHtml, /data-setting-row="default-model"/);
 
   resetManagedAgentStoreForTest();
 });
@@ -3394,8 +3389,8 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
     ),
   );
 
-  // 1. First-run Act 0 renders primary providers, expandable secondary providers (including Ollama),
-  //    Gemini voice/silent wake fast path, external MCP link, and visible Skip for now footer action.
+  // 1. First-run Act 0 renders Personal Agent First-Encounter awakening hero, frameless Gemini capsule,
+  //    voice/silent wake pills, multi-model / external MCP link, and visible Skip for now footer action.
   const firstRunAct0Html = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -3414,20 +3409,16 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   );
 
   for (const label of [
-    'Gemini',
-    'Anthropic',
-    'OpenAI',
-    'ChatGPT',
-    'More…',
-    'OpenRouter',
-    'DeepSeek',
-    'Ollama',
-    'LM Studio',
-    'Gemini API Key',
+    'Hi, I’m Hi0',
+    'Your personal agent, with a computer of its own.',
+    'Wake with Voice',
+    'Enter silently',
+    'Use another model, or connect Claude Code / Cursor',
     'Skip for now',
   ]) {
     assert.ok(firstRunAct0Html.includes(label), `First-run Act 0 missing "${label}"`);
   }
+  assert.match(firstRunAct0Html, /class="hi0-os-ob__hero-orb-slot"/);
   assert.match(firstRunAct0Html, /data-action="verify-gemini-key"/);
   assert.match(firstRunAct0Html, /data-action="verify-gemini-key-silent"/);
   assert.match(firstRunAct0Html, /data-action="open-gemini-guide"/);
@@ -3436,10 +3427,10 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   assert.equal(
     (firstRunAct0Html.match(/<form\b/g) ?? []).length,
     1,
-    'Act 0 with Gemini selected must render exactly one <form> (no nested forms)',
+    'Act 0 must render exactly one <form> (no nested forms)',
   );
 
-  // 2. Reconfigure mode (from Settings or unconfigured SpiritOrbDock) renders multi-provider view + Back to Desktop without duplicate footer Skip
+  // 2. Reconfigure mode + BYOK brain step expose Back to Desktop and full multi-provider selector (including Ollama)
   const reconfigureAct0Html = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -3456,12 +3447,34 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
       }),
     ),
   );
-  for (const label of ['Gemini', 'Anthropic', 'OpenAI', 'ChatGPT', 'Ollama', 'Back to Desktop']) {
-    assert.ok(reconfigureAct0Html.includes(label), `Reconfigure Act 0 missing "${label}"`);
-  }
+  assert.ok(reconfigureAct0Html.includes('Back to Desktop'), 'Reconfigure Act 0 missing "Back to Desktop"');
   assert.match(reconfigureAct0Html, /data-action="close-onboarding"/);
   assert.match(reconfigureAct0Html, /data-action="open-byo-flow"/);
   assert.doesNotMatch(reconfigureAct0Html, /data-action="skip-onboarding"/);
+
+  const byokBrainHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingByokBrainForm, {
+        active: true,
+        onSavedBrain: () => undefined,
+      }),
+    ),
+  );
+  for (const label of [
+    'Gemini',
+    'Anthropic',
+    'OpenAI',
+    'ChatGPT',
+    'More…',
+    'OpenRouter',
+    'DeepSeek',
+    'Ollama',
+    'LM Studio',
+  ]) {
+    assert.ok(byokBrainHtml.includes(label), `OnboardingByokBrainForm missing "${label}"`);
+  }
 
   // 3. When a local provider (Ollama) is selected in OnboardingByokBrainForm with renderGeminiPanel,
   //    it renders the Base URL input and Verify & Continue button WITHOUT requiring an API key.
@@ -3526,7 +3539,7 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   assert.ok(act0SavedIdx >= 0);
-  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 900);
+  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1100);
   assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
   assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
   assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
@@ -3534,3 +3547,555 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   resetManagedAgentStoreForTest();
 });
 
+test('ManagedSessionDetailView transitions from null to loaded session and back to null under one React key without hook-order errors', async () => {
+  // 1. Static AST guard: zero React hook calls after any early return in ManagedSessionDetailView
+  const ts = (await import('typescript')).default;
+  const detailPath = resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx');
+  const detailSource = readFileSync(detailPath, 'utf8');
+  const sf = ts.createSourceFile(detailPath, detailSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+  let targetBody: import('typescript').Block | null = null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'ManagedSessionDetailView' && stmt.body) {
+      targetBody = stmt.body;
+      break;
+    }
+  }
+  assert.ok(targetBody, 'Expected ManagedSessionDetailView function declaration');
+
+  const isHookCall = (node: import('typescript').Node): string | null => {
+    if (!ts.isCallExpression(node)) return null;
+    const expr = node.expression;
+    if (ts.isIdentifier(expr) && /^use[A-Z]/.test(expr.text)) return expr.text;
+    if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.name) && /^use[A-Z]/.test(expr.name.text)) {
+      return expr.name.text;
+    }
+    return null;
+  };
+  const containsReturn = (stmt: import('typescript').Statement): boolean => {
+    let found = false;
+    const walk = (n: import('typescript').Node) => {
+      if (found || ts.isFunctionLike(n)) return;
+      if (ts.isReturnStatement(n)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+  const hooksInStatement = (stmt: import('typescript').Statement): string[] => {
+    const found: string[] = [];
+    const walk = (n: import('typescript').Node) => {
+      if (ts.isFunctionLike(n)) return;
+      const hook = isHookCall(n);
+      if (hook) found.push(hook);
+      ts.forEachChild(n, walk);
+    };
+    walk(stmt);
+    return found;
+  };
+
+  let seenEarlyReturn = false;
+  for (const stmt of targetBody.statements) {
+    const hooks = hooksInStatement(stmt);
+    if (seenEarlyReturn && hooks.length > 0) {
+      assert.fail(`ManagedSessionDetailView calls React hook(s) [${hooks.join(', ')}] after an early return`);
+    }
+    if (containsReturn(stmt)) seenEarlyReturn = true;
+  }
+
+  // 2. Real React 19 client transition in Chromium: session={null} -> loaded -> null under one stable key
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { spawn } = await import('node:child_process');
+  const { createServer: createNetServer } = await import('node:net');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createServer: createViteServer } = await import('vite');
+
+  const chromeBin = [
+    process.env.CHROME_BIN,
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].find((p): p is string => Boolean(p) && existsSync(p!));
+
+  if (!chromeBin) {
+    return;
+  }
+
+  const allocateFreePort = () =>
+    new Promise<number>((res, rej) => {
+      const srv = createNetServer();
+      srv.unref();
+      srv.on('error', rej);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr !== 'object') {
+          srv.close(() => rej(new Error('Failed to allocate port')));
+          return;
+        }
+        const { port } = addr;
+        srv.close((err) => (err ? rej(err) : res(port)));
+      });
+    });
+
+  const harnessCode = `
+import React, { Component, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider, setLocale } from '/src/i18n/index.tsx';
+import { ManagedSessionDetailView } from '/src/managed-agent/ManagedSessionDetailView.tsx';
+
+const LOADED_SESSION = {
+  id: 'sess-hydrate-1',
+  agentId: 'default-operator',
+  title: 'Hydrated Research Task',
+  status: 'idle',
+  provider: 'anthropic',
+  model: 'claude-sonnet-5-5',
+  createdAt: 1700000000000,
+  updatedAt: 1700000005000,
+  messages: [
+    {
+      id: 'm-user-1',
+      sessionId: 'sess-hydrate-1',
+      role: 'user',
+      text: 'Summarize Q4 metrics',
+      createdAt: 1700000001000,
+    },
+    {
+      id: 'm-asst-1',
+      sessionId: 'sess-hydrate-1',
+      role: 'assistant',
+      text: 'Q4 revenue grew 24% YoY.',
+      createdAt: 1700000004000,
+    },
+  ],
+};
+
+class Trap extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+  static getDerivedStateFromError(error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  render() {
+    if (this.state.error) {
+      return <div data-testid="hook-error">{this.state.error}</div>;
+    }
+    return this.props.children;
+  }
+}
+
+function Harness() {
+  const [session, setSession] = useState(null);
+  window.__detailHarness = {
+    setLoaded: () => setSession(LOADED_SESSION),
+    setNull: () => setSession(null),
+  };
+  return (
+    <I18nProvider>
+      <Trap>
+        <div data-testid="detail-host">
+          <ManagedSessionDetailView
+            key="pane-managed-sess-hydrate-1"
+            configured={true}
+            session={session}
+            streaming={null}
+            onCreateSession={() => undefined}
+            onDeleteSession={() => undefined}
+            onRerunSession={() => undefined}
+            onOpenOutput={() => undefined}
+            onSendPrompt={() => undefined}
+            onSteer={() => undefined}
+            onCancel={() => undefined}
+            onAnswerQuestion={() => Promise.resolve(true)}
+          />
+        </div>
+      </Trap>
+    </I18nProvider>
+  );
+}
+
+void setLocale('en', { persist: false, syncStorage: false }).then(() => {
+  createRoot(document.getElementById('root')).render(<Harness />);
+});
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-detail-hooks-test-'));
+  const vitePort = await allocateFreePort();
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-detail-hooks'),
+    logLevel: 'silent',
+    server: { port: vitePort, strictPort: false, host: '127.0.0.1' },
+    plugins: [
+      {
+        name: 'detail-hooks-test-harness',
+        enforce: 'pre',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__detail_hooks__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__detail_hooks__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__detail_hooks__.tsx') return '/__detail_hooks__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__detail_hooks__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: import('node:child_process').ChildProcess | null = null;
+  let ws: WebSocket | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const cdpPort = await allocateFreePort();
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `http://127.0.0.1:${addr.port}/__detail_hooks__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const waitFor = async <T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> => {
+      const start = Date.now();
+      while (Date.now() - start < ms) {
+        const val = await fn();
+        if (pred(val)) return val;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return fn();
+    };
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          return r.ok ? ((await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>) : [];
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((t) => t.type === 'page' && Boolean(t.webSocketDebuggerUrl)),
+    );
+    const pageTarget = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    let nextId = 1;
+    const pending = new Map<number, { res: (v: unknown) => void; rej: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message?: string } };
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (entry) {
+          pending.delete(msg.id);
+          if (msg.error) entry.rej(new Error(msg.error.message || 'CDP error'));
+          else entry.res(msg.result);
+        }
+      }
+    });
+    await new Promise<void>((res, rej) => {
+      ws!.addEventListener('open', () => res());
+      ws!.addEventListener('error', (e) => rej(new Error(String(e))));
+    });
+    const evalInPage = async <T>(expression: string): Promise<T> => {
+      const id = nextId++;
+      const res = await new Promise<{ result?: { value?: T }; exceptionDetails?: { text?: string } }>((res, rej) => {
+        pending.set(id, { res: res as (v: unknown) => void, rej });
+        ws!.send(
+          JSON.stringify({
+            id,
+            method: 'Runtime.evaluate',
+            params: { expression, awaitPromise: true, returnByValue: true },
+          }),
+        );
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.text || 'Runtime.evaluate failed');
+      }
+      return res.result?.value as T;
+    };
+
+    // Phase 1: initial null session renders empty state cleanly
+    const initial = await waitFor(
+      () =>
+        evalInPage<{ ready: boolean; emptyVisible: boolean; error: string | null }>(`(() => ({
+          ready: Boolean(window.__detailHarness && document.querySelector('[data-testid="detail-host"]')),
+          emptyVisible: Boolean(document.querySelector('.hi0-msess__empty-wrap')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => s.ready && s.emptyVisible,
+    );
+    assert.equal(initial.error, null, `Unexpected error on initial null render: ${initial.error}`);
+    assert.equal(initial.emptyVisible, true);
+
+    // Phase 2: hydrate null -> loaded session under the same React key
+    await evalInPage('window.__detailHarness.setLoaded()');
+    const hydrated = await waitFor(
+      () =>
+        evalInPage<{ title: string; hasPrompt: boolean; error: string | null }>(`(() => ({
+          title: document.querySelector('.hi0-msess__title')?.textContent ?? '',
+          hasPrompt: Boolean(document.body.textContent?.includes('Summarize Q4 metrics')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => Boolean(s.error) || (s.title.includes('Hydrated Research Task') && s.hasPrompt),
+    );
+    assert.equal(hydrated.error, null, `Hook-order error on null -> loaded transition: ${hydrated.error}`);
+    assert.match(hydrated.title, /Hydrated Research Task/);
+    assert.equal(hydrated.hasPrompt, true);
+
+    // Phase 3: evict/delete loaded -> null under the same React key
+    await evalInPage('window.__detailHarness.setNull()');
+    const evicted = await waitFor(
+      () =>
+        evalInPage<{ emptyVisible: boolean; error: string | null }>(`(() => ({
+          emptyVisible: Boolean(document.querySelector('.hi0-msess__empty-wrap')),
+          error: document.querySelector('[data-testid="hook-error"]')?.textContent ?? null,
+        }))()`),
+      (s) => Boolean(s.error) || s.emptyVisible,
+    );
+    assert.equal(evicted.error, null, `Hook-order error on loaded -> null transition: ${evicted.error}`);
+    assert.equal(evicted.emptyVisible, true);
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // Ignore
+    }
+    if (chrome) {
+      const exitPromise = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(() => res(), 2000);
+      });
+      try {
+        chrome.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      await exitPromise;
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // Ignore
+    }
+  }
+});
+
+test('Public Gemini keys disable Auto in OnboardingModelSystemStep and filter unverified presets in mergeProviderModelInfos', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_MANAGED_PROVIDER_PRESETS, mergeProviderModelInfos } = await import(
+    '../src/managed-agent/types'
+  );
+  const { OnboardingModelSystemStep } = await import('../src/onboarding/OnboardingModelSystemStep');
+
+  const geminiPreset = DEFAULT_MANAGED_PROVIDER_PRESETS.find((p) => p.id === 'gemini');
+  assert.ok(geminiPreset);
+
+  // 1. Live public models drop unverified internal presets (including auto and gemini-4-*)
+  const publicMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    presetInfos: geminiPreset.modelInfos,
+    liveIds: ['gemini-2.5-flash', 'gemini-2.5-pro', 'text-embedding-004'],
+    currentModel: 'gemini-2.5-pro',
+  });
+  const publicIds = publicMerged.map((m) => m.id);
+  assert.deepEqual(publicIds, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+  assert.ok(!publicIds.includes('auto'));
+  assert.ok(!publicIds.includes('gemini-helium'));
+  assert.ok(!publicIds.includes('gemini-4-neon'));
+  assert.ok(!publicIds.includes('gemini-4-carbon'));
+
+  // 2. Live modern models allow synthetic auto when caller passes it in presets, while still dropping unverified presets
+  const modernMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: ['gemini-helium', 'gemini-4-neon', 'gemini-2.5-pro'],
+  });
+  const modernIds = modernMerged.map((m) => m.id);
+  assert.equal(modernIds[0], 'auto');
+  assert.ok(modernIds.includes('gemini-helium'));
+  assert.ok(modernIds.includes('gemini-4-neon'));
+  assert.ok(!modernIds.includes('gemini-4-carbon'));
+
+  // 3. Empty live discovery falls back to preset suggestions
+  const emptyLiveMerged = mergeProviderModelInfos({
+    presetIds: geminiPreset.suggestedModels,
+    liveIds: [],
+  });
+  assert.ok(emptyLiveMerged.some((m) => m.id === 'auto'));
+  assert.ok(emptyLiveMerged.some((m) => m.id === 'gemini-4-carbon'));
+
+  // 4. OnboardingModelSystemStep disables Auto radio and shows helper note for public keys
+  const publicStepHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OnboardingModelSystemStep, {
+        active: false,
+        savedBrain: {
+          providerId: 'gemini',
+          providerLabel: 'Gemini',
+          model: 'gemini-2.5-pro',
+          includesLiveVoice: true,
+          supportsFullGoogleStack: false,
+        },
+        geminiVoiceConfigured: true,
+        onFinish: () => undefined,
+      }),
+    ),
+  );
+  assert.match(publicStepHtml, /disabled=""[^>]*value="auto"/);
+  assert.match(publicStepHtml, /data-auto-unsupported="true"/);
+  assert.doesNotMatch(publicStepHtml, /hi0-os-ob__msys-tiers/);
+  assert.match(publicStepHtml, /gemini-2\.5-pro/);
+  assert.doesNotMatch(publicStepHtml, /gemini-4-carbon/);
+
+  // 5. handleFinish and onValueChange guard against persisting 'auto' when !supportsModernGoogleStack
+  const stepSrc = readFileSync(
+    resolve(consoleRoot, 'src/onboarding/OnboardingModelSystemStep.tsx'),
+    'utf8',
+  );
+  assert.match(stepSrc, /if \(val === 'auto' && !supportsModernGoogleStack\) return;/);
+  assert.match(
+    stepSrc,
+    /const effectiveGoogleRoutingMode = supportsModernGoogleStack \? googleRoutingMode : 'pinned';/,
+  );
+});
+
+test('SpiritOrbDock decouples resting-orb text-default routing from explicit Live Voice controls and renders voice errors across all dock stages', async () => {
+  const { SpiritOrbDock, resolveOrbPrimaryAction } = await import(
+    '../src/managed-agent/SpiritOrbDock'
+  );
+
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'capsule',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'voice',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: true,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: true,
+      isBootstrapActive: false,
+      configured: true,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+  assert.equal(
+    resolveOrbPrimaryAction({
+      effectiveLiveVoiceActive: false,
+      isBootstrapActive: false,
+      configured: false,
+      orbDefaultInteraction: 'text',
+    }),
+    'toggle-voice',
+  );
+
+  const dockSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  const toggleStart = dockSrc.indexOf('const handleToggleVoice = useCallback(');
+  const primaryStart = dockSrc.indexOf('const handleOrbPrimaryAction = useCallback(');
+  assert.ok(toggleStart >= 0 && primaryStart > toggleStart);
+  const toggleBody = dockSrc.slice(toggleStart, primaryStart);
+  assert.doesNotMatch(toggleBody, /orbDefaultInteraction === 'text'/);
+  assert.match(toggleBody, /setDismissedVoiceError\(null\)/);
+
+  const baseProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    lastError: null,
+    liveVoiceActive: false,
+    liveVoiceError:
+      'Microphone access was denied. Enable microphone permission in system settings and try again.',
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+  };
+
+  for (const stage of ['orb', 'capsule', 'panel'] as const) {
+    const html = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+      }),
+    );
+    assert.match(
+      html,
+      /class="hi0-spirit-dock__voice-alert"[^>]*role="alert"/,
+      `Expected voice alert in ${stage} stage`,
+    );
+    assert.match(html, /Microphone access was denied/);
+
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        initialStage: stage,
+        liveVoiceActive: true,
+      }),
+    );
+    assert.doesNotMatch(
+      activeHtml,
+      /hi0-spirit-dock__voice-alert/,
+      `Voice error alert must hide when liveVoiceActive is true in ${stage} stage`,
+    );
+  }
+});

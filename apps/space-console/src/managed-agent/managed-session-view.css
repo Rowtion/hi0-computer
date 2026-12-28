@@ -656,7 +656,7 @@
   border: 1px solid var(--hi0-border-strong);
   background: var(--hi0-card);
   box-shadow: var(--hi0-shadow-md, 0 10px 28px color-mix(in srgb, var(--hi0-ink-strong) 14%, transparent));
-  z-index: 1200;
+  z-index: var(--z-overlay-popover-portal, 6100);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -771,8 +771,24 @@
   opacity: 0.65;
 }
 
+.hi0-msess__att-chip[data-error='true'] {
+  max-width: 280px;
+  border-color: color-mix(in oklab, var(--hi0-danger) 50%, var(--hi0-border));
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+}
+
+.hi0-msess__att-err-icon {
+  color: var(--hi0-danger);
+  flex-shrink: 0;
+}
+
 .hi0-msess__att-chip--img {
   padding-left: 4px;
+}
+
+.hi0-msess__att-chip--img[data-error='true'] {
+  padding-left: 7px;
 }
 
 .hi0-msess__att-thumb {
@@ -789,6 +805,23 @@
   white-space: nowrap;
 }
 
+.hi0-msess__att-retry {
+  border: 0;
+  background: color-mix(in oklab, var(--hi0-danger) 22%, transparent);
+  color: var(--hi0-danger);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hi0-msess__att-retry:hover {
+  background: color-mix(in oklab, var(--hi0-danger) 34%, transparent);
+}
+
 .hi0-msess__att-remove {
   border: 0;
   background: transparent;
@@ -801,9 +834,20 @@
   cursor: pointer;
 }
 
+.hi0-msess__att-chip[data-error='true'] .hi0-msess__att-remove {
+  color: var(--hi0-danger);
+}
+
 .hi0-msess__att-remove:hover {
   color: var(--hi0-ink-strong);
   background: var(--hi0-control-hover);
+}
+
+.hi0-msess__att-error-caption {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--hi0-danger);
 }
 
 /* ── Step Screenshot Replay Modal ───────────────────────────────────────── */

@@ -239,7 +239,7 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
     },
     {
       label: 'LiveSubtitleOverlay.tsx',
-      marker: 'hi0-live-subtitles__scrim',
+      marker: 'hi0-live-subtitles__viewport',
       lazyChunkPrefix: 'LiveVoiceRuntimeBridge-',
     },
     {

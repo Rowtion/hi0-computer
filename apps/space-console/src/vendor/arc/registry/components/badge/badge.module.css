@@ -1,23 +1,23 @@
-/* Hi0 HIG 2.0 Badge — compact 20px/22px semantic status pills with Cloud & Abyss soft fills */
+/* Hi0 Material Design 3 Badge — Borderless Semantic Tonal Container Pills */
 .badge {
   display: inline-flex;
   min-height: 22px;
   align-items: center;
-  border: 1px solid var(--badge-border, var(--hi0-border, var(--border)));
-  border-radius: var(--radius-pill);
-  padding: 0 9px;
-  color: var(--badge-foreground, var(--hi0-ink-secondary, var(--foreground)));
-  background: var(--badge-background, var(--hi0-sunken, var(--surface-muted)));
+  border: 1px solid var(--badge-border, transparent);
+  border-radius: var(--md-sys-shape-corner-full, var(--radius-pill));
+  padding: 0 10px;
+  color: var(--badge-foreground, var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary)));
+  background: var(--badge-background, var(--md-sys-color-surface-container-high, var(--hi0-sunken)));
   font-size: var(--text-xs, 12px);
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.1px;
   line-height: 1;
   white-space: nowrap;
   overflow: clip;
   transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
 }
 
-.sm { min-height: 20px; padding: 0 7px; font-size: var(--text-eyebrow, 11px); }
+.sm { min-height: 20px; padding: 0 8px; font-size: var(--text-eyebrow, 11px); }
 .md { font-size: var(--text-xs, 12px); }
 
 .body { display: block; }
@@ -34,43 +34,43 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  color: var(--badge-color, var(--hi0-ink-secondary, var(--foreground)));
+  color: var(--badge-color, var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary)));
   line-height: 1;
 }
 
 .neutral {
-  --badge-color: var(--hi0-ink-secondary, var(--text-secondary));
-  --badge-foreground: var(--hi0-ink-secondary, var(--text-secondary));
-  --badge-background: var(--hi0-sunken, var(--surface-muted));
-  --badge-border: var(--hi0-border, var(--border));
+  --badge-color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
+  --badge-foreground: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary));
+  --badge-background: var(--md-sys-color-surface-container-high, var(--hi0-sunken));
+  --badge-border: transparent;
 }
 
 .info {
-  --badge-color: var(--hi0-accent-text, var(--accent));
-  --badge-foreground: var(--hi0-accent-text, var(--accent));
-  --badge-background: var(--hi0-accent-soft, var(--accent-subtle));
-  --badge-border: color-mix(in oklab, var(--hi0-accent, var(--accent)) 22%, transparent);
+  --badge-color: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text));
+  --badge-foreground: var(--md-sys-color-on-secondary-container, var(--hi0-accent-text));
+  --badge-background: var(--md-sys-color-secondary-container, var(--hi0-accent-soft));
+  --badge-border: transparent;
 }
 
 .success {
-  --badge-color: var(--hi0-success, var(--success));
-  --badge-foreground: var(--hi0-success, var(--success));
-  --badge-background: var(--hi0-success-soft, rgba(22, 128, 63, 0.11));
-  --badge-border: color-mix(in oklab, var(--hi0-success, var(--success)) 22%, transparent);
+  --badge-color: var(--md-sys-color-on-tertiary-container, var(--hi0-success));
+  --badge-foreground: var(--md-sys-color-on-tertiary-container, var(--hi0-success));
+  --badge-background: var(--md-sys-color-tertiary-container, var(--hi0-success-soft));
+  --badge-border: transparent;
 }
 
 .warning {
   --badge-color: var(--hi0-warning, var(--warning));
   --badge-foreground: var(--hi0-warning, var(--warning));
-  --badge-background: var(--hi0-warning-soft, rgba(181, 102, 10, 0.12));
-  --badge-border: color-mix(in oklab, var(--hi0-warning, var(--warning)) 24%, transparent);
+  --badge-background: var(--hi0-warning-soft, rgba(181, 102, 10, 0.14));
+  --badge-border: transparent;
 }
 
 .danger {
-  --badge-color: var(--hi0-danger, var(--danger));
-  --badge-foreground: var(--hi0-danger, var(--danger));
-  --badge-background: var(--hi0-danger-soft, rgba(201, 56, 56, 0.11));
-  --badge-border: color-mix(in oklab, var(--hi0-danger, var(--danger)) 24%, transparent);
+  --badge-color: var(--md-sys-color-on-error-container, var(--hi0-danger));
+  --badge-foreground: var(--md-sys-color-on-error-container, var(--hi0-danger));
+  --badge-background: var(--md-sys-color-error-container, var(--hi0-danger-soft));
+  --badge-border: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

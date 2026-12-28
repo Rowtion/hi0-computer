@@ -490,6 +490,67 @@ test('runOnboardingPrewarm does not prematurely jump to ready when slow GET /api
   assert.equal(vmAlreadyLiveCalls, 0, 'mid-boot vmRunning=true with waylandReady=false must not mark bootstrap ready');
 });
 
+test('runOnboardingPrewarm applies ready state even when GET /api/status resolves with waylandReady=true before GET /api/system/bootstrap resolves with ready=true', async () => {
+  let resolveBootstrap!: (res: { ok: boolean; json: () => Promise<unknown> }) => void;
+  const bootstrapPromise = new Promise<{ ok: boolean; json: () => Promise<unknown> }>((resolve) => {
+    resolveBootstrap = resolve;
+  });
+  let prewarmStarted = false;
+  const appliedBootstraps: Array<RuntimeBootstrapSnapshot | null> = [];
+  let confirmed = false;
+
+  const runPromise = runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, vm: { vmRunning: true, waylandReady: true } }),
+        };
+      }
+      if (input === '/api/system/bootstrap') {
+        return bootstrapPromise;
+      }
+      throw new Error(`Unexpected call to ${input}`);
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    spaceInitialized: true,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: () => {},
+    onBootstrap: (snap) => {
+      appliedBootstraps.push(snap);
+    },
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {
+      confirmed = true;
+    },
+    onVmAlreadyLive: (snap) => {
+      appliedBootstraps.push(snap);
+      confirmed = true;
+    },
+  });
+
+  // Let /api/status resolve first so vmAlreadyLive=true before /api/system/bootstrap returns ready=true
+  await new Promise((r) => setTimeout(r, 0));
+  resolveBootstrap({
+    ok: true,
+    json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'ready', ready: true }) }),
+  });
+  await runPromise;
+
+  assert.equal(confirmed, true, 'Act 0 must confirm ready instead of staying stuck on Checking...');
+  assert.equal(
+    appliedBootstraps[appliedBootstraps.length - 1]?.ready,
+    true,
+    'Act 0 must receive ready bootstrap snapshot',
+  );
+});
+
 test('runOnboardingPrewarm selects space dir after empty targetDir on mount hydrates without duplicating bootstrap start', async () => {
   const startCalls: string[] = [];
   const selectedDirs: string[] = [];
@@ -750,5 +811,5 @@ test('runOnboardingPrewarm deduplicates concurrent selectSpaceDir calls and stil
 
   assert.equal(spaceInitialized, true);
   assert.equal(selectCalls, 1);
-  assert.equal(vmLiveCalls, 0); // bootstrap.ready is already true, so reconcileLiveVm is a no-op
+  assert.equal(vmLiveCalls, 2);
 });

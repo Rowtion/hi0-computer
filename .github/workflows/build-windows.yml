@@ -280,7 +280,7 @@ jobs:
           SEEDED_ARM64=0
           # Seed existing multi-arch manifest so linux/arm64:oci entries are preserved when updating amd64
           if curl -fsSL --connect-timeout 10 --max-time 30 \
-              "${HI0_RUNTIME_MANIFEST_URL:-https://dl.hi0.app/runtime/v1/manifest.json}" \
+              "${HI0_RUNTIME_MANIFEST_URL:-https://dl.hi0.dev/runtime/v1/manifest.json}" \
               -o dist/release/runtime/v1/manifest.seed.json 2>/dev/null; then
             if python3 - <<'PY'
           import json

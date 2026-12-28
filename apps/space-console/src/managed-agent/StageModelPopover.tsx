@@ -19,11 +19,9 @@ import {
 import { useI18n, useI18nNamespace, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
-import { registerStageModelPopover } from './stage-model-popover-registry';
 import {
   classifyLatencyTone,
   DEFAULT_MANAGED_PROVIDER_PRESETS,
-  formatContextWindowTag,
   isCustomRelayProviderId,
   mergeProviderPresets,
   type ManagedBuiltinProviderId,
@@ -142,6 +140,7 @@ export interface StageModelPopoverProps {
   placement?: 'bottom' | 'top';
   compact?: boolean;
   defaultOpen?: boolean;
+  showEffort?: boolean;
   configOverride?: ManagedProviderPublicConfig;
   presetsOverride?: readonly ManagedProviderPreset[];
   onManageProviders?: () => void;
@@ -153,6 +152,7 @@ export function StageModelPopover({
   placement = 'bottom',
   compact = false,
   defaultOpen = false,
+  showEffort = true,
   configOverride,
   presetsOverride,
   onManageProviders,
@@ -185,6 +185,7 @@ export function StageModelPopover({
   const groupsRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(defaultOpen);
+  const [darkScoped, setDarkScoped] = useState(false);
   const [query, setQuery] = useState('');
   const [portalPos, setPortalPos] = useState<StagePopoverPosition | null>(null);
   const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
@@ -209,6 +210,17 @@ export function StageModelPopover({
 
   const updatePortalPosition = useCallback(() => {
     if (typeof window === 'undefined' || !triggerRef.current) return;
+    const docThemeDark =
+      typeof document !== 'undefined' &&
+      document.documentElement.getAttribute('data-theme') === 'dark';
+    setDarkScoped(
+      Boolean(
+        docThemeDark ||
+          rootRef.current?.closest(
+            '[data-hi0-scope="dark-obsidian"], [data-hi0-theme="dark"], [data-theme="dark"]',
+          ),
+      ),
+    );
     const rect = triggerRef.current.getBoundingClientRect();
     setPortalPos(
       computeStagePopoverPosition({
@@ -277,18 +289,24 @@ export function StageModelPopover({
     return key ? t(key) : card.label;
   };
 
+  const isSyntheticAutoModelId = (id: string): boolean => {
+    const low = id.trim().toLowerCase();
+    return low === 'auto' || low === 'hi0-auto' || low === 'hi0-google-auto' || low === 'gemini-auto';
+  };
+
   const filteredGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return connectedCards
       .map((card) => {
         const providerTitle = resolveCardTitle(card);
+        const concreteModels = card.models.filter((m) => !isSyntheticAutoModelId(m.id));
         const providerMatches =
           !needle ||
           providerTitle.toLowerCase().includes(needle) ||
           card.id.toLowerCase().includes(needle);
         const models = providerMatches
-          ? card.models
-          : card.models.filter(
+          ? concreteModels
+          : concreteModels.filter(
               (m) =>
                 m.id.toLowerCase().includes(needle) ||
                 (m.name && m.name.toLowerCase().includes(needle)),
@@ -319,11 +337,13 @@ export function StageModelPopover({
     [connectedCards],
   );
   const activeProviderId = activeCard?.id ?? config.activeProvider ?? 'anthropic';
+  const rawConfiguredModel = modelLabel?.trim() || config.model?.trim() || activeCard?.model || '';
+  const firstConcreteModel =
+    activeCard?.models.find((m) => !isSyntheticAutoModelId(m.id))?.id ?? 'claude-sonnet-5-5';
   const activeDisplayModel =
-    modelLabel?.trim() ||
-    config.model?.trim() ||
-    activeCard?.model ||
-    'claude-sonnet-5-5';
+    rawConfiguredModel && !isSyntheticAutoModelId(rawConfiguredModel)
+      ? rawConfiguredModel
+      : firstConcreteModel;
 
   const handleSelectModel = (card: ConnectedManagedProviderCard, nextModel: string) => {
     setOpen(false);
@@ -355,6 +375,7 @@ export function StageModelPopover({
 
   let runningItemIndex = 0;
   const canPortal = typeof document !== 'undefined';
+  const hasFooter = showEffort || Boolean(onManageProviders);
 
   const popoverNode = (
     <OverlayDialog
@@ -381,8 +402,10 @@ export function StageModelPopover({
       <div
         ref={popoverRef}
         className={
-          canPortal ? 'hi0-stmp__popover hi0-stmp__popover--portal arc-ui' : 'hi0-stmp__popover'
+          canPortal ? 'hi0-stmp__popover hi0-stmp__popover--portal arc-ui' : 'hi0-stmp__popover arc-ui'
         }
+        data-hi0-scope={darkScoped ? 'dark-obsidian' : undefined}
+        data-hi0-theme={darkScoped ? 'dark' : undefined}
         data-placement={resolvedPlacement}
         data-halign={hAlign}
         style={
@@ -398,31 +421,33 @@ export function StageModelPopover({
               : undefined
         }
       >
-      <div className="hi0-stmp__search">
-        <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
-        <Combobox.Input
-          ref={searchRef}
-          className="hi0-stmp__search-input"
-          value={query}
-          placeholder={t('managed.switcher.searchPlaceholder')}
-          aria-label={t('managed.switcher.searchPlaceholder')}
-          spellCheck={false}
-          autoComplete="off"
-          onChange={(ev) => setQuery(ev.target.value)}
-        />
-        {query ? (
-          <ChromeButton
-            type="button"
-            className="hi0-stmp__clear"
-            aria-label={t('desktop.launcher.clearSearchAria')}
-            onClick={() => {
-              setQuery('');
-              searchRef.current?.focus({ preventScroll: true });
-            }}
-          >
-            <X size={12} aria-hidden="true" />
-          </ChromeButton>
-        ) : null}
+      <div className="hi0-stmp__search-wrap">
+        <div className="hi0-stmp__search">
+          <Search size={13.5} className="hi0-stmp__search-ico" aria-hidden="true" />
+          <Combobox.Input
+            ref={searchRef}
+            className="hi0-stmp__search-input"
+            value={query}
+            placeholder={t('managed.switcher.searchPlaceholder')}
+            aria-label={t('managed.switcher.searchPlaceholder')}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(ev) => setQuery(ev.target.value)}
+          />
+          {query ? (
+            <ChromeButton
+              type="button"
+              className="hi0-stmp__clear"
+              aria-label={t('desktop.launcher.clearSearchAria')}
+              onClick={() => {
+                setQuery('');
+                searchRef.current?.focus({ preventScroll: true });
+              }}
+            >
+              <X size={12} aria-hidden="true" />
+            </ChromeButton>
+          ) : null}
+        </div>
       </div>
 
       <Combobox.List
@@ -515,7 +540,7 @@ export function StageModelPopover({
                   {visibleModels.map((m) => {
                     const itemIdx = runningItemIndex++;
                     const isSelected = card.isActive && m.id === config.model;
-                    const ctxTag = formatContextWindowTag(m.contextWindow);
+                    const isAutoRoute = m.id.trim().toLowerCase() === 'auto';
 
                     return (
                       <Combobox.Option
@@ -529,26 +554,15 @@ export function StageModelPopover({
                       >
                         <span className="hi0-stmp__item-left">
                           <span className="hi0-stmp__check" aria-hidden="true">
-                            {isSelected ? <Check size={12.5} strokeWidth={2.4} /> : null}
+                            {isSelected ? <Check size={13} strokeWidth={2.3} /> : null}
                           </span>
                           <span className="hi0-stmp__model-id">{m.id}</span>
                         </span>
-
-                        <span className="hi0-stmp__item-caps">
-                          {ctxTag ? (
-                            <span className="hi0-stmp__cap hi0-stmp__tabular">{ctxTag}</span>
-                          ) : null}
-                          {m.reasoning ? (
-                            <span className="hi0-stmp__cap">
-                              {t('settings.agent.capThinking')}
-                            </span>
-                          ) : null}
-                          {m.vision ? (
-                            <span className="hi0-stmp__cap">
-                              {t('settings.agent.capVision')}
-                            </span>
-                          ) : null}
-                        </span>
+                        {isAutoRoute ? (
+                          <span className="hi0-stmp__auto-hint">
+                            {t('settings.agent.effort.auto_fast')}
+                          </span>
+                        ) : null}
                       </Combobox.Option>
                     );
                   })}
@@ -559,39 +573,43 @@ export function StageModelPopover({
         )}
       </Combobox.List>
 
-      <div className="hi0-stmp__footer">
-        <div className="hi0-stmp__effort-row">
-          <span className="hi0-stmp__effort-label">{t('settings.agent.effortLabel')}</span>
-          <SegmentedControl
-            label={t('settings.agent.effortLabel')}
-            options={effortOptions}
-            value={effortValue}
-            onValueChange={(val) =>
-              void quickSwitchManagedModel({
-                effortMode: val as 'auto_fast' | 'medium' | 'high',
-              }).then((res) => {
-                if (res.ok) onChanged?.();
-              })
-            }
-          />
-        </div>
+      {hasFooter ? (
+        <div className="hi0-stmp__footer">
+          {showEffort ? (
+            <div className="hi0-stmp__effort-row">
+              <span className="hi0-stmp__effort-label">{t('settings.agent.effortLabel')}</span>
+              <SegmentedControl
+                label={t('settings.agent.effortLabel')}
+                options={effortOptions}
+                value={effortValue}
+                onValueChange={(val) =>
+                  void quickSwitchManagedModel({
+                    effortMode: val as 'auto_fast' | 'medium' | 'high',
+                  }).then((res) => {
+                    if (res.ok) onChanged?.();
+                  })
+                }
+              />
+            </div>
+          ) : null}
 
-        {onManageProviders ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="hi0-stmp__manage-btn"
-            data-action="manage-providers"
-            onClick={() => {
-              setOpen(false);
-              onManageProviders();
-            }}
-          >
-            <SlidersHorizontal size={12.5} aria-hidden="true" />
-            <span>{t('managed.switcher.manageProviders')}</span>
-          </Button>
-        ) : null}
-      </div>
+          {onManageProviders ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="hi0-stmp__manage-btn"
+              data-action="manage-providers"
+              onClick={() => {
+                setOpen(false);
+                onManageProviders();
+              }}
+            >
+              <SlidersHorizontal size={12.5} aria-hidden="true" />
+              <span>{t('managed.switcher.manageProviders')}</span>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       </div>
     </OverlayDialog>
   );
@@ -640,5 +658,3 @@ export function StageModelPopover({
     </Combobox.Root>
   );
 }
-
-registerStageModelPopover(StageModelPopover);

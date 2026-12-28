@@ -210,7 +210,7 @@ function extractBearerHeaderToken(rawHeader: string | undefined): string | undef
   return tok || undefined;
 }
 
-export function inspectTomlMcpServer(
+function inspectTomlMcpServer(
   content: string,
   serverNames: readonly string[],
 ): {

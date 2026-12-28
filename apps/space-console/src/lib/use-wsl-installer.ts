@@ -94,7 +94,7 @@ export function formatWslRowSub(options: {
   return t('onboarding.os.subNeedInstall');
 }
 
-export interface WslInstallApiResponse {
+interface WslInstallApiResponse {
   ok?: boolean;
   installer?: WslInstallSnapshot;
   needsReboot?: boolean;
