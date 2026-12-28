@@ -322,6 +322,13 @@ test('SpatialTaskWindowCard surfaces embedded PAUSED resume card when controlSta
         running: false,
         startedAt: Date.now() - 15_000,
         controlState: 'PAUSED',
+        blockedNotice: {
+          actionId: 'stale-blocked-1',
+          client: 'claude-desktop',
+          tool: 'desktop_input',
+          summary: 'Stale blocked action',
+          at: Date.now() - 10_000,
+        },
         entries: [],
         liveHierarchies: [],
         recentOutputs: [],
@@ -338,6 +345,7 @@ test('SpatialTaskWindowCard surfaces embedded PAUSED resume card when controlSta
   assert.match(pausedHtml, /data-needs-you-count="1"/);
   assert.match(pausedHtml, /data-decision-kind="paused"/);
   assert.match(pausedHtml, /data-action="resume-agent"/);
+  assert.doesNotMatch(pausedHtml, /data-decision-kind="blocked-notice"/);
 
   const runningHtml = renderToStaticMarkup(
     React.createElement(SpatialTaskWindowCard, {
@@ -364,38 +372,22 @@ test('SpatialTaskWindowCard surfaces embedded PAUSED resume card when controlSta
   assert.doesNotMatch(runningHtml, /hi0-spatial-task-window__needs-you/);
 });
 
-test('resumeAgentControl handles WS fast path, POST /api/control/resume fallback with store patch, and error rollback', async () => {
+test('resumeAgentControl always invokes POST /api/control/resume with viewer token, patches store, and rolls back on errors', async () => {
   const prev = getHubStatusSnapshot();
   setMcpViewerTokenForTest('viewer-tok-paused-resume');
 
   try {
-    // 1. WS fast path: sends control.resume and avoids redundant HTTP POST
-    setHubControlPatch({ controlState: 'PAUSED', controlLocked: false });
-    const sentCmds: Array<{ type: 'control.resume'; clientId: string }> = [];
-    let fetchCalls = 0;
-    const wsOk = await resumeAgentControl({
-      clientId: 'console-ws-1',
-      sendControl: (cmd) => {
-        sentCmds.push(cmd);
-        return true;
-      },
-      fallbackError: 'Service unavailable',
-      fetchImpl: (async () => {
-        fetchCalls += 1;
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }) as typeof fetch,
+    // 1. Authoritative POST /api/control/resume with viewer token + patches store out of PAUSED and clears stale handoff deadline
+    setHubControlPatch({
+      controlState: 'PAUSED',
+      controlLocked: false,
+      waitingExternalTakeover: true,
+      externalTakeoverDeadlineAt: Date.now() + 60_000,
     });
-    assert.deepEqual(wsOk, { ok: true });
-    assert.deepEqual(sentCmds, [{ type: 'control.resume', clientId: 'console-ws-1' }]);
-    assert.equal(fetchCalls, 0);
-
-    // 2. HTTP fallback success: POST /api/control/resume with viewer token + patches store out of PAUSED
     let capturedUrl = '';
     let capturedMethod = '';
     let capturedToken: string | null = null;
     const httpOk = await resumeAgentControl({
-      clientId: 'console-http-1',
-      sendControl: () => false,
       fallbackError: 'Service unavailable',
       fetchImpl: (async (input, init) => {
         capturedUrl = String(input);
@@ -416,26 +408,34 @@ test('resumeAgentControl handles WS fast path, POST /api/control/resume fallback
     assert.equal(capturedToken, 'viewer-tok-paused-resume');
     assert.equal(getHubStatusSnapshot().controlState, 'HUMAN_TAKEOVER');
     assert.equal(getHubStatusSnapshot().controlLocked, false);
+    assert.equal(getHubStatusSnapshot().waitingExternalTakeover, false);
+    assert.equal(getHubStatusSnapshot().externalTakeoverDeadlineAt, null);
 
-    // 3. HTTP 500 error preserves PAUSED state and surfaces server error message
+    // 2. HTTP 403 (read-only viewer) preserves PAUSED state and surfaces server error message
     setHubControlPatch({ controlState: 'PAUSED', controlLocked: false });
-    const http500 = await resumeAgentControl({
-      clientId: 'console-http-err',
-      sendControl: () => false,
+    const http403 = await resumeAgentControl({
       fallbackError: 'Service unavailable',
       fetchImpl: (async () =>
-        new Response(JSON.stringify({ ok: false, error: 'Read-only viewer forbidden' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        })) as typeof fetch,
+        new Response(
+          JSON.stringify({
+            ok: false,
+            code: 'FORBIDDEN',
+            error: 'Read-only MCP viewer cannot perform mutating operations',
+          }),
+          {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )) as typeof fetch,
     });
-    assert.deepEqual(http500, { ok: false, error: 'Read-only viewer forbidden' });
+    assert.deepEqual(http403, {
+      ok: false,
+      error: 'Read-only MCP viewer cannot perform mutating operations',
+    });
     assert.equal(getHubStatusSnapshot().controlState, 'PAUSED');
 
-    // 4. HTTP 200 { ok: false } preserves PAUSED state
+    // 3. HTTP 200 { ok: false } preserves PAUSED state
     const okFalse = await resumeAgentControl({
-      clientId: 'console-http-okfalse',
-      sendControl: () => false,
       fallbackError: 'Service unavailable',
       fetchImpl: (async () =>
         new Response(JSON.stringify({ ok: false }), {
@@ -446,10 +446,8 @@ test('resumeAgentControl handles WS fast path, POST /api/control/resume fallback
     assert.deepEqual(okFalse, { ok: false, error: 'Service unavailable' });
     assert.equal(getHubStatusSnapshot().controlState, 'PAUSED');
 
-    // 5. Network throw preserves PAUSED state
+    // 4. Network throw preserves PAUSED state
     const netErr = await resumeAgentControl({
-      clientId: 'console-http-throw',
-      sendControl: () => false,
       fallbackError: 'Service unavailable',
       fetchImpl: (async () => {
         throw new Error('Hub disconnected');
@@ -468,7 +466,7 @@ test('resumeAgentControl handles WS fast path, POST /api/control/resume fallback
   }
 });
 
-test('App.tsx and NeedsYouTray.tsx keep PAUSED resume, abyss suppression, floatingNeedsYouVisible, countNeedsYouDecisions, and trusted-click gate consistent', () => {
+test('App.tsx and NeedsYouTray.tsx keep PAUSED resume, abyss suppression, parked-stage floatingNeedsYouVisible, countNeedsYouDecisions, and trusted-click gate consistent', () => {
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   const traySrc = readFileSync(resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'), 'utf8');
 
@@ -483,10 +481,15 @@ test('App.tsx and NeedsYouTray.tsx keep PAUSED resume, abyss suppression, floati
     appSrc,
     /const floatingNeedsYouCount = countNeedsYouDecisions\(\{[\s\S]*?paused:\s*controlState === 'PAUSED'/,
   );
+  // spatialTaskWindowVisible only suppresses floating NeedsYouTray when the spatial stage is actually visible (not parked)
+  assert.match(
+    appSrc,
+    /const spatialTaskWindowVisible = Boolean\(\s*spatialTaskWindowData && browserCanvasSummary\.stageVisible,\s*\);/,
+  );
   // floatingNeedsYouVisible stays suppressed during abyss bootstrap and derives visibility from floatingNeedsYouCount > 0
   assert.match(
     appSrc,
-    /const floatingNeedsYouVisible =\s*voiceBootstrapPhase !== 'abyss' &&\s*!handoffVisible &&\s*!folderApprovalVisible &&\s*!fullscreenWindow &&\s*!setupModalOpen &&\s*!spatialTaskWindowData &&\s*floatingNeedsYouCount > 0;/,
+    /const floatingNeedsYouVisible =\s*voiceBootstrapPhase !== 'abyss' &&\s*!handoffVisible &&\s*!folderApprovalVisible &&\s*!fullscreenWindow &&\s*!setupModalOpen &&\s*!spatialTaskWindowVisible &&\s*floatingNeedsYouCount > 0;/,
   );
   // Floating NeedsYouTray and spatialTaskWindowData both forward PAUSED resume props
   assert.match(appSrc, /<NeedsYouTray[\s\S]*?paused=\{controlState === 'PAUSED'\}[\s\S]*?onResumeAgent=\{handleResumeAgent\}/);
@@ -542,16 +545,14 @@ function PausedHarness() {
   const handleResume = async () => {
     stateLog.resumeAttempts += 1;
     return resumeAgentControl({
-      clientId: 'browser-test-console',
-      sendControl: () => false,
       fallbackError: 'Resume service unavailable',
       fetchImpl: async (input, init) => {
         stateLog.httpRequests.push({ url: String(input), method: init?.method ?? 'GET' });
         if (stateLog.failNext) {
           stateLog.failNext = false;
           return new Response(
-            JSON.stringify({ ok: false, error: 'Hub temporarily busy' }),
-            { status: 503, headers: { 'Content-Type': 'application/json' } },
+            JSON.stringify({ ok: false, error: 'Read-only MCP viewer cannot perform mutating operations' }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
           );
         }
         return new Response(
@@ -730,12 +731,12 @@ createRoot(document.getElementById('root')).render(<PausedHarness />);
     const errVisible = await waitFor(
       () =>
         cdp!.eval<boolean>(
-          `Boolean(document.querySelector('[data-decision-kind="paused"]')?.textContent?.includes('Hub temporarily busy'))`,
+          `Boolean(document.querySelector('[data-decision-kind="paused"] [role="alert"]')?.textContent?.includes('Read-only MCP viewer cannot perform mutating operations'))`,
         ),
       (ok) => ok === true,
       5_000,
     );
-    assert.equal(errVisible, true, 'Failed /api/control/resume must surface inline error in paused card');
+    assert.equal(errVisible, true, 'Failed /api/control/resume (403 read-only) must surface inline alert in paused card');
 
     // 3. Second trusted physical click succeeds, calls POST /api/control/resume, transitions state out of PAUSED, and unmounts card
     const rect2 = await cdp.eval<{ x: number; y: number }>(`

@@ -2048,15 +2048,13 @@ export function App() {
 
   const handleResumeAgent = useCallback(async () => {
     const result = await resumeAgentControl({
-      clientId: consoleClientId,
-      sendControl,
       fallbackError: t('desktop.error.serviceUnavailable'),
     });
     if (!result.ok) {
       notifyWarning(t('feedback.agentControlFailed'), result.error);
     }
     return result;
-  }, [sendControl, consoleClientId, notifyWarning, t]);
+  }, [notifyWarning, t]);
 
   // Mark workspace outputs as seen whenever the user is viewing the Historical Tasks panel
   useEffect(() => {
@@ -3856,13 +3854,16 @@ export function App() {
     blockedEgressDomain: approvalsState.activeBlockedDomain,
     pendingApprovals: approvalsState.pendingApprovals,
   });
+  const spatialTaskWindowVisible = Boolean(
+    spatialTaskWindowData && browserCanvasSummary.stageVisible,
+  );
   const floatingNeedsYouVisible =
     voiceBootstrapPhase !== 'abyss' &&
     !handoffVisible &&
     !folderApprovalVisible &&
     !fullscreenWindow &&
     !setupModalOpen &&
-    !spatialTaskWindowData &&
+    !spatialTaskWindowVisible &&
     floatingNeedsYouCount > 0;
 
   const openTaskDesktops = useMemo(() => {

@@ -463,7 +463,7 @@ export function SpatialTaskWindowCard({
               onHandback={() => task.onHandback?.()}
               paused={task.controlState === 'PAUSED'}
               onResumeAgent={task.onResumeAgent}
-              blockedNotice={task.blockedNotice ?? null}
+              blockedNotice={task.controlState === 'HUMAN_TAKEOVER' ? (task.blockedNotice ?? null) : null}
               controlLocked={Boolean(task.controlLocked)}
               onResolveBlockedNotice={() => {
                 task.onDismissBlocked?.();

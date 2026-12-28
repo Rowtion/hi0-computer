@@ -399,19 +399,9 @@ export function setHubControlPatch(patch: {
 }
 
 export async function resumeAgentControl(options: {
-  clientId: string;
-  sendControl?: (cmd: { type: 'control.resume'; clientId: string }) => boolean;
   fallbackError: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
-  const sent =
-    options.sendControl?.({
-      type: 'control.resume',
-      clientId: options.clientId,
-    }) ?? false;
-  if (sent) {
-    return { ok: true };
-  }
   const result = await hubMutate<{
     ok?: boolean;
     control?: { state?: ControlState; locked?: boolean };
@@ -427,6 +417,9 @@ export async function resumeAgentControl(options: {
     setHubControlPatch({
       controlState: result.data.control.state,
       controlLocked: Boolean(result.data.control.locked),
+      ...(result.data.control.state !== 'AWAITING_HUMAN'
+        ? { waitingExternalTakeover: false, externalTakeoverDeadlineAt: null }
+        : {}),
     });
   }
   return { ok: true };
