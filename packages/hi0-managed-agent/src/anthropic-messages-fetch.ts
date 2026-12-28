@@ -1,7 +1,10 @@
 import type { FxFetch } from 'libfx';
 import {
+  attachStreamIdleTimeoutOverride,
   DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS,
   ensureResilientFetch,
+  getStreamIdleWatchdogTimeoutMs,
+  isResilientFetch,
   readWithIdleTimeout,
   sanitizeUrlForLog,
   type ResilientFetchDiagnosticEvent,
@@ -165,6 +168,235 @@ class ThinkingSignatureCache {
   }
 }
 
+const MAX_IMAGE_CACHE_ENTRIES = 16;
+const MAX_IMAGE_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_TOOL_CACHE_ENTRIES = 16;
+const MAX_TOOL_CACHE_BYTES = 2 * 1024 * 1024;
+const MAX_MESSAGE_CACHE_ENTRIES = 256;
+const MAX_MESSAGE_CACHE_BYTES = 16 * 1024 * 1024;
+
+class ImageBlockCache {
+  private readonly entries = new Map<string, { block: AnthropicImageBlock; bytes: number }>();
+  private totalBytes = 0;
+
+  get(rawUrl: string): AnthropicImageBlock | undefined {
+    const hit = this.entries.get(rawUrl);
+    if (!hit) return undefined;
+    this.entries.delete(rawUrl);
+    this.entries.set(rawUrl, hit);
+    return hit.block;
+  }
+
+  set(rawUrl: string, block: AnthropicImageBlock): void {
+    const bytes = rawUrl.length * 2;
+    if (bytes > MAX_IMAGE_CACHE_BYTES) return;
+    const prev = this.entries.get(rawUrl);
+    if (prev) {
+      this.totalBytes -= prev.bytes;
+      this.entries.delete(rawUrl);
+    }
+    this.entries.set(rawUrl, { block, bytes });
+    this.totalBytes += bytes;
+    while (
+      this.entries.size > MAX_IMAGE_CACHE_ENTRIES ||
+      this.totalBytes > MAX_IMAGE_CACHE_BYTES
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) this.totalBytes -= oldest.bytes;
+    }
+  }
+}
+
+const defaultImageBlockCache = new ImageBlockCache();
+
+class ToolDefinitionCache {
+  private readonly entries = new Map<
+    string,
+    { tools: readonly AnthropicToolDefinition[]; bytes: number }
+  >();
+  private totalBytes = 0;
+
+  get(key: string): readonly AnthropicToolDefinition[] | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit.tools;
+  }
+
+  set(key: string, tools: readonly AnthropicToolDefinition[]): void {
+    const bytes = key.length * 2;
+    if (bytes > MAX_TOOL_CACHE_BYTES) return;
+    const prev = this.entries.get(key);
+    if (prev) {
+      this.totalBytes -= prev.bytes;
+      this.entries.delete(key);
+    }
+    this.entries.set(key, { tools, bytes });
+    this.totalBytes += bytes;
+    while (
+      this.entries.size > MAX_TOOL_CACHE_ENTRIES ||
+      this.totalBytes > MAX_TOOL_CACHE_BYTES
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) this.totalBytes -= oldest.bytes;
+    }
+  }
+}
+
+type CachedMessageEntry =
+  | {
+      kind: 'system';
+      rawMsg: unknown;
+      bytes: number;
+      systemText: string | null;
+    }
+  | {
+      kind: 'user';
+      rawMsg: unknown;
+      bytes: number;
+      blocks: readonly AnthropicUserContentBlock[];
+    }
+  | {
+      kind: 'tool';
+      rawMsg: unknown;
+      bytes: number;
+      imageCount: number;
+      base64Bytes: number;
+      omitImages: boolean;
+      block: AnthropicToolResultBlock;
+    }
+  | {
+      kind: 'assistant';
+      rawMsg: unknown;
+      bytes: number;
+      toolIds: readonly string[];
+      toolUseBlocks: readonly AnthropicToolUseBlock[];
+      textParts: readonly AnthropicTextBlock[];
+      reasoningText: string;
+    }
+  | {
+      kind: 'ignored';
+      rawMsg: unknown;
+      bytes: number;
+    };
+
+function deepEqualRawValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (a === b) return true;
+  if (depth > 32) return false;
+  if (a == null || b == null || typeof a !== typeof b) return false;
+  if (typeof a !== 'object') return false;
+  const aIsArray = Array.isArray(a);
+  const bIsArray = Array.isArray(b);
+  if (aIsArray !== bIsArray) return false;
+  if (aIsArray) {
+    const arrA = a as readonly unknown[];
+    const arrB = b as readonly unknown[];
+    if (arrA.length !== arrB.length) return false;
+    for (let i = 0; i < arrA.length; i += 1) {
+      if (!deepEqualRawValue(arrA[i], arrB[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepEqualRawValue(objA[key], objB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function estimateRawValueBytes(value: unknown, depth = 0): number {
+  if (value == null || depth > 32) return 8;
+  const t = typeof value;
+  if (t === 'string') return (value as string).length * 2;
+  if (t !== 'object') return 8;
+  if (Array.isArray(value)) {
+    let total = 32;
+    for (let i = 0; i < value.length; i += 1) {
+      total += estimateRawValueBytes(value[i], depth + 1);
+    }
+    return total;
+  }
+  let total = 64;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    total += k.length * 2 + estimateRawValueBytes(v, depth + 1);
+  }
+  return total;
+}
+
+class AnthropicTranslationCache {
+  readonly imageCache = new ImageBlockCache();
+  readonly toolCache = new ToolDefinitionCache();
+  private readonly slots: Array<CachedMessageEntry | undefined> = [];
+  private totalMessageBytes = 0;
+  private populatedSlotCount = 0;
+
+  trimSlots(length: number): void {
+    if (this.slots.length <= length) return;
+    for (let i = length; i < this.slots.length; i += 1) {
+      const existing = this.slots[i];
+      if (existing) {
+        this.totalMessageBytes -= existing.bytes;
+        this.populatedSlotCount -= 1;
+      }
+    }
+    this.slots.length = length;
+  }
+
+  getMatchingSlot(idx: number, rawMsg: unknown): CachedMessageEntry | undefined {
+    const entry = this.slots[idx];
+    if (!entry) return undefined;
+    return deepEqualRawValue(entry.rawMsg, rawMsg) ? entry : undefined;
+  }
+
+  setSlot(idx: number, entry: CachedMessageEntry): void {
+    const prev = this.slots[idx];
+    if (prev) {
+      this.totalMessageBytes -= prev.bytes;
+      this.populatedSlotCount -= 1;
+      this.slots[idx] = undefined;
+    }
+    if (idx >= MAX_MESSAGE_CACHE_ENTRIES || entry.bytes > MAX_MESSAGE_CACHE_BYTES) {
+      return;
+    }
+    this.slots[idx] = entry;
+    this.totalMessageBytes += entry.bytes;
+    this.populatedSlotCount += 1;
+
+    if (
+      this.populatedSlotCount > MAX_MESSAGE_CACHE_ENTRIES ||
+      this.totalMessageBytes > MAX_MESSAGE_CACHE_BYTES
+    ) {
+      for (let i = 0; i < this.slots.length; i += 1) {
+        if (i === idx) continue;
+        const candidate = this.slots[i];
+        if (!candidate) continue;
+        this.slots[i] = undefined;
+        this.totalMessageBytes -= candidate.bytes;
+        this.populatedSlotCount -= 1;
+        if (
+          this.populatedSlotCount <= MAX_MESSAGE_CACHE_ENTRIES &&
+          this.totalMessageBytes <= MAX_MESSAGE_CACHE_BYTES
+        ) {
+          break;
+        }
+      }
+    }
+  }
+}
+
 const encoder = new TextEncoder();
 
 function normalizeEndpoint(rawUrl: string): { chatEndpoint: string; messagesUrl: string; isOfficialAnthropic: boolean } {
@@ -224,28 +456,47 @@ function normalizeImageMediaType(
   return 'image/png';
 }
 
-function parseImageUrlToAnthropicBlock(rawUrl: string): AnthropicImageBlock | null {
+function parseImageUrlToAnthropicBlock(
+  rawUrl: string,
+  imageCache: ImageBlockCache = defaultImageBlockCache,
+): AnthropicImageBlock | null {
+  const cached = imageCache.get(rawUrl);
+  if (cached) return cached;
+
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
-  const dataMatch = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(trimmed);
-  if (dataMatch) {
-    return {
-      type: 'image',
-      source: {
-        type: 'base64',
-        media_type: normalizeImageMediaType(dataMatch[1]),
-        data: dataMatch[2].replace(/\s+/g, ''),
-      },
-    };
+
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx > 0) {
+    const header = trimmed.slice(0, commaIdx + 1);
+    const prefixMatch = /^data:([^;,]+);base64,$/i.exec(header);
+    if (prefixMatch) {
+      const rawData = trimmed.slice(commaIdx + 1);
+      if (!rawData) return null;
+      const data = /\s/.test(rawData) ? rawData.replace(/\s+/g, '') : rawData;
+      const block: AnthropicImageBlock = {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: normalizeImageMediaType(prefixMatch[1]),
+          data,
+        },
+      };
+      imageCache.set(rawUrl, block);
+      return block;
+    }
   }
+
   if (/^https?:\/\//i.test(trimmed)) {
-    return {
+    const block: AnthropicImageBlock = {
       type: 'image',
       source: {
         type: 'url',
         url: trimmed,
       },
     };
+    imageCache.set(rawUrl, block);
+    return block;
   }
   return null;
 }
@@ -315,7 +566,10 @@ function parseToolContentPartsOmittingImages(rawContent: readonly unknown[]): An
   return blocks;
 }
 
-function parseContentParts(rawContent: unknown): Array<AnthropicTextBlock | AnthropicImageBlock> {
+function parseContentParts(
+  rawContent: unknown,
+  imageCache: ImageBlockCache = defaultImageBlockCache,
+): Array<AnthropicTextBlock | AnthropicImageBlock> {
   if (typeof rawContent === 'string') {
     return rawContent.length > 0 ? [{ type: 'text', text: rawContent }] : [];
   }
@@ -343,18 +597,19 @@ function parseContentParts(rawContent: unknown): Array<AnthropicTextBlock | Anth
           : imageUrlField && typeof imageUrlField === 'object' && typeof (imageUrlField as Record<string, unknown>).url === 'string'
             ? ((imageUrlField as Record<string, unknown>).url as string)
             : '';
-      const imgBlock = parseImageUrlToAnthropicBlock(url);
+      const imgBlock = parseImageUrlToAnthropicBlock(url, imageCache);
       if (imgBlock) blocks.push(imgBlock);
       continue;
     }
     if (rec.type === 'image' && typeof rec.data === 'string') {
       const mime = typeof rec.mimeType === 'string' ? rec.mimeType : typeof rec.media_type === 'string' ? rec.media_type : 'image/png';
+      const data = /\s/.test(rec.data) ? rec.data.replace(/\s+/g, '') : rec.data;
       blocks.push({
         type: 'image',
         source: {
           type: 'base64',
           media_type: normalizeImageMediaType(mime),
-          data: rec.data.replace(/\s+/g, ''),
+          data,
         },
       });
     }
@@ -406,7 +661,9 @@ function addMessageHistoryCacheBreakpoint(messages: AnthropicMessage[]): void {
         block.type === 'tool_use' ||
         block.type === 'tool_result'
       ) {
-        block.cache_control = { type: 'ephemeral' };
+        const nextBlocks = blocks.slice();
+        nextBlocks[bIdx] = { ...block, cache_control: { type: 'ephemeral' } };
+        messages[mIdx] = { ...msg, content: nextBlocks } as AnthropicMessage;
         return;
       }
     }
@@ -435,15 +692,37 @@ export function translateOpenAIChatToAnthropicMessages(
     signatureCache?: ThinkingSignatureCache;
     isOfficialAnthropic?: boolean;
     screenshotRetention?: ScreenshotRetentionPolicy;
+    translationCache?: AnthropicTranslationCache;
   } = {},
 ): TranslatedAnthropicRequest {
   const model = typeof openAiPayload.model === 'string' ? openAiPayload.model.trim() : '';
   const stream = openAiPayload.stream !== false;
   const rawMessages = Array.isArray(openAiPayload.messages) ? openAiPayload.messages : [];
+  const translationCache = options.translationCache;
+  const imageCache = translationCache?.imageCache ?? defaultImageBlockCache;
+
+  if (translationCache) {
+    translationCache.trimSlots(rawMessages.length);
+  }
+
+  const matchedSlots: Array<CachedMessageEntry | undefined> = translationCache
+    ? new Array(rawMessages.length)
+    : [];
+  const measuredToolImages = new Map<number, { imageCount: number; base64Bytes: number }>();
 
   const toolImageGroups: ToolScreenshotGroup[] = [];
   for (let idx = 0; idx < rawMessages.length; idx += 1) {
     const rawMsg = rawMessages[idx];
+    const matched = translationCache?.getMatchingSlot(idx, rawMsg);
+    if (translationCache) {
+      matchedSlots[idx] = matched;
+    }
+    if (matched) {
+      if (matched.kind === 'tool' && matched.imageCount > 0) {
+        toolImageGroups.push({ id: idx, base64Bytes: matched.base64Bytes });
+      }
+      continue;
+    }
     if (!rawMsg || typeof rawMsg !== 'object') continue;
     const msg = rawMsg as Record<string, unknown>;
     if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -458,6 +737,7 @@ export function translateOpenAIChatToAnthropicMessages(
       }
     }
     if (imageCount > 0) {
+      measuredToolImages.set(idx, { imageCount, base64Bytes });
       toolImageGroups.push({ id: idx, base64Bytes });
     }
   }
@@ -472,7 +752,7 @@ export function translateOpenAIChatToAnthropicMessages(
 
   let missingSignedThinkingOnToolContinuation = false;
 
-  const appendUserBlocks = (newBlocks: AnthropicUserContentBlock[]) => {
+  const appendUserBlocks = (newBlocks: readonly AnthropicUserContentBlock[]) => {
     if (newBlocks.length === 0) return;
     const prev = anthropicMessages[anthropicMessages.length - 1];
     if (prev && prev.role === 'user') {
@@ -509,91 +789,183 @@ export function translateOpenAIChatToAnthropicMessages(
 
   for (let idx = 0; idx < rawMessages.length; idx += 1) {
     const rawMsg = rawMessages[idx];
-    if (!rawMsg || typeof rawMsg !== 'object') continue;
+    const matched = translationCache ? matchedSlots[idx] : undefined;
+
+    if (!rawMsg || typeof rawMsg !== 'object') {
+      if (translationCache && !matched) {
+        translationCache.setSlot(idx, {
+          kind: 'ignored',
+          rawMsg,
+          bytes: 8,
+        });
+      }
+      continue;
+    }
     const msg = rawMsg as Record<string, unknown>;
     const role = typeof msg.role === 'string' ? msg.role : '';
 
     if (role === 'system' || role === 'developer') {
-      const parts = parseContentParts(msg.content);
-      const joined = parts
-        .filter((p): p is AnthropicTextBlock => p.type === 'text')
-        .map((p) => p.text.trim())
-        .filter(Boolean)
-        .join('\n\n');
-      if (joined) systemTexts.push(joined);
+      let systemText: string | null;
+      if (matched?.kind === 'system') {
+        systemText = matched.systemText;
+      } else {
+        const parts = parseContentParts(msg.content, imageCache);
+        const joined = parts
+          .filter((p): p is AnthropicTextBlock => p.type === 'text')
+          .map((p) => p.text.trim())
+          .filter(Boolean)
+          .join('\n\n');
+        systemText = joined || null;
+        if (translationCache) {
+          translationCache.setSlot(idx, {
+            kind: 'system',
+            rawMsg,
+            bytes: estimateRawValueBytes(rawMsg),
+            systemText,
+          });
+        }
+      }
+      if (systemText) systemTexts.push(systemText);
       continue;
     }
 
     if (role === 'user') {
-      const parts = parseContentParts(msg.content);
-      if (parts.length === 0) {
-        appendUserBlocks([{ type: 'text', text: ' ' }]);
+      let userBlocks: readonly AnthropicUserContentBlock[];
+      if (matched?.kind === 'user') {
+        userBlocks = matched.blocks;
       } else {
-        appendUserBlocks(parts);
+        const parts = parseContentParts(msg.content, imageCache);
+        userBlocks = parts.length === 0 ? [{ type: 'text', text: ' ' }] : parts;
+        if (translationCache) {
+          translationCache.setSlot(idx, {
+            kind: 'user',
+            rawMsg,
+            bytes: estimateRawValueBytes(rawMsg),
+            blocks: userBlocks,
+          });
+        }
       }
+      appendUserBlocks(userBlocks);
       continue;
     }
 
     if (role === 'tool') {
-      const toolUseId =
-        typeof msg.tool_call_id === 'string' && msg.tool_call_id.trim()
-          ? msg.tool_call_id.trim()
-          : `toolu_unknown_${idx}`;
-      let toolContent: string | AnthropicToolResultContentPart[];
-      if (typeof msg.content === 'string') {
-        toolContent = msg.content;
-      } else if (Array.isArray(msg.content)) {
-        const parsedParts =
-          toolImageGroupIndices.has(idx) && !retainedToolImageIndices.has(idx)
-            ? parseToolContentPartsOmittingImages(msg.content)
-            : parseContentParts(msg.content);
-        toolContent = parsedParts.length > 0 ? parsedParts : '';
-      } else if (msg.content == null) {
-        toolContent = '';
+      const omitImages =
+        toolImageGroupIndices.has(idx) && !retainedToolImageIndices.has(idx);
+      let toolResultBlock: AnthropicToolResultBlock;
+      if (matched?.kind === 'tool' && matched.omitImages === omitImages) {
+        toolResultBlock = matched.block;
       } else {
-        toolContent = JSON.stringify(msg.content);
+        const toolUseId =
+          typeof msg.tool_call_id === 'string' && msg.tool_call_id.trim()
+            ? msg.tool_call_id.trim()
+            : `toolu_unknown_${idx}`;
+        let toolContent: string | AnthropicToolResultContentPart[];
+        if (typeof msg.content === 'string') {
+          toolContent = msg.content;
+        } else if (Array.isArray(msg.content)) {
+          const parsedParts = omitImages
+            ? parseToolContentPartsOmittingImages(msg.content)
+            : parseContentParts(msg.content, imageCache);
+          toolContent = parsedParts.length > 0 ? parsedParts : '';
+        } else if (msg.content == null) {
+          toolContent = '';
+        } else {
+          toolContent = JSON.stringify(msg.content);
+        }
+        toolResultBlock = {
+          type: 'tool_result',
+          tool_use_id: toolUseId,
+          content: toolContent,
+          ...(msg.is_error === true ? { is_error: true } : {}),
+        };
+        if (translationCache) {
+          const measured =
+            matched?.kind === 'tool'
+              ? { imageCount: matched.imageCount, base64Bytes: matched.base64Bytes }
+              : measuredToolImages.get(idx) ?? { imageCount: 0, base64Bytes: 0 };
+          translationCache.setSlot(idx, {
+            kind: 'tool',
+            rawMsg,
+            bytes: matched ? matched.bytes : estimateRawValueBytes(rawMsg),
+            imageCount: measured.imageCount,
+            base64Bytes: measured.base64Bytes,
+            omitImages,
+            block: toolResultBlock,
+          });
+        }
       }
-      const toolResultBlock: AnthropicToolResultBlock = {
-        type: 'tool_result',
-        tool_use_id: toolUseId,
-        content: toolContent,
-        ...(msg.is_error === true ? { is_error: true } : {}),
-      };
       appendUserBlocks([toolResultBlock]);
       continue;
     }
 
     if (role === 'assistant') {
-      const assistantBlocks: AnthropicAssistantContentBlock[] = [];
-      const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-      const toolIds: string[] = [];
-      const toolUseBlocks: AnthropicToolUseBlock[] = [];
+      let toolIds: readonly string[];
+      let toolUseBlocks: readonly AnthropicToolUseBlock[];
+      let textParts: readonly AnthropicTextBlock[];
+      let reasoningText: string;
 
-      for (let tIdx = 0; tIdx < rawToolCalls.length; tIdx += 1) {
-        const rawTc = rawToolCalls[tIdx];
-        if (!rawTc || typeof rawTc !== 'object') continue;
-        const tc = rawTc as Record<string, unknown>;
-        const fn =
-          tc.function && typeof tc.function === 'object'
-            ? (tc.function as Record<string, unknown>)
-            : {};
-        const name = typeof fn.name === 'string' ? fn.name.trim() : '';
-        if (!name) continue;
-        const id =
-          typeof tc.id === 'string' && tc.id.trim()
-            ? tc.id.trim()
-            : `toolu_${idx}_${tIdx}`;
-        toolIds.push(id);
-        toolUseBlocks.push({
-          type: 'tool_use',
-          id,
-          name,
-          input: parseToolCallInputObject(fn.arguments),
-        });
+      if (matched?.kind === 'assistant') {
+        toolIds = matched.toolIds;
+        toolUseBlocks = matched.toolUseBlocks;
+        textParts = matched.textParts;
+        reasoningText = matched.reasoningText;
+      } else {
+        const rawToolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        const parsedToolIds: string[] = [];
+        const parsedToolUseBlocks: AnthropicToolUseBlock[] = [];
+
+        for (let tIdx = 0; tIdx < rawToolCalls.length; tIdx += 1) {
+          const rawTc = rawToolCalls[tIdx];
+          if (!rawTc || typeof rawTc !== 'object') continue;
+          const tc = rawTc as Record<string, unknown>;
+          const fn =
+            tc.function && typeof tc.function === 'object'
+              ? (tc.function as Record<string, unknown>)
+              : {};
+          const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+          if (!name) continue;
+          const id =
+            typeof tc.id === 'string' && tc.id.trim()
+              ? tc.id.trim()
+              : `toolu_${idx}_${tIdx}`;
+          parsedToolIds.push(id);
+          parsedToolUseBlocks.push({
+            type: 'tool_use',
+            id,
+            name,
+            input: parseToolCallInputObject(fn.arguments),
+          });
+        }
+
+        reasoningText =
+          typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+        const contentParts = parseContentParts(msg.content, imageCache);
+        const parsedTextParts: AnthropicTextBlock[] = [];
+        for (const part of contentParts) {
+          if (part.type === 'text' && part.text.length > 0) {
+            parsedTextParts.push(part);
+          }
+        }
+
+        toolIds = parsedToolIds;
+        toolUseBlocks = parsedToolUseBlocks;
+        textParts = parsedTextParts;
+
+        if (translationCache) {
+          translationCache.setSlot(idx, {
+            kind: 'assistant',
+            rawMsg,
+            bytes: estimateRawValueBytes(rawMsg),
+            toolIds,
+            toolUseBlocks,
+            textParts,
+            reasoningText,
+          });
+        }
       }
 
-      const reasoningText =
-        typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+      const assistantBlocks: AnthropicAssistantContentBlock[] = [];
       const cachedThinking = options.signatureCache?.lookup(toolIds, reasoningText) ?? null;
 
       if (cachedThinking && cachedThinking.length > 0) {
@@ -620,14 +992,13 @@ export function translateOpenAIChatToAnthropicMessages(
         missingSignedThinkingOnToolContinuation = true;
       }
 
-      const contentParts = parseContentParts(msg.content);
-      for (const part of contentParts) {
-        if (part.type === 'text' && part.text.length > 0) {
-          assistantBlocks.push(part);
-        }
+      if (textParts.length > 0) {
+        assistantBlocks.push(...textParts);
       }
 
-      assistantBlocks.push(...toolUseBlocks);
+      if (toolUseBlocks.length > 0) {
+        assistantBlocks.push(...toolUseBlocks);
+      }
 
       if (assistantBlocks.length === 0) {
         assistantBlocks.push({ type: 'text', text: ' ' });
@@ -642,6 +1013,15 @@ export function translateOpenAIChatToAnthropicMessages(
           content: assistantBlocks,
         });
       }
+      continue;
+    }
+
+    if (translationCache && !matched) {
+      translationCache.setSlot(idx, {
+        kind: 'ignored',
+        rawMsg,
+        bytes: estimateRawValueBytes(rawMsg),
+      });
     }
   }
 
@@ -667,32 +1047,52 @@ export function translateOpenAIChatToAnthropicMessages(
     ...(idx === systemTexts.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
   }));
 
-  // Tools translation
+  // Tools translation (cached when tool definitions are unchanged across steps)
   const rawTools = Array.isArray(openAiPayload.tools) ? openAiPayload.tools : [];
-  const anthropicTools: AnthropicToolDefinition[] = [];
-  if (openAiPayload.tool_choice !== 'none') {
-    for (const rawTool of rawTools) {
-      if (!rawTool || typeof rawTool !== 'object') continue;
-      const toolObj = rawTool as Record<string, unknown>;
-      const fn =
-        toolObj.type === 'function' && toolObj.function && typeof toolObj.function === 'object'
-          ? (toolObj.function as Record<string, unknown>)
-          : toolObj;
-      const name = typeof fn.name === 'string' ? fn.name.trim() : '';
-      if (!name) continue;
-      const description =
-        typeof fn.description === 'string' && fn.description.trim()
-          ? fn.description.trim()
-          : undefined;
-      const schemaSource = fn.parameters ?? fn.input_schema;
-      anthropicTools.push({
-        name,
-        ...(description ? { description } : {}),
-        input_schema: normalizeJsonSchema(schemaSource),
-      });
-    }
-    if (anthropicTools.length > 0) {
-      anthropicTools[anthropicTools.length - 1].cache_control = { type: 'ephemeral' };
+  let anthropicTools: AnthropicToolDefinition[] = [];
+  if (openAiPayload.tool_choice !== 'none' && rawTools.length > 0) {
+    const toolsCacheKey = translationCache ? JSON.stringify(rawTools) : null;
+    const cachedTools =
+      translationCache && toolsCacheKey !== null
+        ? translationCache.toolCache.get(toolsCacheKey)
+        : undefined;
+    if (cachedTools) {
+      anthropicTools = [...cachedTools];
+    } else {
+      const normalizedTools: AnthropicToolDefinition[] = [];
+      for (const rawTool of rawTools) {
+        if (!rawTool || typeof rawTool !== 'object') continue;
+        const toolObj = rawTool as Record<string, unknown>;
+        const fn =
+          toolObj.type === 'function' && toolObj.function && typeof toolObj.function === 'object'
+            ? (toolObj.function as Record<string, unknown>)
+            : toolObj;
+        const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+        if (!name) continue;
+        const description =
+          typeof fn.description === 'string' && fn.description.trim()
+            ? fn.description.trim()
+            : undefined;
+        const schemaSource = fn.parameters ?? fn.input_schema;
+        normalizedTools.push({
+          name,
+          ...(description ? { description } : {}),
+          input_schema: normalizeJsonSchema(schemaSource),
+        });
+      }
+      if (normalizedTools.length > 0) {
+        const lastIdx = normalizedTools.length - 1;
+        normalizedTools[lastIdx] = {
+          ...normalizedTools[lastIdx],
+          cache_control: { type: 'ephemeral' },
+        };
+      }
+      if (translationCache && toolsCacheKey !== null) {
+        translationCache.toolCache.set(toolsCacheKey, normalizedTools);
+        anthropicTools = [...normalizedTools];
+      } else {
+        anthropicTools = normalizedTools;
+      }
     }
   }
 
@@ -950,6 +1350,7 @@ type ActiveStreamBlock =
 
 interface TranslateAnthropicSseStreamOptions {
   streamIdleTimeoutMs?: number;
+  explicitStreamIdleTimeoutMs?: number;
   signal?: AbortSignal;
   urlForLog?: string;
   onDiagnostic?: (event: ResilientFetchDiagnosticEvent) => void;
@@ -967,6 +1368,13 @@ function translateAnthropicSseStream(
     streamOptions.streamIdleTimeoutMs !== undefined
       ? Math.max(0, streamOptions.streamIdleTimeoutMs)
       : DEFAULT_LLM_STREAM_IDLE_TIMEOUT_MS;
+  const watchedTimeoutMs = getStreamIdleWatchdogTimeoutMs(upstreamBody);
+  const useInnerWatchdog =
+    idleTimeoutMs > 0 &&
+    Number.isFinite(idleTimeoutMs) &&
+    (watchedTimeoutMs === null ||
+      (streamOptions.explicitStreamIdleTimeoutMs !== undefined &&
+        watchedTimeoutMs !== idleTimeoutMs));
   const safeUrl = streamOptions.urlForLog
     ? sanitizeUrlForLog(streamOptions.urlForLog)
     : 'anthropic:/v1/messages';
@@ -1368,17 +1776,19 @@ function translateAnthropicSseStream(
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = await readWithIdleTimeout(reader, idleTimeoutMs, {
-          signal: streamOptions.signal,
-          label: safeUrl,
-          onTimeout: () => {
-            emitStreamDiagnostic({
-              type: 'stream_idle_timeout',
-              url: safeUrl,
-              timeoutMs: idleTimeoutMs,
-            });
-          },
-        });
+        const { done, value } = useInnerWatchdog
+          ? await readWithIdleTimeout(reader, idleTimeoutMs, {
+              signal: streamOptions.signal,
+              label: safeUrl,
+              onTimeout: () => {
+                emitStreamDiagnostic({
+                  type: 'stream_idle_timeout',
+                  url: safeUrl,
+                  timeoutMs: idleTimeoutMs,
+                });
+              },
+            })
+          : await reader.read();
         if (done) {
           buffer += decoder.decode();
           drainLines(true, controller);
@@ -1427,9 +1837,20 @@ function translateAnthropicSseStream(
 export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOptions): FxFetch {
   const { chatEndpoint, messagesUrl, isOfficialAnthropic } = normalizeEndpoint(options.baseUrl);
   const anthropicVersion = options.anthropicVersion ?? ANTHROPIC_API_VERSION;
+  const upstreamIsAlreadyResilient = Boolean(
+    options.upstreamFetch && isResilientFetch(options.upstreamFetch),
+  );
+  const resilientOptionsForUpstream: ResilientFetchOptions | undefined =
+    options.streamIdleTimeoutMs !== undefined &&
+    options.resilientFetch?.streamIdleTimeoutMs !== 0
+      ? {
+          ...options.resilientFetch,
+          streamIdleTimeoutMs: options.streamIdleTimeoutMs,
+        }
+      : options.resilientFetch;
   const upstream: FxFetch = ensureResilientFetch(
     options.upstreamFetch,
-    options.resilientFetch,
+    resilientOptionsForUpstream,
   );
   const streamIdleTimeoutMs =
     options.streamIdleTimeoutMs !== undefined
@@ -1444,6 +1865,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
     }
   };
   const signatureCache = new ThinkingSignatureCache();
+  const translationCache = new AnthropicTranslationCache();
 
   return async (input: string, init: RequestInit = {}): Promise<Response> => {
     const method = (init.method ?? 'GET').toUpperCase();
@@ -1470,6 +1892,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       signatureCache,
       isOfficialAnthropic,
       screenshotRetention: options.screenshotRetention,
+      translationCache,
     });
 
     const outHeaders = new Headers();
@@ -1492,13 +1915,18 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       }
     }
 
-    const anthropicRes = await upstream(messagesUrl, {
+    const baseUpstreamInit: RequestInit = {
       ...init,
       method: 'POST',
       headers: outHeaders,
       body: JSON.stringify(translated.body),
       redirect: 'manual',
-    });
+    };
+    const upstreamInit =
+      upstreamIsAlreadyResilient && options.streamIdleTimeoutMs !== undefined
+        ? attachStreamIdleTimeoutOverride(baseUpstreamInit, options.streamIdleTimeoutMs)
+        : baseUpstreamInit;
+    const anthropicRes = await upstream(messagesUrl, upstreamInit);
 
     if (anthropicRes.status !== 200 || !anthropicRes.body) {
       return anthropicRes;
@@ -1577,6 +2005,7 @@ export function createAnthropicMessagesFetch(options: AnthropicMessagesFetchOpti
       signatureCache,
       {
         streamIdleTimeoutMs,
+        explicitStreamIdleTimeoutMs: options.streamIdleTimeoutMs,
         signal: init.signal ?? undefined,
         urlForLog: safeMessagesUrl,
         onDiagnostic: options.resilientFetch?.onDiagnostic,

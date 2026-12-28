@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  attachStreamIdleTimeoutOverride,
   createResilientFetch,
   ensureResilientFetch,
+  getStreamIdleWatchdogTimeoutMs,
   isResilientFetch,
+  isStreamWatchedWithIdleWatchdog,
   LlmFetchTimeoutError,
   parseRetryAfterMs,
   sanitizeUrlForLog,
+  wrapStreamWithIdleWatchdog,
   type ResilientFetchDiagnosticEvent,
 } from '../src/resilient-fetch.js';
 
@@ -519,5 +523,66 @@ describe('resilient-fetch wrapper + stream idle watchdog', () => {
     await assert.rejects(() => res.text(), /caller_cancelled_error_body/);
     assert.equal(upstreamCancelled, true);
     assert.equal(upstreamAborted, true);
+  });
+
+  it('brands streams returned by wrapStreamWithIdleWatchdog and supports per-request timeout overrides', async () => {
+    const rawStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('hello'));
+        controller.close();
+      },
+    });
+    assert.equal(isStreamWatchedWithIdleWatchdog(rawStream), false);
+    assert.equal(getStreamIdleWatchdogTimeoutMs(rawStream), null);
+
+    const watched = wrapStreamWithIdleWatchdog(rawStream, { idleTimeoutMs: 12_345 });
+    assert.equal(isStreamWatchedWithIdleWatchdog(watched), true);
+    assert.equal(getStreamIdleWatchdogTimeoutMs(watched), 12_345);
+    assert.equal(await new Response(watched).text(), 'hello');
+
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    const resilient = createResilientFetch(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('first'));
+              // Stall indefinitely after first chunk.
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        ),
+      {
+        streamIdleTimeoutMs: 30_000,
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+    );
+
+    const overriddenRes = await resilient(
+      'https://api.example.com/v1/messages',
+      attachStreamIdleTimeoutOverride({ method: 'POST', body: '{}' }, 35),
+    );
+    assert.ok(overriddenRes.body);
+    assert.equal(isStreamWatchedWithIdleWatchdog(overriddenRes.body), true);
+    assert.equal(getStreamIdleWatchdogTimeoutMs(overriddenRes.body), 35);
+
+    const reader = overriddenRes.body.getReader();
+    assert.equal((await reader.read()).done, false);
+
+    await withKeepAlive(() =>
+      assert.rejects(
+        () => reader.read(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.timeoutMs, 35);
+          return true;
+        },
+      ),
+    );
+    assert.equal(
+      diagnostics.filter((d) => d.type === 'stream_idle_timeout').length,
+      1,
+    );
   });
 });
