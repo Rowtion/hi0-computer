@@ -95,7 +95,7 @@ function renderThemeVars(t, mode) {
     `  --hi0-shadow-float: ${t.shadow.float};`,
     ...(t.os
       ? [
-          `  /* Unified Translucent Frosted OS Shell Surface Tokens (${mode}) */`,
+          `  /* Unified Matte Tonal OS Shell Surface Tokens (${mode}) */`,
           `  --hi0-os-surface-bg: ${t.os.surfaceBg};`,
           `  --hi0-os-surface-bg-strong: ${t.os.surfaceBgStrong};`,
           `  --hi0-os-surface-inner: ${t.os.surfaceInner};`,
@@ -337,7 +337,7 @@ function buildConsoleTokensCss() {
 
   --hi0-iridescent: ${signature.iridescentGradient};
   --hi0-glass-blur: ${signature.glassBlur};
-  --hi0-os-surface-blur: ${signature.osSurfaceBlur ?? 'blur(24px) saturate(155%)'};
+  --hi0-os-surface-blur: ${signature.osSurfaceBlur ?? 'none'};
 
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};

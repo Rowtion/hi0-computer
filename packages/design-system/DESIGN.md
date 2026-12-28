@@ -327,8 +327,8 @@ Typography follows the 15-level Material Design 3 typescale paired with CJK-harm
 
 ## Elevation & Depth
 
-- **Tonal Elevation First**: Depth is communicated primarily by stepping up M3 surface container lightness in Dark mode (`#131314` → `#1E1F20` → `#282A2C` → `#333537`) and stepping down subtle cool tint in Light mode (`#FFFFFF` / `#F8FAFD` → `#EAEFF7` → `#E3E9F2`).
-- **Unified Frosted OS Surface Layer (`--hi0-os-surface-blur`) vs. Live Video (`glassBlur: 0px`)**: Static OS shell overlays (Left Rail, Top Agent-Spaces Bar & Execution Popover, Right IM Drawer, Artifacts Library, Apps Launchpad) share one unified translucent frosted OS material via canonical `--hi0-os-*` tokens (`backdrop-filter: var(--hi0-os-surface-blur)`), while raw `backdrop-filter: blur(...)` remains strictly prohibited across feature CSS and live 60–120 FPS Wayland video streams.
+- **Tonal Elevation First (`Cloud × Abyss` + `M3 Gemini`)**: Depth is communicated primarily by stepping up M3 surface container lightness in Dark mode (`#131314` → `#1E1F20` → `#282A2C` → `#333537`) and stepping down subtle cool tint in Light mode (`#FFFFFF` / `#F8FAFD` → `#EAEFF7` → `#E3E9F2`), accented with a calibrated `0.5px` top rim light on floating OS shell surfaces.
+- **Zero Backdrop Blur (`glassBlur: 0px`, `osSurfaceBlur: none`)**: All static OS shell overlays (Left Rail, Top Agent-Spaces Bar & Execution Popover, Right IM Drawer, Artifacts Library, Apps Launchpad) and live 60–120 FPS Wayland/browser surfaces use crisp matte tonal surfaces (`--hi0-os-surface-bg`, `--hi0-os-pill-bg`) with **zero `backdrop-filter: blur(...)`** and zero nested `:is(:has()):has()` selectors (enforced in `pnpm design:check`).
 - **Ambient Shadow Levels**:
   - Level 0 (Task cards, tonal inputs): `none` (pure tonal fill).
   - Level 2 (Activity trigger pill, menus): soft ambient drop shadow without `inset 0 1px 0` glossy specular rims.

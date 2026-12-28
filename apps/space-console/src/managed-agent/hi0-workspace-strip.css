@@ -3,7 +3,7 @@
  *
  * Invariants:
  * - Strictly centered (`left: 50%`); NEVER shifts left when Right IM Drawer opens.
- * - Unified translucent frosted OS surface (`--hi0-os-pill-bg` + `--hi0-os-surface-blur`).
+ * - Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-pill-bg`, 0px backdrop blur).
  * - ZERO rainbow/pink-purple glowing borders, ZERO raw color literals, ZERO px border-radius.
  */
 
@@ -38,8 +38,6 @@
   box-sizing: border-box;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-os-pill-bg);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-pill-shadow);
   overflow-x: auto;
@@ -305,8 +303,6 @@
   box-sizing: border-box;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--hi0-os-surface-bg-strong);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   color: var(--md-sys-color-on-surface);
@@ -520,8 +516,6 @@
   padding: 12px 14px;
   border-radius: var(--md-sys-shape-corner-lg);
   background: var(--hi0-os-surface-bg-strong);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   display: flex;
@@ -548,8 +542,6 @@
   inset: 0;
   z-index: 4575;
   background: var(--hi0-os-scrim);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   display: flex;
   flex-direction: column;
   align-items: stretch;

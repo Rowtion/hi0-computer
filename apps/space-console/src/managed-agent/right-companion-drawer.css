@@ -1,5 +1,5 @@
 /* Hi0 Material Design 3 Borderless Floating Right IM Sheet
- * Unified frosted OS surface (`--hi0-os-surface-bg` + `--hi0-os-surface-blur`).
+ * Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-surface-bg`, 0px backdrop blur).
  * Zero top title, zero top divider line — only a quiet floating close button.
  */
 
@@ -14,8 +14,6 @@
   flex-direction: column;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--hi0-os-surface-bg);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   color: var(--md-sys-color-on-surface);

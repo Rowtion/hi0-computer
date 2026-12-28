@@ -125,6 +125,11 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     );
     writeFileSync(join(cssDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
     writeFileSync(join(cssDir, 'bad.css'), '.glass { backdrop-filter: blur(10px); }', 'utf8');
+    writeFileSync(
+      join(cssDir, 'bad-var-blur.css'),
+      '.shell { backdrop-filter: var(--hi0-os-surface-blur); }\n.slow:is(:has(.a)):has(.b) { color: red; }',
+      'utf8',
+    );
     writeFileSync(join(cssDir, 'slop.tsx'), 'export const x = "\u2728";', 'utf8');
 
     for (const ns of ['core', 'desktop', 'settings', 'apps']) {
@@ -141,6 +146,8 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     const { failures } = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });
     assert.ok(failures.some((f) => f.includes('[BYTE DRIFT]') && f.includes('foot-dark.ini')));
     assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad.css')));
+    assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad-var-blur.css')));
+    assert.ok(failures.some((f) => f.includes('[CSS PERF]') && f.includes('bad-var-blur.css')));
     assert.ok(failures.some((f) => f.includes('[ANTI-SLOP]') && f.includes('slop.tsx')));
     assert.ok(failures.some((f) => f.includes('[I18N PARITY]') && f.includes('onlyZh')));
   } finally {

@@ -1,5 +1,5 @@
 /* Hi0 Frameless Artifacts Library Window
- * - Unified translucent frosted OS surface (`--hi0-os-surface-bg` + `--hi0-os-surface-blur`).
+ * - Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-surface-bg`, 0px backdrop blur).
  * - Cool slate frosted tint in Light mode so white thumbnails never melt; obsidian frosted tint
  *   with subtle thumbnail brightness moderation & vignette in Dark mode (`防创可贴`).
  * - Generous bottom padding (`56px`) + bottom scroll fade so row 2 never clips against the bottom.
@@ -25,8 +25,6 @@
   flex-direction: column;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--hi0-os-surface-bg);
-  backdrop-filter: var(--hi0-os-surface-blur);
-  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   color: var(--md-sys-color-on-surface);

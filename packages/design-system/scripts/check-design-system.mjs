@@ -671,6 +671,18 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
+  // 1b. Enforce zero blur in tokens.json signature (Cloud × Abyss + M3 Gemini matte surface gate)
+  if (typeof tokens.signature?.osSurfaceBlur === 'string' && /blur\s*\(/i.test(tokens.signature.osSurfaceBlur)) {
+    failures.push(
+      `[MATTE SURFACE] tokens.json signature.osSurfaceBlur="${tokens.signature.osSurfaceBlur}" must not use blur(...)`,
+    );
+  }
+  if (typeof tokens.signature?.glassBlur === 'string' && tokens.signature.glassBlur !== '0px' && tokens.signature.glassBlur !== 'none') {
+    failures.push(
+      `[MATTE SURFACE] tokens.json signature.glassBlur="${tokens.signature.glassBlur}" must be "0px" or "none"`,
+    );
+  }
+
   // 2. Verify canonical DESIGN.md & generated artifacts exist and match build-tokens.mjs byte-for-byte
   if (repoRoot === defaultRepoRoot) {
     const pkgDesignMdPath = resolve(pkgRoot, 'DESIGN.md');
@@ -853,7 +865,8 @@ export function runDesignSystemChecks(opts = {}) {
     if (existsSync(extraFull)) matteCheckFiles.push(extraFull);
   }
 
-  const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i;
+  const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*(?:blur\s*\(|var\(\s*--hi0-os-surface-blur\s*\))/i;
+  const nestedHasPerfRe = /:is\([^)]*:has\([^)]*\)\s*\)[^;{]*:has\(|:has\([^)]*:has\(/i;
   for (const full of matteCheckFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
     if (relPath.startsWith('apps/space-console/src/components/liquid-glass/')) {
@@ -861,7 +874,10 @@ export function runDesignSystemChecks(opts = {}) {
     }
     const src = readFileSync(full, 'utf8');
     if (backdropBlurRe.test(src)) {
-      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter: blur(...) (glassBlur: 0px)`);
+      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter blur / --hi0-os-surface-blur (glassBlur: 0px)`);
+    }
+    if (relPath.endsWith('.css') && nestedHasPerfRe.test(src)) {
+      failures.push(`[CSS PERF] ${relPath} uses forbidden nested :is(:has()):has() / :has(:has()) selector`);
     }
     if (src.includes('\u2728')) {
       failures.push(`[ANTI-SLOP] ${relPath} contains forbidden AI sparkle character (✨)`);
