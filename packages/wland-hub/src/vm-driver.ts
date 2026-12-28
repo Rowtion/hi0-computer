@@ -975,6 +975,14 @@ export abstract class BaseHttpGuestVmDriver {
   private pendingStatus: Promise<VmStatus> | null = null;
   private cachedStatus: VmStatus | null = null;
   private cachedStatusAt = 0;
+  private static readonly VERIFIED_EGRESS_REUSE_TTL_MS = 30_000;
+  private egressVerificationEpoch = 0;
+  private lastVerifiedEgressState: {
+    fingerprint: string;
+    firewallActive: boolean;
+    blockedCidrs?: string[];
+    verifiedAt: number;
+  } | null = null;
   private readonly statusListeners = new Set<(status: VmStatus) => void>();
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
@@ -1314,7 +1322,69 @@ export abstract class BaseHttpGuestVmDriver {
     options?: GuestRootSpawnOptions,
   ): GuestExecSpec;
 
+  private static sameEgressProxyEndpoint(
+    a: ContainerEgressProxyEndpoint | null,
+    b: ContainerEgressProxyEndpoint | null,
+  ): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.url === b.url && a.hostGatewayIp === b.hostGatewayIp && a.port === b.port;
+  }
+
+  protected computeEgressPolicyFingerprint(
+    policy: NetworkEgressPolicy | null = this.egressPolicy,
+    endpoint: ContainerEgressProxyEndpoint | null = this.egressProxyEndpoint,
+  ): string {
+    const normalized = normalizeNetworkEgressPolicy(policy ?? DEFAULT_NETWORK_EGRESS_POLICY);
+    return JSON.stringify({
+      runtime: this.runtime,
+      mode: normalized.mode,
+      allowedDomains: normalized.allowedDomains,
+      egressProxyUrl: endpoint?.url ?? '',
+      hostGatewayIp: endpoint?.hostGatewayIp ?? '',
+      egressProxyPort: endpoint?.port ?? 0,
+      ...(this.runtime === 'wsl2'
+        ? {
+            displayPort: this.displayPort,
+            launcherPort: this.launcherPort,
+          }
+        : {}),
+    });
+  }
+
+  protected invalidateVerifiedEgressPolicy(): void {
+    this.lastVerifiedEgressState = null;
+    this.egressVerificationEpoch += 1;
+  }
+
+  protected getReusableVerifiedEgressStatus(): {
+    firewallActive: boolean;
+    blockedCidrs?: string[];
+  } | null {
+    if (this.localMode || !this.lastVerifiedEgressState) {
+      return null;
+    }
+    const { fingerprint, firewallActive, blockedCidrs, verifiedAt } = this.lastVerifiedEgressState;
+    if (!firewallActive) {
+      return null;
+    }
+    if (Date.now() - verifiedAt > BaseHttpGuestVmDriver.VERIFIED_EGRESS_REUSE_TTL_MS) {
+      this.lastVerifiedEgressState = null;
+      return null;
+    }
+    if (fingerprint !== this.computeEgressPolicyFingerprint()) {
+      return null;
+    }
+    return {
+      firewallActive,
+      ...(blockedCidrs && blockedCidrs.length > 0 ? { blockedCidrs: [...blockedCidrs] } : {}),
+    };
+  }
+
   setEgressProxyEndpoint(endpoint: ContainerEgressProxyEndpoint | null): void {
+    if (!BaseHttpGuestVmDriver.sameEgressProxyEndpoint(this.egressProxyEndpoint, endpoint)) {
+      this.invalidateVerifiedEgressPolicy();
+    }
     this.egressProxyEndpoint = endpoint;
   }
 
@@ -1329,6 +1399,9 @@ export abstract class BaseHttpGuestVmDriver {
       try {
         const resolved = await this.resolveEgressProxyEndpointFn();
         if (resolved) {
+          if (!BaseHttpGuestVmDriver.sameEgressProxyEndpoint(this.egressProxyEndpoint, resolved)) {
+            this.invalidateVerifiedEgressPolicy();
+          }
           this.egressProxyEndpoint = resolved;
         }
       } catch {
@@ -1755,6 +1828,7 @@ export abstract class BaseHttpGuestVmDriver {
         await this.ensureSystemStarted();
         const startRes = await this.ensureGuestStartedUnlocked();
         if (startRes?.recreated) {
+          this.invalidateVerifiedEgressPolicy();
           this.appliedCpus = this.cpus;
           this.appliedMemory = this.memory;
         }
@@ -1771,8 +1845,124 @@ export abstract class BaseHttpGuestVmDriver {
     return new Promise((r) => setTimeout(r, ms));
   }
 
+  protected sleepFirewallRetry(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal?.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   protected async upgradeAndRestartLegacyGuestRuntime(): Promise<boolean> {
     return false;
+  }
+
+  private startOverlappedFirewallPush(deadline: number): {
+    promise: Promise<NetworkEgressApplyStatus>;
+    markWaylandReady: () => void;
+    cancel: () => void;
+  } {
+    let cancelled = false;
+    let waylandReadyObserved = false;
+    let sleepAbortController: AbortController | null = null;
+
+    const wakeSleep = () => {
+      if (sleepAbortController) {
+        sleepAbortController.abort();
+        sleepAbortController = null;
+      }
+    };
+
+    const run = async (): Promise<NetworkEgressApplyStatus> => {
+      let attemptDelayMs = 100;
+      let finalAttemptAfterWaylandReady = false;
+      let lastResult: NetworkEgressApplyStatus = {
+        ok: false,
+        firewallActive: false,
+        mode: (this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY).mode,
+        allowedDomains: [...(this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY).allowedDomains],
+        error: 'Firewall push cancelled',
+        appliedAt: Date.now(),
+      };
+
+      while (!cancelled) {
+        const startedAfterWaylandReady = waylandReadyObserved;
+        const policy = this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY;
+        let result: NetworkEgressApplyStatus;
+        try {
+          result = await this.applyNetworkEgressPolicy(policy, {
+            refreshIfChanged: true,
+            skipRunningCheck: true,
+          });
+        } catch (err) {
+          result = {
+            ok: false,
+            firewallActive: false,
+            mode: policy.mode,
+            allowedDomains: [...policy.allowedDomains],
+            error: err instanceof Error ? err.message : String(err),
+            appliedAt: Date.now(),
+          };
+        }
+        lastResult = result;
+        if (cancelled || result.ok) {
+          return result;
+        }
+        if (startedAfterWaylandReady || finalAttemptAfterWaylandReady) {
+          return result;
+        }
+        if (waylandReadyObserved) {
+          // Wayland became ready while an early-boot exec attempt was in flight;
+          // run one final host-authoritative push against the ready guest.
+          finalAttemptAfterWaylandReady = true;
+          continue;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return result;
+        }
+        const controller = new AbortController();
+        sleepAbortController = controller;
+        await this.sleepFirewallRetry(Math.min(attemptDelayMs, remaining), controller.signal);
+        if (sleepAbortController === controller) {
+          sleepAbortController = null;
+        }
+        attemptDelayMs = Math.min(500, attemptDelayMs * 2);
+        if (cancelled) {
+          return result;
+        }
+        if (waylandReadyObserved) {
+          finalAttemptAfterWaylandReady = true;
+        }
+      }
+
+      return lastResult;
+    };
+
+    const promise = run();
+    // Prevent unhandled rejection warnings if this push is cancelled or superseded.
+    void promise.catch(() => undefined);
+
+    return {
+      promise,
+      markWaylandReady: () => {
+        waylandReadyObserved = true;
+        wakeSleep();
+      },
+      cancel: () => {
+        cancelled = true;
+        wakeSleep();
+      },
+    };
   }
 
   protected async waitForGuestReadyUnlocked(): Promise<VmStatus> {
@@ -1780,6 +1970,16 @@ export abstract class BaseHttpGuestVmDriver {
     let pollDelayMs = 50;
     let attemptedLegacyUpgrade = false;
     this.legacyLauncherTokenMissing = false;
+
+    let reusableVerifiedEgress = !this.localMode ? this.getReusableVerifiedEgressStatus() : null;
+    if (reusableVerifiedEgress) {
+      this.lastVerifiedEgressState = null;
+    }
+    let activeFirewallPush =
+      !this.localMode && !reusableVerifiedEgress
+        ? this.startOverlappedFirewallPush(deadline)
+        : null;
+
     try {
       while (Date.now() < deadline) {
         const health = await this.fetchGuestHealth();
@@ -1793,6 +1993,10 @@ export abstract class BaseHttpGuestVmDriver {
           this.legacyLauncherTokenMissing = false;
           const upgraded = await this.upgradeAndRestartLegacyGuestRuntime().catch(() => false);
           if (upgraded) {
+            this.invalidateVerifiedEgressPolicy();
+            reusableVerifiedEgress = null;
+            activeFirewallPush?.cancel();
+            activeFirewallPush = this.startOverlappedFirewallPush(deadline);
             pollDelayMs = 100;
             continue;
           }
@@ -1804,21 +2008,33 @@ export abstract class BaseHttpGuestVmDriver {
           let firewallActive = health.firewallActive;
           let blockedCidrs = health.blockedCidrs;
           if (!this.localMode) {
-            // Host-authoritative firewall push: always stream Hub's trusted firewall.sh
-            // via root stdin on boot/reconnect instead of relying solely on container-disk firewall.sh.
-            const fwStatus = await this.applyNetworkEgressPolicy(
-              this.egressPolicy ?? DEFAULT_NETWORK_EGRESS_POLICY,
-              { refreshIfChanged: true, skipRunningCheck: true },
-            );
-            if (fwStatus.ok) {
-              firewallActive = fwStatus.firewallActive;
-              if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
-                blockedCidrs = fwStatus.blockedCidrs;
+            if (reusableVerifiedEgress && !activeFirewallPush) {
+              firewallActive = reusableVerifiedEgress.firewallActive;
+              if (
+                reusableVerifiedEgress.blockedCidrs &&
+                reusableVerifiedEgress.blockedCidrs.length > 0
+              ) {
+                blockedCidrs = reusableVerifiedEgress.blockedCidrs;
               }
             } else {
-              firewallActive = false;
-              if (fwStatus.error) {
-                console.warn(`[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error}`);
+              // Host-authoritative firewall push was started concurrently with health polling;
+              // await its completion before reporting ready (fail-closed if verification fails).
+              if (!activeFirewallPush) {
+                activeFirewallPush = this.startOverlappedFirewallPush(deadline);
+              }
+              activeFirewallPush.markWaylandReady();
+              const fwStatus = await activeFirewallPush.promise;
+              this.lastVerifiedEgressState = null;
+              if (fwStatus.ok) {
+                firewallActive = fwStatus.firewallActive;
+                if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+                  blockedCidrs = fwStatus.blockedCidrs;
+                }
+              } else {
+                firewallActive = false;
+                console.warn(
+                  `[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error || 'unknown error'}`,
+                );
               }
             }
           }
@@ -1847,6 +2063,7 @@ export abstract class BaseHttpGuestVmDriver {
         pollDelayMs = Math.min(250, pollDelayMs * 2);
       }
     } finally {
+      activeFirewallPush?.cancel();
       if (!this.localMode) {
         this.cleanupLauncherSecretFile();
       }
@@ -1863,6 +2080,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache();
@@ -2668,7 +2886,17 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   setEgressPolicy(policy: NetworkEgressPolicy): void {
-    this.egressPolicy = normalizeNetworkEgressPolicy(policy);
+    const normalized = normalizeNetworkEgressPolicy(policy);
+    const prev = this.egressPolicy;
+    const changed =
+      prev !== null &&
+      (prev.mode !== normalized.mode ||
+        prev.allowedDomains.length !== normalized.allowedDomains.length ||
+        prev.allowedDomains.some((d, i) => d !== normalized.allowedDomains[i]));
+    this.egressPolicy = normalized;
+    if (changed) {
+      this.invalidateVerifiedEgressPolicy();
+    }
   }
 
   async applyNetworkEgressPolicy(
@@ -2676,7 +2904,7 @@ export abstract class BaseHttpGuestVmDriver {
     applyOptions?: NetworkEgressApplyOptions,
   ): Promise<NetworkEgressApplyStatus> {
     const normalized = normalizeNetworkEgressPolicy(policy);
-    this.egressPolicy = normalized;
+    this.setEgressPolicy(normalized);
     if (this.localMode) {
       return {
         ok: true,
@@ -2689,6 +2917,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (!applyOptions?.skipRunningCheck) {
       const running = await this.isVmRunning().catch(() => false);
       if (!running) {
+        this.invalidateVerifiedEgressPolicy();
         return {
           ok: true,
           firewallActive: false,
@@ -2700,6 +2929,8 @@ export abstract class BaseHttpGuestVmDriver {
     }
     try {
       await this.refreshEgressProxyEndpoint();
+      const verificationEpoch = this.egressVerificationEpoch;
+      const fingerprint = this.computeEgressPolicyFingerprint(normalized, this.egressProxyEndpoint);
       const payloadObj: Record<string, unknown> = {
         mode: normalized.mode,
         allowedDomains: normalized.allowedDomains,
@@ -2733,6 +2964,7 @@ export abstract class BaseHttpGuestVmDriver {
         maxBufferBytes: 1024 * 1024,
       });
       if (!execResult.ok) {
+        this.invalidateVerifiedEgressPolicy();
         return {
           ok: false,
           firewallActive: false,
@@ -2753,7 +2985,10 @@ export abstract class BaseHttpGuestVmDriver {
         parsed.applyMethod === 'restore' || parsed.applyMethod === 'staging' || parsed.applyMethod === 'unchanged'
           ? parsed.applyMethod
           : undefined;
-      return {
+      const blockedCidrs = Array.isArray(parsed.blockedCidrs)
+        ? parsed.blockedCidrs.filter((c): c is string => typeof c === 'string')
+        : undefined;
+      const resultStatus: NetworkEgressApplyStatus = {
         ok: Boolean(parsed.ok ?? parsed.firewallActive),
         firewallActive: Boolean(parsed.firewallActive),
         mode: normalized.mode,
@@ -2766,9 +3001,7 @@ export abstract class BaseHttpGuestVmDriver {
           : {}),
         ...(typeof parsed.ipv6Active === 'boolean' ? { ipv6Active: parsed.ipv6Active } : {}),
         ...(typeof parsed.ipv6Error === 'string' && parsed.ipv6Error ? { ipv6Error: parsed.ipv6Error } : {}),
-        ...(Array.isArray(parsed.blockedCidrs)
-          ? { blockedCidrs: parsed.blockedCidrs.filter((c): c is string => typeof c === 'string') }
-          : {}),
+        ...(blockedCidrs ? { blockedCidrs } : {}),
         ...(applyMethod ? { applyMethod } : {}),
         ...(typeof parsed.unchanged === 'boolean' ? { unchanged: parsed.unchanged } : {}),
         ...(typeof parsed.wslConfinement === 'string' && parsed.wslConfinement
@@ -2781,7 +3014,21 @@ export abstract class BaseHttpGuestVmDriver {
         ...(typeof parsed.error === 'string' && parsed.error ? { error: parsed.error } : {}),
         appliedAt: Date.now(),
       };
+      if (resultStatus.ok && resultStatus.firewallActive) {
+        if (this.egressVerificationEpoch === verificationEpoch) {
+          this.lastVerifiedEgressState = {
+            fingerprint,
+            firewallActive: true,
+            ...(blockedCidrs && blockedCidrs.length > 0 ? { blockedCidrs: [...blockedCidrs] } : {}),
+            verifiedAt: Date.now(),
+          };
+        }
+      } else {
+        this.invalidateVerifiedEgressPolicy();
+      }
+      return resultStatus;
     } catch (err) {
+      this.invalidateVerifiedEgressPolicy();
       return {
         ok: false,
         firewallActive: false,
@@ -2841,6 +3088,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container restart is disabled in cloud local mode');
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache();
@@ -2869,6 +3117,7 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache();
@@ -2984,6 +3233,7 @@ export abstract class BaseHttpGuestVmDriver {
         400,
       );
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
@@ -3027,6 +3277,7 @@ export abstract class BaseHttpGuestVmDriver {
         400,
       );
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
@@ -3238,6 +3489,7 @@ export abstract class BaseHttpGuestVmDriver {
       );
     }
 
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
@@ -3757,6 +4009,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       this.invalidateContainerStateCache();
     }
     if (!already) {
+      this.invalidateVerifiedEgressPolicy();
       await this.refreshEgressProxyEndpoint();
       const currentFingerprint = this.computeContainerConfigFingerprint();
       const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
@@ -3854,6 +4107,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     if (!epRes.ok) return false;
 
     // Restart in-place (preserving the patched rootfs overlay) with fresh secret file staged
+    this.invalidateVerifiedEgressPolicy();
     this.clearCachedStatus();
     try {
       await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
@@ -3945,6 +4199,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.cleanupLauncherSecretFile();

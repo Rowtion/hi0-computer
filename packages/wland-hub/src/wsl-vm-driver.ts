@@ -1851,6 +1851,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     }
 
     // Ensure any stale instance of our distro is terminated cleanly before starting fresh mounts
+    this.invalidateVerifiedEgressPolicy();
     if (cachedRunning !== false && (await this.isVmRunning())) {
       this.invalidateProbeCache({ keepEngine: true });
       try {
@@ -1897,6 +1898,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     proc.on('exit', (code) => {
       if (this.guestEntryProc === proc) {
         this.guestEntryProc = null;
+        this.invalidateVerifiedEgressPolicy();
         this.clearCachedStatus();
         this.invalidateProbeCache({ keepEngine: true });
         this.resetShellDispatcher();
@@ -2042,6 +2044,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (this.localMode) {
       throw new Error('Container reset is disabled in cloud local mode');
     }
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
@@ -2056,6 +2059,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async stopAndRemoveGuestUnlocked(): Promise<void> {
+    this.invalidateVerifiedEgressPolicy();
     this.invalidateStatusCache();
     this.resetShellDispatcher();
     this.invalidateProbeCache({ keepEngine: true });
