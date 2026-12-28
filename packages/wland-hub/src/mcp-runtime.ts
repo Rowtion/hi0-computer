@@ -802,24 +802,43 @@ export function createMcpRuntime(options: {
     );
   }
 
-  async function getCachedVmCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
+  function hasFreshVmCdpTargetsCache(cdpPort?: number): boolean {
+    const key = vmCdpTargetsCacheKey(cdpPort);
+    const curSeq = getShadowCommitSeq();
+    const cached = vmCdpTargetsCache.get(key);
+    return Boolean(
+      cached &&
+        (curSeq < 0 || cached.commitSeq === curSeq) &&
+        Date.now() - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS,
+    );
+  }
+
+  async function getCachedVmCdpTargets(
+    cdpPort?: number,
+    options?: { forceRefresh?: boolean },
+  ): Promise<CdpTarget[]> {
     if (!canProbeVmCdpTargets()) {
       return [];
     }
     const key = vmCdpTargetsCacheKey(cdpPort);
     const curSeq = getShadowCommitSeq();
     const now = Date.now();
-    const cached = vmCdpTargetsCache.get(key);
-    if (
-      cached &&
-      (curSeq < 0 || cached.commitSeq === curSeq) &&
-      now - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS
-    ) {
-      return cached.targets;
-    }
-    const existing = vmCdpTargetsInFlight.get(key);
-    if (existing && (curSeq < 0 || existing.commitSeq === curSeq)) {
-      return existing.promise;
+    if (options?.forceRefresh) {
+      vmCdpTargetsCacheEpoch += 1;
+      vmCdpTargetsCache.delete(key);
+    } else {
+      const cached = vmCdpTargetsCache.get(key);
+      if (
+        cached &&
+        (curSeq < 0 || cached.commitSeq === curSeq) &&
+        now - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS
+      ) {
+        return cached.targets;
+      }
+      const existing = vmCdpTargetsInFlight.get(key);
+      if (existing && (curSeq < 0 || existing.commitSeq === curSeq)) {
+        return existing.promise;
+      }
     }
     const startEpoch = vmCdpTargetsCacheEpoch;
     let entry: { commitSeq: number; promise: Promise<CdpTarget[]> };
@@ -860,9 +879,18 @@ export function createMcpRuntime(options: {
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
+          const hadCachedVmTargets = hasFreshVmCdpTargetsCache();
           const vmTargets = await getCachedVmCdpTargets().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
+          }
+          if (hadCachedVmTargets) {
+            const freshVmTargets = await getCachedVmCdpTargets(undefined, {
+              forceRefresh: true,
+            }).catch(() => []);
+            if (freshVmTargets.some((t) => t.targetId === targetId)) {
+              return false;
+            }
           }
         }
       }

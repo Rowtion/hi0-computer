@@ -740,3 +740,125 @@ test('mcp-runtime does not cache failed VM cdpTargets responses and invalidates 
   await runtime.executeTool('app_window', { action: 'list' });
   assert.equal(vmTargetsCalls, 3);
 });
+
+test('resolveUseHostBrowserForCdp serves cached VM target hits without extra probes and force-refreshes when an explicit targetId misses warm cache', async () => {
+  let vmTargetsCalls = 0;
+  let vmTargets: CdpTarget[] = [
+    {
+      targetId: 'vm-tab-1',
+      type: 'page',
+      title: 'Guest Tab 1',
+      url: 'https://guest.test/1',
+    },
+  ];
+  const hostBatchTargets: string[] = [];
+  const vmBatchTargets: string[] = [];
+
+  const hostBrowser: HostBrowserRuntimeBridge = {
+    isEnabled: () => true,
+    isRunning: () => true,
+    getActiveSurface: () => 'host-browser',
+    launchApp: async () => null,
+    markWaylandActive: () => {},
+    shouldPreferForDesktopScreenshot: () => true,
+    shouldRouteDefaultCdp: () => true,
+    hasTrackedTarget: (id: string) => id === 'host-tab-1',
+    cdpTargets: async () => [
+      {
+        targetId: 'host-tab-1',
+        type: 'page',
+        title: 'Host Tab 1',
+        url: 'https://host.test/1',
+      },
+    ],
+    cdpCommand: async <T = unknown>(_method: string, _params?: Record<string, unknown>, targetId?: string) => ({
+      ok: true,
+      targetId: targetId ?? 'host-tab-1',
+      result: {} as T,
+    }),
+    cdpBatch: async (commands, targetId) => {
+      hostBatchTargets.push(targetId ?? '');
+      return { ok: true, targetId: targetId ?? 'host-tab-1', results: commands.map(() => ({})) };
+    },
+  };
+
+  const vm = makeBaseVm({
+    cdpTargets: async () => {
+      vmTargetsCalls += 1;
+      return vmTargets;
+    },
+    cdpCommand: async <T = unknown>(_method: string, _params?: Record<string, unknown>, targetId?: string) => ({
+      ok: true,
+      targetId: targetId ?? 'vm-tab-1',
+      result: {} as T,
+    }),
+    cdpBatch: async (commands, targetId) => {
+      vmBatchTargets.push(targetId ?? '');
+      return { ok: true, targetId: targetId ?? 'vm-tab-1', results: commands.map(() => ({})) };
+    },
+  });
+
+  const runtime = createMcpRuntime({
+    arbiter: new InputArbiter({ initialState: 'AGENT_CONTROL' }),
+    vm,
+    hostBrowser,
+  });
+
+  // 1. First click on vm-tab-1 warms VM target cache (1 probe)
+  const firstClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'vm-tab-1',
+    x: 40,
+    y: 40,
+  });
+  assert.equal(firstClick.ok, true);
+  assert.equal(vmTargetsCalls, 1);
+  assert.deepEqual(vmBatchTargets, ['vm-tab-1']);
+
+  // 2. Second click on vm-tab-1 hits warm cache (0 extra probes)
+  const secondClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'vm-tab-1',
+    x: 50,
+    y: 50,
+  });
+  assert.equal(secondClick.ok, true);
+  assert.equal(vmTargetsCalls, 1);
+  assert.deepEqual(vmBatchTargets, ['vm-tab-1', 'vm-tab-1']);
+
+  // 3. Newly opened VM popup within TTL misses warm cache -> force-refreshes once and routes to VM
+  vmTargets = [
+    ...vmTargets,
+    {
+      targetId: 'vm-popup-2',
+      type: 'page',
+      title: 'Guest Popup',
+      url: 'https://guest.test/popup',
+    },
+  ];
+  const popupClick = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'vm-popup-2',
+    x: 60,
+    y: 60,
+  });
+  assert.equal(popupClick.ok, true);
+  assert.equal(vmTargetsCalls, 2);
+  assert.deepEqual(vmBatchTargets, ['vm-tab-1', 'vm-tab-1', 'vm-popup-2']);
+  assert.deepEqual(hostBatchTargets, []);
+
+  // 4. Subsequent click on vm-popup-2 hits refreshed cache (0 extra probes)
+  const popupClick2 = await runtime.executeTool('ui_pointer', {
+    action: 'click',
+    channel: 'cdp',
+    targetId: 'vm-popup-2',
+    x: 70,
+    y: 70,
+  });
+  assert.equal(popupClick2.ok, true);
+  assert.equal(vmTargetsCalls, 2);
+  assert.deepEqual(vmBatchTargets, ['vm-tab-1', 'vm-tab-1', 'vm-popup-2', 'vm-popup-2']);
+});
