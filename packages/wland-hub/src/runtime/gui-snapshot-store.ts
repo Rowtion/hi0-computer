@@ -32,12 +32,35 @@ export interface SnapshotRecord {
   epoch: number;
   channel: 'cdp' | 'atspi';
   scopeKey: string;
+  captureId?: string;
   targetId?: string;
   cdpPort?: number;
   windowKey?: string;
   appName?: string;
   nodes: Map<string, ObservedNodeRecord>;
 }
+
+export interface StaticFrameCacheEntry<T = string> {
+  digest: string;
+  payload: T;
+  captureId: string;
+  cachedAt: number;
+}
+
+export type ElementTokenValidationResult =
+  | {
+      ok: true;
+      snapshotId: string;
+      captureId: string;
+      ref: string;
+      node: ObservedNodeRecord;
+    }
+  | {
+      ok: false;
+      code: 'stale_element_token' | 'screenshot_context_missing';
+      reason: string;
+      invalidated_snapshot_ids: string[];
+    };
 
 export interface IsolatedWorldEntry {
   contextId: number;
@@ -62,6 +85,9 @@ const MAX_LATEST_SCOPES = 128;
 const MAX_LAST_CLICK_REFS = 256;
 const MAX_ISOLATED_WORLDS = 64;
 const MAX_SENSITIVE_WINDOWS = 64;
+const MAX_INVALIDATED_SNAPSHOT_IDS = 128;
+const MAX_ELEMENT_TOKENS = 2_048;
+const MAX_STATIC_FRAMES = 32;
 
 export function createGuiSnapshotStore(deps: {
   arbiter: InputArbiter;
@@ -72,16 +98,190 @@ export function createGuiSnapshotStore(deps: {
   const isolatedWorlds = new Map<string, IsolatedWorldEntry>();
   const latestSnapByScope = new Map<string, string>();
   const lastClickAtByRef = new Map<string, number>();
+  const staticFrameCacheByScope = new Map<string, StaticFrameCacheEntry>();
+  const elementTokens = new Map<
+    string,
+    { snapshotId: string; captureId: string; scopeKey: string; epoch: number; ref: string; consumed: boolean }
+  >();
+  const invalidatedSnapshotIds: string[] = [];
   let snapSeq = 0;
+  let captureSeq = 0;
+
+  function recordInvalidatedSnapshotId(sid: string): void {
+    if (!sid) return;
+    if (!invalidatedSnapshotIds.includes(sid)) {
+      invalidatedSnapshotIds.push(sid);
+      while (invalidatedSnapshotIds.length > MAX_INVALIDATED_SNAPSHOT_IDS) {
+        invalidatedSnapshotIds.shift();
+      }
+    }
+  }
 
   function nextSnapshotId(): string {
     snapSeq += 1;
     return `s${snapSeq}`;
   }
 
-  function recordSnapshot(snapId: string, record: SnapshotRecord): void {
-    setBoundedMap(snapshots, snapId, record, MAX_SNAPSHOTS);
+  function nextCaptureId(): string {
+    captureSeq += 1;
+    const epoch = deps.arbiter.getSnapshot().epoch;
+    return `cap_${epoch}_${captureSeq}`;
+  }
+
+  function recordSnapshot(snapId: string, record: SnapshotRecord): string {
+    const captureId = record.captureId ?? nextCaptureId();
+    const enriched: SnapshotRecord = { ...record, captureId };
+    setBoundedMap(snapshots, snapId, enriched, MAX_SNAPSHOTS);
     setBoundedMap(latestSnapByScope, record.scopeKey, snapId, MAX_LATEST_SCOPES);
+    for (const ref of record.nodes.keys()) {
+      const token = `et_${captureId}_${ref}`;
+      setBoundedMap(
+        elementTokens,
+        token,
+        {
+          snapshotId: snapId,
+          captureId,
+          scopeKey: record.scopeKey,
+          epoch: record.epoch,
+          ref,
+          consumed: false,
+        },
+        MAX_ELEMENT_TOKENS,
+      );
+    }
+    return captureId;
+  }
+
+  function issueElementToken(snapId: string, ref: string): string | null {
+    const rec = snapshots.get(snapId);
+    if (!rec || !rec.captureId || !rec.nodes.has(ref)) return null;
+    const token = `et_${rec.captureId}_${ref}`;
+    if (!elementTokens.has(token)) {
+      setBoundedMap(
+        elementTokens,
+        token,
+        {
+          snapshotId: snapId,
+          captureId: rec.captureId,
+          scopeKey: rec.scopeKey,
+          epoch: rec.epoch,
+          ref,
+          consumed: false,
+        },
+        MAX_ELEMENT_TOKENS,
+      );
+    }
+    return token;
+  }
+
+  /**
+   * Fail-closed one-shot `capture_id` / `element_token` validation (Tier 2):
+   * Rejects missing, replayed (consumed), invalidated, or cross-epoch tokens cleanly.
+   */
+  function validateElementToken(
+    rawToken: string | null | undefined,
+    options?: { consume?: boolean; requireCaptureId?: string },
+  ): ElementTokenValidationResult {
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!token) {
+      return {
+        ok: false,
+        code: 'screenshot_context_missing',
+        reason: 'Element token is required to act on observed visual elements',
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    const meta = elementTokens.get(token);
+    if (!meta) {
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: 'Unknown or evicted element token; capture a fresh snapshot first',
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    if (options?.requireCaptureId && meta.captureId !== options.requireCaptureId) {
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: `Element token belongs to ${meta.captureId}, not requested ${options.requireCaptureId}`,
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    if (meta.consumed) {
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: 'One-shot element token was already consumed by an earlier action',
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    const currentEpoch = deps.arbiter.getSnapshot().epoch;
+    if (meta.epoch !== currentEpoch) {
+      recordInvalidatedSnapshotId(meta.snapshotId);
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: `Snapshot epoch ${meta.epoch} is behind current arbiter epoch ${currentEpoch}`,
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    const snap = snapshots.get(meta.snapshotId);
+    if (!snap || snap.captureId !== meta.captureId) {
+      recordInvalidatedSnapshotId(meta.snapshotId);
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: 'Referenced snapshot has been invalidated by a newer UI mutation',
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    const node = snap.nodes.get(meta.ref);
+    if (!node) {
+      return {
+        ok: false,
+        code: 'stale_element_token',
+        reason: `Element ref ${meta.ref} no longer present in snapshot ${meta.snapshotId}`,
+        invalidated_snapshot_ids: [...invalidatedSnapshotIds],
+      };
+    }
+    if (options?.consume !== false) {
+      meta.consumed = true;
+    }
+    return {
+      ok: true,
+      snapshotId: meta.snapshotId,
+      captureId: meta.captureId,
+      ref: meta.ref,
+      node,
+    };
+  }
+
+  /**
+   * Static-frame cache reuse (Tier 2): when the frame digest for `scopeKey` is unchanged,
+   * returns the cached payload (`hit: true`) without re-encoding or regenerating tokens.
+   */
+  function getOrRecordStaticFrame(
+    scopeKey: string,
+    digest: string,
+    createPayload: () => string,
+  ): { hit: boolean; entry: StaticFrameCacheEntry } {
+    const existing = staticFrameCacheByScope.get(scopeKey);
+    if (existing && existing.digest === digest) {
+      return { hit: true, entry: existing };
+    }
+    const entry: StaticFrameCacheEntry = {
+      digest,
+      payload: createPayload(),
+      captureId: nextCaptureId(),
+      cachedAt: Date.now(),
+    };
+    setBoundedMap(staticFrameCacheByScope, scopeKey, entry, MAX_STATIC_FRAMES);
+    return { hit: false, entry };
+  }
+
+  function getInvalidatedSnapshotIds(): string[] {
+    return [...invalidatedSnapshotIds];
   }
 
   function recordLastClickAt(ref: string, atMs: number): void {
@@ -152,13 +352,16 @@ export function createGuiSnapshotStore(deps: {
     const prevId = latestSnapByScope.get(scopeKey);
     if (prevId) {
       snapshots.delete(prevId);
+      recordInvalidatedSnapshotId(prevId);
     }
     for (const [sid, rec] of snapshots.entries()) {
       if (rec.scopeKey === scopeKey) {
         snapshots.delete(sid);
+        recordInvalidatedSnapshotId(sid);
       }
     }
     latestSnapByScope.delete(scopeKey);
+    staticFrameCacheByScope.delete(scopeKey);
   }
 
   function invalidateIsolatedWorlds(targetId?: string, cdpPort?: number): void {
@@ -182,6 +385,7 @@ export function createGuiSnapshotStore(deps: {
         (!targetId || rec.targetId === targetId || !rec.targetId)
       ) {
         snapshots.delete(sid);
+        recordInvalidatedSnapshotId(sid);
         if (latestSnapByScope.get(rec.scopeKey) === sid) {
           latestSnapByScope.delete(rec.scopeKey);
         }
@@ -195,7 +399,12 @@ export function createGuiSnapshotStore(deps: {
     latestSnapByScope,
     lastClickAtByRef,
     nextSnapshotId,
+    nextCaptureId,
     recordSnapshot,
+    issueElementToken,
+    validateElementToken,
+    getOrRecordStaticFrame,
+    getInvalidatedSnapshotIds,
     recordLastClickAt,
     recordIsolatedWorld,
     recordWindowSensitiveRects,

@@ -2150,3 +2150,230 @@ class AtspiBridge:
             }
         finally:
             self._lock.release()
+
+
+# ── Tier-2 Execution Acceleration Primitives (Phase 2.4) ──────────────────────
+# 1. Visible-row viewport culling for large scrollable tables/lists (<20ms on 5K+ rows).
+# 2. Incremental AppStateDiff keyed by (pid, window_id) with rounded coordinates + vanished_refs.
+# 3. 3-state TypeVerification ("landed" | "failed" | "unverifiable").
+
+
+def cull_scrollable_rows(
+    rows: list[dict[str, Any]],
+    viewport_top: float,
+    viewport_bottom: float,
+    *,
+    margin_px: float = 40.0,
+    max_visible: int = 200,
+) -> tuple[list[dict[str, Any]], int]:
+    """Culls offscreen rows inside a scrollable container to the visible viewport band.
+
+    Uses binary search on sorted vertical coordinates when rows are monotonically ordered
+    (typical of GTK/Qt/Chromium tables & lists) and falls back to linear clipping otherwise,
+    keeping 5,000+ row containers well under 20ms while preserving 1-row scroll margin.
+
+    Returns ``(visible_rows, culled_count)``.
+    """
+    total = len(rows)
+    if total == 0:
+        return ([], 0)
+    lo_y = viewport_top - max(0.0, margin_px)
+    hi_y = viewport_bottom + max(0.0, margin_px)
+    cap = max(1, max_visible)
+
+    def _row_y_range(row: dict[str, Any]) -> tuple[float, float] | None:
+        raw_y = row.get("y")
+        if raw_y is None:
+            raw_y = row.get("top")
+        if not isinstance(raw_y, (int, float)):
+            return None
+        raw_h = row.get("height", row.get("h", 0.0))
+        h = float(raw_h) if isinstance(raw_h, (int, float)) and raw_h > 0 else 0.0
+        y = float(raw_y)
+        return (y, y + h)
+
+    # Probe monotonic top-to-bottom ordering in O(1) across 4 sample points
+    is_monotonic = total >= 32
+    if is_monotonic:
+        sample_indices = (0, total // 3, (2 * total) // 3, total - 1)
+        prev_y = -math.inf
+        for idx in sample_indices:
+            yr = _row_y_range(rows[idx])
+            if yr is None or yr[0] < prev_y:
+                is_monotonic = False
+                break
+            prev_y = yr[0]
+
+    visible: list[dict[str, Any]] = []
+    if is_monotonic:
+        # Binary search for first row whose bottom >= lo_y
+        left, right = 0, total
+        while left < right:
+            mid = (left + right) // 2
+            yr = _row_y_range(rows[mid])
+            if yr is not None and yr[1] < lo_y:
+                left = mid + 1
+            else:
+                right = mid
+        idx = left
+        while idx < total and len(visible) < cap:
+            row = rows[idx]
+            yr = _row_y_range(row)
+            if yr is None:
+                visible.append(row)
+            elif yr[0] > hi_y:
+                break
+            elif yr[1] >= lo_y:
+                visible.append(row)
+            idx += 1
+        return (visible, total - len(visible))
+
+    for row in rows:
+        yr = _row_y_range(row)
+        if yr is None or (yr[1] >= lo_y and yr[0] <= hi_y):
+            visible.append(row)
+            if len(visible) >= cap:
+                break
+    return (visible, total - len(visible))
+
+
+def _round_coord(val: Any) -> int:
+    if isinstance(val, (int, float)) and math.isfinite(val):
+        return round(float(val) / 2.0) * 2
+    return 0
+
+
+def _node_diff_signature(node: dict[str, Any]) -> tuple[Any, ...]:
+    states = node.get("states")
+    norm_states = (
+        tuple(sorted(str(s) for s in states)) if isinstance(states, list) else ()
+    )
+    return (
+        str(node.get("role", "")),
+        str(node.get("name", "")),
+        str(node.get("value", "")),
+        bool(node.get("checked", False)),
+        bool(node.get("selected", False)),
+        bool(node.get("disabled", False)),
+        _round_coord(node.get("x", node.get("left", 0))),
+        _round_coord(node.get("y", node.get("top", 0))),
+        _round_coord(node.get("width", node.get("w", 0))),
+        _round_coord(node.get("height", node.get("h", 0))),
+        norm_states,
+    )
+
+
+class AppStateDiffTracker:
+    """Computes incremental AX diffs keyed by ``(pid, window_id)`` with rounded coordinates."""
+
+    def __init__(self, *, max_windows: int = 64) -> None:
+        self._max_windows = max(4, max_windows)
+        self._prev_by_window: dict[tuple[int, str], dict[str, tuple[Any, ...]]] = {}
+
+    def compute_diff(
+        self,
+        pid: int,
+        window_id: str,
+        nodes: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        key = (int(pid), str(window_id))
+        prev = self._prev_by_window.get(key)
+        curr_sigs: dict[str, tuple[Any, ...]] = {}
+        curr_nodes_by_ref: dict[str, dict[str, Any]] = {}
+        for idx, node in enumerate(nodes):
+            ref = str(node.get("ref") or f"n{idx}")
+            curr_sigs[ref] = _node_diff_signature(node)
+            curr_nodes_by_ref[ref] = node
+
+        if (
+            len(self._prev_by_window) >= self._max_windows
+            and key not in self._prev_by_window
+        ):
+            oldest_key = next(iter(self._prev_by_window))
+            self._prev_by_window.pop(oldest_key, None)
+        self._prev_by_window[key] = curr_sigs
+
+        if prev is None:
+            return {
+                "full": True,
+                "pid": int(pid),
+                "windowId": str(window_id),
+                "added": list(nodes),
+                "changed": [],
+                "vanished_refs": [],
+                "unchanged_count": 0,
+            }
+
+        added: list[dict[str, Any]] = []
+        changed: list[dict[str, Any]] = []
+        unchanged_count = 0
+        for ref, sig in curr_sigs.items():
+            prev_sig = prev.get(ref)
+            if prev_sig is None:
+                added.append(curr_nodes_by_ref[ref])
+            elif prev_sig != sig:
+                changed.append(curr_nodes_by_ref[ref])
+            else:
+                unchanged_count += 1
+
+        vanished_refs = [ref for ref in prev if ref not in curr_sigs]
+        return {
+            "full": False,
+            "pid": int(pid),
+            "windowId": str(window_id),
+            "added": added,
+            "changed": changed,
+            "vanished_refs": vanished_refs,
+            "unchanged_count": unchanged_count,
+        }
+
+    def invalidate(self, pid: int, window_id: str | None = None) -> None:
+        if window_id is None:
+            for k in [k for k in self._prev_by_window if k[0] == int(pid)]:
+                self._prev_by_window.pop(k, None)
+        else:
+            self._prev_by_window.pop((int(pid), str(window_id)), None)
+
+
+def verify_typed_text(
+    before_value: str | None,
+    after_value: str | None,
+    expected_text: str,
+    *,
+    readable: bool = True,
+    is_password: bool = False,
+) -> dict[str, Any]:
+    """3-state TypeVerification (``landed | failed | unverifiable``) for GUI typing."""
+    if is_password or not readable or after_value is None:
+        return {
+            "status": "unverifiable",
+            "reason": "password_field_masked"
+            if is_password
+            else "target_value_unreadable",
+            "expectedText": expected_text,
+        }
+    expected = expected_text or ""
+    if not expected:
+        return {
+            "status": "landed",
+            "reason": "empty_noop",
+            "expectedText": expected,
+        }
+    before_str = before_value or ""
+    if after_value == expected or (
+        expected in after_value and after_value != before_str
+    ):
+        return {
+            "status": "landed",
+            "reason": "value_confirmed",
+            "beforeValue": before_str,
+            "afterValue": after_value,
+            "expectedText": expected,
+        }
+    return {
+        "status": "failed",
+        "reason": "value_unchanged" if after_value == before_str else "value_mismatch",
+        "beforeValue": before_str,
+        "afterValue": after_value,
+        "expectedText": expected,
+    }

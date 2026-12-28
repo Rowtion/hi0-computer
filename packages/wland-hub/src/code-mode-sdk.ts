@@ -315,6 +315,31 @@ class _UiNamespace:
             params["app"] = app
         return _rpc("ui_act", params)
 
+    def batch(self, steps, stop_on_error=True):
+        """Execute a compact multi-step UI action sequence with per-step elapsed_ms and fail-fast abort."""
+        outcomes = []
+        last_ts = time.monotonic()
+        t_start = last_ts
+        for idx, step in enumerate(list(steps)[:20]):
+            now_ts = time.monotonic()
+            elapsed_ms = max(0, int((now_ts - last_ts) * 1000))
+            last_ts = now_ts
+            action = str(step.get("action", "click"))
+            params = dict(step.get("params") or {})
+            method = "ui_type" if action == "type" else ("ui_pointer" if action == "pointer" else "ui_act")
+            payload = params if method != "ui_act" else {"action": action, **params}
+            try:
+                res = _rpc(method, payload)
+                ok = not (isinstance(res, dict) and res.get("ok") is False)
+                outcomes.append({"index": idx, "action": action, "ok": ok, "elapsed_ms": elapsed_ms, "result": res})
+                if not ok and stop_on_error:
+                    return {"ok": False, "aborted": True, "abortedAtIndex": idx, "completedSteps": idx, "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
+            except Exception as err:
+                outcomes.append({"index": idx, "action": action, "ok": False, "elapsed_ms": elapsed_ms, "error": str(err)})
+                if stop_on_error:
+                    return {"ok": False, "aborted": True, "abortedAtIndex": idx, "completedSteps": idx, "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
+        return {"ok": True, "aborted": False, "completedSteps": len(outcomes), "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
+
     def fill(self, target, text, app=None, **extra):
         params = {"action": "fill", "text": text, **extra}
         if isinstance(target, str):
@@ -839,6 +864,36 @@ const hi0 = {
       });
     },
     pointer: (action, opts = {}) => rpc('ui_pointer', { action, ...opts }),
+    batch: async (steps = [], opts = {}) => {
+      const stopOnError = opts.stopOnError !== false;
+      const outcomes = [];
+      let lastTs = Date.now();
+      const tStart = lastTs;
+      for (let i = 0; i < Math.min(20, steps.length); i += 1) {
+        const nowTs = Date.now();
+        const elapsed_ms = Math.max(0, nowTs - lastTs);
+        lastTs = nowTs;
+        const step = steps[i] || {};
+        const action = String(step.action || 'click');
+        const params = step.params || {};
+        const method = action === 'type' ? 'ui_type' : action === 'pointer' ? 'ui_pointer' : 'ui_act';
+        const payload = method === 'ui_act' ? { action, ...params } : params;
+        try {
+          const res = await rpc(method, payload);
+          const ok = !(res && typeof res === 'object' && res.ok === false);
+          outcomes.push({ index: i, action, ok, elapsed_ms, result: res });
+          if (!ok && stopOnError) {
+            return { ok: false, aborted: true, abortedAtIndex: i, completedSteps: i, totalElapsedMs: Date.now() - tStart, steps: outcomes };
+          }
+        } catch (err) {
+          outcomes.push({ index: i, action, ok: false, elapsed_ms, error: String(err) });
+          if (stopOnError) {
+            return { ok: false, aborted: true, abortedAtIndex: i, completedSteps: i, totalElapsedMs: Date.now() - tStart, steps: outcomes };
+          }
+        }
+      }
+      return { ok: true, aborted: false, completedSteps: outcomes.length, totalElapsedMs: Date.now() - tStart, steps: outcomes };
+    },
     wait: async (ms = 500, opts = {}) => {
       if (!opts || Object.keys(opts).length === 0) {
         const delayMs = Math.max(0, Math.min(30000, Number(ms) || 0));
@@ -2365,6 +2420,7 @@ hi0 SDK (pre-imported in hi0_execute for both Python and JavaScript):
   hi0.ui.fill_label(query, text, app?, window_id?)     # Explicit alias to locate and fill an input/combobox by visible label (JS: fillLabel)
   hi0.out_path(filename)                               # Writable output path (/projects/<name> when in a linked project, else /workspace/out); creates parent dirs (JS: outPath)
   hi0.ui.press(key, app?) / hi0.ui.act("press", key=...) # Send key/shortcut ("ArrowLeft", "Return", "Tab", "Escape", "Ctrl+c", "Ctrl+s")
+  hi0.ui.batch(steps, stop_on_error=True)              # Execute compact multi-step UI action sequence in one turn with per-step elapsed_ms & fail-fast assertions
   hi0.ui.type(text, clear?, submit?, app?)             # Type UTF-8 text into focused control (accepts submit=True or press_enter=True / pressEnter: true)
   hi0.ui.pointer("drag", x=100, y=200, endX=300, endY=400, app?)  # Drag from (x,y) to (endX,endY); also "move"|"click"|"dblclick"|"right_click"|"wheel"|"key"|"stroke"
   hi0.ui.screenshot(target="desktop", app?, region?)   # Capture desktop or window screenshot (accepts target= or scope=)

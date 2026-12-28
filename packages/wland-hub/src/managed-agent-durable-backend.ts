@@ -17,6 +17,7 @@ import {
   isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
   isValidManagedProviderId,
+  BackgroundPreCompactor,
   MANAGED_PROVIDER_PRESETS,
   ManagedDuplexSidecar,
   ManagedFxDriver,
@@ -243,6 +244,9 @@ export function createDurableManagedAgentBackend(
   };
 
   let fxDriver!: ManagedFxDriver;
+  const preCompactor = new BackgroundPreCompactor({
+    guardTimeoutMs: 80,
+  });
 
   const handleDriverEvent = (sessionId: string, payload: ManagedSessionEventPayload): void => {
     if (!sessionExists(sessionId)) {
@@ -516,6 +520,28 @@ export function createDurableManagedAgentBackend(
           sessionId,
           hasRemainingActiveTurns,
         });
+
+        // Tier-3 async background pre-compaction between turns when approaching visual/text watermark
+        if (!isCancelled && !hasRemainingActiveTurns) {
+          const fxCtxNow = store.getFxSessionContext(sessionId);
+          const precompactThreshold = fxCtxNow && fxCtxNow.epochImageStepCount > 0 ? 28_000 : 84_000;
+          if (fxCtxNow && fxCtxNow.lastTurnPromptTokens >= precompactThreshold) {
+            const rawEpochMsgs = store.listMessagesWithSeqAfter(
+              sessionId,
+              fxCtxNow.compactedThroughSeq,
+              240,
+            );
+            const eligible = rawEpochMsgs.filter((entry) => !entry.message.sidecar);
+            if (eligible.length >= 2) {
+              void preCompactor.schedule(sessionId, {
+                mode: 'standard',
+                previousSummary: fxCtxNow.compactionSummary,
+                messages: eligible,
+                llmSummarize: (prompt) => runAuxiliaryGoogleCompactionSummary(sessionId, prompt),
+              });
+            }
+          }
+        }
         return;
       }
 
@@ -919,16 +945,23 @@ export function createDurableManagedAgentBackend(
 
       const compactionMode =
         reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
-      const summaryResult = await buildStructuredCompactionSummary({
-        mode: compactionMode,
-        previousSummary: fxCtx.compactionSummary,
-        messages: priorMessages,
-        ...(compactionMode === 'standard'
-          ? {
-              llmSummarize: (prompt) => runAuxiliaryGoogleCompactionSummary(sessionId, prompt),
-            }
-          : {}),
-      });
+      const latestPriorSeq = priorMessages[priorMessages.length - 1]!.seq;
+      let summaryResult =
+        compactionMode === 'standard'
+          ? (await preCompactor.takeReady(sessionId, latestPriorSeq)).result
+          : undefined;
+      if (!summaryResult) {
+        summaryResult = await buildStructuredCompactionSummary({
+          mode: compactionMode,
+          previousSummary: fxCtx.compactionSummary,
+          messages: priorMessages,
+          ...(compactionMode === 'standard'
+            ? {
+                llmSummarize: (prompt) => runAuxiliaryGoogleCompactionSummary(sessionId, prompt),
+              }
+            : {}),
+        });
+      }
 
       const nextFxSessionId = await ctx.mintNewFxSessionId();
       const rotatedCtx = store.rotateFxSessionContext(sessionId, {

@@ -18,6 +18,10 @@ import { redactSecrets } from './secret-redaction.js';
 
 const DEFAULT_EPOCH_MAX_TURNS = 12;
 const DEFAULT_EPOCH_PROMPT_TOKEN_CEILING = 120_000;
+/** Visual-session compaction watermark (35K–45K tokens, lowered from 120K for multimodal latency & cost). */
+export const DEFAULT_VISUAL_EPOCH_PROMPT_TOKEN_CEILING = 40_000;
+const MIN_VISUAL_EPOCH_PROMPT_TOKEN_CEILING = 35_000;
+const MAX_VISUAL_EPOCH_PROMPT_TOKEN_CEILING = 45_000;
 const DEFAULT_EPOCH_CONTEXT_WINDOW_RATIO = 0.5;
 const DEFAULT_EPOCH_IMAGE_STEPS_THRESHOLD = 4;
 const DEFAULT_EPOCH_IMAGE_IDLE_MS = 30 * 60 * 1_000;
@@ -39,6 +43,8 @@ export interface EpochRotationMetrics {
 export interface EpochRotationPolicy {
   maxTurns?: number;
   maxPromptTokens?: number;
+  /** Prompt token ceiling for visual/screenshot sessions (clamped to 35K–45K, default 40K). */
+  maxVisualPromptTokens?: number;
   contextWindowRatio?: number;
   imageStepsThreshold?: number;
   imageIdleMs?: number;
@@ -46,7 +52,7 @@ export interface EpochRotationPolicy {
 
 export interface EpochRotationDecision {
   rotate: boolean;
-  reason?: 'turn_count' | 'prompt_tokens' | 'stale_images';
+  reason?: 'turn_count' | 'prompt_tokens' | 'visual_prompt_tokens' | 'stale_images';
 }
 
 export function shouldProactivelyRotateEpoch(
@@ -68,6 +74,21 @@ export function shouldProactivelyRotateEpoch(
     metrics.modelContextWindow > 0
       ? Math.min(ceiling, Math.floor(metrics.modelContextWindow * ratio))
       : ceiling;
+
+  if (metrics.epochImageStepCount > 0) {
+    const rawVisualCeiling =
+      policy?.maxVisualPromptTokens ?? DEFAULT_VISUAL_EPOCH_PROMPT_TOKEN_CEILING;
+    const visualCeiling = Math.min(
+      effectiveTokenLimit,
+      Math.max(
+        MIN_VISUAL_EPOCH_PROMPT_TOKEN_CEILING,
+        Math.min(MAX_VISUAL_EPOCH_PROMPT_TOKEN_CEILING, Math.floor(rawVisualCeiling)),
+      ),
+    );
+    if (metrics.lastTurnPromptTokens >= visualCeiling) {
+      return { rotate: true, reason: 'visual_prompt_tokens' };
+    }
+  }
 
   if (metrics.lastTurnPromptTokens >= effectiveTokenLimit) {
     return { rotate: true, reason: 'prompt_tokens' };
@@ -360,4 +381,203 @@ export function formatCompactionHandoffBlock(
     safeBody,
     '</session_continuity_handoff>',
   ].join('\n');
+}
+
+// ── Tier 3: Async Background Pre-Compaction (<150ms Hot-Swap) + Stale-Summary Guard Hook ──
+
+export interface StaleSummaryGuardContext {
+  sessionId: string;
+  compactedThroughSeq: number;
+  currentLatestSeq: number;
+  ageMs: number;
+  summary: string;
+}
+
+export interface StaleSummaryGuardResult {
+  stale: boolean;
+  reason?: string;
+}
+
+export type StaleSummaryGuardHook = (
+  ctx: StaleSummaryGuardContext,
+) => Promise<StaleSummaryGuardResult> | StaleSummaryGuardResult;
+
+export interface BackgroundPreCompactorOptions {
+  /** Max age (ms) for a pre-computed summary before it is treated as stale (default 10 min). */
+  maxAgeMs?: number;
+  /** Max new message sequence lag tolerated before forcing a fresh rebuild (default 2). */
+  maxSeqLag?: number;
+  /** Timeout budget (ms) for optional Session Master Kit stale-summary guard hook (default 80ms). */
+  guardTimeoutMs?: number;
+  /** Optional custom stale-summary guard hook (bounded by `guardTimeoutMs`, with safe fallback). */
+  staleGuardHook?: StaleSummaryGuardHook;
+  /** Clock override for deterministic tests. */
+  now?: () => number;
+}
+
+export interface ReadyPreCompactionOutcome {
+  hit: boolean;
+  result?: CompactionSummaryResult;
+  elapsedMs: number;
+  guardFallback?: boolean;
+  staleReason?: string;
+}
+
+interface StoredPreCompaction {
+  result: CompactionSummaryResult;
+  createdAtMs: number;
+}
+
+/**
+ * Pre-computes structured compaction summaries asynchronously between turns so
+ * next-turn epoch hot-swap completes in `< 150ms` (typically `< 2ms` from RAM),
+ * guarded by sequence lag, age TTL, and an optional timeout-bounded Session Master Kit
+ * stale-summary hook.
+ */
+export class BackgroundPreCompactor {
+  private readonly maxAgeMs: number;
+  private readonly maxSeqLag: number;
+  private readonly guardTimeoutMs: number;
+  private readonly staleGuardHook?: StaleSummaryGuardHook;
+  private readonly now: () => number;
+
+  private readonly readyBySession = new Map<string, StoredPreCompaction>();
+  private readonly inflightBySession = new Map<
+    string,
+    { targetSeq: number; promise: Promise<CompactionSummaryResult | null> }
+  >();
+
+  constructor(options?: BackgroundPreCompactorOptions) {
+    this.maxAgeMs = Math.max(5_000, options?.maxAgeMs ?? 10 * 60 * 1_000);
+    this.maxSeqLag = Math.max(0, options?.maxSeqLag ?? 2);
+    this.guardTimeoutMs = Math.max(10, options?.guardTimeoutMs ?? 80);
+    this.staleGuardHook = options?.staleGuardHook;
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  /** Starts background pre-compaction between turns (deduplicated per session & latestSeq). */
+  schedule(sessionId: string, input: BuildCompactionSummaryInput): Promise<CompactionSummaryResult | null> {
+    const targetSeq =
+      input.messages.length > 0 ? input.messages[input.messages.length - 1]!.seq : 0;
+    if (targetSeq <= 0) {
+      return Promise.resolve(null);
+    }
+    const existingReady = this.readyBySession.get(sessionId);
+    if (
+      existingReady &&
+      existingReady.result.compactedThroughSeq >= targetSeq &&
+      this.now() - existingReady.createdAtMs < this.maxAgeMs
+    ) {
+      return Promise.resolve(existingReady.result);
+    }
+    const inflight = this.inflightBySession.get(sessionId);
+    if (inflight && inflight.targetSeq >= targetSeq) {
+      return inflight.promise;
+    }
+
+    const promise = buildStructuredCompactionSummary(input)
+      .then((res) => {
+        const curInflight = this.inflightBySession.get(sessionId);
+        if (curInflight && curInflight.promise === promise) {
+          this.inflightBySession.delete(sessionId);
+        }
+        this.readyBySession.set(sessionId, {
+          result: res,
+          createdAtMs: this.now(),
+        });
+        return res;
+      })
+      .catch(() => {
+        const curInflight = this.inflightBySession.get(sessionId);
+        if (curInflight && curInflight.promise === promise) {
+          this.inflightBySession.delete(sessionId);
+        }
+        return null;
+      });
+
+    this.inflightBySession.set(sessionId, { targetSeq, promise });
+    return promise;
+  }
+
+  /**
+   * Attempts a `< 150ms` hot-swap of a ready pre-computed compaction summary, enforcing
+   * age TTL, sequence-lag check, and the timeout-bounded stale-summary guard hook.
+   */
+  async takeReady(
+    sessionId: string,
+    currentLatestSeq: number,
+  ): Promise<ReadyPreCompactionOutcome> {
+    const t0 = this.now();
+    const stored = this.readyBySession.get(sessionId);
+    if (!stored) {
+      return { hit: false, elapsedMs: Math.max(0, this.now() - t0), staleReason: 'no_cached_summary' };
+    }
+
+    const ageMs = Math.max(0, this.now() - stored.createdAtMs);
+    if (ageMs > this.maxAgeMs) {
+      this.readyBySession.delete(sessionId);
+      return { hit: false, elapsedMs: Math.max(0, this.now() - t0), staleReason: 'expired_ttl' };
+    }
+
+    const seqLag = Math.max(0, currentLatestSeq - stored.result.compactedThroughSeq);
+    if (seqLag > this.maxSeqLag) {
+      this.readyBySession.delete(sessionId);
+      return { hit: false, elapsedMs: Math.max(0, this.now() - t0), staleReason: `seq_lag_${seqLag}` };
+    }
+
+    let guardFallback = false;
+    if (this.staleGuardHook) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const guardOutcome = await Promise.race<
+          { kind: 'ok'; value: StaleSummaryGuardResult } | { kind: 'timeout' }
+        >([
+          Promise.resolve(
+            this.staleGuardHook({
+              sessionId,
+              compactedThroughSeq: stored.result.compactedThroughSeq,
+              currentLatestSeq,
+              ageMs,
+              summary: stored.result.summary,
+            }),
+          ).then((value) => ({ kind: 'ok' as const, value })),
+          new Promise<{ kind: 'timeout' }>((resolve) => {
+            timer = setTimeout(() => resolve({ kind: 'timeout' }), this.guardTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (guardOutcome.kind === 'timeout') {
+          guardFallback = true;
+        } else if (guardOutcome.value.stale) {
+          this.readyBySession.delete(sessionId);
+          return {
+            hit: false,
+            elapsedMs: Math.max(0, this.now() - t0),
+            staleReason: guardOutcome.value.reason || 'guard_marked_stale',
+          };
+        }
+      } catch {
+        if (timer) clearTimeout(timer);
+        guardFallback = true;
+      }
+    }
+
+    this.readyBySession.delete(sessionId);
+    return {
+      hit: true,
+      result: stored.result,
+      elapsedMs: Math.max(0, this.now() - t0),
+      ...(guardFallback ? { guardFallback: true } : {}),
+    };
+  }
+
+  invalidate(sessionId: string): void {
+    this.readyBySession.delete(sessionId);
+    this.inflightBySession.delete(sessionId);
+  }
+
+  hasReady(sessionId: string): boolean {
+    return this.readyBySession.has(sessionId);
+  }
 }

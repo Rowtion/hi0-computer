@@ -39,6 +39,7 @@ import {
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
 import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
+import { ElapsedActionClock } from './runtime/tier1-action-batch.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
 import { validateHostBrowserNavigationUrl } from './host-browser-manager.js';
@@ -192,6 +193,7 @@ export function createMcpActionRunner(deps: {
   let actionSeq = 0;
   let pendingPostActionJobs = 0;
   let postActionEmitChain: Promise<void> = Promise.resolve();
+  const elapsedActionClock = new ElapsedActionClock();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
@@ -2863,6 +2865,15 @@ export function createMcpActionRunner(deps: {
       }
       if (sessionTracker && tool === 'app_list') {
         extras.recentSessions = sessionTracker.listRecentSessions(5);
+      }
+      const prevActionElapsedMs = elapsedActionClock.mark(meta?.sessionId ?? 'default');
+      if (
+        result?.data &&
+        typeof result.data === 'object' &&
+        !Array.isArray(result.data) &&
+        !('elapsed_ms' in (result.data as Record<string, unknown>))
+      ) {
+        extras.elapsed_ms = prevActionElapsedMs;
       }
       if (Object.keys(extras).length > 0) {
         result = {

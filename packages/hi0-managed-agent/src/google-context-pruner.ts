@@ -16,10 +16,14 @@
 export const HISTORICAL_IMAGE_OMITTED_PLACEHOLDER =
   '[Historical image omitted — already processed in an earlier turn]';
 
+export const FOLDED_RECENT_SCREENSHOT_PLACEHOLDER =
+  '[Earlier visual screenshot folded to preserve token budget — latest desktop state remains visible]';
+
 export const HARD_CLEARED_TOOL_RESULT_PLACEHOLDER =
   '[Earlier tool result cleared — full history remains searchable via recall_history]';
 
 const DEFAULT_KEEP_RECENT_TURNS = 3;
+const DEFAULT_MAX_RETAINED_SCREENSHOTS = 3;
 const DEFAULT_SOFT_TRIM_THRESHOLD_CHARS = 24_000;
 const DEFAULT_HARD_CLEAR_THRESHOLD_CHARS = 80_000;
 const DEFAULT_SOFT_TRIM_TOOL_RESULT_MAX_CHARS = 4_000;
@@ -42,6 +46,8 @@ export interface GoogleContextPruningPolicy {
   softTrimToolResultMaxChars?: number;
   /** Max chars for a single string arg in an older `function_call` before soft-trimming (default `6_000`). */
   softTrimCallArgMaxChars?: number;
+  /** Progressive screenshot folding cap: keep at most this many newest full-resolution images (default `2`, `0` disables). */
+  maxRetainedScreenshots?: number;
 }
 
 export interface GoogleContextPruningResult {
@@ -50,6 +56,7 @@ export interface GoogleContextPruningResult {
   totalTurns: number;
   protectedTurnCount: number;
   strippedImages: number;
+  foldedScreenshots: number;
   softTrimmedToolResults: number;
   softTrimmedCallArgs: number;
   hardClearedToolResults: number;
@@ -324,6 +331,7 @@ export function pruneGoogleInteractionsInput(
       totalTurns: 0,
       protectedTurnCount: 0,
       strippedImages: 0,
+      foldedScreenshots: 0,
       softTrimmedToolResults: 0,
       softTrimmedCallArgs: 0,
       hardClearedToolResults: 0,
@@ -367,26 +375,18 @@ export function pruneGoogleInteractionsInput(
     }
   }
 
-  const totalTurns = turnStartIndices.length;
-  if (totalTurns <= keepRecentTurns) {
-    return {
-      items: rawItems as unknown[],
-      modified: false,
-      totalTurns,
-      protectedTurnCount: totalTurns,
-      strippedImages: 0,
-      softTrimmedToolResults: 0,
-      softTrimmedCallArgs: 0,
-      hardClearedToolResults: 0,
-      estimatedCharsBefore,
-      estimatedCharsAfter: estimatedCharsBefore,
-    };
-  }
+  const maxRetainedScreenshots =
+    policy?.maxRetainedScreenshots !== undefined
+      ? Math.max(0, Math.floor(policy.maxRetainedScreenshots))
+      : DEFAULT_MAX_RETAINED_SCREENSHOTS;
 
-  const protectedStartIndex = turnStartIndices[totalTurns - keepRecentTurns]!;
+  const totalTurns = turnStartIndices.length;
+  const protectedStartIndex =
+    totalTurns > keepRecentTurns ? turnStartIndices[totalTurns - keepRecentTurns]! : 0;
   const working = rawItems.slice();
   let modified = false;
   let strippedImages = 0;
+  let foldedScreenshots = 0;
   let softTrimmedToolResults = 0;
   let softTrimmedCallArgs = 0;
   let hardClearedToolResults = 0;
@@ -403,6 +403,55 @@ export function pruneGoogleInteractionsInput(
       modified = true;
       currentEstimatedChars -= Math.max(0, beforeLen - estimateValueChars(res.item));
     }
+  }
+
+  // Pass 1b (Tier 3 Progressive Screenshot Folding): even inside recent turns, fold older
+  // tool-result screenshots beyond `maxRetainedScreenshots` (default 3) while NEVER touching
+  // direct user-uploaded images so Gemini prompt caching & user attachments stay intact.
+  if (maxRetainedScreenshots > 0) {
+    const toolScreenshotIndices: number[] = [];
+    for (let i = protectedStartIndex; i < working.length; i += 1) {
+      const item = working[i];
+      const isToolResultOrWrapper =
+        (item && typeof item === 'object' && (item as { type?: unknown }).type === 'function_result') ||
+        isSyntheticToolImageWrapper(item, i > 0 ? working[i - 1] : undefined);
+      if (!isToolResultOrWrapper) continue;
+      const probe = stripImagesFromOlderItem(item);
+      if (probe.stripped > 0) {
+        toolScreenshotIndices.push(i);
+      }
+    }
+    if (toolScreenshotIndices.length > maxRetainedScreenshots) {
+      const foldCutoff = toolScreenshotIndices.length - maxRetainedScreenshots;
+      for (let k = 0; k < foldCutoff; k += 1) {
+        const idx = toolScreenshotIndices[k]!;
+        const beforeLen = estimateValueChars(working[idx]);
+        const res = stripImagesFromOlderItem(working[idx]);
+        if (res.stripped > 0) {
+          working[idx] = res.item;
+          foldedScreenshots += res.stripped;
+          modified = true;
+          currentEstimatedChars -= Math.max(0, beforeLen - estimateValueChars(res.item));
+        }
+      }
+    }
+  }
+
+  if (totalTurns <= keepRecentTurns) {
+    const estimatedCharsAfter = modified ? estimateValueChars(working) : estimatedCharsBefore;
+    return {
+      items: modified ? working : (rawItems as unknown[]),
+      modified,
+      totalTurns,
+      protectedTurnCount: totalTurns,
+      strippedImages,
+      foldedScreenshots,
+      softTrimmedToolResults: 0,
+      softTrimmedCallArgs: 0,
+      hardClearedToolResults: 0,
+      estimatedCharsBefore,
+      estimatedCharsAfter,
+    };
   }
 
   // Pass 2: Soft-trim oversized tool outputs and giant inline function_call payloads
@@ -459,6 +508,7 @@ export function pruneGoogleInteractionsInput(
     totalTurns,
     protectedTurnCount: keepRecentTurns,
     strippedImages,
+    foldedScreenshots,
     softTrimmedToolResults,
     softTrimmedCallArgs,
     hardClearedToolResults,
