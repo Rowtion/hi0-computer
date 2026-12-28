@@ -396,6 +396,7 @@ export async function runLiveClientSession(
   let lastAllowedModelReplyTriggerAt = Date.now();
   let modelRepliedSinceLastTrigger = false;
   let currentUserTurnSeq = 0;
+  let sessionEpoch = 0;
   let lastDirectionalTurnSeq = 0;
   let lastDirectionalReflexAt = 0;
   let lastInstantCloseReflexAt = 0;
@@ -902,6 +903,7 @@ export async function runLiveClientSession(
     instruction: string;
     mode?: 'auto' | 'prompt' | 'steer';
     deterministicBootstrap?: boolean;
+    preserveActiveSidecar?: boolean;
   }): Promise<{
     accepted: true;
     sessionId: string;
@@ -910,7 +912,9 @@ export async function runLiveClientSession(
   }> => {
     bootstrapOrchestrator.markMissionStarted();
     reflexActuators.stopActiveKeyBurst();
-    abortActiveSidecar();
+    if (!input.preserveActiveSidecar) {
+      abortActiveSidecar();
+    }
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();
     recentLocalKeyReflexes.length = 0;
@@ -1660,14 +1664,7 @@ export async function runLiveClientSession(
     }
     // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
     const mainId = resolveMainVoiceSessionId();
-    activeSessionId = mainId;
-    transport.setSessionId(activeSessionId);
-    void registry.bindBridgeToSession(clientBridge, activeSessionId);
-    sendClientJson({
-      type: 'session.switched',
-      sessionId: activeSessionId,
-    });
-    return activeSessionId;
+    return switchActiveSession(mainId);
   };
 
   // 5. UI Synthesis Bridge
@@ -1956,6 +1953,10 @@ export async function runLiveClientSession(
     uiSynthesisBridge.abortSynthesesMatching(filter);
 
   const resetSessionState = (): void => {
+    abortActiveSidecar();
+    currentUserTurnSeq += 1;
+    recentVoiceTurnsForSidecar.length = 0;
+    suppressedRefusalQueryIds.clear();
     rollingOutputByQuery.clear();
     latestUserSpeechTranscript = '';
     transcriptDeduper.reset();
@@ -1971,6 +1972,21 @@ export async function runLiveClientSession(
     uiSynthesisBridge.reset();
   };
 
+  const switchActiveSession = (targetSessionId: string): string => {
+    if (targetSessionId !== activeSessionId) {
+      resetSessionState();
+      sessionEpoch += 1;
+      activeSessionId = targetSessionId;
+    }
+    transport.setSessionId(activeSessionId);
+    void registry.bindBridgeToSession(clientBridge, activeSessionId);
+    sendClientJson({
+      type: 'session.switched',
+      sessionId: activeSessionId,
+    });
+    return activeSessionId;
+  };
+
   const runArbiterGatedHeliumSidecar = async (
     utterance: string,
     turnStartedAt: number,
@@ -1979,7 +1995,9 @@ export async function runLiveClientSession(
     if (deps.heliumSidecarEnabled === false || cleanedUp || bootstrapOrchestrator.isBootstrapMode) {
       return;
     }
-    const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
+    const originSessionId = activeSessionId;
+    const originSessionEpoch = sessionEpoch;
+    const latestCreds = deps.host.resolveLiveVoiceCredentials(originSessionId) ?? creds;
     const apiKey = latestCreds?.apiKey?.trim() ?? '';
     if (!apiKey) return;
     const effectiveBaseUrl =
@@ -1996,6 +2014,8 @@ export async function runLiveClientSession(
       cleanedUp ||
       turnAbort.signal.aborted ||
       turnSeq !== currentUserTurnSeq ||
+      activeSessionId !== originSessionId ||
+      sessionEpoch !== originSessionEpoch ||
       isExplicitPrivacyTakeoverActive(deps.arbiter) ||
       inFlightVoiceToolCalls.size > 0 ||
       lastVoiceToolCallAt >= turnStartedAt;
@@ -2032,7 +2052,7 @@ export async function runLiveClientSession(
               if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
                 return cached.buffer.toString('base64');
               }
-              const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
+              const compact = await visionStreamer.captureCompactStageJpeg(originSessionId).catch(() => null);
               return compact?.data || null;
             })()
           : Promise.resolve(null),
@@ -2091,11 +2111,11 @@ export async function runLiveClientSession(
         status: 'started' | 'completed' | 'error',
         opts?: { detail?: string; durationMs?: number },
       ): void => {
-        if (cleanedUp) return;
+        if (isSuperseded()) return;
         lastLocalOrSidecarActionAt = Date.now();
         sendClientJson({
           type: 'tool.call',
-          sessionId: activeSessionId,
+          sessionId: originSessionId,
           callId,
           name,
           status,
@@ -2113,8 +2133,9 @@ export async function runLiveClientSession(
         const queryArg = typeof fc.args.query === 'string' ? fc.args.query.trim() : undefined;
         const appArg = typeof fc.args.app === 'string' ? fc.args.app.trim() : undefined;
         if (!urlArg && !queryArg && !appArg) return;
+        if (isSuperseded()) return;
         const input = {
-          sessionId: activeSessionId,
+          sessionId: originSessionId,
           ...(urlArg ? { url: urlArg } : {}),
           ...(queryArg ? { query: queryArg } : {}),
           ...(appArg ? { app: appArg } : {}),
@@ -2131,7 +2152,9 @@ export async function runLiveClientSession(
           },
           async () => {
             const out = await reflexActuators.openUrlOrApp(input);
-            await uiSynthesisBridge.emitDiscoveredStageSources(out);
+            if (!isSuperseded()) {
+              await uiSynthesisBridge.emitDiscoveredStageSources(out);
+            }
             return out;
           },
         );
@@ -2143,6 +2166,7 @@ export async function runLiveClientSession(
       }
 
       if (fc.name === 'close_window') {
+        if (isSuperseded()) return;
         const detail = 'close';
         emitSidecarTelemetry(callId, 'close_window', 'started', { detail });
         lastInstantCloseReflexAt = Date.now();
@@ -2228,14 +2252,14 @@ export async function runLiveClientSession(
               // Fallback only in isolated unit tests without mcpRuntime
               if (rawAction === 'click' && queryArg) {
                 return reflexActuators.browserAction({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'click_text',
                   text: queryArg,
                 });
               }
               if (rawAction === 'click' && xArg !== undefined && yArg !== undefined) {
                 return reflexActuators.desktopInput({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'click',
                   x: xArg,
                   y: yArg,
@@ -2243,7 +2267,7 @@ export async function runLiveClientSession(
               }
               if (rawAction === 'press' && keyArg) {
                 return reflexActuators.desktopInput({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'key',
                   key: keyArg,
                 });
@@ -2261,16 +2285,28 @@ export async function runLiveClientSession(
         const step1Res = await runSidecarUiAct(fc, callId);
         // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Confirm) complete in one utterance!
         if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
-          await new Promise((r) => setTimeout(r, 160));
+          await new Promise<void>((resolveWait) => {
+            const onAbort = () => {
+              clearTimeout(t);
+              resolveWait();
+            };
+            const t = setTimeout(() => {
+              turnAbort.signal.removeEventListener('abort', onAbort);
+              resolveWait();
+            }, 160);
+            t.unref?.();
+            turnAbort.signal.addEventListener('abort', onAbort, { once: true });
+          });
           if (!isSuperseded()) {
             const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
+            if (isSuperseded()) return;
             const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
             const hasConfirmCue = postNodes.some((n) => {
               const rec = (n ?? {}) as Record<string, unknown>;
               const nm = `${String(rec.role ?? '')} ${String(rec.name ?? '')} ${String(rec.text ?? '')}`;
               return /dialog|confirm|start new|yes,?\s*(?:start|restart|reset)|确定|确认|开始新/i.test(nm);
             });
-            if (hasConfirmCue && postObsRaw) {
+            if (hasConfirmCue && postObsRaw && !isSuperseded()) {
               const step2 = await queryHeliumToolSidecar({
                 apiKey,
                 baseUrl: effectiveBaseUrl,
@@ -2303,6 +2339,7 @@ export async function runLiveClientSession(
         const xArg = typeof fc.args.x === 'number' && Number.isFinite(fc.args.x) ? fc.args.x : undefined;
         const yArg = typeof fc.args.y === 'number' && Number.isFinite(fc.args.y) ? fc.args.y : undefined;
         if (!validPtr.has(rawAct) || xArg === undefined || yArg === undefined) return;
+        if (isSuperseded()) return;
         const endX = typeof fc.args.endX === 'number' && Number.isFinite(fc.args.endX) ? fc.args.endX : undefined;
         const endY = typeof fc.args.endY === 'number' && Number.isFinite(fc.args.endY) ? fc.args.endY : undefined;
         const deltaY = typeof fc.args.deltaY === 'number' && Number.isFinite(fc.args.deltaY) ? fc.args.deltaY : undefined;
@@ -2349,6 +2386,7 @@ export async function runLiveClientSession(
         const text = typeof fc.args.text === 'string' ? fc.args.text : undefined;
         if (rawAct === 'key' && !key && (!keys || keys.length === 0)) return;
         if (rawAct === 'type' && !text) return;
+        if (isSuperseded()) return;
         const intervalMs =
           typeof fc.args.intervalMs === 'number' && Number.isFinite(fc.args.intervalMs)
             ? fc.args.intervalMs
@@ -2375,7 +2413,7 @@ export async function runLiveClientSession(
           },
           () =>
             reflexActuators.desktopInput({
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               action: rawAct,
               ...(key ? { key } : {}),
               ...(keys ? { keys } : {}),
@@ -2422,6 +2460,7 @@ export async function runLiveClientSession(
           patch.openSettings = fc.args.openSettings;
         }
         if (Object.keys(patch).length === 0) return;
+        if (isSuperseded()) return;
         emitSidecarTelemetry(callId, 'configure_system', 'started', {
           detail: Object.keys(patch).join(','),
         });
@@ -2437,6 +2476,7 @@ export async function runLiveClientSession(
         const instruction =
           typeof fc.args.instruction === 'string' ? fc.args.instruction.trim() : '';
         if (!instruction) return;
+        if (isSuperseded()) return;
         const mode =
           fc.args.mode === 'prompt' || fc.args.mode === 'steer' ? fc.args.mode : 'auto';
         emitSidecarTelemetry(callId, 'dispatch_or_steer_worker', 'started', {
@@ -2451,7 +2491,7 @@ export async function runLiveClientSession(
             visualMutating: false,
             dedupeWindowMs: 4_000,
           },
-          () => dispatchOrSteerWorker({ instruction, mode }),
+          () => dispatchOrSteerWorker({ instruction, mode, preserveActiveSidecar: true }),
         );
         emitSidecarTelemetry(
           callId,
@@ -3488,26 +3528,9 @@ export async function runLiveClientSession(
           activeBackgroundWorkerSessionId = candidateSession.id;
           imBridge.registerDelegatedTask(candidateSession.id);
           const mainId = resolveMainVoiceSessionId();
-          if (activeSessionId !== mainId) {
-            activeSessionId = mainId;
-            transport.setSessionId(activeSessionId);
-            void registry.bindBridgeToSession(clientBridge, activeSessionId);
-          }
-          sendClientJson({
-            type: 'session.switched',
-            sessionId: activeSessionId,
-          });
+          switchActiveSession(mainId);
         } else {
-          if (candidateId !== activeSessionId) {
-            resetSessionState();
-          }
-          activeSessionId = candidateId;
-          transport.setSessionId(activeSessionId);
-          void registry.bindBridgeToSession(clientBridge, activeSessionId);
-          sendClientJson({
-            type: 'session.switched',
-            sessionId: activeSessionId,
-          });
+          switchActiveSession(candidateId);
         }
       }
     } else if (msgType === 'app.context') {
