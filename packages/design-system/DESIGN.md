@@ -328,7 +328,7 @@ Typography follows the 15-level Material Design 3 typescale paired with CJK-harm
 ## Elevation & Depth
 
 - **Tonal Elevation First**: Depth is communicated primarily by stepping up M3 surface container lightness in Dark mode (`#131314` → `#1E1F20` → `#282A2C` → `#333537`) and stepping down subtle cool tint in Light mode (`#FFFFFF` / `#F8FAFD` → `#EAEFF7` → `#E3E9F2`).
-- **Matte Zero-Blur Policy (`glassBlur: 0px`)**: `backdrop-filter: blur(...)` is strictly prohibited across console CSS surfaces to preserve deterministic contrast and 60fps compositor performance over live Wayland streams.
+- **Unified Frosted OS Surface Layer (`--hi0-os-surface-blur`) vs. Live Video (`glassBlur: 0px`)**: Static OS shell overlays (Left Rail, Top Agent-Spaces Bar & Execution Popover, Right IM Drawer, Artifacts Library, Apps Launchpad) share one unified translucent frosted OS material via canonical `--hi0-os-*` tokens (`backdrop-filter: var(--hi0-os-surface-blur)`), while raw `backdrop-filter: blur(...)` remains strictly prohibited across feature CSS and live 60–120 FPS Wayland video streams.
 - **Ambient Shadow Levels**:
   - Level 0 (Task cards, tonal inputs): `none` (pure tonal fill).
   - Level 2 (Activity trigger pill, menus): soft ambient drop shadow without `inset 0 1px 0` glossy specular rims.

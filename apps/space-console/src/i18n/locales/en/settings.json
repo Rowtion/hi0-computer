@@ -579,8 +579,6 @@
   "settings.voice.orbModeText": "Text",
   "settings.voice.sectionSubtitles": "Live Subtitles",
   "settings.voice.subtitlesVisibleDesc": "Show live spoken captions on the desktop",
-  "settings.voice.experimentalDuplexTitle": "Experimental Full-Duplex Voice",
-  "settings.voice.experimentalDuplexDesc": "Switch to gemini-live-duplex-1 when enabled (default: gemini-live-1)",
   "settings.voice.subtitlesColor": "Subtitle Color",
   "settings.voice.subtitlesColorAuto": "Auto",
   "settings.voice.subtitlesReset": "Reset",

@@ -60,13 +60,16 @@ export function resolveSubtitleDisplayPalette(
     ? docTheme
     : context?.wallpaperTone ?? docTheme;
 
-  // Refined cinema drop-shadow (crisp legibility without wide milky blur halos that can look muddy or box-clipped)
+  // Refined borderless cinema drop-shadow: razor-sharp on BOTH light & dark wallpapers and
+  // over bright/dark browser chrome without ever rendering a pill box or muddy blur rectangle.
   const cinemaDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 12px rgb(0 0 0 / 0.2)';
+    '0 1px 2px rgb(0 0 0 / 0.54), 0 2px 10px rgb(0 0 0 / 0.28)';
   const occludedDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 10px rgb(0 0 0 / 0.22)';
-  const airLightLift = '0 1px 4px rgb(255 255 255 / 0.62)';
-  const occludedLightLift = '0 1px 4px rgb(255 255 255 / 0.56)';
+    '0 1px 2px rgb(0 0 0 / 0.58), 0 2px 10px rgb(0 0 0 / 0.3)';
+  const airLightLift =
+    '0 1px 2px rgb(255 255 255 / 0.84), 0 0 10px rgb(255 255 255 / 0.48)';
+  const occludedLightLift =
+    '0 1px 2px rgb(255 255 255 / 0.82), 0 0 10px rgb(255 255 255 / 0.44)';
 
   if (!style.color || style.color === 'auto') {
     if (surfaceTone === 'dark') {

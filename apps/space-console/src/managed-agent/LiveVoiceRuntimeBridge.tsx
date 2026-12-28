@@ -12,9 +12,13 @@ import type {
   LiveVoiceRecentToolCall,
   LiveVoiceStartOptions,
   LiveVoiceStatus,
+  LiveVoiceTurnTranscript,
   PreferredLiveVoiceModel,
 } from './live-voice-preferences';
-import { useLiveDuplexVoice } from './useLiveDuplexVoice';
+import {
+  useLiveDuplexVoice,
+  type LiveVoiceDesktopSpawnedInfo,
+} from './useLiveDuplexVoice';
 import { registerLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
 
 export interface LiveVoiceRuntimeState {
@@ -22,6 +26,7 @@ export interface LiveVoiceRuntimeState {
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
   hasAssistantCaption: boolean;
+  turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
   errorCode: string | null;
   playbackBlocked: boolean;
@@ -57,6 +62,7 @@ export interface LiveVoiceRuntimeBridgeProps {
   sessionId: string | null;
   configured: boolean;
   onOpenAgentSettings?: () => void;
+  onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   controllerRef: MutableRefObject<LiveVoiceRuntimeController | null>;
   preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
   onStateChange: (next: LiveVoiceRuntimeState) => void;
@@ -77,6 +83,7 @@ export function LiveVoiceRuntimeBridge({
   sessionId,
   configured,
   onOpenAgentSettings,
+  onDesktopSpawned,
   controllerRef,
   preUnlockedAudioCtxRef,
   onStateChange,
@@ -89,6 +96,7 @@ export function LiveVoiceRuntimeBridge({
     sessionId,
     configured,
     onOpenAgentSettings,
+    onDesktopSpawned,
     preUnlockedAudioCtxRef,
   });
 
@@ -133,6 +141,7 @@ export function LiveVoiceRuntimeBridge({
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
       hasAssistantCaption,
+      turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
       errorCode: liveVoice.errorCode,
       playbackBlocked: liveVoice.playbackBlocked,
@@ -146,6 +155,7 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.status,
     liveVoice.voiceLevelChannel,
     hasAssistantCaption,
+    liveVoice.turnTranscript,
     liveVoice.error,
     liveVoice.errorCode,
     liveVoice.playbackBlocked,

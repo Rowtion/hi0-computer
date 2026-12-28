@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
 import { BlockList, isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -65,7 +66,7 @@ export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 
 export interface NormalizedUserAgentOverride {
@@ -571,6 +572,8 @@ export interface HostBrowserStatus {
   available: boolean;
   unavailableReason?: HostBrowserUnavailableReason;
   running: boolean;
+  /** True while a live CDP screencast is actively attached and streaming to >= 1 viewer. */
+  screencastActive?: boolean;
   activeTabId: string | null;
   tabCount: number;
   viewport: HostBrowserViewport;
@@ -688,6 +691,73 @@ export interface HostBrowserNavigationEvent {
 }
 
 export type HostBrowserMouseButton = 'none' | 'left' | 'middle' | 'right' | 'back' | 'forward';
+
+export interface HostBrowserPageSnapshot {
+  ok: boolean;
+  targetId: string | null;
+  url?: string;
+  title?: string;
+  readyState?: string;
+  viewport?: { width: number; height: number };
+  hasPasswordField?: boolean;
+  localStorage?: Record<string, string>;
+  visibleButtons?: Array<{ label: string; tag: string; x: number; y: number }>;
+  canvases?: Array<{ width: number; height: number; x: number; y: number }>;
+  domSummary?: {
+    topClasses: string[];
+    dataAttributes?: string[];
+    shadowRootCount?: number;
+    repeatingGroups?: Array<{
+      selector: string;
+      count: number;
+      samples: Array<{
+        cls?: string;
+        data?: Record<string, string>;
+        style?: string;
+        text?: string;
+        rect: { x: number; y: number; w: number; h: number };
+      }>;
+    }>;
+    sampleElements?: Array<{
+      tag: string;
+      cls?: string;
+      data?: Record<string, string>;
+      text?: string;
+      rect: { x: number; y: number; w: number; h: number };
+    }>;
+    customWindowKeys?: string[];
+    elementCounts: Record<string, number>;
+    activeTag?: string;
+  };
+  textSample?: string;
+  error?: string;
+}
+
+export interface HostBrowserScriptOptions {
+  /** Async JavaScript body executed inside the active tab's V8 sandbox with `hi0` trusted input helpers. */
+  code: string;
+  targetId?: string;
+  timeoutMs?: number;
+  maxInputs?: number;
+  signal?: AbortSignal;
+  /** Checked before every trusted input action; returning false immediately aborts input (e.g. HUMAN_IN_CONTROL). */
+  canDispatchInput?: () => boolean;
+  /** Optional callback for live log lines emitted via `hi0.log(...)`. */
+  onLog?: (message: string) => void;
+}
+
+export interface HostBrowserScriptResult {
+  ok: boolean;
+  targetId: string | null;
+  url?: string;
+  title?: string;
+  value?: unknown;
+  logs: string[];
+  inputCount: number;
+  elapsedMs: number;
+  aborted?: boolean;
+  error?: string;
+}
 
 export type HostBrowserInputEvent =
   | {
@@ -1127,7 +1197,12 @@ export class HostBrowserManager {
   >();
   private lastScreencastSelfHealAt = 0;
   private screencastSelfHealState: { key: string; count: number } = { key: '', count: 0 };
+  private lastViewportResizeAt = 0;
   private lastWindowBoundsSig = '';
+  private readonly runtimeBindingHandlers = new Map<
+    string,
+    (payload: string, cdpSessionId?: string) => void
+  >();
   private deferredAckTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
   private lastActivityAt = Date.now();
@@ -1446,6 +1521,8 @@ export class HostBrowserManager {
       available,
       ...(unavailableReason ? { unavailableReason } : {}),
       running,
+      screencastActive:
+        running && Boolean(this.screencastSessionId && this.frameSubscribers.size > 0),
       activeTabId: running ? this.activeTabId : null,
       tabCount: running ? this.tabs.size : 0,
       viewport: { ...this.viewport },
@@ -1637,6 +1714,37 @@ export class HostBrowserManager {
       this.emitState();
     }
     return { buffer: jpegBuf, seq };
+  }
+
+  /**
+   * Non-invasive read of the latest live screencast JPEG already cached in RAM by
+   * `handleScreencastFrame`. Allows 1 FPS live vision without calling `Page.captureScreenshot`
+   * with `clip.scale` mid-screencast (which mutates Chromium's compositor metrics and causes
+   * visible flicker / black-bar aspect-ratio jumps on connected viewers).
+   */
+  getLatestScreencastJpeg(
+    targetId?: string,
+  ): { buffer: Buffer; updatedAt: number; live: boolean; capturedAt: number } | null {
+    if (!this.isRunning()) return null;
+    const id = (targetId && targetId.trim()) || this.activeTabId || this.screencastTargetId || '';
+    if (!id) return null;
+    const tab = this.tabs.get(id);
+    const cached = this.tabSnapshots.get(id);
+    if (!cached || cached.buffer.length === 0) return null;
+    if (tab && cached.url && tab.url && cached.url !== tab.url) return null;
+    const isLiveForTab = Boolean(
+      this.screencastSessionId &&
+        this.screencastTargetId === id &&
+        this.frameSubscribers.size > 0,
+    );
+    return {
+      buffer: cached.buffer,
+      // While CDP screencast is actively streaming this tab, Chromium only pushes frames on
+      // pixel repaint, so the cached frame stays 100% current across static intervals.
+      updatedAt: isLiveForTab ? Date.now() : cached.updatedAt,
+      live: isLiveForTab,
+      capturedAt: cached.updatedAt,
+    };
   }
 
   async getTabSnapshot(
@@ -1982,8 +2090,10 @@ export class HostBrowserManager {
     this.sessionToTarget.clear();
     this.sessionReady.clear();
     this.tabViewportSig.clear();
+    this.lastViewportResizeAt = 0;
     this.lastWindowBoundsSig = '';
     this.screencastSelfHealState = { key: '', count: 0 };
+    this.runtimeBindingHandlers.clear();
     this.tabSnapshots.clear();
     this.tabSnapshotInFlight.clear();
     this.tabHistoryRefreshInFlight.clear();
@@ -3203,6 +3313,21 @@ export class HostBrowserManager {
         const tid = this.sessionToTarget.get(sessionId);
         if (tid) {
           this.diagnostics.recordLoadingFailed(tid, params);
+        }
+        return;
+      }
+      case 'Runtime.bindingCalled': {
+        const name = typeof params.name === 'string' ? params.name : '';
+        const payload = typeof params.payload === 'string' ? params.payload : '';
+        if (name) {
+          const handler = this.runtimeBindingHandlers.get(name);
+          if (handler) {
+            try {
+              handler(payload, sessionId);
+            } catch {
+              // Isolate per-run binding handler errors
+            }
+          }
         }
         return;
       }
@@ -4442,6 +4567,9 @@ export class HostBrowserManager {
       nextH !== this.viewport.height ||
       nextDpr !== this.viewport.dpr;
 
+    if (changed) {
+      this.lastViewportResizeAt = Date.now();
+    }
     this.viewport = { width: nextW, height: nextH, dpr: nextDpr };
 
     if (this.isRunning()) {
@@ -4900,16 +5028,23 @@ export class HostBrowserManager {
         frameWidth = clampViewportDimension(Math.round(jpegDims.width / dpr), 1, 0xffff, width);
         frameHeight = clampViewportDimension(Math.round(jpegDims.height / dpr), 1, 0xffff, height);
         const now = Date.now();
-        const healKey = `${this.activeTabId ?? ''}:${this.currentViewportSig()}`;
-        const prevCount = this.screencastSelfHealState.key === healKey ? this.screencastSelfHealState.count : 0;
-        // Cap self-heal retries per (tab, viewport) signature so Chromium rounding quirks
-        // can never enter an infinite 1.5s screencast-restart jitter loop.
-        if (prevCount < 2 && now - this.lastScreencastSelfHealAt >= 2_500 && this.activeTabId) {
-          this.lastScreencastSelfHealAt = now;
-          this.screencastSelfHealState = { key: healKey, count: prevCount + 1 };
-          this.lastWindowBoundsSig = '';
-          this.tabViewportSig.delete(this.activeTabId);
-          void this.syncScreencast(true);
+        // Skip premature self-heal while a legitimate resizeViewport() transition is still
+        // settling its debounced screencast restart (prevents double-restart flashes on resize).
+        const inResizeSettleWindow =
+          this.lastViewportResizeAt > 0 && now - this.lastViewportResizeAt < 450;
+        if (!inResizeSettleWindow) {
+          const healKey = `${this.activeTabId ?? ''}:${this.currentViewportSig()}`;
+          const prevCount =
+            this.screencastSelfHealState.key === healKey ? this.screencastSelfHealState.count : 0;
+          // Cap self-heal retries per (tab, viewport) signature so Chromium rounding quirks
+          // can never enter an infinite 1.5s screencast-restart jitter loop.
+          if (prevCount < 2 && now - this.lastScreencastSelfHealAt >= 2_500 && this.activeTabId) {
+            this.lastScreencastSelfHealAt = now;
+            this.screencastSelfHealState = { key: healKey, count: prevCount + 1 };
+            this.lastWindowBoundsSig = '';
+            this.tabViewportSig.delete(this.activeTabId);
+            void this.syncScreencast(true);
+          }
         }
       } else if (this.screencastSelfHealState.count > 0) {
         this.screencastSelfHealState = { key: '', count: 0 };
@@ -5150,6 +5285,1086 @@ export class HostBrowserManager {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    }
+  }
+
+  private resolveScriptKeySpec(rawKey: string, extraModifiers = 0): {
+    key: string;
+    code?: string;
+    text?: string;
+    windowsVirtualKeyCode?: number;
+    modifiers: number;
+  } {
+    let modifiers = typeof extraModifiers === 'number' && Number.isFinite(extraModifiers)
+      ? Math.max(0, Math.floor(extraModifiers))
+      : 0;
+    const parts = rawKey
+      .split('+')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const baseRaw = parts.length > 0 ? parts[parts.length - 1]! : rawKey;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const mod = parts[i]!.toLowerCase();
+      if (mod === 'alt' || mod === 'option') modifiers |= 1;
+      else if (mod === 'ctrl' || mod === 'control') modifiers |= 2;
+      else if (mod === 'meta' || mod === 'cmd' || mod === 'command' || mod === 'super') modifiers |= 4;
+      else if (mod === 'shift') modifiers |= 8;
+    }
+
+    const low = baseRaw.toLowerCase();
+    const specialMap: Record<
+      string,
+      { key: string; code: string; vk: number; text?: string }
+    > = {
+      arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+      left: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+      arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+      up: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+      arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+      right: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+      arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+      down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+      enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+      return: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+      space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+      ' ': { key: ' ', code: 'Space', vk: 32, text: ' ' },
+      escape: { key: 'Escape', code: 'Escape', vk: 27 },
+      esc: { key: 'Escape', code: 'Escape', vk: 27 },
+      tab: { key: 'Tab', code: 'Tab', vk: 9 },
+      backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+      delete: { key: 'Delete', code: 'Delete', vk: 46 },
+      home: { key: 'Home', code: 'Home', vk: 36 },
+      end: { key: 'End', code: 'End', vk: 35 },
+      pageup: { key: 'PageUp', code: 'PageUp', vk: 33 },
+      pagedown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+    };
+    const special = specialMap[low];
+    if (special) {
+      return {
+        key: special.key,
+        code: special.code,
+        windowsVirtualKeyCode: special.vk,
+        ...(special.text !== undefined && (modifiers & (1 | 2 | 4)) === 0
+          ? { text: special.text }
+          : {}),
+        modifiers,
+      };
+    }
+
+    if (/^f([1-9]|1[0-2])$/i.test(baseRaw)) {
+      const n = Number(baseRaw.slice(1));
+      const fKey = `F${n}`;
+      return { key: fKey, code: fKey, windowsVirtualKeyCode: 111 + n, modifiers };
+    }
+
+    if (baseRaw.length === 1) {
+      const ch = baseRaw;
+      const upper = ch.toUpperCase();
+      const hasCommandMod = (modifiers & (1 | 2 | 4)) !== 0;
+      if (/^[A-Z]$/.test(upper)) {
+        if (ch !== ch.toLowerCase()) modifiers |= 8;
+        return {
+          key: ch,
+          code: `Key${upper}`,
+          windowsVirtualKeyCode: upper.charCodeAt(0),
+          ...(!hasCommandMod ? { text: ch } : {}),
+          modifiers,
+        };
+      }
+      if (/^[0-9]$/.test(ch)) {
+        return {
+          key: ch,
+          code: `Digit${ch}`,
+          windowsVirtualKeyCode: ch.charCodeAt(0),
+          ...(!hasCommandMod ? { text: ch } : {}),
+          modifiers,
+        };
+      }
+      return {
+        key: ch,
+        ...(!hasCommandMod ? { text: ch } : {}),
+        modifiers,
+      };
+    }
+
+    return { key: baseRaw, modifiers };
+  }
+
+  /**
+   * Fast (<15ms) single-shot, privacy-safe page inspector for an open Host GPU Browser tab.
+   * Returns URL, title, non-sensitive localStorage schema/values, visible interactive buttons,
+   * `<canvas>` metrics, top DOM class patterns, and a short text sample so automation workers
+   * can skip multi-turn probing and launch immediately.
+   */
+  async inspectActivePageSnapshot(
+    targetId?: string,
+    timeoutMs = 1_500,
+  ): Promise<HostBrowserPageSnapshot> {
+    if (!this.isRunning()) {
+      return {
+        ok: false,
+        targetId: targetId ?? null,
+        error: 'Host browser is not running',
+      };
+    }
+    try {
+      const candidateTid =
+        (targetId && targetId.trim()) ||
+        this.activeTabId ||
+        (this.tabs.keys().next().value as string | undefined) ||
+        '';
+      if (!candidateTid || !this.tabs.has(candidateTid)) {
+        return {
+          ok: false,
+          targetId: candidateTid || null,
+          error: 'No active page open',
+        };
+      }
+      const resolved = await this.resolveActiveOrTargetSession(candidateTid, timeoutMs);
+      const tab = this.tabs.get(resolved.targetId);
+      const tabUrl = (tab?.url ?? '').trim();
+      if (!tabUrl || tabUrl === 'about:blank' || tabUrl.includes('/new-tab')) {
+        return {
+          ok: false,
+          targetId: resolved.targetId,
+          url: tabUrl || 'about:blank',
+          error: 'No non-blank page loaded',
+        };
+      }
+      const inspectExpr = `(() => {
+        const clean = (s, max = 140) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, max);
+        const isVis = (el) => {
+          if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 2 || r.height < 2) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0.04;
+        };
+        const hasPasswordField = Array.from(
+          document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]')
+        ).some(isVis);
+        const base = {
+          url: location.href || '',
+          title: clean(document.title, 140),
+          readyState: document.readyState || 'loading',
+          viewport: { width: Math.round(window.innerWidth || 0), height: Math.round(window.innerHeight || 0) },
+          hasPasswordField,
+        };
+        if (hasPasswordField) return base;
+
+        const secretKeyRe = /token|auth|secret|session|cookie|jwt|pass|cred|api[_-]?key|private/i;
+        const noiseKeyRe = /^(?:_ga|_gid|_fbp|_gcl|amp_|amplitude|mixpanel|intercom|ajs_|__gads|__gpi|fc_|google_ama|euconsent|usprivacy|optanon|cookieconsent|onesignal|sentry|datadog|clarity|hj_|matomo|plausible)/i;
+        const localStorageOut = {};
+        let lsBudget = 2400;
+        try {
+          const ls = window.localStorage;
+          if (ls) {
+            const entries = [];
+            for (let i = 0; i < Math.min(ls.length, 48); i++) {
+              const k = ls.key(i) || '';
+              if (!k || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
+              const v = ls.getItem(k);
+              if (typeof v !== 'string') continue;
+              const trimmedV = v.trim();
+              const isJsonLike = trimmedV.startsWith('{') || trimmedV.startsWith('[');
+              entries.push({ k, v, isJsonLike });
+            }
+            entries.sort((a, b) => Number(b.isJsonLike) - Number(a.isJsonLike) || a.v.length - b.v.length);
+            let kept = 0;
+            for (const entry of entries) {
+              if (kept >= 10 || lsBudget <= 0) break;
+              const clipped = entry.v.length > 1100 ? entry.v.slice(0, 1100) + '…' : entry.v;
+              if (clipped.length > lsBudget && kept > 0) continue;
+              localStorageOut[entry.k] = clipped.slice(0, lsBudget);
+              lsBudget -= localStorageOut[entry.k].length;
+              kept += 1;
+            }
+          }
+        } catch (_) {}
+
+        const visibleButtons = [];
+        const seenBtn = new Set();
+        for (const el of document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a[href]')) {
+          if (visibleButtons.length >= 12) break;
+          if (!isVis(el)) continue;
+          const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 48);
+          if (!label || seenBtn.has(label)) continue;
+          seenBtn.add(label);
+          const r = el.getBoundingClientRect();
+          visibleButtons.push({
+            label,
+            tag: el.tagName.toLowerCase(),
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+          });
+        }
+
+        const canvases = Array.from(document.querySelectorAll('canvas'))
+          .filter(isVis)
+          .slice(0, 6)
+          .map((c) => {
+            const r = c.getBoundingClientRect();
+            return {
+              width: Math.round(r.width),
+              height: Math.round(r.height),
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+            };
+          });
+
+        const classCounts = new Map();
+        const dataAttrSet = new Set();
+        const sampleElements = [];
+        const sampleSigs = new Set();
+        const groupMap = new Map();
+        let shadowRootCount = 0;
+        const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'path', 'meta', 'link', 'br', 'hr']);
+        const allEls = document.querySelectorAll('body *');
+        const cap = Math.min(allEls.length, 450);
+        for (let i = 0; i < cap; i++) {
+          const el = allEls[i];
+          if (!el) continue;
+          if (el.shadowRoot) shadowRootCount += 1;
+          const tag = el.tagName.toLowerCase();
+          if (skipTags.has(tag)) continue;
+          const clsStr = typeof el.className === 'string' ? el.className.trim() : '';
+          const clsTokens = clsStr ? clsStr.split(/\\s+/).filter((c) => c && c.length <= 40) : [];
+          for (const cls of clsTokens) {
+            classCounts.set(cls, (classCounts.get(cls) || 0) + 1);
+          }
+          const dataObj = {};
+          let hasData = false;
+          if (el.attributes) {
+            for (let j = 0; j < el.attributes.length; j++) {
+              const attr = el.attributes[j];
+              if (!attr || !attr.name || !attr.name.startsWith('data-')) continue;
+              if (secretKeyRe.test(attr.name)) continue;
+              if (dataAttrSet.size < 16) dataAttrSet.add(attr.name);
+              if (Object.keys(dataObj).length < 4) {
+                dataObj[attr.name] = clean(attr.value, 40);
+                hasData = true;
+              }
+            }
+          }
+          if (isVis(el) && el.children.length <= 3) {
+            const txt = clean(el.innerText || el.textContent, 36);
+            const r = el.getBoundingClientRect();
+            const shortCls = clsTokens.slice(0, 3).join(' ').slice(0, 64);
+            const inlineStyle = el.getAttribute('style') || '';
+            const posStyle = /(?:transform|grid-area|grid-row|grid-column|translate|left:|top:)/i.test(inlineStyle)
+              ? clean(inlineStyle, 80)
+              : '';
+            const primaryKey = clsTokens.length > 0
+              ? tag + '.' + clsTokens[0]
+              : hasData
+                ? tag + '[' + Object.keys(dataObj).slice(0, 2).join(',') + ']'
+                : '';
+            if (primaryKey) {
+              let g = groupMap.get(primaryKey);
+              if (!g) {
+                g = { selector: primaryKey, count: 0, textHits: 0, dataHits: 0, samples: [] };
+                groupMap.set(primaryKey, g);
+              }
+              g.count += 1;
+              if (txt) g.textHits += 1;
+              if (hasData || posStyle) g.dataHits += 1;
+              if (g.samples.length < 3 && (txt || hasData || posStyle || g.samples.length === 0)) {
+                g.samples.push({
+                  ...(shortCls ? { cls: shortCls } : {}),
+                  ...(hasData ? { data: dataObj } : {}),
+                  ...(posStyle ? { style: posStyle } : {}),
+                  ...(txt ? { text: txt } : {}),
+                  rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+                });
+              }
+            }
+            if (sampleElements.length < 6 && (hasData || clsStr || el.getAttribute('role') || el.id)) {
+              if (txt || hasData) {
+                const sig = tag + '|' + shortCls + '|' + Object.keys(dataObj).join(',');
+                if (!sampleSigs.has(sig)) {
+                  sampleSigs.add(sig);
+                  sampleElements.push({
+                    tag,
+                    ...(shortCls ? { cls: shortCls } : {}),
+                    ...(hasData ? { data: dataObj } : {}),
+                    ...(txt ? { text: txt } : {}),
+                    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+                  });
+                }
+              }
+            }
+          }
+        }
+        const repeatingGroups = Array.from(groupMap.values())
+          .filter((g) => g.count >= 3 && g.samples.length > 0)
+          .sort((a, b) => (b.textHits + b.dataHits * 2) - (a.textHits + a.dataHits * 2) || b.count - a.count)
+          .slice(0, 5)
+          .map((g) => ({ selector: g.selector, count: g.count, samples: g.samples }));
+
+        const customWindowKeys = [];
+        try {
+          const skipWinRe = /^(?:webkit|chrome|moz|ms|gtag|ga|gaGlobal|dataLayer|google|fbq|_fbp|__REACT|__NEXT|__NUXT|__VUE|__REDUX|__SENTRY|Sentry|DD_|amplitude|mixpanel|Intercom|OneSignal|adsbygoogle|googletag|__tcfapi|__uspapi|__gpp|performance|console|document|window|self|top|parent|frames|location|history|navigator|screen|localStorage|sessionStorage|indexedDB|caches|crypto|Intl|Math|JSON|Reflect|Atomics|WebAssembly|Promise|Symbol|Proxy|Array|Object|Function|String|Number|Boolean|RegExp|Date|Error|Map|Set|WeakMap|WeakSet|URL|fetch|setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|cancelAnimationFrame|alert|confirm|prompt|open|close|postMessage|addEventListener|removeEventListener|dispatchEvent|on[a-z])/i;
+          for (const k of Object.getOwnPropertyNames(window)) {
+            if (customWindowKeys.length >= 12) break;
+            if (!k || k.length > 48 || skipWinRe.test(k) || secretKeyRe.test(k) || noiseKeyRe.test(k)) continue;
+            if (/^[A-Z][a-z]+(?:Event|Element|Error|Observer|Stream|Buffer|Array|List|Node|Storage|Media|Audio|Video|Canvas|GL|SVG|HTML|CSS|DOM|RTC|USB|HID|MIDI|XR|GPU|Crypto|Subtle|Worker|Lock|Cache|Cookie|Speech|Touch|Pointer|Mouse|Keyboard|Wheel|Focus|Input|Clipboard|Drag|PopState|HashChange|PageTransition|BeforeUnload|Message|Close|Progress|Track|Font|Image|Text|Range|Selection|NodeIterator|TreeWalker|Mutation|Intersection|Resize|Performance|Navigation|Reporting|Abort|Readable|Writable|Transform|Compression|Decompression|TextEncoder|TextDecoder|Broadcast|Channel|Notification|Permission|Credential|Payment|Presentation|Remote|Sensor|WakeLock|Screen|Visual|Window|Document|Shadow|Custom|Slot|Template|Form|File|Blob|Response|Request|Headers|AbortController|EventTarget|AbortSignal)/.test(k)) continue;
+            const desc = Object.getOwnPropertyDescriptor(window, k);
+            if (!desc || !desc.enumerable) continue;
+            const t = typeof window[k];
+            if (t === 'object' && window[k] !== null) {
+              customWindowKeys.push(k);
+            } else if (t === 'function') {
+              customWindowKeys.push(k + '()');
+            }
+          }
+        } catch (_) {}
+
+        const topClasses = Array.from(classCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 18)
+          .map(([cls, count]) => cls + '(' + count + ')');
+
+        const elementCounts = {
+          canvas: canvases.length,
+          svg: document.querySelectorAll('svg').length,
+          iframe: document.querySelectorAll('iframe').length,
+          input: document.querySelectorAll('input, textarea, select').length,
+          table: document.querySelectorAll('table').length,
+        };
+        const textSample = clean(document.body ? (document.body.innerText || document.body.textContent) : '', 420);
+        return {
+          ...base,
+          localStorage: localStorageOut,
+          visibleButtons,
+          canvases,
+          domSummary: {
+            topClasses,
+            ...(dataAttrSet.size > 0 ? { dataAttributes: Array.from(dataAttrSet) } : {}),
+            ...(shadowRootCount > 0 ? { shadowRootCount } : {}),
+            ...(repeatingGroups.length > 0 ? { repeatingGroups } : {}),
+            ...(sampleElements.length > 0 ? { sampleElements } : {}),
+            ...(customWindowKeys.length > 0 ? { customWindowKeys } : {}),
+            elementCounts,
+            activeTag: document.activeElement ? document.activeElement.tagName.toLowerCase() : undefined,
+          },
+          textSample,
+        };
+      })()`;
+
+      const evalRes = (await this.sendRaw(
+        'Runtime.evaluate',
+        { expression: inspectExpr, returnByValue: true },
+        resolved.sessionId,
+        Math.max(200, Math.min(3_000, timeoutMs)),
+      )) as {
+        result?: { value?: Omit<HostBrowserPageSnapshot, 'ok' | 'targetId'> };
+      };
+      const val = evalRes?.result?.value;
+      if (!val || typeof val !== 'object') {
+        return { ok: false, targetId: resolved.targetId, error: 'Empty inspect result' };
+      }
+      const redactedLs: Record<string, string> = {};
+      if (val.localStorage && typeof val.localStorage === 'object') {
+        for (const [k, v] of Object.entries(val.localStorage)) {
+          if (typeof v === 'string') {
+            redactedLs[k] = redactSecretText(v);
+          }
+        }
+      }
+      const redactElementSample = <T extends { text?: string; style?: string; data?: Record<string, string> }>(
+        item: T,
+      ): T => ({
+        ...item,
+        ...(typeof item.text === 'string' ? { text: redactSecretText(item.text) } : {}),
+        ...(typeof item.style === 'string' ? { style: redactSecretText(item.style) } : {}),
+        ...(item.data
+          ? {
+              data: Object.fromEntries(
+                Object.entries(item.data).map(([dk, dv]) => [dk, redactSecretText(String(dv))]),
+              ),
+            }
+          : {}),
+      });
+      const redactedDomSummary = val.domSummary
+        ? {
+            ...val.domSummary,
+            ...(Array.isArray(val.domSummary.repeatingGroups)
+              ? {
+                  repeatingGroups: val.domSummary.repeatingGroups.map((g) => ({
+                    ...g,
+                    samples: Array.isArray(g.samples) ? g.samples.map(redactElementSample) : [],
+                  })),
+                }
+              : {}),
+            ...(Array.isArray(val.domSummary.sampleElements)
+              ? {
+                  sampleElements: val.domSummary.sampleElements.map(redactElementSample),
+                }
+              : {}),
+          }
+        : undefined;
+      return {
+        ok: true,
+        targetId: resolved.targetId,
+        url: val.url,
+        title: typeof val.title === 'string' ? redactSecretText(val.title) : undefined,
+        readyState: val.readyState,
+        viewport: val.viewport,
+        hasPasswordField: Boolean(val.hasPasswordField),
+        ...(!val.hasPasswordField
+          ? {
+              localStorage: redactedLs,
+              visibleButtons: val.visibleButtons ?? [],
+              canvases: val.canvases ?? [],
+              domSummary: redactedDomSummary,
+              textSample:
+                typeof val.textSample === 'string' ? redactSecretText(val.textSample) : undefined,
+            }
+          : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: targetId ?? this.activeTabId,
+        error: redactSecretText(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  /**
+   * Executes a general-purpose async JavaScript automation script strictly inside the
+   * active Host GPU Browser tab's V8 sandbox (zero host Node.js execution), bridged via
+   * a nonce-authenticated ephemeral CDP `Runtime.addBinding` channel to trusted CDP
+   * keyboard/mouse/wheel inputs (`isTrusted === true`) at 100+ actions/second.
+   */
+  async runBrowserScript(options: HostBrowserScriptOptions): Promise<HostBrowserScriptResult> {
+    const startedAt = Date.now();
+    const rawCode = typeof options.code === 'string' ? options.code.trim() : '';
+    if (!rawCode) {
+      return {
+        ok: false,
+        targetId: options.targetId ?? this.activeTabId,
+        logs: [],
+        inputCount: 0,
+        elapsedMs: 0,
+        error: 'browser_script requires non-empty code',
+      };
+    }
+
+    if (options.signal?.aborted || options.canDispatchInput?.() === false) {
+      return {
+        ok: false,
+        targetId: options.targetId ?? this.activeTabId,
+        logs: [],
+        inputCount: 0,
+        elapsedMs: 0,
+        aborted: true,
+        error: 'HUMAN_IN_CONTROL or aborted before script start',
+      };
+    }
+
+    const timeoutMs = Math.max(
+      1_000,
+      Math.min(120_000, Math.round(options.timeoutMs ?? 45_000)),
+    );
+    const maxInputs = Math.max(
+      1,
+      Math.min(10_000, Math.round(options.maxInputs ?? 5_000)),
+    );
+    const logs: string[] = [];
+    let inputCount = 0;
+    let aborted = false;
+
+    const pushLog = (raw: string): void => {
+      const clean = redactSecretText(raw).replace(/\s+/g, ' ').trim().slice(0, 240);
+      if (!clean) return;
+      if (logs.length < 60) {
+        logs.push(clean);
+      } else {
+        logs.shift();
+        logs.push(clean);
+      }
+      try {
+        options.onLog?.(clean);
+      } catch {
+        // Isolate log subscriber errors
+      }
+    };
+
+    try {
+      await this.ensureStarted();
+      this.touchActivity();
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: options.targetId ?? this.activeTabId,
+        logs,
+        inputCount: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: redactSecretText(err instanceof Error ? err.message : String(err)),
+      };
+    }
+
+    let resolved: { targetId: string; sessionId: string };
+    try {
+      resolved = await this.resolveActiveOrTargetSession(options.targetId, 5_000);
+    } catch (err) {
+      return {
+        ok: false,
+        targetId: options.targetId ?? this.activeTabId,
+        logs,
+        inputCount: 0,
+        elapsedMs: Date.now() - startedAt,
+        error: redactSecretText(err instanceof Error ? err.message : String(err)),
+      };
+    }
+
+    const { targetId, sessionId } = resolved;
+    const runId = randomBytes(8).toString('hex');
+    const bindingName = `__hi0_bridge_${runId}`;
+    const nonce = randomBytes(16).toString('hex');
+
+    const checkAllowed = (): { ok: true } | { ok: false; aborted: boolean; error: string } => {
+      if (aborted || options.signal?.aborted || !this.isRunning()) {
+        aborted = true;
+        return { ok: false, aborted: true, error: 'Script aborted' };
+      }
+      if (options.canDispatchInput && !options.canDispatchInput()) {
+        aborted = true;
+        return { ok: false, aborted: true, error: 'HUMAN_IN_CONTROL' };
+      }
+      return { ok: true };
+    };
+
+    const resolveInPageCall = (reqId: string, reply: Record<string, unknown>): void => {
+      if (!this.isRunning()) return;
+      const expr = `globalThis[Symbol.for(${JSON.stringify(`__hi0_r_${nonce}`)})]?.(${JSON.stringify(reqId)}, ${JSON.stringify(reply)})`;
+      void this.sendRaw('Runtime.evaluate', { expression: expr }, sessionId, 2_000).catch(
+        () => undefined,
+      );
+    };
+
+    const signalInPageAbort = (): void => {
+      aborted = true;
+      resolveInPageCall('__abort__', { ok: false, aborted: true, error: 'aborted' });
+    };
+
+    const dispatchSingleKey = async (rawKey: string, extraMods = 0): Promise<boolean> => {
+      const gate = checkAllowed();
+      if (!gate.ok) return false;
+      if (inputCount >= maxInputs) return false;
+      const spec = this.resolveScriptKeySpec(rawKey, extraMods);
+      inputCount += 1;
+      const downParams: Record<string, unknown> = {
+        type: 'keyDown',
+        key: spec.key,
+        modifiers: spec.modifiers,
+        ...(spec.code ? { code: spec.code } : {}),
+        ...(spec.text !== undefined ? { text: spec.text, unmodifiedText: spec.text } : {}),
+        ...(spec.windowsVirtualKeyCode !== undefined
+          ? {
+              windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+              nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+            }
+          : {}),
+      };
+      const upParams: Record<string, unknown> = {
+        type: 'keyUp',
+        key: spec.key,
+        modifiers: spec.modifiers,
+        ...(spec.code ? { code: spec.code } : {}),
+        ...(spec.windowsVirtualKeyCode !== undefined
+          ? {
+              windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+              nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+            }
+          : {}),
+      };
+      await Promise.all([
+        this.sendRaw('Input.dispatchKeyEvent', downParams, sessionId, 2_500),
+        this.sendRaw('Input.dispatchKeyEvent', upParams, sessionId, 2_500),
+      ]);
+      return true;
+    };
+
+    // Serialize bridged inputs per script run so rapid calls preserve strict FIFO order.
+    let bridgeQueue: Promise<void> = Promise.resolve();
+
+    const handleBindingPayload = (rawPayload: string): void => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(rawPayload) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object' || msg.nonce !== nonce) {
+        return;
+      }
+      const kind = typeof msg.kind === 'string' ? msg.kind : '';
+      if (kind === 'log') {
+        if (typeof msg.message === 'string') {
+          pushLog(msg.message);
+        }
+        return;
+      }
+      const reqId = typeof msg.reqId === 'string' ? msg.reqId : '';
+      if (!reqId) return;
+
+      bridgeQueue = bridgeQueue
+        .then(async () => {
+          const gate = checkAllowed();
+          if (!gate.ok) {
+            resolveInPageCall(reqId, gate);
+            return;
+          }
+          if (inputCount >= maxInputs) {
+            resolveInPageCall(reqId, {
+              ok: false,
+              aborted: false,
+              error: `max_inputs_exceeded (${maxInputs})`,
+            });
+            return;
+          }
+          this.touchActivity();
+          try {
+            if (kind === 'press') {
+              const key = typeof msg.key === 'string' ? msg.key.trim() : '';
+              if (!key) {
+                resolveInPageCall(reqId, { ok: false, error: 'key is required' });
+                return;
+              }
+              const mods = typeof msg.modifiers === 'number' ? msg.modifiers : 0;
+              const dispatched = await dispatchSingleKey(key, mods);
+              resolveInPageCall(
+                reqId,
+                dispatched
+                  ? { ok: true, key, inputCount }
+                  : {
+                      ok: false,
+                      aborted,
+                      error: aborted ? 'HUMAN_IN_CONTROL or aborted' : 'max_inputs_exceeded',
+                    },
+              );
+              return;
+            }
+
+            if (kind === 'pressKeys') {
+              const rawKeys = Array.isArray(msg.keys)
+                ? msg.keys
+                    .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+                    .slice(0, 64)
+                : [];
+              const intervalMs =
+                typeof msg.intervalMs === 'number' && Number.isFinite(msg.intervalMs)
+                  ? Math.max(0, Math.min(500, Math.round(msg.intervalMs)))
+                  : 0;
+              const mods = typeof msg.modifiers === 'number' ? msg.modifiers : 0;
+              let sent = 0;
+              for (let i = 0; i < rawKeys.length; i += 1) {
+                const ok = await dispatchSingleKey(rawKeys[i]!, mods);
+                if (!ok) break;
+                sent += 1;
+                if (intervalMs > 0 && i < rawKeys.length - 1) {
+                  await new Promise((r) => setTimeout(r, intervalMs));
+                }
+              }
+              resolveInPageCall(reqId, {
+                ok: sent > 0 && !aborted,
+                sent,
+                inputCount,
+                ...(aborted ? { aborted: true, error: 'HUMAN_IN_CONTROL or aborted' } : {}),
+              });
+              return;
+            }
+
+            if (kind === 'click') {
+              const x = Number(msg.x);
+              const y = Number(msg.y);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) {
+                resolveInPageCall(reqId, { ok: false, error: 'Valid numeric x and y required' });
+                return;
+              }
+              const rawBtn = typeof msg.button === 'string' ? msg.button : 'left';
+              const button: HostBrowserMouseButton =
+                rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : 'left';
+              const clickCount =
+                typeof msg.clickCount === 'number' && Number.isFinite(msg.clickCount)
+                  ? Math.max(1, Math.min(3, Math.round(msg.clickCount)))
+                  : 1;
+              const modifiers = typeof msg.modifiers === 'number' ? msg.modifiers : 0;
+              inputCount += 1;
+              await this.sendRaw(
+                'Input.dispatchMouseEvent',
+                { type: 'mouseMoved', x, y, button: 'none', buttons: 0, modifiers },
+                sessionId,
+                2_500,
+              );
+              await this.sendRaw(
+                'Input.dispatchMouseEvent',
+                {
+                  type: 'mousePressed',
+                  x,
+                  y,
+                  button,
+                  buttons: buttonToButtonsBitmask(button),
+                  clickCount,
+                  modifiers,
+                },
+                sessionId,
+                2_500,
+              );
+              await this.sendRaw(
+                'Input.dispatchMouseEvent',
+                {
+                  type: 'mouseReleased',
+                  x,
+                  y,
+                  button,
+                  buttons: 0,
+                  clickCount,
+                  modifiers,
+                },
+                sessionId,
+                2_500,
+              );
+              resolveInPageCall(reqId, { ok: true, x, y, inputCount });
+              return;
+            }
+
+            if (kind === 'wheel') {
+              const x = Number(msg.x);
+              const y = Number(msg.y);
+              const deltaX = Number(msg.deltaX ?? 0);
+              const deltaY = Number(msg.deltaY ?? 0);
+              if (
+                !Number.isFinite(x) ||
+                !Number.isFinite(y) ||
+                !Number.isFinite(deltaX) ||
+                !Number.isFinite(deltaY)
+              ) {
+                resolveInPageCall(reqId, { ok: false, error: 'Valid numeric wheel params required' });
+                return;
+              }
+              inputCount += 1;
+              await this.sendRaw(
+                'Input.dispatchMouseEvent',
+                { type: 'mouseWheel', x, y, deltaX, deltaY },
+                sessionId,
+                2_500,
+              );
+              resolveInPageCall(reqId, { ok: true, inputCount });
+              return;
+            }
+
+            if (kind === 'type') {
+              const text = typeof msg.text === 'string' ? msg.text.slice(0, 2000) : '';
+              if (!text) {
+                resolveInPageCall(reqId, { ok: false, error: 'text is required' });
+                return;
+              }
+              inputCount += 1;
+              await this.sendRaw('Input.insertText', { text }, sessionId, 2_500);
+              resolveInPageCall(reqId, { ok: true, length: text.length, inputCount });
+              return;
+            }
+
+            resolveInPageCall(reqId, { ok: false, error: `Unsupported input action: ${kind}` });
+          } catch (err) {
+            resolveInPageCall(reqId, {
+              ok: false,
+              error: redactSecretText(err instanceof Error ? err.message : String(err)),
+            });
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    this.runtimeBindingHandlers.set(bindingName, handleBindingPayload);
+
+    const onAbort = () => {
+      signalInPageAbort();
+    };
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const deadlineTimer = setTimeout(() => {
+      signalInPageAbort();
+    }, timeoutMs);
+    deadlineTimer.unref?.();
+
+    try {
+      await this.sendRaw('Runtime.addBinding', { name: bindingName }, sessionId, 3_000);
+      if (targetId === this.activeTabId || this.tabs.size <= 1) {
+        await this.sendRaw('Page.bringToFront', {}, sessionId, 1_500).catch(() => undefined);
+      }
+
+      const wrappedExpr = `(async () => {
+  const __nonce = ${JSON.stringify(nonce)};
+  const __bindingName = ${JSON.stringify(bindingName)};
+  const __binding = globalThis[__bindingName];
+  const __resSym = Symbol.for('__hi0_r_' + __nonce);
+  let __seq = 0;
+  let __aborted = false;
+  const __pending = new Map();
+  const __sleepers = new Set();
+  const __abortErr = () => {
+    const e = new Error('HI0_SCRIPT_ABORTED');
+    e.name = 'Hi0ScriptAbortError';
+    return e;
+  };
+  globalThis[__resSym] = (id, res) => {
+    if (id === '__abort__') {
+      __aborted = true;
+      for (const [k, entry] of __pending.entries()) {
+        __pending.delete(k);
+        entry.reject(__abortErr());
+      }
+      for (const s of Array.from(__sleepers)) {
+        __sleepers.delete(s);
+        clearTimeout(s.timer);
+        s.reject(__abortErr());
+      }
+      return;
+    }
+    const entry = __pending.get(id);
+    if (entry) {
+      __pending.delete(id);
+      if (res && res.aborted) {
+        __aborted = true;
+        entry.reject(__abortErr());
+        return;
+      }
+      entry.resolve(res);
+    }
+  };
+  const __call = (kind, data) => {
+    if (__aborted) return Promise.reject(__abortErr());
+    if (typeof __binding !== 'function') return Promise.resolve({ ok: false, error: 'binding_unavailable' });
+    const reqId = String(++__seq);
+    return new Promise((resolve, reject) => {
+      __pending.set(reqId, { resolve, reject });
+      __binding(JSON.stringify({ nonce: __nonce, reqId, kind, ...(data || {}) }));
+    });
+  };
+  const __sleep = (ms) => {
+    if (__aborted) return Promise.reject(__abortErr());
+    const delay = Math.max(0, Math.min(10000, Number(ms) || 0));
+    return new Promise((resolve, reject) => {
+      const entry = { timer: null, reject };
+      entry.timer = setTimeout(() => {
+        __sleepers.delete(entry);
+        if (__aborted) reject(__abortErr());
+        else resolve();
+      }, delay);
+      __sleepers.add(entry);
+    });
+  };
+  const __nextFrame = () => {
+    if (__aborted) return Promise.reject(__abortErr());
+    return new Promise((resolve, reject) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (__aborted) reject(__abortErr());
+          else resolve();
+        });
+      } else {
+        __sleep(16).then(resolve, reject);
+      }
+    });
+  };
+  const __snapshotSig = (val) => {
+    if (typeof val === 'string') return val;
+    try { return JSON.stringify(val); } catch (_) { return String(val); }
+  };
+  const __waitForChange = async (readFn, opts) => {
+    const t0 = Date.now();
+    const timeout = Math.max(20, Math.min(5000, Number(opts && opts.timeoutMs) || 220));
+    const poll = Math.max(10, Math.min(200, Number(opts && opts.pollMs) || 20));
+    const baseline = opts && 'baseline' in opts ? opts.baseline : await readFn();
+    const baseSig = __snapshotSig(baseline);
+    while (Date.now() - t0 < timeout) {
+      if (__aborted) throw __abortErr();
+      await __sleep(poll);
+      const cur = await readFn();
+      if (__snapshotSig(cur) !== baseSig) {
+        return { changed: true, value: cur, waitedMs: Date.now() - t0 };
+      }
+    }
+    const finalVal = await readFn();
+    return { changed: __snapshotSig(finalVal) !== baseSig, value: finalVal, waitedMs: Date.now() - t0 };
+  };
+  const hi0 = Object.freeze({
+    press: async (key, opts) => {
+      const res = await __call('press', { key: String(key || ''), ...(opts && typeof opts === 'object' ? opts : {}) });
+      const settleMs = opts && typeof opts.settleMs === 'number' ? opts.settleMs : 0;
+      if (settleMs > 0) await __sleep(settleMs);
+      return res;
+    },
+    pressAndWait: async (key, readFn, opts) => {
+      const before = typeof readFn === 'function' ? await readFn() : null;
+      const pressRes = await __call('press', { key: String(key || ''), ...(opts && typeof opts === 'object' ? opts : {}) });
+      if (typeof readFn !== 'function') {
+        await __nextFrame();
+        return { ...pressRes, changed: true, before: null, after: null, waitedMs: 16 };
+      }
+      const waited = await __waitForChange(readFn, {
+        baseline: before,
+        timeoutMs: opts && typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 260,
+        pollMs: opts && typeof opts.pollMs === 'number' ? opts.pollMs : 20,
+      });
+      const settleMs = opts && typeof opts.settleMs === 'number' ? opts.settleMs : 0;
+      let finalAfter = waited.value;
+      let totalWaitedMs = waited.waitedMs;
+      if (waited.changed && settleMs > 0) {
+        const remainingSettle = Math.max(0, settleMs - waited.waitedMs);
+        if (remainingSettle > 0) {
+          await __sleep(remainingSettle);
+          totalWaitedMs += remainingSettle;
+        }
+        finalAfter = await readFn();
+      }
+      return { ...pressRes, changed: waited.changed, before, after: finalAfter, waitedMs: totalWaitedMs };
+    },
+    pressKeys: (keys, opts) => __call('pressKeys', { keys: Array.isArray(keys) ? keys.map(String) : [], ...(opts && typeof opts === 'object' ? opts : {}) }),
+    click: (x, y, opts) => __call('click', { x: Number(x), y: Number(y), ...(opts && typeof opts === 'object' ? opts : {}) }),
+    clickText: async (text) => {
+      if (__aborted) throw __abortErr();
+      const needle = String(text || '').trim().toLowerCase();
+      if (!needle) return { ok: false, error: 'text_required' };
+      const isVis = (el) => {
+        if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || '1') > 0.04;
+      };
+      const cands = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"], [tabindex]'));
+      let best = null;
+      for (const el of cands) {
+        if (!isVis(el)) continue;
+        const label = String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        if (!label) continue;
+        if (label === needle) { best = el; break; }
+        if (!best && label.includes(needle)) best = el;
+      }
+      if (!best) return { ok: false, error: 'element_not_found' };
+      try { best.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+      const r = best.getBoundingClientRect();
+      return await __call('click', { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+    },
+    type: (text) => __call('type', { text: String(text || '') }),
+    wheel: (x, y, deltaX, deltaY) => __call('wheel', { x: Number(x), y: Number(y), deltaX: Number(deltaX || 0), deltaY: Number(deltaY || 0) }),
+    sleep: __sleep,
+    nextFrame: __nextFrame,
+    waitForChange: __waitForChange,
+    log: (msg) => {
+      if (typeof __binding === 'function') {
+        __binding(JSON.stringify({ nonce: __nonce, kind: 'log', message: typeof msg === 'string' ? msg : JSON.stringify(msg) }));
+      }
+    },
+    stopped: () => __aborted,
+  });
+  try {
+    const __value = await (async (hi0) => {
+${rawCode}
+    })(hi0);
+    return {
+      __hi0ScriptOk: true,
+      url: location.href || '',
+      title: String(document.title || ''),
+      value: __value === undefined ? null : __value,
+    };
+  } finally {
+    delete globalThis[__resSym];
+    try { delete globalThis[__bindingName]; } catch (_) {}
+  }
+})()`;
+
+      const evalRes = (await this.sendRaw(
+        'Runtime.evaluate',
+        {
+          expression: wrappedExpr,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        sessionId,
+        timeoutMs + 2_500,
+      )) as {
+        result?: {
+          value?: {
+            __hi0ScriptOk?: boolean;
+            url?: string;
+            title?: string;
+            value?: unknown;
+          };
+        };
+        exceptionDetails?: {
+          text?: string;
+          exception?: { description?: string; value?: unknown };
+        };
+      };
+
+      await bridgeQueue.catch(() => undefined);
+
+      if (evalRes?.exceptionDetails) {
+        const errText =
+          evalRes.exceptionDetails.exception?.description ??
+          (typeof evalRes.exceptionDetails.exception?.value === 'string'
+            ? evalRes.exceptionDetails.exception.value
+            : undefined) ??
+          evalRes.exceptionDetails.text ??
+          'Browser script threw an exception';
+        const tab = this.tabs.get(targetId);
+        return {
+          ok: false,
+          targetId,
+          ...(tab?.url ? { url: tab.url } : {}),
+          ...(tab?.title ? { title: tab.title } : {}),
+          logs,
+          inputCount,
+          elapsedMs: Date.now() - startedAt,
+          ...(aborted ? { aborted: true } : {}),
+          error: redactSecretText(String(errText)).slice(0, 600),
+        };
+      }
+
+      const out = evalRes?.result?.value;
+      const tab = this.tabs.get(targetId);
+      return {
+        ok: !aborted,
+        targetId,
+        url: typeof out?.url === 'string' && out.url ? out.url : tab?.url,
+        title: typeof out?.title === 'string' ? out.title : tab?.title,
+        value: out?.value ?? null,
+        logs,
+        inputCount,
+        elapsedMs: Date.now() - startedAt,
+        ...(aborted ? { aborted: true, error: 'Script aborted or timed out' } : {}),
+      };
+    } catch (err) {
+      const tab = this.tabs.get(targetId);
+      return {
+        ok: false,
+        targetId,
+        ...(tab?.url ? { url: tab.url } : {}),
+        ...(tab?.title ? { title: tab.title } : {}),
+        logs,
+        inputCount,
+        elapsedMs: Date.now() - startedAt,
+        ...(aborted ? { aborted: true } : {}),
+        error: redactSecretText(err instanceof Error ? err.message : String(err)).slice(0, 600),
+      };
+    } finally {
+      clearTimeout(deadlineTimer);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+      this.runtimeBindingHandlers.delete(bindingName);
+      if (this.isRunning()) {
+        void this.sendRaw('Runtime.removeBinding', { name: bindingName }, sessionId, 1_500).catch(
+          () => undefined,
+        );
+      }
     }
   }
 }

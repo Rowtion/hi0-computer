@@ -202,8 +202,14 @@ export interface WlandStageProps {
   spiritOrbVoiceActive?: boolean;
   /** Active Virtual Desktop ID (`'home'` for Desktop 0, session ID for Task Desktop, `'ext:<client>'` for External MCP Agent). */
   activeDesktopId?: 'home' | string;
+  /** Session IDs of currently open Task Desktops (used to isolate Task Desktop tabs from Home Desktop). */
+  openTaskDesktopIds?: readonly string[];
   /** True while the floating Right Companion OS Sheet is open (gently nudges stage windows left). */
   companionOpen?: boolean;
+  /** Screen edge where the Companion OS Sheet is docked (`'right'` by default). */
+  companionSide?: 'left' | 'right';
+  /** True while a top floating strip (Top Agent-Spaces Bar / Dynamic Island banner) sits above the stage. */
+  topStripVisible?: boolean;
 }
 
 interface AgentWindowGeometry {
@@ -1131,7 +1137,10 @@ export const WlandStage = memo(function WlandStage({
   onFilesUploaded,
   spiritOrbVoiceActive = false,
   activeDesktopId,
+  openTaskDesktopIds,
   companionOpen = false,
+  companionSide = 'right',
+  topStripVisible = false,
 }: WlandStageProps) {
   const { t, locale } = useI18n();
   const [fileDropActive, setFileDropActive] = useState(false);
@@ -3509,6 +3518,8 @@ export const WlandStage = memo(function WlandStage({
   }, [
     hostBrowser.isHostBrowserMode,
     apiBrowserTabs,
+    activeDesktopId,
+    openTaskDesktopIds,
     browserActiveTabId,
     browserMinimized,
     browserMaximized,
@@ -3554,9 +3565,18 @@ export const WlandStage = memo(function WlandStage({
   }, [spatialTaskWindow]);
 
   const isHomeDesktop = activeDesktopId === 'home';
+  const openTaskDesktopIdSet = new Set(openTaskDesktopIds ?? []);
   const scopedBrowserTabs = (() => {
-    if (isHomeDesktop) return [] as BrowserTabItem[];
     if (!activeDesktopId) return apiBrowserTabs;
+    if (isHomeDesktop) {
+      // Home Desktop (Desktop 0) hosts Personal Agent fast-reflex & user-opened browser tabs:
+      // exclude only tabs explicitly owned by another open Task Desktop or External MCP Agent.
+      return apiBrowserTabs.filter(
+        (tab) =>
+          !tab.ownerClient &&
+          (!tab.ownerSessionId || !openTaskDesktopIdSet.has(tab.ownerSessionId)),
+      );
+    }
     if (activeDesktopId.startsWith('ext:')) {
       const targetClient = activeDesktopId.slice('ext:'.length);
       const owned = apiBrowserTabs.filter((tab) => tab.ownerClient === targetClient);
@@ -3565,10 +3585,16 @@ export const WlandStage = memo(function WlandStage({
     }
     const owned = apiBrowserTabs.filter((tab) => tab.ownerSessionId === activeDesktopId);
     if (owned.length > 0) return owned;
-    const anyOwnedByOthers = apiBrowserTabs.some((tab) => tab.ownerSessionId || tab.ownerClient);
-    return anyOwnedByOthers
-      ? apiBrowserTabs.filter((tab) => !tab.ownerSessionId && !tab.ownerClient)
-      : apiBrowserTabs;
+    // When a Task Desktop automates a shared Home/Main browser tab (e.g. a live webpage already
+    // open before the Task Desktop spawned), keep that shared tab visible inside the Task Desktop
+    // while still excluding tabs owned by OTHER open Task Desktops or external MCP clients.
+    return apiBrowserTabs.filter(
+      (tab) =>
+        !tab.ownerClient &&
+        (!tab.ownerSessionId ||
+          tab.ownerSessionId === activeDesktopId ||
+          !openTaskDesktopIdSet.has(tab.ownerSessionId)),
+    );
   })();
   const scopedBrowserActiveTabId =
     scopedBrowserTabs.some((tab) => tab.id === browserActiveTabId)
@@ -3579,12 +3605,11 @@ export const WlandStage = memo(function WlandStage({
     scopedBrowserTabs.length,
     browserPreferredLayout,
     hasSpatialDeliverable || hasTaskWindow,
-    unifiedSpatialStage && !isHomeDesktop ? waylandSpatialCards.length : 0,
+    unifiedSpatialStage ? waylandSpatialCards.length : 0,
   );
   const isFullscreenCanvasOverview =
     effectiveBrowserLayout === 'overview' && !showBrowserInstallGuide;
   const shouldRenderBrowserWindow =
-    !isHomeDesktop &&
     !browserMinimized &&
     ((hostBrowser.isHostBrowserMode && scopedBrowserTabs.length > 0) ||
       (showBrowserInstallGuide && !hostBrowser.isHostBrowserMode) ||
@@ -3657,14 +3682,14 @@ export const WlandStage = memo(function WlandStage({
   }, [browserMinimized, waylandSpatialCards]);
 
   useEffect(() => {
-    const tabCount = hostBrowser.isHostBrowserMode ? apiBrowserTabs.length : 0;
-    const titles = apiBrowserTabs
+    const tabCount = hostBrowser.isHostBrowserMode ? scopedBrowserTabs.length : 0;
+    const titles = scopedBrowserTabs
       .map((tab) => (tab.title || tab.url || '').trim())
       .filter(Boolean)
       .slice(0, 4);
     const rawStageItems: SpatialStageWindowItem[] = [
       ...(hostBrowser.isHostBrowserMode
-        ? apiBrowserTabs.map((tab): SpatialStageWindowItem => {
+        ? scopedBrowserTabs.map((tab): SpatialStageWindowItem => {
             const isNew = isNewTabBrowserUrl(tab.url);
             let host = '';
             if (!isNew && tab.url) {
@@ -3751,6 +3776,8 @@ export const WlandStage = memo(function WlandStage({
   }, [
     hostBrowser.isHostBrowserMode,
     apiBrowserTabs,
+    activeDesktopId,
+    openTaskDesktopIds,
     browserActiveTabId,
     browserMinimized,
     shouldRenderBrowserWindow,
@@ -4227,7 +4254,7 @@ export const WlandStage = memo(function WlandStage({
   const browserCanvasSafeInsets = isFullscreenSpatialStage
     ? {
         ...obstacleSafeInsets,
-        top: Math.max(obstacleSafeInsets.top, 56),
+        top: Math.max(obstacleSafeInsets.top, topStripVisible ? 124 : 84),
         bottom: Math.max(obstacleSafeInsets.bottom, 18),
       }
     : obstacleSafeInsets;
@@ -4314,6 +4341,7 @@ export const WlandStage = memo(function WlandStage({
       data-file-drag-active={fileDropActive ? 'true' : 'false'}
       data-desktop-home={isHomeDesktop ? 'true' : undefined}
       data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
       ref={stageRef}
       onDragEnter={handleStageDragEnter}
       onDragOver={handleStageDragOver}

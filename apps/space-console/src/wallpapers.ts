@@ -1221,14 +1221,11 @@ export function syncServerWallpaperState(
       showOfflineFallbackPreset();
       return;
     }
-    // Hub has no persisted wallpaper yet: publish our active wallpaper once ready so sibling windows match
-    if (state.shown) {
+    // Hub has no persisted wallpaper yet: publish our active wallpaper once ready so sibling windows match.
+    // Never poison the Hub with a temporary fallback placeholder (`solid-dark`) before a real photo loads.
+    if (state.shown && !state.shown.isFallback) {
       const shownFallbackId =
-        state.shown.kind === 'preset' && state.shown.key.startsWith('fallback:')
-          ? (state.shown.key.slice('fallback:'.length) as BuiltinWallpaperId)
-          : state.prefs.selection.kind === 'preset'
-            ? state.prefs.selection.id
-            : null;
+        state.prefs.selection.kind === 'preset' ? state.prefs.selection.id : null;
       publishWallpaperStateToHub(
         state.prefs.selection,
         state.shown.photo ?? null,
@@ -1285,6 +1282,7 @@ export function syncServerWallpaperState(
       selection: { kind: 'random' },
       ...(remote.activePhoto ? { lastPhotoId: remote.activePhoto.id } : {}),
     });
+    let shouldSelfHealRandomPhoto = false;
     if (remote.activePhoto) {
       const targetPhoto = remote.activePhoto;
       if (state.shown?.photo?.id === targetPhoto.id) return;
@@ -1302,9 +1300,20 @@ export function syncServerWallpaperState(
     } else if (remote.fallbackPresetId) {
       ++loadSeq;
       showPresetById(remote.fallbackPresetId, true);
+      shouldSelfHealRandomPhoto = isNavigatorOnline();
     } else {
       ++loadSeq;
       showOfflineFallbackPreset();
+      shouldSelfHealRandomPhoto = isNavigatorOnline();
+    }
+    if (shouldSelfHealRandomPhoto) {
+      // Self-heal random mode if an earlier offline/empty-cache boot persisted `activePhoto: null`
+      // so the desktop never stays permanently trapped on `solid-dark`.
+      window.setTimeout(() => {
+        if (state.prefs.selection.kind === 'random' && state.shown?.isFallback && isNavigatorOnline()) {
+          void rollRandom(true);
+        }
+      }, 0);
     }
   } finally {
     suppressHubPublish = false;
@@ -1409,12 +1418,16 @@ export function startWallpaperEngine(initialTheme: 'light' | 'dark' = 'dark'): v
       const seq = ++loadSeq;
       const ok = await rollFromCachedPool(seq, [state.prefs.lastPhotoId]);
       if (!ok && seq === loadSeq && !state.shown) {
-        const fbId = showOfflineFallbackPreset();
-        publishWallpaperStateToHub(state.prefs.selection, null, fbId);
+        showOfflineFallbackPreset();
+        if (isNavigatorOnline()) {
+          await rollRandom(true);
+        }
       }
     } else if (!state.shown) {
-      const fbId = showOfflineFallbackPreset();
-      publishWallpaperStateToHub(state.prefs.selection, null, fbId);
+      showOfflineFallbackPreset();
+      if (isNavigatorOnline()) {
+        await rollRandom(true);
+      }
     }
     if (isNavigatorOnline()) {
       void prefetchNextRandomPhoto([state.prefs.lastPhotoId, state.shown?.photo?.id]);

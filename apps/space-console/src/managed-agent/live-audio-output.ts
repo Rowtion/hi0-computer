@@ -490,6 +490,8 @@ export class LoopbackWebRtcPcmSink {
   private cancelPendingLoopback: (() => void) | null = null;
   private playbackActive = false;
   private playbackBlocked = false;
+  private workletBufferedMs = 0;
+  private workletUnderrunCount = 0;
   private disposed = false;
   private volume: number;
   private fallbackNextPlaySec = 0;
@@ -529,6 +531,10 @@ export class LoopbackWebRtcPcmSink {
 
   get audioElement(): HTMLAudioElement | null {
     return this.audioEl;
+  }
+
+  get underrunCount(): number {
+    return this.workletUnderrunCount;
   }
 
   private setPlaybackBlocked(blocked: boolean, error?: unknown): void {
@@ -681,6 +687,23 @@ export class LoopbackWebRtcPcmSink {
 
   isOutputActive(): boolean {
     return this.playbackActive || this.fallbackSources.size > 0;
+  }
+
+  /**
+   * Estimated real playout latency (ms) until a PCM frame enqueued *now* reaches the speaker.
+   * Combines the AudioWorklet ring-buffer / fallback AudioBufferSource backlog plus the
+   * localhost WebRTC Opus/jitter overhead when `activeRoute === 'webrtc_loopback'`.
+   */
+  getEstimatedPlayoutLatencyMs(): number {
+    if (this.disposed || this.isCtxClosed()) return 0;
+    const routeOverheadMs = this.activeRoute === 'webrtc_loopback' ? 120 : 24;
+    if (this.workletNode) {
+      return Math.max(0, this.workletBufferedMs) + routeOverheadMs;
+    }
+    if (this.fallbackNextPlaySec > this.ctx.currentTime) {
+      return Math.round((this.fallbackNextPlaySec - this.ctx.currentTime) * 1000) + routeOverheadMs;
+    }
+    return routeOverheadMs;
   }
 
   private isCtxClosed(): boolean {
@@ -1042,10 +1065,29 @@ export class LoopbackWebRtcPcmSink {
         numberOfOutputs: 1,
         outputChannelCount: [1],
       });
-      node.port.onmessage = (ev: MessageEvent<{ type?: string; playing?: boolean }>) => {
+      node.port.onmessage = (
+        ev: MessageEvent<{
+          type?: string;
+          playing?: boolean;
+          bufferedMs?: number;
+          underrunCount?: number;
+        }>,
+      ) => {
         if (this.disposed) return;
+        if (typeof ev.data?.bufferedMs === 'number' && Number.isFinite(ev.data.bufferedMs)) {
+          this.workletBufferedMs = Math.max(0, ev.data.bufferedMs);
+        }
+        if (
+          typeof ev.data?.underrunCount === 'number' &&
+          Number.isFinite(ev.data.underrunCount)
+        ) {
+          this.workletUnderrunCount = Math.max(0, Math.trunc(ev.data.underrunCount));
+        }
         if (ev.data?.type === 'state') {
           const next = Boolean(ev.data.playing);
+          if (!next) {
+            this.workletBufferedMs = 0;
+          }
           if (next !== this.playbackActive) {
             this.playbackActive = next;
             this.onPlaybackActiveChange?.(next);
@@ -1153,6 +1195,7 @@ export class LoopbackWebRtcPcmSink {
   /** Instant 0 ms barge-in flush (clears ring buffer with click-free 8 ms fade-out). */
   flush(): void {
     this.pendingBeforeWorklet.length = 0;
+    this.workletBufferedMs = 0;
     if (this.workletNode) {
       try {
         this.workletNode.port.postMessage({ type: 'flush' });
@@ -1684,9 +1727,9 @@ export class WebRtcPreRollAudioBridge {
     }
 
     const { pcmFrames: selected, speechSamples, durationMs } = trimmed;
-    // Append 950ms digital silence tail so Google server VAD cleanly finalizes the pre-connect utterance
-    // BEFORE `replaceTrack` transitions to the live room microphone floor.
-    const tailSilenceSamples = Math.round(PRE_ROLL_TARGET_RATE_HZ * 0.95);
+    // Pure full-duplex `gemini-live-duplex-1`: minimal 80ms crossfade tail (replacing the old 950ms
+    // turn-based VAD silence stall) so opening speech flows straight into the live hardware mic!
+    const tailSilenceSamples = Math.round(PRE_ROLL_TARGET_RATE_HZ * 0.08);
     const totalSamples = speechSamples + tailSilenceSamples;
 
     try {

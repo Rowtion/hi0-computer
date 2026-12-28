@@ -201,7 +201,7 @@ export type Hi0OrbDefaultInteraction = 'voice' | 'text';
 export interface Hi0SystemControlPatch {
   inspect?: boolean;
   voice?: Hi0LiveVoiceId;
-  voiceModel?: 'gemini-live-duplex-1' | 'gemini-live-1';
+  voiceModel?: 'gemini-live-duplex-1';
   orbDefaultInteraction?: Hi0OrbDefaultInteraction;
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
@@ -423,9 +423,6 @@ export function normalizeHi0SystemControlPatch(
   if (rawModel === 'gemini-live-duplex-1' || rawModel === 'duplex') {
     patch.voiceModel = 'gemini-live-duplex-1';
     hasField = true;
-  } else if (rawModel === 'gemini-live-1' || rawModel === 'standard') {
-    patch.voiceModel = 'gemini-live-1';
-    hasField = true;
   }
 
   const orbDefaultInteraction = normalizeOrbDefaultInteractionChoice(
@@ -638,7 +635,7 @@ export function normalizeHi0SystemControlPatch(
 }
 
 export interface InstantLiveSystemReflexMatch {
-  category: 'subtitles' | 'theme' | 'wallpaper' | 'voice';
+  category: 'subtitles' | 'theme' | 'wallpaper' | 'voice' | 'settings';
   signature: string;
   patch: Hi0SystemControlPatch;
 }
@@ -779,6 +776,28 @@ export function matchInstantLiveSystemReflex(
       category: 'wallpaper',
       signature: 'wallpaper:random',
       patch: { wallpaper: 'random' },
+    };
+  }
+
+  // 3b. Open/Close Settings (instant mid-utterance UI reflex)
+  if (
+    !INSTANT_HOWTO_GUARD_RE.test(clean) &&
+    /(?:打开|进|进入|看下|看一下|open|show).{0,4}(?:系统)?(?:设置|settings)/i.test(compactZh)
+  ) {
+    return {
+      category: 'settings',
+      signature: 'settings:general',
+      patch: { openSettings: 'general' },
+    };
+  }
+  if (
+    !INSTANT_HOWTO_GUARD_RE.test(clean) &&
+    /(?:关掉|关闭|退出|close).{0,4}(?:系统)?(?:设置|settings)/i.test(compactZh)
+  ) {
+    return {
+      category: 'settings',
+      signature: 'settings:close',
+      patch: { openSettings: 'close' },
     };
   }
 

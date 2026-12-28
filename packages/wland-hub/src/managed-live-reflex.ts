@@ -45,8 +45,16 @@ export interface LiveReflexHostBrowserLike {
   isEnabled(): boolean;
   isRunning(): boolean;
   getActiveTabId?(): string | null;
+  getStatus?(): {
+    viewport?: { width: number; height: number; dpr?: number };
+    screencastActive?: boolean;
+  };
+  getLatestScreencastJpeg?(
+    targetId?: string,
+  ): { buffer: Buffer; updatedAt: number } | null;
   shouldPreferForDesktopScreenshot?(visibleWaylandWindowCount: number): boolean;
   markWaylandActive?(): void;
+  closeAll?(): Promise<unknown>;
   launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
   openTab?(
     url: string,
@@ -136,6 +144,13 @@ export interface LiveReflexActuators {
   openUrlOrApp(input: GeminiLiveOpenUrlOrAppInput): Promise<Record<string, unknown>>;
   browserAction(input: GeminiLiveBrowserActionInput): Promise<Record<string, unknown>>;
   desktopInput(input: GeminiLiveDesktopInput): Promise<Record<string, unknown>>;
+  probeActivePageState(): Promise<Record<string, unknown> | null>;
+  stopActiveKeyBurst(): boolean;
+  isKeyBurstActive(): boolean;
+  adjustActiveKeyBurstSpeed(
+    mode: 'faster' | 'max' | 'slower',
+  ): { adjusted: boolean; intervalMs?: number };
+  getActiveKeyBurstIntervalMs(): number | null;
 }
 
 export interface RawDomPageSummary {
@@ -324,23 +339,31 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     const st = window.getComputedStyle(el);
     return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
   };
-  const extractButtonsIn = (root, cap = 10) => {
+  const extractButtonsIn = (root, cap = 14) => {
     const out = [];
     const seen = new Set();
-    const els = root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a, div, span');
-    for (const el of els) {
-      if (out.length >= cap) break;
-      if (!isVisible(el)) continue;
-      const tag = el.tagName;
-      if (tag === 'DIV' || tag === 'SPAN') {
-        if (el.children.length > 2) continue;
-        if (window.getComputedStyle(el).cursor !== 'pointer') continue;
+    const collect = (els, checkPointer) => {
+      for (const el of els) {
+        if (out.length >= cap) break;
+        if (!isVisible(el)) continue;
+        if (el.disabled === true || el.getAttribute?.('aria-disabled') === 'true') continue;
+        if (checkPointer) {
+          const tag = el.tagName;
+          if (tag === 'DIV' || tag === 'SPAN') {
+            if (el.children.length > 2) continue;
+            if (window.getComputedStyle(el).cursor !== 'pointer') continue;
+          }
+        }
+        const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 44);
+        if (label.length >= 2 && label.length <= 40 && !seen.has(label)) {
+          seen.add(label);
+          out.push(label);
+        }
       }
-      const label = clean(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('value'), 44);
-      if (label.length >= 2 && label.length <= 40 && !seen.has(label)) {
-        seen.add(label);
-        out.push(label);
-      }
+    };
+    collect(root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]'), false);
+    if (out.length < cap) {
+      collect(root.querySelectorAll('a, div, span'), true);
     }
     return out;
   };
@@ -350,12 +373,30 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'),
   );
   for (const el of document.querySelectorAll('div, section')) {
-    if (dialogCandidates.length >= 8) break;
+    if (dialogCandidates.length >= 10) break;
     if (!isVisible(el)) continue;
+    if (el.matches('header, nav, footer, aside') || el.closest('header, nav, footer, aside')) continue;
     const st = window.getComputedStyle(el);
-    if ((st.position === 'fixed' || st.position === 'absolute') && parseInt(st.zIndex || '0', 10) >= 10) {
-      const r = el.getBoundingClientRect();
-      if (r.width >= 180 && r.width <= window.innerWidth * 0.94 && r.height >= 80 && r.height <= window.innerHeight * 0.9) {
+    const z = parseInt(st.zIndex || '0', 10);
+    const r = el.getBoundingClientRect();
+    const isOverlayBg =
+      (st.backdropFilter && st.backdropFilter !== 'none') ||
+      /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0?\.[1-9]\d*\s*\)/.test(st.backgroundColor || '');
+    if (st.position === 'fixed' && z >= 5 && r.width >= 180 && r.height >= 80) {
+      const txtLen = clean(el.innerText || el.textContent, 460).length;
+      if (txtLen > 0 && txtLen <= 420) {
+        dialogCandidates.push(el);
+      }
+    } else if (
+      st.position === 'absolute' &&
+      (z >= 10 || isOverlayBg) &&
+      r.width >= 180 &&
+      r.width <= window.innerWidth * 0.94 &&
+      r.height >= 80 &&
+      r.height <= window.innerHeight * 0.9
+    ) {
+      const txtLen = clean(el.innerText || el.textContent, 360).length;
+      if (txtLen > 0 && txtLen <= 320) {
         dialogCandidates.push(el);
       }
     }
@@ -370,7 +411,16 @@ const PROBE_INTERACTIVE_STATE_EXPR = `(() => {
     }
   }
 
-  const visibleButtons = extractButtonsIn(document, 10);
+  const rawVisibleButtons = extractButtonsIn(document, 14);
+  const visibleButtons = [];
+  const vbSeen = new Set();
+  for (const b of [...(activeDialog ? activeDialog.buttons : []), ...rawVisibleButtons]) {
+    if (visibleButtons.length >= 14) break;
+    if (!vbSeen.has(b)) {
+      vbSeen.add(b);
+      visibleButtons.push(b);
+    }
+  }
   const hasPasswordField = Array.from(
     document.querySelectorAll('input[type="password"], input[autocomplete="current-password"], input[autocomplete="new-password"]'),
   ).some(isVisible);
@@ -914,7 +964,7 @@ function formatGroundedProbeFields(
     : null;
   const visibleButtons = (after.visibleButtons ?? [])
     .map((b) => redactSecretText(b).slice(0, 44))
-    .slice(0, 10);
+    .slice(0, 14);
   const liveStateSummary = after.liveStateSummary
     ? redactSecretText(after.liveStateSummary).slice(0, 320)
     : undefined;
@@ -951,6 +1001,12 @@ function formatGroundedProbeFields(
     uiChanged,
     ...(activeDialog ? { activeDialog } : {}),
     ...(dialogOpened ? { dialogOpened: true } : {}),
+    ...(dialogOpened && activeDialog && activeDialog.buttons.length > 0
+      ? {
+          nextStepHint:
+            'A dialog opened on screen. If you intend to complete the action, call browser_action({ action: "click_text", text: "<button label>" }) with one of activeDialog.buttons.',
+        }
+      : {}),
     ...(after.hasPasswordField ? { hasPasswordField: true } : {}),
     ...(urlChanged ? { urlChanged } : {}),
     ...(titleChanged ? { titleChanged } : {}),
@@ -1007,7 +1063,32 @@ const CDP_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?
 
 export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveReflexActuators {
   let actionCounter = 0;
-  const settleDelayMs = Math.max(0, deps.postActionSettleMs ?? 95);
+  const settleDelayMs = Math.max(0, deps.postActionSettleMs ?? 45);
+  let activeKeyBurstControl: {
+    cancel: () => void;
+    adjustSpeed: (mode: 'faster' | 'max' | 'slower') => number;
+    getIntervalMs: () => number;
+  } | null = null;
+  let lastFocusedKeyTargetId: string | null = null;
+  const stopActiveKeyBurst = (): boolean => {
+    if (!activeKeyBurstControl) return false;
+    const ctrl = activeKeyBurstControl;
+    activeKeyBurstControl = null;
+    ctrl.cancel();
+    return true;
+  };
+  const isKeyBurstActive = (): boolean => activeKeyBurstControl !== null;
+  const adjustActiveKeyBurstSpeed = (
+    mode: 'faster' | 'max' | 'slower',
+  ): { adjusted: boolean; intervalMs?: number } => {
+    if (!activeKeyBurstControl) return { adjusted: false };
+    return {
+      adjusted: true,
+      intervalMs: activeKeyBurstControl.adjustSpeed(mode),
+    };
+  };
+  const getActiveKeyBurstIntervalMs = (): number | null =>
+    activeKeyBurstControl ? activeKeyBurstControl.getIntervalMs() : null;
 
   const notifyVisualMutation = async (): Promise<void> => {
     if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return;
@@ -1344,13 +1425,48 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       // Never block desktop actuation on visual pointer telemetry
     }
   };
-  const labelForUrl = (rawUrl: string): string => {
-    try {
-      const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
-      return parsed.hostname.replace(/^www\./, '') || rawUrl;
-    } catch {
-      return rawUrl.slice(0, 36);
-    }
+
+  const focusInteractiveSurface = async (
+    cdpCommand: <R = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+      targetId?: string,
+      options?: CdpCallOptions,
+    ) => Promise<CdpCommandResult<R>>,
+    targetId?: string,
+  ): Promise<void> => {
+    await evalCdpJson(
+      cdpCommand,
+      `(() => {
+        if (typeof window.focus === 'function') window.focus();
+        const a = document.activeElement;
+        const tag = a && a.tagName ? String(a.tagName).toUpperCase() : '';
+        const isTextInput =
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          Boolean(a && a.isContentEditable);
+        if (
+          a &&
+          !isTextInput &&
+          (tag === 'BUTTON' || tag === 'A' || a.getAttribute?.('role') === 'button')
+        ) {
+          if (typeof a.blur === 'function') a.blur();
+        }
+        const cur = document.activeElement;
+        if (!cur || cur === document.documentElement || cur === document.body) {
+          const c = document.querySelector(
+            'canvas, [role="application"], [tabindex]:not(button):not(a)',
+          );
+          if (c && typeof c.focus === 'function') c.focus({ preventScroll: true });
+          else if (document.body && typeof document.body.focus === 'function') {
+            document.body.focus({ preventScroll: true });
+          }
+        }
+        return true;
+      })()`,
+      targetId,
+    );
   };
 
   return {
@@ -1410,6 +1526,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       if (searchTargetUrls.length > 0 || explicitRawUrls.length > 0) {
+        stopActiveKeyBurst();
+        lastFocusedKeyTargetId = null;
         const normalizedUrls: string[] = [];
         const seenNormalized = new Set<string>();
         const pushNormalized = (norm: string | null) => {
@@ -1433,18 +1551,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
-
-        const primaryOpenLabel =
-          searchQueries[0] || labelForUrl(normalizedUrls[0]!);
-        emitPointer({
-          summary: isZhUi() ? `打开 ${primaryOpenLabel}` : `Opening ${primaryOpenLabel}`,
-          tool: 'app_launch',
-          windowKey: deps.hostBrowser?.isRunning() ? 'host-browser' : 'stage',
-          kind: 'move',
-          x: 560,
-          y: 120,
-          durationMs: 2600,
-        });
 
         const openSingleUrlTarget = async (
           normalizedUrl: string,
@@ -1893,18 +1999,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           }
 
           await notifyVisualMutation();
-          const readTitle = (summary.pageTitle || labelForUrl(summary.url || singleUrl)).slice(0, 32);
-          emitPointer({
-            summary: isZhUi() ? `浏览 ${readTitle}` : `Reading ${readTitle}`,
-            tool: 'ui_pointer',
-            windowKey: 'host-browser',
-            kind: 'drag',
-            x: 740,
-            y: 350,
-            from: { x: 340, y: 210 },
-            to: { x: 740, y: 350 },
-            durationMs: 780,
-          });
 
           return {
             ok: true,
@@ -2144,18 +2238,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
         await notifyVisualMutation();
         const lead = finalSources[0]!;
-        const leadTitle = (lead.pageTitle || labelForUrl(lead.url)).slice(0, 32);
-        emitPointer({
-          summary: isZhUi() ? `浏览 ${leadTitle}` : `Reading ${leadTitle}`,
-          tool: 'ui_pointer',
-          windowKey: 'host-browser',
-          kind: 'drag',
-          x: 740,
-          y: 350,
-          from: { x: 340, y: 210 },
-          to: { x: 740, y: 350 },
-          durationMs: 780,
-        });
         return {
           ok: true,
           actionSeq,
@@ -2181,15 +2263,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       const resolvedApp = resolveReflexAppId(rawApp);
-      emitPointer({
-        summary: isZhUi() ? `打开 ${resolvedApp}` : `Opening ${resolvedApp}`,
-        tool: 'app_launch',
-        windowKey: 'stage',
-        kind: 'move',
-        x: 620,
-        y: 180,
-        durationMs: 2200,
-      });
       if (resolvedApp === 'chromium' && deps.hostBrowser?.isEnabled()) {
         const res = await deps.hostBrowser.launchApp('chromium');
         if (res && !res.ok) {
@@ -2251,6 +2324,77 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         };
       }
 
+      if (input.action === 'close') {
+        stopActiveKeyBurst();
+        lastFocusedKeyTargetId = null;
+        if (deps.hostBrowser?.isRunning()) {
+          const activeId = deps.hostBrowser.getActiveTabId?.() || '';
+          if (activeId && typeof deps.hostBrowser.closeTab === 'function') {
+            await deps.hostBrowser.closeTab(activeId).catch(() => null);
+          } else if (typeof deps.hostBrowser.closeAll === 'function') {
+            await deps.hostBrowser.closeAll().catch(() => null);
+          } else {
+            const hbTargets = await runCdpTargets(deps.hostBrowser.cdpTargets);
+            const fallbackId = hbTargets.ok
+              ? pickActiveOrPrimaryPageTarget(hbTargets.targets, activeId)?.targetId
+              : undefined;
+            if (fallbackId) {
+              await runCdpCommand(deps.hostBrowser.cdpCommand, 'Target.closeTarget', {
+                targetId: fallbackId,
+              });
+            }
+          }
+          void notifyVisualMutation();
+          return {
+            ok: true,
+            actionSeq,
+            action: 'close',
+            closed: true,
+            elapsedMs: Date.now() - startedAt,
+          };
+        }
+        const closeCdpBackend = resolveCdpBackend();
+        if (closeCdpBackend) {
+          const closeTargets = await runCdpTargets(closeCdpBackend.cdpTargets);
+          const closeTargetId = closeTargets.ok
+            ? pickActiveOrPrimaryPageTarget(closeTargets.targets, closeCdpBackend.getActiveTabId())
+                ?.targetId
+            : undefined;
+          if (closeTargetId) {
+            await runCdpCommand(closeCdpBackend.cdpCommand, 'Target.closeTarget', {
+              targetId: closeTargetId,
+            });
+            void notifyVisualMutation();
+            return {
+              ok: true,
+              actionSeq,
+              action: 'close',
+              closed: true,
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
+        }
+        const shadow = deps.getShadow?.();
+        if (shadow) {
+          await shadow.pointerAction({ action: 'key', key: 'Alt+F4' }).catch(() => undefined);
+          void notifyVisualMutation();
+          return {
+            ok: true,
+            actionSeq,
+            action: 'close',
+            closed: true,
+            elapsedMs: Date.now() - startedAt,
+          };
+        }
+        return {
+          ok: false,
+          actionSeq,
+          action: 'close',
+          error: 'no_active_window',
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+
       const cdpBackend = resolveCdpBackend();
       if (!cdpBackend) {
         return {
@@ -2279,17 +2423,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       )?.targetId;
 
       if (input.action === 'read_page') {
-        emitPointer({
-          summary: isZhUi() ? '浏览页面内容' : 'Reading page',
-          tool: 'ui_pointer',
-          windowKey: 'host-browser',
-          kind: 'drag',
-          x: 760,
-          y: 370,
-          from: { x: 330, y: 210 },
-          to: { x: 760, y: 370 },
-          durationMs: 700,
-        });
         const [raw, interactive] = await Promise.all([
           evalCdpJson<RawDomPageSummary>(
             cdpBackend.cdpCommand,
@@ -2393,6 +2526,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       if (input.action === 'click_text') {
+        stopActiveKeyBurst();
+        lastFocusedKeyTargetId = null;
         const query = (input.text ?? '').trim();
         if (!query) {
           return {
@@ -2408,16 +2543,55 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         void runCdpCommand(cdpBackend.cdpCommand, 'Page.bringToFront', {}, targetId);
 
         const resolveExpr = `((needleRaw) => {
-          const needle = String(needleRaw || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-          if (!needle) return { found: false };
+          const cleanStr = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+          const normStr = (s) =>
+            cleanStr(s)
+              .toLowerCase()
+              .replace(/^[^\\p{L}\\p{N}]+|[^\\p{L}\\p{N}]+$/gu, '')
+              .replace(/\\s+/g, ' ')
+              .trim();
+          const needle = cleanStr(needleRaw).toLowerCase();
+          const needleNorm = normStr(needleRaw);
+          if (!needle && !needleNorm) return { found: false };
           const isVisible = (el) => {
             if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+            if (el.disabled === true || el.getAttribute?.('aria-disabled') === 'true') return false;
             const r = el.getBoundingClientRect();
             if (r.width < 2 || r.height < 2) return false;
             const st = window.getComputedStyle(el);
             return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0.04;
           };
-          const primarySelector = 'a, button, [role="button"], [role="link"], input[type="submit"], input[type="button"], summary';
+          const isInModalOrOverlay = (el) => {
+            if (el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) return true;
+            let p = el;
+            for (let i = 0; i < 8 && p && p !== document.body; i += 1) {
+              if (p.matches('header, nav, footer, aside')) return false;
+              const st = window.getComputedStyle(p);
+              const z = parseInt(st.zIndex || '0', 10);
+              const isOverlayBg =
+                (st.backdropFilter && st.backdropFilter !== 'none') ||
+                /rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0?\.[1-9]\d*\s*\)/.test(st.backgroundColor || '');
+              if (st.position === 'fixed' && z >= 5) return true;
+              if (st.position === 'absolute' && (z >= 10 || isOverlayBg)) return true;
+              p = p.parentElement;
+            }
+            return false;
+          };
+          const isTopMostInViewport = (el, r) => {
+            if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) {
+              return true;
+            }
+            const cx = Math.max(0, Math.min(window.innerWidth - 1, Math.round(r.left + r.width / 2)));
+            const cy = Math.max(0, Math.min(window.innerHeight - 1, Math.round(r.top + r.height / 2)));
+            const stack =
+              typeof document.elementsFromPoint === 'function'
+                ? document.elementsFromPoint(cx, cy)
+                : [];
+            const hit = stack[0] || null;
+            if (!hit) return true;
+            return hit === el || el.contains(hit) || hit.contains(el);
+          };
+          const primarySelector = 'button, [role="button"], input[type="submit"], input[type="button"], a, [role="link"], summary';
           const candidates = Array.from(document.querySelectorAll(primarySelector));
           for (const el of document.querySelectorAll('div, span, label')) {
             if (el.children.length > 2 || !isVisible(el)) continue;
@@ -2436,21 +2610,25 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               el.getAttribute('aria-label') ||
               el.getAttribute('value') ||
               '';
-            const label = String(rawLabel).replace(/\\s+/g, ' ').trim();
+            const label = cleanStr(rawLabel);
             if (!label || label.length > 140) continue;
             const lower = label.toLowerCase();
+            const labelNorm = normStr(label);
             let rank = 99;
             if (lower === needle) rank = 0;
-            else if (lower.startsWith(needle)) rank = 2;
-            else if (lower.includes(needle)) rank = 4;
+            else if (needleNorm && labelNorm === needleNorm) rank = 1;
+            else if (lower.startsWith(needle) || (needleNorm && labelNorm.startsWith(needleNorm))) rank = 2;
+            else if (lower.includes(needle) || (needleNorm && labelNorm.includes(needleNorm))) rank = 4;
             if (rank >= 99) continue;
-            const inDialog = Boolean(el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
-            const score = rank - (inDialog ? 1 : 0);
+            const inDialog = isInModalOrOverlay(el);
+            const r = el.getBoundingClientRect();
+            const topMost = isTopMostInViewport(el, r);
+            const score = rank - (inDialog ? 10 : 0) + (topMost ? 0 : 50);
             if (score < bestScore) {
               best = el;
               bestScore = score;
               bestLabel = label;
-              if (score <= -1) break;
+              if (score <= -10) break;
             }
           }
           if (!best) return { found: false };
@@ -2535,7 +2713,10 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         await evalCdpJson(
           cdpBackend.cdpCommand,
           `((pt) => {
-            const el = document.elementFromPoint(pt.x, pt.y);
+            const raw = document.elementFromPoint(pt.x, pt.y);
+            const el = raw && typeof raw.closest === 'function'
+              ? (raw.closest('button, a, [role="button"], [role="link"]') || raw)
+              : raw;
             if (el && typeof el.click === 'function') el.click();
             return true;
           })(${JSON.stringify({ x: resolvedTarget.cx ?? 0, y: resolvedTarget.cy ?? 0 })})`,
@@ -2639,6 +2820,13 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           afterProbe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
         }
 
+        // Release focus from clicked buttons (without touching text inputs) when no dialog
+        // remains open so subsequent keyboard inputs land directly on the interactive surface.
+        if (!afterProbe?.activeDialog) {
+          await focusInteractiveSurface(cdpBackend.cdpCommand, targetId);
+          lastFocusedKeyTargetId = targetId ?? null;
+        }
+
         await notifyVisualMutation();
 
         return {
@@ -2654,6 +2842,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       if (input.action === 'reload') {
+        stopActiveKeyBurst();
+        lastFocusedKeyTargetId = null;
         emitPointer({
           summary: isZhUi() ? '刷新页面' : 'Reloading page',
           tool: 'ui_pointer',
@@ -2675,6 +2865,8 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       if (input.action === 'back' || input.action === 'forward') {
+        stopActiveKeyBurst();
+        lastFocusedKeyTargetId = null;
         const hist = await runCdpCommand<{
           currentIndex?: number;
           entries?: Array<{ id: number; url?: string; title?: string }>;
@@ -2740,9 +2932,59 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       };
     },
 
+    async probeActivePageState(): Promise<Record<string, unknown> | null> {
+      if (isExplicitPrivacyTakeoverActive(deps.arbiter)) return null;
+      const cdpBackend = resolveCdpBackend();
+      if (!cdpBackend) return null;
+      const knownActiveId = cdpBackend.getActiveTabId?.() || '';
+      let targetId: string | undefined = knownActiveId || undefined;
+      if (!targetId) {
+        const targetsRes = await runCdpTargets(cdpBackend.cdpTargets);
+        if (!targetsRes.ok) return null;
+        targetId = pickActiveOrPrimaryPageTarget(targetsRes.targets, knownActiveId)?.targetId;
+      }
+      const probe = await probeInteractivePage(cdpBackend.cdpCommand, targetId);
+      if (!probe || !probe.__hi0InteractiveProbe) return null;
+      return {
+        url: redactSecretText(probe.url ?? '').slice(0, 320),
+        title: redactSecretText(probe.title ?? '').slice(0, 180),
+        activeDialog: probe.activeDialog
+          ? {
+              text: redactSecretText(probe.activeDialog.text).slice(0, 200),
+              buttons: (probe.activeDialog.buttons ?? [])
+                .map((b) => redactSecretText(b).slice(0, 44))
+                .slice(0, 6),
+            }
+          : null,
+        visibleButtons: (probe.visibleButtons ?? [])
+          .map((b) => redactSecretText(b).slice(0, 44))
+          .slice(0, 14),
+        ...(probe.liveStateSummary
+          ? { liveStateSummary: redactSecretText(probe.liveStateSummary).slice(0, 320) }
+          : {}),
+      };
+    },
+
+    stopActiveKeyBurst,
+    isKeyBurstActive,
+    adjustActiveKeyBurstSpeed,
+    getActiveKeyBurstIntervalMs,
+
     async desktopInput(input: GeminiLiveDesktopInput): Promise<Record<string, unknown>> {
       const startedAt = Date.now();
       const actionSeq = ++actionCounter;
+      if (input.action === 'stop') {
+        const stopped = stopActiveKeyBurst();
+        return {
+          ok: true,
+          actionSeq,
+          action: 'stop',
+          stopped,
+          elapsedMs: Date.now() - startedAt,
+        };
+      }
+      // Any new explicit desktop input supersedes any running autonomous repeating key burst
+      stopActiveKeyBurst();
       if (isExplicitPrivacyTakeoverActive(deps.arbiter)) {
         return {
           ok: false,
@@ -2771,25 +3013,33 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           opts?: CdpCallOptions,
         ) => hb.cdpCommand<R>(method, params, tid, opts);
 
-        const targetsRes = await runCdpTargets(hbCdpTargets);
-        if (!targetsRes.ok && targetsRes.timedOut) {
-          return {
-            ok: false,
-            actionSeq,
-            action: input.action,
-            error: redactSecretText(targetsRes.error),
-            elapsedMs: Date.now() - startedAt,
-          };
+        const knownActiveId = hb.getActiveTabId?.() || '';
+        let targetId: string | undefined = knownActiveId || undefined;
+        if (!targetId) {
+          const targetsRes = await runCdpTargets(hbCdpTargets);
+          if (!targetsRes.ok && targetsRes.timedOut) {
+            return {
+              ok: false,
+              actionSeq,
+              action: input.action,
+              error: redactSecretText(targetsRes.error),
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
+          const targets = targetsRes.ok ? targetsRes.targets : [];
+          targetId = pickActiveOrPrimaryPageTarget(targets, knownActiveId)?.targetId;
         }
-        const targets = targetsRes.ok ? targetsRes.targets : [];
-        const targetId = pickActiveOrPrimaryPageTarget(
-          targets,
-          hb.getActiveTabId?.(),
-        )?.targetId;
-        const beforeProbe = await probeInteractivePage(hbCdpCommand, targetId);
+        const isFastKeyBurst =
+          input.action === 'key' &&
+          ((Array.isArray(input.keys) && input.keys.length > 0) ||
+            (typeof input.repeat === 'number' && input.repeat > 1));
+        const beforeProbe = isFastKeyBurst
+          ? null
+          : await probeInteractivePage(hbCdpCommand, targetId);
         void runCdpCommand(hbCdpCommand, 'Page.bringToFront', {}, targetId);
 
         if (input.action === 'click') {
+          lastFocusedKeyTargetId = null;
           if (typeof input.x !== 'number' || typeof input.y !== 'number') {
             return {
               ok: false,
@@ -2971,8 +3221,17 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
         }
 
         if (input.action === 'key') {
-          const rawKey = (input.key ?? '').trim();
-          if (!rawKey) {
+          const keySeq = (
+            input.keys && input.keys.length > 0
+              ? input.keys
+              : input.key
+                ? [input.key]
+                : []
+          )
+            .map((k) => k.trim())
+            .filter(Boolean)
+            .slice(0, 32);
+          if (keySeq.length === 0) {
             return {
               ok: false,
               actionSeq,
@@ -2982,94 +3241,228 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             };
           }
 
-          // Ensure document/game surface holds keyboard focus before dispatching key events
-          if (beforeProbe) {
-            await evalCdpJson(
-              deps.hostBrowser.cdpCommand,
-              `(() => {
-                if (typeof window.focus === 'function') window.focus();
-                const a = document.activeElement;
-                if (!a || a === document.documentElement) {
-                  const c = document.querySelector('canvas, [tabindex]');
-                  if (c && typeof c.focus === 'function') c.focus({ preventScroll: true });
-                  else if (document.body && typeof document.body.focus === 'function') document.body.focus({ preventScroll: true });
-                }
-                return true;
-              })()`,
-              targetId,
-            );
-          }
-
-          const mapped =
-            CDP_KEY_MAP[rawKey.toLowerCase()] ??
-            (rawKey.length === 1
-              ? {
-                  key: rawKey,
-                  code: /^[a-z]$/i.test(rawKey) ? `Key${rawKey.toUpperCase()}` : '',
-                  vk: rawKey.toUpperCase().charCodeAt(0),
-                  text: rawKey,
-                }
-              : { key: rawKey, code: rawKey, vk: 0 });
-          const keyCommands: CdpBatchCommand[] = [
-            {
-              method: 'Input.dispatchKeyEvent',
-              params: {
-                type: mapped.text ? 'rawKeyDown' : 'keyDown',
-                key: mapped.key,
-                ...(mapped.code ? { code: mapped.code } : {}),
-                ...(mapped.vk
-                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                  : {}),
-              },
-            },
-            ...(mapped.text
-              ? [
-                  {
-                    method: 'Input.dispatchKeyEvent',
-                    params: { type: 'char', text: mapped.text, key: mapped.key },
-                  },
-                ]
-              : []),
-            {
-              method: 'Input.dispatchKeyEvent',
-              params: {
-                type: 'keyUp',
-                key: mapped.key,
-                ...(mapped.code ? { code: mapped.code } : {}),
-                ...(mapped.vk
-                  ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
-                  : {}),
-              },
-            },
-          ];
-          const keyRes = await dispatchCdpBatch(deps.hostBrowser, keyCommands, targetId);
-          if (!keyRes.ok && isCdpTimeoutError(keyRes.error)) {
+          // Intercept OS window/tab close chords (`Alt+F4`, `Ctrl+W`, `Meta+W`, `Cmd+W`) on
+          // headless Host Browser so closing via shortcut closes the real tab/window cleanly.
+          if (
+            keySeq.length === 1 &&
+            /^(alt\+f4|(?:ctrl|control|meta|cmd|command)\+w)$/i.test(keySeq[0]!)
+          ) {
+            lastFocusedKeyTargetId = null;
+            const activeId = targetId || deps.hostBrowser.getActiveTabId?.() || '';
+            if (activeId && typeof deps.hostBrowser.closeTab === 'function') {
+              await deps.hostBrowser.closeTab(activeId).catch(() => null);
+            } else if (typeof deps.hostBrowser.closeAll === 'function') {
+              await deps.hostBrowser.closeAll().catch(() => null);
+            }
+            void notifyVisualMutation();
             return {
-              ok: false,
+              ok: true,
               actionSeq,
               action: 'key',
-              key: rawKey,
-              error: redactSecretText(keyRes.error ?? 'cdp_timeout'),
+              key: keySeq[0],
+              closed: true,
               elapsedMs: Date.now() - startedAt,
             };
           }
 
-          if (beforeProbe && settleDelayMs > 0) {
+          const repeatCount =
+            typeof input.repeat === 'number' && Number.isFinite(input.repeat)
+              ? Math.max(1, Math.min(80, Math.round(input.repeat)))
+              : 1;
+          const intervalMs =
+            typeof input.intervalMs === 'number' && Number.isFinite(input.intervalMs)
+              ? Math.max(15, Math.min(800, Math.round(input.intervalMs)))
+              : 45;
+
+          const buildCdpCommandsForKey = (rawKey: string): CdpBatchCommand[] => {
+            const mapped =
+              CDP_KEY_MAP[rawKey.toLowerCase()] ??
+              (rawKey.length === 1
+                ? {
+                    key: rawKey,
+                    code: /^[a-z]$/i.test(rawKey) ? `Key${rawKey.toUpperCase()}` : '',
+                    vk: rawKey.toUpperCase().charCodeAt(0),
+                    text: rawKey,
+                  }
+                : { key: rawKey, code: rawKey, vk: 0 });
+            return [
+              {
+                method: 'Input.dispatchKeyEvent',
+                params: {
+                  type: mapped.text ? 'rawKeyDown' : 'keyDown',
+                  key: mapped.key,
+                  ...(mapped.code ? { code: mapped.code } : {}),
+                  ...(mapped.vk
+                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                    : {}),
+                },
+              },
+              ...(mapped.text
+                ? [
+                    {
+                      method: 'Input.dispatchKeyEvent',
+                      params: { type: 'char', text: mapped.text, key: mapped.key },
+                    },
+                  ]
+                : []),
+              {
+                method: 'Input.dispatchKeyEvent',
+                params: {
+                  type: 'keyUp',
+                  key: mapped.key,
+                  ...(mapped.code ? { code: mapped.code } : {}),
+                  ...(mapped.vk
+                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                    : {}),
+                },
+              },
+            ];
+          };
+
+          // Ensure document/game surface holds keyboard focus lazily once per targetId
+          // (reset after clicks/navigations so Play Again / Start New Game buttons never trap
+          // keyboard focus) while keeping rapid follow-up key calls <20ms with zero CDP eval hop.
+          const targetFocusKey = targetId ?? '__active__';
+          if (lastFocusedKeyTargetId !== targetFocusKey) {
+            lastFocusedKeyTargetId = targetFocusKey;
+            await focusInteractiveSurface(deps.hostBrowser.cdpCommand, targetId);
+          }
+
+          const totalKeys = Math.min(400, keySeq.length * repeatCount);
+          const isContinuousBurst = repeatCount > 1 || totalKeys > 6;
+
+          if (isContinuousBurst) {
+            // Non-blocking autonomous burst so full-duplex voice stays 100% responsive to
+            // real-time speed changes ("go faster" / "even faster") or instant "stop" / "close".
+            let cancelled = false;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            let currentIntervalMs = intervalMs;
+            let burstDeadline = Date.now() + 25_000;
+            let stepIdx = 0;
+            let lastVisionAt = Date.now();
+            const burstTargetId = targetId;
+            const cancelThis = () => {
+              cancelled = true;
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+            };
+            const runNextStep = () => {
+              const liveActiveId = deps.hostBrowser?.getActiveTabId?.() ?? null;
+              const tabSwitchedAway = Boolean(
+                burstTargetId && liveActiveId && liveActiveId !== burstTargetId,
+              );
+              if (
+                cancelled ||
+                stepIdx >= totalKeys ||
+                Date.now() >= burstDeadline ||
+                tabSwitchedAway ||
+                isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+                !deps.hostBrowser?.isRunning()
+              ) {
+                if (activeKeyBurstControl === ctrl) {
+                  activeKeyBurstControl = null;
+                }
+                void notifyVisualMutation();
+                return;
+              }
+              const k = keySeq[stepIdx % keySeq.length]!;
+              stepIdx += 1;
+              void dispatchCdpBatch(deps.hostBrowser, buildCdpCommandsForKey(k), burstTargetId)
+                .then(() => {
+                  if (cancelled) return;
+                  const now = Date.now();
+                  if (now - lastVisionAt >= 650) {
+                    lastVisionAt = now;
+                    void notifyVisualMutation();
+                  }
+                  timer = setTimeout(runNextStep, currentIntervalMs);
+                })
+                .catch(() => {
+                  if (activeKeyBurstControl === ctrl) {
+                    activeKeyBurstControl = null;
+                  }
+                });
+            };
+            const ctrl = {
+              cancel: cancelThis,
+              adjustSpeed: (mode: 'faster' | 'max' | 'slower') => {
+                if (mode === 'max') {
+                  currentIntervalMs = 15;
+                } else if (mode === 'faster') {
+                  currentIntervalMs = Math.max(15, Math.round(currentIntervalMs * 0.5));
+                } else {
+                  currentIntervalMs = Math.min(600, Math.round(currentIntervalMs * 1.8));
+                }
+                burstDeadline = Math.max(burstDeadline, Date.now() + 12_000);
+                // If a slow timer is currently sleeping, reschedule immediately so speed-up feels instant!
+                if (!cancelled && timer && mode !== 'slower') {
+                  clearTimeout(timer);
+                  timer = setTimeout(runNextStep, currentIntervalMs);
+                }
+                return currentIntervalMs;
+              },
+              getIntervalMs: () => currentIntervalMs,
+            };
+            activeKeyBurstControl = ctrl;
+            runNextStep();
+            return {
+              ok: true,
+              actionSeq,
+              action: 'key',
+              mode: 'continuous_burst',
+              keys: keySeq,
+              intervalMs: currentIntervalMs,
+              repeat: repeatCount,
+              totalScheduled: totalKeys,
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
+
+          // Synchronous fast single key or short burst (e.g. ["ArrowLeft", "ArrowDown"])
+          let lastRes: { ok: boolean; error?: string } = { ok: true };
+          for (let i = 0; i < keySeq.length; i += 1) {
+            if (i > 0) {
+              await sleep(intervalMs);
+            }
+            lastRes = await dispatchCdpBatch(
+              deps.hostBrowser,
+              buildCdpCommandsForKey(keySeq[i]!),
+              targetId,
+            );
+            if (!lastRes.ok && isCdpTimeoutError(lastRes.error)) {
+              return {
+                ok: false,
+                actionSeq,
+                action: 'key',
+                key: keySeq[i],
+                keys: keySeq,
+                error: redactSecretText(lastRes.error ?? 'cdp_timeout'),
+                elapsedMs: Date.now() - startedAt,
+              };
+            }
+          }
+
+          if (keySeq.length === 1 && beforeProbe && settleDelayMs > 0) {
             await sleep(settleDelayMs);
           }
-          const afterProbe = beforeProbe
-            ? await probeInteractivePage(hbCdpCommand, targetId)
-            : null;
-          await notifyVisualMutation();
+          const afterProbe =
+            keySeq.length === 1 && beforeProbe
+              ? await probeInteractivePage(hbCdpCommand, targetId)
+              : null;
+          // Push fresh vision frame asynchronously so fast voice commands return in <40ms
+          void notifyVisualMutation();
 
           return {
-            ok: keyRes.ok,
+            ok: lastRes.ok,
             actionSeq,
             action: 'key',
-            key: rawKey,
-            ...(keyRes.error ? { error: redactSecretText(keyRes.error) } : {}),
+            key: keySeq[0],
+            ...(keySeq.length > 1 ? { keys: keySeq } : {}),
+            ...(lastRes.error ? { error: redactSecretText(lastRes.error) } : {}),
             elapsedMs: Date.now() - startedAt,
-            ...formatGroundedProbeFields(beforeProbe, afterProbe),
+            ...(keySeq.length === 1 ? formatGroundedProbeFields(beforeProbe, afterProbe) : {}),
           };
         }
       }
@@ -3087,8 +3480,17 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       const beforeHash = await captureShadowHash(shadow);
 
       if (input.action === 'key') {
-        const key = (input.key ?? '').trim();
-        if (!key) {
+        const keySeq = (
+          input.keys && input.keys.length > 0
+            ? input.keys
+            : input.key
+              ? [input.key]
+              : []
+        )
+          .map((k) => k.trim())
+          .filter(Boolean)
+          .slice(0, 32);
+        if (keySeq.length === 0) {
           return {
             ok: false,
             actionSeq,
@@ -3097,18 +3499,26 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
-        await shadow.pointerAction({ action: 'key', key });
-        if (beforeHash && settleDelayMs > 0) {
+        const intervalMs =
+          typeof input.intervalMs === 'number' && Number.isFinite(input.intervalMs)
+            ? Math.max(15, Math.min(800, Math.round(input.intervalMs)))
+            : 45;
+        for (let i = 0; i < keySeq.length; i += 1) {
+          if (i > 0) await sleep(intervalMs);
+          await shadow.pointerAction({ action: 'key', key: keySeq[i]! });
+        }
+        if (keySeq.length === 1 && beforeHash && settleDelayMs > 0) {
           await sleep(settleDelayMs);
         }
-        const afterHash = beforeHash ? await captureShadowHash(shadow) : null;
+        const afterHash = keySeq.length === 1 && beforeHash ? await captureShadowHash(shadow) : null;
         const uiChanged = beforeHash && afterHash ? beforeHash !== afterHash : undefined;
-        await notifyVisualMutation();
+        void notifyVisualMutation();
         return {
           ok: true,
           actionSeq,
           action: 'key',
-          key,
+          key: keySeq[0],
+          ...(keySeq.length > 1 ? { keys: keySeq } : {}),
           ...(uiChanged !== undefined ? { uiChanged } : {}),
           ...(uiChanged === false ? { warning: NO_UI_CHANGE_WARNING } : {}),
           elapsedMs: Date.now() - startedAt,

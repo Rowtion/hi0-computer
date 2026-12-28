@@ -112,6 +112,8 @@ export type ManagedDuplexAudioEvent =
   | {
       type: 'audio.transcript.input';
       sessionId: string;
+      queryId?: string;
+      transcriptionType?: 'interim' | 'final';
       text: string;
       final: boolean;
       timestamp: number;

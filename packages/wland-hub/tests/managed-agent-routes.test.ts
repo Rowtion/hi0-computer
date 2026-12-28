@@ -853,6 +853,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         'open_url_or_app',
         'browser_action',
         'desktop_input',
+        'browser_script',
         'synthesize_intelligent_ui',
         'orb_appearance',
         'desktop_customize',

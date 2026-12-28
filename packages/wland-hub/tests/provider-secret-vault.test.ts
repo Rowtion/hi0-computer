@@ -979,8 +979,16 @@ if (action === 'get') {
   let upstreamConnected = false;
   upstreamWss.on('connection', (sock) => {
     upstreamConnected = true;
-    sock.on('message', () => {
-      sock.send(JSON.stringify({ setupComplete: {} }));
+    sock.on('message', (raw) => {
+      const parsed = JSON.parse(String(raw)) as { event_type?: string };
+      if (parsed.event_type === 'interaction.create') {
+        sock.send(
+          JSON.stringify({
+            interaction_id: 'v1_vault_warmup_01',
+            event_type: 'interaction.created',
+          }),
+        );
+      }
     });
   });
   await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', () => resolve()));
@@ -1021,7 +1029,7 @@ if (action === 'get') {
         return {
           provider: 'gemini',
           apiKey: key,
-          model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+          model: 'gemini-live-duplex-1',
           baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
         };
       },
@@ -1039,7 +1047,7 @@ if (action === 'get') {
 
   let clientWs: WebSocket | null = null;
   try {
-    clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?mode=bidi`, {
+    clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
       headers: { Origin: `http://127.0.0.1:${livePort}` },
     });
 

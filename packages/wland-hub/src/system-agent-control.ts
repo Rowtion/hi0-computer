@@ -22,7 +22,7 @@ import type { SharedWallpaperState, SystemPreferences } from './routes/system-ro
 
 export interface PersistedLiveVoicePreferences {
   voice: Hi0LiveVoiceId;
-  model: 'gemini-live-duplex-1' | 'gemini-live-1';
+  model: 'gemini-live-duplex-1';
   orbDefaultInteraction: 'voice' | 'text';
   subtitles: LiveSubtitleStyle;
 }
@@ -61,14 +61,13 @@ export function normalizePersistedLiveVoicePreferences(
   raw: unknown,
   fallback?: {
     voice?: string;
-    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model?: 'gemini-live-duplex-1';
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: Partial<LiveSubtitleStyle>;
   } | null,
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
-  const baseModel: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+  const baseModel: 'gemini-live-duplex-1' = 'gemini-live-duplex-1';
   const baseInteraction: 'voice' | 'text' =
     fallback?.orbDefaultInteraction === 'text' ? 'text' : 'voice';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles
@@ -88,12 +87,7 @@ export function normalizePersistedLiveVoicePreferences(
   }
   const obj = raw as Record<string, unknown>;
   const voice = normalizeExactHi0VoiceId(obj.voice) ?? baseVoice;
-  const model: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    obj.model === 'gemini-live-1'
-      ? 'gemini-live-1'
-      : obj.model === 'gemini-live-duplex-1'
-        ? 'gemini-live-duplex-1'
-        : baseModel;
+  const model: 'gemini-live-duplex-1' = 'gemini-live-duplex-1';
   const orbDefaultInteraction: 'voice' | 'text' =
     obj.orbDefaultInteraction === 'text'
       ? 'text'
@@ -124,7 +118,7 @@ export interface Hi0SystemControlDeps {
   applyLocale?: (locale: 'zh-Hans' | 'en', source: string) => void;
   applyLiveVoiceBroadcast?: (payload: {
     voice: Hi0LiveVoiceId;
-    model: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model: 'gemini-live-duplex-1';
     orbDefaultInteraction: 'voice' | 'text';
     subtitles: LiveSubtitleStyle;
     source: string;
@@ -219,7 +213,7 @@ export async function executeHi0SystemControl(
 
   // 1. Voice, Default Orb Interaction & Subtitles
   let nextVoice: Hi0LiveVoiceId = prevLive.voice;
-  let nextModel: 'gemini-live-duplex-1' | 'gemini-live-1' = prevLive.model;
+  let nextModel: 'gemini-live-duplex-1' = 'gemini-live-duplex-1';
   let nextOrbDefaultInteraction: 'voice' | 'text' = prevLive.orbDefaultInteraction;
   let nextSubtitles: LiveSubtitleStyle = prevLive.subtitles;
   let liveVoiceDirty = false;

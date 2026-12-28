@@ -778,12 +778,21 @@ export function computeNiriStripLayout(
   const availW = Math.max(240, workArea.width - 28);
   const availH = Math.max(220, workArea.height - 20);
 
-  const standardWinW = Math.min(
+  const singleWinW = Math.min(
     availW,
-    Math.max(320, workArea.width - 176),
-    Math.round(workArea.width * 0.82),
-    1160,
+    Math.max(360, workArea.width - 140),
+    Math.round(workArea.width * 0.88),
+    1280,
   );
+  const standardWinW =
+    count === 1
+      ? singleWinW
+      : Math.min(
+          availW,
+          Math.max(320, workArea.width - 176),
+          Math.round(workArea.width * 0.82),
+          1160,
+        );
   const expandedFocusedWinW =
     count === 1
       ? Math.min(availW, Math.max(320, workArea.width - 28))
@@ -791,7 +800,9 @@ export function computeNiriStripLayout(
 
   const standardWinTotalH = expandedWide
     ? availH
-    : Math.min(availH, Math.max(380, Math.round(availH * 0.94)), 840);
+    : count === 1
+      ? Math.min(availH, Math.max(420, Math.round(availH * 0.96)), 860)
+      : Math.min(availH, Math.max(380, Math.round(availH * 0.94)), 840);
 
   const resolvedFocusedId =
     focusedCardId && cardIds.includes(focusedCardId)

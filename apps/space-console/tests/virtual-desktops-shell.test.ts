@@ -66,7 +66,7 @@ function makeExternalDesktop(
   };
 }
 
-test('Hi0ShellRail renders pure fixed Material Design 3 System Rail (Artifacts, Files, Apps, Settings) with zero placeholder slots or dynamic clutter', async () => {
+test('Hi0ShellRail renders strictly 3 permanent Material Design 3 OS icons (Artifacts Library, Apps | Settings) with zero legacy Files/History clutter', async () => {
   const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
 
   const html = renderToStaticMarkup(
@@ -79,18 +79,13 @@ test('Hi0ShellRail renders pure fixed Material Design 3 System Rail (Artifacts, 
     }),
   );
 
-  // Material Design 3 Floating System Rail
   assert.match(html, /data-shell-form="material"/);
   assert.match(html, /data-shell-layout="floating"/);
-  assert.doesNotMatch(html, /data-rail-action="new-task"/);
-
-  // Fixed OS destinations only (Artifacts, Files, Apps, Settings)
   assert.match(html, /data-rail-action="artifacts-library"/);
-  assert.match(html, /data-rail-action="files"/);
   assert.match(html, /data-rail-action="launchpad"/);
   assert.match(html, /data-rail-action="control-center"/);
-  assert.doesNotMatch(html, /data-rail-action="system"/);
-  assert.doesNotMatch(html, /data-rail-action="network"/);
+  assert.doesNotMatch(html, /data-rail-action="files"/);
+  assert.doesNotMatch(html, /data-rail-action="new-task"/);
   assert.doesNotMatch(html, /role="tooltip"/);
   assert.doesNotMatch(html, /data-rail-clock/);
 });
@@ -125,7 +120,7 @@ test('Hi0ShellRail supports Outlined form, right edge, split layout, and defense
   assert.doesNotMatch(html, /evil\.test/i);
 });
 
-test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable task & external agent tabs with close buttons only on finished tasks', async () => {
+test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders semantic Agent-Task tabs + Option A Execution Flow & Mission Control triggers', async () => {
   const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
 
   const idleHtml = renderToStaticMarkup(
@@ -139,7 +134,7 @@ test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable 
       onCloseTaskDesktop: () => undefined,
     }),
   );
-  assert.equal(idleHtml, '', 'Top workspace strip must stay hidden when idle on Home Desktop 0');
+  assert.equal(idleHtml, '', 'Top agent-spaces bar must stay hidden when idle on Home');
 
   const runningTask = makeTaskDesktop({
     id: 'task_run',
@@ -162,8 +157,6 @@ test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable 
   const activeHtml = renderToStaticMarkup(
     React.createElement(Hi0WorkspaceStrip, {
       visible: true,
-      companionOpen: true,
-      companionSide: 'right',
       activeDesktopId: 'task_run',
       taskDesktops: [runningTask, doneTask],
       externalDesktops: [extClaude],
@@ -174,7 +167,7 @@ test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable 
   );
 
   assert.match(activeHtml, /data-workspace-strip="true"/);
-  assert.match(activeHtml, /data-companion-open="true"/);
+  assert.doesNotMatch(activeHtml, /data-companion-open="true"/);
   assert.match(activeHtml, /data-desktop-id="home"/);
   assert.match(activeHtml, /data-desktop-id="task_run"/);
   assert.match(activeHtml, /暗夜幸存者/);
@@ -182,55 +175,11 @@ test('Hi0WorkspaceStrip hides completely when idle on Home and renders readable 
   assert.match(activeHtml, /HN 调研看板/);
   assert.match(activeHtml, /data-desktop-id="ext:claude-code"/);
   assert.match(activeHtml, /Claude Code/);
-
-  // Close button appears ONLY on finished desktop (task_done), NOT on running desktop (task_run)
-  const closeButtons = activeHtml.match(/class="[^"]*hi0-workspace-strip__close/g) ?? [];
-  assert.equal(closeButtons.length, 1);
+  assert.match(activeHtml, /data-execution-flow-trigger="true"/);
+  assert.match(activeHtml, /data-mission-control-trigger="true"/);
 });
 
-test('Hi0TaskStageStatus renders live execution feedback only while a task desktop is running', async () => {
-  const { Hi0TaskStageStatus } = await import('../src/managed-agent/Hi0TaskStageStatus');
-  const runningSess = makeTaskDesktop({
-    id: 'task_run',
-    title: '暗夜幸存者',
-    status: 'running',
-    desktopSlot: 1,
-  });
-  const runningHtml = renderToStaticMarkup(
-    React.createElement(Hi0TaskStageStatus, {
-      visible: true,
-      companionOpen: true,
-      companionSide: 'right',
-      session: runningSess,
-      streaming: {
-        sessionId: 'task_run',
-        text: '',
-        thought: '**Architecting survivor game** Designing 6 weapons',
-        tools: [],
-        startedAt: Date.now() - 12_000,
-        lastError: null,
-      },
-      heartbeat: null,
-      onCancel: () => undefined,
-    }),
-  );
-  assert.match(runningHtml, /data-task-stage-status="true"/);
-  assert.match(runningHtml, /暗夜幸存者/);
-  assert.match(runningHtml, /Architecting survivor game/);
-
-  const idleHtml = renderToStaticMarkup(
-    React.createElement(Hi0TaskStageStatus, {
-      visible: true,
-      session: makeTaskDesktop({ id: 'task_done', status: 'idle' }),
-      streaming: null,
-      heartbeat: null,
-      onCancel: () => undefined,
-    }),
-  );
-  assert.equal(idleHtml, '');
-});
-
-test('ArtifactsLibraryWindow renders floating OS window with filter pills, search input, and hi0.app share pill', async () => {
+test('ArtifactsLibraryWindow renders frameless frosted gallery with underline tabs, grid/list toggle, New button, and share globe', async () => {
   const { ArtifactsLibraryWindow } = await import('../src/artifacts/ArtifactsLibraryWindow');
   const artifacts: ArtifactSummaryItem[] = [
     {
@@ -266,31 +215,30 @@ test('ArtifactsLibraryWindow renders floating OS window with filter pills, searc
       artifacts,
       onClose: () => undefined,
       onOpenArtifact: () => undefined,
+      onCreateNew: () => undefined,
     }),
   );
 
   assert.match(html, /data-artifacts-library="true"/);
   assert.match(html, /GPU Cluster Pricing Explorer/);
   assert.match(html, /Local Draft Notes/);
-  assert.match(html, /hi0-artlib-share-btn/);
-  assert.match(html, /hi0-artlib-filter-btn/);
+  assert.match(html, /role="tablist"/);
+  assert.match(html, /hi0-artlib-globe-btn/);
+  assert.match(html, /hi0-artlib-bottom-fade/);
+  assert.doesNotMatch(html, /hi0-artlib-crumb/);
 });
 
-test('RightCompanionDrawer renders whisper-quiet right handle when closed and single Hi0 persona sheet when open', async () => {
+test('RightCompanionDrawer renders whisper-quiet handle when closed and borderless standalone Hi0ImPanel when open (zero top Hi0 header, zero task monitor boxes)', async () => {
   const { RightCompanionDrawer } = await import('../src/managed-agent/RightCompanionDrawer');
   const closedHtml = renderToStaticMarkup(
     React.createElement(RightCompanionDrawer, {
       visible: true,
       open: false,
-      contextLabel: '主桌面',
       configured: true,
       session: null,
       streaming: null,
       onOpenChange: () => undefined,
-      onCreateSession: () => undefined,
-      onDeleteSession: () => undefined,
       onSendPrompt: () => undefined,
-      onSteer: () => undefined,
       onCancel: () => undefined,
       onAnswerQuestion: () => undefined,
     }),
@@ -303,26 +251,56 @@ test('RightCompanionDrawer renders whisper-quiet right handle when closed and si
       visible: true,
       open: true,
       hideHandle: true,
-      contextLabel: '桌面 1 · Q3 Revenue Dashboard',
       configured: true,
-      session: makeTaskDesktop({ id: 'task_1' }),
+      session: {
+        ...makeTaskDesktop({ id: 'main_1', sessionKind: 'main', desktopSlot: 0, title: 'Hi0' }),
+        messages: [
+          {
+            id: 'm1',
+            sessionId: 'main_1',
+            role: 'user',
+            text: '帮我做个暗夜幸存者小游戏',
+            createdAt: 1_766_000_000_000,
+          },
+          {
+            id: 'm2',
+            sessionId: 'main_1',
+            role: 'assistant',
+            text: '已经为你做好「暗夜幸存者」了。',
+            linkedSessionId: 'task_1',
+            createdAt: 1_766_000_010_000,
+          },
+        ],
+      },
       streaming: null,
+      artifactsBySessionId: new Map([
+        [
+          'task_1',
+          {
+            sessionId: 'task_1',
+            artifactId: 'art_1',
+            title: '暗夜幸存者',
+            previewUrl: '/artifacts/art_1/',
+            thumbUrl: null,
+          },
+        ],
+      ]),
       onOpenChange: () => undefined,
-      onCreateSession: () => undefined,
-      onDeleteSession: () => undefined,
       onSendPrompt: () => undefined,
-      onSteer: () => undefined,
       onCancel: () => undefined,
       onAnswerQuestion: () => undefined,
     }),
   );
   assert.doesNotMatch(openHtml, /data-companion-handle="true"/);
   assert.match(openHtml, /data-open="true"/);
-  assert.match(openHtml, />Hi0</);
-  assert.match(openHtml, /桌面 1 · Q3 Revenue Dashboard/);
+  assert.match(openHtml, /data-im-panel="true"/);
+  assert.doesNotMatch(openHtml, /hi0-companion-sheet__header/);
+  assert.doesNotMatch(openHtml, /hi0-im-task-card/);
+  assert.match(openHtml, /帮我做个暗夜幸存者小游戏/);
+  assert.match(openHtml, /hi0-im__artifact-card/);
 });
 
-test('Pure-OS architectural invariants: non-hijacking stage focus, per-desktop WlandStage filtering, and Artifact [Deliverable | Live] toggle', () => {
+test('Pure-OS architectural invariants: token-based frosted OS surfaces (zero raw backdrop-filter: blur), per-desktop WlandStage filtering, and Artifact toggle', () => {
   const useManagedSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/useManagedAgent.ts'),
     'utf8',
@@ -347,17 +325,21 @@ test('Pure-OS architectural invariants: non-hijacking stage focus, per-desktop W
   assert.match(workbenchSrc, /desktopView\.deliverable/);
   assert.match(workbenchSrc, /desktopView\.stage/);
 
-  // Zero backdrop-filter: blur in any new Pure-OS stylesheet
+  // Zero raw `backdrop-filter: blur(...)` in any OS stylesheet (must reference canonical --hi0-os-surface-blur token)
   for (const relCss of [
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/hi0-workspace-strip.css',
-    'src/managed-agent/hi0-task-stage-status.css',
+    'src/managed-agent/hi0-im-panel.css',
     'src/managed-agent/right-companion-drawer.css',
     'src/artifacts/artifacts-library-window.css',
     'src/settings/shell-style-settings.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.doesNotMatch(css, /backdrop-filter\s*:/i, `${relCss} must never use backdrop-filter`);
+    assert.doesNotMatch(
+      css,
+      /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i,
+      `${relCss} must never hardcode backdrop-filter: blur(...)`,
+    );
   }
 });
 
@@ -372,4 +354,60 @@ test('ShellStyleSettingsSection renders Material Tonal and Outlined visual cards
   assert.match(html, /data-shell-form-option="material"/);
   assert.match(html, /data-shell-form-option="outlined"/);
   assert.doesNotMatch(html, /shibumi|V3/i);
+});
+
+test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles while open, labels browser_script/desktop_input/browser_action accurately, and collapses consecutive completed steps', async () => {
+  const { collapseExecutionFlowSteps, formatLocalizedToolStepLabel } = await import(
+    '../src/managed-agent/task-stage-phase'
+  );
+  const enDict = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/en/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+  const zhDict = JSON.parse(
+    readFileSync(resolve(consoleRoot, 'src/i18n/locales/zh-Hans/desktop.json'), 'utf8'),
+  ) as Record<string, string>;
+  const tEn = (key: string) => enDict[key] ?? key;
+  const tZh = (key: string) => zhDict[key] ?? key;
+
+  assert.equal(formatLocalizedToolStepLabel('browser_script', tEn), 'Running browser script…');
+  assert.equal(formatLocalizedToolStepLabel('browser_script', tZh), '执行浏览器脚本…');
+  assert.equal(formatLocalizedToolStepLabel('desktop_input', tEn), 'Controlling live screen…');
+  assert.equal(formatLocalizedToolStepLabel('desktop_input', tZh), '操控实时画面…');
+  assert.equal(formatLocalizedToolStepLabel('browser_action', tEn), 'Interacting with webpage…');
+  assert.equal(formatLocalizedToolStepLabel('browser_action', tZh), '操作当前网页…');
+  assert.equal(formatLocalizedToolStepLabel('open_url_or_app', tEn), 'Browsing and collecting sources…');
+
+  const collapsed = collapseExecutionFlowSteps(
+    [
+      { callId: 'c1', toolName: 'open_url_or_app', status: 'completed' },
+      { callId: 'c2', toolName: 'browser_script', status: 'completed' },
+      { callId: 'c3', toolName: 'browser_script', status: 'completed' },
+      { callId: 'c4', toolName: 'browser_script', status: 'completed' },
+      { callId: 'c5', toolName: 'browser_script', status: 'running' },
+    ],
+    tEn,
+    5,
+  );
+  assert.deepEqual(collapsed, [
+    { key: 'c1', label: 'Browsing and collecting sources…', status: 'completed', count: 1 },
+    { key: 'c2', label: 'Running browser script…', status: 'completed', count: 3 },
+    { key: 'c5', label: 'Running browser script…', status: 'running', count: 1 },
+  ]);
+
+  const stripCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  );
+  const stripZ = Number(
+    stripCss.match(/\.hi0-workspace-strip-host\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0,
+  );
+  const missionZ = Number(
+    stripCss.match(/\.hi0-mission-backdrop\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0,
+  );
+  assert.ok(stripZ > 4550, `Expected .hi0-workspace-strip-host z-index (${stripZ}) > 4550`);
+  assert.ok(missionZ > 4550, `Expected .hi0-mission-backdrop z-index (${missionZ}) > 4550`);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /onPopoverOpenChange=\{setWorkspacePopoverOpen\}/);
+  assert.match(appSrc, /subtitleSuppressed=\{workspacePopoverOpen\}/);
 });

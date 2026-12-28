@@ -1,11 +1,10 @@
 export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
 
-export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
+export type PreferredLiveVoiceModel = 'gemini-live-duplex-1';
 
 export type LiveVoiceTransportMode = 'webrtc' | 'websocket';
 
-const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
-const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
+export const LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
 
 export function readPersistedLiveVoiceVolume(): number {
@@ -30,30 +29,6 @@ export function writePersistedLiveVoiceVolume(volume: number): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LIVE_VOICE_VOLUME_STORAGE_KEY, String(clamped));
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-}
-
-export function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const stored = localStorage.getItem(LIVE_VOICE_MODEL_STORAGE_KEY)?.trim();
-      if (stored === 'gemini-live-1' || stored === 'gemini-live-duplex-1') {
-        return stored;
-      }
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-  return DEFAULT_LIVE_VOICE_MODEL;
-}
-
-export function writePersistedLiveVoiceModel(model: PreferredLiveVoiceModel): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LIVE_VOICE_MODEL_STORAGE_KEY, model);
     }
   } catch {
     // Ignore storage access errors

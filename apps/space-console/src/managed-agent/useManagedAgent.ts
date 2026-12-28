@@ -122,6 +122,10 @@ interface ManagedAgentActions {
     sessionId?: string | null,
   ) => Promise<HubMutationResult<Record<string, unknown>>>;
   selectSession: (id: string | null, openOnStage?: boolean) => void;
+  ensureSessionHydrated: (
+    id: string | null,
+    opts?: { force?: boolean },
+  ) => Promise<ManagedSessionDetail | null>;
   createNewSession: (title?: string) => Promise<ManagedSessionSummary | null>;
   renameSession: (id: string, title: string) => Promise<ManagedSessionSummary | null>;
   updateSessionBudget: (
@@ -668,6 +672,7 @@ export function applyManagedEventToSnapshot(
   };
 
   let sessions = snap.sessions;
+  let mainSessionId = snap.mainSessionId;
   let sessionDetails = snap.sessionDetails;
   let streamingBySession = snap.streamingBySession;
   let heartbeatsBySession = snap.heartbeatsBySession;
@@ -727,13 +732,14 @@ export function applyManagedEventToSnapshot(
       return;
     }
     if (existingDetail.messages.some((m) => m.id === msg.id)) return;
+    const trimmedIncoming = msg.text.trim();
     const optimisticIdx =
       msg.role === 'user' && !msg.id.startsWith('local_')
         ? existingDetail.messages.findIndex(
             (m) =>
               (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
               m.role === 'user' &&
-              m.text === msg.text,
+              m.text.trim() === trimmedIncoming,
           )
         : -1;
     const nextMessages =
@@ -755,6 +761,9 @@ export function applyManagedEventToSnapshot(
       const nextStatus = ev.session.status;
       if (nextStatus === 'idle' || nextStatus === 'error' || nextStatus === 'cancelled') {
         clearSessionHeartbeat();
+      }
+      if (ev.session.sessionKind === 'main') {
+        mainSessionId = ev.session.id;
       }
       patchSummary(ev.session);
       if (ev.appendedMessage) {
@@ -1221,6 +1230,7 @@ export function applyManagedEventToSnapshot(
   return {
     ...snap,
     sessions,
+    mainSessionId,
     sessionDetails,
     streamingBySession,
     heartbeatsBySession,
@@ -1348,6 +1358,8 @@ const lastSseEventAtBySession = new Map<string, number>();
 const runningTurnPollTimers = new Map<string, number>();
 const seqGapSessionIds = new Set<string>();
 const inflightSeqResyncIds = new Set<string>();
+const hydratedSessionIds = new Set<string>();
+const inflightHydrationBySession = new Map<string, Promise<ManagedSessionDetail | null>>();
 let viewerTokenUnsub: (() => void) | null = null;
 let wakeListenersAttached = false;
 
@@ -1540,6 +1552,8 @@ export function resetManagedAgentStoreForTest(): void {
   lastSseEventAtBySession.clear();
   seqGapSessionIds.clear();
   inflightSeqResyncIds.clear();
+  hydratedSessionIds.clear();
+  inflightHydrationBySession.clear();
   snapshot = INITIAL_SNAPSHOT;
   shellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
   streamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
@@ -1844,6 +1858,7 @@ export async function fetchManagedSessionDetail(
           : null;
     if (!detail) return null;
     seqGapSessionIds.delete(detail.id);
+    hydratedSessionIds.add(detail.id);
     const isStillActive =
       detail.status === 'running' ||
       detail.status === 'waiting_question' ||
@@ -1852,6 +1867,7 @@ export async function fetchManagedSessionDetail(
       stopRunningTurnPoll(detail.id);
     }
     setSnapshot((prev) => {
+      const mergedDetail = mergeServerSessionDetail(prev.sessionDetails[detail.id], detail);
       let nextStreaming = prev.streamingBySession;
       let nextHeartbeats = prev.heartbeatsBySession;
       if (!isStillActive) {
@@ -1868,20 +1884,42 @@ export async function fetchManagedSessionDetail(
       }
       return {
         ...prev,
-        sessions: upsertSessionSummary(prev.sessions, detail),
+        ...(mergedDetail.sessionKind === 'main' ? { mainSessionId: mergedDetail.id } : {}),
+        sessions: upsertSessionSummary(prev.sessions, mergedDetail),
         sessionDetails: {
           ...prev.sessionDetails,
-          [detail.id]: detail,
+          [detail.id]: mergedDetail,
         },
         streamingBySession: nextStreaming,
         heartbeatsBySession: nextHeartbeats,
-        activeSession: prev.activeSession?.id === detail.id ? detail : prev.activeSession,
+        activeSession: prev.activeSession?.id === detail.id ? mergedDetail : prev.activeSession,
       };
     });
     return detail;
   } catch {
     return null;
   }
+}
+
+export async function ensureManagedSessionHydrated(
+  sessionId: string | null,
+  opts?: { force?: boolean; fetchImpl?: typeof fetch },
+): Promise<ManagedSessionDetail | null> {
+  if (!sessionId) return null;
+  if (!opts?.force && hydratedSessionIds.has(sessionId)) {
+    return snapshot.sessionDetails[sessionId] ?? null;
+  }
+  const existing = inflightHydrationBySession.get(sessionId);
+  if (existing && !opts?.force) {
+    return existing;
+  }
+  const promise = fetchManagedSessionDetail(sessionId, opts?.fetchImpl).finally(() => {
+    if (inflightHydrationBySession.get(sessionId) === promise) {
+      inflightHydrationBySession.delete(sessionId);
+    }
+  });
+  inflightHydrationBySession.set(sessionId, promise);
+  return promise;
 }
 
 export async function refreshManagedStatus(fetchImpl?: typeof fetch): Promise<void> {
@@ -2204,6 +2242,7 @@ export async function deleteManagedSession(
       fetchImpl,
     );
     if (!res.ok) return false;
+    hydratedSessionIds.delete(id);
     setSnapshot((prev) => {
       const remaining = prev.sessions.filter((s) => s.id !== id);
       const nextDetails = { ...prev.sessionDetails };
@@ -2546,7 +2585,7 @@ export function dismissManagedSidecar(
   });
 }
 
-function mergeServerSessionDetail(
+export function mergeServerSessionDetail(
   prevDetail: ManagedSessionDetail | undefined,
   serverDetail: ManagedSessionDetail,
 ): ManagedSessionDetail {
@@ -2555,8 +2594,21 @@ function mergeServerSessionDetail(
   const extraNonLocal = prevDetail.messages.filter(
     (m) => !m.id.startsWith('local_') && !serverIds.has(m.id),
   );
+  // Preserve any in-flight optimistic user message if the server snapshot hasn't recorded it yet
+  const pendingLocal = prevDetail.messages.filter(
+    (m) =>
+      (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
+      m.role === 'user' &&
+      !serverDetail.messages.some(
+        (sm) => sm.role === 'user' && sm.text.trim() === m.text.trim(),
+      ),
+  );
   const mergedMessages =
-    extraNonLocal.length > 0 ? [...serverDetail.messages, ...extraNonLocal] : serverDetail.messages;
+    extraNonLocal.length > 0 || pendingLocal.length > 0
+      ? [...serverDetail.messages, ...extraNonLocal, ...pendingLocal].sort(
+          (a, b) => (a.createdAt || 0) - (b.createdAt || 0),
+        )
+      : serverDetail.messages;
   const prevIsTerminal =
     prevDetail.status === 'idle' ||
     prevDetail.status === 'error' ||
@@ -2569,6 +2621,7 @@ function mergeServerSessionDetail(
   return {
     ...serverDetail,
     ...(keepPrevTerminal ? { status: prevDetail.status, updatedAt: prevDetail.updatedAt } : {}),
+    updatedAt: Math.max(serverDetail.updatedAt || 0, prevDetail.updatedAt || 0),
     messages: mergedMessages,
   };
 }
@@ -3871,7 +3924,83 @@ async function interactWithManagedHi0(
 } | null> {
   const cleanText = text.trim();
   if (!cleanText && (!opts?.images || opts.images.length === 0)) return null;
-  setSnapshot((prev) => ({ ...prev, sending: true, lastError: null }));
+  const optimisticMainId =
+    opts?.channel === 'drawer'
+      ? (snapshot.mainSessionId ??
+        snapshot.sessions.find((s) => s.sessionKind === 'main')?.id ??
+        null)
+      : null;
+  const optimisticMsgId =
+    optimisticMainId && cleanText
+      ? `local_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      : null;
+  const rollbackOptimisticDrawerMessage = () => {
+    if (!optimisticMainId || !optimisticMsgId) return;
+    setSnapshot((prev) => {
+      const existingDetail = prev.sessionDetails[optimisticMainId];
+      if (!existingDetail) return prev;
+      const filtered = existingDetail.messages.filter((m) => m.id !== optimisticMsgId);
+      if (filtered.length === existingDetail.messages.length) return prev;
+      return {
+        ...prev,
+        sessionDetails: {
+          ...prev.sessionDetails,
+          [optimisticMainId]: {
+            ...existingDetail,
+            messages: filtered,
+          },
+        },
+      };
+    });
+  };
+  setSnapshot((prev) => {
+    if (!optimisticMainId || !optimisticMsgId) {
+      return { ...prev, sending: true, lastError: null };
+    }
+    const now = Date.now();
+    const optimisticMsg: ManagedMessage = {
+      id: optimisticMsgId,
+      sessionId: optimisticMainId,
+      role: 'user',
+      text: cleanText,
+      channel: 'text',
+      createdAt: now,
+    };
+    const existingDetail = prev.sessionDetails[optimisticMainId];
+    const baseSummary =
+      prev.sessions.find((s) => s.id === optimisticMainId) ?? {
+        id: optimisticMainId,
+        agentId: 'default-operator',
+        title: 'Hi0',
+        sessionKind: 'main' as const,
+        desktopSlot: 0,
+        status: 'idle' as const,
+        provider: prev.config.activeProvider,
+        model: prev.config.model,
+        createdAt: now,
+        updatedAt: now,
+      };
+    const nextDetail: ManagedSessionDetail = existingDetail
+      ? {
+          ...existingDetail,
+          updatedAt: Math.max(existingDetail.updatedAt, now),
+          messages: [...existingDetail.messages, optimisticMsg],
+        }
+      : {
+          ...baseSummary,
+          updatedAt: now,
+          messages: [optimisticMsg],
+        };
+    return {
+      ...prev,
+      sending: true,
+      lastError: null,
+      sessionDetails: {
+        ...prev.sessionDetails,
+        [optimisticMainId]: nextDetail,
+      },
+    };
+  });
   try {
     const res = await hubFetch(
       '/api/managed/interact',
@@ -3899,6 +4028,7 @@ async function interactWithManagedHi0(
       session?: ManagedSessionDetail | ManagedSessionSummary;
     } | null;
     if (!res.ok || !data?.ok || !data.desktopSessionId) {
+      rollbackOptimisticDrawerMessage();
       setSnapshot((prev) => ({
         ...prev,
         sending: false,
@@ -3914,24 +4044,35 @@ async function interactWithManagedHi0(
       sess && Array.isArray((sess as ManagedSessionDetail).messages)
         ? (sess as ManagedSessionDetail)
         : null;
-    setSnapshot((prev) => ({
-      ...prev,
-      sending: false,
-      lastError: null,
-      ...(resolvedMainId ? { mainSessionId: resolvedMainId } : {}),
-      ...(sess ? { sessions: upsertSessionSummary(prev.sessions, sess) } : {}),
-      ...(sessDetail
-        ? { sessionDetails: { ...prev.sessionDetails, [sessDetail.id]: sessDetail } }
-        : {}),
-      stageSessionId: desktopId,
-      stageDismissedUpdatedAt: null,
-    }));
+    if (sessDetail) {
+      hydratedSessionIds.add(sessDetail.id);
+    }
+    setSnapshot((prev) => {
+      const mergedSessDetail = sessDetail
+        ? mergeServerSessionDetail(prev.sessionDetails[sessDetail.id], sessDetail)
+        : null;
+      return {
+        ...prev,
+        sending: false,
+        lastError: null,
+        ...(resolvedMainId ? { mainSessionId: resolvedMainId } : {}),
+        ...(sess ? { sessions: upsertSessionSummary(prev.sessions, mergedSessDetail ?? sess) } : {}),
+        ...(mergedSessDetail
+          ? { sessionDetails: { ...prev.sessionDetails, [mergedSessDetail.id]: mergedSessDetail } }
+          : {}),
+        stageSessionId: desktopId,
+        stageDismissedUpdatedAt: null,
+      };
+    });
     writePersistedStageSessionId(desktopId);
     if (sess && !sessDetail) {
       void fetchManagedSessionDetail(sess.id, fetchImpl);
     }
     if (resolvedMainId && resolvedMainId !== sessDetail?.id) {
       void fetchManagedSessionDetail(resolvedMainId, fetchImpl);
+    }
+    if (data.createdDesktop) {
+      void refreshManagedDesktops(fetchImpl);
     }
     return {
       routedTo: data.routedTo ?? 'main',
@@ -3940,6 +4081,7 @@ async function interactWithManagedHi0(
       session: sess,
     };
   } catch (err) {
+    rollbackOptimisticDrawerMessage();
     setSnapshot((prev) => ({
       ...prev,
       sending: false,
@@ -3958,6 +4100,9 @@ function handleClientWake(): void {
   if (!sseAbortController || (lastSseByteAt > 0 && Date.now() - lastSseByteAt > SSE_WAKE_STALE_MS)) {
     stopManagedSseStream();
     sseReconnectAttempt = 0;
+    if (snapshot.mainSessionId) {
+      void fetchManagedSessionDetail(snapshot.mainSessionId);
+    }
     startManagedSseStream();
   }
 }
@@ -3974,9 +4119,13 @@ function acquireLease(): () => void {
     viewerTokenUnsub = onMcpViewerTokenChange(() => {
       stopManagedSseStream();
       sseReconnectAttempt = 0;
+      hydratedSessionIds.clear();
       void refreshManagedStatus();
       void refreshManagedDesktops();
       void refreshManagedQueue();
+      if (snapshot.mainSessionId) {
+        void fetchManagedSessionDetail(snapshot.mainSessionId);
+      }
       startManagedSseStream();
     });
 
@@ -4016,6 +4165,7 @@ export const MANAGED_AGENT_ACTIONS: ManagedAgentActions = Object.freeze<ManagedA
   answerQuestion: (requestId, answers, action = 'answered', sessionId) =>
     answerManagedQuestionWithResult(requestId, answers, action, { sessionId }),
   selectSession: (id, openOnStage = false) => selectManagedSession(id, { openOnStage }),
+  ensureSessionHydrated: (id, opts) => ensureManagedSessionHydrated(id, opts),
   createNewSession: (title) => createManagedSession(title),
   renameSession: (id, title) => renameManagedSession(id, title),
   updateSessionBudget: (id, budget) => updateManagedSessionBudget(id, budget),

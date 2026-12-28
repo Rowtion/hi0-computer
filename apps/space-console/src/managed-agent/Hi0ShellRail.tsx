@@ -1,10 +1,5 @@
 import { memo, useMemo, type CSSProperties } from 'react';
-import {
-  FolderOpen,
-  Layers,
-  LayoutGrid,
-  Settings,
-} from 'lucide-react';
+import { Layers, LayoutGrid, Settings } from 'lucide-react';
 import {
   DEFAULT_SHELL_STYLE,
   sanitizeShellScopedCss,
@@ -19,30 +14,26 @@ export interface Hi0ShellRailProps {
   receded?: boolean;
   shellStyle?: Hi0ShellStyleSpec;
   artifactsLibraryOpen: boolean;
-  filesOpen?: boolean;
   launchpadOpen?: boolean;
   settingsOpen?: boolean;
   onToggleArtifactsLibrary: () => void;
-  onOpenFiles?: () => void;
   onToggleLaunchpad?: () => void;
   onOpenControlCenter: () => void;
 }
 
 /**
- * Pure Fixed System Navigation Rail (Material Design 3 Expressive).
- * Holds only the 4 permanent OS destinations (Artifacts Library, Files, Apps Launchpad, Settings),
- * while dynamic Virtual Task Desktops live cleanly in the Top Floating Workspace Strip (`Hi0WorkspaceStrip`).
+ * Pure Fixed System Navigation Rail (Material Design 3 Expressive + Unified Frosted OS Surface).
+ * Holds strictly the 3 permanent OS destinations (Artifacts Library, Apps Launchpad | Settings),
+ * while dynamic Agent Task Spaces live cleanly in the Top Floating Agent-Spaces Bar.
  */
 export const Hi0ShellRail = memo(function Hi0ShellRail({
   visible,
   receded = false,
   shellStyle = DEFAULT_SHELL_STYLE,
   artifactsLibraryOpen,
-  filesOpen = false,
   launchpadOpen = false,
   settingsOpen = false,
   onToggleArtifactsLibrary,
-  onOpenFiles,
   onToggleLaunchpad,
   onOpenControlCenter,
 }: Hi0ShellRailProps) {
@@ -89,18 +80,6 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
         onClick={onToggleArtifactsLibrary}
       >
         <Layers size={18} strokeWidth={artifactsLibraryOpen ? 2.1 : 1.75} aria-hidden="true" />
-      </ChromeButton>
-
-      <ChromeButton
-        className="hi0-m3-rail__dest"
-        data-rail-action="files"
-        data-active={filesOpen ? 'true' : undefined}
-        aria-label={t('shellRail.filesAria' as never)}
-        aria-pressed={filesOpen}
-        title={t('shellRail.filesAria' as never)}
-        onClick={() => (onOpenFiles ? onOpenFiles() : onToggleArtifactsLibrary())}
-      >
-        <FolderOpen size={18} strokeWidth={filesOpen ? 2.1 : 1.75} aria-hidden="true" />
       </ChromeButton>
 
       <ChromeButton

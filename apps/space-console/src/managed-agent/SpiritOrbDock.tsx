@@ -53,6 +53,7 @@ import type {
   LiveVoiceRuntimeController,
   LiveVoiceRuntimeState,
 } from './LiveVoiceRuntimeBridge';
+import type { LiveVoiceDesktopSpawnedInfo } from './useLiveDuplexVoice';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   DEFAULT_ORB_STYLE,
@@ -110,6 +111,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
   status: 'idle',
   voiceLevelChannel: createVoiceLevelChannel(0),
   hasAssistantCaption: false,
+  turnTranscript: null,
   error: null,
   errorCode: null,
   playbackBlocked: false,
@@ -695,6 +697,8 @@ export interface SpiritOrbDockProps {
   dockHandleRef?: React.RefObject<SpiritOrbDockHandle | null>;
   /** Whether a top banner (Needs You / Handoff / External MCP Dynamic Island) is currently occupying top-center. */
   topBannerVisible?: boolean;
+  /** True while the Top Workspace Strip execution popover / Mission Control overview is expanded (fades out subtitles to prevent overlap). */
+  subtitleSuppressed?: boolean;
   /** Wallpaper luminance tone for frameless empty-desktop subtitle legibility. */
   wallpaperTone?: 'light' | 'dark';
   /** True when open windows, browser tabs, or panels sit behind the subtitle area. */
@@ -711,6 +715,8 @@ export interface SpiritOrbDockProps {
   companionSide?: 'left' | 'right';
   orbStyle?: AgentOrbStyle | null;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
+  /** Persistent `main` session ID for Live Voice anchoring so switching Task Desktops never splits voice/text memory. */
+  voiceSessionId?: string | null;
   streaming?: ManagedStreamingTurnState | null;
   lastError: string | null;
   liveActivityTail?: readonly string[];
@@ -734,6 +740,8 @@ export interface SpiritOrbDockProps {
   useSubtitlePortal?: boolean;
   onToggleLiveVoice?: () => void;
   onLiveVoiceActiveChange?: (active: boolean) => void;
+  onLiveVoiceTurnTranscriptChange?: (transcript: LiveVoiceTurnTranscript | null) => void;
+  onLiveDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   onToggleLiveVoiceModel?: () => void;
   onClearLiveOutput?: () => void;
   onObstacleRectChange?: (rect: ViewportObstacleBox | null) => void;
@@ -779,6 +787,7 @@ export function SpiritOrbDock({
   onLaunchBootstrapMission,
   dockHandleRef,
   topBannerVisible = false,
+  subtitleSuppressed = false,
   wallpaperTone,
   backdropOccluded = false,
   artifactStageKey = null,
@@ -788,6 +797,7 @@ export function SpiritOrbDock({
   companionSide = 'right',
   orbStyle,
   session,
+  voiceSessionId,
   streaming: streamingProp,
   lastError,
   heartbeat,
@@ -806,6 +816,8 @@ export function SpiritOrbDock({
   useSubtitlePortal = true,
   onToggleLiveVoice,
   onLiveVoiceActiveChange,
+  onLiveVoiceTurnTranscriptChange,
+  onLiveDesktopSpawned,
   onObstacleRectChange,
   initialStage = 'orb',
   requestedStage,
@@ -1595,14 +1607,33 @@ export function SpiritOrbDock({
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
   const onLiveVoiceActiveChangeRef = useRef(onLiveVoiceActiveChange);
   onLiveVoiceActiveChangeRef.current = onLiveVoiceActiveChange;
+  const onLiveVoiceTurnTranscriptChangeRef = useRef(onLiveVoiceTurnTranscriptChange);
+  onLiveVoiceTurnTranscriptChangeRef.current = onLiveVoiceTurnTranscriptChange;
 
   useEffect(() => {
     onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
   }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
 
+  useEffect(() => {
+    onLiveVoiceTurnTranscriptChange?.(
+      effectiveLiveVoiceActive ? liveVoiceState.turnTranscript : null,
+    );
+  }, [
+    effectiveLiveVoiceActive,
+    liveVoiceState.turnTranscript,
+    onLiveVoiceTurnTranscriptChange,
+  ]);
+
   useEffect(
     () => () => {
       onLiveVoiceActiveChangeRef.current?.(false);
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      onLiveVoiceTurnTranscriptChangeRef.current?.(null);
     },
     [],
   );
@@ -2970,12 +3001,16 @@ export function SpiritOrbDock({
     return () => window.clearInterval(timer);
   }, [showOverheadThinkingPill]);
 
+  const resolvedVoiceSessionId =
+    voiceSessionId !== undefined ? voiceSessionId : (session?.id ?? null);
+
   const voiceRuntimeBridgeNode = voiceRuntimeMounted ? (
     <Suspense fallback={null}>
       <VoiceRuntimeBridge
-        sessionId={session?.id ?? null}
+        sessionId={resolvedVoiceSessionId}
         configured={configured}
         onOpenAgentSettings={onOpenAgentSettings}
+        onDesktopSpawned={onLiveDesktopSpawned}
         controllerRef={voiceControllerRef}
         preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}
         onStateChange={setLiveVoiceState}
@@ -3006,6 +3041,7 @@ export function SpiritOrbDock({
                 backdropOccluded: isAbyssOrRevealing ? false : effectiveBackdropOccluded,
                 ...controlledSubtitleOverrides,
                 topBannerVisible: isAbyssOrRevealing ? false : topBannerVisible,
+                hiddenByTopPopover: isAbyssOrRevealing ? false : subtitleSuppressed,
                 orbAnchor: safePoint.anchor,
                 companionOpen: isAbyssOrRevealing ? false : companionOpen,
                 companionSide,
@@ -3025,6 +3061,7 @@ export function SpiritOrbDock({
                 backdropOccluded: effectiveBackdropOccluded,
                 ...controlledSubtitleOverrides,
                 topBannerVisible,
+                hiddenByTopPopover: subtitleSuppressed,
                 orbAnchor: safePoint.anchor,
                 companionOpen,
                 companionSide,

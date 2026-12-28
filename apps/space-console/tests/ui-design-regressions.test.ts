@@ -2487,7 +2487,7 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
   assert.match(dialogCss, /\.content:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
-  assert.match(consoleCss, /\.hi0-launcher__spotlight-input:focus-visible\s*\{[^}]*--hi0-focus-ring/s);
+  assert.match(consoleCss, /\.hi0-launcher__spotlight-row:has\(:focus-visible\)\s*\{[^}]*--hi0-focus-ring/s);
 
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   assert.doesNotMatch(

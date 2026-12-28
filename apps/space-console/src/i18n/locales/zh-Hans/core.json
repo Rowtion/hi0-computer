@@ -173,7 +173,7 @@
   "onboarding.os.modelSysPinnedHint": "已自动选定当前账号最优主力模型，可按需切换",
   "onboarding.os.modelSysLegacyKeyNote": "当前密钥仅支持旧版模型列表，已自动适配该账号可用最优模型",
   "onboarding.os.modelSysRoleVoice": "实时双工语音",
-  "onboarding.os.modelSysVoiceGeminiDesc": "gemini-live-1 · 灵球全双工听说、随时打断与桌面直控",
+  "onboarding.os.modelSysVoiceGeminiDesc": "gemini-live-duplex-1 · 实时全双工听说、边听边干与桌面直控",
   "onboarding.os.modelSysVoiceOptionalDesc": "当前服务商不含原生实时语音 · 可选补充 Gemini Key 开启",
   "onboarding.os.modelSysVoiceAddBtn": "补充语音密钥",
   "onboarding.os.modelSysFinishCta": "完成并进入桌面",

@@ -902,9 +902,11 @@ test('HostBrowserViewport IME controller exits capture on Shift+Escape without b
   assert.equal(exitCount, 2);
   assert.equal(sent.length, 0);
 
-  // 4. CSS defines a visible 2px inset focus ring on :focus-within using var(--hi0-accent)
+  // 4. CSS reserves focus ring strictly for keyboard :focus-visible (never persistent blue ring on mouse clicks)
+  //    and keeps .hi0-host-browser-kbd-hint screen-reader-only without floating visual clutter on the canvas.
   const css = readFileSync(resolve(consoleRoot, 'src/components/hi0-browser.css'), 'utf8');
-  assert.match(css, /\.hi0-host-browser-viewport:focus-within(?:::after)?\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
+  assert.match(css, /\.hi0-host-browser-canvas:focus-visible\s*\{[\s\S]*?2px var\(--hi0-accent\)/);
+  assert.match(css, /\.hi0-host-browser-kbd-hint\s*\{[\s\S]*?clip:\s*rect\(0,\s*0,\s*0,\s*0\)/);
 });
 
 test('resolveHostBrowserTargetViewport computes aspect-matched >=1024px desktop viewport for narrow sidebars with zero black letterbox bars', async () => {
@@ -1730,7 +1732,7 @@ test('Spatial Overview Canvas multi-window 1280x800 Fit-All tiling + obstacle av
     }),
   );
   assert.match(spatialHtml, /data-canvas-fullscreen="true"/);
-  assert.match(spatialHtml, /width:100vw;height:100vh/);
+  assert.match(spatialHtml, /width:100%;height:100%/);
   assert.doesNotMatch(
     spatialHtml,
     /hi0-browser-tabbar/,

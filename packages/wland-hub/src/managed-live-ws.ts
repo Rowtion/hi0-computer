@@ -1,7 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
 import {
+  buildGeminiInteractionsRestBaseUrl,
   buildGroundedFallbackHi0UiDocument,
   DEFAULT_HI0_LIVE_VOICE,
   extractInteractiveHtmlFromStream,
@@ -11,8 +14,10 @@ import {
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveDuplexTransport,
   inferIntelligentUiSynthesisMode,
+  isNativeGoogleGeminiUrl,
   matchInstantLiveSystemReflex,
   normalizeExactHi0VoiceId,
+  normalizeHi0SystemControlPatch,
   normalizeHi0UiDocument,
   resolveHi0VoiceSelection,
   sanitizeInteractiveHtmlApp,
@@ -22,6 +27,9 @@ import {
   StreamingHi0UiFenceExtractor,
   StreamingLiveTranscriptSanitizer,
   stripVoiceChatbotButtons,
+  type GeminiLiveBrowserActionKind,
+  type GeminiLiveDesktopInputActionKind,
+  type GeminiLiveOpenUrlOrAppInput,
   type GeminiLiveStageExtras,
   type Hi0SystemControlPatch,
   type IntelligentUiSynthesisRequest,
@@ -60,6 +68,7 @@ import {
   type CachedWebSearchRecord,
   type SharedCanvasArtifactStore,
 } from './shared-runtime-capabilities.js';
+import { classifyIrreversibleControlCommitment } from './ui-commitment-guard.js';
 import type { CdpTarget, VmStatus } from './vm-driver.js';
 
 export const MANAGED_LIVE_WS_PATH = '/api/managed/live';
@@ -77,64 +86,8 @@ const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_WS_HEARTBEAT_MAX_MISSED_PONGS = 2;
 const DEFAULT_WS_BACKPRESSURE_SOFT_BYTES = 256 * 1024;
 const DEFAULT_WS_BACKPRESSURE_HARD_BYTES = 2 * 1024 * 1024;
-const MAX_PREROLL_WAV_BASE64_CHARS = 600_000;
-const GEMINI_PREROLL_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
 /** Rolling 30s @ 16 kHz mono Int16LE in-memory ring buffer (`960,000 bytes`) for on-demand `capture_live_audio_clip` DSP inspection. */
 const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
-
-async function transcribePreRollWavWithGemini(
-  wavBase64: string,
-  creds: { apiKey: string; baseUrl?: string },
-  fetchFn: typeof fetch = proxyFetch,
-): Promise<string> {
-  const cleanB64 = wavBase64.replace(/\s+/g, '').trim();
-  if (!cleanB64 || cleanB64.length > MAX_PREROLL_WAV_BASE64_CHARS) return '';
-  const apiKey = creds.apiKey.trim();
-  if (!apiKey) return '';
-  const rawBase = (creds.baseUrl || 'https://generativelanguage.googleapis.com/v1beta')
-    .trim()
-    .replace(/\/+$/, '');
-  const baseUrl = /\/v1beta$/i.test(rawBase)
-    ? rawBase
-    : /\/v1$/i.test(rawBase)
-      ? rawBase.replace(/\/v1$/i, '/v1beta')
-      : `${rawBase}/v1beta`;
-  try {
-    const res = await fetchFn(
-      `${baseUrl}/models/${encodeURIComponent(GEMINI_PREROLL_TRANSCRIBE_MODEL)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [{ inlineData: { mimeType: 'audio/wav', data: cleanB64 } }],
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(5_000),
-      },
-    );
-    if (!res.ok) return '';
-    const body = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-      }>;
-    };
-    const raw = (body.candidates?.[0]?.content?.parts ?? [])
-      .filter((p) => !p.thought && typeof p.text === 'string')
-      .map((p) => p.text ?? '')
-      .join('')
-      .trim();
-    return sanitizeLiveTranscriptText(redactSecretText(raw), { trim: true });
-  } catch {
-    return '';
-  }
-}
 
 export type ManagedLiveRequestAuth =
   | { kind: 'session'; canControl: true }
@@ -195,6 +148,14 @@ export interface ManagedLiveWebSocketDeps {
   stageExtrasCdpTimeoutMs?: number;
   stageHydrationTargetsTimeoutMs?: number;
   stageHydrationEvalTimeoutMs?: number;
+  /** Silence duration (ms) before suppressing unsolicited spontaneous model commentary & static frame re-sends (default 6_000). */
+  idleMonologueSilenceMs?: number;
+  /** Enable/disable the System-2 Flash-Lite tool-grounding sidecar for short UI/system commands (default true on Google Gemini endpoints or custom fetchImpl). */
+  toolGrounderEnabled?: boolean;
+  /** Grace window (ms) waiting for `gemini-live-duplex-1` before running the Flash-Lite tool-grounding sidecar (default 220). */
+  toolGrounderGraceMs?: number;
+  /** Per-call HTTP timeout (ms) for the Flash-Lite tool-grounding sidecar (default 2_500). */
+  toolGrounderTimeoutMs?: number;
   /** Protocol WebSocket ping/pong heartbeat interval in ms (0 disables heartbeat; default 15_000). */
   heartbeatIntervalMs?: number;
   /** Consecutive missed WS pong intervals before terminating a half-open client (default 2). */
@@ -207,7 +168,7 @@ export interface ManagedLiveWebSocketDeps {
   /** Optional custom HTTP fetch implementation (used for Gemini Live WebRTC signaling & tests). */
   fetchImpl?: typeof fetch;
   getDefaultVoice?: () => string | undefined;
-  getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | 'gemini-live-1' | undefined;
+  getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | undefined;
   getCurrentTheme?: () => 'light' | 'dark' | undefined;
   getUiLanguage?: () => string | null | undefined;
   executeSystemControl?: (
@@ -438,6 +399,674 @@ function buildHtmlAppFilename(titleOrGoal: string, outputId: string): string {
   return `${slug || fallback}.html`;
 }
 
+const REFLEX_KEY_CANONICAL_MAP: Record<string, string> = {
+  up: 'ArrowUp',
+  arrowup: 'ArrowUp',
+  down: 'ArrowDown',
+  arrowdown: 'ArrowDown',
+  left: 'ArrowLeft',
+  arrowleft: 'ArrowLeft',
+  right: 'ArrowRight',
+  arrowright: 'ArrowRight',
+  enter: 'Enter',
+  return: 'Enter',
+  esc: 'Escape',
+  escape: 'Escape',
+  space: 'Space',
+  ' ': 'Space',
+  tab: 'Tab',
+  backspace: 'Backspace',
+  delete: 'Delete',
+};
+
+export function canonicalizeReflexKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return '';
+  return REFLEX_KEY_CANONICAL_MAP[trimmed.toLowerCase()] ?? trimmed;
+}
+
+const DIRECTION_ATOM_MAP: Record<string, string> = {
+  上: 'ArrowUp',
+  下: 'ArrowDown',
+  左: 'ArrowLeft',
+  右: 'ArrowRight',
+  up: 'ArrowUp',
+  down: 'ArrowDown',
+  left: 'ArrowLeft',
+  right: 'ArrowRight',
+};
+
+const DIRECTIONAL_NEGATION_RE =
+  /(?:不要|别|不用|不能|没必要|\bdon'?t\b|\bdo\s+not\b|\bnever\b|\bnot\b|\bno\b|\bstop\b)/i;
+
+const DIRECTIONAL_PROSE_GUARD_RE =
+  /(?:[?？]|滚|scroll|看|边|面|角|侧|按钮|点|窗|页|格|行|列|块|字|图|标|头|尾|文|说|问|吗|呢|么|啥|什么|哪个|这个|那个|玩|tab|window|side|corner|button|click|page|screen|bar|menu|icon|card|panel|open|close|play|game|score|script|code|write)/i;
+
+const DIRECTIONAL_SEPARATOR_RE = /^[\s,，、。.!！;；/\\|→>-]+/;
+const DIRECTIONAL_LEADING_FILLER_RE =
+  /^(?:(?:嗯|呃|额|好了?|好的|来|那)(?=[\s,，、。.!！;；按往向朝滑移上下左右])|(?:ok(?:ay)?|alright|now)(?=[\s,，、。.!！;；]+(?:(?:press|go|move|swipe|slide|arrow)\s+)?(?:up|down|left|right)(?![a-z])))/i;
+const DIRECTIONAL_CONNECTOR_RE = /^(?:然后|接着|先|再|(?:and|then)(?![a-z]))/i;
+const DIRECTIONAL_ZH_CMD_RE = /^(?:按|往|向|朝|滑|移)?([上下左右])(?:键|滑|移|走)?(?:吧|啊|呀)?/;
+const DIRECTIONAL_EN_CMD_RE = /^(?:(?:press|go|move|swipe|slide|arrow)\s+)?(up|down|left|right)(?![a-z])/i;
+
+/**
+ * Ultra-low-latency (`< 0.1ms`) strict total-consumption parser for rapid directional commands
+ * (e.g. "左", "上啊", "下", "左、下", "先左再下", "往左滑", "left", "left, down", "go right").
+ * Every character in the utterance must be consumed by valid directional commands/connectors,
+ * guaranteeing zero false triggers on normal prose ("往左边看看", "Right, let's check the news").
+ */
+export function parseInstantDirectionalKeys(rawTranscript: string): string[] | null {
+  const clean = rawTranscript.trim();
+  if (!clean || clean.length > 96) return null;
+  if (DIRECTIONAL_NEGATION_RE.test(clean) || DIRECTIONAL_PROSE_GUARD_RE.test(clean)) {
+    return null;
+  }
+
+  const keys: string[] = [];
+  let idx = 0;
+  while (idx < clean.length) {
+    const rest = clean.slice(idx);
+    const sep = DIRECTIONAL_SEPARATOR_RE.exec(rest);
+    if (sep) {
+      idx += sep[0].length;
+      continue;
+    }
+    if (keys.length === 0) {
+      const filler = DIRECTIONAL_LEADING_FILLER_RE.exec(rest);
+      if (filler) {
+        idx += filler[0].length;
+        continue;
+      }
+    }
+    const conn = DIRECTIONAL_CONNECTOR_RE.exec(rest);
+    if (conn) {
+      idx += conn[0].length;
+      continue;
+    }
+    const zh = DIRECTIONAL_ZH_CMD_RE.exec(rest);
+    if (zh && zh[1]) {
+      keys.push(DIRECTION_ATOM_MAP[zh[1]]!);
+      idx += zh[0].length;
+      if (keys.length > 16) return null;
+      continue;
+    }
+    const en = DIRECTIONAL_EN_CMD_RE.exec(rest);
+    if (en && en[1]) {
+      keys.push(DIRECTION_ATOM_MAP[en[1].toLowerCase()]!);
+      idx += en[0].length;
+      if (keys.length > 16) return null;
+      continue;
+    }
+    return null;
+  }
+
+  return keys.length > 0 ? keys : null;
+}
+
+export type InstantInteractiveControlMatch =
+  | { kind: 'stop' }
+  | { kind: 'speed'; mode: 'faster' | 'max' | 'slower' };
+
+const SCRIPT_ESCALATION_GUARD_RE =
+  /(?:脚本|代码|程序|算法|编程|写个|写一个|开个桌面|新桌面|任务桌面|刷爆|冲分|冲击最高分|最高分|script|code|solver|bot|algorithm|program|automation|automate|task\s+desktop|new\s+desktop|high\s*score|max\s*score|all[\s-]?out)/i;
+
+const INTERACTIVE_CONTROL_NEGATION_RE =
+  /(?:不要停|别停|不用停|继续|不要玩|别玩|不用你玩|\bdon'?t\s+stop\b|\bdo\s+not\s+stop\b|\bkeep\s+going\b|\bdon'?t\s+play\b|[?？])/i;
+
+const INSTANT_STOP_ZH_RE =
+  /^(?:好了?|请|先)?(?:停|停止|停下|停一下|停手|别动|别玩了|暂停)(?:吧|啊|呀|一下)?[。！!.,\s]*$/;
+const INSTANT_STOP_EN_RE =
+  /^(?:ok(?:ay)?[\s,]+)?(?:please\s+)?(?:stop|halt|pause|freeze|stop\s+playing|hold\s+on)[.!,\s]*$/i;
+
+const INSTANT_SPEED_MAX_RE =
+  /^(?:(?:快点|快一点|快些|加速|提速|faster|go\s+faster|speed\s+up)[\s,，、.!！]*)*(?:再快点|再快一点|更快|更快点|最快|全速|拉满|极限速度|极速|even\s+faster|much\s+faster|max\s+speed|full\s+speed|top\s+speed|as\s+fast\s+as\s+possible|way\s+faster)(?:吧|啊|呀)?[。！!.,\s]*$/i;
+const INSTANT_SPEED_FASTER_RE =
+  /^(?:(?:快点|快一点|快些|加速|提速|开快点|玩快点|faster|go\s+faster|speed\s+up|quicker|faster\s+please)[\s,，、.!！]*)+(?:吧|啊|呀)?[。！!.,\s]*$/i;
+const INSTANT_SPEED_SLOWER_RE =
+  /^(?:(?:慢点|慢一点|慢些|减速|放慢|慢下来|slower|go\s+slower|slow\s+down|slower\s+please)[\s,，、.!！]*)+(?:吧|啊|呀)?[。！!.,\s]*$/i;
+
+const CAPABILITY_QUESTION_GUARD_RE =
+  /(?:[?？]|能不能|可不可以|可以.{0,12}吗|能.{0,12}吗|会.{0,12}吗|是不是能|是否能|能否|\bcan\s+you\b|\bcould\s+you\b|\bare\s+you\s+able\b|\bdo\s+you\s+(?:know\s+how\s+to|play)\b|\bwould\s+you\s+be\s+able\b)/i;
+
+const INSTANT_CASUAL_PLAY_ZH_RE =
+  /^(?:好了?|那|请|帮我|替我)?(?:你自己玩|自己玩|你来玩|你玩|帮我玩|替我玩|你接手玩|你接手|自动玩)(?:吧|啊|呀|一下|一会|一会儿|几步)?[。！!.,\s]*$/;
+const INSTANT_CASUAL_PLAY_EN_RE =
+  /^(?:ok(?:ay)?[\s,]+)?(?:please\s+)?(?:play(?:\s+it|\s+the\s+game)?\s+yourself|play\s+for\s+me|you\s+play(?:\s+it|\s+the\s+game)?|take\s+over(?:\s+and\s+play)?|play\s+on\s+your\s+own|auto[\s-]?play)[.!,\s]*$/i;
+
+/**
+ * Matches unambiguous imperative casual autonomous play / takeover commands ("你自己玩吧",
+ * "帮我玩", "play it yourself", "play for me"), strictly rejecting capability questions
+ * ("能不能玩 2048", "Can you play 2048?") and heavy scripting escalations.
+ */
+export function matchInstantCasualPlayReflex(rawTranscript: string): boolean {
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 64) return false;
+  if (
+    CAPABILITY_QUESTION_GUARD_RE.test(clean) ||
+    INTERACTIVE_CONTROL_NEGATION_RE.test(clean) ||
+    SCRIPT_ESCALATION_GUARD_RE.test(clean)
+  ) {
+    return false;
+  }
+  const compactZh = clean.replace(/\s+/g, '');
+  return INSTANT_CASUAL_PLAY_ZH_RE.test(compactZh) || INSTANT_CASUAL_PLAY_EN_RE.test(clean);
+}
+
+/**
+ * Matches unambiguous instant stop / live speed-ramp commands while a casual autonomous key burst
+ * is running (or speed-ramp shortly after a casual play command), strictly excluding script-escalation requests.
+ */
+export function matchInstantInteractiveControlReflex(
+  rawTranscript: string,
+  options: { final: boolean; burstActive: boolean; recentCasualPlay?: boolean },
+): InstantInteractiveControlMatch | null {
+  if (!options.burstActive && !options.recentCasualPlay) return null;
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 64) return null;
+  if (INTERACTIVE_CONTROL_NEGATION_RE.test(clean) || SCRIPT_ESCALATION_GUARD_RE.test(clean)) {
+    return null;
+  }
+  const compactZh = clean.replace(/\s+/g, '');
+  if (options.burstActive && (INSTANT_STOP_ZH_RE.test(compactZh) || INSTANT_STOP_EN_RE.test(clean))) {
+    return { kind: 'stop' };
+  }
+  if (INSTANT_SPEED_MAX_RE.test(compactZh) || INSTANT_SPEED_MAX_RE.test(clean)) {
+    return { kind: 'speed', mode: 'max' };
+  }
+  if (INSTANT_SPEED_FASTER_RE.test(compactZh) || INSTANT_SPEED_FASTER_RE.test(clean)) {
+    return { kind: 'speed', mode: 'faster' };
+  }
+  if (options.burstActive && (INSTANT_SPEED_SLOWER_RE.test(compactZh) || INSTANT_SPEED_SLOWER_RE.test(clean))) {
+    return { kind: 'speed', mode: 'slower' };
+  }
+  return null;
+}
+
+export function isExplicitWindowCloseIntent(rawTranscript: string): boolean {
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 96) return false;
+  if (
+    /(?:[?？]|怎么|如何|\bhow\s+to\b|\bdon'?t\b|\bdo\s+not\b|\bnever\b|不要|别关|不用关|先别)/i.test(
+      clean,
+    )
+  ) {
+    return false;
+  }
+  return (
+    /\b(?:close|shut)\s+(?:the|this|that|my|active)?\s*(?:browser\s+)?(?:window|tab|browser)\b/i.test(
+      clean,
+    ) ||
+    /(?:把|将)?(?:这个|当前|那个)?(?:浏览器)?(?:窗口|页面|标签页|浏览器)(?:给)?关(?:掉|了|闭)?|(?:关闭|关掉|关了|关)(?:这个|当前|那个)?(?:浏览器)?(?:窗口|页面|标签页|浏览器)/.test(
+      clean,
+    )
+  );
+}
+
+const WORKER_STOP_NEGATION_RE =
+  /(?:不要停|别停|不用停|别取消|不要取消|\bdon'?t\s+(?:stop|cancel|abort)\b|\bdo\s+not\s+(?:stop|cancel|abort)\b|\bkeep\s+going\b|[?？])/i;
+
+const EXPLICIT_WORKER_STOP_RE =
+  /(?:停止|停下来|停一下|停掉|别跑了|别做了|不用做了|别刷了|取消|中止|终止|中断|算了|停手|\bstop\b|\bcancel\b|\babort\b|\bhalt\b|\bterminate\b|\bkill\b|^(?:好了?|请|先)?(?:停|别动|别玩了)(?:吧|啊|呀)?[。！!.,\s]*$)/i;
+
+/**
+ * High-precision detector for explicit user commands to stop/cancel a running background worker.
+ * Prevents `gemini-live-duplex-1` from spontaneously calling `stop_active_worker` on its own
+ * right after dispatching a Goal 4 Task Desktop.
+ */
+export function isExplicitWorkerStopIntent(rawTranscript: string): boolean {
+  const clean = rawTranscript.replace(/\s+/g, ' ').trim();
+  if (!clean || clean.length > 120) return false;
+  if (WORKER_STOP_NEGATION_RE.test(clean)) return false;
+  return EXPLICIT_WORKER_STOP_RE.test(clean);
+}
+
+const CONTRADICTORY_ACTION_REFUSAL_RE =
+  /(?:\b(?:can'?t|cannot|not able to|unable to)\s+(?:do (?:that|this|it)|change|switch|update|open|access|control|play|adjust|set|see)\b|\b(?:you'?ll (?:need|want|have) to|please)\s+(?:open|change|switch|do|go to)\b.{0,45}\byourself\b|\bopen (?:up )?(?:your )?(?:settings|it) yourself\b|无法直接|没办法直接|做不到|不能直接(?:更改|切换|更换|打开)|需要你自己(?:打开|更改|切换|设置)|你自己去(?:设置|打开))/i;
+
+const LIVE_TOOL_GROUNDER_MODELS: readonly string[] = ['gemini-helium'];
+let cachedWorkingToolGrounderModel: string | null = null;
+
+const LIVE_TOOL_GROUNDER_SYSTEM_INSTRUCTION = [
+  'You are a strict, low-latency System-2 desktop & UI tool-grounding sidecar for a live full-duplex voice assistant.',
+  'Decide ONLY whether the user’s latest finalized utterance warrants an immediate desktop tool call to:',
+  '(a) open a website, web search, or desktop app (`open_url_or_app`)—including (1) polite indirect requests on an empty desktop (`openWindowsCount === 0`) to play/open a specific web app, site, or game ("Can you play <X>?", "Let’s play <X>", "你能玩<X>吗", "Can you open <X>?"), (2) elliptical follow-ups ("open it first" / "打开它"), AND (3) unfulfilled-promise follow-ups when `openWindowsCount === 0` ("Where is it?", "Why isn’t it open?", "怎么没打开？") right after `recentContext` shows the assistant promised to open a specific site/app/game that still isn’t open! NEVER call `desktop_input` on these open turns—call ONLY `open_url_or_app`.',
+  '(b) click a currently visible webpage button/link/dialog option, scroll, navigate, or close the active browser tab (`browser_action` or `close_window`),',
+  '(c) start casual autonomous keyboard play, type text, or stop an active burst on the open page (`desktop_input`),',
+  '(d) spawn/steer a Task Desktop background worker for multi-step coding, writing/running a solver or automation script, or all-out high-score scripting (`dispatch_or_steer_worker`), OR',
+  '(e) change a Hi0 OS system preference (`configure_system`).',
+  'STRICT NOOP RULES:',
+  '1. Default to NOOP (reply with plain text "NOOP" and ZERO function calls) unless the user asks for an immediate action or polite empty-desktop open/play request above.',
+  '2. ALWAYS return "NOOP" on bare greetings ("Hello?", "Good morning", "Hi", "你好"), language requests ("speak English", "说中文"), general chat, singing/music/trivia questions ("Can you recognize this song?"), bare topic mentions with no open/play verb, and capability questions when NO specific site/game/app should be opened OR when the target is ALREADY open (`openWindowsCount > 0` and user asks "Can you play this?" -> NOOP, never fire unsolicited keys!).',
+  '3. For `browser_action` with `action: "click_text"`, `text` MUST match an exact label present in `activeDialog.buttons` or `visibleButtons`. Never invent labels. When `activeDialog` is non-null, prefer the matching button inside `activeDialog.buttons` over background buttons.',
+  '4. Never click destructive/irreversible controls (delete account, pay, purchase, transfer, send message/email) unless the user explicitly confirmed.',
+  '5. Choose `dispatch_or_steer_worker` (NOT `desktop_input`) whenever asked to write/run a script, solver, or go all-out maximizing a score in a Task Desktop.',
+].join('\n');
+
+interface ToolGrounderCallResult {
+  functionCall: { name: string; args: Record<string, unknown> } | null;
+  model: string;
+  llmMs: number;
+  error?: string;
+}
+
+function normalizeGrounderLabel(raw: string | undefined): string {
+  return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().toLowerCase() : '';
+}
+
+function normalizeComparableOpenTargetKey(raw: string | undefined): string {
+  const clean = normalizeGrounderLabel(raw);
+  if (!clean) return '';
+  if (/^(?:https?:\/\/|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/|$|\?|#))/i.test(clean)) {
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const path = parsed.pathname.replace(/\/+$/, '');
+      return `${host}${path}${parsed.search}`.toLowerCase();
+    } catch {
+      return clean
+        .replace(/^https?:\/\//i, '')
+        .replace(/^www\./i, '')
+        .replace(/#.*$/, '')
+        .replace(/\/+$/, '');
+    }
+  }
+  return clean;
+}
+
+function matchExactVisibleButtonLabel(
+  requested: string | undefined,
+  allowedButtons: readonly string[],
+): string | null {
+  const target = normalizeGrounderLabel(requested);
+  if (!target) return null;
+  for (const label of allowedButtons) {
+    if (normalizeGrounderLabel(label) === target) {
+      return label;
+    }
+  }
+  // Fallback for shortcut/badge-decorated DOM button labels (e.g. "N or R New Game" matched by
+  // "New Game", "⌘K Search" matched by "Search", "R 重开" matched by "重开"): accept ONLY a
+  // unique word-boundary containment match so ambiguous or partial-word matches stay rejected.
+  if (target.length < 3 && !/[\u4e00-\u9fff]{2,}/.test(target)) {
+    return null;
+  }
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const prefixBoundary = /^[a-z0-9]/i.test(target) ? '(?<![a-z0-9])' : '';
+  const suffixBoundary = /[a-z0-9]$/i.test(target) ? '(?![a-z0-9])' : '';
+  const wordBoundaryRe = new RegExp(`${prefixBoundary}${escaped}${suffixBoundary}`, 'i');
+  const seenNormalized = new Set<string>();
+  const matches: string[] = [];
+  for (const label of allowedButtons) {
+    const norm = normalizeGrounderLabel(label);
+    if (!norm || seenNormalized.has(norm)) continue;
+    if (wordBoundaryRe.test(norm)) {
+      seenNormalized.add(norm);
+      matches.push(label);
+    }
+  }
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+async function callGeminiLiveToolGrounder(options: {
+  apiKey: string;
+  baseUrl?: string;
+  fetchFn: typeof fetch;
+  signal: AbortSignal;
+  timeoutMs: number;
+  promptText: string;
+  includeBrowserTools: boolean;
+}): Promise<ToolGrounderCallResult> {
+  const startedAt = Date.now();
+  const restBase = buildGeminiInteractionsRestBaseUrl(options.baseUrl);
+  const functionDeclarations: Array<Record<string, unknown>> = [
+    {
+      name: 'open_url_or_app',
+      description:
+        'Open a website URL, live web search query, or desktop app right now on the Hi0 desktop. Use whenever explicitly commanded to open/launch a site, webpage, app, or game (including elliptical follow-ups like "open it first" referring to a target in recentContext).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          url: {
+            type: 'STRING',
+            description:
+              'Direct canonical HTTPS URL when the user names a well-known website, web app, or web game (prefer the direct official URL over a search query whenever known).',
+          },
+          query: {
+            type: 'STRING',
+            description: 'Web search query ONLY when no direct canonical website URL is known.',
+          },
+          app: {
+            type: 'STRING',
+            description: 'Desktop app ID to launch (e.g. "terminal", "chromium", "files").',
+          },
+          replaceActive: {
+            type: 'BOOLEAN',
+            description: 'Navigate active tab in-place instead of opening a new tab.',
+          },
+        },
+      },
+    },
+    {
+      name: 'dispatch_or_steer_worker',
+      description:
+        'Spawn a dedicated Task Desktop (mode="prompt") or steer an active worker (mode="steer") ONLY when explicitly commanded to write/run a script, solver, automation code, or multi-step deep task.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          instruction: {
+            type: 'STRING',
+            description: 'Task instruction in the user’s exact spoken language.',
+          },
+          mode: {
+            type: 'STRING',
+            enum: ['prompt', 'steer'],
+          },
+        },
+        required: ['instruction'],
+      },
+    },
+  ];
+
+  if (options.includeBrowserTools) {
+    functionDeclarations.push(
+      {
+        name: 'browser_action',
+        description:
+          'Perform an immediate action on the active browser tab (click_text, scroll, back, forward, reload, close). For click_text, text MUST be copied verbatim from activeDialog.buttons or visibleButtons (preferring activeDialog.buttons when an overlay/dialog is present).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['click_text', 'scroll', 'back', 'forward', 'reload', 'close'],
+            },
+            text: {
+              type: 'STRING',
+              description: 'Exact visible button or dialog label from activeDialog.buttons or visibleButtons.',
+            },
+            direction: {
+              type: 'STRING',
+              enum: ['down', 'up'],
+              description: 'Scroll direction when action is "scroll".',
+            },
+            amount: {
+              type: 'NUMBER',
+              description: 'Optional scroll distance in pixels.',
+            },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'desktop_input',
+        description:
+          'Send keyboard keys/sequences, start a continuous casual autonomous key loop (keys + repeat 20-80 + intervalMs 140), type text, or stop an active burst on the open page when explicitly commanded. Never use for labeled webpage buttons—use browser_action(click_text) instead.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['key', 'type', 'stop'],
+            },
+            key: { type: 'STRING' },
+            keys: { type: 'ARRAY', items: { type: 'STRING' } },
+            intervalMs: { type: 'NUMBER' },
+            repeat: { type: 'NUMBER' },
+            text: { type: 'STRING' },
+          },
+          required: ['action'],
+        },
+      },
+      {
+        name: 'close_window',
+        description: 'Close the active browser tab or window when explicitly commanded.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            scope: {
+              type: 'STRING',
+              enum: ['active', 'all'],
+            },
+          },
+        },
+      },
+    );
+  }
+
+  functionDeclarations.push({
+    name: 'configure_system',
+    description:
+      'Immediately update a Hi0 OS system preference (theme, voice, language, wallpaper, or settings panel) ONLY when explicitly commanded.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        theme: { type: 'STRING', enum: ['light', 'dark', 'system'] },
+        voice: { type: 'STRING' },
+        language: { type: 'STRING', enum: ['zh-Hans', 'en'] },
+        wallpaper: { type: 'STRING' },
+        openSettings: {
+          type: 'STRING',
+          enum: ['open', 'close', 'general', 'appearance', 'voice', 'network', 'about'],
+        },
+      },
+    },
+  });
+
+  const modelOrder = cachedWorkingToolGrounderModel
+    ? [
+        cachedWorkingToolGrounderModel,
+        ...LIVE_TOOL_GROUNDER_MODELS.filter((m) => m !== cachedWorkingToolGrounderModel),
+      ]
+    : [...LIVE_TOOL_GROUNDER_MODELS];
+
+  let lastError = 'no_model_succeeded';
+  let lastModel = modelOrder[0]!;
+
+  for (const model of modelOrder) {
+    if (options.signal.aborted) {
+      return { functionCall: null, model, llmMs: Date.now() - startedAt, error: 'aborted' };
+    }
+    lastModel = model;
+    const perCallAbort = new AbortController();
+    const onOuterAbort = () => perCallAbort.abort();
+    options.signal.addEventListener('abort', onOuterAbort, { once: true });
+    const timer = setTimeout(() => perCallAbort.abort(), options.timeoutMs);
+    timer.unref?.();
+    try {
+      const thinkingConfig = { thinkingLevel: 'MINIMAL' };
+      const res = await options.fetchFn(
+        `${restBase}/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': options.apiKey,
+            connection: 'close',
+          },
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: LIVE_TOOL_GROUNDER_SYSTEM_INSTRUCTION }],
+            },
+            contents: [{ role: 'user', parts: [{ text: options.promptText }] }],
+            tools: [{ functionDeclarations }],
+            toolConfig: {
+              functionCallingConfig: { mode: 'AUTO' },
+            },
+            generationConfig: {
+              temperature: 0,
+              thinkingConfig,
+            },
+          }),
+          signal: perCallAbort.signal,
+        },
+      );
+
+      if (res.status === 404 || res.status === 400) {
+        const errBody = await res.text().catch(() => '');
+        lastError = `HTTP ${res.status}: ${errBody.slice(0, 120)}`;
+        if (cachedWorkingToolGrounderModel === model) {
+          cachedWorkingToolGrounderModel = null;
+        }
+        continue;
+      }
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        lastError = `HTTP ${res.status}: ${errBody.slice(0, 120)}`;
+        return {
+          functionCall: null,
+          model,
+          llmMs: Date.now() - startedAt,
+          error: redactSecretText(lastError),
+        };
+      }
+
+      cachedWorkingToolGrounderModel = model;
+      const json = (await res.json()) as {
+        candidates?: Array<{
+          content?: {
+            parts?: Array<{
+              text?: string;
+              functionCall?: { name?: string; args?: Record<string, unknown> };
+            }>;
+          };
+        }>;
+      };
+      const parts = json.candidates?.[0]?.content?.parts ?? [];
+      for (const part of parts) {
+        if (part.functionCall && typeof part.functionCall.name === 'string' && part.functionCall.name.trim()) {
+          const rawArgs = part.functionCall.args;
+          const args =
+            rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+              ? rawArgs
+              : {};
+          return {
+            functionCall: {
+              name: part.functionCall.name.trim(),
+              args,
+            },
+            model,
+            llmMs: Date.now() - startedAt,
+          };
+        }
+      }
+      return {
+        functionCall: null,
+        model,
+        llmMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      if (options.signal.aborted) {
+        return { functionCall: null, model, llmMs: Date.now() - startedAt, error: 'aborted' };
+      }
+      lastError = err instanceof Error ? err.message : String(err);
+      return {
+        functionCall: null,
+        model,
+        llmMs: Date.now() - startedAt,
+        error: redactSecretText(lastError),
+      };
+    } finally {
+      clearTimeout(timer);
+      options.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  return {
+    functionCall: null,
+    model: lastModel,
+    llmMs: Date.now() - startedAt,
+    error: redactSecretText(lastError),
+  };
+}
+
+/**
+ * Off-CDP JPEG downscaler for 1 FPS live vision (`<= 44 KiB`) using an in-memory ffmpeg mjpeg pipe.
+ * Keeps Chromium's compositor metrics untouched while live screencast is streaming.
+ */
+export async function downscaleJpegForLiveVision(
+  jpegBuf: Buffer,
+  maxBytes: number,
+): Promise<string | null> {
+  if (jpegBuf.length === 0) {
+    return null;
+  }
+  if (jpegBuf.length <= maxBytes) {
+    return jpegBuf.toString('base64');
+  }
+  const tiers: ReadonlyArray<{ width: number; q: number }> = [
+    { width: 760, q: 6 },
+    { width: 600, q: 9 },
+    { width: 480, q: 12 },
+    { width: 384, q: 18 },
+  ];
+  for (const tier of tiers) {
+    const scaled = await new Promise<Buffer | null>((resolveOut) => {
+      let settled = false;
+      const done = (val: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolveOut(val);
+      };
+      let proc;
+      try {
+        proc = spawn(
+          'ffmpeg',
+          [
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            '-i',
+            'pipe:0',
+            '-vf',
+            `scale='min(${tier.width},iw)':-2`,
+            '-q:v',
+            String(tier.q),
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            'pipe:1',
+          ],
+          { stdio: ['pipe', 'pipe', 'ignore'] },
+        );
+      } catch {
+        done(null);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        done(null);
+      }, 650);
+      timer.unref?.();
+      proc.stdout.on('data', (c: Buffer) => chunks.push(c));
+      proc.on('error', () => done(null));
+      proc.on('close', (code) => {
+        if (code === 0 && chunks.length > 0) {
+          done(Buffer.concat(chunks));
+        } else {
+          done(null);
+        }
+      });
+      proc.stdin.on('error', () => undefined);
+      proc.stdin.end(jpegBuf);
+    });
+    if (scaled && scaled.length > 0 && scaled.length <= maxBytes) {
+      return scaled.toString('base64');
+    }
+  }
+  return null;
+}
+
 export function createManagedLiveWebSocketController(
   deps: ManagedLiveWebSocketDeps,
 ): ManagedLiveWebSocketController {
@@ -597,6 +1226,12 @@ export function createManagedLiveWebSocketController(
     heartbeatTimer.unref?.();
   }
 
+  let lastDownscaledScreencast: {
+    buffer: Buffer;
+    updatedAt: number;
+    b64: string;
+  } | null = null;
+
   const captureCompactStageJpeg = async (
     sessionId: string,
   ): Promise<ManagedStageFrame | null> => {
@@ -625,13 +1260,66 @@ export function createManagedLiveWebSocketController(
         : visibleWaylandWins.length === 0);
 
     if (preferHostBrowser && deps.hostBrowser) {
-      for (const quality of [36, 22]) {
+      // Zero-flicker path: read the latest live screencast frame ALREADY cached in RAM by
+      // `HostBrowserManager.handleScreencastFrame` and downscale off-CDP via ffmpeg pipe so we
+      // NEVER call `Page.captureScreenshot({ clip: { scale } })` mid-screencast (which mutates
+      // Chromium's compositor metrics and causes visible black-bar aspect-ratio flicker).
+      // Note: Chromium screencast only emits on pixel change, so static pages keep their cached
+      // buffer indefinitely; never expire it into `clip.scale` while screencast is active!
+      const liveCached = deps.hostBrowser.getLatestScreencastJpeg?.();
+      if (liveCached && liveCached.buffer.length > 0) {
+        if (
+          lastDownscaledScreencast &&
+          lastDownscaledScreencast.buffer === liveCached.buffer &&
+          lastDownscaledScreencast.updatedAt === liveCached.updatedAt
+        ) {
+          return {
+            mimeType: 'image/jpeg',
+            data: lastDownscaledScreencast.b64,
+          };
+        }
+        const b64 = await downscaleJpegForLiveVision(
+          liveCached.buffer,
+          GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
+        );
+        if (b64) {
+          lastDownscaledScreencast = {
+            buffer: liveCached.buffer,
+            updatedAt: liveCached.updatedAt,
+            b64,
+          };
+          return {
+            mimeType: 'image/jpeg',
+            data: b64,
+          };
+        }
+        // Skip this tick rather than calling `Page.captureScreenshot({ clip.scale })` mid-screencast.
+        return null;
+      }
+
+      const hbStatus = deps.hostBrowser.getStatus?.();
+      if (hbStatus?.screencastActive) {
+        return null;
+      }
+
+      const vp = hbStatus?.viewport;
+      const vpW = vp && vp.width > 0 ? vp.width : 1280;
+      const vpH = vp && vp.height > 0 ? vp.height : 800;
+      // Fallback when no screencast frame is cached yet (e.g. headless / no viewer attached)
+      const captureTiers: ReadonlyArray<{ quality: number; scale: number }> = [
+        { quality: 58, scale: 0.55 },
+        { quality: 42, scale: 0.45 },
+        { quality: 30, scale: 0.35 },
+      ];
+      for (const tier of captureTiers) {
         const cdpShotOutcome = await raceWithTimeout(
           deps.hostBrowser.cdpCommand<{ data?: string }>(
             'Page.captureScreenshot',
             {
               format: 'jpeg',
-              quality,
+              quality: tier.quality,
+              fromSurface: true,
+              clip: { x: 0, y: 0, width: vpW, height: vpH, scale: tier.scale },
             },
             undefined,
             { timeoutMs: stageVisionCdpTimeoutMs },
@@ -765,7 +1453,8 @@ export function createManagedLiveWebSocketController(
         (t) =>
           t.type === 'page' &&
           !t.url.startsWith('devtools://') &&
-          !t.url.startsWith('chrome-extension://'),
+          !t.url.startsWith('chrome-extension://') &&
+          !isBlankOrNewTabPageUrl(t.url),
       );
       for (let i = 0; i < Math.min(4, pageTargets.length); i += 1) {
         const pt = pageTargets[i]!;
@@ -858,11 +1547,37 @@ export function createManagedLiveWebSocketController(
     const userContextBlock = deps.host.getUserContextBlock?.(deps.getUiLanguage?.()) || '';
     const approximateLocation = deps.getApproximateLocation?.()?.trim() || '';
 
+    // Seed recent mainSession IM/voice turns silently (`input_mode: "silent"`) on `gemini-live-duplex-1`
+    // creation so Live Voice immediately shares continuous memory with the Right IM panel.
+    // Never create a ghost session during bootstrap: only inspect an already-existing main session.
+    const recentConversationTurns: Array<{ role: 'user' | 'model'; text: string }> = [];
+    try {
+      const existingMain = deps.host
+        .listSessions(100)
+        .sessions.find((sess) => sess.sessionKind === 'main');
+      const mainSess = existingMain ? deps.host.getSession(existingMain.id) : null;
+      if (mainSess && Array.isArray(mainSess.messages) && mainSess.messages.length > 0) {
+        for (const msg of mainSess.messages.slice(-10)) {
+          const text = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
+          if (!text) continue;
+          if (msg.role === 'user' || msg.role === 'assistant') {
+            recentConversationTurns.push({
+              role: msg.role === 'assistant' ? 'model' : 'user',
+              text: text.slice(0, 480),
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+
     return {
       openWindows,
       ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
       ...(userContextBlock ? { userContextBlock } : {}),
       ...(approximateLocation ? { approximateLocation } : {}),
+      ...(recentConversationTurns.length > 0 ? { recentConversationTurns } : {}),
     };
   };
 
@@ -880,15 +1595,6 @@ export function createManagedLiveWebSocketController(
       url.searchParams.get('voice')?.trim() ||
       deps.getDefaultVoice?.()?.trim() ||
       DEFAULT_HI0_LIVE_VOICE;
-    const requestedModel =
-      url.searchParams.get('model')?.trim() ||
-      deps.getDefaultVoiceModel?.()?.trim() ||
-      undefined;
-    const preferredModeParam = url.searchParams.get('mode')?.trim();
-    const preferredMode =
-      preferredModeParam === 'interactions_live' || preferredModeParam === 'bidi'
-        ? preferredModeParam
-        : 'auto';
 
     // Single persistent Hi0 persona: anchor Live Voice on the durable Desktop 0 `main` session
     // (or the explicitly requested active task desktop) so voice never spawns ghost "Live Voice"
@@ -927,14 +1633,9 @@ export function createManagedLiveWebSocketController(
     }
 
     // Voice chat is the face-to-face channel of the same single persistent `main` conversation.
-    // Even after Live Voice delegates a heavy task to a parallel Task Desktop (`activeSessionId = spawned.id`),
-    // keep appending spoken transcripts to the persistent `main` session (unless a caller explicitly bound a specific sessionId).
-    const explicitVoiceTranscriptSessionId =
-      !bootstrapMode && requestedSessionId && activeSessionId === requestedSessionId
-        ? requestedSessionId
-        : null;
-    const resolveVoiceTranscriptSessionId = (): string =>
-      explicitVoiceTranscriptSessionId ?? resolveMainVoiceSessionId();
+    // Always persist voice turns onto the unified `main` session (even if voice connected while
+    // viewing or after spawning a parallel Task Desktop) so `Hi0ImPanel` stays chronologically unified.
+    const resolveVoiceTranscriptSessionId = (): string => resolveMainVoiceSessionId();
 
     const creds = deps.host.resolveLiveVoiceCredentials(activeSessionId);
     if (!creds?.apiKey) {
@@ -1223,7 +1924,34 @@ export function createManagedLiveWebSocketController(
     let lastDeterministicMissionOutputId = '';
     let latestUserSpeechTranscript = '';
     let lastPersistedUserTranscript = '';
+    let lastPersistedUserTranscriptAt = 0;
     let lastPersistedAssistantTranscript = '';
+    let lastPersistedAssistantTranscriptAt = 0;
+    const TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS = 1_500;
+    const shouldPersistUserTranscript = (text: string): boolean => {
+      const now = Date.now();
+      if (
+        text === lastPersistedUserTranscript &&
+        now - lastPersistedUserTranscriptAt < TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS
+      ) {
+        return false;
+      }
+      lastPersistedUserTranscript = text;
+      lastPersistedUserTranscriptAt = now;
+      return true;
+    };
+    const shouldPersistAssistantTranscript = (text: string): boolean => {
+      const now = Date.now();
+      if (
+        text === lastPersistedAssistantTranscript &&
+        now - lastPersistedAssistantTranscriptAt < TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS
+      ) {
+        return false;
+      }
+      lastPersistedAssistantTranscript = text;
+      lastPersistedAssistantTranscriptAt = now;
+      return true;
+    };
     let unsubscribeHostEvents: (() => void) | null = null;
     let unsubscribeTransport: (() => void) | null = null;
     interface RollingOutputTranscriptState {
@@ -1242,7 +1970,256 @@ export function createManagedLiveWebSocketController(
       string,
       { at: number; signature: string; result: Record<string, unknown> }
     >();
+    let lastInstantCloseReflexAt = 0;
+    let lastInstantStopReflexAt = 0;
+    let lastInstantSpeedReflexAt = 0;
+    let lastLocalOrSidecarActionAt = 0;
+    let lastInstantSpeedMode: 'faster' | 'max' | 'slower' | null = null;
+    let lastDirectionalReflexAt = 0;
+    let lastCasualPlayCommandAt = 0;
+    let casualPlayFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let silentContextRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeBackgroundWorkerSessionId: string | null = null;
+    let lastWorkerDispatchedAt = 0;
+    let lastExplicitUserStopIntentAt = 0;
+    let lastUserSpeechOrInputAt = Date.now();
+    let lastAllowedModelReplyTriggerAt = Date.now();
+    let modelRepliedSinceLastTrigger = false;
+    let lastSentVideoFrameHash = '';
+    let utteranceDispatchedDirections: string[] = [];
+    const pendingInterimDirectionDispatches: Array<{ keys: string[]; at: number }> = [];
+    let partialDirectionTimer: ReturnType<typeof setTimeout> | null = null;
+    const recentLocalKeyReflexes: Array<{ key: string; at: number }> = [];
+    let suppressDirectionalAckUntil = 0;
+    const suppressedDirectionalQueryIds = new Set<string>();
+    const suppressedUnsolicitedQueryIds = new Set<string>();
+    const mirroredMainImMessageIds = new Set<string>();
+    const inFlightDuplexToolCalls = new Set<string>();
+    let lastDuplexToolCallAt = 0;
+    let currentUserTurnSeq = 0;
+    let lastDirectionalTurnSeq = 0;
+    let currentUtteranceFirstDeltaAt = 0;
+    let utteranceHandledByLocalReflex = false;
+    let activeSidecarAbort: AbortController | null = null;
+    const recentSidecarBrowserActions: Array<{
+      action: string;
+      textKey: string;
+      direction?: string;
+      at: number;
+    }> = [];
+    let sidecarHandledBrowserTurnSeq = 0;
+    let sidecarHandledBrowserAt = 0;
+    let sidecarHandledOpenUrlTurnSeq = 0;
+    let sidecarHandledOpenUrlAt = 0;
+    let lastSidecarOpenUrl: { key: string; at: number } | null = null;
+    let lastDuplexOpenUrl: { key: string; at: number } | null = null;
+    let lastSidecarDesktopInputAt = 0;
+    let sidecarHandledDesktopTurnSeq = 0;
+    let lastSidecarDispatchAt = 0;
+    let sidecarHandledDispatchTurnSeq = 0;
+    const recentVoiceTurnsForGrounder: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+    const SIDECAR_DEDUPE_WINDOW_MS = 6_000;
+    const SIDECAR_DISPATCH_DEDUPE_WINDOW_MS = 6_000;
+    const toolGrounderGraceMs = Math.max(
+      0,
+      Math.floor(deps.toolGrounderGraceMs ?? 150),
+    );
+    const toolGrounderTimeoutMs = Math.max(
+      250,
+      Math.floor(deps.toolGrounderTimeoutMs ?? 4_500),
+    );
     const FAST_REFLEX_DEDUPE_WINDOW_MS = 5_000;
+    const LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS = 5_500;
+    const PENDING_INTERIM_DIRECTION_TTL_MS = 6_000;
+    const IDLE_MONOLOGUE_SILENCE_MS = Math.max(
+      20,
+      Math.floor(deps.idleMonologueSilenceMs ?? 6_000),
+    );
+    const IDLE_NO_SPEECH_MONOLOGUE_MS = Math.max(
+      IDLE_MONOLOGUE_SILENCE_MS,
+      Math.floor(deps.idleMonologueSilenceMs !== undefined ? deps.idleMonologueSilenceMs + 20 : 8_000),
+    );
+    const EXPLICIT_WORKER_STOP_WINDOW_MS = 15_000;
+    const AUTONOMOUS_PLAY_KEYS: readonly string[] = [
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowUp',
+    ];
+    const clearPartialDirectionTimer = (): void => {
+      if (partialDirectionTimer) {
+        clearTimeout(partialDirectionTimer);
+        partialDirectionTimer = null;
+      }
+    };
+    const clearCasualPlayFallbackTimer = (): void => {
+      if (casualPlayFallbackTimer) {
+        clearTimeout(casualPlayFallbackTimer);
+        casualPlayFallbackTimer = null;
+      }
+    };
+    const clearSilentContextRefreshTimer = (): void => {
+      if (silentContextRefreshTimer) {
+        clearTimeout(silentContextRefreshTimer);
+        silentContextRefreshTimer = null;
+      }
+    };
+    const abortActiveSidecarGrounder = (): void => {
+      if (activeSidecarAbort) {
+        try {
+          activeSidecarAbort.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        activeSidecarAbort = null;
+      }
+    };
+    const pushVoiceTurnForGrounder = (role: 'user' | 'assistant', rawText: string): void => {
+      const clean = redactSecretText(rawText).replace(/\s+/g, ' ').trim().slice(0, 200);
+      if (!clean) return;
+      recentVoiceTurnsForGrounder.push({ role, text: clean });
+      while (recentVoiceTurnsForGrounder.length > 6) {
+        recentVoiceTurnsForGrounder.shift();
+      }
+    };
+    const recordSidecarBrowserDedupe = (
+      action: string,
+      text?: string,
+      direction?: string,
+    ): void => {
+      const now = Date.now();
+      recentSidecarBrowserActions.push({
+        action,
+        textKey: normalizeGrounderLabel(text),
+        ...(direction ? { direction } : {}),
+        at: now,
+      });
+      while (
+        recentSidecarBrowserActions.length > 0 &&
+        (recentSidecarBrowserActions.length > 12 ||
+          now - recentSidecarBrowserActions[0]!.at > SIDECAR_DEDUPE_WINDOW_MS)
+      ) {
+        recentSidecarBrowserActions.shift();
+      }
+    };
+    const hasRecentSidecarBrowserDedupe = (
+      action: string,
+      text?: string,
+      direction?: string,
+    ): boolean => {
+      const now = Date.now();
+      // Turn-level suppression: once System-2 grounder executes a browser_action for the current
+      // user turn (e.g. clicking "N or R New Game" -> "Start New Game"), suppress ALL late duplex-1
+      // browser_action calls for that same turn so duplex-1 can never re-open a just-confirmed modal!
+      if (
+        sidecarHandledBrowserTurnSeq > 0 &&
+        sidecarHandledBrowserTurnSeq === currentUserTurnSeq &&
+        now - sidecarHandledBrowserAt < SIDECAR_DEDUPE_WINDOW_MS
+      ) {
+        return true;
+      }
+      const textKey = normalizeGrounderLabel(text);
+      for (let i = recentSidecarBrowserActions.length - 1; i >= 0; i -= 1) {
+        const entry = recentSidecarBrowserActions[i]!;
+        if (now - entry.at > SIDECAR_DEDUPE_WINDOW_MS) break;
+        if (entry.action !== action) continue;
+        if (action === 'click_text' && entry.textKey && textKey) {
+          const exactOrContained =
+            entry.textKey === textKey ||
+            (entry.textKey.length >= 3 &&
+              textKey.length >= 3 &&
+              (entry.textKey.includes(textKey) || textKey.includes(entry.textKey)));
+          if (!exactOrContained) continue;
+        }
+        if (action === 'scroll' && entry.direction && direction && entry.direction !== direction) {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    const markAllowedModelReplyTrigger = (now = Date.now()): void => {
+      lastAllowedModelReplyTriggerAt = now;
+      modelRepliedSinceLastTrigger = false;
+      suppressedUnsolicitedQueryIds.clear();
+    };
+    const emitInstantReflexTelemetry = (
+      name: string,
+      detail: string,
+      reflexMs: number,
+      ok = true,
+    ): void => {
+      if (cleanedUp) return;
+      const ms = Math.max(0, Math.round(reflexMs));
+      const callId = `reflex_${Date.now()}_${randomUUID().slice(0, 6)}`;
+      console.log(
+        `[hi0-live] tool_call session=${activeSessionId} name=${name} status=${ok ? 'completed' : 'error'} ms=${ms} detail=${JSON.stringify(detail)}`,
+      );
+      sendClientJson({
+        type: 'tool.call',
+        sessionId: activeSessionId,
+        callId,
+        name,
+        status: ok ? 'completed' : 'error',
+        detail,
+        durationMs: ms,
+        reflexMs: ms,
+      });
+    };
+    const isUnsolicitedMonologueWindow = (): boolean => {
+      if (bootstrapMode) return false;
+      const silenceMs = Date.now() - lastAllowedModelReplyTriggerAt;
+      if (silenceMs <= IDLE_MONOLOGUE_SILENCE_MS) return false;
+      if (modelRepliedSinceLastTrigger) return true;
+      if (activeBackgroundWorkerSessionId) {
+        const workerSess = deps.host.getSession(activeBackgroundWorkerSessionId);
+        if (workerSess && isSessionBusyStatus(workerSess.status)) {
+          return true;
+        }
+        activeBackgroundWorkerSessionId = null;
+      }
+      return silenceMs > IDLE_NO_SPEECH_MONOLOGUE_MS;
+    };
+    const pruneLocalKeyReflexes = (now = Date.now()): void => {
+      while (
+        recentLocalKeyReflexes.length > 0 &&
+        now - recentLocalKeyReflexes[0]!.at > LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS
+      ) {
+        recentLocalKeyReflexes.shift();
+      }
+    };
+    const consumeMatchingLocalKeyReflexes = (
+      requestedKeys: readonly string[],
+    ): string[] => {
+      pruneLocalKeyReflexes();
+      if (recentLocalKeyReflexes.length === 0) return [...requestedKeys];
+      const remaining: string[] = [];
+      const consumedIndices = new Set<number>();
+      for (const rawKey of requestedKeys) {
+        const canon = canonicalizeReflexKey(rawKey);
+        let matched = false;
+        for (let q = 0; q < recentLocalKeyReflexes.length; q += 1) {
+          if (consumedIndices.has(q)) continue;
+          if (recentLocalKeyReflexes[q]!.key === canon) {
+            consumedIndices.add(q);
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          remaining.push(rawKey);
+        }
+      }
+      const sortedDesc = [...consumedIndices].sort((a, b) => b - a);
+      for (const idx of sortedDesc) {
+        recentLocalKeyReflexes.splice(idx, 1);
+      }
+      return remaining;
+    };
 
     const getRecentFastReflex = (
       category: string,
@@ -1382,9 +2359,50 @@ export function createManagedLiveWebSocketController(
       lastDeterministicMissionOutputId = '';
       latestUserSpeechTranscript = '';
       lastPersistedUserTranscript = '';
+      lastPersistedUserTranscriptAt = 0;
       lastPersistedAssistantTranscript = '';
+      lastPersistedAssistantTranscriptAt = 0;
       utteranceFastReflexCategories.clear();
       recentFastReflexByCategory.clear();
+      clearPartialDirectionTimer();
+      clearCasualPlayFallbackTimer();
+      clearSilentContextRefreshTimer();
+      abortActiveSidecarGrounder();
+      inFlightDuplexToolCalls.clear();
+      lastDuplexToolCallAt = 0;
+      currentUtteranceFirstDeltaAt = 0;
+      utteranceHandledByLocalReflex = false;
+      recentSidecarBrowserActions.length = 0;
+      sidecarHandledBrowserTurnSeq = 0;
+      sidecarHandledBrowserAt = 0;
+      sidecarHandledOpenUrlTurnSeq = 0;
+      sidecarHandledOpenUrlAt = 0;
+      lastSidecarOpenUrl = null;
+      lastDuplexOpenUrl = null;
+      lastSidecarDesktopInputAt = 0;
+      sidecarHandledDesktopTurnSeq = 0;
+      lastSidecarDispatchAt = 0;
+      sidecarHandledDispatchTurnSeq = 0;
+      recentVoiceTurnsForGrounder.length = 0;
+      utteranceDispatchedDirections = [];
+      pendingInterimDirectionDispatches.length = 0;
+      recentLocalKeyReflexes.length = 0;
+      lastDirectionalTurnSeq = 0;
+      suppressDirectionalAckUntil = 0;
+      suppressedDirectionalQueryIds.clear();
+      suppressedUnsolicitedQueryIds.clear();
+      activeBackgroundWorkerSessionId = null;
+      lastWorkerDispatchedAt = 0;
+      lastExplicitUserStopIntentAt = 0;
+      lastAllowedModelReplyTriggerAt = Date.now();
+      modelRepliedSinceLastTrigger = false;
+      lastSentVideoFrameHash = '';
+      lastInstantStopReflexAt = 0;
+      lastInstantSpeedReflexAt = 0;
+      lastLocalOrSidecarActionAt = 0;
+      lastInstantSpeedMode = null;
+      lastDirectionalReflexAt = 0;
+      lastCasualPlayCommandAt = 0;
       activeCanvasApp = null;
       syncActiveCanvasCards([]);
       completedCanvasArtifacts.clear();
@@ -1612,6 +2630,12 @@ export function createManagedLiveWebSocketController(
 
     let pushImmediateStageFrameHook: (() => Promise<boolean>) | null = null;
     let resetStageVisionRunner: (() => void) | null = null;
+    let executeOpenUrlOrAppInternal:
+      | ((input: GeminiLiveOpenUrlOrAppInput) => Promise<Record<string, unknown>>)
+      | null = null;
+    let configureSystemImpl:
+      | ((input: { patch: Hi0SystemControlPatch }) => Promise<Record<string, unknown>>)
+      | null = null;
     let synthesizeIntelligentUiImpl:
       | ((input: {
           goal: string;
@@ -1650,8 +2674,7 @@ export function createManagedLiveWebSocketController(
     });
 
     const transport: GeminiLiveDuplexTransport = new GeminiLiveDuplexTransport({
-      ...(requestedModel ? { model: requestedModel } : {}),
-      preferredMode,
+      model: 'gemini-live-duplex-1',
       ...(bootstrapMode ? { bootstrapMode: true, bootstrapLocale } : {}),
       ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),
       minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
@@ -1681,6 +2704,13 @@ export function createManagedLiveWebSocketController(
         };
       },
       onToolCall: (telemetry) => {
+        if (telemetry.status === 'started') {
+          inFlightDuplexToolCalls.add(telemetry.callId);
+          lastDuplexToolCallAt = Date.now();
+          abortActiveSidecarGrounder();
+        } else {
+          inFlightDuplexToolCalls.delete(telemetry.callId);
+        }
         const rawDetail = (() => {
           const a = telemetry.args;
           if (!a || typeof a !== 'object') return '';
@@ -1708,6 +2738,11 @@ export function createManagedLiveWebSocketController(
           if (typeof a.goal === 'string' && a.goal.trim()) return a.goal.trim();
           if (typeof a.instruction === 'string' && a.instruction.trim()) return a.instruction.trim();
           if (typeof a.text === 'string' && a.text.trim()) return a.text.trim();
+          if (Array.isArray(a.keys) && a.keys.length > 0) {
+            return `keys:${a.keys.slice(0, 6).join(',')}${typeof a.repeat === 'number' && a.repeat > 1 ? `x${a.repeat}` : ''}`;
+          }
+          if (typeof a.key === 'string' && a.key.trim()) return `key:${a.key.trim()}`;
+          if (typeof a.action === 'string' && a.action.trim()) return `action:${a.action.trim()}`;
           return '';
         })();
         const cleanDetail = rawDetail
@@ -1728,17 +2763,48 @@ export function createManagedLiveWebSocketController(
             ? { resultPreview: redactSecretText(telemetry.resultPreview) }
             : {}),
         });
+        if (
+          telemetry.status === 'completed' &&
+          telemetry.name !== 'desktop_input' &&
+          telemetry.name !== 'close_window' &&
+          !(
+            telemetry.name === 'stop_active_worker' &&
+            String(telemetry.resultPreview ?? '').includes('explicit_user_stop_required')
+          )
+        ) {
+          markAllowedModelReplyTrigger();
+        }
         if (telemetry.status === 'started') {
           const isZhUi = deps.getUiLanguage?.() !== 'en';
-          if (telemetry.name === 'stage_control') {
-            emitLiveAgentCursor({
-              summary: cleanDetail
+          const cursorSummary = (() => {
+            if (telemetry.name === 'stage_control') {
+              return cleanDetail
                 ? (isZhUi ? `整理窗口 · ${cleanDetail}` : `Stage · ${cleanDetail}`)
-                : (isZhUi ? '正在整理桌面窗口' : 'Updating desktop stage'),
+                : (isZhUi ? '正在整理桌面窗口' : 'Updating desktop stage');
+            }
+            if (telemetry.name === 'open_url_or_app') {
+              return cleanDetail
+                ? (isZhUi ? `打开 · ${cleanDetail}` : `Opening ${cleanDetail}`)
+                : (isZhUi ? '正在打开页面…' : 'Opening…');
+            }
+            if (telemetry.name === 'dispatch_or_steer_worker') {
+              return isZhUi ? '已在后台开启任务…' : 'Starting background task…';
+            }
+            if (telemetry.name === 'synthesize_intelligent_ui') {
+              return isZhUi ? '正在构建作品…' : 'Building artifact…';
+            }
+            if (telemetry.name === 'configure_system') {
+              return isZhUi ? '正在调整系统设置…' : 'Updating system…';
+            }
+            return '';
+          })();
+          if (cursorSummary) {
+            emitLiveAgentCursor({
+              summary: cursorSummary,
               tool: 'ui_pointer',
               windowKey: 'stage',
               x: 740,
-              y: 135,
+              y: 360,
               durationMs: 2200,
             });
           }
@@ -1746,41 +2812,52 @@ export function createManagedLiveWebSocketController(
       },
       workerBridge: {
         openUrlOrApp: async (input) => {
-          const requestedUrls = [
-            ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
-            ...(Array.isArray(input.urls) ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0) : []),
-          ];
-          emitLiveActivity('browsing', { activeUrls: requestedUrls });
-          try {
-            const out = await reflexActuators.openUrlOrApp(input);
-            await emitDiscoveredStageSources(out);
-            const activeUrls: string[] = [];
-            const activeTabIds: string[] = [];
-            if (Array.isArray(out.sources)) {
-              for (const s of out.sources) {
-                if (s && typeof s === 'object') {
-                  const rec = s as Record<string, unknown>;
-                  if (typeof rec.url === 'string' && rec.url) activeUrls.push(rec.url);
-                  if (typeof rec.targetId === 'string' && rec.targetId) activeTabIds.push(rec.targetId);
-                }
-              }
-            } else {
-              if (typeof out.url === 'string' && out.url) activeUrls.push(out.url);
-              if (typeof out.targetId === 'string' && out.targetId) activeTabIds.push(out.targetId);
-            }
-            if (activeUrls.length > 0 || activeTabIds.length > 0) {
-              emitLiveActivity('browsing', { activeUrls, activeTabIds });
-            }
-            return out;
-          } finally {
-            setTimeout(() => {
-              if (activeUiSyntheses.size === 0) {
-                emitLiveActivity('idle');
-              }
-            }, 950).unref?.();
+          const requestedKey = normalizeComparableOpenTargetKey(
+            input.url || input.urls?.[0] || input.query || input.queries?.[0] || input.app,
+          );
+          const now = Date.now();
+          const sameTurnSuppressed =
+            sidecarHandledOpenUrlTurnSeq > 0 &&
+            sidecarHandledOpenUrlTurnSeq === currentUserTurnSeq &&
+            now - sidecarHandledOpenUrlAt < SIDECAR_DEDUPE_WINDOW_MS;
+          const sameUrlSuppressed = Boolean(
+            lastSidecarOpenUrl &&
+              now - lastSidecarOpenUrl.at < SIDECAR_DEDUPE_WINDOW_MS &&
+              (!requestedKey || !lastSidecarOpenUrl.key || lastSidecarOpenUrl.key === requestedKey),
+          );
+          if (sameTurnSuppressed || sameUrlSuppressed) {
+            return {
+              ok: true,
+              alreadyAppliedImmediately: true,
+              ...(input.url ? { url: input.url } : {}),
+              ...(input.query ? { query: input.query } : {}),
+              ...(input.app ? { app: input.app } : {}),
+              elapsedMs: 0,
+            };
           }
+          lastDuplexOpenUrl = { key: requestedKey, at: now };
+          return executeOpenUrlOrAppInternal!(input);
         },
         browserAction: async (input) => {
+          clearCasualPlayFallbackTimer();
+          if (input.action === 'close' && Date.now() - lastInstantCloseReflexAt < 3_000) {
+            return {
+              ok: true,
+              action: 'close',
+              closed: true,
+              alreadyClosed: true,
+            };
+          }
+          if (hasRecentSidecarBrowserDedupe(input.action, input.text, input.direction)) {
+            return {
+              ok: true,
+              action: input.action,
+              ...(input.text ? { clickedText: input.text } : {}),
+              uiChanged: true,
+              alreadyAppliedImmediately: true,
+              elapsedMs: 0,
+            };
+          }
           const activeTid = deps.hostBrowser?.getActiveTabId?.() ?? undefined;
           emitLiveActivity('browsing', activeTid ? { activeTabIds: [activeTid] } : undefined);
           try {
@@ -1795,7 +2872,96 @@ export function createManagedLiveWebSocketController(
             }, 650).unref?.();
           }
         },
-        desktopInput: (input) => reflexActuators.desktopInput(input),
+        desktopInput: async (input) => {
+          clearCasualPlayFallbackTimer();
+          const now = Date.now();
+          const sameTurnDesktopSuppressed =
+            sidecarHandledDesktopTurnSeq > 0 &&
+            sidecarHandledDesktopTurnSeq === currentUserTurnSeq &&
+            now - lastSidecarDesktopInputAt < SIDECAR_DEDUPE_WINDOW_MS;
+          const recentSameBurstSuppressed =
+            input.action !== 'stop' &&
+            lastSidecarDesktopInputAt > 0 &&
+            now - lastSidecarDesktopInputAt < 1_200;
+          if (sameTurnDesktopSuppressed || recentSameBurstSuppressed) {
+            return {
+              ok: true,
+              action: input.action,
+              alreadyAppliedImmediately: true,
+              elapsedMs: 0,
+            };
+          }
+          if (input.action === 'stop' && Date.now() - lastInstantStopReflexAt < 2_500) {
+            return {
+              ok: true,
+              action: 'stop',
+              stopped: true,
+              alreadyAppliedImmediately: true,
+              elapsedMs: 0,
+            };
+          }
+          if (input.action === 'key') {
+            const repeatCount =
+              typeof input.repeat === 'number' && Number.isFinite(input.repeat)
+                ? Math.round(input.repeat)
+                : 1;
+            const rawKeys =
+              input.keys && input.keys.length > 0
+                ? input.keys
+                : input.key
+                  ? [input.key]
+                  : [];
+            if (repeatCount <= 1 && rawKeys.length > 0) {
+              const remaining = consumeMatchingLocalKeyReflexes(rawKeys);
+              const suppressedSameDirectionalTurn =
+                lastDirectionalTurnSeq > 0 &&
+                lastDirectionalTurnSeq === currentUserTurnSeq &&
+                Date.now() - lastDirectionalReflexAt < LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS;
+              if (remaining.length === 0 || suppressedSameDirectionalTurn) {
+                return {
+                  ok: true,
+                  action: 'key',
+                  key: canonicalizeReflexKey(rawKeys[0]!),
+                  ...(rawKeys.length > 1
+                    ? { keys: rawKeys.map((k) => canonicalizeReflexKey(k)) }
+                    : {}),
+                  alreadyAppliedImmediately: true,
+                  elapsedMs: 0,
+                };
+              }
+              if (remaining.length !== rawKeys.length) {
+                return reflexActuators.desktopInput({
+                  ...input,
+                  key: remaining[0],
+                  keys: remaining,
+                });
+              }
+            } else if (repeatCount > 1) {
+              recentLocalKeyReflexes.length = 0;
+              // If user just triggered an instant local speed-up reflex, never let a slightly
+              // slower follow-up cloud burst call regress the live speed.
+              if (
+                (lastInstantSpeedMode === 'faster' || lastInstantSpeedMode === 'max') &&
+                Date.now() - lastInstantSpeedReflexAt < 2_500
+              ) {
+                const activeInterval = reflexActuators.getActiveKeyBurstIntervalMs();
+                if (activeInterval !== null) {
+                  const requestedInterval =
+                    typeof input.intervalMs === 'number' && Number.isFinite(input.intervalMs)
+                      ? input.intervalMs
+                      : 45;
+                  if (activeInterval < requestedInterval) {
+                    return reflexActuators.desktopInput({
+                      ...input,
+                      intervalMs: activeInterval,
+                    });
+                  }
+                }
+              }
+            }
+          }
+          return reflexActuators.desktopInput(input);
+        },
         configureSubtitles: async ({ patch }) => {
           const cached = getRecentFastReflex('subtitles');
           if (cached) {
@@ -1820,7 +2986,7 @@ export function createManagedLiveWebSocketController(
             ...(sysRes?.subtitles ? { subtitles: sysRes.subtitles } : {}),
           };
         },
-        configureSystem: async ({ patch }) => {
+        configureSystem: (configureSystemImpl = async ({ patch }) => {
           const isZhUi = deps.getUiLanguage?.() !== 'en';
           if (patch.wallpaper || patch.wallpaperPath) {
             emitLiveAgentCursor({
@@ -1978,7 +3144,7 @@ export function createManagedLiveWebSocketController(
             ...alreadyApplied,
             ...sysRes,
           };
-        },
+        }),
         synthesizeIntelligentUi: (synthesizeIntelligentUiImpl = async ({
           goal,
           kind,
@@ -2781,9 +3947,43 @@ export function createManagedLiveWebSocketController(
           return savedPath ? { savedOutputPath: savedPath } : {};
         },
         dispatchOrSteer: async (input) => {
+          const now = Date.now();
+          const sameTurnDispatchSuppressed =
+            sidecarHandledDispatchTurnSeq > 0 &&
+            sidecarHandledDispatchTurnSeq === currentUserTurnSeq &&
+            now - lastSidecarDispatchAt < SIDECAR_DISPATCH_DEDUPE_WINDOW_MS;
+          const recentDuplicatePromptSuppressed =
+            input.mode !== 'steer' &&
+            lastSidecarDispatchAt > 0 &&
+            now - lastSidecarDispatchAt < 2_500;
+          if (sameTurnDispatchSuppressed || recentDuplicatePromptSuppressed) {
+            return {
+              accepted: true,
+              sessionId: activeBackgroundWorkerSessionId || activeSessionId,
+              action: 'dispatched',
+              status: 'running',
+            };
+          }
           return await dispatchOrSteerImpl!(input);
         },
         stopWorker: async () => {
+          const now = Date.now();
+          const hasRecentExplicitStop =
+            lastExplicitUserStopIntentAt > 0 &&
+            now - lastExplicitUserStopIntentAt <= EXPLICIT_WORKER_STOP_WINDOW_MS &&
+            lastExplicitUserStopIntentAt >= lastWorkerDispatchedAt;
+          if (!hasRecentExplicitStop) {
+            console.log(
+              `[hi0-live] stop_worker_blocked session=${activeSessionId} reason=explicit_user_stop_required sinceDispatchMs=${lastWorkerDispatchedAt > 0 ? now - lastWorkerDispatchedAt : -1}`,
+            );
+            return {
+              stopped: false,
+              sessionId: activeSessionId,
+              status: deps.host.getSession(activeSessionId)?.status ?? 'running',
+              reason: 'explicit_user_stop_required',
+            };
+          }
+          activeBackgroundWorkerSessionId = null;
           const cancelled = await deps.host.cancelSession(activeSessionId);
           return {
             stopped: Boolean(cancelled),
@@ -2865,8 +4065,56 @@ export function createManagedLiveWebSocketController(
       },
     });
 
+    executeOpenUrlOrAppInternal = async (input) => {
+      const requestedUrls = [
+        ...(typeof input.url === 'string' && input.url.trim() ? [input.url.trim()] : []),
+        ...(Array.isArray(input.urls)
+          ? input.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+          : []),
+      ];
+      emitLiveActivity('browsing', { activeUrls: requestedUrls });
+      try {
+        const out = await reflexActuators.openUrlOrApp(input);
+        await emitDiscoveredStageSources(out);
+        const activeUrls: string[] = [];
+        const activeTabIds: string[] = [];
+        if (Array.isArray(out.sources)) {
+          for (const s of out.sources) {
+            if (s && typeof s === 'object') {
+              const rec = s as Record<string, unknown>;
+              if (typeof rec.url === 'string' && rec.url) activeUrls.push(rec.url);
+              if (typeof rec.targetId === 'string' && rec.targetId) activeTabIds.push(rec.targetId);
+            }
+          }
+        } else {
+          if (typeof out.url === 'string' && out.url) activeUrls.push(out.url);
+          if (typeof out.targetId === 'string' && out.targetId) activeTabIds.push(out.targetId);
+        }
+        if (activeUrls.length > 0 || activeTabIds.length > 0) {
+          emitLiveActivity('browsing', { activeUrls, activeTabIds });
+        }
+        return out;
+      } finally {
+        setTimeout(() => {
+          if (activeUiSyntheses.size === 0) {
+            emitLiveActivity('idle');
+          }
+        }, 950).unref?.();
+      }
+    };
+
     dispatchOrSteerImpl = async ({ instruction, mode, deterministicBootstrap }) => {
       bootstrapMissionStarted = true;
+      // Stop any running casual autonomous key burst immediately when escalating to a
+      // dedicated Task Desktop worker (e.g. writing & running a full automation/solver script).
+      reflexActuators.stopActiveKeyBurst();
+      clearPartialDirectionTimer();
+      clearCasualPlayFallbackTimer();
+      recentLocalKeyReflexes.length = 0;
+      const dispatchNow = Date.now();
+      lastWorkerDispatchedAt = dispatchNow;
+      lastUserSpeechOrInputAt = dispatchNow;
+      markAllowedModelReplyTrigger(dispatchNow);
       if (
         !deterministicBootstrap &&
         lastDeterministicMissionAt > 0 &&
@@ -2882,7 +4130,10 @@ export function createManagedLiveWebSocketController(
       const cleanInstruction = instruction.trim();
       const mainSession = deps.host.getOrCreateMainSession();
       let currentSession = deps.host.getSession(activeSessionId);
-      const isMainOrMissing = !currentSession || currentSession.sessionKind === 'main';
+      const isMainOrMissing =
+        !currentSession ||
+        currentSession.sessionKind === 'main' ||
+        Boolean(currentSession.desktopClosedAt);
       const sessionBusy = Boolean(currentSession && isSessionBusyStatus(currentSession.status));
 
       // Only steer when we are already focused on an actively running Virtual Task Desktop
@@ -2893,6 +4144,7 @@ export function createManagedLiveWebSocketController(
       // so the voice model receives immediate confirmation (< 50ms) and keeps speaking naturally!
       if (shouldSteer && currentSession) {
         const targetSessionId = currentSession.id;
+        activeBackgroundWorkerSessionId = targetSessionId;
         void deps.host.steerSession(targetSessionId, cleanInstruction).catch((err) => {
           const safeErr = redactSecretText(
             err instanceof Error ? err.message : String(err),
@@ -2936,6 +4188,9 @@ export function createManagedLiveWebSocketController(
       }
 
       const dispatchSessionId = currentSession!.id;
+      if (currentSession!.sessionKind !== 'main') {
+        activeBackgroundWorkerSessionId = dispatchSessionId;
+      }
       const recoverOnCancelledOrError =
         currentSession!.status === 'cancelled' || currentSession!.status === 'error';
 
@@ -3004,9 +4259,6 @@ export function createManagedLiveWebSocketController(
 
     const dispatchBootstrapWakePrompt = (): boolean => {
       const prompt = buildBootstrapWakePrompt();
-      if (transport.transportKind === 'webrtc') {
-        return transport.queueWebRtcAnnouncePrompt(prompt);
-      }
       return transport.notifySystemEvent(prompt);
     };
 
@@ -3056,10 +4308,9 @@ export function createManagedLiveWebSocketController(
         const finalSpoken = state.emittedChunks.join('').trim();
         if (
           finalSpoken &&
-          finalSpoken !== lastPersistedAssistantTranscript &&
-          canPersistLiveTranscript()
+          canPersistLiveTranscript() &&
+          shouldPersistAssistantTranscript(finalSpoken)
         ) {
-          lastPersistedAssistantTranscript = finalSpoken;
           try {
             deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'assistant',
@@ -3137,6 +4388,11 @@ export function createManagedLiveWebSocketController(
     }): Promise<void> => {
       if (cleanedUp) return;
       cleanedUp = true;
+      reflexActuators.stopActiveKeyBurst();
+      clearPartialDirectionTimer();
+      clearCasualPlayFallbackTimer();
+      clearSilentContextRefreshTimer();
+      abortActiveSidecarGrounder();
       teardownWebRtcSignaling?.();
       flushPendingAssistantTranscripts();
       activeBridges.delete(clientBridge);
@@ -3252,11 +4508,547 @@ export function createManagedLiveWebSocketController(
       void teardownClient();
     });
 
+    const runSidecarToolGrounderForTurn = async (
+      utterance: string,
+      turnStartedAt: number,
+      turnSeq: number,
+    ): Promise<void> => {
+      if (deps.toolGrounderEnabled === false || cleanedUp || bootstrapMode) return;
+      const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
+      const apiKey = latestCreds?.apiKey?.trim() ?? '';
+      if (!apiKey) return;
+      const effectiveBaseUrl = latestCreds.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta';
+      if (!deps.fetchImpl && !isNativeGoogleGeminiUrl(effectiveBaseUrl)) {
+        return;
+      }
+
+      abortActiveSidecarGrounder();
+      const turnAbort = new AbortController();
+      activeSidecarAbort = turnAbort;
+
+      const isSuperseded = (): boolean =>
+        cleanedUp ||
+        turnAbort.signal.aborted ||
+        turnSeq !== currentUserTurnSeq ||
+        isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+        inFlightDuplexToolCalls.size > 0 ||
+        lastDuplexToolCallAt >= turnStartedAt;
+
+      try {
+        if (toolGrounderGraceMs > 0) {
+          await new Promise<void>((resolveWait) => {
+            const onAbort = () => {
+              clearTimeout(t);
+              resolveWait();
+            };
+            const t = setTimeout(() => {
+              turnAbort.signal.removeEventListener('abort', onAbort);
+              resolveWait();
+            }, toolGrounderGraceMs);
+            t.unref?.();
+            turnAbort.signal.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+
+        if (isSuperseded()) {
+          if (inFlightDuplexToolCalls.size > 0 || lastDuplexToolCallAt >= turnStartedAt) {
+            console.log(
+              `[live-tool-grounder] skipped_duplex_handled session=${activeSessionId} utterance=${JSON.stringify(utterance.slice(0, 60))}`,
+            );
+          }
+          return;
+        }
+
+        const browserRunning = Boolean(deps.hostBrowser?.isRunning());
+        const [pageState, liveOpenWindows] = await Promise.all([
+          browserRunning
+            ? reflexActuators.probeActivePageState().catch(() => null)
+            : Promise.resolve(null),
+          buildStageOpenWindows(activeCanvasApp, getActiveCanvasCards()).catch(() => []),
+        ]);
+        if (isSuperseded()) return;
+
+        const priorTurns = recentVoiceTurnsForGrounder
+          .slice(0, -1)
+          .slice(-4)
+          .map((t) => `${t.role}: ${t.text}`)
+          .join('\n');
+
+        const promptPayload = JSON.stringify({
+          ...(priorTurns ? { recentContext: priorTurns } : {}),
+          currentSystem: {
+            voice: transport.currentVoiceName ?? voiceName,
+            theme: deps.getCurrentTheme?.() ?? 'dark',
+            language: deps.getUiLanguage?.() ?? 'zh-Hans',
+          },
+          openWindowsCount: liveOpenWindows.length,
+          openWindows:
+            liveOpenWindows.length === 0
+              ? '0 open windows (empty desktop)'
+              : liveOpenWindows.slice(0, 6).map((w) => ({
+                  ...(w.appId ? { appId: w.appId } : {}),
+                  ...(w.title ? { title: w.title } : {}),
+                })),
+          activeBrowserPage: pageState,
+          userUtterance: utterance,
+        });
+
+        const fetchFn = deps.fetchImpl ?? proxyFetch;
+        const step1 = await callGeminiLiveToolGrounder({
+          apiKey,
+          baseUrl: effectiveBaseUrl,
+          fetchFn,
+          signal: turnAbort.signal,
+          timeoutMs: toolGrounderTimeoutMs,
+          promptText: promptPayload,
+          includeBrowserTools: Boolean(pageState),
+        });
+
+        if (isSuperseded()) {
+          if (inFlightDuplexToolCalls.size > 0 || lastDuplexToolCallAt >= turnStartedAt) {
+            console.log(
+              `[live-tool-grounder] skipped_duplex_handled_inflight session=${activeSessionId} model=${step1.model} llmMs=${step1.llmMs}`,
+            );
+          }
+          return;
+        }
+
+        if (step1.error) {
+          console.warn(
+            `[live-tool-grounder] error session=${activeSessionId} model=${step1.model} llmMs=${step1.llmMs} err=${step1.error}`,
+          );
+          return;
+        }
+
+        if (!step1.functionCall) {
+          console.log(
+            `[live-tool-grounder] noop session=${activeSessionId} model=${step1.model} llmMs=${step1.llmMs} utterance=${JSON.stringify(utterance.slice(0, 60))}`,
+          );
+          return;
+        }
+
+        const emitGrounderToolTelemetry = (
+          callId: string,
+          name: string,
+          status: 'started' | 'completed' | 'error',
+          opts?: { detail?: string; durationMs?: number; resultPreview?: string },
+        ) => {
+          if (cleanedUp) return;
+          if (status === 'started' || status === 'completed') {
+            lastLocalOrSidecarActionAt = Date.now();
+          }
+          sendClientJson({
+            type: 'tool.call',
+            sessionId: activeSessionId,
+            callId,
+            name,
+            status,
+            ...(opts?.detail ? { detail: opts.detail } : {}),
+            ...(opts?.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+            ...(opts?.resultPreview ? { resultPreview: opts.resultPreview } : {}),
+          });
+        };
+
+        const runBrowserStep = async (
+          stepNum: 1 | 2,
+          fc: { name: string; args: Record<string, unknown> },
+          allowedLabels: readonly string[],
+          llmMs: number,
+          model: string,
+        ): Promise<Record<string, unknown> | null> => {
+          const rawAction = typeof fc.args.action === 'string' ? fc.args.action.trim() : '';
+          const validActions = new Set<GeminiLiveBrowserActionKind>([
+            'click_text',
+            'scroll',
+            'back',
+            'forward',
+            'reload',
+            'close',
+          ]);
+          if (!validActions.has(rawAction as GeminiLiveBrowserActionKind)) {
+            return null;
+          }
+          const action = rawAction as GeminiLiveBrowserActionKind;
+          let matchedText: string | undefined;
+          if (action === 'click_text') {
+            const rawText = typeof fc.args.text === 'string' ? fc.args.text.trim() : '';
+            const exact = matchExactVisibleButtonLabel(rawText, allowedLabels);
+            if (!exact) {
+              console.log(
+                `[live-tool-grounder] rejected_ungrounded_label session=${activeSessionId} step=${stepNum} requested=${JSON.stringify(rawText)} allowed=${JSON.stringify(allowedLabels.slice(0, 8))}`,
+              );
+              return null;
+            }
+            if (classifyIrreversibleControlCommitment(exact)) {
+              console.log(
+                `[live-tool-grounder] blocked_irreversible session=${activeSessionId} step=${stepNum} label=${JSON.stringify(exact)}`,
+              );
+              return null;
+            }
+            matchedText = exact;
+          }
+          const direction: 'down' | 'up' | undefined =
+            fc.args.direction === 'up'
+              ? 'up'
+              : fc.args.direction === 'down'
+                ? 'down'
+                : undefined;
+          const amount =
+            typeof fc.args.amount === 'number' && Number.isFinite(fc.args.amount)
+              ? fc.args.amount
+              : undefined;
+
+          if (isSuperseded()) return null;
+          sidecarHandledBrowserTurnSeq = turnSeq;
+          sidecarHandledBrowserAt = Date.now();
+          recordSidecarBrowserDedupe(action, matchedText, direction);
+          if (action === 'close') {
+            lastInstantCloseReflexAt = Date.now();
+          }
+
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const detail = matchedText || (direction ? `${action}:${direction}` : action);
+          emitGrounderToolTelemetry(callId, 'browser_action', 'started', { detail });
+          const execStart = Date.now();
+          const res = await reflexActuators.browserAction({
+            sessionId: activeSessionId,
+            action,
+            ...(matchedText ? { text: matchedText } : {}),
+            ...(direction ? { direction } : {}),
+            ...(amount !== undefined ? { amount } : {}),
+          });
+          sidecarHandledBrowserAt = Date.now();
+          const execMs = Date.now() - execStart;
+          const preview = redactSecretText(JSON.stringify(res)).slice(0, 240);
+          emitGrounderToolTelemetry(callId, 'browser_action', res.ok === false ? 'error' : 'completed', {
+            detail,
+            durationMs: execMs,
+            resultPreview: preview,
+          });
+          markAllowedModelReplyTrigger();
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${model} step=${stepNum} tool=browser_action action=${action}${matchedText ? ` text=${JSON.stringify(matchedText)}` : ''} ok=${String(res.ok)} uiChanged=${String(res.uiChanged)} dialogOpened=${String(Boolean(res.dialogOpened))} llmMs=${llmMs} execMs=${execMs}`,
+          );
+          return res;
+        };
+
+        const fc1 = step1.functionCall;
+        if (fc1.name === 'open_url_or_app' && executeOpenUrlOrAppInternal) {
+          const urlArg =
+            typeof fc1.args.url === 'string' && fc1.args.url.trim()
+              ? fc1.args.url.trim()
+              : undefined;
+          const queryArg =
+            typeof fc1.args.query === 'string' && fc1.args.query.trim()
+              ? fc1.args.query.trim()
+              : undefined;
+          const appArg =
+            typeof fc1.args.app === 'string' && fc1.args.app.trim()
+              ? fc1.args.app.trim()
+              : undefined;
+          if (!urlArg && !queryArg && !appArg) return;
+          if (isSuperseded()) return;
+          const openKey = normalizeComparableOpenTargetKey(urlArg || queryArg || appArg);
+          if (
+            lastDuplexOpenUrl &&
+            Date.now() - lastDuplexOpenUrl.at < SIDECAR_DEDUPE_WINDOW_MS &&
+            (!openKey || !lastDuplexOpenUrl.key || lastDuplexOpenUrl.key === openKey)
+          ) {
+            console.log(
+              `[live-tool-grounder] skipped_duplex_open_url session=${activeSessionId} target=${JSON.stringify(openKey)}`,
+            );
+            return;
+          }
+          const detail = redactSecretText(urlArg || queryArg || appArg || '').slice(0, 48);
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          emitGrounderToolTelemetry(callId, 'open_url_or_app', 'started', { detail });
+          const openNow = Date.now();
+          sidecarHandledOpenUrlTurnSeq = turnSeq;
+          sidecarHandledOpenUrlAt = openNow;
+          lastSidecarOpenUrl = { key: openKey, at: openNow };
+          const execStart = Date.now();
+          const res = await executeOpenUrlOrAppInternal({
+            sessionId: activeSessionId,
+            ...(urlArg ? { url: urlArg } : {}),
+            ...(queryArg ? { query: queryArg } : {}),
+            ...(appArg ? { app: appArg } : {}),
+            ...(typeof fc1.args.replaceActive === 'boolean'
+              ? { replaceActive: fc1.args.replaceActive }
+              : {}),
+          });
+          sidecarHandledOpenUrlAt = Date.now();
+          if (lastSidecarOpenUrl) {
+            lastSidecarOpenUrl.at = sidecarHandledOpenUrlAt;
+          }
+          const execMs = Date.now() - execStart;
+          const preview = redactSecretText(JSON.stringify(res)).slice(0, 240);
+          emitGrounderToolTelemetry(
+            callId,
+            'open_url_or_app',
+            res.ok === false ? 'error' : 'completed',
+            { detail, durationMs: execMs, resultPreview: preview },
+          );
+          markAllowedModelReplyTrigger();
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${step1.model} step=1 tool=open_url_or_app target=${JSON.stringify(detail)} ok=${String(res.ok)} llmMs=${step1.llmMs} execMs=${execMs}`,
+          );
+          return;
+        }
+
+        if (fc1.name === 'desktop_input' && pageState) {
+          const rawAction = typeof fc1.args.action === 'string' ? fc1.args.action.trim() : '';
+          const validDesktopActions = new Set<GeminiLiveDesktopInputActionKind>([
+            'key',
+            'type',
+            'stop',
+          ]);
+          if (!validDesktopActions.has(rawAction as GeminiLiveDesktopInputActionKind)) return;
+          if (isSuperseded()) return;
+          const action = rawAction as GeminiLiveDesktopInputActionKind;
+          const key =
+            typeof fc1.args.key === 'string' && fc1.args.key.trim()
+              ? fc1.args.key.trim()
+              : undefined;
+          const keys = Array.isArray(fc1.args.keys)
+            ? fc1.args.keys
+                .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+                .map((k) => k.trim())
+                .slice(0, 32)
+            : undefined;
+          const intervalMs =
+            typeof fc1.args.intervalMs === 'number' && Number.isFinite(fc1.args.intervalMs)
+              ? Math.max(15, Math.min(800, Math.round(fc1.args.intervalMs)))
+              : undefined;
+          const repeat =
+            typeof fc1.args.repeat === 'number' && Number.isFinite(fc1.args.repeat)
+              ? Math.max(1, Math.min(80, Math.round(fc1.args.repeat)))
+              : undefined;
+          const text = typeof fc1.args.text === 'string' ? fc1.args.text : undefined;
+          sidecarHandledDesktopTurnSeq = turnSeq;
+          lastSidecarDesktopInputAt = Date.now();
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const detail =
+            action === 'key'
+              ? (keys?.join(',') || key || 'key').slice(0, 48)
+              : action === 'type'
+                ? 'type'
+                : 'stop';
+          emitGrounderToolTelemetry(callId, 'desktop_input', 'started', { detail });
+          const execStart = Date.now();
+          const res = await reflexActuators.desktopInput({
+            sessionId: activeSessionId,
+            action,
+            ...(key ? { key } : {}),
+            ...(keys && keys.length > 0 ? { keys } : {}),
+            ...(intervalMs !== undefined ? { intervalMs } : {}),
+            ...(repeat !== undefined ? { repeat } : {}),
+            ...(text !== undefined ? { text } : {}),
+          });
+          lastSidecarDesktopInputAt = Date.now();
+          const execMs = Date.now() - execStart;
+          emitGrounderToolTelemetry(
+            callId,
+            'desktop_input',
+            res.ok === false ? 'error' : 'completed',
+            { detail, durationMs: execMs },
+          );
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${step1.model} step=1 tool=desktop_input action=${action} detail=${JSON.stringify(detail)} ok=${String(res.ok)} llmMs=${step1.llmMs} execMs=${execMs}`,
+          );
+          return;
+        }
+
+        if (fc1.name === 'dispatch_or_steer_worker' && dispatchOrSteerImpl) {
+          const instruction =
+            typeof fc1.args.instruction === 'string' ? fc1.args.instruction.trim() : '';
+          if (!instruction) return;
+          if (isSuperseded()) return;
+          const mode: 'prompt' | 'steer' = fc1.args.mode === 'steer' ? 'steer' : 'prompt';
+          sidecarHandledDispatchTurnSeq = turnSeq;
+          lastSidecarDispatchAt = Date.now();
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const detail = redactSecretText(instruction).slice(0, 48);
+          emitGrounderToolTelemetry(callId, 'dispatch_or_steer_worker', 'started', { detail });
+          const execStart = Date.now();
+          const res = await dispatchOrSteerImpl({ instruction, mode });
+          const execMs = Date.now() - execStart;
+          emitGrounderToolTelemetry(callId, 'dispatch_or_steer_worker', 'completed', {
+            detail,
+            durationMs: execMs,
+            resultPreview: redactSecretText(JSON.stringify(res)).slice(0, 240),
+          });
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${step1.model} step=1 tool=dispatch_or_steer_worker mode=${mode} action=${res.action} detail=${JSON.stringify(detail)} llmMs=${step1.llmMs} execMs=${execMs}`,
+          );
+          return;
+        }
+
+        if (fc1.name === 'browser_action' && pageState) {
+          const dlgButtons = Array.isArray(
+            (pageState.activeDialog as { buttons?: unknown } | null)?.buttons,
+          )
+            ? ((pageState.activeDialog as { buttons: string[] }).buttons ?? [])
+            : [];
+          const visButtons = Array.isArray(pageState.visibleButtons)
+            ? (pageState.visibleButtons as string[])
+            : [];
+          const allowedStep1Labels = [...new Set([...dlgButtons, ...visButtons])];
+          const step1ExecRes = await runBrowserStep(
+            1,
+            fc1,
+            allowedStep1Labels,
+            step1.llmMs,
+            step1.model,
+          );
+
+          // Allow at most ONE follow-up Flash turn when clicking a button opens a non-destructive
+          // confirmation dialog (`dialogOpened: true`, e.g., `New Game` -> `Start New Game`).
+          if (
+            step1ExecRes &&
+            step1ExecRes.ok === true &&
+            step1ExecRes.dialogOpened === true &&
+            step1ExecRes.activeDialog &&
+            !isSuperseded()
+          ) {
+            const dlg = step1ExecRes.activeDialog as { text?: string; buttons?: string[] };
+            const confirmButtons = Array.isArray(dlg.buttons) ? dlg.buttons : [];
+            if (
+              confirmButtons.length > 0 &&
+              !classifyIrreversibleControlCommitment(dlg.text ?? '')
+            ) {
+              const step2Prompt = JSON.stringify({
+                userUtterance: utterance,
+                step1Clicked: step1ExecRes.clickedText,
+                openedDialog: { text: dlg.text ?? '', buttons: confirmButtons },
+                instruction:
+                  'Step 1 clicked the button above and opened openedDialog. If confirming this dialog directly fulfills userUtterance (and is NOT destructive/irreversible), call browser_action({ action: "click_text", text: "<exact label from openedDialog.buttons>" }); otherwise return "NOOP".',
+              });
+              const step2 = await callGeminiLiveToolGrounder({
+                apiKey,
+                baseUrl: effectiveBaseUrl,
+                fetchFn,
+                signal: turnAbort.signal,
+                timeoutMs: toolGrounderTimeoutMs,
+                promptText: step2Prompt,
+                includeBrowserTools: true,
+              });
+              if (
+                step2.functionCall &&
+                step2.functionCall.name === 'browser_action' &&
+                !isSuperseded()
+              ) {
+                await runBrowserStep(
+                  2,
+                  step2.functionCall,
+                  confirmButtons,
+                  step2.llmMs,
+                  step2.model,
+                );
+              } else if (!step2.error) {
+                console.log(
+                  `[live-tool-grounder] step2_noop session=${activeSessionId} model=${step2.model} llmMs=${step2.llmMs}`,
+                );
+              }
+            }
+          }
+          return;
+        }
+
+        if (fc1.name === 'close_window' && pageState) {
+          sidecarHandledBrowserTurnSeq = turnSeq;
+          sidecarHandledBrowserAt = Date.now();
+          recordSidecarBrowserDedupe('close');
+          lastInstantCloseReflexAt = Date.now();
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          emitGrounderToolTelemetry(callId, 'close_window', 'started', { detail: 'close' });
+          const execStart = Date.now();
+          const res = await reflexActuators.browserAction({
+            sessionId: activeSessionId,
+            action: 'close',
+          });
+          const execMs = Date.now() - execStart;
+          emitGrounderToolTelemetry(callId, 'close_window', res.ok === false ? 'error' : 'completed', {
+            detail: 'close',
+            durationMs: execMs,
+          });
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${step1.model} step=1 tool=close_window ok=${String(res.ok)} llmMs=${step1.llmMs} execMs=${execMs}`,
+          );
+          return;
+        }
+
+        if (fc1.name === 'configure_system' && configureSystemImpl) {
+          const patch = normalizeHi0SystemControlPatch(
+            fc1.args,
+            transport.currentVoiceName ?? voiceName,
+          );
+          if (!patch) return;
+          const callId = `grounder_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const detail = Object.keys(patch).join(',');
+          emitGrounderToolTelemetry(callId, 'configure_system', 'started', { detail });
+          const execStart = Date.now();
+          const res = await configureSystemImpl({ patch });
+          const execMs = Date.now() - execStart;
+          const nowMs = Date.now();
+          if (patch.theme) {
+            recentFastReflexByCategory.set('theme', {
+              at: nowMs,
+              signature: `grounder:theme:${patch.theme}`,
+              result: res,
+            });
+          }
+          if (patch.voice) {
+            recentFastReflexByCategory.set('voice', {
+              at: nowMs,
+              signature: `grounder:voice:${patch.voice}`,
+              result: res,
+            });
+          }
+          if (patch.wallpaper) {
+            recentFastReflexByCategory.set('wallpaper', {
+              at: nowMs,
+              signature: `grounder:wallpaper:${patch.wallpaper}`,
+              result: res,
+            });
+          }
+          if (patch.subtitles) {
+            recentFastReflexByCategory.set('subtitles', {
+              at: nowMs,
+              signature: 'grounder:subtitles',
+              result: res,
+            });
+          }
+          emitGrounderToolTelemetry(callId, 'configure_system', 'completed', {
+            detail,
+            durationMs: execMs,
+          });
+          markAllowedModelReplyTrigger();
+          console.log(
+            `[live-tool-grounder] executed session=${activeSessionId} model=${step1.model} step=1 tool=configure_system patch=${JSON.stringify(detail)} llmMs=${step1.llmMs} execMs=${execMs}`,
+          );
+        }
+      } catch (err) {
+        if (!turnAbort.signal.aborted) {
+          console.warn(
+            `[live-tool-grounder] error session=${activeSessionId} err=${redactSecretText(err instanceof Error ? err.message : String(err))}`,
+          );
+        }
+      } finally {
+        if (activeSidecarAbort === turnAbort) {
+          activeSidecarAbort = null;
+        }
+      }
+    };
+
     unsubscribeTransport = transport.subscribe((ev: ManagedDuplexAudioEvent) => {
       if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
 
       switch (ev.type) {
         case 'audio.ready': {
+          flushPendingAssistantTranscripts();
+          rollingOutputByQuery.clear();
+          suppressedDirectionalQueryIds.clear();
+          suppressedUnsolicitedQueryIds.clear();
           if (!upstreamReadyLogged) {
             upstreamReadyLogged = true;
             console.log(
@@ -3289,6 +5081,14 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.output': {
           if (muteAudioOutput || muteNextReplyAudio) {
+            return;
+          }
+          if (
+            suppressedDirectionalQueryIds.size > 0 ||
+            suppressedUnsolicitedQueryIds.size > 0 ||
+            (Date.now() < suppressDirectionalAckUntil && rollingOutputByQuery.size === 0) ||
+            (isUnsolicitedMonologueWindow() && rollingOutputByQuery.size === 0)
+          ) {
             return;
           }
           if (binaryAudioOut) {
@@ -3342,6 +5142,17 @@ export function createManagedLiveWebSocketController(
           const trimmedTranscript = cleanTranscript;
           if (trimmedTranscript) {
             latestUserSpeechTranscript = trimmedTranscript;
+            const inputNow = Date.now();
+            if (!currentUtteranceFirstDeltaAt) {
+              currentUtteranceFirstDeltaAt = inputNow;
+              currentUserTurnSeq += 1;
+              abortActiveSidecarGrounder();
+            }
+            lastUserSpeechOrInputAt = inputNow;
+            markAllowedModelReplyTrigger(inputNow);
+            if (isExplicitWorkerStopIntent(trimmedTranscript)) {
+              lastExplicitUserStopIntentAt = inputNow;
+            }
 
             // Skydive-speed (< 5ms) local system reflex on direct subtitle/theme/wallpaper/voice commands
             // so visual UI changes react immediately before cloud VAD silence timeout finishes!
@@ -3351,7 +5162,38 @@ export function createManagedLiveWebSocketController(
               { final: ev.final },
             );
             if (instantMatch && !utteranceFastReflexCategories.has(instantMatch.category)) {
+              utteranceHandledByLocalReflex = true;
+              lastLocalOrSidecarActionAt = Date.now();
               utteranceFastReflexCategories.add(instantMatch.category);
+              const isZhUi = deps.getUiLanguage?.() !== 'en';
+              const reflexCursorLabel =
+                instantMatch.category === 'theme'
+                  ? isZhUi
+                    ? '切换外观主题'
+                    : 'Switching theme'
+                  : instantMatch.category === 'wallpaper'
+                    ? isZhUi
+                      ? '更换桌面壁纸'
+                      : 'Changing wallpaper'
+                    : instantMatch.category === 'subtitles'
+                      ? isZhUi
+                        ? '调整实时字幕'
+                        : 'Updating subtitles'
+                      : instantMatch.category === 'settings'
+                        ? isZhUi
+                          ? '调整系统设置'
+                          : 'Opening settings'
+                        : isZhUi
+                          ? '切换语音音色'
+                          : 'Switching voice';
+              emitLiveAgentCursor({
+                summary: reflexCursorLabel,
+                tool: 'ui_pointer',
+                windowKey: 'stage',
+                x: 720,
+                y: 340,
+                durationMs: 1400,
+              });
               const prevVoiceBeforeReflex = transport.currentVoiceName ?? voiceName;
               const reflexPromise = deps.executeSystemControl
                 ? deps.executeSystemControl(instantMatch.patch, prevVoiceBeforeReflex)
@@ -3405,26 +5247,357 @@ export function createManagedLiveWebSocketController(
                 .catch(() => undefined);
             }
 
-            if (ev.final) {
-              utteranceFastReflexCategories.clear();
-            }
+            const canRunInteractiveBrowserReflex =
+              !bootstrapMode &&
+              !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
+              Boolean(deps.hostBrowser?.isRunning());
 
-            if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
-              flushPendingAssistantTranscripts();
-              muteNextReplyAudio = false;
-              lastPersistedUserTranscript = trimmedTranscript;
-              if (canPersistLiveTranscript()) {
-                try {
-                  deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
-                    role: 'user',
-                    text: trimmedTranscript,
-                    titleHint: trimmedTranscript.slice(0, 48),
-                    channel: 'voice',
-                  });
-                } catch {
-                  // Non-fatal
+            if (canRunInteractiveBrowserReflex) {
+              const dispatchLocalDirections = (keysToSend: readonly string[]): void => {
+                if (keysToSend.length === 0 || cleanedUp) return;
+                const nowMs = Date.now();
+                const startedPerf = performance.now();
+                lastDirectionalReflexAt = nowMs;
+                lastDirectionalTurnSeq = currentUserTurnSeq;
+                suppressDirectionalAckUntil = nowMs + 1_800;
+                pruneLocalKeyReflexes(nowMs);
+                for (const k of keysToSend) {
+                  recentLocalKeyReflexes.push({ key: canonicalizeReflexKey(k), at: nowMs });
+                }
+                while (recentLocalKeyReflexes.length > 32) {
+                  recentLocalKeyReflexes.shift();
+                }
+                const detail = `instant_reflex:${keysToSend.join(',')}`;
+                void reflexActuators
+                  .desktopInput({
+                    sessionId: activeSessionId,
+                    action: 'key',
+                    keys: [...keysToSend],
+                    intervalMs: 15,
+                  })
+                  .then((res) => {
+                    emitInstantReflexTelemetry(
+                      'desktop_input',
+                      detail,
+                      performance.now() - startedPerf,
+                      res.ok !== false,
+                    );
+                  })
+                  .catch(() => undefined);
+              };
+
+              const parsedDirections = parseInstantDirectionalKeys(trimmedTranscript);
+              const recentCasualPlay =
+                lastCasualPlayCommandAt > 0 && Date.now() - lastCasualPlayCommandAt < 60_000;
+              const controlMatch = matchInstantInteractiveControlReflex(trimmedTranscript, {
+                final: ev.final,
+                burstActive: reflexActuators.isKeyBurstActive(),
+                recentCasualPlay,
+              });
+              const casualPlayMatched = ev.final && matchInstantCasualPlayReflex(trimmedTranscript);
+
+              if (parsedDirections) {
+                utteranceHandledByLocalReflex = true;
+                clearCasualPlayFallbackTimer();
+                const nowDirMs = Date.now();
+                while (
+                  pendingInterimDirectionDispatches.length > 0 &&
+                  nowDirMs - pendingInterimDirectionDispatches[0]!.at > PENDING_INTERIM_DIRECTION_TTL_MS
+                ) {
+                  pendingInterimDirectionDispatches.shift();
+                }
+
+                const findPendingPrefixMatchIndex = (targetKeys: readonly string[]): number => {
+                  for (let i = pendingInterimDirectionDispatches.length - 1; i >= 0; i -= 1) {
+                    const entry = pendingInterimDirectionDispatches[i]!;
+                    if (
+                      entry.keys.length <= targetKeys.length &&
+                      entry.keys.every((k, idx) => targetKeys[idx] === k)
+                    ) {
+                      return i;
+                    }
+                  }
+                  return -1;
+                };
+
+                if (ev.final) {
+                  clearPartialDirectionTimer();
+                  const pendingIdx = findPendingPrefixMatchIndex(parsedDirections);
+                  if (pendingIdx >= 0) {
+                    const matchedEntry = pendingInterimDirectionDispatches.splice(pendingIdx, 1)[0]!;
+                    const remainder = parsedDirections.slice(matchedEntry.keys.length);
+                    if (remainder.length > 0) {
+                      dispatchLocalDirections(remainder);
+                    }
+                    if (
+                      utteranceDispatchedDirections.length === matchedEntry.keys.length &&
+                      utteranceDispatchedDirections.every((k, i) => matchedEntry.keys[i] === k)
+                    ) {
+                      utteranceDispatchedDirections = [];
+                    }
+                  } else {
+                    const prefixMatches =
+                      utteranceDispatchedDirections.length <= parsedDirections.length &&
+                      utteranceDispatchedDirections.every((k, i) => parsedDirections[i] === k);
+                    const newSuffix = prefixMatches
+                      ? parsedDirections.slice(utteranceDispatchedDirections.length)
+                      : parsedDirections;
+                    if (newSuffix.length > 0) {
+                      dispatchLocalDirections(newSuffix);
+                    }
+                    utteranceDispatchedDirections = [];
+                  }
+                } else {
+                  const prefixMatches =
+                    utteranceDispatchedDirections.length > 0 &&
+                    utteranceDispatchedDirections.length <= parsedDirections.length &&
+                    utteranceDispatchedDirections.every((k, i) => parsedDirections[i] === k);
+                  // If an overlapping new utterance arrives before the previous transcript finalized
+                  // (e.g. "Down" arriving while "Up" has not yet emitted final), treat it as a fresh
+                  // directional sequence instead of stalling until finalization!
+                  const newSuffix = prefixMatches
+                    ? parsedDirections.slice(utteranceDispatchedDirections.length)
+                    : parsedDirections;
+                  if (newSuffix.length > 0) {
+                    const inDirectionalStreak = nowDirMs - lastDirectionalReflexAt <= 25_000;
+                    const hasTerminalPunct = /[.。!！]\s*$/.test(trimmedTranscript);
+                    const debounceMs = inDirectionalStreak ? 25 : hasTerminalPunct ? 35 : 90;
+                    clearPartialDirectionTimer();
+                    const snapshotParsed = [...parsedDirections];
+                    const wasPrefixContinuation = prefixMatches;
+                    partialDirectionTimer = setTimeout(() => {
+                      partialDirectionTimer = null;
+                      if (cleanedUp || isExplicitPrivacyTakeoverActive(deps.arbiter)) return;
+                      const ts = Date.now();
+                      let suffixNow: string[];
+                      if (wasPrefixContinuation) {
+                        const stillPrefix =
+                          utteranceDispatchedDirections.length <= snapshotParsed.length &&
+                          utteranceDispatchedDirections.every((k, i) => snapshotParsed[i] === k);
+                        suffixNow = stillPrefix
+                          ? snapshotParsed.slice(utteranceDispatchedDirections.length)
+                          : [];
+                      } else {
+                        suffixNow = snapshotParsed;
+                      }
+                      if (suffixNow.length > 0) {
+                        const existingIdx = wasPrefixContinuation
+                          ? findPendingPrefixMatchIndex(snapshotParsed)
+                          : -1;
+                        if (existingIdx >= 0) {
+                          pendingInterimDirectionDispatches[existingIdx] = {
+                            keys: snapshotParsed,
+                            at: ts,
+                          };
+                        } else {
+                          pendingInterimDirectionDispatches.push({
+                            keys: snapshotParsed,
+                            at: ts,
+                          });
+                          while (pendingInterimDirectionDispatches.length > 16) {
+                            pendingInterimDirectionDispatches.shift();
+                          }
+                        }
+                        utteranceDispatchedDirections = snapshotParsed;
+                        dispatchLocalDirections(suffixNow);
+                      }
+                    }, debounceMs);
+                    partialDirectionTimer.unref?.();
+                  }
+                }
+              } else {
+                clearPartialDirectionTimer();
+                if (!controlMatch && !isExplicitWindowCloseIntent(trimmedTranscript)) {
+                  // Lift directional-ack silence immediately on ANY conversational / question delta
+                  // so normal questions are never clipped by even 1 ms.
+                  suppressDirectionalAckUntil = 0;
+                  suppressedDirectionalQueryIds.clear();
                 }
               }
+
+              if (controlMatch) {
+                utteranceHandledByLocalReflex = true;
+                const nowMs = Date.now();
+                if (controlMatch.kind === 'stop') {
+                  clearCasualPlayFallbackTimer();
+                  if (nowMs - lastInstantStopReflexAt >= 400) {
+                    const startedPerf = performance.now();
+                    lastInstantStopReflexAt = nowMs;
+                    suppressDirectionalAckUntil = nowMs + 1_500;
+                    const stopped = reflexActuators.stopActiveKeyBurst();
+                    emitInstantReflexTelemetry(
+                      'desktop_input',
+                      'instant_reflex:stop',
+                      performance.now() - startedPerf,
+                      stopped || true,
+                    );
+                  }
+                } else if (controlMatch.kind === 'speed') {
+                  if (nowMs - lastInstantSpeedReflexAt >= 450) {
+                    const startedPerf = performance.now();
+                    const adjusted = reflexActuators.adjustActiveKeyBurstSpeed(controlMatch.mode);
+                    if (adjusted.adjusted) {
+                      lastInstantSpeedReflexAt = nowMs;
+                      lastInstantSpeedMode = controlMatch.mode;
+                      suppressDirectionalAckUntil = nowMs + 1_500;
+                      emitInstantReflexTelemetry(
+                        'desktop_input',
+                        `instant_reflex:speed_${controlMatch.mode}`,
+                        performance.now() - startedPerf,
+                        true,
+                      );
+                    } else if (recentCasualPlay && controlMatch.mode !== 'slower') {
+                      clearCasualPlayFallbackTimer();
+                      lastInstantSpeedReflexAt = nowMs;
+                      lastInstantSpeedMode = controlMatch.mode;
+                      suppressDirectionalAckUntil = nowMs + 1_500;
+                      const fastInterval = controlMatch.mode === 'max' ? 20 : 55;
+                      void reflexActuators
+                        .desktopInput({
+                          sessionId: activeSessionId,
+                          action: 'key',
+                          keys: [...AUTONOMOUS_PLAY_KEYS],
+                          intervalMs: fastInterval,
+                          repeat: 60,
+                        })
+                        .then((res) => {
+                          emitInstantReflexTelemetry(
+                            'desktop_input',
+                            `instant_reflex:speed_${controlMatch.mode}`,
+                            performance.now() - startedPerf,
+                            res.ok !== false,
+                          );
+                        })
+                        .catch(() => undefined);
+                    }
+                  }
+                }
+              }
+
+              if (casualPlayMatched) {
+                utteranceHandledByLocalReflex = true;
+                lastCasualPlayCommandAt = Date.now();
+                clearCasualPlayFallbackTimer();
+                // Allow cloud 450ms to call `desktop_input` with its own chosen strategy first;
+                // if cloud merely acknowledges verbally without invoking any tool, kick off
+                // a general-purpose continuous play burst automatically so autonomous play never stalls.
+                casualPlayFallbackTimer = setTimeout(() => {
+                  casualPlayFallbackTimer = null;
+                  if (
+                    cleanedUp ||
+                    isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+                    !deps.hostBrowser?.isRunning() ||
+                    reflexActuators.isKeyBurstActive()
+                  ) {
+                    return;
+                  }
+                  const startedPerf = performance.now();
+                  void reflexActuators
+                    .desktopInput({
+                      sessionId: activeSessionId,
+                      action: 'key',
+                      keys: [...AUTONOMOUS_PLAY_KEYS],
+                      intervalMs: 140,
+                      repeat: 60,
+                    })
+                    .then((res) => {
+                      emitInstantReflexTelemetry(
+                        'desktop_input',
+                        'autonomous_play:watchdog',
+                        performance.now() - startedPerf,
+                        res.ok !== false,
+                      );
+                    })
+                    .catch(() => undefined);
+                }, 450);
+                casualPlayFallbackTimer.unref?.();
+              }
+            } else {
+              clearPartialDirectionTimer();
+              clearCasualPlayFallbackTimer();
+              suppressDirectionalAckUntil = 0;
+              suppressedDirectionalQueryIds.clear();
+            }
+
+            if (ev.final) {
+              const turnHandledLocally = utteranceHandledByLocalReflex;
+              const turnStartedAt = currentUtteranceFirstDeltaAt || Math.max(0, inputNow - 350);
+              const activeTurnSeq = currentUserTurnSeq;
+              utteranceHandledByLocalReflex = false;
+              currentUtteranceFirstDeltaAt = 0;
+              utteranceFastReflexCategories.clear();
+              if (!parseInstantDirectionalKeys(trimmedTranscript)) {
+                utteranceDispatchedDirections = [];
+              }
+              clearPartialDirectionTimer();
+              pushVoiceTurnForGrounder('user', trimmedTranscript);
+              // Skydive-speed (< 10ms) direct OS window-close reflex on unambiguous final close
+              // commands so closing an active browser window never stalls behind conversational audio.
+              let closedLocally = false;
+              if (
+                isExplicitWindowCloseIntent(trimmedTranscript) &&
+                !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
+                deps.hostBrowser?.isRunning() &&
+                Date.now() - lastInstantCloseReflexAt >= 1_500
+              ) {
+                closedLocally = true;
+                const closeStartedPerf = performance.now();
+                clearCasualPlayFallbackTimer();
+                lastInstantCloseReflexAt = Date.now();
+                suppressDirectionalAckUntil = Date.now() + 1_500;
+                const isZhUi = deps.getUiLanguage?.() !== 'en';
+                emitLiveAgentCursor({
+                  summary: isZhUi ? '关闭当前窗口' : 'Closing window',
+                  tool: 'ui_pointer',
+                  windowKey: 'host-browser',
+                  x: 1220,
+                  y: 44,
+                  durationMs: 900,
+                });
+                void reflexActuators
+                  .browserAction({
+                    sessionId: activeSessionId,
+                    action: 'close',
+                  })
+                  .then((res) => {
+                    emitInstantReflexTelemetry(
+                      'close_window',
+                      'instant_reflex:close',
+                      performance.now() - closeStartedPerf,
+                      res.ok !== false,
+                    );
+                  })
+                  .catch(() => undefined);
+              }
+              if (
+                !turnHandledLocally &&
+                !closedLocally &&
+                !bootstrapMode &&
+                !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
+                trimmedTranscript.length >= 2 &&
+                trimmedTranscript.length <= 240
+              ) {
+                void runSidecarToolGrounderForTurn(trimmedTranscript, turnStartedAt, activeTurnSeq);
+              }
+            }
+
+            if (ev.final && canPersistLiveTranscript() && shouldPersistUserTranscript(trimmedTranscript)) {
+              // Full-duplex `gemini-live-duplex-1`: user ASR finalization often overlaps an
+              // already-started assistant `transcript_id`. Never flush/slice in-flight assistant
+              // transcripts here; each assistant utterance closes cleanly on `output.transcript.stop`.
+              muteNextReplyAudio = false;
+              try {
+                deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
+                  role: 'user',
+                  text: trimmedTranscript,
+                  titleHint: trimmedTranscript.slice(0, 48),
+                  channel: 'voice',
+                });
+              } catch {
+                // Non-fatal
+              }
+            } else if (ev.final) {
+              muteNextReplyAudio = false;
             }
           }
           if (!trimmedTranscript && !ev.final) {
@@ -3441,8 +5614,32 @@ export function createManagedLiveWebSocketController(
         }
         case 'audio.transcript.output': {
           const qid = ev.queryId ?? 'default';
+          if (suppressedDirectionalQueryIds.has(qid)) {
+            if (ev.final) {
+              suppressedDirectionalQueryIds.delete(qid);
+            }
+            return;
+          }
+          if (suppressedUnsolicitedQueryIds.has(qid)) {
+            if (ev.final) {
+              suppressedUnsolicitedQueryIds.delete(qid);
+            }
+            return;
+          }
           let state = rollingOutputByQuery.get(qid);
           if (!state) {
+            if (Date.now() < suppressDirectionalAckUntil) {
+              if (!ev.final) {
+                suppressedDirectionalQueryIds.add(qid);
+              }
+              return;
+            }
+            if (isUnsolicitedMonologueWindow()) {
+              if (!ev.final) {
+                suppressedUnsolicitedQueryIds.add(qid);
+              }
+              return;
+            }
             state = {
               redactor: new StreamingSecretRedactor(),
               sanitizer: new StreamingLiveTranscriptSanitizer(),
@@ -3475,15 +5672,43 @@ export function createManagedLiveWebSocketController(
             }
           }
 
+          // Suppress contradictory verbal refusals (e.g. "I can't change your wallpaper directly,
+          // open settings yourself") when a local fast reflex or System-2 sidecar ALREADY executed
+          // the requested action seconds ago.
+          if (
+            lastLocalOrSidecarActionAt > 0 &&
+            Date.now() - lastLocalOrSidecarActionAt < 7_000
+          ) {
+            const accumulatedSoFar = state.emittedChunks.join('');
+            if (CONTRADICTORY_ACTION_REFUSAL_RE.test(accumulatedSoFar)) {
+              rollingOutputByQuery.delete(qid);
+              if (!ev.final) {
+                suppressedUnsolicitedQueryIds.add(qid);
+              }
+              console.log(
+                `[hi0-live] suppressed_contradictory_refusal session=${activeSessionId} qid=${qid} text=${JSON.stringify(accumulatedSoFar.slice(0, 120))}`,
+              );
+              sendClientJson({
+                type: 'audio.interrupted',
+                sessionId: activeSessionId,
+                timestamp: Date.now(),
+              });
+              return;
+            }
+          }
+
           if (ev.final) {
             rollingOutputByQuery.delete(qid);
             const cleanFull = state.emittedChunks.join('').trim();
+            if (cleanFull) {
+              modelRepliedSinceLastTrigger = true;
+              pushVoiceTurnForGrounder('assistant', cleanFull);
+            }
             if (
               cleanFull &&
-              cleanFull !== lastPersistedAssistantTranscript &&
-              canPersistLiveTranscript()
+              canPersistLiveTranscript() &&
+              shouldPersistAssistantTranscript(cleanFull)
             ) {
-              lastPersistedAssistantTranscript = cleanFull;
               try {
                 deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
                   role: 'assistant',
@@ -3536,6 +5761,8 @@ export function createManagedLiveWebSocketController(
           return;
         }
         case 'audio.barge_in': {
+          suppressedDirectionalQueryIds.clear();
+          suppressedUnsolicitedQueryIds.clear();
           flushPendingAssistantTranscripts();
           console.log(
             `[hi0-live] barge_in session=${activeSessionId} transport=${transport.transportKind} model=${transport.modelId}`,
@@ -3590,9 +5817,104 @@ export function createManagedLiveWebSocketController(
       }
     });
 
+    const scheduleSilentContextRefresh = (delayMs: number): void => {
+      if (cleanedUp || bootstrapMode || !transport.connected) return;
+      clearSilentContextRefreshTimer();
+      silentContextRefreshTimer = setTimeout(() => {
+        silentContextRefreshTimer = null;
+        if (cleanedUp || bootstrapMode || !transport.connected) return;
+        flushPendingAssistantTranscripts();
+        void transport
+          .refreshSilentContext()
+          .then((swapped) => {
+            if (swapped && !cleanedUp) {
+              flushPendingAssistantTranscripts();
+              rollingOutputByQuery.clear();
+              suppressedDirectionalQueryIds.clear();
+              suppressedUnsolicitedQueryIds.clear();
+              lastSentVideoFrameHash = '';
+              if (pushImmediateStageFrameHook) {
+                void pushImmediateStageFrameHook();
+              }
+            }
+          })
+          .catch(() => undefined);
+      }, delayMs);
+      silentContextRefreshTimer.unref?.();
+    };
+
     unsubscribeHostEvents = deps.host.subscribeEvents((ev: ManagedSessionEvent) => {
-      if (cleanedUp || ev.sessionId !== activeSessionId) return;
+      if (cleanedUp) return;
+
+      // Silent Voice <-> Text continuity bridge: mirror non-voice IM text turns on `main`
+      // directly into Live Voice's silent context milestones AND schedule a make-before-break
+      // `input_mode: "silent"` context refresh so the very next spoken utterance immediately
+      // knows everything that happened in Text IM (zero spoken chatter, zero UI noise).
+      if (
+        !bootstrapMode &&
+        ev.type === 'session.updated' &&
+        ev.session?.sessionKind === 'main' &&
+        ev.appendedMessage &&
+        ev.appendedMessage.channel !== 'voice' &&
+        (ev.appendedMessage.role === 'user' || ev.appendedMessage.role === 'assistant')
+      ) {
+        const msgId = ev.appendedMessage.id;
+        if (!msgId || !mirroredMainImMessageIds.has(msgId)) {
+          if (msgId) {
+            mirroredMainImMessageIds.add(msgId);
+            if (mirroredMainImMessageIds.size > 64) {
+              const oldest = mirroredMainImMessageIds.values().next().value;
+              if (oldest) mirroredMainImMessageIds.delete(oldest);
+            }
+          }
+          const rawImText = ev.appendedMessage.text?.replace(/\s+/g, ' ').trim() ?? '';
+          if (rawImText) {
+            const roleTag = ev.appendedMessage.role === 'assistant' ? 'IM assistant' : 'IM user';
+            transport.pushWorkerMilestone({
+              kind: 'tool.completed',
+              sessionId: ev.sessionId,
+              summary: `[${roleTag}] ${redactSecretText(rawImText).slice(0, 260)}`,
+              timestamp: ev.timestamp,
+            });
+            scheduleSilentContextRefresh(ev.appendedMessage.role === 'assistant' ? 90 : 450);
+          }
+        }
+      }
+
       if (ev.type === 'turn.completed') {
+        const sess = deps.host.getSession(ev.sessionId);
+        if (!bootstrapMode && sess?.sessionKind === 'main' && ev.message?.channel !== 'voice') {
+          const msgId = ev.message?.id;
+          if (!msgId || !mirroredMainImMessageIds.has(msgId)) {
+            if (msgId) mirroredMainImMessageIds.add(msgId);
+            const rawText = ev.message?.text?.replace(/\s+/g, ' ').trim() ?? '';
+            if (rawText) {
+              transport.pushWorkerMilestone({
+                kind: 'tool.completed',
+                sessionId: ev.sessionId,
+                summary: `[IM assistant] ${redactSecretText(rawText).slice(0, 260)}`,
+                timestamp: ev.timestamp,
+              });
+            }
+            scheduleSilentContextRefresh(90);
+          }
+        }
+      }
+
+      if (
+        activeBackgroundWorkerSessionId &&
+        ev.sessionId === activeBackgroundWorkerSessionId &&
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'question.asked')
+      ) {
+        activeBackgroundWorkerSessionId = null;
+      }
+
+      if (ev.sessionId !== activeSessionId) {
+        return;
+      }
+
+      if (ev.type === 'turn.completed') {
+        markAllowedModelReplyTrigger();
         const rawText = ev.message?.text?.replace(/\s+/g, ' ').trim() ?? '';
         const summary = redactSecretText(rawText || 'Background task completed.').slice(0, 260);
         transport.pushWorkerMilestone({
@@ -3609,6 +5931,7 @@ export function createManagedLiveWebSocketController(
           timestamp: ev.timestamp,
         });
       } else if (ev.type === 'question.asked') {
+        markAllowedModelReplyTrigger();
         const firstPrompt = ev.question?.questions?.[0]?.question ?? 'Worker needs confirmation.';
         const summary = redactSecretText(firstPrompt).slice(0, 260);
         transport.pushWorkerMilestone({
@@ -3625,6 +5948,7 @@ export function createManagedLiveWebSocketController(
           timestamp: ev.timestamp,
         });
       } else if (ev.type === 'turn.failed') {
+        markAllowedModelReplyTrigger();
         const summary = redactSecretText(ev.error || 'Background task failed.').slice(0, 260);
         transport.pushWorkerMilestone({
           kind: 'turn.failed',
@@ -3648,12 +5972,6 @@ export function createManagedLiveWebSocketController(
     let pendingWebRtcPrepEpoch = 0;
     let pendingWebRtcPrepController: AbortController | null = null;
     const activeWebRtcOfferControllers = new Set<AbortController>();
-    let earlyPreRollSeq = 0;
-    let earlyPreRollPromise: Promise<string> | null = null;
-    let pendingFallbackPreRollPromise: Promise<string> | null = null;
-    let preRollCommitted = false;
-    let preRollDelivered = false;
-    let fallbackClientPcmHandoff = false;
     let pendingWebRtcPrep: Promise<{
       interactionId: string;
       model: string;
@@ -3686,8 +6004,6 @@ export function createManagedLiveWebSocketController(
     teardownWebRtcSignaling = () => {
       webrtcHandshakeEpoch += 1;
       abortAllWebRtcSignaling('client_teardown');
-      earlyPreRollPromise = null;
-      pendingFallbackPreRollPromise = null;
     };
 
     const startPendingWebRtcPrep = (
@@ -3730,77 +6046,6 @@ export function createManagedLiveWebSocketController(
       return prepPromise;
     };
 
-    const deliverPreRollTranscriptOnce = (
-      cleanText: string,
-      source: string,
-      startedAt: number,
-    ): boolean => {
-      const trimmed = cleanText.trim();
-      if (cleanedUp || preRollDelivered || fallbackClientPcmHandoff || !trimmed) {
-        return false;
-      }
-      if (webrtcActiveMode) {
-        preRollDelivered = true;
-        pendingFallbackPreRollPromise = null;
-        latestUserSpeechTranscript = trimmed;
-        if (trimmed !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
-          lastPersistedUserTranscript = trimmed;
-          try {
-            deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
-              role: 'user',
-              text: trimmed,
-              titleHint: trimmed.slice(0, 48),
-              channel: 'voice',
-            });
-          } catch {
-            // Non-fatal
-          }
-        }
-        sendClientJson({
-          type: 'transcript.input',
-          sessionId: activeSessionId,
-          text: trimmed,
-          final: true,
-          timestamp: Date.now(),
-        });
-        const injected = transport.queueWebRtcAnnouncePrompt(trimmed);
-        console.log(
-          `[hi0-live] preroll_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
-        );
-        return injected;
-      }
-      if (!transport.connected || transport.transportKind !== 'websocket') {
-        return false;
-      }
-      preRollDelivered = true;
-      pendingFallbackPreRollPromise = null;
-      latestUserSpeechTranscript = trimmed;
-      if (trimmed !== lastPersistedUserTranscript) {
-        lastPersistedUserTranscript = trimmed;
-        try {
-          deps.host.appendLiveMessage?.(activeSessionId, {
-            role: 'user',
-            text: trimmed,
-            titleHint: trimmed.slice(0, 48),
-          });
-        } catch {
-          // Non-fatal
-        }
-      }
-      sendClientJson({
-        type: 'transcript.input',
-        sessionId: activeSessionId,
-        text: trimmed,
-        final: true,
-        timestamp: Date.now(),
-      });
-      const injected = transport.notifySystemEvent(trimmed);
-      console.log(
-        `[hi0-live] preroll_fallback_injected session=${activeSessionId} mode=${source} waitMs=${Date.now() - startedAt} injected=${injected} text=${JSON.stringify(trimmed.slice(0, 80))}`,
-      );
-      return injected;
-    };
-
     const stageVisionLeaseTimeoutMs = Math.max(
       25,
       Math.floor(
@@ -3828,7 +6073,19 @@ export function createManagedLiveWebSocketController(
           transport.connected &&
           !isExplicitPrivacyTakeoverActive(deps.arbiter)
         ) {
-          return transport.sendVideoFrame(frame, force ? { force: true } : undefined);
+          const frameHash = createHash('sha1').update(frame.data).digest('hex');
+          if (
+            !force &&
+            frameHash === lastSentVideoFrameHash &&
+            Date.now() - lastUserSpeechOrInputAt > IDLE_MONOLOGUE_SILENCE_MS
+          ) {
+            return false;
+          }
+          const sent = transport.sendVideoFrame(frame, force ? { force: true } : undefined);
+          if (sent) {
+            lastSentVideoFrameHash = frameHash;
+          }
+          return sent;
         }
         return false;
       },
@@ -3884,17 +6141,6 @@ export function createManagedLiveWebSocketController(
         return;
       }
       startStageVisionLoop();
-      if (!fallbackClientPcmHandoff && !preRollDelivered && pendingFallbackPreRollPromise) {
-        const fallbackPreRoll = pendingFallbackPreRollPromise;
-        const handoffStart = Date.now();
-        void fallbackPreRoll
-          .then((text) => {
-            if (text) {
-              deliverPreRollTranscriptOnce(text, 'fallback_early', handoffStart);
-            }
-          })
-          .catch(() => undefined);
-      }
     };
 
     clientWs.on('message', (data, isBinary) => {
@@ -3917,19 +6163,22 @@ export function createManagedLiveWebSocketController(
           if (!upstreamReadyLogged) {
             preReadyMicBytes += bytes.byteLength;
           }
-          if (firstNonZeroMicMs < 0) {
-            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength & ~1);
-            let peak = 0;
-            for (let i = 0; i < view.byteLength; i += 2) {
-              const abs = Math.abs(view.getInt16(i, true));
-              if (abs > peak) peak = abs;
-            }
-            if (peak >= 220) {
-              firstNonZeroMicMs = Date.now() - connectedAtMs;
-              console.log(
-                `[hi0-live] first_voice session=${activeSessionId} atMs=${firstNonZeroMicMs} firstMicMs=${firstMicFrameMs} upstreamReady=${upstreamReadyLogged} peak=${peak}`,
-              );
-            }
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength & ~1);
+          let peak = 0;
+          for (let i = 0; i < view.byteLength; i += 2) {
+            const abs = Math.abs(view.getInt16(i, true));
+            if (abs > peak) peak = abs;
+          }
+          if (firstNonZeroMicMs < 0 && peak >= 220) {
+            firstNonZeroMicMs = Date.now() - connectedAtMs;
+            console.log(
+              `[hi0-live] first_voice session=${activeSessionId} atMs=${firstNonZeroMicMs} firstMicMs=${firstMicFrameMs} upstreamReady=${upstreamReadyLogged} peak=${peak}`,
+            );
+          }
+          if (peak >= 800) {
+            const micNow = Date.now();
+            lastUserSpeechOrInputAt = micNow;
+            markAllowedModelReplyTrigger(micNow);
           }
           recordRollingMicChunk(bytes);
           try {
@@ -4083,63 +6332,7 @@ export function createManagedLiveWebSocketController(
           },
           { emitReady: !isRenegotiated },
         );
-        if (typeof parsed.announcePrompt === 'string' && parsed.announcePrompt.trim()) {
-          transport.queueWebRtcAnnouncePrompt(parsed.announcePrompt.trim());
-        }
         startStageVisionLoop();
-      } else if (
-        msgType === 'webrtc.preroll_audio' &&
-        typeof parsed.audioBase64 === 'string' &&
-        parsed.audioBase64
-      ) {
-        if (!webrtcActiveMode || cleanedUp || preRollCommitted) return;
-        const mySeq = ++earlyPreRollSeq;
-        const wavB64 = parsed.audioBase64;
-        const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
-        const sttStart = Date.now();
-        const p = transcribePreRollWavWithGemini(
-          wavB64,
-          latestCreds,
-          deps.fetchImpl ?? proxyFetch,
-        ).then(
-          (text) => {
-            if (!cleanedUp && mySeq === earlyPreRollSeq) {
-              console.log(
-                `[hi0-live] preroll_stt_early session=${activeSessionId} ms=${Date.now() - sttStart} chars=${text.length} text=${JSON.stringify(text.slice(0, 80))}`,
-              );
-            }
-            return text;
-          },
-        );
-        earlyPreRollPromise = p;
-      } else if (msgType === 'webrtc.preroll_commit') {
-        if (!webrtcActiveMode || cleanedUp || preRollCommitted) return;
-        preRollCommitted = true;
-        const mode = typeof parsed.mode === 'string' ? parsed.mode : 'none';
-        const wavB64 = typeof parsed.audioBase64 === 'string' ? parsed.audioBase64 : '';
-        if (mode === 'none') return;
-        const commitStart = Date.now();
-        const commitPromise = (async (): Promise<string> => {
-          let cleanText = '';
-          if (mode === 'use_early' && earlyPreRollPromise) {
-            cleanText = await earlyPreRollPromise.catch(() => '');
-          } else if (mode === 'transcribe_now' && wavB64) {
-            const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
-            cleanText = await transcribePreRollWavWithGemini(
-              wavB64,
-              latestCreds,
-              deps.fetchImpl ?? proxyFetch,
-            ).catch(() => '');
-          }
-          return cleanText.trim();
-        })();
-        if (!fallbackClientPcmHandoff && !preRollDelivered) {
-          pendingFallbackPreRollPromise = commitPromise;
-        }
-        void commitPromise.then((cleanText) => {
-          if (cleanedUp || !cleanText) return;
-          deliverPreRollTranscriptOnce(cleanText, mode, commitStart);
-        });
       } else if (
         msgType === 'webrtc.dc_event' &&
         parsed.event &&
@@ -4158,13 +6351,6 @@ export function createManagedLiveWebSocketController(
         webrtcActiveMode = false;
         webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
         abortAllWebRtcSignaling('webrtc_fallback');
-        if (parsed.prerollHandoff === 'client_pcm') {
-          fallbackClientPcmHandoff = true;
-          pendingFallbackPreRollPromise = null;
-          earlyPreRollPromise = null;
-        } else if (!preRollDelivered && earlyPreRollPromise && !pendingFallbackPreRollPromise) {
-          pendingFallbackPreRollPromise = earlyPreRollPromise;
-        }
         const reason =
           typeof parsed.reason === 'string' && parsed.reason.trim()
             ? redactSecretText(parsed.reason.trim()).slice(0, 140)
@@ -4208,10 +6394,15 @@ export function createManagedLiveWebSocketController(
           trim: true,
         });
         if (!cleanText) return;
+        const textNow = Date.now();
+        lastUserSpeechOrInputAt = textNow;
+        markAllowedModelReplyTrigger(textNow);
+        if (isExplicitWorkerStopIntent(cleanText)) {
+          lastExplicitUserStopIntentAt = textNow;
+        }
         muteNextReplyAudio = parsed.muteReplyAudio === true || muteAudioOutput;
         latestUserSpeechTranscript = cleanText;
-        if (cleanText !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
-          lastPersistedUserTranscript = cleanText;
+        if (canPersistLiveTranscript() && shouldPersistUserTranscript(cleanText)) {
           try {
             deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
@@ -4230,7 +6421,7 @@ export function createManagedLiveWebSocketController(
           final: true,
           timestamp: Date.now(),
         });
-        transport.sendUserTextTurn(cleanText);
+        transport.notifySystemEvent(cleanText);
       } else if (msgType === 'audio.mute_output') {
         muteAudioOutput = Boolean(parsed.muted);
         if (!muteAudioOutput) {

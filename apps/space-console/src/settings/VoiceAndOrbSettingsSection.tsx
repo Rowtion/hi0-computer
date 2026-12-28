@@ -1,5 +1,4 @@
-import { AudioLines, Check, MessageSquareText } from 'lucide-react';
-import { useState } from 'react';
+import { Check, MessageSquareText } from 'lucide-react';
 import { RadioGroup, Switch } from '../ui';
 import { useI18n, type MessageKey } from '../i18n';
 import { hubFetch } from '../lib/hub-auth';
@@ -11,11 +10,6 @@ import {
   usePreferredLiveVoice,
   type Hi0ClientVoiceId,
 } from '../managed-agent/live-subtitle-style';
-import {
-  readPersistedLiveVoiceModel,
-  writePersistedLiveVoiceModel,
-  type PreferredLiveVoiceModel,
-} from '../managed-agent/live-voice-preferences';
 
 function persistLiveVoicePreferences(liveVoice: Record<string, unknown>): void {
   void hubFetch('/api/system/preferences', {
@@ -44,10 +38,6 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
   const { t } = useI18n();
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
-  const [liveVoiceModel, setLiveVoiceModel] = useState<PreferredLiveVoiceModel>(() =>
-    readPersistedLiveVoiceModel(),
-  );
-  const isExperimentalDuplex = liveVoiceModel === 'gemini-live-duplex-1';
 
   return (
     <div className="hi0-macset__stack" data-section="voice-orb">
@@ -117,36 +107,6 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
                 onCheckedChange={(visible) => {
                   const applied = patchLiveSubtitleStyle({ visible });
                   persistLiveVoicePreferences({ subtitles: applied });
-                }}
-              />
-            </div>
-          </div>
-
-          <div className="hi0-macset__row" data-setting-row="experimental-duplex-voice">
-            <div className="hi0-macset__row-left">
-              <span className="hi0-macset__row-icon" aria-hidden="true">
-                <AudioLines size={17} strokeWidth={1.9} />
-              </span>
-              <div className="hi0-macset__row-text">
-                <span className="hi0-macset__row-title">
-                  {t('settings.voice.experimentalDuplexTitle')}
-                </span>
-                <span className="hi0-macset__row-sub">
-                  {t('settings.voice.experimentalDuplexDesc')}
-                </span>
-              </div>
-            </div>
-            <div className="hi0-macset__row-right">
-              <Switch
-                aria-label={t('settings.voice.experimentalDuplexTitle')}
-                checked={isExperimentalDuplex}
-                onCheckedChange={(enabled) => {
-                  const nextModel: PreferredLiveVoiceModel = enabled
-                    ? 'gemini-live-duplex-1'
-                    : 'gemini-live-1';
-                  setLiveVoiceModel(nextModel);
-                  writePersistedLiveVoiceModel(nextModel);
-                  persistLiveVoicePreferences({ model: nextModel });
                 }}
               />
             </div>

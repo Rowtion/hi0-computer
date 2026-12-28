@@ -52,9 +52,8 @@ import {
 } from './spatial-deliverable-store';
 
 import {
-  readPersistedLiveVoiceModel,
+  LIVE_VOICE_MODEL,
   readPersistedLiveVoiceVolume,
-  writePersistedLiveVoiceModel,
   writePersistedLiveVoiceVolume,
   type LiveVoiceBootstrapSignal,
   type LiveVoiceCaption,
@@ -145,10 +144,17 @@ export function reduceLiveVoiceToolCallEvent(
   };
 }
 
+export interface LiveVoiceDesktopSpawnedInfo {
+  sessionId: string;
+  desktopSlot: number | null;
+  title?: string;
+}
+
 export interface UseLiveDuplexVoiceOptions {
   sessionId: string | null;
   configured: boolean;
   onOpenAgentSettings?: () => void;
+  onDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
 }
 
@@ -626,8 +632,6 @@ export interface UseLiveDuplexVoiceResult {
   preferredVoice: Hi0ClientVoiceId;
   setPreferredVoice: (voice: Hi0ClientVoiceId) => void;
   preferredModel: PreferredLiveVoiceModel;
-  setPreferredModel: (model: PreferredLiveVoiceModel) => void;
-  togglePreferredModel: () => void;
   start: (
     overrideModel?: PreferredLiveVoiceModel,
     startOpts?: LiveVoiceStartOptions,
@@ -1159,7 +1163,10 @@ export function resolveLiveVoiceErrorMessage(
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
-  const { sessionId, configured, onOpenAgentSettings } = options;
+  const { sessionId, configured, onOpenAgentSettings, onDesktopSpawned } = options;
+  const onDesktopSpawnedRef = useRef(onDesktopSpawned);
+  onDesktopSpawnedRef.current = onDesktopSpawned;
+  const serverBoundSessionIdRef = useRef<string | null>(null);
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
@@ -1182,9 +1189,7 @@ export function useLiveDuplexVoice(
   const playbackBlockedRef = useRef(false);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
-  const [preferredModel, setPreferredModelState] = useState<PreferredLiveVoiceModel>(() =>
-    readPersistedLiveVoiceModel(),
-  );
+  const preferredModel: PreferredLiveVoiceModel = LIVE_VOICE_MODEL;
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
 
@@ -1199,7 +1204,6 @@ export function useLiveDuplexVoice(
   const webrtcSinkRef = useRef<WebRtcAudioPlaybackSink | null>(null);
   const webrtcPreRollBridgeRef = useRef<WebRtcPreRollAudioBridge | null>(null);
   const webrtcReadyToListenRef = useRef<boolean>(false);
-  const pendingEarlyPreRollWavRef = useRef<string | null>(null);
   const passiveMicCtxRef = useRef<AudioContext | null>(null);
   const remoteSpeakingRef = useRef<boolean>(false);
   const lastRemoteSpeechAtRef = useRef<number>(0);
@@ -1300,6 +1304,142 @@ export function useLiveDuplexVoice(
     rawText: '',
     turnFinal: false,
   });
+  // Audio-synced assistant subtitle release gate: holds pre-voice transcript tokens until the
+  // first voiced PCM frame begins playing, and aligns subsequent deltas to real speaker playout
+  // latency (`sink.getEstimatedPlayoutLatencyMs()`) so captions never jump ahead of speech.
+  const assistantCaptionSyncRef = useRef<{
+    queryId: string;
+    voicedSeen: boolean;
+    lastVoicedAtMs: number;
+    staged: Array<{
+      assistantText?: string;
+      captionText?: string;
+      isFinal: boolean;
+      updatedAt: number;
+    }>;
+    fallbackTimer: ReturnType<typeof setTimeout> | null;
+    timers: Set<ReturnType<typeof setTimeout>>;
+  }>({
+    queryId: '',
+    voicedSeen: false,
+    lastVoicedAtMs: 0,
+    staged: [],
+    fallbackTimer: null,
+    timers: new Set(),
+  });
+  const clearAssistantCaptionSync = useCallback(() => {
+    const sync = assistantCaptionSyncRef.current;
+    if (sync.fallbackTimer) {
+      clearTimeout(sync.fallbackTimer);
+      sync.fallbackTimer = null;
+    }
+    for (const timer of sync.timers) {
+      clearTimeout(timer);
+    }
+    sync.timers.clear();
+    sync.staged.length = 0;
+    sync.queryId = '';
+    sync.voicedSeen = false;
+  }, []);
+  const releaseAssistantCaptionEntry = useCallback(
+    (entry: {
+      assistantText?: string;
+      captionText?: string;
+      isFinal: boolean;
+      updatedAt: number;
+    }) => {
+      if (!mountedRef.current) return;
+      transcriptBatcherRef.current?.enqueueOutput({
+        assistantText: entry.assistantText,
+        captionText: entry.captionText,
+        isFinal: entry.isFinal,
+        updatedAt: Date.now(),
+      });
+    },
+    [],
+  );
+  const scheduleSyncedAssistantCaption = useCallback(
+    (
+      queryId: string,
+      entry: {
+        assistantText?: string;
+        captionText?: string;
+        isFinal: boolean;
+        updatedAt: number;
+      },
+    ) => {
+      const sink = fallbackSinkRef.current;
+      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
+      if (silentModeRef.current || !sink || sink.currentVolume <= 0.001) {
+        releaseAssistantCaptionEntry(entry);
+        return;
+      }
+      const sync = assistantCaptionSyncRef.current;
+      if (sync.queryId !== queryId) {
+        if (sync.fallbackTimer) {
+          clearTimeout(sync.fallbackTimer);
+          sync.fallbackTimer = null;
+        }
+        sync.staged.length = 0;
+        sync.queryId = queryId;
+        // Consider audio already voiced for this queryId if voiced PCM arrived in the last 350ms
+        sync.voicedSeen = Date.now() - sync.lastVoicedAtMs <= 350;
+      }
+      if (!sync.voicedSeen) {
+        sync.staged.push(entry);
+        if (!sync.fallbackTimer) {
+          sync.fallbackTimer = setTimeout(() => {
+            sync.fallbackTimer = null;
+            if (!mountedRef.current || sync.staged.length === 0) return;
+            sync.voicedSeen = true;
+            const queued = sync.staged.splice(0, sync.staged.length);
+            for (const item of queued) {
+              releaseAssistantCaptionEntry(item);
+            }
+          }, 1_450);
+        }
+        return;
+      }
+      const delayMs = Math.max(0, Math.min(1_200, sink.getEstimatedPlayoutLatencyMs()));
+      if (delayMs <= 20) {
+        releaseAssistantCaptionEntry(entry);
+        return;
+      }
+      const timer = setTimeout(() => {
+        sync.timers.delete(timer);
+        releaseAssistantCaptionEntry(entry);
+      }, delayMs);
+      sync.timers.add(timer);
+    },
+    [releaseAssistantCaptionEntry],
+  );
+  const notifyVoicedOutputAudioArrived = useCallback(() => {
+    const sync = assistantCaptionSyncRef.current;
+    sync.lastVoicedAtMs = Date.now();
+    if (sync.voicedSeen) return;
+    sync.voicedSeen = true;
+    if (sync.fallbackTimer) {
+      clearTimeout(sync.fallbackTimer);
+      sync.fallbackTimer = null;
+    }
+    if (sync.staged.length === 0) return;
+    const sink = fallbackSinkRef.current;
+    const baseDelayMs = sink
+      ? Math.max(0, Math.min(900, sink.getEstimatedPlayoutLatencyMs()))
+      : 0;
+    const queued = sync.staged.splice(0, sync.staged.length);
+    const lastEntry = queued[queued.length - 1];
+    if (!lastEntry) return;
+    if (baseDelayMs <= 20) {
+      releaseAssistantCaptionEntry(lastEntry);
+      return;
+    }
+    const timer = setTimeout(() => {
+      sync.timers.delete(timer);
+      releaseAssistantCaptionEntry(lastEntry);
+    }, baseDelayMs);
+    sync.timers.add(timer);
+  }, [releaseAssistantCaptionEntry]);
   const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
   const [silentMode, setSilentMode] = useState(false);
   const silentModeRef = useRef(false);
@@ -1712,6 +1852,7 @@ export function useLiveDuplexVoice(
   const releaseAllResources = useCallback(
     (opts?: { closeAudioContext?: boolean; playStopChime?: boolean }) => {
       startEpochRef.current += 1;
+      clearAssistantCaptionSync();
       if (transportSupervisorRef.current) {
         transportSupervisorRef.current.dispose();
         transportSupervisorRef.current = null;
@@ -1749,7 +1890,6 @@ export function useLiveDuplexVoice(
       preOpenMicBufferRef.current.clear();
       preSinkOutputQueueRef.current.length = 0;
       webrtcReadyToListenRef.current = false;
-      pendingEarlyPreRollWavRef.current = null;
 
       teardownWebRtcPrimaryOnly();
 
@@ -1814,6 +1954,7 @@ export function useLiveDuplexVoice(
       if (wsRef.current) {
         const sock = wsRef.current;
         wsRef.current = null;
+        serverBoundSessionIdRef.current = null;
         appContextSyncRef.current?.reset();
         try {
           sock.onopen = null;
@@ -2052,7 +2193,16 @@ export function useLiveDuplexVoice(
         return;
       }
       audioDiagRef.current.enqueuedChunks += 1;
+      // Detect real voiced speech onset (peak >= 0.004) to unlock audio-synced subtitle reveal
+      let peak = 0;
+      for (let i = 0; i < samples.length; i += 1) {
+        const a = Math.abs(samples[i]!);
+        if (a > peak) peak = a;
+      }
       sink.enqueuePcm(samples, sampleRateHz);
+      if (peak >= 0.004) {
+        notifyVoicedOutputAudioArrived();
+      }
 
       if (audioDiagRef.current.enqueuedChunks === 1) {
         const t0 = ctx.currentTime;
@@ -2090,7 +2240,7 @@ export function useLiveDuplexVoice(
         }, 700);
       }
     },
-    [sendClientAudioDiag],
+    [notifyVoicedOutputAudioArrived, sendClientAudioDiag],
   );
 
   const start = useCallback(
@@ -2110,7 +2260,7 @@ export function useLiveDuplexVoice(
       // Immediately silence any other open Hi0 tab running Live Voice before dialing a new session
       broadcastLiveVoiceClaim();
 
-      const targetModel = overrideModel ?? preferredModel;
+      const targetModel: PreferredLiveVoiceModel = LIVE_VOICE_MODEL;
       const claimedPrewarm = isSilentStart ? null : prewarmedMicRef.current;
       if (claimedPrewarm) {
         prewarmedMicRef.current = null;
@@ -2145,6 +2295,7 @@ export function useLiveDuplexVoice(
       }
       setError(null);
       setErrorCode(null);
+      clearAssistantCaptionSync();
       transcriptBatcherRef.current?.cancel();
       setCaption(null);
       setUserCaption(null);
@@ -2534,7 +2685,6 @@ export function useLiveDuplexVoice(
         transportModeRef.current = 'websocket';
         setActiveTransport('websocket');
         const fallbackEpoch = webrtcClientRef.current?.handshakeEpoch;
-        pendingEarlyPreRollWavRef.current = null;
         // Preserve any speech already spoken during WebRTC handshake into WebSocket pre-open buffer
         const preRollChunks = webrtcPreRollBridgeRef.current?.drainCapturedPcm16kChunks() ?? [];
         for (const ab of preRollChunks) {
@@ -2750,13 +2900,6 @@ export function useLiveDuplexVoice(
           }
           if (transportModeRef.current === 'websocket') {
             flushPreOpenMicBuffer();
-          } else if (pendingEarlyPreRollWavRef.current) {
-            const queuedWav = pendingEarlyPreRollWavRef.current;
-            pendingEarlyPreRollWavRef.current = null;
-            sendJsonSafe({
-              type: 'webrtc.preroll_audio',
-              audioBase64: queuedWav,
-            });
           }
           appContextSyncRef.current?.reset();
           sendActiveDeliverableContext();
@@ -2870,6 +3013,9 @@ export function useLiveDuplexVoice(
           case 'live.ready': {
             upstreamReadyRef.current = true;
             supervisor.markLiveReady();
+            if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
+              serverBoundSessionIdRef.current = msg.sessionId.trim();
+            }
             const confirmedTransport: LiveVoiceTransportMode =
               msg.transport === 'webrtc' ? 'webrtc' : 'websocket';
             setActiveTransport(confirmedTransport);
@@ -2942,6 +3088,7 @@ export function useLiveDuplexVoice(
               }
             }
             const now = Date.now();
+            clearAssistantCaptionSync();
             transcriptBatcherRef.current?.flush();
             if (now - lastBargeInAppliedAtRef.current >= 250) {
               lastBargeInAppliedAtRef.current = now;
@@ -3014,7 +3161,7 @@ export function useLiveDuplexVoice(
             // Keep full multi-sentence turn intact (900 display units ≈ ~500 CJK chars) so
             // LiveSubtitleOverlay rolls smoothly line-by-line instead of abruptly erasing earlier words.
             if (turnAssistantText || captionText || isFinal) {
-              transcriptBatcherRef.current?.enqueueOutput({
+              scheduleSyncedAssistantCaption(nextState.queryId, {
                 assistantText: turnAssistantText || undefined,
                 captionText: captionText || undefined,
                 isFinal,
@@ -3291,6 +3438,30 @@ export function useLiveDuplexVoice(
             }
             return;
           }
+          case 'desktop.spawned': {
+            const spawnedId = typeof msg.sessionId === 'string' ? msg.sessionId.trim() : '';
+            if (spawnedId) {
+              const desktopSlot =
+                typeof msg.desktopSlot === 'number' && Number.isFinite(msg.desktopSlot)
+                  ? msg.desktopSlot
+                  : null;
+              const title =
+                typeof msg.title === 'string' && msg.title.trim() ? msg.title.trim() : undefined;
+              onDesktopSpawnedRef.current?.({
+                sessionId: spawnedId,
+                desktopSlot,
+                ...(title ? { title } : {}),
+              });
+            }
+            return;
+          }
+          case 'session.switched': {
+            const switchedId = typeof msg.sessionId === 'string' ? msg.sessionId.trim() : '';
+            if (switchedId) {
+              serverBoundSessionIdRef.current = switchedId;
+            }
+            return;
+          }
           case 'live.closed': {
             releaseAllResources();
             abortUnfinishedSpatialDeliverable();
@@ -3519,11 +3690,9 @@ export function useLiveDuplexVoice(
 
       if (transportModeRef.current === 'webrtc') {
         webrtcReadyToListenRef.current = false;
-        pendingEarlyPreRollWavRef.current = null;
-        const supportsFastPreRollTextTurn = targetModel !== 'gemini-live-duplex-1';
-        // Start capturing pre-connect speech IMMEDIATELY at t=0ms (BEFORE even waiting for WS/SDP)
-        // so words spoken right after clicking the Spirit Orb ("晚上好") are transcribed in parallel
-        // via `gemini-transcribe-1` during handshake and injected at 0 ms on `interaction.connected`.
+        // Start capturing pre-connect speech IMMEDIATELY at t=0ms so words spoken right after
+        // clicking the Spirit Orb replay natively straight into the `gemini-live-duplex-1` WebRTC
+        // audio track as soon as the peer connection opens, with zero STT roundtrip!
         let preRollBridge: WebRtcPreRollAudioBridge | null = null;
         if (AudioCtxCtor) {
           try {
@@ -3541,25 +3710,6 @@ export function useLiveDuplexVoice(
             preRollBridge = new WebRtcPreRollAudioBridge({
               audioCtx: pCtx,
               rawMicStream: stream,
-              ...(supportsFastPreRollTextTurn
-                ? {
-                    onEarlySpeechReady: ({ wavBase64, frames, durationMs }) => {
-                      if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
-                      if (transportModeRef.current !== 'webrtc') return;
-                      const sent = sendJsonSafe({
-                        type: 'webrtc.preroll_audio',
-                        audioBase64: wavBase64,
-                      });
-                      if (!sent) {
-                        pendingEarlyPreRollWavRef.current = wavBase64;
-                      }
-                      sendClientAudioDiag(
-                        'preroll_early_stt',
-                        `frames=${frames} durMs=${durationMs}`,
-                      );
-                    },
-                  }
-                : {}),
             });
             webrtcPreRollBridgeRef.current = preRollBridge;
           } catch {
@@ -3618,7 +3768,6 @@ export function useLiveDuplexVoice(
           ...(preRollBridge ? { initialOutboundStream: preRollBridge.outboundStream } : {}),
           audioSink: webrtcSink,
           sendSignaling: sendJsonSafe,
-          turnBasedBargeIn: targetModel !== 'gemini-live-duplex-1',
           onImmediateBargeIn: (reason) => {
             if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
             const now = Date.now();
@@ -3675,20 +3824,6 @@ export function useLiveDuplexVoice(
             const bridge = webrtcPreRollBridgeRef.current;
             if (!bridge) return;
             const sender = webrtcClientRef.current?.getAudioSender() ?? null;
-            if (supportsFastPreRollTextTurn) {
-              pendingEarlyPreRollWavRef.current = null;
-              const result = bridge.commitForFastTranscribe(sender);
-              sendJsonSafe({
-                type: 'webrtc.preroll_commit',
-                mode: result.mode,
-                ...(result.wavBase64 ? { audioBase64: result.wavBase64 } : {}),
-              });
-              sendClientAudioDiag(
-                'preroll_commit',
-                `reason=${reason} mode=${result.mode} frames=${result.frames} durMs=${result.durationMs}`,
-              );
-              return;
-            }
             const result = bridge.commitToSender(sender);
             sendClientAudioDiag(
               'preroll_commit',
@@ -3729,6 +3864,7 @@ export function useLiveDuplexVoice(
       ensureVocalMeterStarted();
     },
     [
+      clearAssistantCaptionSync,
       configured,
       enqueueFallbackOutputAudioChunk,
       finalizeAssistantCaption,
@@ -3739,6 +3875,7 @@ export function useLiveDuplexVoice(
       preferredModel,
       releaseAllResources,
       sampleCurrentSpeakerRms,
+      scheduleSyncedAssistantCaption,
       sendActiveDeliverableContext,
       sendClientAudioDiag,
       sessionId,
@@ -3789,23 +3926,6 @@ export function useLiveDuplexVoice(
     };
   }, [sendActiveDeliverableContext]);
 
-  const setPreferredModel = useCallback(
-    (nextModel: PreferredLiveVoiceModel) => {
-      setPreferredModelState(nextModel);
-      writePersistedLiveVoiceModel(nextModel);
-      if (status === 'connecting' || status === 'listening' || status === 'speaking') {
-        void start(nextModel);
-      }
-    },
-    [start, status],
-  );
-
-  const togglePreferredModel = useCallback(() => {
-    const nextModel: PreferredLiveVoiceModel =
-      preferredModel === 'gemini-live-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
-    setPreferredModel(nextModel);
-  }, [preferredModel, setPreferredModel]);
-
   const toggle = useCallback(() => {
     if (status === 'connecting' || status === 'listening' || status === 'speaking') {
       stop();
@@ -3833,12 +3953,16 @@ export function useLiveDuplexVoice(
     }
   }, [preferredVoice]);
 
-  // Keep active Live Voice target session synchronized if user creates/switches sessions
+  // Keep active Live Voice target session synchronized ONLY when switching to a genuinely
+  // different session than the one already bound on the server (avoids destructive state resets).
   useEffect(() => {
     const sock = wsRef.current;
-    if (!sessionId || !sock || sock.readyState !== WebSocket.OPEN) return;
+    const cleanId = sessionId?.trim() ?? '';
+    if (!cleanId || !sock || sock.readyState !== WebSocket.OPEN) return;
+    if (serverBoundSessionIdRef.current === cleanId) return;
     try {
-      sock.send(JSON.stringify({ type: 'session.switch', sessionId }));
+      sock.send(JSON.stringify({ type: 'session.switch', sessionId: cleanId }));
+      serverBoundSessionIdRef.current = cleanId;
     } catch {
       // Ignore send race
     }
@@ -3994,8 +4118,6 @@ export function useLiveDuplexVoice(
       preferredVoice,
       setPreferredVoice: setPreferredLiveVoice,
       preferredModel,
-      setPreferredModel,
-      togglePreferredModel,
       start,
       stop,
       toggle,
@@ -4040,14 +4162,12 @@ export function useLiveDuplexVoice(
       sendBootstrapStageCue,
       sendTextTurn,
       setOutputMuted,
-      setPreferredModel,
       silentMode,
       start,
       status,
       stop,
       subtitleStyle,
       toggle,
-      togglePreferredModel,
       turnTranscript,
       userCaption,
       voiceLevelChannel,

@@ -5,13 +5,13 @@
  */
 
 .hi0-m3-rail {
-  --hi0-shell-rail-width: 56px;
-  --hi0-shell-rail-bg: var(--md-sys-color-surface-container-low);
-  --hi0-shell-rail-border: color-mix(in oklab, var(--md-sys-color-outline-variant) 76%, transparent);
+  --hi0-shell-rail-width: 54px;
+  --hi0-shell-rail-bg: var(--hi0-os-pill-bg);
+  --hi0-shell-rail-border: var(--hi0-os-surface-border);
   --hi0-shell-rail-ink: var(--md-sys-color-on-surface);
   --hi0-shell-rail-ink-muted: var(--md-sys-color-on-surface-variant);
   --hi0-shell-rail-accent: var(--md-sys-color-primary);
-  --hi0-shell-rail-shadow: var(--md-sys-elevation-3);
+  --hi0-shell-rail-shadow: var(--hi0-os-pill-shadow);
 
   position: fixed;
   top: 50%;
@@ -81,16 +81,18 @@
   }
 }
 
-/* ── Floating / Docked Surface Container ── */
+/* ── Floating / Docked Surface Container (Concentric pill geometry: 7px inset + 40px circle = 27px outer radius) ── */
 .hi0-m3-rail__surface {
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 8px;
+  padding: 7px;
   gap: 6px;
-  border-radius: var(--md-sys-shape-corner-xl-increased);
+  border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-shell-rail-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-shell-rail-border);
   box-shadow: var(--hi0-shell-rail-shadow);
   pointer-events: auto;

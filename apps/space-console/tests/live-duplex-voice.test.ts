@@ -1205,7 +1205,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   assert.doesNotMatch(airLightHtml, /-webkit-text-stroke:/);
   assert.match(airLightHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
 
-  // Open window behind subtitles -> localized tight pill backing with zero full-width top dark curtain
+  // Open window behind subtitles -> keeps ONE unified borderless floating cinema style (no dark box morph)
   const occludedDarkHtml = renderToStaticMarkup(
     React.createElement(
       I18nProvider,
@@ -1228,8 +1228,126 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     ),
   );
   assert.doesNotMatch(occludedDarkHtml, /hi0-live-subtitles__scrim/);
-  assert.match(occludedDarkHtml, /data-tone="dark"/);
+  assert.doesNotMatch(occludedDarkHtml, /data-occluded="true"/);
+  assert.match(occludedDarkHtml, /data-window-below="true"/);
+  assert.match(occludedDarkHtml, /top:10px/);
+  assert.match(occludedDarkHtml, /data-placement="top"/);
+  assert.match(occludedDarkHtml, /data-tone="light"/);
+  assert.match(occludedDarkHtml, /color:rgb\(14 17 24 \/ 0\.96\)/);
+  assert.match(occludedDarkHtml, /font-size:24px/);
   assert.doesNotMatch(occludedDarkHtml, /-webkit-text-stroke:/);
+
+  // Open window + Top Workspace Strip -> sits at 56px with layout-only 2-line rolling cap and zero dark box
+  const occludedWithBannerHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: DEFAULT_LIVE_SUBTITLE_STYLE,
+        docTheme: 'light',
+        wallpaperTone: 'light',
+        backdropOccluded: true,
+        topBannerVisible: true,
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '我已经帮你打开了 2048，现在可以继续往下玩。你可以直接告诉我方向，或者让我自动帮你合出更高分的方块。如果你需要重新开始，也可以随时告诉我点击新游戏按钮。无论回复多长，字幕都会在浏览器标题栏上方稳定滚动。',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.doesNotMatch(occludedWithBannerHtml, /data-occluded="true"/);
+  assert.match(occludedWithBannerHtml, /data-window-below="true"/);
+  assert.match(occludedWithBannerHtml, /data-top-banner="true"/);
+  assert.match(occludedWithBannerHtml, /top:56px/);
+
+  // Pass 5 layout clearance proof: 2-line rolling viewport cap + WlandStage top safe inset NEVER overlap browser chrome
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { dirname, resolve } = await import('node:path');
+  const { computeNiriStripLayout } = await import('../src/components/spatial-browser-canvas');
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const overlayCss = readFileSync(
+    resolve(testDir, '../src/managed-agent/live-voice-overlays.css'),
+    'utf8',
+  );
+  const windowBelowViewportRule = overlayCss.match(
+    /\.hi0-live-subtitles\[data-window-below='true'\]\s+\.hi0-live-subtitles__viewport\s*\{([^}]*)\}/,
+  );
+  assert.ok(windowBelowViewportRule, 'Expected layout-only 2-line rolling cap rule for data-window-below');
+  assert.match(windowBelowViewportRule[1]!, /max-height:\s*calc\(1\.42em \* 2\)/);
+  assert.match(windowBelowViewportRule[1]!, /padding:\s*0 16px/);
+  assert.match(windowBelowViewportRule[1]!, /overflow:\s*hidden/);
+  assert.doesNotMatch(
+    windowBelowViewportRule[1]!,
+    /(?:^|;|\s)(background(?:-color|-image)?|border(?:-[a-z]+)?|box-shadow)\s*:/,
+  );
+
+  // Pass 7b Fix 1: expanded top task popover fades out subtitles cleanly so zero collision occurs
+  const suppressedByPopoverHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: DEFAULT_LIVE_SUBTITLE_STYLE,
+        docTheme: 'light',
+        wallpaperTone: 'light',
+        backdropOccluded: true,
+        topBannerVisible: true,
+        hiddenByTopPopover: true,
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: '正在帮你运行任务。',
+          final: false,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.match(suppressedByPopoverHtml, /data-hidden-by-popover="true"/);
+  assert.match(suppressedByPopoverHtml, /aria-hidden="true"/);
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles\[data-hidden-by-popover='true'\][\s\S]*?opacity:\s*0;\s*pointer-events:\s*none;/,
+  );
+
+  const fontSizePx = DEFAULT_LIVE_SUBTITLE_STYLE.fontSizePx; // 24px
+  const twoLineContentH = fontSizePx * 1.42 * 2; // 68.16px exact 2 whole lines (padding-block: 0)
+  const viewportBottomBleedPx = 0;
+  const scenarios = [
+    { label: 'web-no-strip', topStripVisible: false, topOffsetPx: 10, macMarginTop: 0, safeTop: 84 },
+    { label: 'macos-no-strip', topStripVisible: false, topOffsetPx: 10, macMarginTop: 8, safeTop: 84 },
+    { label: 'web-with-strip', topStripVisible: true, topOffsetPx: 56, macMarginTop: 0, safeTop: 124 },
+    { label: 'macos-with-strip', topStripVisible: true, topOffsetPx: 56, macMarginTop: 0, safeTop: 124 },
+  ];
+  for (const sc of scenarios) {
+    const subtitleViewportBottom =
+      sc.topOffsetPx + sc.macMarginTop + twoLineContentH + viewportBottomBleedPx;
+    for (const expandedWide of [false, true]) {
+      const layout = computeNiriStripLayout(
+        ['tab-2048'],
+        'tab-2048',
+        { width: 1440, height: 900 },
+        {
+          expandedWide,
+          safeInsets: { top: sc.safeTop, right: 0, bottom: 98, left: 0 },
+        },
+      );
+      const card = layout.cards[0]!;
+      const browserCardScreenTop = layout.fitCamera.translateY + card.y * layout.fitCamera.scale;
+      assert.ok(
+        browserCardScreenTop > subtitleViewportBottom,
+        `${sc.label} (expandedWide=${expandedWide}): browserCardTop=${browserCardScreenTop}px must stay strictly below 2-line subtitle bottom=${subtitleViewportBottom.toFixed(2)}px`,
+      );
+    }
+  }
 
   const enlargedRedBottom = patchLiveSubtitleStyle({
     sizeAction: '放大',
@@ -2005,7 +2123,6 @@ test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes n
     mediaStream: { getTracks: () => [{ kind: 'audio' }] } as unknown as MediaStream,
     audioSink: sink,
     sendSignaling: () => true,
-    turnBasedBargeIn: true,
     onImmediateBargeIn: (reason) => immediateBargeIns.push(reason),
     peerConnectionFactory: () => fakePc as unknown as RTCPeerConnection,
   });
@@ -3032,18 +3149,18 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
       .filter((m) => m.type === 'state')
       .map((m) => ({ type: m.type, playing: m.playing }));
 
-  // 1. Enqueue 30ms @ 48 kHz (1440 samples > 1200 start threshold) -> starts playing
+  // 1. Enqueue 150ms @ 48 kHz (7200 samples > 6720 jitter-hardened 140ms start threshold) -> starts playing
   proc.port.onmessage?.({
-    data: { type: 'pcm', samples: new Float32Array(1440).fill(0.4), sampleRateHz: 48_000 },
+    data: { type: 'pcm', samples: new Float32Array(7200).fill(0.4), sampleRateHz: 48_000 },
   });
   const out = new Float32Array(128);
-  for (let q = 0; q < 12; q += 1) {
+  for (let q = 0; q < 57; q += 1) {
     proc.process([], [[out]]);
   }
   assert.deepEqual(stateEvents(), [{ type: 'state', playing: true }]);
 
-  // 2. Brief underrun (5 empty quanta < 15 grace quanta) must NOT emit playing: false
-  for (let q = 0; q < 5; q += 1) {
+  // 2. Brief underrun (20 empty quanta ~53ms < 83 grace quanta ~220ms) must NOT emit playing: false
+  for (let q = 0; q < 20; q += 1) {
     proc.process([], [[out]]);
   }
   assert.deepEqual(
@@ -3052,7 +3169,7 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
     'Brief underrun inside grace window must keep playing=true',
   );
 
-  // 3. Tiny 5ms tail (240 samples < 1200 startThreshold) arrives during grace window -> drains immediately!
+  // 3. Tiny 5ms tail (240 samples < startThreshold) arrives during grace window -> drains immediately!
   proc.port.onmessage?.({
     data: { type: 'pcm', samples: new Float32Array(240).fill(0.3), sampleRateHz: 48_000 },
   });
@@ -3063,8 +3180,8 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
   }
   assert.ok(tailEnergy > 50, 'Tail audio arriving during grace window must drain instead of being stranded');
 
-  // 4. Sustained silence past grace window eventually emits playing: false
-  for (let q = 0; q < 20; q += 1) {
+  // 4. Sustained silence past 220ms grace window eventually emits playing: false
+  for (let q = 0; q < 88; q += 1) {
     proc.process([], [[out]]);
   }
   assert.deepEqual(stateEvents(), [
@@ -3072,20 +3189,20 @@ test('live-pcm-player worklet: underrun grace window, <25ms tail draining, and i
     { type: 'state', playing: false },
   ]);
 
-  // 5. Short <25ms ending arriving while stopped drains after short wait instead of staying trapped
+  // 5. Short <140ms ending arriving while stopped drains after short wait instead of staying trapped
   proc.port.onmessage?.({
     data: { type: 'pcm', samples: new Float32Array(300).fill(0.25), sampleRateHz: 48_000 },
   });
   let shortTailEnergy = 0;
-  for (let q = 0; q < 20; q += 1) {
+  for (let q = 0; q < 66; q += 1) {
     proc.process([], [[out]]);
     for (let i = 0; i < out.length; i += 1) shortTailEnergy += Math.abs(out[i] ?? 0);
   }
-  assert.ok(shortTailEnergy > 10, 'Short <25ms tail must drain instead of remaining stranded');
+  assert.ok(shortTailEnergy > 10, 'Short tail must drain instead of remaining stranded');
 
   // 6. Instant 0ms barge-in flush still stops playback immediately
   proc.port.onmessage?.({
-    data: { type: 'pcm', samples: new Float32Array(2400).fill(0.5), sampleRateHz: 48_000 },
+    data: { type: 'pcm', samples: new Float32Array(12000).fill(0.5), sampleRateHz: 48_000 },
   });
   proc.process([], [[out]]);
   const beforeFlushCount = stateEvents().length;

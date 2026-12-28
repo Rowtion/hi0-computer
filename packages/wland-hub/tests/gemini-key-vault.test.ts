@@ -360,7 +360,7 @@ if (state.mode === 'timeout') {
       baseDataDir: join(root, 'data'),
       nativeHelperPath: helperPath,
       nativeBackend: 'windows-dpapi',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
       failureBackoffBaseMs: 40,
       failureBackoffMaxMs: 80,
     });
@@ -495,7 +495,7 @@ if (action === 'get') {
       baseDataDir: join(root, 'data2'),
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
       failureBackoffBaseMs: 40,
       failureBackoffMaxMs: 80,
     });
@@ -873,7 +873,7 @@ if (action === 'set') {
     geminiKeyVaultOptions: {
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
     },
   });
 

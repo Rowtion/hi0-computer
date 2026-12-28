@@ -2131,16 +2131,16 @@ export function Hi0BrowserWindow({
     ? {
         left: 0,
         top: 0,
-        width: '100vw',
-        height: '100vh',
+        width: '100%',
+        height: '100%',
         zIndex,
       }
     : maximized && !spatialStageMode
       ? {
           left: 12,
           top: 60,
-          width: 'calc(100vw - 24px)',
-          height: 'calc(100vh - 156px)',
+          width: 'calc(100% - 24px)',
+          height: 'calc(100% - 156px)',
           zIndex,
         }
       : {

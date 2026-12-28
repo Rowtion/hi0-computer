@@ -93,6 +93,32 @@ function renderThemeVars(t, mode) {
     `  --hi0-shadow-resting: ${t.shadow.resting};`,
     `  --hi0-shadow-raised: ${t.shadow.raised};`,
     `  --hi0-shadow-float: ${t.shadow.float};`,
+    ...(t.os
+      ? [
+          `  /* Unified Translucent Frosted OS Shell Surface Tokens (${mode}) */`,
+          `  --hi0-os-surface-bg: ${t.os.surfaceBg};`,
+          `  --hi0-os-surface-bg-strong: ${t.os.surfaceBgStrong};`,
+          `  --hi0-os-surface-inner: ${t.os.surfaceInner};`,
+          `  --hi0-os-surface-inner-hover: ${t.os.surfaceInnerHover};`,
+          `  --hi0-os-surface-border: ${t.os.surfaceBorder};`,
+          `  --hi0-os-surface-hairline: ${t.os.surfaceHairline};`,
+          `  --hi0-os-surface-shadow: ${t.os.surfaceShadow};`,
+          `  --hi0-os-pill-bg: ${t.os.pillBg};`,
+          `  --hi0-os-pill-active-bg: ${t.os.pillActiveBg};`,
+          `  --hi0-os-pill-shadow: ${t.os.pillShadow};`,
+          `  --hi0-os-thumb-border: ${t.os.thumbBorder};`,
+          `  --hi0-os-thumb-shadow: ${t.os.thumbShadow};`,
+          `  --hi0-os-thumb-hover-shadow: ${t.os.thumbHoverShadow};`,
+          `  --hi0-os-thumb-filter: ${t.os.thumbFilter};`,
+          `  --hi0-os-thumb-vignette: ${t.os.thumbVignette};`,
+          `  --hi0-os-scrim: ${t.os.scrim};`,
+          `  --hi0-os-scroll-fade: ${t.os.scrollFade};`,
+          `  --hi0-os-scroll-fade-top: ${t.os.scrollFadeTop};`,
+          `  --hi0-os-chat-user-bg: ${t.os.chatUserBg};`,
+          `  --hi0-os-chat-user-ink: ${t.os.chatUserInk};`,
+          `  --hi0-os-composer-bg: ${t.os.composerBg};`,
+        ]
+      : []),
     `  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */`,
     `  --hi0-icon-neutral: ${t.icon.neutral};`,
     `  --hi0-icon-terminal: ${t.icon.terminal};`,
@@ -311,6 +337,7 @@ function buildConsoleTokensCss() {
 
   --hi0-iridescent: ${signature.iridescentGradient};
   --hi0-glass-blur: ${signature.glassBlur};
+  --hi0-os-surface-blur: ${signature.osSurfaceBlur ?? 'blur(24px) saturate(155%)'};
 
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};

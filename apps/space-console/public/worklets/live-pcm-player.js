@@ -7,16 +7,37 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._writeIdx = 0;
     this._buffered = 0;
     this._playing = false;
-    this._startThreshold = Math.max(256, Math.round(sampleRate * 0.025));
+    // Adaptive jitter cushion: 140ms baseline absorbs 40ms-140ms WebSocket packet jitter
+    // with zero underrun dropouts, expanding up to 240ms if a harsh network stall occurs.
+    this._minStartThreshold = Math.max(256, Math.round(sampleRate * 0.14));
+    this._maxStartThreshold = Math.max(this._minStartThreshold, Math.round(sampleRate * 0.24));
+    this._startThreshold = this._minStartThreshold;
     this._emptyQuanta = 0;
-    this._underrunGraceQuanta = Math.max(4, Math.round((sampleRate * 0.04) / 128));
+    this._underrunGraceQuanta = Math.max(12, Math.round((sampleRate * 0.22) / 128));
     this._pendingStartQuanta = 0;
-    this._startWaitQuanta = Math.max(4, Math.round((sampleRate * 0.03) / 128));
-    this._fadeInSamples = Math.max(64, Math.round(sampleRate * 0.006));
+    // Short single-word replies (<140ms total) still flush automatically after 160ms wait.
+    this._startWaitQuanta = Math.max(8, Math.round((sampleRate * 0.16) / 128));
+    this._fadeInSamples = Math.max(64, Math.round(sampleRate * 0.005));
+    this._resumeFadeInSamples = Math.max(32, Math.round(sampleRate * 0.0015));
+    this._activeFadeInSamples = this._fadeInSamples;
     this._fadeInPos = 0;
     this._fadeOutRemaining = 0;
     this._fadeOutTotal = Math.max(64, Math.round(sampleRate * 0.008));
+    this._underrunRampSamples = Math.max(32, Math.round(sampleRate * 0.002));
+    this._underrunRampRemaining = 0;
+    this._underrunStartSample = 0;
+    this._inUnderrun = false;
+    this._underrunCount = 0;
+    this._cleanTurnQuanta = 0;
     this._lastSample = 0;
+    this._metricsIntervalQuanta = Math.max(8, Math.round((sampleRate * 0.048) / 128));
+    this._metricsCounter = 0;
+
+    // Phase-continuous streaming linear resampler state across chunk boundaries
+    this._resampleInRate = 0;
+    this._resampleHasPrev = false;
+    this._resamplePrevSample = 0;
+    this._resamplePhase = 0;
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
@@ -27,10 +48,19 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
         this._buffered = 0;
         this._emptyQuanta = 0;
         this._pendingStartQuanta = 0;
+        this._inUnderrun = false;
+        this._underrunRampRemaining = 0;
+        this._startThreshold = this._minStartThreshold;
+        this._resetResampler();
         if (this._playing) {
           this._fadeOutRemaining = this._fadeOutTotal;
           this._playing = false;
-          this.port.postMessage({ type: 'state', playing: false });
+          this.port.postMessage({
+            type: 'state',
+            playing: false,
+            bufferedMs: 0,
+            underrunCount: this._underrunCount,
+          });
         }
         return;
       }
@@ -45,24 +75,77 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     };
   }
 
+  _resetResampler() {
+    this._resampleInRate = 0;
+    this._resampleHasPrev = false;
+    this._resamplePrevSample = 0;
+    this._resamplePhase = 0;
+  }
+
   _enqueueResampled(src, inRate) {
     if (src.length === 0) return;
+    if (!this._playing && this._buffered === 0 && !this._resampleHasPrev) {
+      let peak = 0;
+      for (let i = 0; i < src.length; i += 1) {
+        const a = Math.abs(src[i]);
+        if (a > peak) peak = a;
+      }
+      // Drop ONLY pure digital-zero idle silence frames streamed before voice onset
+      // (never drop quiet consonants or mid-speech pauses once speech has begun).
+      if (peak < 0.0003) {
+        return;
+      }
+    }
+
     if (inRate === sampleRate) {
+      this._resetResampler();
       this._pushSamples(src);
       return;
     }
-    const ratio = inRate / sampleRate;
-    const outLen = Math.max(1, Math.round(src.length / ratio));
-    const resampled = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i += 1) {
-      const pos = i * ratio;
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = src[Math.min(idx, src.length - 1)] || 0;
-      const s1 = src[Math.min(idx + 1, src.length - 1)] || s0;
-      resampled[i] = s0 + (s1 - s0) * frac;
+
+    if (this._resampleInRate !== inRate) {
+      this._resampleInRate = inRate;
+      this._resampleHasPrev = false;
+      this._resamplePrevSample = 0;
+      this._resamplePhase = 0;
     }
-    this._pushSamples(resampled);
+
+    const ratio = inRate / sampleRate;
+    const basePhase = this._resampleHasPrev ? this._resamplePhase : 0;
+    const limit = src.length - 1;
+    const estLen = basePhase < limit ? Math.ceil((limit - basePhase) / ratio) + 2 : 0;
+
+    if (estLen > 0) {
+      const resampled = new Float32Array(estLen);
+      let outCount = 0;
+      let pos = basePhase;
+      while (pos < limit) {
+        if (pos < 0) {
+          const frac = pos + 1;
+          const s0 = this._resamplePrevSample;
+          const s1 = src[0];
+          resampled[outCount] = s0 + (s1 - s0) * frac;
+        } else {
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = src[idx];
+          const s1 = src[idx + 1];
+          resampled[outCount] = s0 + (s1 - s0) * frac;
+        }
+        outCount += 1;
+        pos = basePhase + outCount * ratio;
+      }
+      this._resamplePhase = pos - src.length;
+      this._resamplePrevSample = src[limit];
+      this._resampleHasPrev = true;
+      if (outCount > 0) {
+        this._pushSamples(outCount === resampled.length ? resampled : resampled.subarray(0, outCount));
+      }
+    } else {
+      this._resamplePhase = basePhase - src.length;
+      this._resamplePrevSample = src[limit];
+      this._resampleHasPrev = true;
+    }
   }
 
   _pushSamples(samples) {
@@ -100,18 +183,33 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
         this._playing = true;
         this._emptyQuanta = 0;
         this._pendingStartQuanta = 0;
+        this._inUnderrun = false;
+        this._underrunRampRemaining = 0;
+        this._activeFadeInSamples = this._fadeInSamples;
         this._fadeInPos = 0;
         this._fadeOutRemaining = 0;
-        this.port.postMessage({ type: 'state', playing: true });
+        this.port.postMessage({
+          type: 'state',
+          playing: true,
+          bufferedMs: Math.round((this._buffered / sampleRate) * 1000),
+          underrunCount: this._underrunCount,
+        });
       } else if (this._buffered > 0) {
         this._pendingStartQuanta += 1;
         if (this._pendingStartQuanta >= this._startWaitQuanta) {
           this._playing = true;
           this._emptyQuanta = 0;
           this._pendingStartQuanta = 0;
+          this._inUnderrun = false;
+          this._underrunRampRemaining = 0;
           this._fadeInPos = 0;
           this._fadeOutRemaining = 0;
-          this.port.postMessage({ type: 'state', playing: true });
+          this.port.postMessage({
+            type: 'state',
+            playing: true,
+            bufferedMs: Math.round((this._buffered / sampleRate) * 1000),
+            underrunCount: this._underrunCount,
+          });
         }
       } else {
         this._pendingStartQuanta = 0;
@@ -138,12 +236,20 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
 
     const cap = this._capacity;
     let i = 0;
+    if (this._buffered > 0 && this._inUnderrun) {
+      // Smoothly cross-fade back in (1.5ms) after a network stall underrun so recovery has zero click.
+      this._inUnderrun = false;
+      this._underrunRampRemaining = 0;
+      this._activeFadeInSamples = this._resumeFadeInSamples;
+      this._fadeInPos = 0;
+    }
+
     while (i < frames && this._buffered > 0) {
       let s = this._ring[this._readIdx];
       this._readIdx = (this._readIdx + 1) % cap;
       this._buffered -= 1;
-      if (this._fadeInPos < this._fadeInSamples) {
-        s *= this._fadeInPos / this._fadeInSamples;
+      if (this._fadeInPos < this._activeFadeInSamples) {
+        s *= this._fadeInPos / this._activeFadeInSamples;
         this._fadeInPos += 1;
       }
       out[i] = s;
@@ -151,25 +257,72 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
       i += 1;
     }
 
-    if (i > 0) {
+    if (i === frames) {
       this._emptyQuanta = 0;
-      if (i < frames) {
-        for (let j = i; j < frames; j += 1) {
-          this._lastSample *= 0.85;
-          out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
-        }
+      this._cleanTurnQuanta += 1;
+      this._metricsCounter += 1;
+      if (this._metricsCounter >= this._metricsIntervalQuanta) {
+        this._metricsCounter = 0;
+        this.port.postMessage({
+          type: 'metrics',
+          bufferedMs: Math.round((this._buffered / sampleRate) * 1000),
+          underrunCount: this._underrunCount,
+        });
       }
-    } else {
-      for (let j = 0; j < frames; j += 1) {
-        this._lastSample *= 0.85;
-        out[j] = Math.abs(this._lastSample) < 1e-5 ? 0 : this._lastSample;
+      return true;
+    }
+
+    // Partial or full underrun within this render quantum
+    if (!this._inUnderrun) {
+      this._inUnderrun = true;
+      this._underrunCount += 1;
+      this._underrunStartSample = this._lastSample;
+      this._underrunRampRemaining = this._underrunRampSamples;
+      this._startThreshold = Math.min(
+        this._maxStartThreshold,
+        this._startThreshold + Math.round(sampleRate * 0.03),
+      );
+    }
+
+    for (let j = i; j < frames; j += 1) {
+      if (this._underrunRampRemaining > 0) {
+        const gain = (this._underrunRampRemaining - 1) / this._underrunRampSamples;
+        const faded = this._underrunStartSample * gain;
+        out[j] = Math.abs(faded) < 1e-6 ? 0 : faded;
+        this._lastSample = out[j];
+        this._underrunRampRemaining -= 1;
+      } else {
+        out[j] = 0;
+        this._lastSample = 0;
       }
+    }
+
+    if (i === 0) {
       this._emptyQuanta += 1;
       if (this._emptyQuanta >= this._underrunGraceQuanta) {
         this._playing = false;
         this._emptyQuanta = 0;
-        this.port.postMessage({ type: 'state', playing: false });
+        this._inUnderrun = false;
+        this._underrunRampRemaining = 0;
+        this._metricsCounter = 0;
+        this._resetResampler();
+        // Gently decay adaptive threshold back toward baseline after clean turns
+        if (this._cleanTurnQuanta > 60 && this._startThreshold > this._minStartThreshold) {
+          this._startThreshold = Math.max(
+            this._minStartThreshold,
+            this._startThreshold - Math.round(sampleRate * 0.015),
+          );
+        }
+        this._cleanTurnQuanta = 0;
+        this.port.postMessage({
+          type: 'state',
+          playing: false,
+          bufferedMs: 0,
+          underrunCount: this._underrunCount,
+        });
       }
+    } else {
+      this._emptyQuanta = 0;
     }
     return true;
   }

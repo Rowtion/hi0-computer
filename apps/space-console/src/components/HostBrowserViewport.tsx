@@ -99,6 +99,14 @@ export interface HostBrowserResizeMessage {
   width: number;
   height: number;
   dpr?: number;
+  visible?: boolean;
+  focused?: boolean;
+}
+
+interface HostBrowserViewerVisibilityMessage {
+  type: 'viewer.visibility';
+  visible: boolean;
+  focused: boolean;
 }
 
 export interface HostBrowserMouseMessage {
@@ -132,6 +140,7 @@ export interface HostBrowserKeyMessage {
 
 export type HostBrowserClientMessage =
   | HostBrowserResizeMessage
+  | HostBrowserViewerVisibilityMessage
   | HostBrowserMouseMessage
   | HostBrowserWheelMessage
   | HostBrowserKeyMessage;
@@ -319,6 +328,29 @@ export function resolveHostBrowserDisplayDims(opts: {
     return opts.lastFrameSize;
   }
   return null;
+}
+
+/**
+ * Pure visibility/focus gate for Host GPU Browser viewport resize arbitration:
+ * - NEVER send `resize` when `document.hidden` / minimized / backgrounded (`visibilityState === 'hidden'`).
+ * - NEVER fight an incoming server `stateMsg.viewport` broadcast while this window is unfocused in
+ *   the background (`hasFocus === false`) — prevents infinite multi-viewer aspect-ratio ping-pong
+ *   when both `Hi0 Preview.app` and a browser tab are open simultaneously.
+ */
+export function shouldHostBrowserSendResizeForWindowState(opts: {
+  visibilityState?: string;
+  hidden?: boolean;
+  hasFocus?: boolean;
+  isFromServerStateSync?: boolean;
+}): boolean {
+  if (opts.hidden === true) return false;
+  if (opts.visibilityState && shouldSleepHostBrowserStream(opts.visibilityState)) {
+    return false;
+  }
+  if (opts.isFromServerStateSync && opts.hasFocus === false) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -1119,8 +1151,43 @@ export function HostBrowserViewport({
     });
   }
 
-  const sendCurrentViewportResize = (force = false) => {
-    if (typeof document !== 'undefined' && shouldSleepHostBrowserStream(document.visibilityState)) {
+  const getWindowVisibilitySnapshot = (): { visible: boolean; focused: boolean } => {
+    if (typeof document === 'undefined') {
+      return { visible: true, focused: true };
+    }
+    const visible =
+      document.hidden !== true && !shouldSleepHostBrowserStream(document.visibilityState);
+    const focused =
+      visible && (typeof document.hasFocus === 'function' ? document.hasFocus() : true);
+    return { visible, focused };
+  };
+
+  const sendViewerVisibility = (forceFocused = false) => {
+    const snap = getWindowVisibilitySnapshot();
+    const visible = forceFocused ? true : snap.visible;
+    const focused = forceFocused ? true : snap.focused;
+    sendMessage({ type: 'viewer.visibility', visible, focused });
+  };
+  const sendViewerVisibilityRef = useRef(sendViewerVisibility);
+  sendViewerVisibilityRef.current = sendViewerVisibility;
+
+  const sendCurrentViewportResize = (
+    force = false,
+    opts?: { isFromServerStateSync?: boolean; forceFocused?: boolean },
+  ) => {
+    const rawWinState = getWindowVisibilitySnapshot();
+    const winState = opts?.forceFocused
+      ? { visible: true, focused: true }
+      : rawWinState;
+    if (
+      !opts?.forceFocused &&
+      !shouldHostBrowserSendResizeForWindowState({
+        visibilityState: typeof document !== 'undefined' ? document.visibilityState : 'visible',
+        hidden: typeof document !== 'undefined' ? document.hidden : false,
+        hasFocus: winState.focused,
+        isFromServerStateSync: opts?.isFromServerStateSync,
+      })
+    ) {
       return;
     }
     const wrapper = wrapperRef.current;
@@ -1154,8 +1221,29 @@ export function HostBrowserViewport({
     }
     const dpr = Math.min(Math.max(window.devicePixelRatio || 2, 1), 3);
     const sig = `${target.width}x${target.height}@${dpr}`;
-    if (!force && sig === lastSentResizeSigRef.current) return;
-    if (sendMessage({ type: 'resize', width: target.width, height: target.height, dpr })) {
+    const sv = serverViewportRef.current;
+    const serverMatchesTarget = Boolean(
+      sv && sv.width === target.width && sv.height === target.height,
+    );
+    if (!force && sig === lastSentResizeSigRef.current && serverMatchesTarget) return;
+    // Prevent echo storms when a stale server state broadcast arrives right after our resize
+    if (
+      opts?.isFromServerStateSync &&
+      sig === lastSentResizeSigRef.current &&
+      Date.now() - lastSentResizeAtRef.current < 1_500
+    ) {
+      return;
+    }
+    if (
+      sendMessage({
+        type: 'resize',
+        width: target.width,
+        height: target.height,
+        dpr,
+        visible: winState.visible,
+        focused: winState.focused,
+      })
+    ) {
       lastSentResizeSigRef.current = sig;
       lastSentResizeRef.current = { width: target.width, height: target.height, dpr };
       lastSentResizeAtRef.current = Date.now();
@@ -1164,13 +1252,63 @@ export function HostBrowserViewport({
   const sendCurrentViewportResizeRef = useRef(sendCurrentViewportResize);
   sendCurrentViewportResizeRef.current = sendCurrentViewportResize;
 
-  // ResizeObserver on viewport container (debounced ~80ms, ignoring transient < 100px sizes)
+  const claimViewportResizeLeadership = () => {
+    sendViewerVisibilityRef.current(true);
+    const wrapper = wrapperRef.current;
+    const sv = serverViewportRef.current;
+    const target = wrapper
+      ? resolveHostBrowserTargetViewport({
+          width: wrapper.clientWidth,
+          height: wrapper.clientHeight,
+          interactive: interactiveRef.current,
+          clientId,
+          preserveDesktopLayout: preserveDesktopLayoutRef.current,
+        })
+      : null;
+    if (!sv || !target || sv.width !== target.width || sv.height !== target.height) {
+      sendCurrentViewportResizeRef.current(true, { forceFocused: true });
+    }
+  };
+
+  // Report foreground visibility & focus transitions so server resize-leader arbitration never fights
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onFocusOrVisibility = () => {
+      sendViewerVisibilityRef.current();
+      if (
+        !document.hidden &&
+        !shouldSleepHostBrowserStream(document.visibilityState) &&
+        (typeof document.hasFocus !== 'function' || document.hasFocus())
+      ) {
+        sendCurrentViewportResizeRef.current(false);
+      }
+    };
+    const onBlur = () => {
+      sendViewerVisibilityRef.current();
+    };
+    window.addEventListener('focus', onFocusOrVisibility);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisibility);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
+    };
+  }, []);
+
+  // ResizeObserver on viewport container (debounced ~80ms, ignoring transient < 100px or hidden sizes)
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
 
     let debounceTimer: number | null = null;
     const measureAndSync = () => {
+      if (
+        typeof document !== 'undefined' &&
+        (document.hidden || shouldSleepHostBrowserStream(document.visibilityState))
+      ) {
+        return;
+      }
       const rawW = Math.round(wrapper.clientWidth);
       const rawH = Math.round(wrapper.clientHeight);
       if (rawW >= MIN_MEASURED_VIEWPORT_PX && rawH >= MIN_MEASURED_VIEWPORT_PX) {
@@ -1403,6 +1541,7 @@ export function HostBrowserViewport({
       onOpen: (sock) => {
         lastSentResizeSigRef.current = '';
         setConnectionState('connected');
+        sendViewerVisibilityRef.current();
         sendCurrentViewportResizeRef.current(true);
         window.requestAnimationFrame(() => {
           if (!disposed && wsRef.current === sock) {
@@ -1457,6 +1596,7 @@ export function HostBrowserViewport({
                   ) {
                     sendCurrentViewportResizeRef.current(
                       isSidePaneSolo && prevHasDesktopViewer !== false,
+                      { isFromServerStateSync: true },
                     );
                   }
                 }
@@ -1877,6 +2017,9 @@ export function HostBrowserViewport({
       data-keyboard-captured={String(keyboardCaptured)}
       data-connection={connectionState}
       data-has-frame={String(hasFrame)}
+      onPointerDown={() => {
+        claimViewportResizeLeadership();
+      }}
     >
       <canvas
         ref={canvasRef}
