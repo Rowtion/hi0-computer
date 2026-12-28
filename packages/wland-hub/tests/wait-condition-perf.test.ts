@@ -49,6 +49,35 @@ test(
         </body></html>`);
         return;
       }
+      if (req.url === '/large-shadow.html') {
+        // 3,268-node page with #shadow-host open shadow root
+        const items: string[] = [];
+        for (let i = 0; i < 3260; i += 1) {
+          items.push(`<span class="n" data-i="${i}">x</span>`);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head><title>Large Shadow Fixture</title></head><body>
+          <div id="mut-target" data-tick="0">Ready</div>
+          <div id="vis-hidden" style="visibility:hidden">Invisible Visibility Text</div>
+          <div id="ws-box">Hello   \n   World</div>
+          <div id="line-a">Line A</div><div id="line-b">Line B</div>
+          <div id="shadow-host"></div>
+          <div id="grid">${items.join('')}</div>
+          <script>
+            const host = document.getElementById('shadow-host');
+            window.__sr = host.attachShadow({ mode: 'open' });
+            window.__sr.innerHTML = '<div id="sr-init">Initial Shadow</div>';
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/dynamic-frame.html') {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html><html><body><div id="dyn-frame-body">Loaded Dynamic Iframe</div></body></html>`);
+        }, 30);
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<!doctype html><html><head><title>Blank</title></head><body><div id="ok">Hello</div></body></html>');
     });
@@ -563,6 +592,404 @@ test(
         dynamicHostRes.wakeLatencyMs <= 60,
         `Expected main-document childList wake latency <= 60ms, got ${dynamicHostRes.wakeLatencyMs.toFixed(1)}ms`,
       );
+
+      // 3. Idle 3,268-node page with #shadow-host:
+      //    at most 1 querySelectorAll('*') call, 0 body.innerText reads, < 25ms shadow wake latency, full cleanup
+      const navLargeShadow = await mgr.navigate(tabId, `${baseUrl}/large-shadow.html`);
+      assert.equal(navLargeShadow.ok, true);
+
+      const idleShadowRes = await evalValue<{
+        nodeCount: number;
+        result: { matched: boolean };
+        wildcardScans: number;
+        innerTextReads: number;
+        wakeLatencyMs: number;
+        activeObservers: number;
+        activeTimers: number;
+        activeIntervals: number;
+        activeRafs: number;
+        activeListeners: number;
+      }>(
+        tabId,
+        `(async () => {
+          const nodeCount = document.querySelectorAll('*').length;
+          let wildcardScans = 0;
+          let innerTextReads = 0;
+          let activeObservers = 0;
+          const activeTimerSet = new Set();
+          const activeIntervalSet = new Set();
+          const activeRafSet = new Set();
+          let activeListeners = 0;
+
+          const origQSA = document.querySelectorAll.bind(document);
+          const innerTextDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+          const OrigMO = window.MutationObserver;
+          const origST = window.setTimeout.bind(window);
+          const origCT = window.clearTimeout.bind(window);
+          const origSI = window.setInterval.bind(window);
+          const origCI = window.clearInterval.bind(window);
+          const origRAF = window.requestAnimationFrame.bind(window);
+          const origCAF = window.cancelAnimationFrame.bind(window);
+          const origAEL = window.addEventListener.bind(window);
+          const origREL = window.removeEventListener.bind(window);
+
+          document.querySelectorAll = (sel) => {
+            if (sel === '*') wildcardScans += 1;
+            return origQSA(sel);
+          };
+          if (innerTextDesc && innerTextDesc.get) {
+            Object.defineProperty(document.body, 'innerText', {
+              configurable: true,
+              get() {
+                innerTextReads += 1;
+                return innerTextDesc.get.call(this);
+              },
+            });
+          }
+          window.MutationObserver = class extends OrigMO {
+            observe(...args) { activeObservers += 1; return super.observe(...args); }
+            disconnect() { activeObservers = Math.max(0, activeObservers - 1); return super.disconnect(); }
+          };
+          window.setTimeout = (cb, ms, ...args) => {
+            const id = origST((...cbArgs) => { activeTimerSet.delete(id); cb(...cbArgs); }, ms, ...args);
+            activeTimerSet.add(id);
+            return id;
+          };
+          window.clearTimeout = (id) => { activeTimerSet.delete(id); return origCT(id); };
+          window.setInterval = (cb, ms, ...args) => {
+            const id = origSI(cb, ms, ...args);
+            activeIntervalSet.add(id);
+            return id;
+          };
+          window.clearInterval = (id) => { activeIntervalSet.delete(id); return origCI(id); };
+          window.requestAnimationFrame = (cb) => {
+            const id = origRAF((ts) => { activeRafSet.delete(id); cb(ts); });
+            activeRafSet.add(id);
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => { activeRafSet.delete(id); return origCAF(id); };
+          window.addEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners += 1;
+            return origAEL(type, fn, opts);
+          };
+          window.removeEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners = Math.max(0, activeListeners - 1);
+            return origREL(type, fn, opts);
+          };
+
+          let insertedAt = 0;
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const waitPromise = fn('Shadow Ready Now', '', '', 1500);
+            origST(() => {
+              const p = document.createElement('p');
+              p.textContent = 'Shadow Ready Now';
+              insertedAt = performance.now();
+              window.__sr.appendChild(p);
+            }, 200);
+            const result = await waitPromise;
+            const wakeLatencyMs = performance.now() - insertedAt;
+            return {
+              nodeCount,
+              result,
+              wildcardScans,
+              innerTextReads,
+              wakeLatencyMs,
+              activeObservers,
+              activeTimers: activeTimerSet.size,
+              activeIntervals: activeIntervalSet.size,
+              activeRafs: activeRafSet.size,
+              activeListeners,
+            };
+          } finally {
+            document.querySelectorAll = origQSA;
+            delete document.body.innerText;
+            window.MutationObserver = OrigMO;
+            window.setTimeout = origST;
+            window.clearTimeout = origCT;
+            window.setInterval = origSI;
+            window.clearInterval = origCI;
+            window.requestAnimationFrame = origRAF;
+            window.cancelAnimationFrame = origCAF;
+            window.addEventListener = origAEL;
+            window.removeEventListener = origREL;
+          }
+        })()`,
+      );
+      assert.ok(idleShadowRes.nodeCount >= 3268, `Expected >= 3268 nodes, got ${idleShadowRes.nodeCount}`);
+      assert.equal(idleShadowRes.result.matched, true);
+      assert.ok(
+        idleShadowRes.wildcardScans <= 1,
+        `Expected <= 1 querySelectorAll('*') call on idle shadow page, got ${idleShadowRes.wildcardScans}`,
+      );
+      assert.equal(
+        idleShadowRes.innerTextReads,
+        0,
+        `Expected 0 body.innerText reads when target text only appears in shadow root, got ${idleShadowRes.innerTextReads}`,
+      );
+      assert.ok(
+        idleShadowRes.wakeLatencyMs < 25,
+        `Expected shadow root mutation detection < 25ms, got ${idleShadowRes.wakeLatencyMs.toFixed(1)}ms`,
+      );
+      assert.equal(idleShadowRes.activeObservers, 0);
+      assert.equal(idleShadowRes.activeTimers, 0);
+      assert.equal(idleShadowRes.activeIntervals, 0);
+      assert.equal(idleShadowRes.activeRafs, 0);
+      assert.equal(idleShadowRes.activeListeners, 0);
+
+      // 4. Mutating page (childList + characterData):
+      //    at most 1 querySelectorAll('*') call and skips body.innerText reads until needleText appears in textContent
+      const mutatingTextRes = await evalValue<{
+        result: { matched: boolean };
+        wildcardScans: number;
+        innerTextReads: number;
+        innerTextBeforeInsert: number;
+      }>(
+        tabId,
+        `(async () => {
+          let wildcardScans = 0;
+          let innerTextReads = 0;
+          let innerTextBeforeInsert = 0;
+          const origQSA = document.querySelectorAll.bind(document);
+          const innerTextDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText');
+          const origSI = window.setInterval.bind(window);
+          const origCI = window.clearInterval.bind(window);
+
+          document.querySelectorAll = (sel) => {
+            if (sel === '*') wildcardScans += 1;
+            return origQSA(sel);
+          };
+          if (innerTextDesc && innerTextDesc.get) {
+            Object.defineProperty(document.body, 'innerText', {
+              configurable: true,
+              get() {
+                innerTextReads += 1;
+                return innerTextDesc.get.call(this);
+              },
+            });
+          }
+
+          const target = document.getElementById('mut-target');
+          let mutTimer = null;
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const waitPromise = fn('Order Confirmed', '', '', 1500);
+            let tick = 0;
+            mutTimer = origSI(() => {
+              tick += 1;
+              const s = document.createElement('span');
+              s.textContent = 'step ' + tick + ' ';
+              target.appendChild(s);
+              if (tick >= 15) {
+                origCI(mutTimer);
+                mutTimer = null;
+                innerTextBeforeInsert = innerTextReads;
+                const finalEl = document.createElement('div');
+                finalEl.textContent = 'Order Confirmed';
+                target.appendChild(finalEl);
+              }
+            }, 15);
+            const result = await waitPromise;
+            return { result, wildcardScans, innerTextReads, innerTextBeforeInsert };
+          } finally {
+            if (mutTimer !== null) origCI(mutTimer);
+            document.querySelectorAll = origQSA;
+            delete document.body.innerText;
+          }
+        })()`,
+      );
+      assert.equal(mutatingTextRes.result.matched, true);
+      assert.ok(
+        mutatingTextRes.wildcardScans <= 1,
+        `Expected <= 1 querySelectorAll('*') call on mutating page, got ${mutatingTextRes.wildcardScans}`,
+      );
+      assert.equal(
+        mutatingTextRes.innerTextBeforeInsert,
+        0,
+        `Expected 0 body.innerText reads before needleText appeared in textContent, got ${mutatingTextRes.innerTextBeforeInsert}`,
+      );
+      assert.equal(
+        mutatingTextRes.innerTextReads,
+        1,
+        `Expected exactly 1 body.innerText read once needleText appeared in textContent, got ${mutatingTextRes.innerTextReads}`,
+      );
+
+      // 4b. Visibility & whitespace semantics with textContent pre-check
+      const visHiddenRes = await evalValue<{ matched: boolean }>(
+        tabId,
+        `(${CDP_WAIT_CONDITION_EXPRESSION})('Invisible Visibility Text', '', '', 80)`,
+      );
+      assert.equal(visHiddenRes.matched, false, 'visibility:hidden text must not match');
+
+      const wsCollapseRes = await evalValue<{ matched: boolean }>(
+        tabId,
+        `(${CDP_WAIT_CONDITION_EXPRESSION})('Hello World', '', '', 200)`,
+      );
+      assert.equal(wsCollapseRes.matched, true, 'Multi-word collapsed whitespace must match via innerText');
+
+      const lineBreakRes = await evalValue<{ matched: boolean }>(
+        tabId,
+        `(${CDP_WAIT_CONDITION_EXPRESSION})('Line A\\nLine B', '', '', 200)`,
+      );
+      assert.equal(lineBreakRes.matched, true, 'Block-separated line-break needle must match via innerText');
+
+      // 5. Dynamically inserted shadow host + dynamically loaded same-origin iframe:
+      //    both are observed and cleaned up with zero leaked observers or load listeners
+      await mgr.navigate(tabId, `${baseUrl}/`);
+      const dynamicNestedRes = await evalValue<{
+        result: { matched: boolean; hasSelector: boolean };
+        observersCreated: number;
+        activeObservers: number;
+        frameLoadListenersAdded: number;
+        activeFrameLoadListeners: number;
+        activeTimers: number;
+        activeIntervals: number;
+        activeRafs: number;
+        activeListeners: number;
+      }>(
+        tabId,
+        `(async () => {
+          let observersCreated = 0;
+          let activeObservers = 0;
+          let frameLoadListenersAdded = 0;
+          let activeFrameLoadListeners = 0;
+          const activeTimerSet = new Set();
+          const activeIntervalSet = new Set();
+          const activeRafSet = new Set();
+          let activeListeners = 0;
+
+          const OrigMO = window.MutationObserver;
+          const origST = window.setTimeout.bind(window);
+          const origCT = window.clearTimeout.bind(window);
+          const origSI = window.setInterval.bind(window);
+          const origCI = window.clearInterval.bind(window);
+          const origRAF = window.requestAnimationFrame.bind(window);
+          const origCAF = window.cancelAnimationFrame.bind(window);
+          const origAEL = window.addEventListener.bind(window);
+          const origREL = window.removeEventListener.bind(window);
+          const origFrameAEL = HTMLIFrameElement.prototype.addEventListener;
+          const origFrameREL = HTMLIFrameElement.prototype.removeEventListener;
+
+          window.MutationObserver = class extends OrigMO {
+            observe(...args) { observersCreated += 1; activeObservers += 1; return super.observe(...args); }
+            disconnect() { activeObservers = Math.max(0, activeObservers - 1); return super.disconnect(); }
+          };
+          HTMLIFrameElement.prototype.addEventListener = function(type, fn, opts) {
+            if (type === 'load') { frameLoadListenersAdded += 1; activeFrameLoadListeners += 1; }
+            return origFrameAEL.call(this, type, fn, opts);
+          };
+          HTMLIFrameElement.prototype.removeEventListener = function(type, fn, opts) {
+            if (type === 'load') { activeFrameLoadListeners = Math.max(0, activeFrameLoadListeners - 1); }
+            return origFrameREL.call(this, type, fn, opts);
+          };
+          window.setTimeout = (cb, ms, ...args) => {
+            const id = origST((...cbArgs) => { activeTimerSet.delete(id); cb(...cbArgs); }, ms, ...args);
+            activeTimerSet.add(id);
+            return id;
+          };
+          window.clearTimeout = (id) => { activeTimerSet.delete(id); return origCT(id); };
+          window.setInterval = (cb, ms, ...args) => {
+            const id = origSI(cb, ms, ...args);
+            activeIntervalSet.add(id);
+            return id;
+          };
+          window.clearInterval = (id) => { activeIntervalSet.delete(id); return origCI(id); };
+          window.requestAnimationFrame = (cb) => {
+            const id = origRAF((ts) => { activeRafSet.delete(id); cb(ts); });
+            activeRafSet.add(id);
+            return id;
+          };
+          window.cancelAnimationFrame = (id) => { activeRafSet.delete(id); return origCAF(id); };
+          window.addEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners += 1;
+            return origAEL(type, fn, opts);
+          };
+          window.removeEventListener = (type, fn, opts) => {
+            if (type === 'popstate' || type === 'hashchange') activeListeners = Math.max(0, activeListeners - 1);
+            return origREL(type, fn, opts);
+          };
+
+          try {
+            const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+            const waitPromise = fn('Loaded Dynamic Iframe', '#late-shadow-el', '', 2000);
+            let dynShadowRoot = null;
+            origST(() => {
+              const host = document.createElement('div');
+              dynShadowRoot = host.attachShadow({ mode: 'open' });
+              dynShadowRoot.innerHTML = '<span>Empty Initially</span>';
+              document.body.appendChild(host);
+
+              const iframe = document.createElement('iframe');
+              iframe.id = 'dyn-frame';
+              iframe.src = '/dynamic-frame.html';
+              document.body.appendChild(iframe);
+            }, 40);
+            origST(() => {
+              const btn = document.createElement('button');
+              btn.id = 'late-shadow-el';
+              btn.textContent = 'Ready';
+              dynShadowRoot.appendChild(btn);
+            }, 110);
+            const result = await waitPromise;
+            return {
+              result,
+              observersCreated,
+              activeObservers,
+              frameLoadListenersAdded,
+              activeFrameLoadListeners,
+              activeTimers: activeTimerSet.size,
+              activeIntervals: activeIntervalSet.size,
+              activeRafs: activeRafSet.size,
+              activeListeners,
+            };
+          } finally {
+            window.MutationObserver = OrigMO;
+            HTMLIFrameElement.prototype.addEventListener = origFrameAEL;
+            HTMLIFrameElement.prototype.removeEventListener = origFrameREL;
+            window.setTimeout = origST;
+            window.clearTimeout = origCT;
+            window.setInterval = origSI;
+            window.clearInterval = origCI;
+            window.requestAnimationFrame = origRAF;
+            window.cancelAnimationFrame = origCAF;
+            window.addEventListener = origAEL;
+            window.removeEventListener = origREL;
+          }
+        })()`,
+      );
+      assert.equal(dynamicNestedRes.result.matched, true);
+      assert.equal(dynamicNestedRes.result.hasSelector, true);
+      assert.ok(
+        dynamicNestedRes.observersCreated >= 3,
+        `Expected observers on document + dynamic shadow root + dynamic iframe, got ${dynamicNestedRes.observersCreated}`,
+      );
+      assert.ok(
+        dynamicNestedRes.frameLoadListenersAdded >= 1,
+        `Expected iframe load listener to be attached, got ${dynamicNestedRes.frameLoadListenersAdded}`,
+      );
+      assert.equal(dynamicNestedRes.activeObservers, 0, 'All nested MutationObservers must be disconnected');
+      assert.equal(dynamicNestedRes.activeFrameLoadListeners, 0, 'All iframe load listeners must be removed');
+      assert.equal(dynamicNestedRes.activeTimers, 0);
+      assert.equal(dynamicNestedRes.activeIntervals, 0);
+      assert.equal(dynamicNestedRes.activeRafs, 0);
+      assert.equal(dynamicNestedRes.activeListeners, 0);
+
+      // 6. Fallback poll catches attachShadow() called on an already-mounted host
+      await mgr.navigate(tabId, `${baseUrl}/`);
+      const attachShadowFallbackRes = await evalValue<{ matched: boolean; hasSelector: boolean }>(
+        tabId,
+        `(async () => {
+          const fn = ${CDP_WAIT_CONDITION_EXPRESSION};
+          const waitPromise = fn('Late Attached Shadow', '#late-attached-btn', '', 1500);
+          setTimeout(() => {
+            const sr = document.getElementById('ok').attachShadow({ mode: 'open' });
+            sr.innerHTML = '<button id="late-attached-btn">Late Attached Shadow</button>';
+          }, 50);
+          return await waitPromise;
+        })()`,
+      );
+      assert.equal(attachShadowFallbackRes.matched, true);
+      assert.equal(attachShadowFallbackRes.hasSelector, true);
     } finally {
       await mgr.stop();
       await egress.stop();
