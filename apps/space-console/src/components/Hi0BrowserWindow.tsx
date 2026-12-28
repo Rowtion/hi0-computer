@@ -15,7 +15,6 @@ import {
   LayoutGrid,
   Link2,
   Lock,
-  Maximize2,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -77,28 +76,22 @@ const LazySpatialTaskWindowCard = lazy(() =>
 import {
   computeNiriStripLayout,
   computeSpatialCanvasLayout,
-  computeSpatialWorkArea,
   computeSpotlightCanvasLayout,
   isCameraAtFitAll,
   matchBrowserTabBySourceUrl,
   panSpatialCamera,
   resolveOptimalSafeInsetsForObstacle,
-  SPATIAL_MAX_ZOOM,
-  SPATIAL_MIN_ZOOM,
   SPATIAL_NIRI_STRIP_GAP,
   SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
   SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
   SPATIAL_WINDOW_BODY_HEIGHT,
   SPATIAL_WINDOW_BODY_WIDTH,
   zoomSpatialCameraAtPoint,
-  type MatchBrowserTabOptions,
-  type NiriStripLayoutOptions,
   type SpatialCanvasCamera,
   type SpatialCanvasLayout,
   type SpatialCardDimensions,
   type SpatialSafeInsets,
   type SpatialWindowPlacement,
-  type ViewportObstacleBox,
 } from './spatial-browser-canvas';
 import './hi0-browser.css';
 
@@ -106,7 +99,6 @@ export {
   buildBrowserTabSnapshotUrl,
   computeNiriStripLayout,
   computeSpatialCanvasLayout,
-  computeSpatialWorkArea,
   computeSpotlightCanvasLayout,
   isCameraAtFitAll,
   isNewTabBrowserUrl,
@@ -115,28 +107,16 @@ export {
   panSpatialCamera,
   resolveEffectiveBrowserLayoutMode,
   resolveOptimalSafeInsetsForObstacle,
-  SPATIAL_MAX_ZOOM,
-  SPATIAL_MIN_ZOOM,
   SPATIAL_NIRI_STRIP_GAP,
   SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
   SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
   SPATIAL_WINDOW_BODY_HEIGHT,
   SPATIAL_WINDOW_BODY_WIDTH,
   zoomSpatialCameraAtPoint,
-  type BrowserContextMenuState,
-  type BrowserHistoryAction,
-  type BrowserRect,
   type BrowserStageLayoutMode,
-  type BrowserTabItem,
-  type MatchBrowserTabOptions,
-  type NiriStripLayoutOptions,
   type SpatialCanvasCamera,
   type SpatialCanvasLayout,
-  type SpatialSafeInsets,
-  type SpatialWaylandCardItem,
   type SpatialWindowPlacement,
-  type ViewportObstacleBox,
-  type WaylandCanvasProjection,
   type WaylandCardScreenPlacement,
 };
 
@@ -193,6 +173,7 @@ export interface Hi0BrowserWindowProps {
   onFocusWaylandCard?: (key: string) => void;
   onCloseWaylandCard?: (key: string) => void;
   onExitWaylandFocusToOverview?: () => void;
+  onParkToDesktop?: () => void;
   onWaylandProjectionChange?: (projection: WaylandCanvasProjection) => void;
   /** True on the Unified Spatial Stage (centers Spotlight cards, hides legacy minimize/resize handles). */
   spatialStageMode?: boolean;
@@ -589,6 +570,7 @@ export function Hi0BrowserWindow({
   onFocusWaylandCard,
   onCloseWaylandCard,
   onExitWaylandFocusToOverview,
+  onParkToDesktop,
   onWaylandProjectionChange,
   spatialStageMode = false,
 }: Hi0BrowserWindowProps) {
@@ -1889,8 +1871,10 @@ export function Hi0BrowserWindow({
     if (isNiriStripMode) {
       if (
         ev.button !== 0 ||
-        totalCanvasCards < 2 ||
-        target?.closest('.hi0-browser-spatial-card, .hi0-browser-live-slot')
+        (totalCanvasCards < 2 && !onParkToDesktop) ||
+        target?.closest(
+          '.hi0-browser-spatial-card, .hi0-browser-live-slot, .hi0-browser-navbar, .hi0-spatial-deliverable-card, .hi0-spatial-switcher-dock, .hi0-browser-guide__card',
+        )
       ) {
         return;
       }
@@ -1918,9 +1902,15 @@ export function Hi0BrowserWindow({
         const didMove = moved;
         cleanup();
         if (!didMove) {
-          setManualCamera(null);
-          onExitWaylandFocusToOverview?.();
-          setPreferredLayout('overview');
+          if (totalCanvasCards >= 2) {
+            setManualCamera(null);
+            onExitWaylandFocusToOverview?.();
+            setPreferredLayout('overview');
+            return;
+          }
+          if (!agentControlActive && onParkToDesktop) {
+            onParkToDesktop();
+          }
         }
       };
       activePointerCleanupRef.current = cleanup;
@@ -1991,6 +1981,10 @@ export function Hi0BrowserWindow({
       }
       cleanup();
       if (!didMove && isBackgroundDrag) {
+        if (!agentControlActive && onParkToDesktop) {
+          onParkToDesktop();
+          return;
+        }
         setManualCamera(null);
       }
     };
@@ -2118,16 +2112,16 @@ export function Hi0BrowserWindow({
     ? {
         left: 0,
         top: 0,
-        width: '100vw',
-        height: '100vh',
+        width: '100%',
+        height: '100%',
         zIndex,
       }
     : maximized && !spatialStageMode
       ? {
           left: 12,
           top: 60,
-          width: 'calc(100vw - 24px)',
-          height: 'calc(100vh - 156px)',
+          width: 'calc(100% - 24px)',
+          height: 'calc(100% - 156px)',
           zIndex,
         }
       : {
@@ -2435,10 +2429,12 @@ export function Hi0BrowserWindow({
                       <TabFavicon url={activeTab?.url ?? ''} loading={isLoading} size={13} />
                     )}
                   </span>
-                  <span className="hi0-browser-url-host">
-                    {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                  <span className="hi0-browser-url-text">
+                    <span className="hi0-browser-url-host">
+                      {display.kind === 'new-tab' ? t('browser.urlPlaceholder') : display.host}
+                    </span>
+                    {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
                   </span>
-                  {display.path ? <span className="hi0-browser-url-path">{display.path}</span> : null}
                 </ChromeButton>
               )}
             </div>
@@ -2502,34 +2498,36 @@ export function Hi0BrowserWindow({
                   </svg>
                 </ChromeButton>
               ) : null}
-              <ChromeButton
-                type="button"
-                className="hi0-win-ghost hi0-win-ghost--maximize"
-                aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-                title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
-                onPointerDown={(ev) => ev.stopPropagation()}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  onToggleMaximize();
-                }}
-              >
-                {maximized ? (
-                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                    <path
-                      d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
-                      stroke="currentColor"
-                      strokeWidth="1.3"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                    <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
-                  </svg>
-                ) : (
-                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-                    <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
-                  </svg>
-                )}
-              </ChromeButton>
+              {!spatialStageMode ? (
+                <ChromeButton
+                  type="button"
+                  className="hi0-win-ghost hi0-win-ghost--maximize"
+                  aria-label={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                  title={maximized ? t('stage.window.restore') : t('stage.window.maximize')}
+                  onPointerDown={(ev) => ev.stopPropagation()}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onToggleMaximize();
+                  }}
+                >
+                  {maximized ? (
+                    <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                      <path
+                        d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
+                        stroke="currentColor"
+                        strokeWidth="1.3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <rect x="2" y="4.25" width="7.25" height="7.25" rx="1.45" stroke="currentColor" strokeWidth="1.3" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                      <rect x="2.25" y="2.25" width="9.5" height="9.5" rx="1.75" stroke="currentColor" strokeWidth="1.35" />
+                    </svg>
+                  )}
+                </ChromeButton>
+              ) : null}
               <ChromeButton
                 type="button"
                 className="hi0-win-ghost hi0-win-ghost--close"
@@ -2601,7 +2599,6 @@ export function Hi0BrowserWindow({
             side="bottom"
             align="start"
             collisionPadding={10}
-            style={{ zIndex: 5300 }}
             onCloseAutoFocus={(ev) => {
               ev.preventDefault();
               contextMenuPriorFocusRef.current?.focus?.({ preventScroll: true });
@@ -2800,7 +2797,14 @@ export function Hi0BrowserWindow({
             </div>
           </div>
         ) : focusedDeliverableItem && !isSpatialContinuousStage ? (
-          <div className="hi0-spatial-deliverable-focus-stage">
+          <div
+            className="hi0-spatial-deliverable-focus-stage"
+            onClick={(ev) => {
+              if (!agentControlActive && onParkToDesktop && ev.target === ev.currentTarget) {
+                onParkToDesktop();
+              }
+            }}
+          >
             <SpatialDeliverableCard
               deliverable={focusedDeliverableItem}
               mode="focused"
@@ -3004,15 +3008,7 @@ export function Hi0BrowserWindow({
                           }
                         >
                           {isFocusedOnStrip ? (
-                            <div
-                              className="hi0-browser-navbar hi0-browser-navbar--card"
-                              onDoubleClick={(ev) => {
-                                if ((ev.target as HTMLElement).closest('button, input, form')) {
-                                  return;
-                                }
-                                onToggleMaximize();
-                              }}
-                            >
+                            <div className="hi0-browser-navbar hi0-browser-navbar--card">
                               <div className="hi0-browser-nav-group">
                                 <ChromeButton
                                   type="button"
@@ -3123,14 +3119,16 @@ export function Hi0BrowserWindow({
                                         />
                                       )}
                                     </span>
-                                    <span className="hi0-browser-url-host">
-                                      {display.kind === 'new-tab'
-                                        ? t('browser.urlPlaceholder')
-                                        : display.host}
+                                    <span className="hi0-browser-url-text">
+                                      <span className="hi0-browser-url-host">
+                                        {display.kind === 'new-tab'
+                                          ? t('browser.urlPlaceholder')
+                                          : display.host}
+                                      </span>
+                                      {display.path ? (
+                                        <span className="hi0-browser-url-path">{display.path}</span>
+                                      ) : null}
                                     </span>
-                                    {display.path ? (
-                                      <span className="hi0-browser-url-path">{display.path}</span>
-                                    ) : null}
                                   </ChromeButton>
                                 )}
                               </div>
@@ -3151,70 +3149,6 @@ export function Hi0BrowserWindow({
                                 </ChromeButton>
 
                                 <div className="hi0-win-controls">
-                                  <ChromeButton
-                                    type="button"
-                                    className="hi0-win-ghost hi0-win-ghost--maximize"
-                                    aria-label={
-                                      maximized
-                                        ? t('stage.window.restore')
-                                        : t('stage.window.maximize')
-                                    }
-                                    title={
-                                      maximized
-                                        ? t('stage.window.restore')
-                                        : t('stage.window.maximize')
-                                    }
-                                    onPointerDown={(ev) => ev.stopPropagation()}
-                                    onClick={(ev) => {
-                                      ev.stopPropagation();
-                                      onToggleMaximize();
-                                    }}
-                                  >
-                                    {maximized ? (
-                                      <svg
-                                        viewBox="0 0 14 14"
-                                        width="12"
-                                        height="12"
-                                        fill="none"
-                                        aria-hidden="true"
-                                      >
-                                        <path
-                                          d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
-                                          stroke="currentColor"
-                                          strokeWidth="1.3"
-                                          strokeLinecap="round"
-                                          strokeLinejoin="round"
-                                        />
-                                        <rect
-                                          x="2"
-                                          y="4.25"
-                                          width="7.25"
-                                          height="7.25"
-                                          rx="1.45"
-                                          stroke="currentColor"
-                                          strokeWidth="1.3"
-                                        />
-                                      </svg>
-                                    ) : (
-                                      <svg
-                                        viewBox="0 0 14 14"
-                                        width="12"
-                                        height="12"
-                                        fill="none"
-                                        aria-hidden="true"
-                                      >
-                                        <rect
-                                          x="2.25"
-                                          y="2.25"
-                                          width="9.5"
-                                          height="9.5"
-                                          rx="1.75"
-                                          stroke="currentColor"
-                                          strokeWidth="1.35"
-                                        />
-                                      </svg>
-                                    )}
-                                  </ChromeButton>
                                   <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--close"
@@ -3321,14 +3255,6 @@ export function Hi0BrowserWindow({
                                   <span className="hi0-browser-niri-col__title">{tab.title}</span>
                                 ) : null}
                                 <span className="hi0-browser-niri-col__spacer" />
-                                {!isNiriStripMode ? (
-                                  <span
-                                    className="hi0-browser-spatial-card__zoom"
-                                    aria-hidden="true"
-                                  >
-                                    <Maximize2 size={11.5} strokeWidth={1.9} />
-                                  </span>
-                                ) : null}
                                 <ChromeButton
                                   type="button"
                                   className="hi0-browser-niri-col__close"
@@ -3397,6 +3323,11 @@ export function Hi0BrowserWindow({
                               Math.max(1, 1 / Math.max(0.24, activeCamera.scale * cardScale)),
                             )
                           : 1;
+                      const isTerminalWaylandApp =
+                        w.appId === 'foot' ||
+                        w.appId === 'terminal' ||
+                        w.appId.toLowerCase().includes('terminal') ||
+                        w.appId.toLowerCase().includes('foot');
                       return (
                         <article
                           key={w.cardId}
@@ -3434,28 +3365,24 @@ export function Hi0BrowserWindow({
                           }
                         >
                           {isFocusedOnStrip ? (
-                            <div
-                              className="hi0-browser-navbar hi0-browser-navbar--card"
-                              onDoubleClick={(ev) => {
-                                if ((ev.target as HTMLElement).closest('button, input, form')) {
-                                  return;
-                                }
-                                onToggleMaximize();
-                              }}
-                            >
+                            <div className="hi0-browser-navbar hi0-browser-navbar--card hi0-browser-navbar--wayland">
                               <div className="hi0-browser-nav-group">
                                 <span className="hi0-browser-brand" aria-hidden="true">
-                                  <AppIcon
-                                    app={
-                                      w.app ?? {
-                                        id: w.appId,
-                                        title: w.title,
-                                        kind: 'desktop',
-                                        installed: true,
+                                  {isTerminalWaylandApp ? (
+                                    <Terminal size={15} strokeWidth={2} />
+                                  ) : (
+                                    <AppIcon
+                                      app={
+                                        w.app ?? {
+                                          id: w.appId,
+                                          title: w.title,
+                                          kind: 'desktop',
+                                          installed: true,
+                                        }
                                       }
-                                    }
-                                    size={16}
-                                  />
+                                      size={16}
+                                    />
+                                  )}
                                 </span>
                                 <span className="hi0-browser-guide-bar-title">{w.title}</span>
                               </div>
@@ -3464,70 +3391,6 @@ export function Hi0BrowserWindow({
 
                               <div className="hi0-browser-window-actions">
                                 <div className="hi0-win-controls">
-                                  <ChromeButton
-                                    type="button"
-                                    className="hi0-win-ghost hi0-win-ghost--maximize"
-                                    aria-label={
-                                      maximized
-                                        ? t('stage.window.restore')
-                                        : t('stage.window.maximize')
-                                    }
-                                    title={
-                                      maximized
-                                        ? t('stage.window.restore')
-                                        : t('stage.window.maximize')
-                                    }
-                                    onPointerDown={(ev) => ev.stopPropagation()}
-                                    onClick={(ev) => {
-                                      ev.stopPropagation();
-                                      onToggleMaximize();
-                                    }}
-                                  >
-                                    {maximized ? (
-                                      <svg
-                                        viewBox="0 0 14 14"
-                                        width="12"
-                                        height="12"
-                                        fill="none"
-                                        aria-hidden="true"
-                                      >
-                                        <path
-                                          d="M4.6 4.25V3.1c0-.72.58-1.3 1.3-1.3h4.55c.72 0 1.3.58 1.3 1.3v4.55c0 .72-.58 1.3-1.3 1.3H9.25"
-                                          stroke="currentColor"
-                                          strokeWidth="1.3"
-                                          strokeLinecap="round"
-                                          strokeLinejoin="round"
-                                        />
-                                        <rect
-                                          x="2"
-                                          y="4.25"
-                                          width="7.25"
-                                          height="7.25"
-                                          rx="1.45"
-                                          stroke="currentColor"
-                                          strokeWidth="1.3"
-                                        />
-                                      </svg>
-                                    ) : (
-                                      <svg
-                                        viewBox="0 0 14 14"
-                                        width="12"
-                                        height="12"
-                                        fill="none"
-                                        aria-hidden="true"
-                                      >
-                                        <rect
-                                          x="2.25"
-                                          y="2.25"
-                                          width="9.5"
-                                          height="9.5"
-                                          rx="1.75"
-                                          stroke="currentColor"
-                                          strokeWidth="1.35"
-                                        />
-                                      </svg>
-                                    )}
-                                  </ChromeButton>
                                   <ChromeButton
                                     type="button"
                                     className="hi0-win-ghost hi0-win-ghost--close"
@@ -3594,28 +3457,24 @@ export function Hi0BrowserWindow({
                                   </span>
                                 ) : null}
                                 <span className="hi0-browser-tab-icon" aria-hidden="true">
-                                  <AppIcon
-                                    app={
-                                      w.app ?? {
-                                        id: w.appId,
-                                        title: w.title,
-                                        kind: 'desktop',
-                                        installed: true,
+                                  {isTerminalWaylandApp ? (
+                                    <Terminal size={13} strokeWidth={2} />
+                                  ) : (
+                                    <AppIcon
+                                      app={
+                                        w.app ?? {
+                                          id: w.appId,
+                                          title: w.title,
+                                          kind: 'desktop',
+                                          installed: true,
+                                        }
                                       }
-                                    }
-                                    size={13}
-                                  />
+                                      size={13}
+                                    />
+                                  )}
                                 </span>
                                 <span className="hi0-browser-niri-col__host">{w.title}</span>
                                 <span className="hi0-browser-niri-col__spacer" />
-                                {!isNiriStripMode ? (
-                                  <span
-                                    className="hi0-browser-spatial-card__zoom"
-                                    aria-hidden="true"
-                                  >
-                                    <Maximize2 size={11.5} strokeWidth={1.9} />
-                                  </span>
-                                ) : null}
                                 <ChromeButton
                                   type="button"
                                   className="hi0-browser-niri-col__close"
@@ -3686,9 +3545,9 @@ export function Hi0BrowserWindow({
                       stripFocused={
                         isNiriStripMode && focusedStripCardId === SPATIAL_TASK_WINDOW_CARD_ID
                       }
-                      stripExpandedWide={maximized}
+                      stripExpandedWide={false}
                       onFocusCard={() => focusStripCardById(SPATIAL_TASK_WINDOW_CARD_ID)}
-                      onToggleWide={onToggleMaximize}
+                      onToggleWide={isSpatialContinuousStage ? undefined : onToggleMaximize}
                     />
                   </Suspense>
                 ) : null}
@@ -3707,8 +3566,8 @@ export function Hi0BrowserWindow({
                           mode="tile"
                           stripWindowed={isSpatialContinuousStage}
                           stripFocused={isStripFocusedCard}
-                          stripExpandedWide={maximized}
-                          onToggleWide={isSpatialContinuousStage ? onToggleMaximize : undefined}
+                          stripExpandedWide={false}
+                          onToggleWide={undefined}
                           placement={cardPlacement}
                           screenTransform={
                             isSpatialContinuousStage

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -217,6 +218,154 @@ public func formatPathForUserDisplay(
         return "~" + String(targetPath.dropFirst(homePath.count))
     }
     return targetPath
+}
+
+public let defaultHi0KeychainService = "app.hi0.space.secrets"
+
+public struct Hi0VaultCliRequest: Equatable, Sendable {
+    public let action: String
+    public let account: String
+    public let dataDirOverride: String?
+
+    public init(action: String, account: String, dataDirOverride: String? = nil) {
+        self.action = action
+        self.account = account
+        self.dataDirOverride = dataDirOverride
+    }
+}
+
+public enum Hi0VaultCliParseResult: Equatable, Sendable {
+    case notRequested
+    case valid(Hi0VaultCliRequest)
+    case invalid
+}
+
+/// Parses `--hi0-vault <action> <account> [--data-dir <dir>]` CLI arguments.
+/// Fails closed (`.invalid`) on missing required arguments, unknown flags,
+/// or a dangling/blank `--data-dir` value so malformed invocations never fall
+/// back to the production Keychain service.
+public func parseHi0VaultCliArgs(_ args: [String]) -> Hi0VaultCliParseResult {
+    guard args.count >= 2, args[1] == "--hi0-vault" else {
+        return .notRequested
+    }
+    guard args.count >= 4 else {
+        return .invalid
+    }
+    let action = args[2].trimmingCharacters(in: .whitespacesAndNewlines)
+    let account = args[3].trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !action.isEmpty, !account.isEmpty else {
+        return .invalid
+    }
+
+    var dataDirOverride: String? = nil
+    var idx = 4
+    while idx < args.count {
+        let flag = args[idx]
+        if flag == "--data-dir" {
+            guard idx + 1 < args.count else {
+                return .invalid
+            }
+            let value = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else {
+                return .invalid
+            }
+            dataDirOverride = value
+            idx += 2
+        } else {
+            return .invalid
+        }
+    }
+
+    return .valid(
+        Hi0VaultCliRequest(
+            action: action,
+            account: account,
+            dataDirOverride: dataDirOverride
+        )
+    )
+}
+
+private func expandTildePath(_ rawPath: String, homeDirectory: URL) -> String {
+    if rawPath == "~" {
+        return homeDirectory.path
+    }
+    if rawPath.hasPrefix("~/") {
+        return homeDirectory.path + String(rawPath.dropFirst())
+    }
+    return (rawPath as NSString).expandingTildeInPath
+}
+
+/// Canonicalizes a Hi0 data directory path by expanding `~`, standardizing `.` / `..` / trailing
+/// slashes, and resolving symlinked ancestors (such as `/tmp` -> `/private/tmp`) even before the
+/// target directory exists on disk.
+public func canonicalizeHi0DataDirPath(
+    _ rawPath: String,
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+) -> String {
+    let expanded = expandTildePath(rawPath, homeDirectory: homeDirectory)
+    let standardized = URL(fileURLWithPath: expanded).standardizedFileURL
+    let fileManager = FileManager.default
+
+    var existing = standardized
+    var missingComponents: [String] = []
+    while !fileManager.fileExists(atPath: existing.path) {
+        let parent = existing.deletingLastPathComponent().standardizedFileURL
+        if parent.path == existing.path {
+            break
+        }
+        missingComponents.append(existing.lastPathComponent)
+        existing = parent
+    }
+
+    var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+    for component in missingComponents.reversed() {
+        resolved.appendPathComponent(component)
+    }
+    return resolved.standardizedFileURL.path
+}
+
+/// Resolves the macOS Keychain `kSecAttrService` name for a Hi0 data directory.
+/// Preserves `"app.hi0.space.secrets"` for the default data directory so existing
+/// production Keychain items remain intact without migration, and scopes custom
+/// data directories to `"app.hi0.space.secrets.<16-char-sha256-prefix>"`.
+public func resolveHi0KeychainService(
+    dataDirOverride: String? = nil,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    plistDataDir: String? = Bundle.main.object(forInfoDictionaryKey: "HI0DataDir") as? String,
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+) -> String {
+    let defaultPath = canonicalizeHi0DataDirPath(
+        homeDirectory
+            .appendingPathComponent("Library/Application Support/Hi0")
+            .path,
+        homeDirectory: homeDirectory
+    )
+
+    let candidateRawPath: String
+    if let override = dataDirOverride?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !override.isEmpty {
+        candidateRawPath = override
+    } else {
+        let info = resolveHi0DataDirInfo(
+            environment: environment,
+            plistDataDir: plistDataDir,
+            homeDirectory: homeDirectory
+        )
+        candidateRawPath = info.url.path
+    }
+
+    let canonicalCandidate = canonicalizeHi0DataDirPath(
+        candidateRawPath,
+        homeDirectory: homeDirectory
+    )
+    if canonicalCandidate == defaultPath {
+        return defaultHi0KeychainService
+    }
+
+    let digest = SHA256.hash(data: Data(canonicalCandidate.utf8))
+    let hexPrefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    return "\(defaultHi0KeychainService).\(hexPrefix)"
 }
 
 @_silgen_name("flock")

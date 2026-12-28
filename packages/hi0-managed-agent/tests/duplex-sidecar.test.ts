@@ -1695,7 +1695,17 @@ describe('ManagedDuplexSidecar (Inkling/Skydive Text Duplex), turn.heartbeat, In
         recentMessages: [],
       }),
       fetchImpl: async (_input: unknown, init?: { body?: unknown }) => {
-        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const rawBody =
+          typeof init?.body === 'string'
+            ? init.body
+            : init?.body instanceof Uint8Array
+              ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                  'utf8',
+                )
+              : init?.body instanceof ArrayBuffer
+                ? Buffer.from(init.body).toString('utf8')
+                : String(init?.body ?? '{}');
+        const body = JSON.parse(rawBody || '{}') as Record<string, unknown>;
         const wireModel = String(body.model ?? '');
         const serialized = JSON.stringify(body);
 

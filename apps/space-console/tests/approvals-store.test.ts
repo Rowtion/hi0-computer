@@ -388,9 +388,8 @@ test('SpatialTaskWindowCard forwards egress and connector approval controls to e
   assert.match(html, /aria-busy="true"[^>]*data-action="approve-connector"[^>]*aria-disabled="true"/);
 });
 
-test('App.tsx wires shared approvals store into spatialTaskWindowData, AgentActivityDrawer, and fallbackNeedsYouCount', () => {
+test('App.tsx wires shared approvals store into spatialTaskWindowData, floating NeedsYouTray fallback, and fallbackNeedsYouCount', () => {
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const drawerSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'), 'utf8');
 
   assert.match(appSrc, /useApprovalsPollingLifecycle\(/);
   assert.match(appSrc, /useApprovalsStore\(\)/);
@@ -400,10 +399,8 @@ test('App.tsx wires shared approvals store into spatialTaskWindowData, AgentActi
   assert.match(appSrc, /onDismissDomain:\s*handleDismissBlockedDomain/);
   assert.match(appSrc, /onOpenNetworkSettings:\s*handleDrawerOpenNetworkSettings/);
   assert.match(appSrc, /decidingApprovalId:\s*approvalsState\.decidingApprovalId/);
-
-  // AgentActivityDrawer must not retain local setInterval pollers for egress or approvals
-  assert.doesNotMatch(drawerSrc, /\/api\/system\/egress\/violations/);
-  assert.doesNotMatch(drawerSrc, /\/api\/connectors\/approvals/);
+  assert.match(appSrc, /<NeedsYouTray\b/);
+  assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
 });
 
 test('decideApproval rejects HTTP 200 { ok: false } and prevents stale in-flight polls from resurrecting decided approvals', async () => {

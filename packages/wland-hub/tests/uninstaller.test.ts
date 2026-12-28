@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import { EXPECTED_BUNDLE_IDENTIFIER } from '../src/app-updater.js';
 import { HostMcpRegistry } from '../src/host-mcp.js';
 import { createHubServer } from '../src/server.js';
 import {
+  buildDetachedMacCleanupScript,
   executeUninstall,
   getWorkspaceProtectionReason,
   inspectUninstallPlan,
@@ -635,6 +637,347 @@ test('inspectUninstallPlan matches Hi0Computer from raw UTF-16LE BOM buffers emi
 
     assert.equal(seenEncoding, 'buffer');
     assert.deepEqual(plan.containers, ['Hi0Computer']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardown before removing data dir', async () => {
+  const script = buildDetachedMacCleanupScript();
+  const limitMatch = script.match(/while \[ "\$i" -lt (\d+) \]; do/);
+  assert.ok(limitMatch, 'expected while loop bound in detached macOS cleanup script');
+  const iterations = Number(limitMatch[1]);
+  assert.ok(iterations >= 32, `expected at least 32 polling iterations (8s), got ${iterations}`);
+  assert.match(script, /kill -TERM "\$SHELL_PID"/);
+  assert.match(script, /sleep 0\.25/);
+
+  if (process.platform === 'win32') return;
+
+  const tmp = makeTempDir('hi0-mac-cleanup-script-');
+  try {
+    const scriptPath = join(tmp, 'cleanup.sh');
+    const dataDir = join(tmp, 'data');
+    const teardownResultFile = join(tmp, 'teardown-result.txt');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(scriptPath, script, { mode: 0o700 });
+
+    // Syntax check with /bin/sh -n
+    execFileSync('/bin/sh', ['-n', scriptPath]);
+
+    // Spawn a simulated Hi0 shell that traps SIGTERM, waits ~900ms, checks DATA_DIR still exists, then exits 0
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('node:fs');
+         process.on('SIGTERM', () => {
+           setTimeout(() => {
+             const intact = fs.existsSync(${JSON.stringify(dataDir)});
+             fs.writeFileSync(${JSON.stringify(teardownResultFile)}, intact ? 'intact' : 'missing');
+             process.exit(0);
+           }, 900);
+         });
+         console.log('READY');
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      child.stdout?.once('data', () => resolve());
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
+    });
+
+    const childExitPromise = new Promise<number | null>((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+
+    // Run cleanup script asynchronously so the parent event loop reaps the child promptly on exit
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        [scriptPath, String(child.pid), '', dataDir, scriptPath],
+        { timeout: 10_000 },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    assert.equal(await childExitPromise, 0);
+    assert.equal(
+      readFileSync(teardownResultFile, 'utf8'),
+      'intact',
+      'DATA_DIR must remain intact until child finishes SIGTERM teardown',
+    );
+    assert.equal(existsSync(dataDir), false, 'DATA_DIR should be removed after child exits');
+    assert.equal(existsSync(scriptPath), false, 'cleanup script should remove itself');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('macOS uninstall discovers and removes hi0-runtime, hi0-snapshot, and hi0-rollback images across two-column and single-column formats', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const calls: Array<{ file: string; args: string[] }> = [];
+    const mockExec = async (file: string, args: string[]): Promise<UninstallExecResult> => {
+      calls.push({ file, args });
+      if (file === 'container' && args[0] === '--version') {
+        return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+      }
+      if (file === 'container' && args[0] === 'list') {
+        return {
+          ok: true,
+          stdout: [
+            'ID               IMAGE                                  STATE',
+            'hi0-computer     hi0-runtime:v1                         running',
+            'snap-restored    hi0-snapshot:snap-01                   stopped',
+            'rb-temp          ghcr.io/rowtion/hi0-rollback:1700-abc  stopped',
+            'user-alpine      alpine:latest                          running',
+            '',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+        return {
+          ok: true,
+          stdout: [
+            'NAME                           TAG          DIGEST',
+            'hi0-runtime                    v1           sha256:111',
+            'hi0-runtime:v1                 sha256:111',
+            'hi0-snapshot                   snap-01      sha256:222',
+            'hi0-snapshot:snap-02           sha256:333',
+            'HI0-ROLLBACK                   1700-abc     sha256:444',
+            'hi0-rollback:1700-def          sha256:555',
+            'localhost:5000/hi0-runtime     v2           sha256:666',
+            'localhost:5000/hi0-runtime:v2  sha256:666',
+            'ghcr.io/rowtion/hi0-snapshot   <none>       sha256:777',
+            'hi0-runtime:<none>             sha256:888',
+            'alpine                         latest       sha256:999',
+            'ubuntu:24.04                   sha256:aaa',
+            'my-hi0-runtime                 v1           sha256:bbb',
+            'hi0-runtime-fork               v1           sha256:ccc',
+            'hi0-runtime:5000/ubuntu        latest       sha256:ddd',
+            '',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      return { ok: true, stdout: '', stderr: '' };
+    };
+
+    const plan = await inspectUninstallPlan({
+      platform: 'darwin',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      appBundlePath: null,
+      execFn: mockExec,
+    });
+
+    assert.deepEqual(plan.containers, ['hi0-computer', 'snap-restored', 'rb-temp']);
+    assert.deepEqual(plan.images, [
+      'hi0-runtime:v1',
+      'hi0-snapshot:snap-01',
+      'hi0-snapshot:snap-02',
+      'HI0-ROLLBACK:1700-abc',
+      'hi0-rollback:1700-def',
+      'localhost:5000/hi0-runtime:v2',
+      'ghcr.io/rowtion/hi0-snapshot',
+      'hi0-runtime',
+    ]);
+
+    calls.length = 0;
+    const res = await executeUninstall(
+      {
+        removeRuntime: true,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeWorkspace: false,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: null,
+        execFn: mockExec,
+      },
+    );
+
+    assert.equal(res.ok, true);
+    const deletedContainers = calls
+      .filter((c) => c.file === 'container' && c.args[0] === 'delete')
+      .map((c) => c.args[2]);
+    assert.deepEqual(deletedContainers, ['hi0-computer', 'snap-restored', 'rb-temp']);
+
+    const deletedImages = calls
+      .filter((c) => c.file === 'container' && c.args[0] === 'image' && c.args[1] === 'delete')
+      .map((c) => c.args[2]);
+    assert.deepEqual(deletedImages, [
+      'hi0-runtime:v1',
+      'hi0-snapshot:snap-01',
+      'hi0-snapshot:snap-02',
+      'HI0-ROLLBACK:1700-abc',
+      'hi0-rollback:1700-def',
+      'localhost:5000/hi0-runtime:v2',
+      'ghcr.io/rowtion/hi0-snapshot',
+      'hi0-runtime',
+    ]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('macOS uninstall reports generic empty-state detail when no managed Hi0 images exist', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    mkdirSync(baseDataDir, { recursive: true });
+
+    const res = await executeUninstall(
+      {
+        removeRuntime: true,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeWorkspace: false,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: null,
+        execFn: async (file, args) => {
+          if (file === 'container' && args[0] === '--version') {
+            return { ok: true, stdout: 'container CLI version 1.7.1', stderr: '' };
+          }
+          if (file === 'container' && args[0] === 'list') {
+            return { ok: true, stdout: 'ID IMAGE STATE\nuser-app alpine:latest running\n', stderr: '' };
+          }
+          if (file === 'container' && args[0] === 'image' && args[1] === 'ls') {
+            return { ok: true, stdout: 'NAME TAG DIGEST\nalpine latest sha256:999\n', stderr: '' };
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+      },
+    );
+
+    assert.equal(res.ok, true);
+    const imgStep = res.steps.find((s) => s.id === 'runtime-images');
+    assert.deepEqual(imgStep, {
+      id: 'runtime-images',
+      status: 'skipped',
+      detail: 'No Hi0 images found',
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('inspectUninstallPlan and executeUninstall skip wsl.exe when precheck reports absent WSL 2, and use resolved modern binary when present', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'AppData', 'Local', 'Hi0');
+
+    // 1. Absent WSL 2 -> empty containers, runtime-wsl skipped, ZERO wsl.exe calls
+    const absentCalls: Array<{ file: string; args: string[] }> = [];
+    const absentDeps = {
+      platform: 'win32' as const,
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: false,
+      }),
+      execFn: async (file: string, args: string[]): Promise<UninstallExecResult> => {
+        absentCalls.push({ file, args });
+        return { ok: true, stdout: 'Hi0Computer\n', stderr: '' };
+      },
+    };
+    const absentPlan = await inspectUninstallPlan(absentDeps);
+    assert.deepEqual(absentPlan.containers, []);
+    assert.equal(absentCalls.length, 0);
+
+    const absentRes = await executeUninstall(
+      { removeAppData: false, removeMcpAndSkills: false },
+      absentDeps,
+    );
+    assert.equal(absentRes.ok, true);
+    const wslStep = absentRes.steps.find((s) => s.id === 'runtime-wsl');
+    assert.equal(wslStep?.status, 'skipped');
+    assert.equal(absentCalls.length, 0, 'executeUninstall must not invoke wsl.exe when WSL 2 is absent');
+
+    // 2. Modern WSL 2 detected with explicit %ProgramFiles%\WSL\wsl.exe path -> invokes resolved binary everywhere
+    const modernWslPath = 'C:\\Program Files\\WSL\\wsl.exe';
+    const modernCalls: Array<{ file: string; args: string[] }> = [];
+    let seenEncoding: unknown;
+    let seenWslUtf8: unknown;
+    const modernExecFn = makeDefaultExecFn('win32', {}, async (file, args, options) => {
+      modernCalls.push({ file, args: [...args] });
+      seenEncoding = options?.encoding;
+      seenWslUtf8 = options?.env?.WSL_UTF8;
+      if (args[0] === '-l') {
+        return {
+          stdout: Buffer.from('Hi0Computer\r\nUbuntu\r\n', 'utf16le'),
+          stderr: Buffer.alloc(0),
+        };
+      }
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    });
+
+    const modernRes = await executeUninstall(
+      { removeAppData: false, removeMcpAndSkills: false },
+      {
+        platform: 'win32',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        precheckWslRuntimeFn: async () => ({
+          hasModernWsl: true,
+          hasLegacyWin10Kernel: false,
+          modernWslExePath: modernWslPath,
+        }),
+        execFn: modernExecFn,
+      },
+    );
+    assert.equal(modernRes.ok, true);
+    assert.equal(seenEncoding, 'buffer');
+    assert.equal(seenWslUtf8, '1');
+    assert.deepEqual(
+      modernCalls.map((c) => `${c.file} ${c.args.join(' ')}`),
+      [
+        `${modernWslPath} -l -q`,
+        `${modernWslPath} --terminate Hi0Computer`,
+        `${modernWslPath} --unregister Hi0Computer`,
+      ],
+    );
+
+    // 3. Legacy Windows 10 kernel -> invokes bare wsl.exe
+    const legacyCalls: Array<{ file: string; args: string[] }> = [];
+    const legacyPlan = await inspectUninstallPlan({
+      platform: 'win32',
+      homeDir: home,
+      env: {},
+      baseDataDir,
+      precheckWslRuntimeFn: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execFn: async (file, args) => {
+        legacyCalls.push({ file, args });
+        return { ok: true, stdout: 'Hi0Computer\r\n', stderr: '' };
+      },
+    });
+    assert.deepEqual(legacyPlan.containers, ['Hi0Computer']);
+    assert.deepEqual(legacyCalls, [{ file: 'wsl.exe', args: ['-l', '-q'] }]);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

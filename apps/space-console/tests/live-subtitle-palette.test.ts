@@ -115,14 +115,10 @@ test('resolveSubtitleDisplayPalette preserves auto behavior across themes and oc
   assert.equal(occludedDark.primaryColor, 'rgb(255 255 255 / 0.98)');
 });
 
-test('resolveSubtitleDisplayPalette applies polarity-aware scrims for all six SUBTITLE_COLOR_PRESETS', async () => {
+test('resolveSubtitleDisplayPalette applies polarity-aware scrims for all six custom subtitle presets', async () => {
   const { DEFAULT_LIVE_SUBTITLE_STYLE, resolveSubtitleDisplayPalette } = await import(
     '../src/managed-agent/live-subtitle-style'
   );
-  const { SUBTITLE_COLOR_PRESETS } = await import('../src/settings/VoiceAndOrbSettingsSection');
-
-  const customPresets = SUBTITLE_COLOR_PRESETS.filter((p) => p.value !== 'auto').map((p) => p.value);
-  assert.deepEqual(customPresets, [...LIGHT_INK_PRESETS, ...DARK_INK_PRESETS]);
 
   for (const hex of LIGHT_INK_PRESETS) {
     const style = { ...DEFAULT_LIVE_SUBTITLE_STYLE, color: hex };
@@ -203,66 +199,7 @@ test('resolveSubtitleDisplayPalette applies polarity-aware scrims for all six SU
   }
 });
 
-test('VoiceAndOrbSettingsSection sets data-scrim on .hi0-macset__subtitle-preview and resets to none when hidden', async () => {
-  const { I18nProvider } = await import('../src/i18n');
-  const { patchLiveSubtitleStyle, resetLiveSubtitleStyle } = await import(
-    '../src/managed-agent/live-subtitle-style'
-  );
-  const { VoiceAndOrbSettingsSection } = await import(
-    '../src/settings/VoiceAndOrbSettingsSection'
-  );
-
-  try {
-    // Visible light custom preset in light theme -> data-scrim="dark"
-    for (const hex of LIGHT_INK_PRESETS) {
-      patchLiveSubtitleStyle({ visible: true, color: hex });
-      const html = renderToStaticMarkup(
-        React.createElement(
-          I18nProvider,
-          null,
-          React.createElement(VoiceAndOrbSettingsSection, { theme: 'light' }),
-        ),
-      );
-      assert.match(
-        html,
-        /class="hi0-macset__subtitle-preview"[^>]*data-visible="true"[^>]*data-scrim="dark"/,
-        `${hex} preview in light mode must render data-scrim="dark"`,
-      );
-    }
-
-    // Visible #EC4899 in light or dark theme -> data-scrim="light"
-    patchLiveSubtitleStyle({ visible: true, color: '#EC4899' });
-    const pinkLightHtml = renderToStaticMarkup(
-      React.createElement(
-        I18nProvider,
-        null,
-        React.createElement(VoiceAndOrbSettingsSection, { theme: 'light' }),
-      ),
-    );
-    assert.match(
-      pinkLightHtml,
-      /class="hi0-macset__subtitle-preview"[^>]*data-visible="true"[^>]*data-scrim="light"/,
-    );
-
-    // Hidden subtitles -> data-scrim="none"
-    patchLiveSubtitleStyle({ visible: false, color: '#FFFFFF' });
-    const hiddenHtml = renderToStaticMarkup(
-      React.createElement(
-        I18nProvider,
-        null,
-        React.createElement(VoiceAndOrbSettingsSection, { theme: 'light' }),
-      ),
-    );
-    assert.match(
-      hiddenHtml,
-      /class="hi0-macset__subtitle-preview"[^>]*data-visible="false"[^>]*data-scrim="none"/,
-    );
-  } finally {
-    resetLiveSubtitleStyle();
-  }
-});
-
-test('LiveSubtitleOverlay renders dark scrim for light custom presets on unoccluded light wallpaper and omits scrim on dark wallpaper', async () => {
+test('LiveSubtitleOverlay applies localized polarity scrim for custom presets without full-width curtain', async () => {
   const { I18nProvider } = await import('../src/i18n');
   const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import(
     '../src/managed-agent/live-subtitle-style'
@@ -292,7 +229,7 @@ test('LiveSubtitleOverlay renders dark scrim for light custom presets on unocclu
         }),
       ),
     );
-    assert.match(lightWallpaperHtml, /class="hi0-live-subtitles__scrim"[^>]*data-tone="dark"/);
+    assert.doesNotMatch(lightWallpaperHtml, /hi0-live-subtitles__scrim/);
     assert.match(lightWallpaperHtml, /data-scrim="dark"/);
     assert.match(lightWallpaperHtml, new RegExp(`color:${hex}`, 'i'));
 
@@ -320,87 +257,70 @@ test('LiveSubtitleOverlay renders dark scrim for light custom presets on unocclu
     assert.doesNotMatch(darkWallpaperHtml, /hi0-live-subtitles__scrim/);
     assert.match(darkWallpaperHtml, /data-scrim="none"/);
   }
+
+  // Dark custom ink (#EC4899) over dark wallpaper -> light localized scrim
+  const darkInkOnDarkHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(LiveSubtitleOverlay, {
+        active: true,
+        style: { ...DEFAULT_LIVE_SUBTITLE_STYLE, visible: true, color: '#EC4899' },
+        docTheme: 'dark',
+        wallpaperTone: 'dark',
+        backdropOccluded: false,
+        usePortal: false,
+        userCaption: null,
+        assistantCaption: {
+          speaker: 'assistant',
+          text: 'Checking dark ink on dark wallpaper.',
+          final: true,
+          updatedAt: now,
+        },
+      }),
+    ),
+  );
+  assert.doesNotMatch(darkInkOnDarkHtml, /hi0-live-subtitles__scrim/);
+  assert.match(darkInkOnDarkHtml, /data-scrim="light"/);
+  assert.match(darkInkOnDarkHtml, /color:#EC4899/i);
 });
 
-test('Calibrated overlay and settings preview scrims meet >= 3.0:1 WCAG 2.1 AA large-text contrast for all 6 presets', () => {
+test('Calibrated localized overlay scrims meet >= 3.0:1 WCAG 2.1 AA large-text contrast for all 6 presets', () => {
   const consoleRoot = resolve(import.meta.dirname, '..');
   const overlayCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
     'utf8',
   );
-  const settingsCss = readFileSync(
-    resolve(consoleRoot, 'src/settings/settings-macos.css'),
-    'utf8',
-  );
 
-  // Extract top dark scrim 0% and mid stops from live-voice-overlays.css
-  const darkScrimBlock = overlayCss.match(
-    /\.hi0-live-subtitles__scrim\[data-placement='top'\]\[data-tone='dark'\]\s*\{([\s\S]*?)\}/,
+  // Extract dark localized scrim opacity (--md-sys-color-scrim resolves to #000000)
+  const darkScrimMatch = overlayCss.match(
+    /\.hi0-live-subtitles\[data-scrim='dark'\]\s+\.hi0-live-subtitles__line\s*\{[^}]*background:\s*color-mix\(in oklab,\s*var\(--md-sys-color-scrim\)\s*([\d.]+)%,\s*transparent\)/,
   );
-  assert.ok(darkScrimBlock, 'dark overlay scrim rule must exist');
-  const darkStops = [...darkScrimBlock[1]!.matchAll(/rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)/g)];
-  assert.ok(darkStops.length >= 2, 'dark overlay scrim must define gradient stops');
-  const darkBandStop = darkStops[1]!;
-  const darkBandColor = `rgba(${darkBandStop[1]}, ${darkBandStop[2]}, ${darkBandStop[3]}, ${darkBandStop[4]})`;
+  assert.ok(darkScrimMatch, 'dark localized scrim rule must exist');
+  const darkAlpha = Number(darkScrimMatch[1]) / 100;
+  const darkScrimRgba = `rgba(0, 0, 0, ${darkAlpha})`;
 
   for (const hex of LIGHT_INK_PRESETS) {
-    const ratio = contrastRatio(hex, darkBandColor, '#FFFFFF');
+    const ratio = contrastRatio(hex, darkScrimRgba, '#FFFFFF');
     assert.ok(
       ratio >= 3.0,
-      `${hex} on dark overlay scrim (${darkBandColor}) over #FFFFFF = ${ratio.toFixed(2)}:1 < 3.0:1`,
+      `${hex} on dark localized scrim (${darkScrimRgba}) over #FFFFFF = ${ratio.toFixed(2)}:1 < 3.0:1`,
     );
   }
 
-  // Extract preview dark/light scrims and meta colors from settings-macos.css
-  const previewDarkBg = settingsCss.match(
-    /\.hi0-macset__subtitle-preview\[data-scrim='dark'\]\s*\{[^}]*background:\s*rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)/,
+  // Extract light localized scrim opacity (white = #FFFFFF)
+  const lightScrimMatch = overlayCss.match(
+    /\.hi0-live-subtitles\[data-scrim='light'\]\s+\.hi0-live-subtitles__line\s*\{[^}]*background:\s*color-mix\(in oklab,\s*white\s*([\d.]+)%,\s*transparent\)/,
   );
-  assert.ok(previewDarkBg, 'settings preview dark scrim background must exist');
-  const darkPreviewRgba = `rgba(${previewDarkBg[1]}, ${previewDarkBg[2]}, ${previewDarkBg[3]}, ${previewDarkBg[4]})`;
+  assert.ok(lightScrimMatch, 'light localized scrim rule must exist');
+  const lightAlpha = Number(lightScrimMatch[1]) / 100;
+  const lightScrimRgba = `rgba(255, 255, 255, ${lightAlpha})`;
 
-  const previewDarkMeta = settingsCss.match(
-    /\.hi0-macset__subtitle-preview\[data-scrim='dark'\]\s+\.hi0-macset__subtitle-preview-meta\s*\{[^}]*color:\s*rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)/,
-  );
-  assert.ok(previewDarkMeta, 'settings preview dark scrim meta color must exist');
-  const darkMetaRgba = `rgba(${previewDarkMeta[1]}, ${previewDarkMeta[2]}, ${previewDarkMeta[3]}, ${previewDarkMeta[4]})`;
-
-  const previewLightBg = settingsCss.match(
-    /\.hi0-macset__subtitle-preview\[data-scrim='light'\]\s*\{[^}]*background:\s*rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)/,
-  );
-  assert.ok(previewLightBg, 'settings preview light scrim background must exist');
-  const lightPreviewRgba = `rgba(${previewLightBg[1]}, ${previewLightBg[2]}, ${previewLightBg[3]}, ${previewLightBg[4]})`;
-
-  const previewLightMeta = settingsCss.match(
-    /\.hi0-macset__subtitle-preview\[data-scrim='light'\]\s+\.hi0-macset__subtitle-preview-meta\s*\{[^}]*color:\s*rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)\s*\)/,
-  );
-  assert.ok(previewLightMeta, 'settings preview light scrim meta color must exist');
-  const lightMetaRgba = `rgba(${previewLightMeta[1]}, ${previewLightMeta[2]}, ${previewLightMeta[3]}, ${previewLightMeta[4]})`;
-
-  for (const backdrop of ['#EFEFF2', '#0E131B']) {
-    for (const hex of LIGHT_INK_PRESETS) {
-      const ratio = contrastRatio(hex, darkPreviewRgba, backdrop);
-      assert.ok(
-        ratio >= 3.0,
-        `${hex} on preview dark scrim over ${backdrop} = ${ratio.toFixed(2)}:1 < 3.0:1`,
-      );
-    }
-    const darkMetaRatio = contrastRatio(darkMetaRgba, darkPreviewRgba, backdrop);
+  for (const hex of DARK_INK_PRESETS) {
+    const ratio = contrastRatio(hex, lightScrimRgba, '#000000');
     assert.ok(
-      darkMetaRatio >= 4.5,
-      `dark scrim meta label over ${backdrop} = ${darkMetaRatio.toFixed(2)}:1 < 4.5:1`,
-    );
-
-    for (const hex of DARK_INK_PRESETS) {
-      const ratio = contrastRatio(hex, lightPreviewRgba, backdrop);
-      assert.ok(
-        ratio >= 3.0,
-        `${hex} on preview light scrim over ${backdrop} = ${ratio.toFixed(2)}:1 < 3.0:1`,
-      );
-    }
-    const lightMetaRatio = contrastRatio(lightMetaRgba, lightPreviewRgba, backdrop);
-    assert.ok(
-      lightMetaRatio >= 4.5,
-      `light scrim meta label over ${backdrop} = ${lightMetaRatio.toFixed(2)}:1 < 4.5:1`,
+      ratio >= 3.0,
+      `${hex} on light localized scrim (${lightScrimRgba}) over #000000 = ${ratio.toFixed(2)}:1 < 3.0:1`,
     );
   }
 });

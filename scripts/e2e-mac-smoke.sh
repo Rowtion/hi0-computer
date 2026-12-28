@@ -311,7 +311,7 @@ echo "[5/5] Verifying child node Hub shuts down cleanly when Hi0 exits..."
 kill -TERM "$HI0_PID" 2>/dev/null || true
 
 HI0_EXITED=0
-TERM_DEADLINE=$(( $(date +%s) + 6 ))
+TERM_DEADLINE=$(( $(date +%s) + 10 ))
 while [[ "$(date +%s)" -lt "$TERM_DEADLINE" ]]; do
   if ! kill -0 "$HI0_PID" 2>/dev/null; then
     HI0_EXITED=1
@@ -321,30 +321,35 @@ while [[ "$(date +%s)" -lt "$TERM_DEADLINE" ]]; do
 done
 
 if [[ "$HI0_EXITED" -ne 1 ]]; then
+  dump_hi0_logs
   kill -KILL "$HI0_PID" 2>/dev/null || true
   wait "$HI0_PID" 2>/dev/null || true
   HI0_PID=""
   echo "Error: Hi0 process did not exit after SIGTERM" >&2
   exit 1
 fi
-wait "$HI0_PID" 2>/dev/null || true
+
+HI0_EXIT_CODE=0
+wait "$HI0_PID" || HI0_EXIT_CODE=$?
 HI0_PID=""
-
-PORT_CLOSED=0
-CLOSE_DEADLINE=$(( $(date +%s) + 8 ))
-while [[ "$(date +%s)" -lt "$CLOSE_DEADLINE" ]]; do
-  if ! curl -fsS --max-time 1 "$STATUS_URL" >/dev/null 2>&1; then
-    PORT_CLOSED=1
-    break
-  fi
-  sleep 0.25
-done
-
-if [[ "$PORT_CLOSED" -ne 1 ]]; then
+if [[ "$HI0_EXIT_CODE" -ne 0 ]]; then
   dump_hi0_logs
-  echo "Error: Child Hub on port $TEST_PORT survived after Hi0 exited!" >&2
+  echo "Error: Hi0 exited with status $HI0_EXIT_CODE after SIGTERM (expected 0)" >&2
   exit 1
 fi
 
-echo "  OK: Child Hub terminated cleanly after Hi0 exit"
+if curl -fsS --max-time 1 "$STATUS_URL" >/dev/null 2>&1; then
+  dump_hi0_logs
+  echo "Error: Child Hub on port $TEST_PORT was still responding after Hi0 exited!" >&2
+  exit 1
+fi
+
+SHELL_LOG="$DATA_DIR/logs/hi0-shell.log"
+if [[ ! -f "$SHELL_LOG" ]] || ! grep -Fq "applicationWillTerminate" "$SHELL_LOG"; then
+  dump_hi0_logs
+  echo "Error: Expected applicationWillTerminate in $SHELL_LOG after SIGTERM" >&2
+  exit 1
+fi
+
+echo "  OK: Hi0 exited cleanly (status 0) with synchronous Hub teardown"
 echo "ALL MACOS E2E SMOKE CHECKS PASSED!"

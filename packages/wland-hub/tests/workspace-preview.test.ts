@@ -1584,13 +1584,19 @@ test('Wave 1 workspace-preview: /new-tab responds live to prefers-color-scheme a
     const cssRes = await fetch(`${preview.getOrigin()}${SPACE_PREVIEW_ROUTE_PREFIX}${htmlToken}/out/deck/style.css`);
     assert.equal(cssRes.status, 200);
 
-    // Non-HTML files (SVG, PDF, TXT) serve with safe MIME + cross-origin CORP (for opaque sandboxed Quick Look iframes)
-    // and omit restrictive loopback-only frame-ancestors so embedded MCP App sidebars can preview deliverables cleanly.
+    // Active SVG previews serve with safe MIME + cross-origin CORP (for opaque sandboxed Quick Look iframes)
+    // and strict script-blocking confinement CSP while omitting loopback-only frame-ancestors when no extra
+    // ancestors are configured so embedded MCP App sidebars can preview deliverables cleanly.
     const svgRes = await fetch(svgUrl, { headers: { Origin: 'null' } });
     assert.equal(svgRes.status, 200);
     assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
     assert.equal(svgRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
-    assert.equal(svgRes.headers.get('content-security-policy'), null);
+    const previewOrigin = preview.getOrigin();
+    assert.ok(previewOrigin);
+    assert.equal(
+      svgRes.headers.get('content-security-policy'),
+      `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${previewOrigin} data: blob:; font-src ${previewOrigin} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'`,
+    );
 
     // Untrusted non-null cross-origins remain blocked with 403
     const evilOriginRes = await fetch(svgUrl, { headers: { Origin: 'https://evil.example' } });
@@ -1599,10 +1605,12 @@ test('Wave 1 workspace-preview: /new-tab responds live to prefers-color-scheme a
     const pdfRes = await fetch(pdfUrl);
     assert.equal(pdfRes.status, 200);
     assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+    assert.equal(pdfRes.headers.get('content-security-policy'), null);
 
     const txtRes = await fetch(txtUrl);
     assert.equal(txtRes.status, 200);
     assert.equal(txtRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(txtRes.headers.get('content-security-policy'), null);
     assert.equal(await txtRes.text(), 'hello quicklook');
 
     // Exact-file token for notes.txt MUST NOT read sibling.txt in the same folder
@@ -2063,6 +2071,88 @@ test('Async preview streaming: HTML CSP confinement and streamed hi0_ql=1 QuickL
     const txtQlRes = await fetch(`${txtUrl}?hi0_ql=1`);
     assert.equal(txtQlRes.status, 200);
     assert.equal(await txtQlRes.text(), 'plain text');
+  } finally {
+    await preview.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Security Gate P1-S5: enforces confinement CSP on XHTML, SVG, and XML previews without breaking XHTML markup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-preview-active-csp-'));
+  const spaceDir = join(root, 'space');
+  mkdirSync(join(spaceDir, 'out'), { recursive: true });
+  const xhtmlBody =
+    '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1>XHTML</h1></body></html>';
+  const svgBody = '<svg xmlns="http://www.w3.org/2000/svg"><style>circle{fill:red}</style><circle r="5"/></svg>';
+  const xmlBody = '<?xml version="1.0" encoding="UTF-8"?><root><item>ok</item></root>';
+  writeFileSync(join(spaceDir, 'out', 'probe.xhtml'), xhtmlBody, 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'probe.svg'), svgBody, 'utf8');
+  writeFileSync(join(spaceDir, 'out', 'probe.xml'), xmlBody, 'utf8');
+
+  let extraAncestors: string[] = [];
+  const preview = createWorkspacePreviewController({
+    getWorkspaceDir: () => spaceDir,
+    getAllowedFrameAncestors: () => extraAncestors,
+  });
+  const bound = await preview.start();
+  const previewOrigin = `http://127.0.0.1:${bound.port}`;
+  const expectedXmlSvgBaseCsp = `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${previewOrigin} data: blob:; font-src ${previewOrigin} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'`;
+
+  try {
+    // 1. .xhtml via resolveWorkspaceHtmlUrl gets full P1-S5 confinement CSP (including frame-ancestors)
+    const xhtmlHtmlUrl = preview.resolveWorkspaceHtmlUrl('file:///workspace/out/probe.xhtml');
+    assert.ok(xhtmlHtmlUrl);
+    const xhtmlHtmlRes = await fetch(xhtmlHtmlUrl);
+    assert.equal(xhtmlHtmlRes.status, 200);
+    assert.equal(xhtmlHtmlRes.headers.get('content-type'), 'application/xhtml+xml; charset=utf-8');
+    const xhtmlHtmlCsp = xhtmlHtmlRes.headers.get('content-security-policy') ?? '';
+    assert.equal(
+      xhtmlHtmlCsp,
+      `default-src ${previewOrigin} data: blob:; script-src 'unsafe-inline' ${previewOrigin} blob:; style-src 'unsafe-inline' ${previewOrigin}; img-src ${previewOrigin} data: blob:; font-src ${previewOrigin} data:; media-src ${previewOrigin} data: blob:; connect-src ${previewOrigin}; form-action 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*`,
+    );
+    assert.equal(await xhtmlHtmlRes.text(), xhtmlBody);
+
+    // 2. .xhtml via issueFilePreviewUrl gets full P1-S5 confinement CSP and does NOT inject ?hi0_ql=1 <script>
+    const xhtmlFileUrl = preview.issueFilePreviewUrl(spaceDir, 'out/probe.xhtml');
+    assert.ok(xhtmlFileUrl);
+    const xhtmlFileRes = await fetch(`${xhtmlFileUrl}?hi0_ql=1`);
+    assert.equal(xhtmlFileRes.status, 200);
+    assert.equal(xhtmlFileRes.headers.get('content-type'), 'application/xhtml+xml; charset=utf-8');
+    assert.equal(xhtmlFileRes.headers.get('content-security-policy'), xhtmlHtmlCsp);
+    const xhtmlQlBody = await xhtmlFileRes.text();
+    assert.equal(xhtmlQlBody, xhtmlBody);
+    assert.equal(xhtmlQlBody.includes('hi0-quicklook-escape'), false);
+
+    // 3. .svg and .xml via issueFilePreviewUrl get strict script-blocking confinement CSP without frame-ancestors when extraAncestors is empty
+    const svgUrl = preview.issueFilePreviewUrl(spaceDir, 'out/probe.svg');
+    const xmlUrl = preview.issueFilePreviewUrl(spaceDir, 'out/probe.xml');
+    assert.ok(svgUrl && xmlUrl);
+
+    const svgRes = await fetch(svgUrl);
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
+    assert.equal(svgRes.headers.get('content-security-policy'), expectedXmlSvgBaseCsp);
+
+    const xmlRes = await fetch(xmlUrl);
+    assert.equal(xmlRes.status, 200);
+    assert.equal(xmlRes.headers.get('content-type'), 'application/xml; charset=utf-8');
+    assert.equal(xmlRes.headers.get('content-security-policy'), expectedXmlSvgBaseCsp);
+
+    // 4. When extra frame ancestors are configured, .svg and .xml append frame-ancestors while keeping strict script/egress confinement
+    extraAncestors = ['https://claude.ai'];
+    const svgFramedRes = await fetch(svgUrl);
+    assert.equal(svgFramedRes.status, 200);
+    assert.equal(
+      svgFramedRes.headers.get('content-security-policy'),
+      `${expectedXmlSvgBaseCsp}; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* https://claude.ai`,
+    );
+
+    const xmlFramedRes = await fetch(xmlUrl);
+    assert.equal(xmlFramedRes.status, 200);
+    assert.equal(
+      xmlFramedRes.headers.get('content-security-policy'),
+      `${expectedXmlSvgBaseCsp}; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* https://claude.ai`,
+    );
   } finally {
     await preview.close();
     rmSync(root, { recursive: true, force: true });

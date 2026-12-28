@@ -37,6 +37,26 @@ function writeOut(relPath, content) {
   return relPath;
 }
 
+function kebabCase(key) {
+  return key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+function renderM3ColorVars(m3, mode) {
+  if (!m3) return [];
+  const elev = tokens.m3?.elevation?.[mode];
+  return [
+    `  /* Material Design 3 Semantic Color Roles (${mode}, 49 canonical tokens) */`,
+    ...Object.entries(m3).map(([k, v]) => `  --md-sys-color-${kebabCase(k)}: ${v};`),
+    ...(elev
+      ? [
+          `  --md-sys-elevation-1: ${elev.level1};`,
+          `  --md-sys-elevation-2: ${elev.level2};`,
+          `  --md-sys-elevation-3: ${elev.level3};`,
+        ]
+      : []),
+  ];
+}
+
 function renderThemeVars(t, mode) {
   return [
     `  color-scheme: ${mode};`,
@@ -73,10 +93,37 @@ function renderThemeVars(t, mode) {
     `  --hi0-shadow-resting: ${t.shadow.resting};`,
     `  --hi0-shadow-raised: ${t.shadow.raised};`,
     `  --hi0-shadow-float: ${t.shadow.float};`,
+    ...(t.os
+      ? [
+          `  /* Unified Matte Tonal OS Shell Surface Tokens (${mode}) */`,
+          `  --hi0-os-surface-bg: ${t.os.surfaceBg};`,
+          `  --hi0-os-surface-bg-strong: ${t.os.surfaceBgStrong};`,
+          `  --hi0-os-surface-inner: ${t.os.surfaceInner};`,
+          `  --hi0-os-surface-inner-hover: ${t.os.surfaceInnerHover};`,
+          `  --hi0-os-surface-border: ${t.os.surfaceBorder};`,
+          `  --hi0-os-surface-hairline: ${t.os.surfaceHairline};`,
+          `  --hi0-os-surface-shadow: ${t.os.surfaceShadow};`,
+          `  --hi0-os-pill-bg: ${t.os.pillBg};`,
+          `  --hi0-os-pill-active-bg: ${t.os.pillActiveBg};`,
+          `  --hi0-os-pill-shadow: ${t.os.pillShadow};`,
+          `  --hi0-os-thumb-border: ${t.os.thumbBorder};`,
+          `  --hi0-os-thumb-shadow: ${t.os.thumbShadow};`,
+          `  --hi0-os-thumb-hover-shadow: ${t.os.thumbHoverShadow};`,
+          `  --hi0-os-thumb-filter: ${t.os.thumbFilter};`,
+          `  --hi0-os-thumb-vignette: ${t.os.thumbVignette};`,
+          `  --hi0-os-scrim: ${t.os.scrim};`,
+          `  --hi0-os-scroll-fade: ${t.os.scrollFade};`,
+          `  --hi0-os-scroll-fade-top: ${t.os.scrollFadeTop};`,
+          `  --hi0-os-chat-user-bg: ${t.os.chatUserBg};`,
+          `  --hi0-os-chat-user-ink: ${t.os.chatUserInk};`,
+          `  --hi0-os-composer-bg: ${t.os.composerBg};`,
+        ]
+      : []),
     `  /* Switch 2 Borderless Minimalist Icon System (Zero Base Plate) */`,
     `  --hi0-icon-neutral: ${t.icon.neutral};`,
     `  --hi0-icon-terminal: ${t.icon.terminal};`,
     `  --hi0-icon-fill-opacity: ${t.icon.fillOpacity};`,
+    ...renderM3ColorVars(t.m3, mode),
     ...(t.handoff
       ? [
           `  /* Warning Handoff & Approval Banner Tokens (${mode}) */`,
@@ -145,12 +192,13 @@ function renderArcBridgeVars(t, mode) {
     `  --control-height-sm: ${tokens.control.height.sm};`,
     `  --control-height-md: ${tokens.control.height.md};`,
     `  --control-height-lg: ${tokens.control.height.lg};`,
-    `  --radius-control: ${tokens.radius.sm};`,
-    `  --radius-panel: ${tokens.radius.md};`,
-    `  --radius-surface: ${tokens.radius.lg};`,
+    `  --radius-control: ${tokens.m3?.shape?.md ?? tokens.radius.md};`,
+    `  --radius-panel: ${tokens.m3?.shape?.xl ?? tokens.radius.xl};`,
+    `  --radius-surface: ${tokens.m3?.shape?.xlIncreased ?? tokens.radius.xl};`,
     `  --shadow-resting: ${t.shadow.resting};`,
     `  --shadow-raised: ${t.shadow.raised};`,
     `  --shadow-floating: ${t.shadow.float};`,
+    ...renderM3ColorVars(t.m3, mode),
   ].join('\n');
 }
 
@@ -183,11 +231,12 @@ function renderDarkObsidianScopeVars(darkTheme, obsidian) {
     `  --hi0-warning-soft: ${darkTheme.signal.warningSoft};`,
     `  --hi0-success: ${darkTheme.signal.success};`,
     `  --hi0-success-soft: ${darkTheme.signal.successSoft};`,
+    ...renderM3ColorVars(darkTheme.m3, 'dark'),
   ].join('\n');
 }
 
 function buildConsoleTokensCss() {
-  const { typography, space, radius, control, layout, motion, signature, focus, themes, scopes } = tokens;
+  const { typography, space, radius, control, layout, motion, signature, focus, m3, themes, scopes } = tokens;
   const localeBlocks = Object.entries(typography.locales || {})
     .map(
       ([lang, fonts]) => `:root:lang(${lang}) {
@@ -244,6 +293,29 @@ function buildConsoleTokensCss() {
   --radius-xl: ${radius.xl};
   --radius-pill: ${radius.pill};
 
+  /* Material Design 3 Shape, State-Layer, and Motion Scales */
+  --md-sys-shape-corner-none: ${m3?.shape?.none ?? '0px'};
+  --md-sys-shape-corner-xs: ${m3?.shape?.xs ?? '4px'};
+  --md-sys-shape-corner-sm: ${m3?.shape?.sm ?? '8px'};
+  --md-sys-shape-corner-md: ${m3?.shape?.md ?? '12px'};
+  --md-sys-shape-corner-lg: ${m3?.shape?.lg ?? '16px'};
+  --md-sys-shape-corner-lg-increased: ${m3?.shape?.lgIncreased ?? '20px'};
+  --md-sys-shape-corner-xl: ${m3?.shape?.xl ?? '24px'};
+  --md-sys-shape-corner-xl-increased: ${m3?.shape?.xlIncreased ?? '28px'};
+  --md-sys-shape-corner-full: ${m3?.shape?.full ?? '9999px'};
+
+  --md-sys-state-hover: ${m3?.stateLayer?.hover ?? '8%'};
+  --md-sys-state-focus: ${m3?.stateLayer?.focus ?? '10%'};
+  --md-sys-state-pressed: ${m3?.stateLayer?.pressed ?? '10%'};
+  --md-sys-state-dragged: ${m3?.stateLayer?.dragged ?? '16%'};
+
+  --md-sys-motion-easing-standard: ${m3?.motion?.easingStandard ?? 'cubic-bezier(0.2, 0, 0, 1)'};
+  --md-sys-motion-easing-emphasized-decelerate: ${m3?.motion?.easingEmphasizedDecelerate ?? 'cubic-bezier(0.05, 0.7, 0.1, 1)'};
+  --md-sys-motion-easing-emphasized-accelerate: ${m3?.motion?.easingEmphasizedAccelerate ?? 'cubic-bezier(0.3, 0, 0.8, 0.15)'};
+  --md-sys-motion-duration-short: ${m3?.motion?.durationShort ?? '150ms'};
+  --md-sys-motion-duration-medium: ${m3?.motion?.durationMedium ?? '250ms'};
+  --md-sys-motion-duration-long: ${m3?.motion?.durationLong ?? '400ms'};
+
   --hi0-target-min: ${control.targetMin};
   --hi0-control-h-sm: ${control.height.sm};
   --hi0-control-h-md: ${control.height.md};
@@ -265,6 +337,7 @@ function buildConsoleTokensCss() {
 
   --hi0-iridescent: ${signature.iridescentGradient};
   --hi0-glass-blur: ${signature.glassBlur};
+  --hi0-os-surface-blur: ${signature.osSurfaceBlur ?? 'none'};
 
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};
@@ -306,6 +379,15 @@ ${renderArcBridgeVars(themes.dark, 'dark')}
 :root[data-theme="light"] .arc-ui,
 [data-hi0-theme="light"] .arc-ui {
 ${renderArcBridgeVars(themes.light, 'light')}
+}
+
+[data-hi0-scope="dark-obsidian"].arc-ui,
+[data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"].arc-ui,
+:root[data-theme="light"] [data-hi0-scope="dark-obsidian"] .arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"].arc-ui,
+:root[data-theme="light"] [data-hi0-theme="dark"] .arc-ui {
+${renderArcBridgeVars(themes.dark, 'dark')}
 }
 `;
 }

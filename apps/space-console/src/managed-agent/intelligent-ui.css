@@ -1578,6 +1578,7 @@
 .hi0-iui__table-wrap {
   overflow: auto;
   max-block-size: min(460px, 65vh);
+  scroll-padding-block-start: 44px;
   border-radius: 10px;
   border: 1px solid var(--hi0-border);
   background: var(--hi0-card);

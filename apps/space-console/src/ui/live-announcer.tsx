@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 
-export type AnnouncePoliteness = 'polite' | 'assertive';
+type AnnouncePoliteness = 'polite' | 'assertive';
 
 export interface AnnounceOptions {
   politeness?: AnnouncePoliteness;

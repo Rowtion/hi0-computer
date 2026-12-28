@@ -13,7 +13,7 @@ export function isLocalPortAvailable(port: number, host = '127.0.0.1'): Promise<
   });
 }
 
-export function pickEphemeralLocalPort(host = '127.0.0.1'): Promise<number> {
+function pickEphemeralLocalPort(host = '127.0.0.1'): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = createServer();
     srv.unref();

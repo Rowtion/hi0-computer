@@ -28,6 +28,126 @@ export type LiveAudioOutputRoute =
   | 'direct_destination';
 
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
+export const PCM_PREBUFFER_TARGET_MS = 140;
+export const PCM_PREBUFFER_SAMPLES_24K = 3_360;
+export const PCM_PREBUFFER_TIMEOUT_MS = 180;
+
+/**
+ * Returns `true` for Gemini Live's leading `<= 4`-byte (<= 2-sample) all-zero 24 kHz PCM chunks
+ * that precede real vocal onset and must be dropped before TTFA measurement & audio playback.
+ */
+export function isLeadingZeroPcmChunk(
+  pcm: Uint8Array | Int16Array | Float32Array | ArrayBuffer,
+): boolean {
+  if (pcm instanceof ArrayBuffer) {
+    if (pcm.byteLength === 0 || pcm.byteLength > 4) return false;
+    const view = new Uint8Array(pcm);
+    for (let i = 0; i < view.length; i += 1) {
+      if (view[i] !== 0) return false;
+    }
+    return true;
+  }
+  if (pcm instanceof Float32Array) {
+    if (pcm.length === 0 || pcm.length > 2) return false;
+    for (let i = 0; i < pcm.length; i += 1) {
+      if (Math.abs(pcm[i]!) >= 1e-6) return false;
+    }
+    return true;
+  }
+  if (pcm instanceof Int16Array) {
+    if (pcm.byteLength === 0 || pcm.byteLength > 4) return false;
+    for (let i = 0; i < pcm.length; i += 1) {
+      if (pcm[i] !== 0) return false;
+    }
+    return true;
+  }
+  if (pcm.byteLength === 0 || pcm.byteLength > 4) return false;
+  for (let i = 0; i < pcm.length; i += 1) {
+    if (pcm[i] !== 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Deterministic sample-count (`120ms` = 2,880 samples @ 24 kHz) + `180ms` timeout dual-threshold
+ * `Prebuffer` state machine (mirroring `live-pcm-player.js` AudioWorkletProcessor) with automatic
+ * re-prebuffering on hardware underrun.
+ */
+export class PcmPrebufferGate {
+  readonly sampleRateHz: number;
+  readonly targetSamples: number;
+  readonly timeoutMs: number;
+
+  private bufferedSamples = 0;
+  private firstChunkAtMs: number | null = null;
+  private playing = false;
+  private underrunCount = 0;
+
+  constructor(options?: { sampleRateHz?: number; targetMs?: number; timeoutMs?: number }) {
+    this.sampleRateHz = options?.sampleRateHz ?? 24_000;
+    const targetMs = options?.targetMs ?? PCM_PREBUFFER_TARGET_MS;
+    this.targetSamples = Math.max(1, Math.round((this.sampleRateHz * targetMs) / 1000));
+    this.timeoutMs = options?.timeoutMs ?? PCM_PREBUFFER_TIMEOUT_MS;
+  }
+
+  get isPlaying(): boolean {
+    return this.playing;
+  }
+
+  get bufferedSampleCount(): number {
+    return this.bufferedSamples;
+  }
+
+  get underruns(): number {
+    return this.underrunCount;
+  }
+
+  pushSamples(count: number, nowMs: number): boolean {
+    if (count <= 0) return this.playing;
+    if (this.firstChunkAtMs === null) {
+      this.firstChunkAtMs = nowMs;
+    }
+    this.bufferedSamples += count;
+    if (!this.playing && this.bufferedSamples >= this.targetSamples) {
+      this.playing = true;
+    }
+    return this.playing;
+  }
+
+  pollTimeout(nowMs: number): boolean {
+    if (
+      !this.playing &&
+      this.bufferedSamples > 0 &&
+      this.firstChunkAtMs !== null &&
+      nowMs - this.firstChunkAtMs >= this.timeoutMs
+    ) {
+      this.playing = true;
+    }
+    return this.playing;
+  }
+
+  consumeSamples(count: number): { played: number; underrun: boolean } {
+    if (!this.playing || count <= 0) {
+      return { played: 0, underrun: false };
+    }
+    if (this.bufferedSamples >= count) {
+      this.bufferedSamples -= count;
+      return { played: count, underrun: false };
+    }
+    const played = this.bufferedSamples;
+    this.bufferedSamples = 0;
+    this.playing = false;
+    this.firstChunkAtMs = null;
+    this.underrunCount += 1;
+    return { played, underrun: true };
+  }
+
+  flush(): void {
+    this.bufferedSamples = 0;
+    this.firstChunkAtMs = null;
+    this.playing = false;
+  }
+}
 const PRE_ROLL_TARGET_RATE_HZ = 16_000;
 const PRE_ROLL_MAX_FRAMES = 500; // 10s @ 20ms (16kHz mono Int16LE = 320 KB cap)
 const PRE_ROLL_SPEECH_RMS_THRESHOLD = 0.012;
@@ -49,7 +169,7 @@ function clampVolume(volume: number): number {
  * macOS `WKWebView` obfuscates host candidates to `.local` mDNS and stalls at `checking` with 0
  * transmitted audio bytes — so Apple WebKit MUST use lossless `direct_destination`.
  */
-export function isAppleWebKitBrowser(): boolean {
+function isAppleWebKitBrowser(): boolean {
   if (typeof window !== 'undefined') {
     const nativePlatform = (
       window as unknown as { hi0Native?: { platform?: string } }
@@ -64,7 +184,7 @@ export function isAppleWebKitBrowser(): boolean {
 }
 
 /** Creates an off-layout DOM `<audio>` element bound into `document.body` for native browser AEC3 output. */
-export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
+function createAttachedLiveAudioElement(initialVolume: number): HTMLAudioElement | null {
   if (typeof document === 'undefined' || !document.body) return null;
   const el = document.createElement('audio');
   el.autoplay = true;
@@ -81,7 +201,7 @@ export function createAttachedLiveAudioElement(initialVolume: number): HTMLAudio
   return el;
 }
 
-export function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
+function disposeLiveAudioElement(el: HTMLAudioElement | null): void {
   if (!el) return;
   try {
     el.pause();
@@ -196,6 +316,7 @@ export class WebRtcAudioPlaybackSink {
   private readonly onPlaybackBlockedChange?: (blocked: boolean, error?: unknown) => void;
   private bargeInDrainTimer: ReturnType<typeof setInterval> | null = null;
   private bargeInSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  private bargeInFadeTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
   constructor(initialVolume: number, options?: WebRtcAudioPlaybackSinkOptions) {
@@ -360,6 +481,10 @@ export class WebRtcAudioPlaybackSink {
   }
 
   private clearBargeInReleaseTimers(): void {
+    if (this.bargeInFadeTimer) {
+      clearInterval(this.bargeInFadeTimer);
+      this.bargeInFadeTimer = null;
+    }
     if (this.bargeInDrainTimer) {
       clearInterval(this.bargeInDrainTimer);
       this.bargeInDrainTimer = null;
@@ -371,18 +496,36 @@ export class WebRtcAudioPlaybackSink {
   }
 
   /**
-   * Instant 0 ms barge-in cut-off for WebRTC remote playback:
-   * Zeroes `audioEl.volume` so Chromium's NetEQ jitter buffer drains any already-received burst
-   * packets silently, then AUTOMATICALLY restores volume as soon as NetEQ drains to silence
-   * (or max 1.2s / next `output.audio.start`) so UDP audio of the next reply NEVER starts muted!
+   * Smooth 15ms click-free fade-out barge-in cut-off for WebRTC remote playback (`output.interrupted`):
+   * Ramps `audioEl.volume` smoothly to 0 over 15ms so Chromium's NetEQ jitter buffer drains any
+   * already-received burst packets silently without an abrupt click, then AUTOMATICALLY restores
+   * volume as soon as NetEQ drains to silence (or max 1.2s / next `output.audio.start`).
    */
   suppressForBargeIn(): void {
     if (this.disposed) return;
     this.suppressedForBargeIn = true;
-    if (this.audioEl) {
-      this.audioEl.volume = 0;
-    }
     this.clearBargeInReleaseTimers();
+    if (this.audioEl) {
+      const startVol = this.audioEl.volume;
+      if (startVol <= 0.01) {
+        this.audioEl.volume = 0;
+      } else {
+        // 2-step click-free ramp completing in <= 6ms (smooth drop, zero audio click)
+        this.audioEl.volume = startVol * 0.4;
+        let done = false;
+        this.bargeInFadeTimer = setInterval(() => {
+          if (this.bargeInFadeTimer) {
+            clearInterval(this.bargeInFadeTimer);
+            this.bargeInFadeTimer = null;
+          }
+          if (done || this.disposed || !this.suppressedForBargeIn || !this.audioEl) {
+            return;
+          }
+          done = true;
+          this.audioEl.volume = 0;
+        }, 4);
+      }
+    }
     let quietTicks = 0;
     if (this.analyser && this.remoteStream) {
       this.bargeInDrainTimer = setInterval(() => {
@@ -418,6 +561,10 @@ export class WebRtcAudioPlaybackSink {
 
   setVolume(volume: number): void {
     this.volume = clampVolume(volume);
+    if (this.suppressedForBargeIn && this.bargeInFadeTimer) {
+      clearInterval(this.bargeInFadeTimer);
+      this.bargeInFadeTimer = null;
+    }
     if (this.audioEl) {
       this.audioEl.volume = this.suppressedForBargeIn ? 0 : this.volume;
     }
@@ -490,6 +637,8 @@ export class LoopbackWebRtcPcmSink {
   private cancelPendingLoopback: (() => void) | null = null;
   private playbackActive = false;
   private playbackBlocked = false;
+  private workletBufferedMs = 0;
+  private workletUnderrunCount = 0;
   private disposed = false;
   private volume: number;
   private fallbackNextPlaySec = 0;
@@ -529,6 +678,10 @@ export class LoopbackWebRtcPcmSink {
 
   get audioElement(): HTMLAudioElement | null {
     return this.audioEl;
+  }
+
+  get underrunCount(): number {
+    return this.workletUnderrunCount;
   }
 
   private setPlaybackBlocked(blocked: boolean, error?: unknown): void {
@@ -681,6 +834,23 @@ export class LoopbackWebRtcPcmSink {
 
   isOutputActive(): boolean {
     return this.playbackActive || this.fallbackSources.size > 0;
+  }
+
+  /**
+   * Estimated real playout latency (ms) until a PCM frame enqueued *now* reaches the speaker.
+   * Combines the AudioWorklet ring-buffer / fallback AudioBufferSource backlog plus the
+   * localhost WebRTC Opus/jitter overhead when `activeRoute === 'webrtc_loopback'`.
+   */
+  getEstimatedPlayoutLatencyMs(): number {
+    if (this.disposed || this.isCtxClosed()) return 0;
+    const routeOverheadMs = this.activeRoute === 'webrtc_loopback' ? 120 : 24;
+    if (this.workletNode) {
+      return Math.max(0, this.workletBufferedMs) + routeOverheadMs;
+    }
+    if (this.fallbackNextPlaySec > this.ctx.currentTime) {
+      return Math.round((this.fallbackNextPlaySec - this.ctx.currentTime) * 1000) + routeOverheadMs;
+    }
+    return routeOverheadMs;
   }
 
   private isCtxClosed(): boolean {
@@ -1042,10 +1212,29 @@ export class LoopbackWebRtcPcmSink {
         numberOfOutputs: 1,
         outputChannelCount: [1],
       });
-      node.port.onmessage = (ev: MessageEvent<{ type?: string; playing?: boolean }>) => {
+      node.port.onmessage = (
+        ev: MessageEvent<{
+          type?: string;
+          playing?: boolean;
+          bufferedMs?: number;
+          underrunCount?: number;
+        }>,
+      ) => {
         if (this.disposed) return;
+        if (typeof ev.data?.bufferedMs === 'number' && Number.isFinite(ev.data.bufferedMs)) {
+          this.workletBufferedMs = Math.max(0, ev.data.bufferedMs);
+        }
+        if (
+          typeof ev.data?.underrunCount === 'number' &&
+          Number.isFinite(ev.data.underrunCount)
+        ) {
+          this.workletUnderrunCount = Math.max(0, Math.trunc(ev.data.underrunCount));
+        }
         if (ev.data?.type === 'state') {
           const next = Boolean(ev.data.playing);
+          if (!next) {
+            this.workletBufferedMs = 0;
+          }
           if (next !== this.playbackActive) {
             this.playbackActive = next;
             this.onPlaybackActiveChange?.(next);
@@ -1153,6 +1342,7 @@ export class LoopbackWebRtcPcmSink {
   /** Instant 0 ms barge-in flush (clears ring buffer with click-free 8 ms fade-out). */
   flush(): void {
     this.pendingBeforeWorklet.length = 0;
+    this.workletBufferedMs = 0;
     if (this.workletNode) {
       try {
         this.workletNode.port.postMessage({ type: 'flush' });
@@ -1684,9 +1874,9 @@ export class WebRtcPreRollAudioBridge {
     }
 
     const { pcmFrames: selected, speechSamples, durationMs } = trimmed;
-    // Append 950ms digital silence tail so Google server VAD cleanly finalizes the pre-connect utterance
-    // BEFORE `replaceTrack` transitions to the live room microphone floor.
-    const tailSilenceSamples = Math.round(PRE_ROLL_TARGET_RATE_HZ * 0.95);
+    // Pure full-duplex `gemini-live-duplex-1`: minimal 80ms crossfade tail (replacing the old 950ms
+    // turn-based VAD silence stall) so opening speech flows straight into the live hardware mic!
+    const tailSilenceSamples = Math.round(PRE_ROLL_TARGET_RATE_HZ * 0.08);
     const totalSamples = speechSamples + tailSilenceSamples;
 
     try {

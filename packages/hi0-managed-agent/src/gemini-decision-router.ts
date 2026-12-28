@@ -22,10 +22,10 @@ export const GOOGLE_AUTO_ROUTING_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'gemini-auto',
 ]);
 
-const DEFAULT_DECISION_TIMEOUT_MS = 300;
-const MIN_FALLBACK_BUDGET_MS = 120;
+const DEFAULT_DECISION_TIMEOUT_MS = 1_500;
+const MIN_FALLBACK_BUDGET_MS = 200;
 const DEFAULT_ENDPOINT_COOLDOWN_MS = 30_000;
-const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 1;
+const DEFAULT_ENDPOINT_FAILURE_THRESHOLD = 3;
 const DEFAULT_CARBON_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_CARBON_TURNS_PER_WINDOW = 12;
 const MAX_TRACKED_SESSIONS = 128;
@@ -186,9 +186,6 @@ const ROUTER_QUESTIONS: Record<string, DecisionNoulQuestionSpec> = {
   },
 };
 
-const HEURISTIC_COMPLEX_TASK_RE =
-  /(?:对比分析|深度分析|全面调研|架构|重构|根因|死锁|内存泄漏|并发|安全审计|形式化|推导|证明|财报|可视化看板|完整应用|可玩|\b(?:architect|architecture|refactor|root\s+cause|deadlock|race\s+condition|memory\s+leak|security\s+audit|formal|derive|prove|compare\s+and\s+analyze|multi[-\s]*step|interactive\s+app|dashboard)\b)/i;
-
 const HEURISTIC_EXPLICIT_DEEP_RE =
   /(?:深度思考|深入思考|穷尽排查|全面安全审计|形式化验证|彻底排查|\b(?:think\s+deeply|think\s+hard|exhaustive\s+(?:security\s+)?audit|formal\s+verification|thorough\s+root[-\s]*cause)\b)/i;
 
@@ -204,6 +201,55 @@ const FAST_PATH_SHORT_CONTINUATION_RE =
 const FAST_PATH_TRIVIAL_PROMPT_RE =
   /^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|晚安|谢谢(?:你|啦|了)?|感谢|多谢|好的|好哒|好滴|收到|明白|知道了|没问题|再见|拜拜|在吗|在么|ping|hi|hello|hey|hi\s+there|hello\s+there|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|thanks?(?:\s+you)?|thx|ty|ok|okay|got\s+it|sounds\s+good|sure|bye|goodbye|see\s+you)[\s!！?？.。,，~～]*$/i;
 
+export const GEMINI_PUBLIC_FALLBACK_MODEL = 'gemini-2.5-pro';
+
+const MODERN_GOOGLE_STACK_RE = /^(?:gemini-helium|gemini-4-[a-z0-9-]+)\b/i;
+const EXCLUDED_PUBLIC_GEMINI_MODEL_RE =
+  /(?:-tts\b|embedding|imagen|veo|-live\b|^gemini-aqa\b|robotics|lyria|genie|nano-banana|native-audio|computer-use)/i;
+
+export function hasModernGoogleStackModels(discoveredModels?: readonly string[]): boolean {
+  if (!discoveredModels || discoveredModels.length === 0) {
+    return false;
+  }
+  return discoveredModels.some((id) => MODERN_GOOGLE_STACK_RE.test(id.trim()));
+}
+
+function scorePublicGeminiChatModel(id: string): number {
+  const lower = id.toLowerCase();
+  if (/^gemini-3(?:\.\d+)?-pro\b/.test(lower)) return 0;
+  if (/^gemini-3(?:\.\d+)?-flash(?!-lite)\b/.test(lower)) return 1;
+  if (/^gemini-3\b|^gemini-3\./.test(lower)) return 2;
+  if (/^gemini-2\.5-pro\b/.test(lower)) return 10;
+  if (/^gemini-2\.5-flash(?!-lite)\b/.test(lower)) return 11;
+  if (/^gemini-2\.5-flash-lite\b/.test(lower)) return 12;
+  if (/^gemini-2\.5\b/.test(lower)) return 13;
+  if (/^gemini-2\.0\b/.test(lower)) return 20;
+  return 30;
+}
+
+export function resolveBestGeminiModelFromDiscovered(
+  discoveredModels?: readonly string[],
+): string {
+  const cleanDiscovered = (discoveredModels ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+
+  if (cleanDiscovered.length === 0) {
+    return GEMINI_PUBLIC_FALLBACK_MODEL;
+  }
+  if (hasModernGoogleStackModels(cleanDiscovered)) {
+    return 'auto';
+  }
+  const geminiChatModels = cleanDiscovered
+    .map((id, idx) => ({ id, idx }))
+    .filter(({ id }) => /^gemini-/i.test(id) && !EXCLUDED_PUBLIC_GEMINI_MODEL_RE.test(id))
+    .sort((a, b) => {
+      const diff = scorePublicGeminiChatModel(a.id) - scorePublicGeminiChatModel(b.id);
+      return diff !== 0 ? diff : a.idx - b.idx;
+    });
+  return geminiChatModels[0]?.id ?? GEMINI_PUBLIC_FALLBACK_MODEL;
+}
+
 export function isGoogleAutoModelAlias(model: string | null | undefined): boolean {
   if (typeof model !== 'string') return false;
   return GOOGLE_AUTO_ROUTING_MODEL_ALIASES.has(model.trim().toLowerCase());
@@ -212,9 +258,16 @@ export function isGoogleAutoModelAlias(model: string | null | undefined): boolea
 export function resolveEffectiveGoogleFallbackModel(
   configuredModel: string | null | undefined,
   fallback: string = GOOGLE_ROUTED_FAST_MODEL,
+  discoveredModels?: readonly string[],
 ): string {
   const trimmed = (configuredModel ?? '').trim();
   if (!trimmed || isGoogleAutoModelAlias(trimmed) || trimmed.toLowerCase() === 'gemini-4-argon') {
+    const nonEmptyDiscovered = (discoveredModels ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+    if (nonEmptyDiscovered.length > 0 && !hasModernGoogleStackModels(nonEmptyDiscovered)) {
+      return resolveBestGeminiModelFromDiscovered(nonEmptyDiscovered);
+    }
     return fallback;
   }
   return trimmed;
@@ -225,6 +278,7 @@ export function isGoogleIntelligentRoutingEnabled(
     providerId: ManagedProviderId;
     model: string;
     routingMode?: ManagedModelRoutingMode;
+    discoveredModels?: readonly string[];
   },
   isNativeGoogle: boolean,
 ): boolean {
@@ -232,6 +286,12 @@ export function isGoogleIntelligentRoutingEnabled(
     return false;
   }
   if (config.routingMode === 'direct') {
+    return false;
+  }
+  const nonEmptyDiscovered = (config.discoveredModels ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+  if (nonEmptyDiscovered.length > 0 && !hasModernGoogleStackModels(nonEmptyDiscovered)) {
     return false;
   }
   if (config.routingMode === 'official_google') {
@@ -326,26 +386,40 @@ export function evaluateHeuristicGoogleRouting(
       previousModel === GOOGLE_ROUTED_DEEP_MODEL) &&
     trimmed.length <= 64 &&
     HEURISTIC_SHORT_CONTINUATION_RE.test(trimmed);
+  const isTrivialGreeting =
+    imageCount === 0 &&
+    trimmed.length > 0 &&
+    trimmed.length <= 48 &&
+    FAST_PATH_TRIVIAL_PROMPT_RE.test(trimmed);
 
-  const needsFrontier =
+  const highConfidenceFrontier =
     explicitDeep ||
     userCorrection ||
     shortContinuationOnFrontier ||
     hasCodeFenceOrTrace ||
-    HEURISTIC_COMPLEX_TASK_RE.test(trimmed) ||
     trimmed.length >= 480 ||
     imageCount >= 2;
 
-  const deepEffort = explicitDeep || (hasCodeFenceOrTrace && HEURISTIC_COMPLEX_TASK_RE.test(trimmed));
+  const deepEffort = explicitDeep || hasCodeFenceOrTrace;
+
+  // Domain-agnostic fail-safe calibration:
+  // - Pure greetings/acknowledgments stay fast (`helium` / `low`).
+  // - Structural high-complexity signals (`explicitDeep`, `userCorrection`, code traces, long prompts)
+  //   score high confidence frontier.
+  // - Any other non-trivial prompt when `/v1beta/decisions` is unavailable reports genuine low
+  //   confidence (`noul: 0.35, confidence: 0.35`), triggering RouteLLM uncertainty escalation to
+  //   `gemini-4-neon (medium)` instead of blindly downgrading domain queries to `gemini-helium`.
+  const needsFrontierModel: GeminiNoulSignal = highConfidenceFrontier
+    ? { noul: 0.84, confidence: 0.78 }
+    : isTrivialGreeting
+      ? { noul: 0.08, confidence: 0.9 }
+      : { noul: 0.35, confidence: 0.35 };
 
   return {
-    needsFrontierModel: {
-      noul: needsFrontier ? 0.84 : 0.14,
-      confidence: 0.78,
-    },
+    needsFrontierModel,
     needsDeepThinkingEffort: {
-      noul: deepEffort ? 0.82 : 0.2,
-      confidence: 0.76,
+      noul: deepEffort ? 0.82 : isTrivialGreeting ? 0.05 : 0.25,
+      confidence: deepEffort || isTrivialGreeting ? 0.76 : 0.45,
     },
     explicitDeepOrAuditIntent: {
       noul: explicitDeep ? 0.86 : 0.06,

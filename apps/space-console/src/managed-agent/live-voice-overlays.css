@@ -341,76 +341,7 @@
   background: var(--hi0-control-hover);
 }
 
-/* ── Independent Frameless Skydive-Style Large Live Subtitles (glassBlur: 0px) ── */
-
-/* Edge-less cinema / iOS Lock Screen feather scrim — appears when occluded or on ink/surface polarity conflict */
-.hi0-live-subtitles__scrim {
-  position: fixed;
-  left: 0;
-  right: 0;
-  height: min(210px, 28vh);
-  z-index: var(--z-overlay-subtitles-scrim, 4540);
-  pointer-events: none;
-  user-select: none;
-  animation: hi0-subtitle-scrim-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'] {
-  top: 0;
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'] {
-  bottom: 0;
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'][data-tone='dark'] {
-  background: linear-gradient(
-    to bottom,
-    rgb(6 8 12 / 0.88) 0%,
-    rgb(6 8 12 / 0.8) 42%,
-    rgb(6 8 12 / 0.36) 72%,
-    rgb(6 8 12 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='top'][data-tone='light'] {
-  background: linear-gradient(
-    to bottom,
-    rgb(248 249 252 / 0.96) 0%,
-    rgb(248 249 252 / 0.95) 42%,
-    rgb(248 249 252 / 0.42) 72%,
-    rgb(248 249 252 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='dark'] {
-  background: linear-gradient(
-    to top,
-    rgb(6 8 12 / 0.88) 0%,
-    rgb(6 8 12 / 0.8) 42%,
-    rgb(6 8 12 / 0.36) 72%,
-    rgb(6 8 12 / 0) 100%
-  );
-}
-
-.hi0-live-subtitles__scrim[data-placement='bottom'][data-tone='light'] {
-  background: linear-gradient(
-    to top,
-    rgb(248 249 252 / 0.96) 0%,
-    rgb(248 249 252 / 0.95) 42%,
-    rgb(248 249 252 / 0.42) 72%,
-    rgb(248 249 252 / 0) 100%
-  );
-}
-
-@keyframes hi0-subtitle-scrim-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
+/* ── Independent Localized Live Subtitles (glassBlur: 0px, zero full-width dark curtain) ── */
 
 .hi0-live-subtitles {
   position: fixed;
@@ -425,9 +356,34 @@
   justify-content: center;
   text-align: center;
   font-family: var(--font-ui);
+  opacity: 1;
+  transition:
+    opacity 160ms var(--md-sys-motion-easing-standard),
+    left var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
+    right var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
 }
 
-:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top'] {
+.hi0-live-subtitles[data-hidden-by-popover='true'],
+:root:has(.hi0-workspace-strip-host[data-popover-open='true']) .hi0-live-subtitles {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hi0-live-subtitles[data-companion-open='true'] {
+  z-index: 4241;
+}
+
+.hi0-live-subtitles[data-companion-open='true'][data-companion-side='right'] {
+  left: 84px;
+  right: 424px;
+}
+
+.hi0-live-subtitles[data-companion-open='true'][data-companion-side='left'] {
+  left: 424px;
+  right: 84px;
+}
+
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-live-subtitles[data-placement='top']:not([data-top-banner='true']) {
   margin-top: 8px;
 }
 
@@ -445,23 +401,48 @@
 
 .hi0-live-subtitles__viewport {
   width: 100%;
-  max-width: min(760px, 100%);
-  /* Smooth 3-line rolling teleprompter viewport with Apple Music-style top air dissolution */
-  max-height: calc(1.46em * 3 + 6px);
-  overflow: hidden;
+  max-width: min(760px, calc(100vw - 48px));
+  /* Generous bleed cushion prevents text-shadow from ever being hard-clipped into a visible rectangle */
+  padding: 12px 16px;
+  margin: -12px -16px;
+  max-height: calc(1.46em * 3 + 30px);
+  overflow: visible;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
 
+.hi0-live-subtitles__viewport[data-scrolled='true'] {
+  overflow: hidden;
+}
+
+/* Layout-only 2-line rolling cap when an open window sits below: keeps the exact same
+   unified borderless cinema style (zero box, zero color/font morph) while aligning height
+   to 2 exact whole lines (1.42em >= CJK em-box) with zero vertical padding bleed so a
+   scrolled-off line never peeks half-sliced at the top edge. */
+.hi0-live-subtitles[data-window-below='true'] .hi0-live-subtitles__viewport {
+  box-sizing: border-box;
+  padding: 0 16px;
+  margin: 0 -16px;
+  max-height: calc(1.42em * 2);
+  overflow: hidden;
+  --hi0-subtitle-mask-mid: 4%;
+  --hi0-subtitle-mask-solid: 10%;
+}
+
+.hi0-live-subtitles[data-window-below='true'] .hi0-live-subtitles__line {
+  line-height: 1.42;
+}
+
 .hi0-live-subtitles[data-occluded='true'] .hi0-live-subtitles__viewport {
-  max-height: calc(1.42em * 2 + 4px);
+  max-width: min(540px, calc(100vw - 160px));
+  max-height: calc(1.44em * 2 + 42px);
 }
 
 @media (min-width: 1120px) {
-  .hi0-live-subtitles[data-placement='top']:not([data-occluded='true']) {
-    left: 340px;
-    right: 340px;
+  .hi0-live-subtitles[data-placement='top']:not([data-occluded='true']):not([data-companion-open='true']) {
+    left: 240px;
+    right: 240px;
   }
 }
 
@@ -469,34 +450,84 @@
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0%,
-    rgb(0 0 0 / 0.42) 18%,
-    black 42%,
+    rgb(0 0 0 / 0.42) var(--hi0-subtitle-mask-mid, 18%),
+    black var(--hi0-subtitle-mask-solid, 42%),
     black 100%
   );
   mask-image: linear-gradient(
     to bottom,
     transparent 0%,
-    rgb(0 0 0 / 0.42) 18%,
-    black 42%,
+    rgb(0 0 0 / 0.42) var(--hi0-subtitle-mask-mid, 18%),
+    black var(--hi0-subtitle-mask-solid, 42%),
     black 100%
   );
 }
 
 .hi0-live-subtitles__line {
   margin: 0;
+  display: inline-block;
+  flex-shrink: 0;
   max-width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   font-weight: 600;
   line-height: 1.46;
   letter-spacing: -0.015em;
   white-space: normal;
   text-wrap: pretty;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   word-break: break-word;
   transition:
     color 180ms ease,
+    background-color 180ms ease,
     text-shadow 180ms ease,
     font-size 140ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 180ms ease;
+}
+
+/* Local legibility cushion ONLY when an open window or workbench sits behind the subtitle strip */
+.hi0-live-subtitles[data-occluded='true'] .hi0-live-subtitles__line {
+  padding: 7px 16px;
+  border-radius: var(--radius-lg);
+  font-weight: 520;
+  line-height: 1.44;
+  letter-spacing: -0.01em;
+  background: color-mix(in oklab, var(--hi0-overlay) 92%, transparent);
+  border: 1px solid var(--hi0-border-subtle);
+  box-shadow: var(--hi0-shadow-float);
+}
+
+:root:not([data-theme='dark']) .hi0-live-subtitles[data-occluded='true'][data-tone='dark'] .hi0-live-subtitles__line,
+:root[data-theme='dark'] .hi0-live-subtitles[data-occluded='true'][data-tone='light'] .hi0-live-subtitles__line {
+  background: color-mix(in oklab, var(--md-sys-color-inverse-surface) 92%, transparent);
+}
+
+/* Localized matte polarity-conflict scrim for custom subtitle ink colors (zero backdrop-filter blur) */
+.hi0-live-subtitles[data-scrim='dark'] .hi0-live-subtitles__line,
+.hi0-live-subtitles[data-scrim='light'] .hi0-live-subtitles__line {
+  padding: 6px 16px;
+  border-radius: var(--md-sys-shape-corner-lg);
+}
+
+.hi0-live-subtitles[data-scrim='dark'] .hi0-live-subtitles__line {
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 88%, transparent);
+}
+
+.hi0-live-subtitles[data-scrim='light'] .hi0-live-subtitles__line {
+  background: color-mix(in oklab, white 96%, transparent);
+}
+
+@media (forced-colors: active) {
+  .hi0-live-subtitles__line {
+    padding: 4px 12px;
+    background: Canvas;
+    color: CanvasText !important;
+    text-shadow: none !important;
+    border: 1px solid CanvasText;
+  }
 }
 
 @keyframes hi0-subtitle-token-in {
@@ -519,7 +550,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hi0-live-subtitles__scrim,
   .hi0-live-subtitles__token,
   .hi0-live-subtitles__token--enter {
     opacity: 1;
@@ -643,68 +673,6 @@
 .hi0-spirit-file-chip button:hover {
   color: var(--hi0-ink-strong);
   background: var(--hi0-card);
-}
-
-/* Floating Live Voice Control Pill while full-screen overlays (Settings / Outputs / QuickLook) hide the Orb */
-.hi0-voice-overlay-pill {
-  position: fixed;
-  left: 50%;
-  bottom: 18px;
-  transform: translateX(-50%);
-  z-index: var(--z-overlay-voice-pill, 4560);
-  height: 36px;
-  padding: 0 8px 0 12px;
-  border-radius: 999px;
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border-strong);
-  box-shadow: var(--hi0-shadow-float);
-  color: var(--hi0-ink-strong);
-  font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 550;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  -webkit-app-region: no-drag;
-}
-
-.hi0-voice-overlay-pill__dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--hi0-accent);
-  flex-shrink: 0;
-}
-
-.hi0-voice-overlay-pill[data-status='speaking'] .hi0-voice-overlay-pill__dot {
-  background: var(--hi0-success);
-}
-
-.hi0-voice-overlay-pill__btn {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-strong);
-  display: inline-grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.hi0-voice-overlay-pill__btn:hover {
-  background: var(--hi0-control-hover);
-}
-
-.hi0-voice-overlay-pill__btn--end {
-  background: var(--hi0-danger-soft);
-  color: var(--hi0-danger);
-}
-
-.hi0-voice-overlay-pill__btn:focus-visible {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 1px;
 }
 
 @media (prefers-reduced-motion: reduce) {

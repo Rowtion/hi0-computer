@@ -1,0 +1,12 @@
+{
+  "name": "@hi0/share-worker",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "sync-libs": "node scripts/sync-libs.mjs"
+  }
+}

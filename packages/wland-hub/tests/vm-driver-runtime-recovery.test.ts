@@ -174,7 +174,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
       },
     ]);
 
-    // 1. Matching .hi0-mount-id -> reuses running container without stop/delete/run
+    // 1. Matching .hi0-mount-id on both /opt/hi0-apps and /workspace/.hi0 -> reuses running container without stop/delete/run
     const matchCalls: string[][] = [];
     const vmMatch = new AppleContainerVmDriver({
       baseDataDir: dir,
@@ -188,6 +188,9 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
         if (args[0] === 'exec' && args.includes('/opt/hi0-apps/.hi0-mount-id')) {
           return 'mount-id-abc\n';
         }
+        if (args[0] === 'exec' && args.includes('/workspace/.hi0/.hi0-mount-id')) {
+          return 'ws-mount-id-xyz\n';
+        }
         return '';
       },
     });
@@ -198,8 +201,10 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
       allowedDomains: policy.allowedDomains,
       appliedAt: Date.now(),
     });
-    mkdirSync(vmMatch.appsDir, { recursive: true });
+    vmMatch.ensureHostDirs();
+    assert.equal(existsSync(join(vmMatch.workspaceDir, '.hi0', '.hi0-mount-id')), true);
     writeFileSync(join(vmMatch.appsDir, '.hi0-mount-id'), 'mount-id-abc\n', 'utf8');
+    writeFileSync(join(vmMatch.workspaceDir, '.hi0', '.hi0-mount-id'), 'ws-mount-id-xyz\n', 'utf8');
 
     const matchStatus = await vmMatch.ensureRunning();
     assert.equal(matchStatus.vmRunning, true);
@@ -207,7 +212,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     assert.equal(matchCalls.some((c) => c[0] === 'delete'), false);
     assert.equal(matchCalls.some((c) => c[0] === 'run'), false);
 
-    // 2. Mismatched .hi0-mount-id -> stops, deletes, and recreates container
+    // 2. Mismatched /opt/hi0-apps/.hi0-mount-id -> stops, deletes, and recreates container
     const mismatchCalls: string[][] = [];
     const vmMismatch = new AppleContainerVmDriver({
       baseDataDir: dir,
@@ -237,7 +242,7 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     assert.ok(mismatchCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
     assert.ok(mismatchCalls.some((c) => c[0] === 'run'));
 
-    // 3. Guest cat failure on .hi0-mount-id -> treated as mismatch and recreates container
+    // 3. Guest cat failure on /opt/hi0-apps/.hi0-mount-id -> treated as mismatch and recreates container
     const errorCalls: string[][] = [];
     const vmErr = new AppleContainerVmDriver({
       baseDataDir: dir,
@@ -266,6 +271,74 @@ test('BaseOciContainerVmDriver: VirtioFS .hi0-mount-id matching reuses container
     assert.ok(errorCalls.some((c) => c[0] === 'stop' && c.includes(vmName)));
     assert.ok(errorCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
     assert.ok(errorCalls.some((c) => c[0] === 'run'));
+
+    // 4. Matching /opt/hi0-apps mount-id, but STALE /workspace/.hi0/.hi0-mount-id -> stops, deletes, and recreates container
+    const wsMismatchCalls: string[][] = [];
+    const vmWsMismatch = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      vmName,
+      displayPort,
+      launcherPort,
+      execContainer: async (args) => {
+        wsMismatchCalls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return runningListJson;
+        if (args[0] === 'exec' && args.includes('/opt/hi0-apps/.hi0-mount-id')) {
+          return 'mount-id-abc\n';
+        }
+        if (args[0] === 'exec' && args.includes('/workspace/.hi0/.hi0-mount-id')) {
+          return 'stale-unlinked-workspace-id\n';
+        }
+        return '';
+      },
+    });
+    vmWsMismatch.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    await vmWsMismatch.ensureRunning();
+    assert.ok(wsMismatchCalls.some((c) => c[0] === 'stop' && c.includes(vmName)));
+    assert.ok(wsMismatchCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
+    assert.ok(wsMismatchCalls.some((c) => c[0] === 'run'));
+
+    // 5. Missing /workspace/.hi0/.hi0-mount-id in guest (ENOENT on unlinked virtiofs dir) -> recreates container AND creates host sentinel if absent
+    rmSync(join(vmMatch.workspaceDir, '.hi0', '.hi0-mount-id'), { force: true });
+    const wsMissingCalls: string[][] = [];
+    const vmWsMissing = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      vmName,
+      displayPort,
+      launcherPort,
+      execContainer: async (args) => {
+        wsMissingCalls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') return runningListJson;
+        if (args[0] === 'exec' && args.includes('/opt/hi0-apps/.hi0-mount-id')) {
+          return 'mount-id-abc\n';
+        }
+        if (args[0] === 'exec' && args.includes('/workspace/.hi0/.hi0-mount-id')) {
+          throw new Error('cat: /workspace/.hi0/.hi0-mount-id: No such file or directory');
+        }
+        return '';
+      },
+    });
+    vmWsMissing.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    await vmWsMissing.ensureRunning();
+    assert.equal(existsSync(join(vmWsMissing.workspaceDir, '.hi0', '.hi0-mount-id')), true);
+    assert.ok(wsMissingCalls.some((c) => c[0] === 'stop' && c.includes(vmName)));
+    assert.ok(wsMissingCalls.some((c) => c[0] === 'delete' && c.includes(vmName)));
+    assert.ok(wsMissingCalls.some((c) => c[0] === 'run'));
   } finally {
     await launcher.close();
     rmSync(dir, { recursive: true, force: true });

@@ -201,7 +201,7 @@ export type Hi0OrbDefaultInteraction = 'voice' | 'text';
 export interface Hi0SystemControlPatch {
   inspect?: boolean;
   voice?: Hi0LiveVoiceId;
-  voiceModel?: 'gemini-live-duplex-1' | 'gemini-live-1';
+  voiceModel?: 'gemini-live-1' | 'gemini-live-duplex-1';
   orbDefaultInteraction?: Hi0OrbDefaultInteraction;
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
@@ -216,21 +216,20 @@ export interface Hi0SystemControlPatch {
   orbEyeColor?: string;
   orbSilhouette?: AgentOrbSilhouette;
   orbEyeStyle?: AgentOrbEyeStyle;
+  shellForm?: 'material' | 'outlined';
+  shellEdge?: 'left' | 'right';
+  shellLayout?: 'floating' | 'docked' | 'split';
+  shellMarkers?: 'numeral' | 'kanji' | 'dot';
+  shellReset?: boolean;
   openSettings?: Hi0SettingsRouteTarget;
 }
 
 const WALLPAPER_ALIAS_MAP: ReadonlyArray<{ pattern: RegExp; id: string }> = [
-  { pattern: /^alpine-mist$|alpine|mountain|mist|云海|远山|山脉|雪山|雾山/i, id: 'alpine-mist' },
-  { pattern: /^abyss-sea$|abyss|ocean|sea|深海|海洋|流光/i, id: 'abyss-sea' },
-  { pattern: /^amber-dusk$|amber|dusk|sunset|warm|琥珀|暮色|黄昏|日落|暖色/i, id: 'amber-dusk' },
-  { pattern: /^forest-veil$|forest|pine|woods|green|森林|林间|薄雾|松林/i, id: 'forest-veil' },
-  { pattern: /^glacier-silk$|glacier|ice|silk|冰川|丝绸|极地/i, id: 'glacier-silk' },
-  { pattern: /^paper-morning$|paper|morning|晨纸|清晨|纸感/i, id: 'paper-morning' },
   { pattern: /^solid-dark$|pure[-_\s]?dark|纯黑|纯暗|暗色纯色/i, id: 'solid-dark' },
   { pattern: /^solid-light$|pure[-_\s]?light|纯白|纯亮|浅色纯色/i, id: 'solid-light' },
   {
     pattern:
-      /^random$|^next$|^scenic$|^photo$|^landscape$|shuffle|change|switch|photography|风景|实景|摄影|自然风景|随机|换一张|换壁纸|下一张|换个背景/i,
+      /^random$|^next$|^scenic$|^photo$|^landscape$|shuffle|change|switch|photography|alpine|mountain|mist|abyss|ocean|sea|amber|dusk|sunset|forest|pine|glacier|paper|morning|风景|实景|摄影|自然风景|随机|换一张|换壁纸|下一张|换个背景|云海|远山|山脉|雪山|深海|海洋|森林|日落/i,
     id: 'random',
   },
 ];
@@ -424,7 +423,12 @@ export function normalizeHi0SystemControlPatch(
   if (rawModel === 'gemini-live-duplex-1' || rawModel === 'duplex') {
     patch.voiceModel = 'gemini-live-duplex-1';
     hasField = true;
-  } else if (rawModel === 'gemini-live-1' || rawModel === 'standard') {
+  } else if (
+    rawModel === 'gemini-live-1' ||
+    rawModel === 'live' ||
+    rawModel === 'standard' ||
+    rawModel === 'default'
+  ) {
     patch.voiceModel = 'gemini-live-1';
     hasField = true;
   }
@@ -554,6 +558,81 @@ export function normalizeHi0SystemControlPatch(
     hasField = true;
   }
 
+  const rawShellForm =
+    typeof (args.shellForm ?? args.railForm ?? args.barForm) === 'string'
+      ? String(args.shellForm ?? args.railForm ?? args.barForm)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellForm) {
+    if (/outlined|outline|border|描边|线框|扁平/.test(rawShellForm)) {
+      patch.shellForm = 'outlined';
+      hasField = true;
+    } else if (/material|m3|tonal|surface|默认|质感|标准/.test(rawShellForm)) {
+      patch.shellForm = 'material';
+      hasField = true;
+    }
+  }
+
+  const rawShellEdge =
+    typeof (args.shellEdge ?? args.railEdge ?? args.barEdge) === 'string'
+      ? String(args.shellEdge ?? args.railEdge ?? args.barEdge)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellEdge) {
+    if (/right|右/.test(rawShellEdge)) {
+      patch.shellEdge = 'right';
+      hasField = true;
+    } else if (/left|左/.test(rawShellEdge)) {
+      patch.shellEdge = 'left';
+      hasField = true;
+    }
+  }
+
+  const rawShellLayout =
+    typeof (args.shellLayout ?? args.railLayout ?? args.barLayout) === 'string'
+      ? String(args.shellLayout ?? args.railLayout ?? args.barLayout)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellLayout) {
+    if (/docked|dock|merged|merge|贴边|通栏|一体|合并|整条/.test(rawShellLayout)) {
+      patch.shellLayout = 'docked';
+      hasField = true;
+    } else if (/floating|float|胶囊|悬浮/.test(rawShellLayout)) {
+      patch.shellLayout = 'floating';
+      hasField = true;
+    } else if (/split|分段|分立|分散/.test(rawShellLayout)) {
+      patch.shellLayout = 'split';
+      hasField = true;
+    }
+  }
+
+  const rawShellMarkers =
+    typeof (args.shellMarkers ?? args.railMarkers) === 'string'
+      ? String(args.shellMarkers ?? args.railMarkers)
+          .trim()
+          .toLowerCase()
+      : '';
+  if (rawShellMarkers) {
+    if (/kanji|chinese|hanzi|汉字|中文|大写/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'kanji';
+      hasField = true;
+    } else if (/dot|stroke|minimal|圆点|极简|点/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'dot';
+      hasField = true;
+    } else if (/numeral|number|digit|数字|阿拉伯/.test(rawShellMarkers)) {
+      patch.shellMarkers = 'numeral';
+      hasField = true;
+    }
+  }
+
+  if (args.shellReset === true || args.resetShellStyle === true) {
+    patch.shellReset = true;
+    hasField = true;
+  }
+
   const openSettings = normalizeSettingsRouteChoice(args.openSettings);
   if (openSettings) {
     patch.openSettings = openSettings;
@@ -564,7 +643,7 @@ export function normalizeHi0SystemControlPatch(
 }
 
 export interface InstantLiveSystemReflexMatch {
-  category: 'subtitles' | 'theme' | 'wallpaper' | 'voice';
+  category: 'subtitles' | 'theme' | 'wallpaper' | 'voice' | 'settings';
   signature: string;
   patch: Hi0SystemControlPatch;
 }
@@ -705,6 +784,28 @@ export function matchInstantLiveSystemReflex(
       category: 'wallpaper',
       signature: 'wallpaper:random',
       patch: { wallpaper: 'random' },
+    };
+  }
+
+  // 3b. Open/Close Settings (instant mid-utterance UI reflex)
+  if (
+    !INSTANT_HOWTO_GUARD_RE.test(clean) &&
+    /(?:打开|进|进入|看下|看一下|open|show).{0,4}(?:系统)?(?:设置|settings)/i.test(compactZh)
+  ) {
+    return {
+      category: 'settings',
+      signature: 'settings:general',
+      patch: { openSettings: 'general' },
+    };
+  }
+  if (
+    !INSTANT_HOWTO_GUARD_RE.test(clean) &&
+    /(?:关掉|关闭|退出|close).{0,4}(?:系统)?(?:设置|settings)/i.test(compactZh)
+  ) {
+    return {
+      category: 'settings',
+      signature: 'settings:close',
+      patch: { openSettings: 'close' },
     };
   }
 

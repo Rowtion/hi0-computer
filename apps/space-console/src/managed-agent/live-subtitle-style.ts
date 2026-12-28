@@ -1,17 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import {
   DEFAULT_LIVE_SUBTITLE_STYLE,
-  DEFAULT_SUBTITLE_FONT_SIZE_PX,
-  MAX_SUBTITLE_FONT_SIZE_PX,
-  MIN_SUBTITLE_FONT_SIZE_PX,
-  SUBTITLE_FONT_STEP_PX,
   applySubtitleStylePatch,
-  clampSubtitleFontSizePx,
-  normalizeSubtitleColor,
-  normalizeSubtitlePlacement,
   normalizeSubtitleStylePatch,
-  type LiveSubtitlePlacement,
-  type LiveSubtitleSizeAction,
   type LiveSubtitleStyle,
   type LiveSubtitleStylePatch,
 } from '@hi0/protocol';
@@ -19,22 +10,11 @@ import { perceivedLuma } from './orb-style';
 
 export {
   DEFAULT_LIVE_SUBTITLE_STYLE,
-  DEFAULT_SUBTITLE_FONT_SIZE_PX,
-  MAX_SUBTITLE_FONT_SIZE_PX,
-  MIN_SUBTITLE_FONT_SIZE_PX,
-  SUBTITLE_FONT_STEP_PX,
-  applySubtitleStylePatch,
-  clampSubtitleFontSizePx,
-  normalizeSubtitleColor,
-  normalizeSubtitlePlacement,
-  normalizeSubtitleStylePatch,
-  type LiveSubtitlePlacement,
-  type LiveSubtitleSizeAction,
   type LiveSubtitleStyle,
   type LiveSubtitleStylePatch,
 };
 
-export const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
+const LIVE_SUBTITLE_STYLE_STORAGE_KEY = 'hi0.liveVoice.subtitles.v3';
 
 export interface SubtitleDisplayPalette {
   primaryColor: string;
@@ -60,13 +40,16 @@ export function resolveSubtitleDisplayPalette(
     ? docTheme
     : context?.wallpaperTone ?? docTheme;
 
-  // Refined cinema drop-shadow (Netflix / Apple TV+ style — crisp, whisper-thin, ZERO chunky stroke)
+  // Refined borderless cinema drop-shadow: razor-sharp on BOTH light & dark wallpapers and
+  // over bright/dark browser chrome without ever rendering a pill box or muddy blur rectangle.
   const cinemaDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.36), 0 2px 14px rgb(0 0 0 / 0.2)';
+    '0 1px 2px rgb(0 0 0 / 0.54), 0 2px 10px rgb(0 0 0 / 0.28)';
   const occludedDarkShadow =
-    '0 1px 3px rgb(0 0 0 / 0.44), 0 2px 12px rgb(0 0 0 / 0.24)';
-  const airLightLift = '0 1px 10px rgb(255 255 255 / 0.46)';
-  const occludedLightLift = '0 1px 8px rgb(255 255 255 / 0.6)';
+    '0 1px 2px rgb(0 0 0 / 0.58), 0 2px 10px rgb(0 0 0 / 0.3)';
+  const airLightLift =
+    '0 1px 2px rgb(255 255 255 / 0.84), 0 0 10px rgb(255 255 255 / 0.48)';
+  const occludedLightLift =
+    '0 1px 2px rgb(255 255 255 / 0.82), 0 0 10px rgb(255 255 255 / 0.44)';
 
   if (!style.color || style.color === 'auto') {
     if (surfaceTone === 'dark') {
@@ -166,13 +149,7 @@ export function resetLiveSubtitleStyle(): LiveSubtitleStyle {
   return currentStyle;
 }
 
-export function reloadLiveSubtitleStyleFromStorageForTest(): LiveSubtitleStyle {
-  currentStyle = readStoredSubtitleStyle();
-  emitChange();
-  return currentStyle;
-}
-
-export function subscribeLiveSubtitleStyle(listener: () => void): () => void {
+function subscribeLiveSubtitleStyle(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

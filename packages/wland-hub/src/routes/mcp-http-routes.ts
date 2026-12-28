@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  ARTIFACT_TOOL_NAMES,
   CODE_MODE_TOOL_NAMES,
   type McpToolName,
   type ToolResponse,
@@ -43,9 +44,12 @@ interface HttpMcpSessionMeta {
   mcpAppHostProfile?: McpAppHostProfile;
 }
 
-const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>(CODE_MODE_TOOL_NAMES);
+const ACTIVE_CODE_MODE_TOOL_SET = new Set<string>([
+  ...CODE_MODE_TOOL_NAMES,
+  ...ARTIFACT_TOOL_NAMES,
+]);
 
-export function canUserControlDesktop(user: OsUser): boolean {
+function canUserControlDesktop(user: OsUser): boolean {
   if (!user.enabled) return false;
   if (user.role === 'admin') return true;
   if (user.readonly) return false;
@@ -70,14 +74,24 @@ export interface McpHttpRouteDeps {
       mimeType: string;
       _meta: Record<string, unknown>;
     }>;
-    readAppResource: (uri: string) => {
-      contents: Array<{
-        uri: string;
-        mimeType: string;
-        text: string;
-        _meta: Record<string, unknown>;
-      }>;
-    } | null;
+    readAppResource: (uri: string) =>
+      | Promise<{
+          contents: Array<{
+            uri: string;
+            mimeType: string;
+            text: string;
+            _meta: Record<string, unknown>;
+          }>;
+        } | null>
+      | {
+          contents: Array<{
+            uri: string;
+            mimeType: string;
+            text: string;
+            _meta: Record<string, unknown>;
+          }>;
+        }
+      | null;
     handleEntrypointLaunch: (ctx: {
       sessionKey: string;
       userId: string;
@@ -119,6 +133,8 @@ export interface McpHttpRouteDeps {
       client: string;
       userId: string;
       token?: string;
+      authenticatedUser?: OsUser;
+      rbacChecked?: boolean;
       sessionId?: string;
       hostProfile?: McpAppHostProfile;
       trustedInternalAdmin?: boolean;
@@ -304,6 +320,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
 
     const rbac = checkMcpToolRbac(deps.osUsers, authenticatedUser, toolName, args);
     if (!rbac.allowed) {
+      deps.osUsers.touch(resolvedUserId, false);
       return {
         kind: 'error',
         status: 403,
@@ -317,6 +334,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       supportsLiveViewerEntrypoint(hostProfile) &&
       isLiveViewerEntrypointCall(toolName, args)
     ) {
+      deps.osUsers.touch(resolvedUserId, false);
       const launchRes = await deps.mcpApp.handleEntrypointLaunch({
         sessionKey,
         userId: resolvedUserId,
@@ -329,11 +347,12 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
     const isPermittedExternalTool =
       ACTIVE_CODE_MODE_TOOL_SET.has(toolName) && activeToolNames.has(toolName);
     if (!isPermittedExternalTool) {
+      deps.osUsers.touch(resolvedUserId, false);
       return {
         kind: 'error',
         status: 400,
         code: 'ACTION_BLOCKED',
-        message: `Tool "${toolName}" is not exposed on the external Code Mode MCP surface. Use hi0_search, hi0_execute (with hi0.* SDK), hi0_screenshot, or human_takeover.`,
+        message: `Tool "${toolName}" is not exposed on the external MCP surface. Use hi0_search, hi0_execute (with hi0.* SDK), hi0_screenshot, human_takeover, or hi0_artifact_*.`,
       };
     }
 
@@ -341,6 +360,8 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
       client: clientName,
       userId: resolvedUserId,
       token: bearerToken,
+      authenticatedUser,
+      rbacChecked: Boolean(deps.osUsers.checkToolAccess),
       sessionId: effectiveSessionId,
       hostProfile,
       trustedInternalAdmin,
@@ -393,7 +414,6 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         ? deps.osUsers.claimAutoName?.(auth.user.id, headerClient || bodyClient)
         : null;
     const effectiveRestUser = claimedRestUser ?? auth.user;
-    deps.osUsers.touch(effectiveRestUser.id, false);
 
     const sessionHeader =
       typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
@@ -706,7 +726,9 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         (auth.user.autoNamePending && explicitClient
           ? deps.osUsers.claimAutoName?.(auth.user.id, explicitClient)
           : null) ?? auth.user;
-      deps.osUsers.touch(authenticatedUser.id, false);
+      if (method !== 'tools/call') {
+        deps.osUsers.touch(authenticatedUser.id, false);
+      }
 
       const isAdmin = Boolean(auth.trustedInternalAdmin || authenticatedUser.role === 'admin');
       if (sessionMeta && sessionMeta.userId !== authenticatedUser.id && !isAdmin) {
@@ -787,7 +809,7 @@ export function createMcpHttpRouteHandler(deps: McpHttpRouteDeps) {
         deps.touchExternalAgentIdleTimer();
         const uri = typeof params.uri === 'string' ? params.uri.trim() : '';
         if (isMcpAppUiResourceUri(uri) && deps.mcpApp) {
-          const appResource = deps.mcpApp.readAppResource(uri);
+          const appResource = await deps.mcpApp.readAppResource(uri);
           console.log(
             `[hi0-mcp] resources/read uri=${uri} client=${sessionMeta?.clientName || explicitClient || 'unknown'} profile=${sessionMeta?.mcpAppHostProfile ?? 'none'} ok=${Boolean(appResource)}`,
           );

@@ -72,7 +72,7 @@ function ManagedMarkdownLink({
   );
 }
 
-export function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
+function renderRichInlineMarkdown(text: string, depth = 0): ReactNode[] {
   if (!text) return [];
   if (depth > 3) return [text];
 

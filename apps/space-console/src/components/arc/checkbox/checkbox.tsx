@@ -6,7 +6,7 @@ import { Checkbox as CheckboxPrimitive } from "radix-ui";
 import { Check, Minus } from "lucide-react";
 import styles from "./checkbox.module.css";
 
-export type CheckboxTone = "accent" | "danger";
+type CheckboxTone = "accent" | "danger";
 
 export interface CheckboxProps
   extends Omit<ComponentProps<typeof CheckboxPrimitive.Root>, "onCheckedChange"> {

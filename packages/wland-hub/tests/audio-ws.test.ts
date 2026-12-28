@@ -412,3 +412,130 @@ test('AudioMux.setUpstreamWsUrl cancels reconnect backoff and reconnects immedia
     await new Promise<void>((r) => liveWss.close(() => r()));
   }
 });
+
+test('AudioMux sends dynamic auth headers and picks up rotated tokens on refreshUpstream', async () => {
+  const seenAuthHeaders: Array<{ authorization?: string; launcherToken?: string; origin?: string }> = [];
+  let currentToken = 'token-v1';
+
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => upstreamWss.once('listening', r));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+
+  upstreamWss.on('connection', (sock, req) => {
+    seenAuthHeaders.push({
+      authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      launcherToken:
+        typeof req.headers['x-hi0-launcher-token'] === 'string'
+          ? req.headers['x-hi0-launcher-token']
+          : undefined,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    sock.send(JSON.stringify({ type: 'audio.config', tokenSeen: currentToken }));
+  });
+
+  const mux = new AudioMux({
+    upstreamWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+    getAuthHeaders: () => ({
+      Authorization: `Bearer ${currentToken}`,
+      'X-Hi0-Launcher-Token': currentToken,
+    }),
+  });
+
+  const frontWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => frontWss.once('listening', r));
+  const frontPort = (frontWss.address() as AddressInfo).port;
+  frontWss.on('connection', (ws) => mux.attachViewer(ws));
+
+  const viewer = new WebSocket(`ws://127.0.0.1:${frontPort}`);
+  try {
+    await new Promise<void>((resolve) => viewer.once('open', resolve));
+    await waitForAudioCondition(() => seenAuthHeaders.length >= 1);
+    assert.deepEqual(seenAuthHeaders[0], {
+      authorization: 'Bearer token-v1',
+      launcherToken: 'token-v1',
+      origin: undefined,
+    });
+
+    // Simulate VM restart rotating the launcher token
+    currentToken = 'token-v2';
+    mux.refreshUpstream();
+    await waitForAudioCondition(() => seenAuthHeaders.length >= 2);
+    assert.deepEqual(seenAuthHeaders[1], {
+      authorization: 'Bearer token-v2',
+      launcherToken: 'token-v2',
+      origin: undefined,
+    });
+  } finally {
+    viewer.terminate();
+    mux.close();
+    await new Promise<void>((r) => frontWss.close(() => r()));
+    await new Promise<void>((r) => upstreamWss.close(() => r()));
+  }
+});
+
+test('createHubServer forwards VM launcher auth headers to upstream audio WebSocket', async () => {
+  const seenHeaders: Array<{ authorization?: string; launcherToken?: string; origin?: string }> = [];
+  const upstreamWss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => upstreamWss.once('listening', r));
+  const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+
+  upstreamWss.on('connection', (sock, req) => {
+    seenHeaders.push({
+      authorization: typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined,
+      launcherToken:
+        typeof req.headers['x-hi0-launcher-token'] === 'string'
+          ? req.headers['x-hi0-launcher-token']
+          : undefined,
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+    });
+    sock.send(JSON.stringify({ type: 'audio.config', codec: 'opus' }));
+  });
+
+  const mockVmStatus = {
+    vmName: 'test-vm',
+    image: 'hi0-computer:test',
+    vmRunning: true,
+    waylandReady: true,
+    workspaceDir: '/tmp/hi0-test',
+    apps: [],
+    windows: [],
+    runtime: 'docker' as const,
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    upstreamAudioWsUrl: `ws://127.0.0.1:${upstreamPort}/ws`,
+    vm: {
+      status: async () => mockVmStatus,
+      ensureRunning: async () => mockVmStatus,
+      launchApp: async () => ({ ok: true }),
+      reset: async () => mockVmStatus,
+      getLauncherAuthHeaders: () => ({ 'X-Hi0-Launcher-Token': 'hub-session-token-xyz' }),
+    },
+  });
+
+  try {
+    const wsUrl = `${hub.url.replace('http', 'ws')}/ws/audio?sessionToken=${encodeURIComponent(hub.sessionToken)}`;
+    const viewer = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for config')), 3000);
+      viewer.once('message', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      viewer.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.deepEqual(seenHeaders[0], {
+      authorization: 'Bearer hub-session-token-xyz',
+      launcherToken: 'hub-session-token-xyz',
+      origin: undefined,
+    });
+    viewer.close();
+  } finally {
+    await hub.close();
+    await new Promise<void>((r) => upstreamWss.close(() => r()));
+  }
+});

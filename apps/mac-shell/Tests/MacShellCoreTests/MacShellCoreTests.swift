@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MacShellCore
 import XCTest
@@ -269,5 +270,251 @@ final class MacShellCoreTests: XCTestCase {
         XCTAssertNil(protectedPortRes.config)
         XCTAssertNotNil(protectedPortRes.invalidReason)
         XCTAssertTrue(protectedPortRes.invalidReason?.contains("17700") == true)
+    }
+
+    // MARK: - Vault CLI parsing & Keychain service scoping
+
+    func testParseHi0VaultCliArgsValidAndNotRequested() {
+        XCTAssertEqual(parseHi0VaultCliArgs([]), .notRequested)
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0"]), .notRequested)
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0", "--other"]), .notRequested)
+
+        XCTAssertEqual(
+            parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "gemini-api-key"]),
+            .valid(Hi0VaultCliRequest(action: "get", account: "gemini-api-key", dataDirOverride: nil))
+        )
+
+        XCTAssertEqual(
+            parseHi0VaultCliArgs([
+                "Hi0",
+                "--hi0-vault",
+                "set",
+                "provider-secrets-v1",
+                "--data-dir",
+                "  /tmp/hi0-preview  ",
+            ]),
+            .valid(
+                Hi0VaultCliRequest(
+                    action: "set",
+                    account: "provider-secrets-v1",
+                    dataDirOverride: "/tmp/hi0-preview"
+                )
+            )
+        )
+    }
+
+    func testParseHi0VaultCliArgsRejectsInvalidAndDanglingDataDir() {
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0", "--hi0-vault"]), .invalid)
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get"]), .invalid)
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "   ", "gemini-api-key"]), .invalid)
+        XCTAssertEqual(parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "   "]), .invalid)
+        XCTAssertEqual(
+            parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "gemini-api-key", "--data-dir"]),
+            .invalid
+        )
+        XCTAssertEqual(
+            parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "gemini-api-key", "--data-dir", ""]),
+            .invalid
+        )
+        XCTAssertEqual(
+            parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "gemini-api-key", "--data-dir", "   \t\n "]),
+            .invalid
+        )
+        XCTAssertEqual(
+            parseHi0VaultCliArgs(["Hi0", "--hi0-vault", "get", "gemini-api-key", "--unknown", "value"]),
+            .invalid
+        )
+    }
+
+    func testResolveHi0KeychainServicePreservesDefaultDirectory() {
+        let fakeHome = URL(fileURLWithPath: "/tmp/hi0-keychain-home-\(UUID().uuidString)", isDirectory: true)
+        let defaultPath = fakeHome.appendingPathComponent("Library/Application Support/Hi0").path
+
+        XCTAssertEqual(
+            resolveHi0KeychainService(
+                dataDirOverride: nil,
+                environment: [:],
+                plistDataDir: nil,
+                homeDirectory: fakeHome
+            ),
+            defaultHi0KeychainService
+        )
+
+        XCTAssertEqual(
+            resolveHi0KeychainService(
+                dataDirOverride: defaultPath,
+                environment: [:],
+                plistDataDir: nil,
+                homeDirectory: fakeHome
+            ),
+            defaultHi0KeychainService
+        )
+
+        XCTAssertEqual(
+            resolveHi0KeychainService(
+                dataDirOverride: defaultPath + "/",
+                environment: [:],
+                plistDataDir: nil,
+                homeDirectory: fakeHome
+            ),
+            defaultHi0KeychainService
+        )
+
+        XCTAssertEqual(
+            resolveHi0KeychainService(
+                dataDirOverride: "~/Library/Application Support/Hi0/",
+                environment: [:],
+                plistDataDir: nil,
+                homeDirectory: fakeHome
+            ),
+            defaultHi0KeychainService
+        )
+    }
+
+    func testResolveHi0KeychainServiceScopesCustomDataDirWithSha256Prefix() {
+        let fakeHome = URL(fileURLWithPath: "/tmp/hi0-keychain-home-\(UUID().uuidString)", isDirectory: true)
+        let customDir = "/tmp/hi0-custom-vault-\(UUID().uuidString)"
+        let service = resolveHi0KeychainService(
+            dataDirOverride: customDir,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+
+        let canonical = canonicalizeHi0DataDirPath(customDir, homeDirectory: fakeHome)
+        let expectedHash = SHA256.hash(data: Data(canonical.utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        XCTAssertEqual(service, "\(defaultHi0KeychainService).\(expectedHash)")
+        XCTAssertEqual(expectedHash.count, 16)
+        XCTAssertNotEqual(service, defaultHi0KeychainService)
+    }
+
+    func testResolveHi0KeychainServiceCanonicalizesSymlinksAndTrailingSlashes() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("hi0-keychain-symlink-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let realDataDir = root.appendingPathComponent("real-data", isDirectory: true)
+        try fm.createDirectory(at: realDataDir, withIntermediateDirectories: true)
+
+        let symlinkDataDir = root.appendingPathComponent("link-data", isDirectory: true)
+        try fm.createSymbolicLink(at: symlinkDataDir, withDestinationURL: realDataDir)
+
+        let fromReal = resolveHi0KeychainService(
+            dataDirOverride: realDataDir.path,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        let fromRealTrailingSlash = resolveHi0KeychainService(
+            dataDirOverride: realDataDir.path + "/",
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        let fromSymlink = resolveHi0KeychainService(
+            dataDirOverride: symlinkDataDir.path,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        let fromSymlinkTrailingSlash = resolveHi0KeychainService(
+            dataDirOverride: symlinkDataDir.path + "/./",
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+
+        XCTAssertEqual(fromReal, fromRealTrailingSlash)
+        XCTAssertEqual(fromReal, fromSymlink)
+        XCTAssertEqual(fromReal, fromSymlinkTrailingSlash)
+
+        // Verify symlinked ancestor resolution even before the nested target directory exists on disk.
+        let nonExistentViaReal = realDataDir.appendingPathComponent("nested/not-yet-created").path
+        let nonExistentViaSymlink = symlinkDataDir.appendingPathComponent("nested/not-yet-created/").path
+        let serviceViaReal = resolveHi0KeychainService(
+            dataDirOverride: nonExistentViaReal,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        let serviceViaSymlink = resolveHi0KeychainService(
+            dataDirOverride: nonExistentViaSymlink,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        XCTAssertEqual(serviceViaReal, serviceViaSymlink)
+        XCTAssertNotEqual(serviceViaReal, fromReal)
+
+        // Verify /tmp vs /private/tmp equivalence on macOS even before the directory exists.
+        let tmpName = "hi0-tmp-nonexistent-\(UUID().uuidString)"
+        let viaTmp = resolveHi0KeychainService(
+            dataDirOverride: "/tmp/\(tmpName)",
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        let viaPrivateTmp = resolveHi0KeychainService(
+            dataDirOverride: "/private/tmp/\(tmpName)/",
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        XCTAssertEqual(viaTmp, viaPrivateTmp)
+    }
+
+    func testResolveHi0KeychainServiceFallsBackToEnvAndPlistAndDistinguishesCustomDirs() {
+        let fakeHome = URL(fileURLWithPath: "/tmp/hi0-keychain-home-\(UUID().uuidString)", isDirectory: true)
+        let envDir = "/tmp/hi0-env-dir-\(UUID().uuidString)"
+        let plistDir = "/tmp/hi0-plist-dir-\(UUID().uuidString)"
+        let cliDir = "/tmp/hi0-cli-dir-\(UUID().uuidString)"
+
+        let fromEnv = resolveHi0KeychainService(
+            dataDirOverride: nil,
+            environment: ["HI0_DATA_DIR": envDir],
+            plistDataDir: plistDir,
+            homeDirectory: fakeHome
+        )
+        let fromEnvExplicit = resolveHi0KeychainService(
+            dataDirOverride: envDir,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        XCTAssertEqual(fromEnv, fromEnvExplicit)
+
+        let fromPlist = resolveHi0KeychainService(
+            dataDirOverride: nil,
+            environment: [:],
+            plistDataDir: plistDir,
+            homeDirectory: fakeHome
+        )
+        let fromPlistExplicit = resolveHi0KeychainService(
+            dataDirOverride: plistDir,
+            environment: [:],
+            plistDataDir: nil,
+            homeDirectory: fakeHome
+        )
+        XCTAssertEqual(fromPlist, fromPlistExplicit)
+
+        let fromCli = resolveHi0KeychainService(
+            dataDirOverride: cliDir,
+            environment: ["HI0_DATA_DIR": envDir],
+            plistDataDir: plistDir,
+            homeDirectory: fakeHome
+        )
+
+        XCTAssertNotEqual(fromEnv, defaultHi0KeychainService)
+        XCTAssertNotEqual(fromPlist, defaultHi0KeychainService)
+        XCTAssertNotEqual(fromCli, defaultHi0KeychainService)
+        XCTAssertNotEqual(fromEnv, fromPlist)
+        XCTAssertNotEqual(fromEnv, fromCli)
+        XCTAssertNotEqual(fromPlist, fromCli)
     }
 }

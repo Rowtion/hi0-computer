@@ -28,6 +28,7 @@ import {
 import {
   GoogleToolImageRegistry,
   resolveLibfxGoogleModelId,
+  type CapturedGoogleProviderError,
 } from './google-interactions-fetch.js';
 import { buildLibfxAgentOptionsAndSignature } from './libfx-provider-builder.js';
 import type { ManagedOAuthRefreshCoordinator } from './oauth.js';
@@ -67,6 +68,8 @@ export const ASK_USER_QUESTIONS_TOOL_NAME = 'ask_user_questions';
 export const DEFAULT_TURN_HEARTBEAT_INTERVAL_MS = 2_500;
 const DEFAULT_USER_QUESTION_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_BUDGET_PROMPT_TIMEOUT_MS = 30 * 60 * 1_000;
+const DEFAULT_TIER_ESCALATION_INITIAL_BACKOFF_MS = 500;
+const DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS = 4_000;
 
 export interface ManagedLiveToolActivitySnapshot {
   phaseTitle?: string;
@@ -245,6 +248,26 @@ export interface ManagedFxDriverOptions {
   /** Optional callback to persist newly minted `fxSessionId` (`wrun_...`) for a Hi0 `sessionId`. */
   saveFxSessionId?: (sessionId: string, fxSessionId: string) => void | Promise<void>;
   /**
+   * Optional Hermes/OpenClaw-aligned context compaction & `fxSessionId` lineage rotation hook.
+   * Invoked proactively before starting a turn (to rotate heavy/stale epochs) and reactively
+   * once on `content_blocked` or `context_overflow` before surfacing an error.
+   */
+  maybePrepareCleanEpoch?: (
+    sessionId: string,
+    reason: 'proactive' | 'content_blocked' | 'context_overflow',
+    ctx: {
+      currentFxSessionId: string;
+      currentMessageId: string;
+      providerId: ManagedProviderId;
+      model: string;
+      mintNewFxSessionId: () => Promise<string>;
+    },
+  ) => Promise<{
+    rotated: boolean;
+    fxSessionId?: string;
+    instructions?: string;
+  } | null>;
+  /**
    * Silent-gap progress heartbeat interval in ms during active turns (defaults to `2500` ms).
    * Whenever `>= heartbeatIntervalMs` elapses with zero `text_delta` / `reasoning_delta` /
    * `tool_start` / `tool_end`, `turn.heartbeat` is emitted. Set `0` to disable.
@@ -288,6 +311,80 @@ export interface ManagedFxDriverOptions {
 
 const PREVIEW_CHAR_LIMIT = 500;
 const WRUN_ID_PATTERN = /^wrun_[0-9A-Za-z]{10,64}$/;
+const LIBFX_REFUSAL_NOTICE_PREFIX = 'The provider refused a request with ';
+const LIBFX_REFUSAL_NOTICE_RE =
+  /^The provider refused a request with \d+ new images?, so fx sent it again without (?:them|the image)\./i;
+const LIBFX_HTTP_REFUSAL_TEXT_RE =
+  /^\s*HTTP\s+[45]\d\d:\s*(?:Gemini|OpenAI|Anthropic|Grok|Provider)\b/i;
+
+function isPotentialLibfxRefusalPrefix(buffer: string): boolean {
+  if (!buffer) return false;
+  if (LIBFX_REFUSAL_NOTICE_RE.test(buffer)) return true;
+  if (buffer.length <= LIBFX_REFUSAL_NOTICE_PREFIX.length) {
+    return LIBFX_REFUSAL_NOTICE_PREFIX.startsWith(buffer);
+  }
+  if (buffer.startsWith(LIBFX_REFUSAL_NOTICE_PREFIX) && buffer.length <= 120) {
+    return true;
+  }
+  const trimmed = buffer.trimStart();
+  if (trimmed.length > 0 && trimmed.length <= 48) {
+    if ('HTTP '.startsWith(trimmed) || /^HTTP\s+[45]\d{0,2}:?\s*$/i.test(trimmed)) {
+      return true;
+    }
+    if (LIBFX_HTTP_REFUSAL_TEXT_RE.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isConfirmedLibfxRefusalText(buffer: string): boolean {
+  return LIBFX_REFUSAL_NOTICE_RE.test(buffer) || LIBFX_HTTP_REFUSAL_TEXT_RE.test(buffer);
+}
+
+function formatProviderRefusalError(
+  captured?: CapturedGoogleProviderError,
+  fallbackText?: string,
+): { code: string; message: string } {
+  if (captured?.kind === 'content_blocked') {
+    return {
+      code: 'CONTENT_BLOCKED',
+      message: 'Gemini safety filter blocked this request. Please try rephrasing your prompt.',
+    };
+  }
+  if (captured?.kind === 'context_overflow') {
+    return {
+      code: 'CONTEXT_OVERFLOW',
+      message: 'The conversation context exceeded the model limit for this request.',
+    };
+  }
+  if (captured?.kind === 'rate_limit') {
+    return {
+      code: 'RATE_LIMITED',
+      message: captured.message || 'Model provider rate limit reached. Please retry shortly.',
+    };
+  }
+  if (captured?.kind === 'auth_error') {
+    return {
+      code: 'AUTH_ERROR',
+      message: captured.message || 'Model provider rejected the configured API credentials.',
+    };
+  }
+  if (captured?.message) {
+    return {
+      code: captured.code?.toUpperCase() || 'PROVIDER_REFUSED',
+      message: captured.message,
+    };
+  }
+  const cleanedFallback =
+    fallbackText && !LIBFX_REFUSAL_NOTICE_RE.test(fallbackText)
+      ? fallbackText.trim().slice(0, 300)
+      : '';
+  return {
+    code: 'PROVIDER_REFUSED',
+    message: cleanedFallback || 'The model provider refused this request. Please try again.',
+  };
+}
 
 function truncatePreview(raw: unknown): string | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -452,6 +549,9 @@ export class ManagedFxDriver {
   private agentGeneration = 0;
   private latestConfig: ManagedResolvedProviderConfig | null = null;
   private agentSwitchLock: Promise<void> = Promise.resolve();
+  private readonly agentActiveRunCounts = new Map<FxAgent, number>();
+  private readonly retiringAgents = new Set<FxAgent>();
+  private readonly closedAgents = new WeakSet<FxAgent>();
 
   private readonly fxSessionIds = new Map<string, string>();
   private readonly activeRuns = new Map<string, ActiveSessionRun>();
@@ -460,7 +560,11 @@ export class ManagedFxDriver {
   private readonly activeTurnIds = new Map<string, string>();
   private readonly budgetGateLocks = new Map<string, Promise<void>>();
   private readonly googleToolImages = new GoogleToolImageRegistry();
-  private readonly googleWireModelStorage = new AsyncLocalStorage<string>();
+  private readonly googleTurnContextStorage = new AsyncLocalStorage<{
+    model: string;
+    turnId: string;
+  }>();
+  private readonly latestGoogleErrorByTurn = new Map<string, CapturedGoogleProviderError>();
   private readonly activeGoogleWireModels = new Map<
     string,
     { model: string; startedAt: number }
@@ -490,7 +594,7 @@ export class ManagedFxDriver {
   }
 
   private resolveActiveGoogleWireModel(fallbackModel: string): string {
-    const fromContext = this.googleWireModelStorage.getStore();
+    const fromContext = this.googleTurnContextStorage.getStore()?.model;
     if (fromContext) {
       return fromContext;
     }
@@ -509,7 +613,13 @@ export class ManagedFxDriver {
     }
     const rawConfigured =
       this.latestConfig?.providerId === 'gemini' ? this.latestConfig.model : fallbackModel;
-    return resolveEffectiveGoogleFallbackModel(rawConfigured, GOOGLE_ROUTED_FAST_MODEL);
+    const discoveredModels =
+      this.latestConfig?.providerId === 'gemini' ? this.latestConfig.discoveredModels : undefined;
+    return resolveEffectiveGoogleFallbackModel(
+      rawConfigured,
+      GOOGLE_ROUTED_FAST_MODEL,
+      discoveredModels,
+    );
   }
 
   getEffortPolicy(): AdaptiveEffortPolicy {
@@ -1301,9 +1411,150 @@ export class ManagedFxDriver {
       googleToolImages: this.googleToolImages,
       resolveGoogleRequestedModel: (effectiveDefaultModel) =>
         this.resolveActiveGoogleWireModel(effectiveDefaultModel),
+      onGoogleProviderError: (providerErr) => {
+        const activeTurnId = this.googleTurnContextStorage.getStore()?.turnId;
+        if (activeTurnId) {
+          this.latestGoogleErrorByTurn.set(activeTurnId, providerErr);
+        } else if (this.activeGoogleWireModels.size === 1) {
+          const soleTurnId = this.activeGoogleWireModels.keys().next().value;
+          if (soleTurnId) {
+            this.latestGoogleErrorByTurn.set(soleTurnId, providerErr);
+          }
+        }
+      },
       signaturePrefix: '',
       includeToolKeyInSignature: true,
       customProviderNamePrefix: 'hi0_',
+    });
+  }
+
+  private closeAgentOnce(agent: FxAgent): Promise<void> {
+    if (this.closedAgents.has(agent)) {
+      return Promise.resolve();
+    }
+    this.closedAgents.add(agent);
+    return agent.close().catch(() => {});
+  }
+
+  private acquireAgent(agent: FxAgent): void {
+    this.agentActiveRunCounts.set(agent, (this.agentActiveRunCounts.get(agent) ?? 0) + 1);
+  }
+
+  private releaseAgent(agent: FxAgent): void {
+    const next = (this.agentActiveRunCounts.get(agent) ?? 1) - 1;
+    if (next > 0) {
+      this.agentActiveRunCounts.set(agent, next);
+      return;
+    }
+    this.agentActiveRunCounts.delete(agent);
+    if (this.retiringAgents.delete(agent)) {
+      void this.closeAgentOnce(agent);
+    }
+  }
+
+  private retireAgent(agent: FxAgent): void {
+    const activeCount = this.agentActiveRunCounts.get(agent) ?? 0;
+    if (activeCount <= 0) {
+      this.agentActiveRunCounts.delete(agent);
+      this.retiringAgents.delete(agent);
+      void this.closeAgentOnce(agent);
+    } else {
+      this.retiringAgents.add(agent);
+    }
+  }
+
+  private async runWithAgentSwitchLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    let releaseLock!: () => void;
+    const prevLock = this.agentSwitchLock;
+    this.agentSwitchLock = new Promise<void>((r) => {
+      releaseLock = r;
+    });
+    await prevLock;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+    }
+  }
+
+  private computeTierEscalationBackoffMs(attempt: number): number {
+    const configuredInitial = this.options.resilientFetch?.initialBackoffMs;
+    const initialBackoffMs =
+      configuredInitial !== undefined && Number.isFinite(configuredInitial)
+        ? Math.max(0, configuredInitial)
+        : DEFAULT_TIER_ESCALATION_INITIAL_BACKOFF_MS;
+    const configuredMax = this.options.resilientFetch?.maxBackoffMs;
+    const maxBackoffMs =
+      configuredMax !== undefined && Number.isFinite(configuredMax)
+        ? Math.max(0, Math.min(DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS, configuredMax))
+        : DEFAULT_TIER_ESCALATION_MAX_BACKOFF_MS;
+    if (initialBackoffMs <= 0 || maxBackoffMs <= 0) {
+      return 0;
+    }
+    const base = Math.min(maxBackoffMs, initialBackoffMs * Math.pow(2, attempt));
+    const randomFn = this.options.resilientFetch?.random ?? Math.random;
+    const rawRand = randomFn();
+    const clampedRand = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5;
+    // Bounded jitter in [0.75x, 1.25x], capped by maxBackoffMs.
+    const jittered = Math.round(base * (0.75 + clampedRand * 0.5));
+    return Math.max(0, Math.min(maxBackoffMs, jittered));
+  }
+
+  private async sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    const createAbortErr = () => {
+      if (signal.reason !== undefined) {
+        return signal.reason;
+      }
+      const err = new Error('The operation was aborted.');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal.aborted) {
+      throw createAbortErr();
+    }
+    if (ms <= 0) {
+      return;
+    }
+    const customSleep = this.options.resilientFetch?.sleep;
+    if (customSleep) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(createAbortErr());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve()
+          .then(() => customSleep(ms, signal))
+          .then(
+            () => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+      });
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(createAbortErr());
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -1325,14 +1576,7 @@ export class ManagedFxDriver {
       this.latestConfig = config;
     }
 
-    let releaseLock!: () => void;
-    const prevLock = this.agentSwitchLock;
-    this.agentSwitchLock = new Promise<void>((r) => {
-      releaseLock = r;
-    });
-
-    await prevLock;
-    try {
+    return this.runWithAgentSwitchLock(async () => {
       const probeName =
         this.agentGeneration === 0
           ? this.baseAgentName
@@ -1344,6 +1588,7 @@ export class ManagedFxDriver {
       );
 
       if (this.fxAgent && this.currentAgentSignature === signature) {
+        this.acquireAgent(this.fxAgent);
         return this.fxAgent;
       }
 
@@ -1351,11 +1596,12 @@ export class ManagedFxDriver {
         const otherActiveRuns = [...this.activeRuns.keys()].filter(
           (id) => id !== requestingSessionId,
         ).length;
-        if (otherActiveRuns === 0) {
+        const agentActiveCount = this.agentActiveRunCounts.get(this.fxAgent) ?? 0;
+        if (otherActiveRuns === 0 && agentActiveCount === 0) {
           const oldAgent = this.fxAgent;
           this.fxAgent = null;
           this.currentAgentSignature = null;
-          await oldAgent.close();
+          await this.closeAgentOnce(oldAgent);
           // Reuse baseAgentName cleanly so existing durable sessions continue seamlessly!
           this.agentGeneration = 0;
           const rebuilt = this.buildAgentOptionsAndSignature(
@@ -1365,6 +1611,7 @@ export class ManagedFxDriver {
           );
           this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
           this.currentAgentSignature = rebuilt.signature;
+          this.acquireAgent(this.fxAgent);
           return this.fxAgent;
         }
 
@@ -1376,16 +1623,16 @@ export class ManagedFxDriver {
         const rebuilt = this.buildAgentOptionsAndSignature(config, tools, nextName);
         this.fxAgent = this.createAgentFn(rebuilt.agentOptions);
         this.currentAgentSignature = rebuilt.signature;
-        void retiringAgent.close().catch(() => {});
+        this.retireAgent(retiringAgent);
+        this.acquireAgent(this.fxAgent);
         return this.fxAgent;
       }
 
       this.fxAgent = this.createAgentFn(agentOptions);
       this.currentAgentSignature = signature;
+      this.acquireAgent(this.fxAgent);
       return this.fxAgent;
-    } finally {
-      releaseLock();
-    }
+    });
   }
 
   private async ensureFxSessionId(sessionId: string, fxAgent: FxAgent): Promise<string> {
@@ -1654,6 +1901,10 @@ export class ManagedFxDriver {
     let activeModel: string;
     let routingDecision: GeminiRoutingDecision | null = null;
 
+    let acquiredAgent: FxAgent | null = null;
+    let turnExited = false;
+
+    try {
     const setupAbortController = new AbortController();
     const onRunAbort = () => setupAbortController.abort();
     if (runRecord.abortController.signal.aborted) {
@@ -1675,15 +1926,28 @@ export class ManagedFxDriver {
       useGoogleRouter = isGoogleIntelligentRoutingEnabled(config, isNativeGoogle);
 
       activeModel = isNativeGoogle
-        ? resolveEffectiveGoogleFallbackModel(config.model, GOOGLE_ROUTED_FAST_MODEL)
+        ? resolveEffectiveGoogleFallbackModel(
+            config.model,
+            GOOGLE_ROUTED_FAST_MODEL,
+            config.discoveredModels,
+          )
         : config.model.trim() || preset.defaultModel;
 
       const agentAndSessionPromise = (async () => {
         const resolvedTools = await toolsPromise;
+        if (turnExited) {
+          throw new Error('Turn aborted during setup.');
+        }
         const resolvedAgent = await this.ensureFxAgent(config, resolvedTools, sessionId);
+        if (turnExited) {
+          this.releaseAgent(resolvedAgent);
+          throw new Error('Turn aborted during setup.');
+        }
+        acquiredAgent = resolvedAgent;
         const resolvedSessionId = await this.ensureFxSessionId(sessionId, resolvedAgent);
         return { resolvedAgent, resolvedSessionId };
       })();
+      void agentAndSessionPromise.catch(() => {});
 
       const instructionsPromise = this.resolveInstructions(sessionId, config);
 
@@ -1710,6 +1974,29 @@ export class ManagedFxDriver {
       routingDecision = resolvedRouting;
       if (routingDecision) {
         activeModel = routingDecision.targetModel;
+      }
+
+      // Proactive Hermes/OpenClaw-aligned epoch compaction & rotation before starting the turn.
+      if (this.options.maybePrepareCleanEpoch && !setupAbortController.signal.aborted) {
+        try {
+          const proactivePrep = await this.options.maybePrepareCleanEpoch(sessionId, 'proactive', {
+            currentFxSessionId: fxSessionId,
+            currentMessageId,
+            providerId: config.providerId,
+            model: activeModel,
+            mintNewFxSessionId: () => fxAgent.newSessionId(),
+          });
+          if (proactivePrep?.rotated && proactivePrep.fxSessionId?.trim()) {
+            fxSessionId = proactivePrep.fxSessionId.trim();
+            this.fxSessionIds.set(sessionId, fxSessionId);
+            runRecord.fxSessionId = fxSessionId;
+            if (proactivePrep.instructions?.trim()) {
+              instructions = proactivePrep.instructions;
+            }
+          }
+        } catch {
+          // Never block a user turn if proactive compaction preparation fails
+        }
       }
     } catch (err) {
       setupAbortController.abort();
@@ -1807,10 +2094,11 @@ export class ManagedFxDriver {
           live = null;
         }
         const parts: string[] = [];
-        const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
-        parts.push(`${latestTool.toolName} (${toolSec}s)`);
         if (live?.phaseTitle?.trim()) {
           parts.push(live.phaseTitle.trim().slice(0, 80));
+        } else {
+          const toolSec = ((now - latestTool.startedAt) / 1000).toFixed(1);
+          parts.push(`${latestTool.toolName} (${toolSec}s)`);
         }
         if (typeof live?.stdoutBytes === 'number' && live.stdoutBytes > 0) {
           parts.push(`${live.stdoutBytes} B stdout`);
@@ -1824,7 +2112,7 @@ export class ManagedFxDriver {
           if (lastLine) {
             parts.push(lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine);
           }
-        } else if (latestTool.inputPreview?.trim()) {
+        } else if (!live?.phaseTitle?.trim() && latestTool.inputPreview?.trim()) {
           const cleanIn = latestTool.inputPreview.replace(/\s+/g, ' ').trim();
           parts.push(cleanIn.length > 100 ? `${cleanIn.slice(0, 99)}…` : cleanIn);
         }
@@ -1832,7 +2120,7 @@ export class ManagedFxDriver {
       }
 
       if (phase === 'generating_tool') {
-        return `Generating tool call (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+        return undefined;
       }
 
       const thoughtTail = runRecord.liveState.accumulatedThought.trim();
@@ -1846,8 +2134,10 @@ export class ManagedFxDriver {
           return lastLine.length > 140 ? `${lastLine.slice(0, 139)}…` : lastLine;
         }
       }
-      return `Thinking (${((now - turnStartedAt) / 1000).toFixed(1)}s)`;
+      return undefined;
     };
+
+    let didEpochRecovery = false;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let accumulatedText = '';
@@ -1856,8 +2146,12 @@ export class ManagedFxDriver {
       let hadToolSinceLastThought = false;
       let hadToolError = false;
       let emittedStreamActivity = false;
+      let emittedVisibleText = false;
+      let pendingRefusalProbe = '';
+      let suppressedLibfxRefusal = false;
       const toolStartTimes = new Map<string, number>();
 
+      this.latestGoogleErrorByTurn.delete(turnId);
       runRecord.liveState.accumulatedText = '';
       runRecord.liveState.accumulatedThought = '';
       runRecord.liveState.hadTextSinceBoundary = false;
@@ -1953,51 +2247,77 @@ export class ManagedFxDriver {
         });
         runRecord.fxSession = fxSession;
 
-        const result = await this.googleWireModelStorage.run(activeModel, async () => {
-          const fxTurn = fxSession.prompt(promptInput, {
-            messageId: currentMessageId,
-            signal: runRecord.abortController.signal,
-          });
-
-          // Flush any steers that arrived during the brief async setup window.
-          for (const buffered of drainBufferedSteers()) {
-            fxSession
-              .steer(
-                buffered.text,
-                buffered.messageId ? { messageId: buffered.messageId } : undefined,
-              )
-              .then(buffered.resolve, buffered.reject);
+        const emitVisibleTextDelta = (delta: string) => {
+          if (!delta) return;
+          emittedStreamActivity = true;
+          emittedVisibleText = true;
+          runRecord.liveState.lastStreamActivityAt = Date.now();
+          runRecord.liveState.hadTextSinceBoundary = true;
+          let effectiveDelta = delta;
+          if (hadToolSinceLastText && effectiveDelta.length > 0) {
+            if (
+              accumulatedText.trim().length > 0 &&
+              !accumulatedText.endsWith('\n\n') &&
+              !effectiveDelta.startsWith('\n\n')
+            ) {
+              const sep =
+                accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
+                  ? '\n'
+                  : '\n\n';
+              effectiveDelta = sep + effectiveDelta;
+            }
+            hadToolSinceLastText = false;
           }
+          accumulatedText += effectiveDelta;
+          runRecord.liveState.accumulatedText = accumulatedText;
+          this.emitQueued(sessionId, {
+            type: 'text.delta',
+            turnId,
+            messageId: currentMessageId,
+            delta: effectiveDelta,
+          });
+        };
 
-          for await (const ev of fxTurn) {
-            if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
-              emittedStreamActivity = true;
-              runRecord.liveState.lastStreamActivityAt = Date.now();
-              runRecord.liveState.hadTextSinceBoundary = true;
-              let effectiveDelta = ev.delta;
-              if (hadToolSinceLastText && effectiveDelta.length > 0) {
-                if (
-                  accumulatedText.trim().length > 0 &&
-                  !accumulatedText.endsWith('\n\n') &&
-                  !effectiveDelta.startsWith('\n\n')
-                ) {
-                  const sep =
-                    accumulatedText.endsWith('\n') || effectiveDelta.startsWith('\n')
-                      ? '\n'
-                      : '\n\n';
-                  effectiveDelta = sep + effectiveDelta;
+        const result = await this.googleTurnContextStorage.run(
+          { model: activeModel, turnId },
+          async () => {
+            const fxTurn = fxSession.prompt(promptInput, {
+              messageId: currentMessageId,
+              signal: runRecord.abortController.signal,
+            });
+
+            // Flush any steers that arrived during the brief async setup window.
+            for (const buffered of drainBufferedSteers()) {
+              fxSession
+                .steer(
+                  buffered.text,
+                  buffered.messageId ? { messageId: buffered.messageId } : undefined,
+                )
+                .then(buffered.resolve, buffered.reject);
+            }
+
+            for await (const ev of fxTurn) {
+              if (ev.type === 'text_delta' && typeof ev.delta === 'string') {
+                if (suppressedLibfxRefusal) {
+                  continue;
                 }
-                hadToolSinceLastText = false;
-              }
-              accumulatedText += effectiveDelta;
-              runRecord.liveState.accumulatedText = accumulatedText;
-              this.emitQueued(sessionId, {
-                type: 'text.delta',
-                turnId,
-                messageId: currentMessageId,
-                delta: effectiveDelta,
-              });
-            } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
+                if (!emittedVisibleText) {
+                  const candidate = pendingRefusalProbe + ev.delta;
+                  if (isConfirmedLibfxRefusalText(candidate)) {
+                    suppressedLibfxRefusal = true;
+                    pendingRefusalProbe = '';
+                    continue;
+                  }
+                  if (isPotentialLibfxRefusalPrefix(candidate)) {
+                    pendingRefusalProbe = candidate;
+                    continue;
+                  }
+                  pendingRefusalProbe = '';
+                  emitVisibleTextDelta(candidate);
+                } else {
+                  emitVisibleTextDelta(ev.delta);
+                }
+              } else if (ev.type === 'reasoning_delta' && typeof ev.delta === 'string') {
               emittedStreamActivity = true;
               runRecord.liveState.lastStreamActivityAt = Date.now();
               let effectiveThoughtDelta = ev.delta;
@@ -2090,7 +2410,100 @@ export class ManagedFxDriver {
           }
 
           return await fxTurn.result;
-        });
+        },
+        );
+
+        const capturedGoogleError = this.latestGoogleErrorByTurn.get(turnId);
+
+        // Flush any buffered prefix probe only if the turn ended normally (not a libfx refusal).
+        if (
+          !suppressedLibfxRefusal &&
+          pendingRefusalProbe.length > 0 &&
+          result.stopReason !== 'refused' &&
+          result.stopReason !== 'error'
+        ) {
+          emitVisibleTextDelta(pendingRefusalProbe);
+          pendingRefusalProbe = '';
+        }
+
+        // OpenClaw/Hermes-aligned reactive self-healing for `content_blocked` / `context_overflow` /
+        // `libfx` internal refusal notices: never leak raw `"so fx sent it again"` text into the
+        // conversation; rotate to a clean compacted/sanitized `fxSessionId` and retry once.
+        const isProviderRefusalOrOverflow =
+          !emittedVisibleText &&
+          !runRecord.cancelled &&
+          !runRecord.abortController.signal.aborted &&
+          (suppressedLibfxRefusal ||
+            result.stopReason === 'refused' ||
+            (result.stopReason === 'error' &&
+              (capturedGoogleError?.kind === 'content_blocked' ||
+                capturedGoogleError?.kind === 'context_overflow')));
+
+        if (isProviderRefusalOrOverflow) {
+          const recoveryReason: 'content_blocked' | 'context_overflow' =
+            capturedGoogleError?.kind === 'context_overflow'
+              ? 'context_overflow'
+              : 'content_blocked';
+
+          if (!didEpochRecovery && attempt < 2 && this.options.maybePrepareCleanEpoch) {
+            didEpochRecovery = true;
+            try {
+              const recoveryPrep = await this.options.maybePrepareCleanEpoch(
+                sessionId,
+                recoveryReason,
+                {
+                  currentFxSessionId: fxSessionId,
+                  currentMessageId,
+                  providerId: config.providerId,
+                  model: activeModel,
+                  mintNewFxSessionId: () => fxAgent.newSessionId(),
+                },
+              );
+              if (recoveryPrep?.rotated && recoveryPrep.fxSessionId?.trim()) {
+                fxSessionId = recoveryPrep.fxSessionId.trim();
+                this.fxSessionIds.set(sessionId, fxSessionId);
+                runRecord.fxSessionId = fxSessionId;
+                if (recoveryPrep.instructions?.trim()) {
+                  instructions = recoveryPrep.instructions;
+                }
+                currentMessageId = `msg_${randomUUID().replace(/-/g, '')}`;
+                runRecord.messageId = currentMessageId;
+                continue;
+              }
+            } catch {
+              // Fall through to clean structured error below
+            }
+          }
+
+          const formattedRefusal = formatProviderRefusalError(
+            capturedGoogleError,
+            result.error?.message || pendingRefusalProbe,
+          );
+          const normalizedRefusalUsage = normalizeFxUsageToManagedUsage(result.usage);
+          await this.emit(sessionId, {
+            type: 'turn.failed',
+            turnId,
+            messageId: currentMessageId,
+            error: formattedRefusal.message,
+            code: formattedRefusal.code,
+            ...(normalizedRefusalUsage ? { usage: normalizedRefusalUsage } : {}),
+          });
+          await this.emit(sessionId, {
+            type: 'session.updated',
+            status: 'error',
+          });
+          return {
+            sessionId,
+            turnId,
+            messageId: currentMessageId,
+            text: '',
+            thought: accumulatedThought,
+            stopReason: 'error',
+            usage: normalizedRefusalUsage,
+            error: formattedRefusal.message,
+            errorCode: formattedRefusal.code,
+          };
+        }
 
         // Transparent capability downgrade retry for `LIBFX_MODEL_UNSUPPORTED_FAST` / `LIBFX_MODEL_UNSUPPORTED_EFFORT`
         if (
@@ -2113,12 +2526,15 @@ export class ManagedFxDriver {
         }
 
         // Cascading tier escalation (`gemini-helium -> gemini-4-neon -> gemini-4-carbon`) when an
-        // Official Google routed turn fails before delivering text (excluding auth/permission errors).
+        // Official Google routed turn fails before any stream or tool activity (excluding auth/permission errors).
         if (
           useGoogleRouter &&
           result.stopReason === 'error' &&
           attempt < 2 &&
+          !emittedStreamActivity &&
           accumulatedText.length === 0 &&
+          runRecord.liveState.activeTools.size === 0 &&
+          runRecord.liveState.completedTools.length === 0 &&
           !runRecord.cancelled &&
           !runRecord.abortController.signal.aborted &&
           !/api\s*key|unauthorized|unauthenticated|permission|401|403/i.test(
@@ -2127,6 +2543,10 @@ export class ManagedFxDriver {
         ) {
           const escalatedModel = this.decisionRouter.tryEscalateToModel(activeModel);
           if (escalatedModel) {
+            const backoffDelayMs = this.computeTierEscalationBackoffMs(attempt);
+            if (backoffDelayMs > 0) {
+              await this.sleepWithAbort(backoffDelayMs, runRecord.abortController.signal);
+            }
             activeModel = escalatedModel;
             modelOptions = this.effortPolicy.resolveModelOptions({
               sessionId,
@@ -2284,6 +2704,7 @@ export class ManagedFxDriver {
         };
       } finally {
         this.activeGoogleWireModels.delete(turnId);
+        this.latestGoogleErrorByTurn.delete(turnId);
         attemptActive = false;
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);
@@ -2312,6 +2733,14 @@ export class ManagedFxDriver {
       stopReason: 'error',
       error: exhaustedError,
     };
+    } finally {
+      turnExited = true;
+      if (acquiredAgent) {
+        const toRelease = acquiredAgent;
+        acquiredAgent = null;
+        this.releaseAgent(toRelease);
+      }
+    }
   }
 
   private cancelQueuedFollowups(sessionId: string): void {
@@ -2355,11 +2784,24 @@ export class ManagedFxDriver {
     if (this.sessionEmitChains.size > 0) {
       await Promise.allSettled([...this.sessionEmitChains.values()]);
     }
-    if (this.fxAgent) {
-      const agent = this.fxAgent;
-      this.fxAgent = null;
-      this.currentAgentSignature = null;
-      await agent.close();
-    }
+    await this.runWithAgentSwitchLock(async () => {
+      const agentsToClose = new Set<FxAgent>();
+      if (this.fxAgent) {
+        agentsToClose.add(this.fxAgent);
+        this.fxAgent = null;
+        this.currentAgentSignature = null;
+      }
+      for (const agent of this.retiringAgents) {
+        agentsToClose.add(agent);
+      }
+      for (const agent of this.agentActiveRunCounts.keys()) {
+        agentsToClose.add(agent);
+      }
+      this.retiringAgents.clear();
+      this.agentActiveRunCounts.clear();
+      if (agentsToClose.size > 0) {
+        await Promise.all(Array.from(agentsToClose, (agent) => this.closeAgentOnce(agent)));
+      }
+    });
   }
 }

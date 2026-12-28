@@ -19,6 +19,7 @@ import {
   useManagedAgent,
 } from '../managed-agent/useManagedAgent';
 import { ModelPickerCombobox } from '../settings/ModelPickerCombobox';
+import { hasModernGoogleStackModels } from './gemini-model-resolver';
 import type { SavedBrainSummary } from './OnboardingByokBrainForm';
 
 export interface OnboardingModelSystemStepProps {
@@ -78,6 +79,16 @@ export function OnboardingModelSystemStep({
   const isRelay = Boolean(savedBrain?.isRelay || isCustomRelayProviderId(activeProviderId));
   const savedEntry = managed.config.configuredProviders?.[activeProviderId];
 
+  const currentModelForList = useMemo(() => {
+    for (const candidate of [savedBrain?.model, activeCard?.model, managed.config.model]) {
+      const trimmed = candidate?.trim() ?? '';
+      if (trimmed && !isGoogleAutoAlias(trimmed)) {
+        return trimmed;
+      }
+    }
+    return undefined;
+  }, [activeCard?.model, managed.config.model, savedBrain?.model]);
+
   const availableModels = useMemo(() => {
     const presetIdsWithoutAuto = currentPreset.suggestedModels.filter(
       (id) => !isGoogleAutoAlias(id),
@@ -92,10 +103,12 @@ export function OnboardingModelSystemStep({
       entryIds: savedEntry?.models?.filter((id) => !isGoogleAutoAlias(id)),
       presetInfos: currentPreset.modelInfos?.filter((m) => !isGoogleAutoAlias(m.id)),
       presetIds: presetIdsWithoutAuto,
+      currentModel: currentModelForList,
     });
   }, [
     activeCard?.models,
     activeProviderId,
+    currentModelForList,
     currentPreset.modelInfos,
     currentPreset.suggestedModels,
     managed.discoveredModelsByProvider,
@@ -110,38 +123,48 @@ export function OnboardingModelSystemStep({
       return savedBrain.supportsFullGoogleStack;
     }
     if (!discoveredLive || discoveredLive.length === 0) return true;
-    return discoveredLive.some((m) =>
-      /^(?:gemini-helium|gemini-4-(?:neon|carbon|hydrogen))\b/i.test(m.id.trim()),
-    );
+    return hasModernGoogleStackModels(discoveredLive);
   }, [discoveredLive, isGemini, savedBrain?.supportsFullGoogleStack]);
 
   const initialModel =
     savedBrain?.model || activeCard?.model || managed.config.model || currentPreset.defaultModel;
 
   const [googleRoutingMode, setGoogleRoutingMode] = useState<'auto' | 'pinned'>(() =>
-    isGemini && (isGoogleAutoAlias(initialModel) || supportsModernGoogleStack)
-      ? isGoogleAutoAlias(initialModel)
-        ? 'auto'
-        : 'pinned'
-      : 'pinned',
+    isGemini && supportsModernGoogleStack && isGoogleAutoAlias(initialModel) ? 'auto' : 'pinned',
   );
   const [pinnedModelDraft, setPinnedModelDraft] = useState<string>(() => {
     if (!isGoogleAutoAlias(initialModel) && initialModel.trim()) {
       return initialModel.trim();
     }
-    return availableModels[0]?.id || (isGemini ? 'gemini-4-neon' : currentPreset.defaultModel);
+    return (
+      availableModels[0]?.id ||
+      (isGemini
+        ? supportsModernGoogleStack
+          ? 'gemini-4-neon'
+          : 'gemini-2.5-pro'
+        : currentPreset.defaultModel)
+    );
   });
 
   useEffect(() => {
     const target =
       savedBrain?.model || activeCard?.model || managed.config.model || currentPreset.defaultModel;
     if (isGemini) {
-      setGoogleRoutingMode(isGoogleAutoAlias(target) ? 'auto' : 'pinned');
+      setGoogleRoutingMode(
+        supportsModernGoogleStack && isGoogleAutoAlias(target) ? 'auto' : 'pinned',
+      );
     }
     if (!isGoogleAutoAlias(target) && target.trim()) {
       setPinnedModelDraft(target.trim());
     }
-  }, [activeCard?.model, currentPreset.defaultModel, isGemini, managed.config.model, savedBrain?.model]);
+  }, [
+    activeCard?.model,
+    currentPreset.defaultModel,
+    isGemini,
+    managed.config.model,
+    savedBrain?.model,
+    supportsModernGoogleStack,
+  ]);
 
   const [fetchingModels, setFetchingModels] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -192,10 +215,13 @@ export function OnboardingModelSystemStep({
     setSubmitError(null);
 
     try {
+      const effectiveGoogleRoutingMode = supportsModernGoogleStack ? googleRoutingMode : 'pinned';
+      const fallbackModel =
+        isGemini && !supportsModernGoogleStack ? 'gemini-2.5-pro' : currentPreset.defaultModel;
       const desiredModel =
-        isGemini && googleRoutingMode === 'auto'
+        isGemini && effectiveGoogleRoutingMode === 'auto'
           ? 'auto'
-          : pinnedModelDraft.trim() || availableModels[0]?.id || currentPreset.defaultModel;
+          : pinnedModelDraft.trim() || availableModels[0]?.id || fallbackModel;
 
       const currentSavedModel = savedBrain?.model || activeCard?.model || managed.config.model;
       if (desiredModel && desiredModel !== currentSavedModel) {
@@ -292,8 +318,9 @@ export function OnboardingModelSystemStep({
                 className="hi0-os-ob__msys-seg"
                 aria-label={t('onboarding.os.modelSysRoleRouter')}
                 orientation="horizontal"
-                value={googleRoutingMode}
+                value={supportsModernGoogleStack ? googleRoutingMode : 'pinned'}
                 onValueChange={(val) => {
+                  if (val === 'auto' && !supportsModernGoogleStack) return;
                   if (val === 'auto' || val === 'pinned') {
                     setGoogleRoutingMode(val);
                   }
@@ -301,15 +328,20 @@ export function OnboardingModelSystemStep({
               >
                 <RadioGroup.Item
                   value="auto"
+                  disabled={!supportsModernGoogleStack}
                   className="hi0-os-ob__msys-seg-btn"
-                  data-active={googleRoutingMode === 'auto' || undefined}
+                  data-active={
+                    (supportsModernGoogleStack && googleRoutingMode === 'auto') || undefined
+                  }
                 >
                   {t('onboarding.os.modelSysModeAuto')}
                 </RadioGroup.Item>
                 <RadioGroup.Item
                   value="pinned"
                   className="hi0-os-ob__msys-seg-btn"
-                  data-active={googleRoutingMode === 'pinned' || undefined}
+                  data-active={
+                    (!supportsModernGoogleStack || googleRoutingMode === 'pinned') || undefined
+                  }
                 >
                   {t('onboarding.os.modelSysModePinned')}
                 </RadioGroup.Item>
@@ -321,10 +353,15 @@ export function OnboardingModelSystemStep({
             )}
           </div>
           <p className="hi0-os-ob__msys-desc">
-            {isGemini && googleRoutingMode === 'auto'
+            {isGemini && supportsModernGoogleStack && googleRoutingMode === 'auto'
               ? t('onboarding.os.modelSysRouterAutoDesc')
               : t('onboarding.os.modelSysRouterPinnedDesc')}
           </p>
+          {isGemini && !supportsModernGoogleStack ? (
+            <p className="hi0-os-ob__msys-desc" data-auto-unsupported="true">
+              {t('onboarding.os.modelSysRouterAutoUnsupported')}
+            </p>
+          ) : null}
         </div>
 
         {/* Layer 2: Task Execution & Spatial Canvas */}
@@ -333,7 +370,7 @@ export function OnboardingModelSystemStep({
             <span className="hi0-os-ob__msys-role">{t('onboarding.os.modelSysRoleExec')}</span>
           </div>
 
-          {isGemini && googleRoutingMode === 'auto' ? (
+          {isGemini && supportsModernGoogleStack && googleRoutingMode === 'auto' ? (
             <div className="hi0-os-ob__msys-tiers">
               <div className="hi0-os-ob__msys-tier">
                 <span className="hi0-os-ob__msys-tier-label">
@@ -368,7 +405,11 @@ export function OnboardingModelSystemStep({
                 onChange={setPinnedModelDraft}
                 models={availableModels}
                 compactTrigger
-                placeholder={currentPreset.defaultModel}
+                placeholder={
+                  isGemini && !supportsModernGoogleStack
+                    ? availableModels[0]?.id || 'gemini-2.5-pro'
+                    : currentPreset.defaultModel
+                }
                 fetching={fetchingModels}
                 fetchError={fetchError}
                 onFetchModels={
