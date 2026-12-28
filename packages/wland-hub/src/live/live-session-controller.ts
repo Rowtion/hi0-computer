@@ -1217,6 +1217,7 @@ export async function runLiveClientSession(
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
       if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      visionStreamer?.stop();
       sendClientJson({
         type: 'webrtc.renegotiate',
         sessionId: activeSessionId,
@@ -3305,6 +3306,12 @@ export async function runLiveClientSession(
     } else if (msgType === 'webrtc.connected') {
       if (!webrtcActiveMode || cleanedUp) return;
       const isRenegotiated = upstreamReadyLogged;
+      const negotiatedMaxMessageSize =
+        typeof parsed.maxMessageSize === 'number' &&
+        Number.isFinite(parsed.maxMessageSize) &&
+        parsed.maxMessageSize > 0
+          ? Math.floor(parsed.maxMessageSize)
+          : undefined;
       transport.attachWebRtcDataChannelBridge(
         (payload) => {
           if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || !webrtcActiveMode) {
@@ -3317,7 +3324,12 @@ export async function runLiveClientSession(
           });
           return true;
         },
-        { emitReady: !isRenegotiated },
+        {
+          emitReady: !isRenegotiated,
+          ...(negotiatedMaxMessageSize !== undefined
+            ? { maxMessageSize: negotiatedMaxMessageSize }
+            : {}),
+        },
       );
       visionStreamer.start();
     } else if (

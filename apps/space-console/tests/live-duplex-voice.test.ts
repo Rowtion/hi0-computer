@@ -837,6 +837,7 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   assert.deepEqual(signalingOut[1], {
     type: 'webrtc.connected',
     interactionId: 'int_webrtc_01',
+    maxMessageSize: 65_536,
   });
 
   createdPcs[0]?.dc?.simulateMessage({
@@ -851,13 +852,13 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
 
   // Outgoing DataChannel event succeeds and enforces 64 KiB SCTP cap
   assert.equal(
-    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }),
-    true,
+    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }).status,
+    'sent',
   );
   assert.equal(
-    client.sendEvent({ event_type: 'input.video.append', data: 'A'.repeat(70_000) }),
-    false,
-    'Payloads exceeding 64 KiB SCTP limit must be dropped safely instead of throwing',
+    client.sendEvent({ event_type: 'input.video.append', data: 'A'.repeat(70_000) }).status,
+    'rejected_oversized',
+    'Payloads exceeding 64 KiB SCTP limit must be rejected safely instead of throwing',
   );
 
   // Mid-call voice switch / reconnection renegotiates cleanly while preserving announcePrompt
@@ -873,6 +874,7 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   assert.deepEqual(signalingOut[signalingOut.length - 1], {
     type: 'webrtc.connected',
     interactionId: 'int_webrtc_02',
+    maxMessageSize: 65_536,
     announcePrompt: '[System: voice switched]',
   });
 

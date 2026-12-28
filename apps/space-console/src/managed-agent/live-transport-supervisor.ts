@@ -8,6 +8,8 @@
  * - One-shot WebRTC -> WebSocket fallback transition tracking and `webrtc.dc_send` failure dispatch.
  */
 
+import type { WebRtcDataChannelSendResult } from './gemini-live-webrtc-client';
+
 const DEFAULT_WS_OPEN_TIMEOUT_MS = 8_000;
 const DEFAULT_LIVE_READY_TIMEOUT_MS = 12_000;
 const DEFAULT_WS_MAX_RETRIES = 3;
@@ -117,22 +119,33 @@ export function computeRetryBackoffDelayMs(
 }
 
 export interface WebRtcDataChannelSendParams {
-  sendEvent: (payload: Record<string, unknown>) => boolean;
+  sendEvent: (payload: Record<string, unknown>) => WebRtcDataChannelSendResult;
   payload: Record<string, unknown>;
+  onDeferred?: (result: WebRtcDataChannelSendResult) => void;
+  onOversized?: (result: WebRtcDataChannelSendResult) => void;
   onFallback: (reason: string) => boolean;
   onFailure: (code: string, message: string) => void;
 }
 
 /**
- * Dispatches an outbound `webrtc.dc_send` payload and enforces recovery on `false` return:
- * triggers WebSocket fallback when available, or explicit failure reporting otherwise.
+ * Dispatches an outbound `webrtc.dc_send` payload and enforces recovery only on real
+ * transport failures (`send_error` or unexpected `channel_closed`). Deferred renegotiation
+ * writes and oversized payload rejections are handled non-fatally.
  */
 export function dispatchWebRtcDataChannelSend(
   params: WebRtcDataChannelSendParams,
-): 'sent' | 'fallback' | 'failed' {
-  const sent = params.sendEvent(params.payload);
-  if (sent) {
+): 'sent' | 'deferred' | 'rejected_oversized' | 'fallback' | 'failed' {
+  const result = params.sendEvent(params.payload);
+  if (result.status === 'sent') {
     return 'sent';
+  }
+  if (result.status === 'deferred_renegotiating') {
+    params.onDeferred?.(result);
+    return 'deferred';
+  }
+  if (result.status === 'rejected_oversized') {
+    params.onOversized?.(result);
+    return 'rejected_oversized';
   }
   const reason = 'webrtc_dc_send_failed';
   if (params.onFallback(reason)) {

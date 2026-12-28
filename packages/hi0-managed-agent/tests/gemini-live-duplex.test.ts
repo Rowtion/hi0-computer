@@ -4937,4 +4937,290 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       pool.dispose();
     }
   });
+
+  it('gates WebRTC sends on interaction.requires_reconnection, queues critical function_result and input events in a bounded queue, drops video frames, and flushes on reconnect', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_reneg_gate_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool!: (val: Record<string, unknown>) => void;
+    const renegotiates: Array<{ interactionId: string }> = [];
+    const dc1Payloads: Array<Record<string, unknown>> = [];
+    const dc2Payloads: Array<Record<string, unknown>> = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeRenegGateKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (info) => renegotiates.push({ interactionId: info.interactionId }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_reneg_gate',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_reneg_gate',
+          status: 'idle',
+        }),
+        uiObserve: () =>
+          new Promise<Record<string, unknown>>((resolve) => {
+            resolveTool = resolve;
+          }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_reneg_gate', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_reneg_gate', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc1Payloads.push(payload);
+        return true;
+      },
+      { maxMessageSize: 65_536 },
+    );
+    assert.equal(transport.connected, true);
+
+    // Start a tool call before renegotiation begins
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_inflight_1',
+      name: 'ui_observe',
+      arguments: { query: 'status' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Upstream requests routine reconnection -> hub must immediately pause WebRTC emission
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]?.interactionId, 'int_reneg_gate_1');
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.connected, false);
+
+    // Video frames during renegotiation must be dropped (never sent or queued)
+    const videoSent = transport.sendVideoFrame(
+      {
+        mimeType: 'image/jpeg',
+        data: Buffer.from('tiny-jpeg-bytes').toString('base64'),
+      },
+      { force: true },
+    );
+    assert.equal(videoSent, false);
+
+    // Complete in-flight tool call during renegotiation -> queued, NOT sent on old DC
+    resolveTool({ ok: true, elements: ['btn_ok'] });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Mid-session input during renegotiation -> queued, NOT sent on old DC
+    assert.equal(transport.sendMidSessionInput('User follow-up during reconnect', 'queue'), true);
+    assert.equal(dc1Payloads.length, 0, 'Old DataChannel must receive zero payloads after requires_reconnection');
+
+    // Replacement DataChannel opens -> queued function_result and input flush in FIFO order
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc2Payloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 65_536 },
+    );
+    assert.equal(transport.connected, true);
+    assert.equal(dc2Payloads.length, 2);
+    assert.equal(dc2Payloads[0]?.event_type, 'function_result');
+    assert.equal(dc2Payloads[0]?.call_id, 'call_inflight_1');
+    assert.equal(dc2Payloads[1]?.event_type, 'input');
+
+    // Bounded queue test: push > 32 inputs during renegotiation -> capped at 32 newest items
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    for (let i = 0; i < 40; i += 1) {
+      assert.equal(transport.sendMidSessionInput(`queued-msg-${i}`, 'queue'), true);
+    }
+    const dc3Payloads: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc3Payloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 65_536 },
+    );
+    assert.equal(dc3Payloads.length, 32);
+    const firstFlushedText = (dc3Payloads[0]?.content as Array<{ text: string }>)[0]?.text;
+    const lastFlushedText = (dc3Payloads[31]?.content as Array<{ text: string }>)[0]?.text;
+    assert.equal(firstFlushedText, 'queued-msg-8');
+    assert.equal(lastFlushedText, 'queued-msg-39');
+
+    await transport.detach();
+  });
+
+  it('enforces negotiated SCTP byte budgets for 70,117-byte function_result, oversized input, and oversized video frames', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_sctp_budget_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const hugeBody = 'A'.repeat(70_117);
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBudgetKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_budget',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_budget',
+          status: 'idle',
+        }),
+        uiObserve: async () => ({ ok: true, huge: hugeBody }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_budget', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_budget', isRunning: false, recentMessages: [] }),
+    );
+    // Attach without explicit maxMessageSize -> uses safe default margin below 65,536 bytes
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      sentPayloads.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_huge_1',
+      name: 'ui_observe',
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(sentPayloads.length, 1);
+    const fnPayload = sentPayloads[0]!;
+    assert.equal(fnPayload.event_type, 'function_result');
+    assert.equal(fnPayload.call_id, 'call_huge_1');
+    const serializedFnBytes = Buffer.byteLength(JSON.stringify(fnPayload), 'utf8');
+    assert.ok(
+      serializedFnBytes < 65_536,
+      `Compacted function_result (${serializedFnBytes}B) must fit strictly below 65,536B default margin`,
+    );
+    const parsedResult = JSON.parse(String(fnPayload.result)) as Record<string, unknown>;
+    assert.equal(parsedResult.truncated, true);
+    assert.equal(parsedResult.ok, true);
+    assert.ok(typeof parsedResult.originalBytes === 'number' && parsedResult.originalBytes > 70_000);
+
+    // Re-attach with a tighter negotiated SCTP limit (16,384 bytes)
+    sentPayloads.length = 0;
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentPayloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 16_384 },
+    );
+
+    // Oversized input text must be truncated to fit <= 16,384 bytes
+    assert.equal(transport.sendMidSessionInput('B'.repeat(25_000), 'queue'), true);
+    assert.equal(sentPayloads.length, 1);
+    const inputPayload = sentPayloads[0]!;
+    assert.equal(inputPayload.event_type, 'input');
+    const serializedInputBytes = Buffer.byteLength(JSON.stringify(inputPayload), 'utf8');
+    assert.ok(serializedInputBytes <= 16_384, `Input payload (${serializedInputBytes}B) must fit <= 16,384B`);
+    const truncatedText = (inputPayload.content as Array<{ text: string }>)[0]?.text ?? '';
+    assert.ok(truncatedText.endsWith('... [truncated]'));
+
+    // Oversized video frame exceeding 16,384 bytes must be dropped cleanly
+    sentPayloads.length = 0;
+    const oversizedVideoSent = transport.sendVideoFrame(
+      {
+        mimeType: 'image/jpeg',
+        data: Buffer.alloc(15_000, 0x42).toString('base64'), // ~20,000 base64 bytes > 16,384
+      },
+      { force: true },
+    );
+    assert.equal(oversizedVideoSent, false);
+    assert.equal(sentPayloads.length, 0);
+
+    await transport.detach();
+  });
+
+  it('preserves executeToolCall cancellation guards so cancelled tool calls do not flush stale results after renegotiation', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_cancel_guard_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool!: (val: Record<string, unknown>) => void;
+    const sentPayloads: Array<Record<string, unknown>> = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeCancelKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_cancel',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_cancel',
+          status: 'idle',
+        }),
+        uiObserve: () =>
+          new Promise<Record<string, unknown>>((resolve) => {
+            resolveTool = resolve;
+          }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_cancel', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_cancel', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      sentPayloads.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_cancelled_1',
+      name: 'ui_observe',
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Detach cancels all in-flight tool calls
+    await transport.detach();
+    resolveTool({ ok: true, stale: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      sentPayloads.filter((p) => p.event_type === 'function_result').length,
+      0,
+      'Cancelled tool call must not emit function_result after detach',
+    );
+  });
 });
