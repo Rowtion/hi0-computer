@@ -223,27 +223,58 @@ function extractZipEntryText(
   return out.toString('utf8');
 }
 
+const XML_ATTR_RE_CACHE = new Map<string, RegExp>();
+const EXACT_XML_ATTR_RE_CACHE = new Map<string, RegExp>();
+const NUMBER_FORMAT_CACHE = new Map<string, Intl.NumberFormat>();
+
+const TEXT_RUN_RE = /<(?:[\w.-]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?t>/g;
+const SI_RE = /<(?:[\w.-]+:)?si(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?si>/g;
+const NUM_FMT_RE = /<(?:[\w.-]+:)?numFmt\b([^>]*)\/?\s*>/g;
+const CELL_XFS_RE = /<(?:[\w.-]+:)?cellXfs\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?cellXfs>/;
+const XF_RE = /<(?:[\w.-]+:)?xf\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[\w.-]+:)?xf>)/g;
+const REL_RE = /<(?:[\w.-]+:)?Relationship\b([^>]*)\/?\s*>/g;
+const SHEET_RE = /<(?:[\w.-]+:)?sheet\b([^>]*)\/?\s*>/g;
+const CELL_REF_COL_RE = /^([A-Za-z]+)\d+$/;
+const DIMENSION_RE = /<(?:[\w.-]+:)?dimension\b([^>]*)\/?\s*>/;
+const DIMENSION_REF_RE = /^([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/;
+const SHEET_DATA_OPEN_RE = /<(?:[\w.-]+:)?sheetData\b[^>]*>/;
+const SHEET_DATA_CLOSE_RE = /<\/(?:[\w.-]+:)?sheetData>/;
+const ROW_RE = /<(?:[\w.-]+:)?row\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?row>)/g;
+const CELL_RE = /<(?:[\w.-]+:)?c\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?c>)/g;
+const CELL_VALUE_RE = /<(?:[\w.-]+:)?v\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?v>/;
+const CELL_FORMULA_RE = /<(?:[\w.-]+:)?f\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?f>/;
+const NON_EMPTY_ROW_CONTENT_RE =
+  /<(?:[\w.-]+:)?(?:v\b[^>]*>[^<]+<\/(?:[\w.-]+:)?v>|t(?:\s[^>]*)?>[^<]+<\/(?:[\w.-]+:)?t>|f\b[^>]*>\s*[^<\s][^<]*<\/(?:[\w.-]+:)?f>)/;
+
 function getXmlAttr(attrs: string, name: string): string | undefined {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?:^|\\s)(?:[\\w.-]+:)?${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const match = attrs.match(re);
+  let re = XML_ATTR_RE_CACHE.get(name);
+  if (!re) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`(?:^|\\s)(?:[\\w.-]+:)?${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+    XML_ATTR_RE_CACHE.set(name, re);
+  }
+  const match = re.exec(attrs);
   if (!match) return undefined;
   return decodeXmlEntities(match[1] ?? match[2] ?? '');
 }
 
 function getExactXmlAttr(attrs: string, name: string): string | undefined {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
-  const match = attrs.match(re);
+  let re = EXACT_XML_ATTR_RE_CACHE.get(name);
+  if (!re) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
+    EXACT_XML_ATTR_RE_CACHE.set(name, re);
+  }
+  const match = re.exec(attrs);
   if (!match) return undefined;
   return decodeXmlEntities(match[1] ?? match[2] ?? '');
 }
 
 function extractTextRuns(fragment: string): string {
   let out = '';
-  const tRe = /<(?:[\w.-]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?t>/g;
+  TEXT_RUN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = tRe.exec(fragment)) !== null) {
+  while ((m = TEXT_RUN_RE.exec(fragment)) !== null) {
     out += decodeXmlEntities(m[1] ?? '');
   }
   return out;
@@ -251,9 +282,9 @@ function extractTextRuns(fragment: string): string {
 
 function parseSharedStrings(xml: string): string[] {
   const result: string[] = [];
-  const siRe = /<(?:[\w.-]+:)?si(?:\s[^>]*)?>([\s\S]*?)<\/(?:[\w.-]+:)?si>/g;
+  SI_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = siRe.exec(xml)) !== null) {
+  while ((m = SI_RE.exec(xml)) !== null) {
     result.push(extractTextRuns(m[1] ?? ''));
   }
   return result;
@@ -261,9 +292,9 @@ function parseSharedStrings(xml: string): string[] {
 
 function parseStyles(xml: string): ParsedStyles {
   const customNumFmts = new Map<number, string>();
-  const numFmtRe = /<(?:[\w.-]+:)?numFmt\b([^>]*)\/?\s*>/g;
+  NUM_FMT_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = numFmtRe.exec(xml)) !== null) {
+  while ((m = NUM_FMT_RE.exec(xml)) !== null) {
     const attrs = m[1] ?? '';
     const idRaw = getExactXmlAttr(attrs, 'numFmtId');
     const code = getExactXmlAttr(attrs, 'formatCode');
@@ -274,11 +305,11 @@ function parseStyles(xml: string): ParsedStyles {
   }
 
   const xfNumFmtIds: number[] = [];
-  const cellXfsMatch = xml.match(/<(?:[\w.-]+:)?cellXfs\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?cellXfs>/);
+  const cellXfsMatch = CELL_XFS_RE.exec(xml);
   if (cellXfsMatch) {
-    const xfRe = /<(?:[\w.-]+:)?xf\b([^>]*)(?:\/>|>[\s\S]*?<\/(?:[\w.-]+:)?xf>)/g;
+    XF_RE.lastIndex = 0;
     let xm: RegExpExecArray | null;
-    while ((xm = xfRe.exec(cellXfsMatch[1] ?? '')) !== null) {
+    while ((xm = XF_RE.exec(cellXfsMatch[1] ?? '')) !== null) {
       const idRaw = getExactXmlAttr(xm[1] ?? '', 'numFmtId');
       const id = idRaw !== undefined ? Number.parseInt(idRaw, 10) : 0;
       xfNumFmtIds.push(Number.isInteger(id) ? id : 0);
@@ -328,6 +359,24 @@ function formatExcelSerialDate(serial: number, includeTime: boolean): string {
   const hh = String(Math.floor(totalSeconds / 3600) % 24).padStart(2, '0');
   const mm = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
   return `${y}-${mo}-${da} ${hh}:${mm}`;
+}
+
+function getCachedNumberFormatter(
+  useGrouping: boolean,
+  minimumFractionDigits: number,
+  maximumFractionDigits: number,
+): Intl.NumberFormat {
+  const key = `${useGrouping ? 1 : 0}:${minimumFractionDigits}:${maximumFractionDigits}`;
+  let formatter = NUMBER_FORMAT_CACHE.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('en-US', {
+      useGrouping,
+      minimumFractionDigits,
+      maximumFractionDigits,
+    });
+    NUMBER_FORMAT_CACHE.set(key, formatter);
+  }
+  return formatter;
 }
 
 function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: ParsedStyles): string {
@@ -384,11 +433,15 @@ function formatExcelNumber(raw: string, styleIdx: number | undefined, styles: Pa
   const cleanFloat = Number(num.toPrecision(12));
   if (currencyPrefix || wantsGrouping || fixedDecimals !== null) {
     const abs = Math.abs(cleanFloat);
-    const formattedAbs = abs.toLocaleString('en-US', {
-      useGrouping: wantsGrouping || Boolean(currencyPrefix),
-      minimumFractionDigits: fixedDecimals !== null && (decMatch?.[1]?.includes('0') || fixedDecimals <= 2) ? fixedDecimals : 0,
-      maximumFractionDigits: fixedDecimals !== null ? fixedDecimals : 6,
-    });
+    const useGrouping = wantsGrouping || Boolean(currencyPrefix);
+    const minimumFractionDigits =
+      fixedDecimals !== null && (decMatch?.[1]?.includes('0') || fixedDecimals <= 2) ? fixedDecimals : 0;
+    const maximumFractionDigits = fixedDecimals !== null ? fixedDecimals : 6;
+    const formattedAbs = getCachedNumberFormatter(
+      useGrouping,
+      minimumFractionDigits,
+      maximumFractionDigits,
+    ).format(abs);
     const sign = cleanFloat < 0 ? '-' : '';
     return `${sign}${currencyPrefix}${formattedAbs}`;
   }
@@ -411,10 +464,93 @@ function columnLettersToIndex(letters: string): number {
 
 function parseCellRefCol(ref: string | undefined): number | null {
   if (!ref) return null;
-  const match = ref.match(/^([A-Za-z]+)\d+$/);
+  const match = CELL_REF_COL_RE.exec(ref);
   if (!match) return null;
   const idx = columnLettersToIndex(match[1]);
   return idx >= 0 ? idx : null;
+}
+
+function parseDimensionRef(headerXml: string): { rows: number; cols: number } | null {
+  const dimMatch = DIMENSION_RE.exec(headerXml);
+  if (!dimMatch) return null;
+  const ref = getExactXmlAttr(dimMatch[1] ?? '', 'ref');
+  if (!ref) return null;
+  const rangeMatch = DIMENSION_REF_RE.exec(ref.trim());
+  if (!rangeMatch) return null;
+  const startCol = columnLettersToIndex(rangeMatch[1]);
+  const startRow = Number.parseInt(rangeMatch[2], 10);
+  const endCol = rangeMatch[3] ? columnLettersToIndex(rangeMatch[3]) : startCol;
+  const endRow = rangeMatch[4] ? Number.parseInt(rangeMatch[4], 10) : startRow;
+  if (
+    !Number.isInteger(startRow) ||
+    !Number.isInteger(endRow) ||
+    startRow < 1 ||
+    endRow < startRow ||
+    startCol < 0 ||
+    endCol < startCol
+  ) {
+    return null;
+  }
+  return {
+    rows: endRow - startRow + 1,
+    cols: endCol + 1,
+  };
+}
+
+function extractSheetDataAndHeader(xml: string): { header: string; body: string } {
+  const openMatch = SHEET_DATA_OPEN_RE.exec(xml);
+  if (!openMatch) {
+    return { header: xml, body: '' };
+  }
+  const header = xml.slice(0, openMatch.index);
+  if (openMatch[0].endsWith('/>')) {
+    return { header, body: '' };
+  }
+  const bodyStart = openMatch.index + openMatch[0].length;
+  const simpleCloseIdx = xml.indexOf('</sheetData>', bodyStart);
+  if (simpleCloseIdx >= 0) {
+    return { header, body: xml.slice(bodyStart, simpleCloseIdx) };
+  }
+  const closeMatch = SHEET_DATA_CLOSE_RE.exec(xml.slice(bodyStart));
+  if (!closeMatch) {
+    return { header, body: '' };
+  }
+  return { header, body: xml.slice(bodyStart, bodyStart + closeMatch.index) };
+}
+
+function cellHasNonEmptyValue(
+  cAttrs: string,
+  cBody: string,
+  sharedStrings: readonly string[],
+): boolean {
+  if (!cBody) return false;
+  const cellType = getExactXmlAttr(cAttrs, 't') ?? '';
+  if (cellType === 'inlineStr') {
+    TEXT_RUN_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = TEXT_RUN_RE.exec(cBody)) !== null) {
+      const raw = m[1] ?? '';
+      if (raw !== '' && (!raw.includes('&') || decodeXmlEntities(raw) !== '')) {
+        return true;
+      }
+    }
+    return false;
+  }
+  const vMatch = CELL_VALUE_RE.exec(cBody);
+  const rawV = vMatch ? vMatch[1] ?? '' : '';
+  if (cellType === 's') {
+    if (!rawV) return false;
+    const idx = Number.parseInt(rawV, 10);
+    return Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length && sharedStrings[idx] !== '';
+  }
+  if (cellType === 'b' || cellType === 'str' || cellType === 'e') {
+    return rawV !== '' && (!rawV.includes('&') || decodeXmlEntities(rawV) !== '');
+  }
+  if (rawV !== '') {
+    return !rawV.includes('&') || decodeXmlEntities(rawV) !== '';
+  }
+  const fMatch = CELL_FORMULA_RE.exec(cBody);
+  return Boolean(fMatch && fMatch[1] && fMatch[1].trim() !== '');
 }
 
 function resolveWorkbookTarget(target: string): string {
@@ -435,9 +571,9 @@ function discoverSheets(
   const relsEntry = entries.get('xl/_rels/workbook.xml.rels');
   if (relsEntry) {
     const relsXml = extractZipEntryText(buf, relsEntry, budget);
-    const relRe = /<(?:[\w.-]+:)?Relationship\b([^>]*)\/?\s*>/g;
+    REL_RE.lastIndex = 0;
     let rm: RegExpExecArray | null;
-    while ((rm = relRe.exec(relsXml)) !== null) {
+    while ((rm = REL_RE.exec(relsXml)) !== null) {
       const attrs = rm[1] ?? '';
       const id = getExactXmlAttr(attrs, 'Id');
       const target = getExactXmlAttr(attrs, 'Target');
@@ -451,9 +587,9 @@ function discoverSheets(
   const wbEntry = entries.get('xl/workbook.xml');
   if (wbEntry) {
     const wbXml = extractZipEntryText(buf, wbEntry, budget);
-    const sheetRe = /<(?:[\w.-]+:)?sheet\b([^>]*)\/?\s*>/g;
+    SHEET_RE.lastIndex = 0;
     let sm: RegExpExecArray | null;
-    while ((sm = sheetRe.exec(wbXml)) !== null) {
+    while ((sm = SHEET_RE.exec(wbXml)) !== null) {
       const attrs = sm[1] ?? '';
       const name = getExactXmlAttr(attrs, 'name') || `Sheet ${sheets.length + 1}`;
       const rid = getXmlAttr(attrs, 'id');
@@ -489,12 +625,8 @@ function parseWorksheetXml(
   sharedStrings: readonly string[],
   styles: ParsedStyles,
 ): SpreadsheetSheetPreview {
-  const sheetDataMatch = xml.match(
-    /<(?:[\w.-]+:)?sheetData\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?sheetData>/,
-  );
-  const body = sheetDataMatch ? sheetDataMatch[1] ?? '' : '';
-  const rowRe = /<(?:[\w.-]+:)?row\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?row>)/g;
-  const cellRe = /<(?:[\w.-]+:)?c\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?c>)/g;
+  const { header, body } = extractSheetDataAndHeader(xml);
+  const dim = parseDimensionRef(header);
 
   const rawRows: string[][] = [];
   let totalRows = 0;
@@ -502,8 +634,9 @@ function parseWorksheetXml(
   let truncatedRows = false;
   let truncatedCols = false;
 
+  ROW_RE.lastIndex = 0;
   let rm: RegExpExecArray | null;
-  while ((rm = rowRe.exec(body)) !== null) {
+  while ((rm = ROW_RE.exec(body)) !== null) {
     const rowBody = rm[2] ?? '';
     if (!rowBody) continue;
 
@@ -512,24 +645,32 @@ function parseWorksheetXml(
     let nextCol = 0;
     const rowCells: Array<{ col: number; val: string }> = [];
 
-    cellRe.lastIndex = 0;
+    CELL_RE.lastIndex = 0;
     let cm: RegExpExecArray | null;
-    while ((cm = cellRe.exec(rowBody)) !== null) {
+    while ((cm = CELL_RE.exec(rowBody)) !== null) {
       const cAttrs = cm[1] ?? '';
       const cBody = cm[2] ?? '';
       const refCol = parseCellRefCol(getExactXmlAttr(cAttrs, 'r'));
       const col = refCol !== null ? refCol : nextCol;
       nextCol = col + 1;
 
-      const cellType = getExactXmlAttr(cAttrs, 't') ?? '';
-      const styleRaw = getExactXmlAttr(cAttrs, 's');
-      const styleIdx = styleRaw !== undefined ? Number.parseInt(styleRaw, 10) : undefined;
+      if (!cBody) continue;
 
+      if (col >= MAX_COLS_PER_SHEET) {
+        if (cellHasNonEmptyValue(cAttrs, cBody, sharedStrings)) {
+          rowHasValue = true;
+          if (col > rowMaxCol) rowMaxCol = col;
+          truncatedCols = true;
+        }
+        continue;
+      }
+
+      const cellType = getExactXmlAttr(cAttrs, 't') ?? '';
       let value = '';
       if (cellType === 'inlineStr') {
         value = extractTextRuns(cBody);
       } else {
-        const vMatch = cBody.match(/<(?:[\w.-]+:)?v\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?v>/);
+        const vMatch = CELL_VALUE_RE.exec(cBody);
         const rawV = vMatch ? decodeXmlEntities(vMatch[1] ?? '') : '';
         if (cellType === 's') {
           const idx = Number.parseInt(rawV, 10);
@@ -539,9 +680,11 @@ function parseWorksheetXml(
         } else if (cellType === 'str' || cellType === 'e') {
           value = rawV;
         } else if (rawV !== '') {
+          const styleRaw = getExactXmlAttr(cAttrs, 's');
+          const styleIdx = styleRaw !== undefined ? Number.parseInt(styleRaw, 10) : undefined;
           value = formatExcelNumber(rawV, Number.isInteger(styleIdx) ? styleIdx : undefined, styles);
         } else {
-          const fMatch = cBody.match(/<(?:[\w.-]+:)?f\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?f>/);
+          const fMatch = CELL_FORMULA_RE.exec(cBody);
           if (fMatch && fMatch[1]?.trim()) {
             value = `=${decodeXmlEntities(fMatch[1].trim())}`;
           }
@@ -550,12 +693,8 @@ function parseWorksheetXml(
 
       if (value !== '') {
         rowHasValue = true;
-        if (col + 1 > rowMaxCol + 1) rowMaxCol = col;
-        if (col < MAX_COLS_PER_SHEET) {
-          rowCells.push({ col, val: value });
-        } else {
-          truncatedCols = true;
-        }
+        if (col > rowMaxCol) rowMaxCol = col;
+        rowCells.push({ col, val: value });
       }
     }
 
@@ -564,15 +703,32 @@ function parseWorksheetXml(
     if (rowMaxCol + 1 > totalCols) {
       totalCols = rowMaxCol + 1;
     }
-    if (rawRows.length < MAX_ROWS_PER_SHEET) {
-      const denseLen = Math.min(rowMaxCol + 1, MAX_COLS_PER_SHEET);
-      const dense = Array.from({ length: denseLen }, () => '');
-      for (const cell of rowCells) {
-        dense[cell.col] = cell.val;
+    const denseLen = Math.min(rowMaxCol + 1, MAX_COLS_PER_SHEET);
+    const dense = Array.from({ length: denseLen }, () => '');
+    for (const cell of rowCells) {
+      dense[cell.col] = cell.val;
+    }
+    rawRows.push(dense);
+
+    if (rawRows.length >= MAX_ROWS_PER_SHEET) {
+      const hasReliableDimRows = dim !== null && dim.rows > rawRows.length;
+      while ((rm = ROW_RE.exec(body)) !== null) {
+        const remRowBody = rm[2] ?? '';
+        if (!remRowBody || !NON_EMPTY_ROW_CONTENT_RE.test(remRowBody)) continue;
+        truncatedRows = true;
+        if (hasReliableDimRows) {
+          totalRows = dim.rows;
+          if (dim.cols > totalCols) {
+            totalCols = dim.cols;
+            if (totalCols > MAX_COLS_PER_SHEET) {
+              truncatedCols = true;
+            }
+          }
+          break;
+        }
+        totalRows += 1;
       }
-      rawRows.push(dense);
-    } else {
-      truncatedRows = true;
+      break;
     }
   }
 
