@@ -132,6 +132,22 @@ export type ManagedDuplexAudioEvent =
       timestamp: number;
     }
   | {
+      type: 'audio.turn_idle';
+      sessionId: string;
+      timestamp: number;
+    }
+  | {
+      type: 'audio.usage';
+      sessionId: string;
+      interactionId?: string;
+      responseId?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+      partial?: boolean;
+      timestamp: number;
+    }
+  | {
       type: 'audio.closed';
       sessionId: string;
       reason?: string;

@@ -21,6 +21,7 @@ import {
   disposeSmokeTestWorkerPool,
   extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
+  GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -29,6 +30,8 @@ import {
   GEMINI_LIVE_VAD_PRIME_40MS_BASE64,
   GEMINI_LIVE_VAD_PRIME_MS,
   GeminiLiveDuplexTransport,
+  GeminiLiveTransport,
+  LivePreconnectPool,
   inferIntelligentUiSynthesisMode,
   INTERACTIVE_HTML_APP_CSP,
   ManagedDuplexSidecar,
@@ -315,6 +318,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     const toolTelemetries: GeminiLiveToolCallTelemetry[] = [];
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeTestLiveDuplexKey_001',
         baseUrl: mockServer.baseUrl,
@@ -843,6 +847,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySecretKeyNeverLeak_999',
         baseUrl: mockServer.baseUrl,
@@ -1850,6 +1855,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySystemVoiceTest_01',
         baseUrl: `${mockServer.baseUrl}/v1beta`,
@@ -2087,6 +2093,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSySanitizeLiveTest_01',
         baseUrl: `${mockServer.baseUrl}/v1beta`,
@@ -2508,6 +2515,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     };
 
     const duplexTransport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       fetchImpl: fetchMock,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeWebRtcKey_02',
@@ -4321,6 +4329,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     ];
 
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyFakeMbbRefreshKey_01',
         baseUrl: mockServer.baseUrl,
@@ -4429,6 +4438,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
 
     let mockOpenWindows: Array<{ appId?: string; title?: string; active?: boolean }> = [];
     const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-duplex-1',
       resolveCredentials: () => ({
         apiKey: 'AIzaSyBoundaryTestKey_01',
         baseUrl: mockServer.baseUrl,
@@ -4502,5 +4512,266 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     );
 
     await transport.detach();
+  });
+
+  it('defaults to gemini-live-1 (store:false, thinking_level:"low", array speech_config), sends ZERO idle silence keepalive, and delivers mid-session input (queue/immediate) over WebSocket without reconnect', async () => {
+    const sentFrames: Record<string, unknown>[] = [];
+    let activePeer: MockWsPeer | null = null;
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      activePeer = peer;
+      hooks.onJson((msg) => {
+        sentFrames.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: 'v1_live_default_01',
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveTransport({
+      silenceThresholdMs: 40,
+      keepaliveCheckIntervalMs: 15,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyLiveV1DefaultKey_01',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach({ sessionId: 'msess_live_v1_ws', voiceName: 'Fola' }, () => ({
+      sessionId: 'msess_live_v1_ws',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport.modelId, GEMINI_LIVE_DEFAULT_MODEL);
+    assert.equal(transport.modelId, 'gemini-live-1');
+    assert.equal(transport.capabilities.supportsMidSessionInput, true);
+    assert.equal(transport.capabilities.supportsIdleAutoSuspend, true);
+    assert.equal(transport.capabilities.requiresSilenceKeepalive, false);
+
+    const createFrame = sentFrames.find((f) => f.event_type === 'interaction.create');
+    assert.ok(createFrame);
+    assert.equal(createFrame.model, 'gemini-live-1');
+    assert.equal(createFrame.store, false);
+    assert.deepEqual(createFrame.generation_config, {
+      thinking_level: 'low',
+      speech_config: [{ voice: 'Fola' }],
+    });
+    assert.doesNotMatch(String(createFrame.system_instruction), /Model backchannel frequency/i);
+
+    // Wait > 3x silenceThresholdMs: gemini-live-1 MUST emit ZERO silence keepalive frames
+    await new Promise((r) => setTimeout(r, 140));
+    const silenceFrames = sentFrames.filter((f) => f.event_type === 'input.audio.append');
+    assert.equal(
+      silenceFrames.length,
+      0,
+      'gemini-live-1 must never emit idle zero-PCM keepalive frames so server auto-suspend works',
+    );
+
+    // Mid-session input via notifySystemEvent (queue and immediate) emits native event_type="input"
+    assert.equal(
+      transport.notifySystemEvent('[IM] User asked for summary.'),
+      true,
+    );
+    assert.equal(
+      transport.notifySystemEvent('[Approval] Confirm deleting draft?', { immediate: true }),
+      true,
+    );
+    await waitForCondition(
+      () => sentFrames.filter((f) => f.event_type === 'input').length === 2,
+      1_000,
+      'two mid-session input frames over WS',
+    );
+    const inputFrames = sentFrames.filter((f) => f.event_type === 'input');
+    assert.equal(inputFrames[0]?.mode, 'queue');
+    assert.equal(inputFrames[1]?.mode, 'immediate');
+
+    // refreshSilentContext must be a no-op (0 reconnects) on gemini-live-1
+    assert.equal(await transport.refreshSilentContext(), false);
+    assert.equal(sentFrames.filter((f) => f.event_type === 'interaction.create').length, 1);
+
+    // interaction.status_update deduplicates usage & emits audio.turn_idle on status === 'idle'
+    activePeer!.sendJson({
+      event_type: 'interaction.status_update',
+      interaction_id: 'v1_live_default_01',
+      response_id: 'resp_1',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    activePeer!.sendJson({
+      event_type: 'interaction.status_update',
+      interaction_id: 'v1_live_default_01',
+      response_id: 'resp_1',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.turn_idle'),
+      1_000,
+      'audio.turn_idle event',
+    );
+    const usageEvents = events.filter((e) => e.type === 'audio.usage');
+    assert.equal(usageEvents.length, 1, 'Duplicate response_id usage snapshots must be deduplicated');
+    assert.equal(usageEvents[0]?.totalTokens, 165);
+    assert.equal(usageEvents[0]?.partial, false);
+
+    // output.interrupted triggers audio.barge_in immediately
+    activePeer!.sendJson({ event_type: 'output.interrupted' });
+    await waitForCondition(
+      () => events.some((e) => e.type === 'audio.barge_in'),
+      1_000,
+      'audio.barge_in on output.interrupted',
+    );
+
+    await transport.detach();
+  });
+
+  it('delivers native mid-session input (queue/immediate) over WebRTC DataChannel on gemini-live-1, and enforces Duplex 1 thinking + standby_config constraints', async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      createBodies.push(body);
+      return new Response(
+        JSON.stringify({ id: `int_v1_rtc_${createBodies.length}`, status: 'idle' }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const dcSent: Array<Record<string, unknown>> = [];
+    const liveV1 = new GeminiLiveTransport({
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcV1Key_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const events: ManagedDuplexAudioEvent[] = [];
+    liveV1.subscribe((ev) => events.push(ev));
+
+    await liveV1.prepareWebRtcInteraction(
+      { sessionId: 'msess_v1_rtc', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_v1_rtc', isRunning: false, recentMessages: [] }),
+    );
+    liveV1.attachWebRtcDataChannelBridge((payload) => {
+      dcSent.push(payload);
+      return true;
+    });
+
+    assert.equal(createBodies[0]?.model, 'gemini-live-1');
+    assert.equal(
+      (createBodies[0]?.generation_config as Record<string, unknown>)?.thinking_level,
+      'low',
+    );
+    assert.equal(
+      liveV1.notifySystemEvent('[Task] Report finished.'),
+      true,
+    );
+    assert.equal(
+      liveV1.notifySystemEvent('[Question] Proceed with export?', { immediate: true }),
+      true,
+    );
+    assert.equal(dcSent.length, 2);
+    assert.equal(dcSent[0]?.event_type, 'input');
+    assert.equal(dcSent[0]?.mode, 'queue');
+    assert.equal(dcSent[1]?.event_type, 'input');
+    assert.equal(dcSent[1]?.mode, 'immediate');
+
+    // Abnormal WebRTC cancel before terminal usage emits honest partial:true usage event
+    liveV1.handleExternalUpstreamEvent({ event_type: 'interaction.cancelled' });
+    assert.ok(
+      events.some((e) => e.type === 'audio.usage' && e.partial === true),
+      'Abnormal close without terminal usage must emit partial=true usage event',
+    );
+
+    // Experimental gemini-live-duplex-1 must reject "minimal" thinking (coercing to "medium") and include standby_config
+    const duplexExp = new GeminiLiveTransport({
+      model: 'gemini-live-duplex-1',
+      thinkingLevel: 'minimal',
+      standbyIdleTimeoutSec: 30,
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcDuplexKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    await duplexExp.prepareWebRtcInteraction(
+      { sessionId: 'msess_duplex_rtc', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_duplex_rtc', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(createBodies[1]?.model, 'gemini-live-duplex-1');
+    assert.equal(
+      (createBodies[1]?.generation_config as Record<string, unknown>)?.thinking_level,
+      'medium',
+    );
+    assert.deepEqual(createBodies[1]?.audio_config, {
+      standby_config: { idle_timeout_seconds: 30 },
+    });
+    await duplexExp.detach();
+  });
+
+  it('LivePreconnectPool rotates warm slots every 10s and enforces single-use ticket TTL and network generation invalidation', async () => {
+    let nowMs = 1_000;
+    let warmCalls = 0;
+    const pool = new LivePreconnectPool({
+      maxPreconnectAgeMs: 10_000,
+      ticketTtlMs: 25_000,
+      now: () => nowMs,
+      warmEndpoint: async () => {
+        warmCalls += 1;
+      },
+    });
+    try {
+      assert.equal(await pool.ensureWarm(), true);
+      assert.equal(warmCalls, 1);
+      // Within 10s window -> does not re-warm
+      nowMs += 5_000;
+      assert.equal(await pool.ensureWarm(), false);
+      assert.equal(warmCalls, 1);
+      // Past 10s window -> rotates proactively
+      nowMs += 5_001;
+      assert.equal(await pool.ensureWarm(), true);
+      assert.equal(warmCalls, 2);
+
+      // Single-use ticket consumption
+      pool.storeTicket({
+        interactionId: 'int_pre_1',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+        sessionId: 'sess_1',
+      });
+      const taken = pool.takeTicket({
+        sessionId: 'sess_1',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+      });
+      assert.equal(taken?.interactionId, 'int_pre_1');
+      assert.equal(
+        pool.takeTicket({ sessionId: 'sess_1', model: 'gemini-live-1', voice: 'Fola' }),
+        null,
+        'Ticket must be strictly single-use',
+      );
+
+      // Network switch invalidates ticket
+      pool.storeTicket({
+        interactionId: 'int_pre_2',
+        model: 'gemini-live-1',
+        voice: 'Fola',
+        sessionId: 'sess_1',
+      });
+      pool.invalidateAll();
+      assert.equal(
+        pool.takeTicket({ sessionId: 'sess_1', model: 'gemini-live-1', voice: 'Fola' }),
+        null,
+      );
+    } finally {
+      pool.dispose();
+    }
   });
 });

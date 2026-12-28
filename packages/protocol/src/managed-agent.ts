@@ -239,12 +239,17 @@ export interface ManagedToolTrace {
   screenshots?: ManagedToolScreenshot[];
 }
 
+export type LiveVoiceModel = 'gemini-live-1' | 'gemini-live-duplex-1';
+export const DEFAULT_LIVE_VOICE_MODEL: LiveVoiceModel = 'gemini-live-1';
+
 export interface ManagedTurnUsage {
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   reasoningTokens?: number;
+  /** True when the turn or live session terminated abnormally before terminal usage arrived. */
+  partial?: boolean;
 }
 
 export interface ManagedSessionBudget {

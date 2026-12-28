@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { LiveVoiceModel } from './managed-agent.js';
 import type { SettingsOpenTarget } from './settings-routes.js';
 
 export const DEFAULT_HI0_HUB_PORT = 1108;
@@ -344,7 +345,7 @@ export type HubServerEvent =
       type: 'live_voice.changed';
       seq: number;
       voice?: string;
-      model?: 'gemini-live-duplex-1';
+      model?: LiveVoiceModel;
       orbDefaultInteraction?: 'voice' | 'text';
       subtitles?: {
         visible: boolean;
