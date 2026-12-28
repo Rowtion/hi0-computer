@@ -1168,18 +1168,32 @@ export async function runLiveClientSession(
             : effectivePatch.voice;
         let voiceSwitched = false;
         if (nextVoice) {
-          sendClientJson({
-            type: 'live.voice.changed',
-            sessionId: activeSessionId,
-            voice: nextVoice,
-            timestamp: Date.now(),
-          });
           if (nextVoice !== prevVoice && !cleanedUp) {
             voiceSwitched = await transport.switchVoice(nextVoice, {
               announce: true,
               ...(latestUserSpeechTranscript
                 ? { userTranscript: latestUserSpeechTranscript }
                 : {}),
+            });
+            if (!cleanedUp) {
+              const confirmedVoice = voiceSwitched
+                ? nextVoice
+                : (transport.currentVoiceName ?? prevVoice);
+              if (confirmedVoice) {
+                sendClientJson({
+                  type: 'live.voice.changed',
+                  sessionId: activeSessionId,
+                  voice: confirmedVoice,
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          } else if (!cleanedUp) {
+            sendClientJson({
+              type: 'live.voice.changed',
+              sessionId: activeSessionId,
+              voice: nextVoice,
+              timestamp: Date.now(),
             });
           }
         }
@@ -1216,7 +1230,7 @@ export async function runLiveClientSession(
     minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
-      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
       sendClientJson({
         type: 'webrtc.renegotiate',
         sessionId: activeSessionId,
@@ -1920,14 +1934,30 @@ export async function runLiveClientSession(
     const resolved =
       normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
     if (!resolved) return false;
-    sendClientJson({
-      type: 'live.voice.changed',
-      sessionId: activeSessionId,
-      voice: resolved,
-      timestamp: Date.now(),
+    if (resolved === prev && transport.connected) {
+      sendClientJson({
+        type: 'live.voice.changed',
+        sessionId: activeSessionId,
+        voice: resolved,
+        timestamp: Date.now(),
+      });
+      return true;
+    }
+    const switched = await transport.switchVoice(resolved, {
+      announce: options?.announce !== false,
     });
-    if (resolved === prev && transport.connected) return true;
-    return transport.switchVoice(resolved, { announce: options?.announce !== false });
+    if (!cleanedUp) {
+      const confirmedVoice = switched ? resolved : (transport.currentVoiceName ?? prev);
+      if (confirmedVoice) {
+        sendClientJson({
+          type: 'live.voice.changed',
+          sessionId: activeSessionId,
+          voice: confirmedVoice,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    return switched;
   };
 
   const notifySessionSystemText = (text: string): boolean => {

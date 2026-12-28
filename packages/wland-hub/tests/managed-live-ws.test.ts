@@ -3917,6 +3917,212 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     fbWs.close();
   });
 
+  it('keeps WebRTC live call connected on 503 voice switch failure, reconciles client voice state, and survives concurrent webrtc.fallback', async () => {
+    const baseDir = makeTempDir('hub-webrtc-voice-rollback');
+    const workspaceDir = makeTempDir('ws-webrtc-voice-rollback');
+
+    let interactionCreateCount = 0;
+    let releaseDeferredCreate: () => void = () => {};
+    let deferredCreateStarted = false;
+
+    const upstreamServer = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        const urlPath = req.url ?? '';
+        if (req.method === 'POST' && urlPath === '/v1beta/interactions') {
+          interactionCreateCount += 1;
+          if (interactionCreateCount === 1) {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ id: 'int_rtc_hub_rb_1', status: 'idle' }));
+            return;
+          }
+          if (interactionCreateCount === 2) {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Temporary upstream 503' } }));
+            return;
+          }
+          deferredCreateStarted = true;
+          void new Promise<void>((resolve) => {
+            releaseDeferredCreate = resolve;
+          }).then(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ id: 'int_rtc_hub_rb_stale', status: 'idle' }));
+            }
+          });
+          return;
+        }
+        if (req.method === 'POST' && urlPath.endsWith(':webrtc')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              answer_sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=google-gemini-live\r\nt=0 0\r\n',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'not found' } }));
+      });
+    });
+
+    const fallbackWss = new WebSocketServer({ server: upstreamServer });
+    fallbackWss.on('connection', (sock) => {
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              event_type: 'interaction.created',
+              interaction_id: 'int_ws_fb_rb_1',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    closers.push(async () => {
+      releaseDeferredCreate?.();
+      for (const c of fallbackWss.clients) c.terminate();
+      await new Promise<void>((resolve) => {
+        fallbackWss.close(() => upstreamServer.close(() => resolve()));
+      });
+    });
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyWebRtcRollbackHubKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const msgs: Record<string, unknown>[] = [];
+    let clientClosed = false;
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+    });
+    ws.on('message', (d, isBinary) => {
+      if (!isBinary) {
+        msgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+      }
+    });
+    ws.on('close', () => {
+      clientClosed = true;
+    });
+
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        offerSdp: 'v=0\r\ns=browser-offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer'),
+      2_500,
+      'webrtc.answer from Hub',
+    );
+
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_rtc_hub_rb_1',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.ready' && m.transport === 'webrtc'),
+      2_500,
+      'live.ready on webrtc',
+    );
+
+    // 1. Transient HTTP 503 during WebRTC voice.switch must keep WS open and reconcile voice to Aoede
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: true }));
+    await waitForCondition(
+      () =>
+        msgs.some((m) => m.type === 'live.error' && m.code === 'upstream_error') &&
+        msgs.some((m) => m.type === 'live.voice.changed' && m.voice === 'Aoede'),
+      2_500,
+      'non-fatal live.error and reconciled live.voice.changed(Aoede)',
+    );
+    assert.equal(clientClosed, false, 'Client WS must remain open after 503 voice switch');
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Hub must not emit live.closed on failed WebRTC voice switch',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'webrtc.renegotiate'),
+      false,
+      'Hub must not emit webrtc.renegotiate on failed WebRTC voice switch',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'live.voice.changed' && m.voice === 'Puck'),
+      false,
+      'Hub must not confirm failed voice Puck',
+    );
+
+    // 2. Concurrent webrtc.fallback while a WebRTC voice switch is in flight must not tear down WS fallback
+    const errorCountBeforeFallback = msgs.filter((m) => m.type === 'live.error').length;
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: true }));
+    await waitForCondition(
+      () => deferredCreateStarted,
+      2_000,
+      'deferred WebRTC voice switch request started',
+    );
+    ws.send(JSON.stringify({ type: 'webrtc.fallback', reason: 'ice_timeout' }));
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.ready' && m.transport === 'websocket'),
+      2_500,
+      'live.ready after concurrent webrtc.fallback',
+    );
+
+    releaseDeferredCreate?.();
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.equal(clientClosed, false, 'Client WS must stay connected on WebSocket fallback');
+    assert.equal(ws.readyState, WebSocket.OPEN);
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Stale WebRTC voice switch must not emit live.closed after fallback',
+    );
+    assert.equal(
+      msgs.some((m) => m.type === 'webrtc.renegotiate'),
+      false,
+      'Stale WebRTC voice switch must not emit webrtc.renegotiate after fallback',
+    );
+    assert.equal(
+      msgs.filter((m) => m.type === 'live.error').length,
+      errorCountBeforeFallback,
+      'Stale WebRTC voice switch must not emit live.error after fallback',
+    );
+    ws.close();
+  });
+
   it('never streams pitch-black Wayland frames to Gemini Live when zero visible windows and no Host Browser are open', async () => {
     const tmpDir = makeTempDir('idle-black');
 

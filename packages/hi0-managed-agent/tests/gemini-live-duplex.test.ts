@@ -3022,6 +3022,168 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     }
   });
 
+  it('rolls back WebRTC switchVoice non-fatally on HTTP 503 without closing the active call', async () => {
+    const apiKey = 'AIzaSyWebRtcSwitch503Secret';
+    let postCount = 0;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_503_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (postCount === 2) {
+          return new Response(
+            JSON.stringify({
+              error: { message: `Service Unavailable (key=${apiKey})` },
+            }),
+            {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: 'int_rtc_503_2', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_503', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_503', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+
+    const failedOk = await transport.switchVoice('Puck');
+    assert.equal(failedOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(renegotiates.length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    const errorEvents = events.filter((e) => e.type === 'audio.error');
+    assert.equal(errorEvents.length, 1);
+    if (errorEvents[0]?.type === 'audio.error') {
+      assert.equal(errorEvents[0].error.includes(apiKey), false);
+    }
+
+    // Retrying once upstream recovers must succeed cleanly on the same session
+    const retryOk = await transport.switchVoice('Puck');
+    assert.equal(retryOk, true);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.currentVoiceName, 'Puck');
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]?.interactionId, 'int_rtc_503_2');
+    assert.equal(renegotiates[0]?.voice, 'Puck');
+  });
+
+  it('exits silently without closing WebSocket fallback when resetWebRtcBridgeOnly runs during in-flight WebRTC switchVoice', async () => {
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_ws_fb_after_rtc_sw', event_type: 'interaction.created' });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    let postCount = 0;
+    let releaseSecondFetch: (() => void) | null = null;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_fb_race_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseSecondFetch = resolve;
+        });
+        return new Response(JSON.stringify({ id: 'int_rtc_fb_race_stale', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcFallbackRaceKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+
+    const switchPromise = transport.switchVoice('Puck');
+    await waitForCondition(
+      () => releaseSecondFetch !== null,
+      1_500,
+      'in-flight WebRTC switchVoice fetch started',
+    );
+
+    // Concurrent fallback resets WebRTC bridge and attaches WebSocket transport
+    transport.resetWebRtcBridgeOnly();
+    await transport.attach(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.transportKind, 'websocket');
+
+    // Stale WebRTC prepare settles after fallback -> must exit silently
+    releaseSecondFetch!();
+    const switchOk = await switchPromise;
+    assert.equal(switchOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.transportKind, 'websocket');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    assert.equal(renegotiates.length, 0);
+  });
+
   it('overlaps WebSocket dialing with parallel lightweight metadata in attach, reconnect, and voice switch, and delivers legacy stageFrame asynchronously', async () => {
     const peers: MockWsPeer[] = [];
     const createPayloads: Record<string, unknown>[] = [];

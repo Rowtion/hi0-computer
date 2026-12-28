@@ -515,6 +515,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     model: LiveVoiceEngineMode,
     initialSnapshot?: ManagedLiveExecutionSnapshot | null,
     initialExtras?: GeminiLiveStageExtras | null,
+    voiceNameOverride?: string,
   ): string {
     const parts = [
       this.options.bootstrapMode
@@ -537,7 +538,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         parts.push(voiceNeutralContext);
       }
     }
-    const voiceName = this.attachedOptions?.voiceName?.trim();
+    const voiceName = voiceNameOverride?.trim() || this.attachedOptions?.voiceName?.trim();
     const runtimeLines: string[] = [`local_time: ${formatCurrentLocalTimeInfo().formatted}`];
     if (initialExtras?.approximateLocation?.trim()) {
       runtimeLines.push(`approximate_location: ${initialExtras.approximateLocation.trim()}`);
@@ -661,6 +662,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       handshakeEpoch?: number;
       isEpochCurrent?: () => boolean;
       getStageExtras?: () => Promise<GeminiLiveStageExtras | null> | GeminiLiveStageExtras | null;
+      commitAttachOptions?: boolean;
     },
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
@@ -687,12 +689,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       handshakeEpoch: _attemptEpoch,
       isEpochCurrent: _attemptEpochCheck,
       getStageExtras: overrideGetStageExtras,
+      commitAttachOptions = true,
       ...baseAttachOptions
     } = options;
-    this.attachedOptions = baseAttachOptions;
-    this.snapshotGetter = getSnapshot;
-    this.currentOutputSampleRateHz =
-      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+    if (commitAttachOptions) {
+      this.attachedOptions = baseAttachOptions;
+      this.snapshotGetter = getSnapshot;
+      this.currentOutputSampleRateHz =
+        options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+    }
 
     const creds = await this.options.resolveCredentials(options.sessionId);
     if (isStaleOrAborted()) {
@@ -752,7 +757,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
 
     const liveThinkingLevel = this.resolveThinkingLevel(model);
-    const sysInstruction = this.composeSystemInstruction(model, initialSnapshot, initialExtras);
+    const sysInstruction = this.composeSystemInstruction(
+      model,
+      initialSnapshot,
+      initialExtras,
+      voiceName,
+    );
     const silentSeedInput = this.buildSilentSeedInput(initialExtras);
     const audioConfig = this.buildAudioConfig(model, 'webrtc');
     const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
@@ -2891,26 +2901,45 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       ...(options?.userTranscript ? { userTranscript: options.userTranscript } : {}),
     };
     let lastOk = false;
+    let webrtcSwitchSuperseded = false;
 
     try {
       while (target && !this.isTearingDown() && this.attachedOptions && this.activeCreds) {
         this.pendingVoiceSwitch = null;
-        this.attachedOptions = {
-          ...this.attachedOptions,
-          voiceName: target.voiceName,
-        };
 
         const activeSessionId = this.attachedOptions.sessionId;
         if (this.activeTransportKind === 'webrtc') {
+          const startEpoch = this.webrtcHandshakeEpoch;
+          const prevAttachOptions: ManagedDuplexAudioAttachOptions = { ...this.attachedOptions };
+          const prevVoiceName = prevAttachOptions.voiceName;
+          const candidateAttachOptions: ManagedDuplexAudioAttachOptions = {
+            ...prevAttachOptions,
+            voiceName: target.voiceName,
+          };
+          const isWebRtcAttemptCurrent = (): boolean =>
+            !this.isTearingDown() &&
+            this.activeTransportKind === 'webrtc' &&
+            this.webrtcHandshakeEpoch === startEpoch;
+
           try {
             const prepared = await this.prepareWebRtcInteraction(
-              this.attachedOptions,
+              {
+                ...candidateAttachOptions,
+                handshakeEpoch: startEpoch,
+                isEpochCurrent: isWebRtcAttemptCurrent,
+                commitAttachOptions: false,
+              },
               this.snapshotGetter,
             );
-            if (this.isTearingDown()) {
+            if (!isWebRtcAttemptCurrent()) {
+              webrtcSwitchSuperseded = true;
               lastOk = false;
               break;
             }
+            this.attachedOptions = {
+              ...(this.attachedOptions ?? prevAttachOptions),
+              voiceName: target.voiceName,
+            };
             this.externalEventSender = null;
             this.lifecycleState = 'connecting';
             lastOk = true;
@@ -2930,25 +2959,49 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             });
           } catch (err) {
             lastOk = false;
-            if (!this.isTearingDown()) {
-              const safeErr = scrubSecretText(
-                err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
-                this.activeCreds?.apiKey,
-              );
-              if (activeSessionId) {
-                this.emit({
-                  type: 'audio.error',
-                  sessionId: activeSessionId,
-                  error: safeErr,
-                  timestamp: Date.now(),
-                });
+            if (!isWebRtcAttemptCurrent()) {
+              webrtcSwitchSuperseded = true;
+              break;
+            }
+            if (this.attachedOptions) {
+              if (prevVoiceName !== undefined) {
+                this.attachedOptions = {
+                  ...this.attachedOptions,
+                  voiceName: prevVoiceName,
+                };
+              } else {
+                const { voiceName: _discardedVoice, ...restAttachOptions } = this.attachedOptions;
+                this.attachedOptions = restAttachOptions;
               }
+            } else {
+              this.attachedOptions = prevAttachOptions;
+            }
+            const safeErr = scrubSecretText(
+              err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
+              this.activeCreds?.apiKey,
+            );
+            if (activeSessionId) {
+              this.emit({
+                type: 'audio.error',
+                sessionId: activeSessionId,
+                error: safeErr,
+                timestamp: Date.now(),
+              });
+            }
+            if (this.externalEventSender !== null) {
+              this.lifecycleState = 'connected';
+            } else {
               this.transitionToClosed(safeErr, 'abnormal', 1011);
             }
           }
           target = null;
           continue;
         }
+
+        this.attachedOptions = {
+          ...this.attachedOptions,
+          voiceName: target.voiceName,
+        };
 
         if (activeSessionId) {
           this.emit({
@@ -3025,11 +3078,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       }
       return lastOk;
     } finally {
-      if (this.lifecycleState !== 'connecting') {
-        this.pendingVoiceSwitch = null;
-      }
-      if (this.lifecycleState === 'reconnecting') {
-        this.transitionToClosed('voice_switch_aborted', 'abnormal', 1011);
+      if (!webrtcSwitchSuperseded) {
+        if (this.lifecycleState !== 'connecting') {
+          this.pendingVoiceSwitch = null;
+        }
+        if (this.lifecycleState === 'reconnecting') {
+          this.transitionToClosed('voice_switch_aborted', 'abnormal', 1011);
+        }
       }
     }
   }
