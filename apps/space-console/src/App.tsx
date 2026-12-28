@@ -110,6 +110,7 @@ import {
 } from './AppIcon';
 import {
   DesktopToastLayer,
+  resolveDesktopToastOffset,
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island/DesktopToastLayer';
@@ -4265,29 +4266,67 @@ export function App() {
     }
   }, [fsExitZoneVisible]);
 
-  const toastTopOffset: DesktopToastOffset = (() => {
-    if (
-      settingsOpen ||
-      launcherOpen ||
-      Boolean(quickLookPath) ||
-      activityFullscreenOpen ||
-      confirmUninstallApp !== null
-    ) {
-      return 'none';
-    }
-    if (handoffVisible || folderApprovalVisible) {
-      return 'handoff';
-    }
-    const floatingAlertVisible =
+  const toastTopOffset: DesktopToastOffset = resolveDesktopToastOffset({
+    settingsOpen,
+    launcherOpen,
+    quickLookOpen: Boolean(quickLookPath),
+    activityFullscreenOpen,
+    confirmUninstallOpen: confirmUninstallApp !== null,
+    handoffVisible,
+    folderApprovalVisible,
+    islandVisible:
       !fullscreenWindow &&
       !setupModalOpen &&
       (floatingNeedsYouVisible ||
         stageNeedsYouCount > 0 ||
         Boolean(blockedNotice) ||
         controlState === 'PAUSED' ||
-        (controlState === 'HUMAN_TAKEOVER' && controlLocked));
-    return floatingAlertVisible ? 'island' : 'none';
-  })();
+        (controlState === 'HUMAN_TAKEOVER' && controlLocked)),
+  });
+
+  const floatingNeedsYouRef = useRef<HTMLDivElement | null>(null);
+  const quickLookUrgentOverlayVisible = Boolean(quickLookPath) && floatingNeedsYouVisible;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    if (!quickLookUrgentOverlayVisible) {
+      delete root.dataset.hi0QlIsland;
+      root.style.removeProperty('--hi0-ql-island-measured-inset');
+      return;
+    }
+    root.dataset.hi0QlIsland = 'visible';
+
+    const target = floatingNeedsYouRef.current;
+    if (!target) {
+      return () => {
+        delete root.dataset.hi0QlIsland;
+        root.style.removeProperty('--hi0-ql-island-measured-inset');
+      };
+    }
+
+    let lastPx = -1;
+    const publishMeasured = () => {
+      const rect = target.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const nextPx = Math.ceil(rect.bottom + 12);
+      if (nextPx !== lastPx) {
+        lastPx = nextPx;
+        root.style.setProperty('--hi0-ql-island-measured-inset', `${nextPx}px`);
+      }
+    };
+    publishMeasured();
+
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(publishMeasured) : null;
+    observer?.observe(target);
+
+    return () => {
+      observer?.disconnect();
+      delete root.dataset.hi0QlIsland;
+      root.style.removeProperty('--hi0-ql-island-measured-inset');
+    };
+  }, [quickLookUrgentOverlayVisible]);
 
   const shownWallpaper = useWallpaper((s) => s.shown);
   const wallpaperAmbientAccent = useMemo(
@@ -4917,6 +4956,7 @@ export function App() {
 
       {floatingNeedsYouVisible ? (
         <div
+          ref={floatingNeedsYouRef}
           className="hi0-di-anchor"
           data-needs-you-overlay="true"
           data-strip-visible={workspaceStripVisible ? 'true' : 'false'}

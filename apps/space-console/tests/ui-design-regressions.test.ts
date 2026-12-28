@@ -2319,7 +2319,7 @@ test('Spirit Orb stays visible above Settings/Launcher/QuickLook overlays withou
   // 4. Quick Look and Activity CSS reserve bottom clearance via --hi0-voice-pill-clearance
   assert.match(
     quickLookCss,
-    /\.hi0-ql-backdrop\s*\{[\s\S]*?padding:\s*28px 68px calc\(82px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
+    /\.hi0-ql-backdrop\s*\{[\s\S]*?padding:\s*max\(var\(--hi0-ql-top-inset\),\s*var\(--hi0-ql-island-clearance\)\)\s+68px\s+calc\(82px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
     '.hi0-ql-backdrop must add --hi0-voice-pill-clearance to bottom padding',
   );
   assert.match(

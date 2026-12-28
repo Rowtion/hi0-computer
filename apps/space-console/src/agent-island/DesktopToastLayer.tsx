@@ -15,7 +15,36 @@ interface DesktopToastItem {
   onAction?: () => void;
 }
 
-export type DesktopToastOffset = 'none' | 'island' | 'handoff';
+export type DesktopToastOffset = 'none' | 'island' | 'handoff' | 'quicklook';
+
+interface DesktopToastOffsetInput {
+  settingsOpen: boolean;
+  launcherOpen: boolean;
+  quickLookOpen: boolean;
+  activityFullscreenOpen: boolean;
+  confirmUninstallOpen: boolean;
+  handoffVisible: boolean;
+  folderApprovalVisible: boolean;
+  islandVisible: boolean;
+}
+
+export function resolveDesktopToastOffset(
+  input: DesktopToastOffsetInput,
+): DesktopToastOffset {
+  if (input.settingsOpen || input.launcherOpen || input.confirmUninstallOpen) {
+    return 'none';
+  }
+  if (input.quickLookOpen) {
+    return 'quicklook';
+  }
+  if (input.activityFullscreenOpen) {
+    return 'none';
+  }
+  if (input.handoffVisible || input.folderApprovalVisible) {
+    return 'handoff';
+  }
+  return input.islandVisible ? 'island' : 'none';
+}
 
 export interface DesktopToastLayerProps {
   toasts: ReadonlyArray<DesktopToastItem>;
