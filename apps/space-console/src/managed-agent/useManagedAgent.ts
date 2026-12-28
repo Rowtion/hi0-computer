@@ -7,6 +7,10 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 import { hubMutate, type HubMutationResult } from '../lib/hub-mutation';
+import {
+  reconcileOptimisticMessage,
+  sharedThreadStateLedger,
+} from './thread-state-ledger';
 import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
@@ -732,20 +736,8 @@ export function applyManagedEventToSnapshot(
       return;
     }
     if (existingDetail.messages.some((m) => m.id === msg.id)) return;
-    const trimmedIncoming = msg.text.trim();
-    const optimisticIdx =
-      msg.role === 'user' && !msg.id.startsWith('local_')
-        ? existingDetail.messages.findIndex(
-            (m) =>
-              (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
-              m.role === 'user' &&
-              m.text.trim() === trimmedIncoming,
-          )
-        : -1;
-    const nextMessages =
-      optimisticIdx >= 0
-        ? existingDetail.messages.map((m, idx) => (idx === optimisticIdx ? msg : m))
-        : [...existingDetail.messages, msg];
+    const nextMessages = reconcileOptimisticMessage(existingDetail.messages, msg);
+    sharedThreadStateLedger.recordLiveWrite(sid, ts);
     sessionDetails = {
       ...sessionDetails,
       [sid]: {
@@ -774,6 +766,7 @@ export function applyManagedEventToSnapshot(
 
     case 'turn.started': {
       clearSessionHeartbeat();
+      sharedThreadStateLedger.setStreaming(sid, true, ts);
       const promptText = ev.userMessage?.text || '';
       patchSummary({
         status: 'running',
@@ -916,6 +909,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'turn.completed': {
+      sharedThreadStateLedger.setStreaming(sid, false, ts);
       const curStream = streamingBySession[sid];
       const finalText = ev.message?.text ?? curStream?.text ?? '';
       const turnUsage = ev.usage ?? ev.message?.usage;
@@ -1554,6 +1548,7 @@ export function resetManagedAgentStoreForTest(): void {
   inflightSeqResyncIds.clear();
   hydratedSessionIds.clear();
   inflightHydrationBySession.clear();
+  sharedThreadStateLedger.broadcastReset(null);
   snapshot = INITIAL_SNAPSHOT;
   shellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
   streamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
@@ -2588,42 +2583,9 @@ export function dismissManagedSidecar(
 export function mergeServerSessionDetail(
   prevDetail: ManagedSessionDetail | undefined,
   serverDetail: ManagedSessionDetail,
+  options?: { requestedAt?: number; source?: 'poll' | 'cache' | 'live' },
 ): ManagedSessionDetail {
-  if (!prevDetail) return serverDetail;
-  const serverIds = new Set(serverDetail.messages.map((m) => m.id));
-  const extraNonLocal = prevDetail.messages.filter(
-    (m) => !m.id.startsWith('local_') && !serverIds.has(m.id),
-  );
-  // Preserve any in-flight optimistic user message if the server snapshot hasn't recorded it yet
-  const pendingLocal = prevDetail.messages.filter(
-    (m) =>
-      (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
-      m.role === 'user' &&
-      !serverDetail.messages.some(
-        (sm) => sm.role === 'user' && sm.text.trim() === m.text.trim(),
-      ),
-  );
-  const mergedMessages =
-    extraNonLocal.length > 0 || pendingLocal.length > 0
-      ? [...serverDetail.messages, ...extraNonLocal, ...pendingLocal].sort(
-          (a, b) => (a.createdAt || 0) - (b.createdAt || 0),
-        )
-      : serverDetail.messages;
-  const prevIsTerminal =
-    prevDetail.status === 'idle' ||
-    prevDetail.status === 'error' ||
-    prevDetail.status === 'cancelled';
-  const keepPrevTerminal =
-    prevIsTerminal &&
-    serverDetail.status === 'running' &&
-    prevDetail.updatedAt >= serverDetail.updatedAt &&
-    extraNonLocal.length > 0;
-  return {
-    ...serverDetail,
-    ...(keepPrevTerminal ? { status: prevDetail.status, updatedAt: prevDetail.updatedAt } : {}),
-    updatedAt: Math.max(serverDetail.updatedAt || 0, prevDetail.updatedAt || 0),
-    messages: mergedMessages,
-  };
+  return sharedThreadStateLedger.reconcile(prevDetail, serverDetail, options);
 }
 
 export async function sendManagedPrompt(

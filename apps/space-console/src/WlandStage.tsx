@@ -2,6 +2,7 @@ import { memo, Suspense, useCallback, useEffect, useRef, useState, type DragEven
 import { createPortal } from 'react-dom';
 import { Upload } from 'lucide-react';
 import { useLiveAnnouncer } from './ui';
+import { sharedHumanInputCoordinator } from './managed-agent/human-input-coordinator';
 import {
   createWland,
   createWsLink,
@@ -2884,6 +2885,12 @@ export const WlandStage = memo(function WlandStage({
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      sharedHumanInputCoordinator.noteKeyDown({
+        key: ev.key,
+        ctrlKey: ev.ctrlKey,
+        metaKey: ev.metaKey,
+        altKey: ev.altKey,
+      });
       if (ev.repeat || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
       const side: SnapSide | null =
         ev.code === 'ArrowLeft'

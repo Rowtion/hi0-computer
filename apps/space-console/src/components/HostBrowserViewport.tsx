@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { sharedHumanInputCoordinator } from '../managed-agent/human-input-coordinator';
 import { Button, Textarea } from '../ui';
 import {
   buildHostBrowserWsUrl,
@@ -1855,6 +1856,12 @@ export function HostBrowserViewport({
   };
 
   const handleKeyDown = (ev: React.KeyboardEvent<HTMLElement>) => {
+    sharedHumanInputCoordinator.noteKeyDown({
+      key: ev.key,
+      ctrlKey: ev.ctrlKey,
+      metaKey: ev.metaKey,
+      altKey: ev.altKey,
+    });
     imeControllerRef.current?.onKeyDown({
       key: ev.key,
       code: ev.code,

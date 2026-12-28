@@ -20,6 +20,7 @@ import type {
   ManagedStreamingTurnState,
 } from './types';
 import type { LiveVoiceTurnTranscript } from './live-voice-preferences';
+import { getStableMessageRowKey, type LedgerManagedMessage } from './thread-state-ledger';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import './hi0-im-panel.css';
 
@@ -429,7 +430,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                 latestAssistantMsgIdByArtifactId.get(linkedArt!.artifactId) === msg.id;
 
               return (
-                <div key={msg.id} className="hi0-im__turn">
+                <div key={getStableMessageRowKey(msg as LedgerManagedMessage)} className="hi0-im__turn">
                   {showTimeDivider ? (
                     <div className="hi0-im__time-divider" aria-hidden="true">
                       <span>{formatImTimeDivider(msg.createdAt, locale)}</span>
