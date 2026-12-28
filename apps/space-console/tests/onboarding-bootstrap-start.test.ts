@@ -550,3 +550,266 @@ test('runOnboardingPrewarm applies ready state even when GET /api/status resolve
     'Act 0 must receive ready bootstrap snapshot',
   );
 });
+
+test('runOnboardingPrewarm selects space dir after empty targetDir on mount hydrates without duplicating bootstrap start', async () => {
+  const startCalls: string[] = [];
+  const selectedDirs: string[] = [];
+  let prewarmStarted = false;
+  let spaceSelectStarted = false;
+  let spaceInitialized = false;
+
+  const makeFetch = () => async (input: string, init?: RequestInit) => {
+    if (input === '/api/status') {
+      return {
+        ok: true,
+        json: async () => ({ ok: true, vm: { waylandReady: false, vmRunning: false } }),
+      };
+    }
+    if (input === '/api/system/bootstrap') {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          bootstrap: makeSnapshot({ phase: prewarmStarted ? 'checking' : 'idle', ready: false }),
+        }),
+      };
+    }
+    if (input === '/api/system/bootstrap/start') {
+      startCalls.push(`${init?.method ?? 'GET'} ${input}`);
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          bootstrap: makeSnapshot({ phase: 'checking', ready: false }),
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch: ${input}`);
+  };
+
+  // Run 1: mount before /api/space hydrates defaultSpaceDir
+  await runOnboardingPrewarm({
+    fetchFn: makeFetch(),
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      spaceSelectStarted = false;
+    },
+    spaceInitialized,
+    targetDir: '',
+    selectSpaceDir: async (dir) => {
+      selectedDirs.push(dir);
+      return { ok: true, spaceDir: dir };
+    },
+    onSpaceSelected: () => {
+      spaceInitialized = true;
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.equal(prewarmStarted, true);
+  assert.equal(spaceSelectStarted, false);
+  assert.equal(spaceInitialized, false);
+  assert.equal(selectedDirs.length, 0);
+  assert.equal(startCalls.length, 1);
+
+  // Run 2: /api/space hydrates defaultSpaceDir; selectSpaceDir must run while bootstrap/start stays latched
+  await runOnboardingPrewarm({
+    fetchFn: makeFetch(),
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      spaceSelectStarted = false;
+    },
+    spaceInitialized,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir) => {
+      selectedDirs.push(dir);
+      return { ok: true, spaceDir: dir };
+    },
+    onSpaceSelected: () => {
+      spaceInitialized = true;
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  assert.deepEqual(selectedDirs, ['/Users/alice/Hi0']);
+  assert.equal(spaceInitialized, true);
+  assert.equal(spaceSelectStarted, true);
+  assert.equal(startCalls.length, 1, 'POST /api/system/bootstrap/start must only fire once');
+});
+
+test('runOnboardingPrewarm retries failed selectSpaceDir without latching failure or duplicating bootstrap start', async () => {
+  const startCalls: string[] = [];
+  let selectAttempts = 0;
+  let prewarmStarted = false;
+  let spaceSelectStarted = false;
+  let spaceInitialized = false;
+  let resolvedDir = '';
+
+  const baseOptions = () => ({
+    fetchFn: async (input: string, init?: RequestInit) => {
+      if (input === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, vm: { waylandReady: false, vmRunning: false } }),
+        };
+      }
+      if (input === '/api/system/bootstrap') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            bootstrap: makeSnapshot({ phase: prewarmStarted ? 'checking' : 'idle', ready: false }),
+          }),
+        };
+      }
+      if (input === '/api/system/bootstrap/start') {
+        startCalls.push(`${init?.method ?? 'GET'} ${input}`);
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            bootstrap: makeSnapshot({ phase: 'checking', ready: false }),
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      spaceSelectStarted = false;
+    },
+    spaceInitialized,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async (dir: string) => {
+      selectAttempts += 1;
+      if (selectAttempts === 1) {
+        return { ok: false };
+      }
+      return { ok: true, spaceDir: dir };
+    },
+    onSpaceSelected: (dir: string) => {
+      spaceInitialized = true;
+      resolvedDir = dir;
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  // Attempt 1 fails selectSpaceDir -> guard resets so retry is allowed, bootstrap/start still runs once
+  await runOnboardingPrewarm(baseOptions());
+  assert.equal(selectAttempts, 1);
+  assert.equal(spaceInitialized, false);
+  assert.equal(spaceSelectStarted, false);
+  assert.equal(startCalls.length, 1);
+
+  // Attempt 2 retries selectSpaceDir -> succeeds without re-invoking bootstrap/start
+  await runOnboardingPrewarm(baseOptions());
+  assert.equal(selectAttempts, 2);
+  assert.equal(spaceInitialized, true);
+  assert.equal(resolvedDir, '/Users/alice/Hi0');
+  assert.equal(spaceSelectStarted, true);
+  assert.equal(startCalls.length, 1);
+});
+
+test('runOnboardingPrewarm deduplicates concurrent selectSpaceDir calls and still initializes when VM is already live', async () => {
+  let resolveSelect!: (res: { ok: boolean; spaceDir?: string }) => void;
+  const pendingSelect = new Promise<{ ok: boolean; spaceDir?: string }>((resolve) => {
+    resolveSelect = resolve;
+  });
+
+  let selectCalls = 0;
+  let prewarmStarted = false;
+  let spaceSelectStarted = false;
+  let spaceInitialized = false;
+  let vmLiveCalls = 0;
+
+  const opts = () => ({
+    fetchFn: async (input: string) => {
+      if (input === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, vm: { waylandReady: true, vmRunning: true } }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'ready', ready: true }) }),
+      };
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => prewarmStarted,
+    markPrewarmStarted: () => {
+      prewarmStarted = true;
+    },
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      spaceSelectStarted = false;
+    },
+    spaceInitialized,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: async () => {
+      selectCalls += 1;
+      return pendingSelect;
+    },
+    onSpaceSelected: () => {
+      spaceInitialized = true;
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {
+      vmLiveCalls += 1;
+    },
+  });
+
+  const run1 = runOnboardingPrewarm(opts());
+  const run2 = runOnboardingPrewarm(opts());
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(selectCalls, 1, 'concurrent prewarm runs must deduplicate selectSpaceDir');
+  resolveSelect({ ok: true, spaceDir: '/Users/alice/Hi0' });
+  await Promise.all([run1, run2]);
+
+  assert.equal(spaceInitialized, true);
+  assert.equal(selectCalls, 1);
+  assert.equal(vmLiveCalls, 2);
+});

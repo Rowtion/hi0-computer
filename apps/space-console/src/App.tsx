@@ -1087,6 +1087,7 @@ export function App() {
   const [pausing, setPausing] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
+  const [spaceInitialized, setSpaceInitialized] = useState(false);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
@@ -1269,7 +1270,9 @@ export function App() {
       });
       if (cancelled || !data?.ok) return;
       if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
-      if (!data.initialized) {
+      const initialized = Boolean(data.initialized);
+      setSpaceInitialized(initialized);
+      if (!initialized) {
         setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
         if (!embedMode) {
           setOnboardingStepReq((prev) => ({
@@ -2678,6 +2681,7 @@ export function App() {
         );
         return;
       }
+      setSpaceInitialized(true);
       setHubWorkspaceDir(result.spaceDir);
       setHubBootstrapIssue(null);
       void refreshMcpClients();
@@ -5685,6 +5689,7 @@ export function App() {
                 } catch {
                   // Ignore storage errors
                 }
+                setSpaceInitialized(false);
                 setHubWorkspaceDir('');
                 setWindows([]);
                 setOnboardingDefaultDir('');
@@ -5700,15 +5705,21 @@ export function App() {
                     (
                       data: {
                         ok?: boolean;
+                        initialized?: boolean;
                         defaultSpaceDir?: string;
                         spaceDir?: string;
                         space?: { defaultSpaceDir?: string };
                       } | null,
                     ) => {
-                      const nextDir =
-                        data?.defaultSpaceDir || data?.space?.defaultSpaceDir || data?.spaceDir;
-                      if (data?.ok && nextDir) {
-                        setOnboardingDefaultDir(nextDir);
+                      if (data?.ok) {
+                        if (typeof data.initialized === 'boolean') {
+                          setSpaceInitialized(data.initialized);
+                        }
+                        const nextDir =
+                          data.defaultSpaceDir || data.space?.defaultSpaceDir || data.spaceDir;
+                        if (nextDir) {
+                          setOnboardingDefaultDir(nextDir);
+                        }
                       }
                     },
                   )
@@ -5737,11 +5748,12 @@ export function App() {
               open
               workspaceDir={workspaceDir}
               defaultSpaceDir={onboardingDefaultDir}
-              spaceInitialized={onboardingDefaultDir === null}
+              spaceInitialized={spaceInitialized}
               reconfigureMode={onboardingStepReq.reconfigure}
               initialStep={onboardingStepReq.step}
               stepSeq={onboardingStepReq.seq}
               onSpaceInitialized={(dir) => {
+                setSpaceInitialized(true);
                 setOsOnboardingOpen(true);
                 setOnboardingDefaultDir(null);
                 setHubWorkspaceDir(dir);
