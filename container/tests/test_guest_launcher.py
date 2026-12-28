@@ -5380,12 +5380,6 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
     def test_gui_env_cache_reuse_invalidation_and_token_scrubbing(self) -> None:
         proxy_env = os.path.join(self.tmp.name, "hi0-proxy.env")
         gpu_json = os.path.join(self.tmp.name, "gpu.json")
-        empty_glob = os.path.join(self.tmp.name, "no-dri-*", "dri")
-        dri_dir = os.path.join(self.tmp.name, "with-dri", "x86_64", "dri")
-        os.makedirs(dri_dir, exist_ok=True)
-        with open(os.path.join(dri_dir, "driver_dri.so"), "wb") as f:
-            f.write(b"\x7fELF")
-        dri_glob = os.path.join(self.tmp.name, "with-dri", "*", "dri")
 
         with open(proxy_env, "w", encoding="utf-8") as f:
             f.write("export HTTP_PROXY=http://127.0.0.1:8080\n")
@@ -5393,13 +5387,14 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
         with (
             mock.patch.object(guest_launcher, "PROXY_ENV_PATH", proxy_env),
             mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_json),
-            mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", empty_glob),
             mock.patch.object(guest_launcher, "CURRENT_THEME", "dark"),
             mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_KEY", None),
             mock.patch.object(guest_launcher, "_GUI_ENV_CACHE_VALUE", None),
             mock.patch.object(
-                guest_launcher, "_has_system_dri", wraps=guest_launcher._has_system_dri
-            ) as dri_spy,
+                guest_launcher,
+                "read_gpu_status",
+                wraps=guest_launcher.read_gpu_status,
+            ) as gpu_spy,
             mock.patch.dict(
                 os.environ,
                 {"HI0_LAUNCHER_TOKEN": "super-secret-token", "HI0_GPU": "auto"},
@@ -5407,7 +5402,7 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             ),
         ):
             env1 = guest_launcher._gui_env()
-            self.assertEqual(dri_spy.call_count, 1)
+            self.assertEqual(gpu_spy.call_count, 1)
             self.assertEqual(env1["HTTP_PROXY"], "http://127.0.0.1:8080")
             self.assertEqual(env1["GTK_THEME"], "Adwaita:dark")
             self.assertEqual(env1.get("GSK_RENDERER"), "cairo")
@@ -5417,7 +5412,7 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             env1["HTTP_PROXY"] = "mutated"
             env1["HI0_LAUNCHER_TOKEN"] = "injected"
             env2 = guest_launcher._gui_env()
-            self.assertEqual(dri_spy.call_count, 1)
+            self.assertEqual(gpu_spy.call_count, 1)
             self.assertEqual(env2["HTTP_PROXY"], "http://127.0.0.1:8080")
             self.assertNotIn("HI0_LAUNCHER_TOKEN", env2)
 
@@ -5427,22 +5422,16 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             st = os.stat(proxy_env)
             os.utime(proxy_env, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
             env3 = guest_launcher._gui_env()
-            self.assertEqual(dri_spy.call_count, 2)
+            self.assertEqual(gpu_spy.call_count, 2)
             self.assertEqual(env3["HTTP_PROXY"], "http://127.0.0.1:9090")
 
             # Changing CURRENT_THEME invalidates cache
             with mock.patch.object(guest_launcher, "CURRENT_THEME", "light"):
                 env4 = guest_launcher._gui_env()
                 self.assertEqual(env4["GTK_THEME"], "Adwaita:light")
-                self.assertEqual(dri_spy.call_count, 3)
+                self.assertEqual(gpu_spy.call_count, 3)
 
-            # Changing DRI_GLOB_PATTERN invalidates cache
-            with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob):
-                env5 = guest_launcher._gui_env()
-                self.assertNotIn("GSK_RENDERER", env5)
-                self.assertEqual(dri_spy.call_count, 4)
-
-            # Creating GPU_STATUS_PATH invalidates cache and applies d3d12 env
+            # Creating GPU_STATUS_PATH with active=True invalidates cache, omits cairo, and applies d3d12 env
             with open(gpu_json, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -5454,9 +5443,11 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
                     },
                     f,
                 )
-            env6 = guest_launcher._gui_env()
-            self.assertEqual(env6.get("GALLIUM_DRIVER"), "d3d12")
-            self.assertNotIn("HI0_LAUNCHER_TOKEN", env6)
+            env5 = guest_launcher._gui_env()
+            self.assertEqual(gpu_spy.call_count, 4)
+            self.assertNotIn("GSK_RENDERER", env5)
+            self.assertEqual(env5.get("GALLIUM_DRIVER"), "d3d12")
+            self.assertNotIn("HI0_LAUNCHER_TOKEN", env5)
 
     def test_system_status_reads_proc_in_process_without_ps_subprocess(self) -> None:
         import http.client

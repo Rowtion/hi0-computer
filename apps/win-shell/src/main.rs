@@ -4741,13 +4741,15 @@ mod tests {
         use crate::win32::{EndSessionReason, ENDSESSION_CLOSEAPP_FLAG};
 
         let hub_state = make_test_hub_state(18129);
+        let spawn_lock = Mutex::new(());
         let terminating = AtomicBool::new(false);
 
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("initial spawn should succeed");
@@ -4813,13 +4815,15 @@ mod tests {
         use crate::win32::{classify_end_session, EndSessionAction, ENDSESSION_CLOSEAPP_FLAG};
 
         let hub_state = make_test_hub_state(18131);
+        let spawn_lock = Mutex::new(());
         let terminating = AtomicBool::new(false);
 
         let transition = ensure_hub_child_started(
             &hub_state,
+            &spawn_lock,
             &terminating,
             None,
-            |_port, _token, _job| Ok(spawn_dummy_long_lived_child()),
+            |_port, _token| Ok(spawn_dummy_long_lived_child()),
             |_stdout| {},
         )
         .expect("initial spawn should succeed");

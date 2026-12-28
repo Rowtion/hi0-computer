@@ -102,13 +102,14 @@ mod imp {
         classify_end_session, window_background_colorref, EndSessionAction, EndSessionReason,
         MonitorWorkArea,
     };
+    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     };
     use std::thread;
     use std::time::Duration;
@@ -156,9 +157,7 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
     };
-    use windows_sys::Win32::UI::Shell::{
-        DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
-    };
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, GetClientRect, GetForegroundWindow, MessageBoxW, ShowWindow, FLASHWINFO,
         FLASHW_TIMERNOFG, FLASHW_TRAY, IDYES, MB_ICONERROR, MB_YESNO, SW_SHOWNOACTIVATE,
@@ -172,20 +171,30 @@ mod imp {
     const END_SESSION_SUBCLASS_ID: usize = 0x4869_3001;
     type EndSessionCallback = Box<dyn Fn(EndSessionReason) + Send + 'static>;
 
+    struct SubclassRegistryEntry {
+        is_dark: Arc<AtomicBool>,
+        state_ptr: usize,
+    }
+
+    fn subclass_registry() -> &'static Mutex<HashMap<isize, SubclassRegistryEntry>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<isize, SubclassRegistryEntry>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     struct WindowSubclassState {
         on_end_session: EndSessionCallback,
-        is_dark: AtomicBool,
+        is_dark: Arc<AtomicBool>,
         dark_brush: HBRUSH,
         light_brush: HBRUSH,
     }
 
     impl WindowSubclassState {
-        fn new(on_end_session: EndSessionCallback, initial_is_dark: bool) -> Self {
+        fn new(on_end_session: EndSessionCallback, is_dark: Arc<AtomicBool>) -> Self {
             let dark_brush = unsafe { CreateSolidBrush(window_background_colorref(true)) };
             let light_brush = unsafe { CreateSolidBrush(window_background_colorref(false)) };
             Self {
                 on_end_session,
-                is_dark: AtomicBool::new(initial_is_dark),
+                is_dark,
                 dark_brush,
                 light_brush,
             }
@@ -254,6 +263,14 @@ mod imp {
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(end_session_subclass_proc), subclass_id);
+                if let Ok(mut reg) = subclass_registry().lock() {
+                    if reg
+                        .get(&(hwnd as isize))
+                        .is_some_and(|entry| entry.state_ptr == ref_data)
+                    {
+                        reg.remove(&(hwnd as isize));
+                    }
+                }
                 if ref_data != 0 {
                     drop(Box::from_raw(ref_data as *mut WindowSubclassState));
                 }
@@ -275,19 +292,13 @@ mod imp {
         if hwnd_ptr.is_null() {
             return false;
         }
+        let is_dark = Arc::new(AtomicBool::new(initial_is_dark));
         let state = Box::new(WindowSubclassState::new(
             Box::new(on_end_session),
-            initial_is_dark,
+            Arc::clone(&is_dark),
         ));
         let raw_ptr = Box::into_raw(state) as usize;
         unsafe {
-            let mut prev_ref_data: usize = 0;
-            let had_prev = GetWindowSubclass(
-                hwnd_ptr,
-                Some(end_session_subclass_proc),
-                END_SESSION_SUBCLASS_ID,
-                &mut prev_ref_data,
-            ) != 0;
             let ok = SetWindowSubclass(
                 hwnd_ptr,
                 Some(end_session_subclass_proc),
@@ -298,8 +309,22 @@ mod imp {
                 drop(Box::from_raw(raw_ptr as *mut WindowSubclassState));
                 return false;
             }
-            if had_prev && prev_ref_data != 0 {
-                drop(Box::from_raw(prev_ref_data as *mut WindowSubclassState));
+            let prev_ptr = subclass_registry()
+                .lock()
+                .ok()
+                .and_then(|mut reg| {
+                    reg.insert(
+                        hwnd,
+                        SubclassRegistryEntry {
+                            is_dark,
+                            state_ptr: raw_ptr,
+                        },
+                    )
+                })
+                .map(|prev| prev.state_ptr)
+                .unwrap_or(0);
+            if prev_ptr != 0 && prev_ptr != raw_ptr {
+                drop(Box::from_raw(prev_ptr as *mut WindowSubclassState));
             }
             true
         }
@@ -646,17 +671,12 @@ mod imp {
                 (&dark as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
-            let mut ref_data: usize = 0;
-            if GetWindowSubclass(
-                hwnd_ptr,
-                Some(end_session_subclass_proc),
-                END_SESSION_SUBCLASS_ID,
-                &mut ref_data,
-            ) != 0
-                && ref_data != 0
-            {
-                let state = &*(ref_data as *const WindowSubclassState);
-                let prev = state.is_dark.swap(is_dark, Ordering::Relaxed);
+            let dark_flag = subclass_registry()
+                .lock()
+                .ok()
+                .and_then(|reg| reg.get(&hwnd).map(|entry| Arc::clone(&entry.is_dark)));
+            if let Some(flag) = dark_flag {
+                let prev = flag.swap(is_dark, Ordering::Relaxed);
                 if prev != is_dark {
                     let _ = InvalidateRect(hwnd_ptr, std::ptr::null(), 1);
                 }

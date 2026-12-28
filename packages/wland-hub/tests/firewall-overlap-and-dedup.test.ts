@@ -432,6 +432,10 @@ test('Hub reconnect deduplicates firewall push between createHubServer() and boo
           const { readFileSync } = await import('node:fs');
           return `${readFileSync(join(baseDir, 'apps', '.hi0-mount-id'), 'utf8').trim()}\n`;
         }
+        if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/workspace/.hi0/.hi0-mount-id') {
+          const { readFileSync } = await import('node:fs');
+          return `${readFileSync(join(driver.workspaceDir, '.hi0', '.hi0-mount-id'), 'utf8').trim()}\n`;
+        }
         if (args[0] === 'list') {
           if (!containerExists) return '[]';
           return JSON.stringify([

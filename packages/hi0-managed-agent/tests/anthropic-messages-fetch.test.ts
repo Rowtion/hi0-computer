@@ -2047,7 +2047,7 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
       })}\n\n` +
       `event: message_stop\ndata: {"type":"message_stop"}\n\n`;
 
-    const retention = { maxInlineToolScreenshots: 2 };
+    const retention = { maxInlineToolScreenshots: 2, retentionMode: 'sliding' as const };
     let cachedCall = 0;
     const cachedBridge = createAnthropicMessagesFetch({
       baseUrl: 'https://api.anthropic.com/v1',

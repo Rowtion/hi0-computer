@@ -120,7 +120,10 @@ class LocalTrackedGuestDriver extends AppleContainerVmDriver {
   }
 }
 
-test('execShell assigns unique tokens, tracks PGID during execution, preserves stdin/streaming, and cleans up PGID file on normal exit', async () => {
+test(
+  'execShell assigns unique tokens, tracks PGID during execution, preserves stdin/streaming, and cleans up PGID file on normal exit',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh & setsid required' : false },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-shell-normal-'));
   const pgidDir = join(dir, 'pgids');
   const driver = new LocalTrackedGuestDriver(dir, pgidDir);
@@ -156,7 +159,10 @@ test('execShell assigns unique tokens, tracks PGID during execution, preserves s
   }
 });
 
-test('execShell timeout escalates SIGTERM to SIGKILL on guest process group and cleans up descendants and PGID file', async () => {
+test(
+  'execShell timeout escalates SIGTERM to SIGKILL on guest process group and cleans up descendants and PGID file',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh & setsid required' : false },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-shell-timeout-'));
   const pgidDir = join(dir, 'pgids');
   const childPidFile = join(dir, 'child.pid');
@@ -200,7 +206,10 @@ test('execShell timeout escalates SIGTERM to SIGKILL on guest process group and 
   }
 });
 
-test('execShell AbortSignal terminates guest process group, resolves with exit code 130, and cleans up PGID file', async () => {
+test(
+  'execShell AbortSignal terminates guest process group, resolves with exit code 130, and cleans up PGID file',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh & setsid required' : false },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-shell-abort-'));
   const pgidDir = join(dir, 'pgids');
   const childPidFile = join(dir, 'abort-child.pid');
@@ -245,7 +254,10 @@ test('execShell AbortSignal terminates guest process group, resolves with exit c
   }
 });
 
-test('execShell post-kill fallback timer destroys stdio pipes and settles with 124/130 when grandchild holds stdout/stderr open', async () => {
+test(
+  'execShell post-kill fallback timer destroys stdio pipes and settles with 124/130 when grandchild holds stdout/stderr open',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh & sleep required' : false },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-shell-fallback-'));
   const leakedPids: number[] = [];
 
@@ -347,8 +359,11 @@ test('buildGuestShellKillArgv validates PGID > 1 and rejects invalid tokens safe
       const pgidFile = getGuestShellPgidFilePath(token, dir);
       writeFileSync(pgidFile, `${invalidContents[i]}\n`, 'utf8');
       const argv = buildGuestShellKillArgv(token, dir);
-      execFileSync(argv[0]!, argv.slice(1), { stdio: 'ignore', timeout: 5_000 });
-      assert.equal(existsSync(pgidFile), false, `Corrupt PGID file (${invalidContents[i]}) should be removed`);
+      assert.equal(argv[0], '/bin/sh');
+      if (process.platform !== 'win32') {
+        execFileSync(argv[0]!, argv.slice(1), { stdio: 'ignore', timeout: 5_000 });
+        assert.equal(existsSync(pgidFile), false, `Corrupt PGID file (${invalidContents[i]}) should be removed`);
+      }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

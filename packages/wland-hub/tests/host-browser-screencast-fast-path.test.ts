@@ -669,7 +669,9 @@ test('doSyncScreencast(true) overlaps resize and self-heal restarts without drop
       'Same-session resize restart must skip redundant Page.bringToFront',
     );
 
-    // 2. Aspect-ratio self-heal restart: emit drifted frame, hold restart CDP replies, emit gap frame
+    // 2. Aspect-ratio self-heal restart (after the 450ms post-resize settle window expires):
+    //    emit drifted frame, hold restart CDP replies, emit gap frame
+    await new Promise((r) => setTimeout(r, 460));
     holdRestartCdp = true;
     const driftedJpeg = makeMinimalJpeg(2048, 2048).toString('base64');
     ws.send(

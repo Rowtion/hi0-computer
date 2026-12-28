@@ -537,8 +537,9 @@ test('Wave 2: MCP / Code Mode contracts (human_takeover payment/other, ui_type s
     assert.equal(otherRes.ok, true);
 
     // Concurrent stderr handling in CodeModeDispatcher
+    const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
     const dispatcher = new CodeModeDispatcher((runnerPyCode) => ({
-      command: 'python3',
+      command: pythonBin,
       args: ['-u', '-c', runnerPyCode],
       env: process.env,
     }));

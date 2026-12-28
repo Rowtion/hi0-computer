@@ -685,10 +685,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
 
         # 3. Live behavioral test of guarded ldconfig in boot_setup.ensure_wsl_ldconfig
         with tempfile.TemporaryDirectory() as tmp:
-            wsl_lib = os.path.join(tmp, "wsl-lib")
-            conf_file = os.path.join(tmp, "hi0-wsl-gpu.conf")
-            cache_file = os.path.join(tmp, "ld.so.cache")
-            marker_file = os.path.join(tmp, "ldconfig.calls")
+            real_tmp = os.path.realpath(tmp)
+            wsl_lib = os.path.join(real_tmp, "wsl-lib")
+            conf_file = os.path.join(real_tmp, "hi0-wsl-gpu.conf")
+            cache_file = os.path.join(real_tmp, "ld.so.cache")
+            marker_file = os.path.join(real_tmp, "ldconfig.calls")
             os.makedirs(wsl_lib, exist_ok=True)
             stub_cmd = [
                 "/bin/sh",

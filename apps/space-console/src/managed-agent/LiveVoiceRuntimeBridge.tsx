@@ -25,7 +25,6 @@ export interface LiveVoiceRuntimeState {
   active: boolean;
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
-  userCaption: LiveVoiceCaption | null;
   hasAssistantCaption: boolean;
   turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
@@ -57,6 +56,7 @@ export interface LiveVoiceRuntimeController {
     cue: 'ready' | 'quiet_pause' | 'mission_running',
     mission?: string,
   ) => boolean;
+  getLatestUserCaption?: () => LiveVoiceCaption | null;
 }
 
 export interface LiveVoiceRuntimeBridgeProps {
@@ -68,6 +68,8 @@ export interface LiveVoiceRuntimeBridgeProps {
   preUnlockedAudioCtxRef?: MutableRefObject<AudioContext | null>;
   onStateChange: (next: LiveVoiceRuntimeState) => void;
   onReady: (controller: LiveVoiceRuntimeController) => void;
+  watchBootstrapUserCaption?: boolean;
+  onBootstrapUserCaption?: (caption: LiveVoiceCaption | null) => void;
   visible: boolean;
   ambientProps: LiveVoiceAmbientOverlayProps;
   subtitleProps: Omit<
@@ -89,6 +91,8 @@ export function LiveVoiceRuntimeBridge({
   preUnlockedAudioCtxRef,
   onStateChange,
   onReady,
+  watchBootstrapUserCaption = false,
+  onBootstrapUserCaption,
   visible,
   ambientProps,
   subtitleProps,
@@ -106,6 +110,10 @@ export function LiveVoiceRuntimeBridge({
   onReadyRef.current = onReady;
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
+  const onBootstrapUserCaptionRef = useRef(onBootstrapUserCaption);
+  onBootstrapUserCaptionRef.current = onBootstrapUserCaption;
+  const latestUserCaptionRef = useRef<LiveVoiceCaption | null>(liveVoice.userCaption);
+  latestUserCaptionRef.current = liveVoice.userCaption;
 
   const controller: LiveVoiceRuntimeController = {
     prepareBootstrapAudio: liveVoice.prepareBootstrapAudio,
@@ -121,6 +129,7 @@ export function LiveVoiceRuntimeBridge({
     completeBootstrap: liveVoice.completeBootstrap,
     sendBootstrapProgress: liveVoice.sendBootstrapProgress,
     sendBootstrapStageCue: liveVoice.sendBootstrapStageCue,
+    getLatestUserCaption: () => latestUserCaptionRef.current,
   };
   controllerRef.current = controller;
 
@@ -141,7 +150,6 @@ export function LiveVoiceRuntimeBridge({
       active: liveVoice.active,
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
-      userCaption: liveVoice.userCaption,
       hasAssistantCaption,
       turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
@@ -156,7 +164,6 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.active,
     liveVoice.status,
     liveVoice.voiceLevelChannel,
-    liveVoice.userCaption,
     hasAssistantCaption,
     liveVoice.turnTranscript,
     liveVoice.error,
@@ -167,6 +174,13 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.liveActivityPhase,
     liveVoice.bootstrapSignal,
   ]);
+
+  // Only forward user captions out of the bridge during Act 3 (`docked_missions`) so
+  // normal voice sessions never re-render SpiritOrbDock on partial ASR captions.
+  useEffect(() => {
+    if (!watchBootstrapUserCaption) return;
+    onBootstrapUserCaptionRef.current?.(liveVoice.userCaption);
+  }, [watchBootstrapUserCaption, liveVoice.userCaption]);
 
   const resolvedSubtitleProps: LiveSubtitleOverlayProps = {
     ...subtitleProps,

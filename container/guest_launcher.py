@@ -270,7 +270,6 @@ def _gui_env(wayland_display: str = "wayland-0") -> dict[str, str]:
         wayland_display,
         CURRENT_THEME,
         RUNTIME_DIR,
-        DRI_GLOB_PATTERN,
         base_env.get("HI0_GPU", ""),
         _stat_cache_key(PROXY_ENV_PATH, follow_symlinks=False),
         _stat_cache_key(GPU_STATUS_PATH, follow_symlinks=True),

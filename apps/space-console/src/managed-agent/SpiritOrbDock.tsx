@@ -111,7 +111,6 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
   active: false,
   status: 'idle',
   voiceLevelChannel: createVoiceLevelChannel(0),
-  userCaption: null,
   hasAssistantCaption: false,
   turnTranscript: null,
   error: null,
@@ -1114,16 +1113,21 @@ export function SpiritOrbDock({
   const dockedMissionsEnteredRef = useRef(false);
   const dockedMissionsUserCaptionBaselineRef = useRef<LiveVoiceCaption | null>(null);
   const dockedMissionsBackdropBaselineRef = useRef(false);
+  const [dockedMissionsUserCaption, setDockedMissionsUserCaption] =
+    useState<LiveVoiceCaption | null>(null);
   useEffect(() => {
     if (bootstrapPhase !== 'docked_missions') {
       dockedMissionsEnteredRef.current = false;
       dockedMissionsUserCaptionBaselineRef.current = null;
       dockedMissionsBackdropBaselineRef.current = false;
+      setDockedMissionsUserCaption(null);
       return;
     }
     if (!dockedMissionsEnteredRef.current) {
       dockedMissionsEnteredRef.current = true;
-      dockedMissionsUserCaptionBaselineRef.current = liveVoice.userCaption;
+      const initialCaption = voiceControllerRef.current?.getLatestUserCaption?.() ?? null;
+      dockedMissionsUserCaptionBaselineRef.current = initialCaption;
+      setDockedMissionsUserCaption(initialCaption);
       dockedMissionsBackdropBaselineRef.current = backdropOccluded;
       return;
     }
@@ -1132,19 +1136,19 @@ export function SpiritOrbDock({
     }
     const dismissReason = shouldDismissDockedMissions({
       bootstrapPhase,
-      userCaption: liveVoice.userCaption,
+      userCaption: dockedMissionsUserCaption,
       userCaptionBaseline: dockedMissionsUserCaptionBaselineRef.current,
       backdropOccluded,
       backdropOccludedBaseline: dockedMissionsBackdropBaselineRef.current,
     });
     if (dismissReason === 'user_speech') {
-      liveVoice.completeBootstrap({ userTranscript: liveVoice.userCaption?.text });
+      liveVoice.completeBootstrap({ userTranscript: dockedMissionsUserCaption?.text });
       onCompleteVoiceBootstrap?.();
     } else if (dismissReason === 'backdrop_occluded') {
       liveVoice.completeBootstrap();
       onCompleteVoiceBootstrap?.();
     }
-  }, [backdropOccluded, bootstrapPhase, liveVoice, onCompleteVoiceBootstrap]);
+  }, [backdropOccluded, bootstrapPhase, dockedMissionsUserCaption, liveVoice, onCompleteVoiceBootstrap]);
 
   const handleBootstrapExitAction = useCallback(() => {
     const action = resolveBootstrapEscapeAction({
@@ -2608,6 +2612,8 @@ export function SpiritOrbDock({
         preUnlockedAudioCtxRef={preUnlockedAudioCtxRef}
         onStateChange={setLiveVoiceState}
         onReady={handleVoiceBridgeReady}
+        watchBootstrapUserCaption={bootstrapPhase === 'docked_missions'}
+        onBootstrapUserCaption={setDockedMissionsUserCaption}
         visible={visible}
         ambientProps={{
           active: effectiveLiveVoiceActive && !isAbyssOrRevealing,

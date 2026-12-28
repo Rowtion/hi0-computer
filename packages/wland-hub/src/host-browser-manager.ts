@@ -5241,11 +5241,26 @@ export class HostBrowserManager {
   ): void {
     if (decoded.aspectDrift) {
       const now = Date.now();
-      if (now - this.lastScreencastSelfHealAt >= 1_500 && this.activeTabId) {
-        this.lastScreencastSelfHealAt = now;
-        this.tabViewportSig.delete(this.activeTabId);
-        void this.syncScreencast(true);
+      // Skip premature self-heal while a legitimate resizeViewport() transition is still
+      // settling its debounced screencast restart (prevents double-restart flashes on resize).
+      const inResizeSettleWindow =
+        this.lastViewportResizeAt > 0 && now - this.lastViewportResizeAt < 450;
+      if (!inResizeSettleWindow) {
+        const healKey = `${this.activeTabId ?? ''}:${this.currentViewportSig()}`;
+        const prevCount =
+          this.screencastSelfHealState.key === healKey ? this.screencastSelfHealState.count : 0;
+        // Cap self-heal retries per (tab, viewport) signature so Chromium rounding quirks
+        // can never enter an infinite screencast-restart jitter loop.
+        if (prevCount < 2 && now - this.lastScreencastSelfHealAt >= 2_500 && this.activeTabId) {
+          this.lastScreencastSelfHealAt = now;
+          this.screencastSelfHealState = { key: healKey, count: prevCount + 1 };
+          this.lastWindowBoundsSig = '';
+          this.tabViewportSig.delete(this.activeTabId);
+          void this.syncScreencast(true);
+        }
       }
+    } else if (this.screencastSelfHealState.count > 0) {
+      this.screencastSelfHealState = { key: '', count: 0 };
     }
 
     const packet = Buffer.from(decoded.packetBuffer, 0, decoded.packetLength);

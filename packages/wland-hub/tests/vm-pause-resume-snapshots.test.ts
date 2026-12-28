@@ -280,7 +280,7 @@ test('AppleContainerVmDriver: pause, resume, local OCI create/list/restore/delet
     assert.equal(readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'), '{"v":1}');
     const binSymlinkPath = join(vm.workspaceDir, 'node_modules', '.bin', 'pkg-cli');
     assert.equal(lstatSync(binSymlinkPath).isSymbolicLink(), true);
-    assert.equal(readlinkSync(binSymlinkPath), '../pkg/cli.js');
+    assert.equal(readlinkSync(binSymlinkPath).replace(/\\/g, '/'), '../pkg/cli.js');
     assert.equal(existsSync(join(vm.workspaceDir, 'escape-link')), false);
 
     // 6. Delete checkpoint removes metadata from disk
@@ -1714,7 +1714,7 @@ test('copyDirectoryTreeSafe & restoreDirectoryTreeStaged: uses COPYFILE_FICLONE 
       assert.equal(readFileSync(join(destDir, 'nested', 'b.txt'), 'utf8'), 'bravo');
       assert.equal(existsSync(join(destDir, 'skipped')), false);
       assert.equal(lstatSync(join(destDir, 'rel-link')).isSymbolicLink(), true);
-      assert.equal(readlinkSync(join(destDir, 'rel-link')), './a.txt');
+      assert.equal(readlinkSync(join(destDir, 'rel-link')).replace(/\\/g, '/'), './a.txt');
       assert.equal(existsSync(join(destDir, 'escape-rel-link')), false);
       assert.equal(existsSync(join(destDir, 'escape-abs-link')), false);
       assert.equal(usedBytesRef.total, Buffer.byteLength('alpha') + Buffer.byteLength('bravo'));
