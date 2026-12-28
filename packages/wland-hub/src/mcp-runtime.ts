@@ -753,6 +753,100 @@ export function createMcpRuntime(options: {
     return Boolean(vm?.cdpTargets && !vm.isCdpTargetsKnownUnsupported?.());
   }
 
+  const VM_CDP_TARGETS_CACHE_TTL_MS = 500;
+  type VmCdpTargetsCacheKey = number | 'default';
+  interface VmCdpTargetsCacheEntry {
+    commitSeq: number;
+    fetchedAt: number;
+    targets: CdpTarget[];
+  }
+  const vmCdpTargetsCache = new Map<VmCdpTargetsCacheKey, VmCdpTargetsCacheEntry>();
+  const vmCdpTargetsInFlight = new Map<
+    VmCdpTargetsCacheKey,
+    { commitSeq: number; promise: Promise<CdpTarget[]> }
+  >();
+  let vmCdpTargetsCacheEpoch = 0;
+
+  function vmCdpTargetsCacheKey(cdpPort?: number): VmCdpTargetsCacheKey {
+    return cdpPort === undefined ? 'default' : cdpPort;
+  }
+
+  function getShadowCommitSeq(): number {
+    return shadow && typeof shadow.getCommitSeq === 'function' ? shadow.getCommitSeq() : -1;
+  }
+
+  function invalidateVmCdpTargetsCache(cdpPort?: number): void {
+    vmCdpTargetsCacheEpoch += 1;
+    if (cdpPort !== undefined) {
+      const key = vmCdpTargetsCacheKey(cdpPort);
+      vmCdpTargetsCache.delete(key);
+      vmCdpTargetsInFlight.delete(key);
+    } else {
+      vmCdpTargetsCache.clear();
+      vmCdpTargetsInFlight.clear();
+    }
+  }
+
+  function isCdpTargetNotFoundError(error: string | undefined): boolean {
+    if (!error) return false;
+    return /no target with given id|target closed|target .*not found|session with given id|not attached to an active page/i.test(
+      error,
+    );
+  }
+
+  function isVmTabMutatingCdpMethod(method: string): boolean {
+    return (
+      method === 'Target.createTarget' ||
+      method === 'Target.closeTarget' ||
+      method === 'Page.navigate'
+    );
+  }
+
+  async function getCachedVmCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
+    if (!canProbeVmCdpTargets()) {
+      return [];
+    }
+    const key = vmCdpTargetsCacheKey(cdpPort);
+    const curSeq = getShadowCommitSeq();
+    const now = Date.now();
+    const cached = vmCdpTargetsCache.get(key);
+    if (
+      cached &&
+      (curSeq < 0 || cached.commitSeq === curSeq) &&
+      now - cached.fetchedAt < VM_CDP_TARGETS_CACHE_TTL_MS
+    ) {
+      return cached.targets;
+    }
+    const existing = vmCdpTargetsInFlight.get(key);
+    if (existing && (curSeq < 0 || existing.commitSeq === curSeq)) {
+      return existing.promise;
+    }
+    const startEpoch = vmCdpTargetsCacheEpoch;
+    let entry: { commitSeq: number; promise: Promise<CdpTarget[]> };
+    const promise = (async () => {
+      const targets = await vm!.cdpTargets!(cdpPort);
+      if (
+        startEpoch === vmCdpTargetsCacheEpoch &&
+        canProbeVmCdpTargets() &&
+        (curSeq < 0 || getShadowCommitSeq() === curSeq)
+      ) {
+        vmCdpTargetsCache.set(key, {
+          commitSeq: curSeq,
+          fetchedAt: Date.now(),
+          targets,
+        });
+      }
+      return targets;
+    })().finally(() => {
+      if (vmCdpTargetsInFlight.get(key) === entry) {
+        vmCdpTargetsInFlight.delete(key);
+      }
+    });
+    entry = { commitSeq: curSeq, promise };
+    vmCdpTargetsInFlight.set(key, entry);
+    return promise;
+  }
+
   async function resolveUseHostBrowserForCdp(
     cdpPort?: number,
     targetId?: string,
@@ -766,7 +860,7 @@ export function createMcpRuntime(options: {
         }
         const hostTargets = await hostBrowser.cdpTargets().catch(() => []);
         if (!hostTargets.some((t) => t.targetId === targetId)) {
-          const vmTargets = await vm!.cdpTargets!().catch(() => []);
+          const vmTargets = await getCachedVmCdpTargets().catch(() => []);
           if (vmTargets.some((t) => t.targetId === targetId)) {
             return false;
           }
@@ -775,7 +869,7 @@ export function createMcpRuntime(options: {
       return true;
     }
     if (canProbeVmCdpTargets()) {
-      const vmTargets = await vm!.cdpTargets!().catch(() => []);
+      const vmTargets = await getCachedVmCdpTargets().catch(() => []);
       if (vmTargets.length > 0) {
         return false;
       }
@@ -801,7 +895,7 @@ export function createMcpRuntime(options: {
 
   async function listCdpTargets(cdpPort?: number): Promise<CdpTarget[]> {
     if (cdpPort !== undefined) {
-      return canProbeVmCdpTargets() ? vm!.cdpTargets!(cdpPort) : [];
+      return canProbeVmCdpTargets() ? getCachedVmCdpTargets(cdpPort) : [];
     }
     if (hostBrowser?.shouldRouteDefaultCdp() && hostBrowser.isRunning()) {
       if (!canProbeVmCdpTargets()) {
@@ -809,13 +903,13 @@ export function createMcpRuntime(options: {
       }
       const [hostTargets, vmTargets] = await Promise.all([
         hostBrowser.cdpTargets().catch(() => []),
-        vm!.cdpTargets!().catch(() => []),
+        getCachedVmCdpTargets().catch(() => []),
       ]);
       if (vmTargets.length === 0) return hostTargets;
       const seen = new Set(hostTargets.map((t) => t.targetId));
       return [...hostTargets, ...vmTargets.filter((t) => !seen.has(t.targetId))];
     }
-    return canProbeVmCdpTargets() ? vm!.cdpTargets!() : [];
+    return canProbeVmCdpTargets() ? getCachedVmCdpTargets() : [];
   }
 
   const snapshotStore = createGuiSnapshotStore({
@@ -1032,12 +1126,20 @@ export function createMcpRuntime(options: {
       cdpPort?: number,
     ): Promise<CdpCommandResult<T>> => {
       if (await resolveUseHostBrowserForCdp(cdpPort, targetId)) {
-        return hostBrowser!.cdpCommand<T>(method, params, targetId);
+        const res = await hostBrowser!.cdpCommand<T>(method, params, targetId);
+        if (!res.ok && isCdpTargetNotFoundError(res.error)) {
+          await hostBrowser!.cdpTargets({ forceRefresh: true }).catch(() => []);
+        }
+        return res;
       }
       if (!vm?.cdpCommand) {
         throw new Error('CDP bridge is not configured');
       }
-      return vm.cdpCommand<T>(method, params, targetId, cdpPort);
+      const res = await vm.cdpCommand<T>(method, params, targetId, cdpPort);
+      if (isVmTabMutatingCdpMethod(method) || (!res.ok && isCdpTargetNotFoundError(res.error))) {
+        invalidateVmCdpTargetsCache(cdpPort);
+      }
+      return res;
     };
   }
 
@@ -1054,6 +1156,9 @@ export function createMcpRuntime(options: {
         const slice = commands.slice(i, i + MAX_CDP_BATCH_SLICE);
         const batchRes = await hostBrowser!.cdpBatch(slice, resolvedTargetId ?? undefined);
         if (!batchRes.ok) {
+          if (isCdpTargetNotFoundError(batchRes.error)) {
+            await hostBrowser!.cdpTargets({ forceRefresh: true }).catch(() => []);
+          }
           throw new Error(batchRes.error ?? 'CDP batch command failed');
         }
         resolvedTargetId = batchRes.targetId ?? resolvedTargetId;
@@ -1069,7 +1174,13 @@ export function createMcpRuntime(options: {
       for (let i = 0; i < commands.length; i += MAX_CDP_BATCH_SLICE) {
         const slice = commands.slice(i, i + MAX_CDP_BATCH_SLICE);
         const batchRes = await vm.cdpBatch(slice, resolvedTargetId ?? undefined, cdpPort);
+        if (slice.some((cmd) => isVmTabMutatingCdpMethod(cmd.method))) {
+          invalidateVmCdpTargetsCache(cdpPort);
+        }
         if (!batchRes.ok) {
+          if (isCdpTargetNotFoundError(batchRes.error)) {
+            invalidateVmCdpTargetsCache(cdpPort);
+          }
           throw new Error(batchRes.error ?? 'CDP batch command failed');
         }
         resolvedTargetId = batchRes.targetId ?? resolvedTargetId;
@@ -1396,7 +1507,7 @@ export function createMcpRuntime(options: {
       win = shadow.findWindow({ windowId: hint.windowId });
     }
     if (!win && canProbeVmCdpTargets()) {
-      const targets = await vm!.cdpTargets!(cdpPort).catch(() => []);
+      const targets = await getCachedVmCdpTargets(cdpPort).catch(() => []);
       const target = resolvedTargetId
         ? targets.find((t) => t.targetId === resolvedTargetId)
         : selectCdpTargetForApp(targets, {
@@ -2177,7 +2288,7 @@ export function createMcpRuntime(options: {
         if (activePorts.size > 0 && canProbeVmCdpTargets()) {
           await Promise.all(
             Array.from(activePorts).map(async (p) => {
-              const list = await vm!.cdpTargets!(p).catch(() => []);
+              const list = await getCachedVmCdpTargets(p).catch(() => []);
               portTargetsMap.set(p, list);
             }),
           );
@@ -2290,6 +2401,7 @@ export function createMcpRuntime(options: {
 
       if (tool === 'app_launch') {
         invalidateAtspiAppsCache();
+        invalidateVmCdpTargetsCache();
         const app = String(input.app ?? '').trim();
         if (!app) {
           return makeFail('ACTION_BLOCKED', 'app id is required');
@@ -2515,6 +2627,7 @@ export function createMcpRuntime(options: {
             );
           }
           invalidateCdpSnapshots(nav.targetId ?? targetId, effectivePort);
+          invalidateVmCdpTargetsCache(effectivePort);
           const summary = await waitCdpNavigateSummary(
             nav.targetId ?? targetId,
             effectivePort,
@@ -2536,9 +2649,11 @@ export function createMcpRuntime(options: {
           const cdp = await requireCdp();
           const cdpRoute = resolveCdpRoute(app, undefined, reqCdpPort);
           const effectivePort = reqCdpPort ?? cdpRoute.cdpPort;
+          invalidateVmCdpTargetsCache(effectivePort);
           const res = await cdp('Target.closeTarget', { targetId }, undefined, effectivePort);
           if (!res.ok) return makeFail('WINDOW_NOT_FOUND', res.error ?? 'Close failed');
           invalidateCdpSnapshots(targetId, effectivePort);
+          invalidateVmCdpTargetsCache(effectivePort);
           return makeOk({ closed: true, targetId });
         }
 
@@ -2554,7 +2669,10 @@ export function createMcpRuntime(options: {
             action === 'bounds')
         ) {
           await shadow.ensureConnected();
-          if (action === 'close') invalidateAtspiAppsCache();
+          if (action === 'close') {
+            invalidateAtspiAppsCache();
+            invalidateVmCdpTargetsCache();
+          }
           const reqLayout =
             input.layout === 'maximize' ||
             input.layout === 'left' ||

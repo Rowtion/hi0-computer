@@ -2947,6 +2947,37 @@ export class HostBrowserManager {
   // McpVmController-compatible CDP API
   // ---------------------------------------------------------------------------
 
+  private static isStaleTargetError(message: string): boolean {
+    return /no target with given id|target closed|target .*not found|session with given id|not attached to an active page/i.test(
+      message,
+    );
+  }
+
+  private snapshotCdpTargets(): CdpTarget[] {
+    const out: CdpTarget[] = [];
+    for (const t of this.snapshotTabs()) {
+      if (!t.targetId) continue;
+      if (this.closingTargets.has(t.targetId)) continue;
+      if (t.url.startsWith('devtools://')) continue;
+      if (
+        this.offscreenProbeTargets.has(t.targetId) ||
+        t.url.includes('__hi0_offscreen_probe=1')
+      ) {
+        continue;
+      }
+      out.push({
+        targetId: t.targetId,
+        type: 'page',
+        title: t.title,
+        url: t.url,
+        attached: this.targetToSession.has(t.targetId),
+        tabId: t.id,
+        appId: t.appId,
+      });
+    }
+    return out;
+  }
+
   private async fetchLiveCdpTargets(timeoutMs?: number): Promise<CdpTarget[]> {
     if (!this.isRunning()) {
       return [];
@@ -2957,8 +2988,10 @@ export class HostBrowserManager {
       };
       const infos = Array.isArray(res?.targetInfos) ? res.targetInfos : [];
       const out: CdpTarget[] = [];
+      const liveIds = new Set<string>();
       for (const info of infos) {
         if (info.type !== 'page' || !info.targetId) continue;
+        if (this.closingTargets.has(info.targetId)) continue;
         if (info.url?.startsWith('devtools://')) continue;
         if (
           this.offscreenProbeTargets.has(info.targetId) ||
@@ -2966,6 +2999,7 @@ export class HostBrowserManager {
         ) {
           continue;
         }
+        liveIds.add(info.targetId);
         const tab = this.tabs.get(info.targetId);
         if (tab) {
           const nextUrl = info.url ?? tab.url;
@@ -2974,6 +3008,16 @@ export class HostBrowserManager {
           }
           tab.title = info.title ?? tab.title;
           tab.url = nextUrl;
+        } else if (!isForbiddenHostBrowserTargetUrl(info.url)) {
+          this.tabs.set(info.targetId, {
+            targetId: info.targetId,
+            title: info.title ?? '',
+            url: info.url ?? 'about:blank',
+            canGoBack: false,
+            canGoForward: false,
+            historyDirty: true,
+            historyRevision: 1,
+          });
         }
         out.push({
           targetId: info.targetId,
@@ -2985,17 +3029,18 @@ export class HostBrowserManager {
           appId: toAppId(info.targetId),
         });
       }
+      for (const tid of [...this.tabs.keys()]) {
+        if (!liveIds.has(tid)) {
+          this.tabs.delete(tid);
+          this.tabHistoryRefreshInFlight.delete(tid);
+        }
+      }
+      if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+        this.activeTabId = (this.tabs.keys().next().value as string | undefined) ?? null;
+      }
       return out;
     } catch {
-      return this.snapshotTabs().map((t) => ({
-        targetId: t.targetId,
-        type: 'page',
-        title: t.title,
-        url: t.url,
-        attached: this.targetToSession.has(t.targetId),
-        tabId: t.id,
-        appId: t.appId,
-      }));
+      return this.snapshotCdpTargets();
     }
   }
 
@@ -3035,13 +3080,21 @@ export class HostBrowserManager {
   }
 
   /**
-   * List live CDP page targets. Does NOT lazy-start Chrome when idle (0 MB when idle).
+   * List live CDP page targets. Serves from the event-synced `this.tabs` registry when running and
+   * populated, falling back to a live `Target.getTargets` RPC on cold start or `forceRefresh: true`.
+   * Does NOT lazy-start Chrome when idle (0 MB when idle).
    */
-  async cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]> {
+  async cdpTargets(options?: CdpCallOptions & { forceRefresh?: boolean }): Promise<CdpTarget[]> {
     if (!this.isRunning()) {
       return [];
     }
     this.touchActivity();
+    if (!options?.forceRefresh && this.tabs.size > 0) {
+      const snapshot = this.snapshotCdpTargets();
+      if (snapshot.length > 0) {
+        return snapshot;
+      }
+    }
     return this.fetchLiveCdpTargets(this.normalizeOptionalTimeoutMs(options?.timeoutMs));
   }
 
@@ -3092,10 +3145,14 @@ export class HostBrowserManager {
         result,
       };
     } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      if (this.isRunning() && HostBrowserManager.isStaleTargetError(error)) {
+        await this.cdpTargets({ forceRefresh: true }).catch(() => undefined);
+      }
       return {
         ok: false,
         targetId: targetId ?? this.activeTabId,
-        error: err instanceof Error ? err.message : String(err),
+        error,
       };
     }
   }
@@ -3149,10 +3206,14 @@ export class HostBrowserManager {
         results,
       };
     } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      if (this.isRunning() && HostBrowserManager.isStaleTargetError(error)) {
+        await this.cdpTargets({ forceRefresh: true }).catch(() => undefined);
+      }
       return {
         ok: false,
         targetId: targetId ?? this.activeTabId,
-        error: err instanceof Error ? err.message : String(err),
+        error,
       };
     }
   }

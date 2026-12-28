@@ -142,7 +142,7 @@ export interface HostBrowserLike {
   ): Promise<{ ok: boolean; error?: string }>;
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
-  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
+  cdpTargets(options?: CdpCallOptions & { forceRefresh?: boolean }): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -182,7 +182,7 @@ export interface HostBrowserRuntimeBridge {
   hasTrackedTarget?(targetId: string): boolean;
   getMainFrameId?(targetId?: string): string | null;
   subscribeNavigation?(cb: (event: HostBrowserNavigationEvent) => void): () => void;
-  cdpTargets(options?: CdpCallOptions): Promise<CdpTarget[]>;
+  cdpTargets(options?: CdpCallOptions & { forceRefresh?: boolean }): Promise<CdpTarget[]>;
   cdpCommand<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -2004,7 +2004,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
       return hostBrowser.subscribeNavigation(cb);
     },
-    cdpTargets: async (options?: CdpCallOptions) => {
+    cdpTargets: async (options?: CdpCallOptions & { forceRefresh?: boolean }) => {
       if (!isEnabled() || !hostBrowser) return [];
       return hostBrowser.cdpTargets(options);
     },
