@@ -505,6 +505,21 @@
   background: color-mix(in oklab, var(--md-sys-color-inverse-surface) 92%, transparent);
 }
 
+/* Localized matte polarity-conflict scrim for custom subtitle ink colors (zero backdrop-filter blur) */
+.hi0-live-subtitles[data-scrim='dark'] .hi0-live-subtitles__line,
+.hi0-live-subtitles[data-scrim='light'] .hi0-live-subtitles__line {
+  padding: 6px 16px;
+  border-radius: var(--md-sys-shape-corner-lg);
+}
+
+.hi0-live-subtitles[data-scrim='dark'] .hi0-live-subtitles__line {
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 88%, transparent);
+}
+
+.hi0-live-subtitles[data-scrim='light'] .hi0-live-subtitles__line {
+  background: color-mix(in oklab, white 96%, transparent);
+}
+
 @media (forced-colors: active) {
   .hi0-live-subtitles__line {
     padding: 4px 12px;

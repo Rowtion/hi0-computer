@@ -70,11 +70,14 @@ export function resolveSubtitleDisplayPalette(
 
   const luma = perceivedLuma(style.color);
   const isLightInk = luma > 0.48;
+  const polarityConflict =
+    (isLightInk && surfaceTone === 'light') || (!isLightInk && surfaceTone === 'dark');
+  const needsScrim = occluded || polarityConflict;
   return {
     primaryColor: style.color,
     secondaryColor: surfaceTone === 'dark' ? 'rgb(255 255 255 / 0.62)' : 'rgb(18 22 30 / 0.56)',
     textShadow: isLightInk ? occludedDarkShadow : occludedLightLift,
-    scrimTone: occluded ? (isLightInk ? 'dark' : 'light') : 'none',
+    scrimTone: needsScrim ? (isLightInk ? 'dark' : 'light') : 'none',
   };
 }
 

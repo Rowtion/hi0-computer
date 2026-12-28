@@ -405,6 +405,7 @@ export function LiveSubtitleOverlay({
       data-companion-open={companionOpen ? 'true' : undefined}
       data-companion-side={companionSide}
       data-tone={palette.scrimTone !== 'none' ? palette.scrimTone : wallpaperTone ?? docTheme}
+      data-scrim={palette.scrimTone}
       data-custom-color={style.color !== 'auto' ? 'true' : undefined}
       role="region"
       aria-label={t('managed.subtitles.regionAria')}
