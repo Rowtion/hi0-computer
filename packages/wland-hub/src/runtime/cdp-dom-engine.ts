@@ -224,6 +224,53 @@ const DOM_IDENTITY_HELPERS_SNIPPET = `
     if (attrName) return attrName.slice(0, 120);
     const id = cleanText(el.id);
     if (id) return id.slice(0, 120);
+    if (tag === 'button' || tag === 'a' || el.getAttribute('role') === 'button') {
+      const dialogAncestor =
+        el.closest &&
+        el.closest('dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[class*="modal"],[class*="popup"],[class*="popover"],[class*="tutorial"],[class*="welcome"],[class*="overlay"]');
+      const dHeading = dialogAncestor && dialogAncestor.querySelector('h1,h2,h3,h4,[class*="title"]');
+      const dTitle = dHeading ? cleanText(dHeading.innerText || dHeading.textContent).slice(0, 48) : '';
+      const dialogSuffix = dialogAncestor ? (dTitle ? (' in "' + dTitle + '"') : ' in dialog') : '';
+
+      const testId = cleanText(el.getAttribute('data-testid') || el.getAttribute('data-action') || el.getAttribute('data-dismiss'));
+      if (testId) return (testId + dialogSuffix).slice(0, 120);
+      const childSvg = el.querySelector && el.querySelector('svg');
+      if (childSvg) {
+        const svgTitle = childSvg.querySelector && childSvg.querySelector('title');
+        const svgHint = cleanText(
+          (svgTitle && svgTitle.textContent) ||
+          childSvg.getAttribute('aria-label') ||
+          childSvg.getAttribute('data-icon') ||
+          childSvg.getAttribute('data-lucide') ||
+          (typeof childSvg.getAttribute('class') === 'string' ? childSvg.getAttribute('class') : '')
+        );
+        if (svgHint) {
+          const iconToken = svgHint.match(/(?:^|[\s_-])(close|dismiss|cancel|cross|times|x-mark|x|menu|hamburger|settings?|gear|cog|search|back|arrow-left|next|prev|undo|redo|reset|refresh|reload|help|info|play|pause|mute|volume|share|copy|edit|delete|trash|plus|add|minus|check|chevron-[a-z]+)(?:$|[\s_-])/i);
+          if (iconToken && iconToken[1]) {
+            const rawTok = iconToken[1].toLowerCase();
+            const normTok = /^(?:x|x-mark|cross|times|dismiss)$/.test(rawTok) ? 'close' : rawTok;
+            return (normTok + ' icon button' + dialogSuffix).slice(0, 120);
+          }
+        }
+      }
+      const ownCls = cleanText(typeof el.className === 'string' ? el.className : '');
+      const clsToken = ownCls.match(/(?:^|[\s_-])(close|dismiss|cancel|menu|settings?|search|back|undo|redo|reset|refresh|help|play|pause|mute|share|delete)(?:$|[\s_-])/i);
+      if (clsToken && clsToken[1]) return (clsToken[1].toLowerCase() + ' button' + dialogSuffix).slice(0, 120);
+      if (dialogAncestor) {
+        const dr = dialogAncestor.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        const nearTopRight =
+          dr.width > 40 &&
+          dr.height > 40 &&
+          er.right >= dr.right - Math.max(80, dr.width * 0.25) &&
+          er.top <= dr.top + Math.max(80, dr.height * 0.3);
+        if (nearTopRight) {
+          return ('close icon button' + dialogSuffix).slice(0, 120);
+        }
+        return ('icon button' + dialogSuffix).slice(0, 120);
+      }
+      if (childSvg) return 'icon button';
+    }
     if (tag === 'canvas' || tag === 'svg') {
       const container = el.closest && el.closest('.chart, .section, section, figure, [class*="chart"], [id*="chart"], div');
       if (container) {

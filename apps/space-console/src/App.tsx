@@ -46,7 +46,6 @@ import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
-import type { LiveVoiceTurnTranscript } from './managed-agent/live-voice-preferences';
 import {
   extractLatestThoughtHeading,
   resolveLiveTaskPhaseLabel,
@@ -492,8 +491,6 @@ export function App() {
   // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
   const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
   const [liveVoiceActive, setLiveVoiceActive] = useState(false);
-  const [liveVoiceTurnTranscript, setLiveVoiceTurnTranscript] =
-    useState<LiveVoiceTurnTranscript | null>(null);
   const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
     ready: boolean;
     percent: number;
@@ -4637,8 +4634,6 @@ export function App() {
                   configured={managedAgent.configured}
                   session={companionSession}
                   streaming={companionStreaming}
-                  liveVoiceActive={liveVoiceActive}
-                  liveVoiceTurnTranscript={liveVoiceTurnTranscript}
                   artifactsBySessionId={imArtifactsBySessionId}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
@@ -5845,7 +5840,6 @@ export function App() {
         visible={spiritOrbDockVisible}
         aboveOverlay={spiritOrbAboveOverlay}
         onLiveVoiceActiveChange={setLiveVoiceActive}
-        onLiveVoiceTurnTranscriptChange={setLiveVoiceTurnTranscript}
         onLiveDesktopSpawned={() => {
           void managedActions.refreshDesktops();
         }}

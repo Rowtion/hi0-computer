@@ -62,7 +62,7 @@ import {
 } from './live-voice-types.js';
 
 const VAD_PRIME_CHUNK_COUNT = 4;
-const DEFAULT_LIVE_V1_THINKING_LEVEL: GeminiLiveThinkingLevel = 'low';
+const DEFAULT_LIVE_V1_THINKING_LEVEL: GeminiLiveThinkingLevel = 'minimal';
 const DEFAULT_DUPLEX_THINKING_LEVEL: 'low' | 'medium' | 'high' = 'medium';
 const DEFAULT_DUPLEX_STANDBY_IDLE_SEC = 30;
 const DEFAULT_SILENCE_THRESHOLD_MS = 160;
@@ -317,6 +317,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private readonly createWs: (url: string) => LiveWebSocketLike;
   private readonly listeners = new Set<(event: ManagedDuplexAudioEvent) => void>();
   private readonly transcripts = new Map<string, ActiveTranscriptTrack>();
+  private readonly transcriptSources = new Map<string, 'user' | 'model'>();
   private readonly activeToolCalls = new Map<
     string,
     { abort: AbortController; cancelled: boolean }
@@ -1778,6 +1779,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   }
 
   /**
+   * Passively records a local fast-path or sidecar action receipt into pending tool-result
+   * piggybacks WITHOUT sending a mid-session `input` turn (which would force `gemini-live-1`
+   * to generate an unsolicited spoken reply).
+   */
+  recordPassiveUpdate(note: string): void {
+    this.recordPendingToolSystemUpdate(note);
+  }
+
+  /**
    * Delivers a system/IM/worker notification to the live voice session:
    * - On `gemini-live-1` (WebRTC & WebSocket): sends directly via native `event_type: "input"`
    *   (`mode: "immediate"` or `"queue"`), achieving <200ms sync with ZERO connection rebuilds.
@@ -1925,6 +1935,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
 
     if (eventType === 'output.interrupted') {
+      // Clear buffered transcript text so stale stops never leak, while retaining `transcriptSources`
+      // so any subsequent user `output.transcript.delta` (which omits `source`) never falls back to `'model'`.
       this.transcripts.clear();
       this.emit({
         type: 'audio.barge_in',
@@ -1967,6 +1979,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             ? msg.role
             : 'model';
       const source: 'user' | 'model' = rawSource === 'user' ? 'user' : 'model';
+      this.transcriptSources.set(transcriptId, source);
+      if (this.transcriptSources.size > 64) {
+        const oldestKey = this.transcriptSources.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.transcriptSources.delete(oldestKey);
+        }
+      }
       const transcriptionType =
         msg.transcription_type === 'interim'
           ? 'interim'
@@ -2003,8 +2022,18 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
       let track = this.transcripts.get(transcriptId);
       if (!track) {
-        const rawSource =
-          typeof msg.source === 'string' && msg.source === 'user' ? 'user' : 'model';
+        const rememberedSource = this.transcriptSources.get(transcriptId);
+        const rawSource: 'user' | 'model' =
+          typeof msg.source === 'string'
+            ? msg.source === 'user'
+              ? 'user'
+              : 'model'
+            : typeof msg.role === 'string'
+              ? msg.role === 'user'
+                ? 'user'
+                : 'model'
+              : (rememberedSource ?? 'model');
+        this.transcriptSources.set(transcriptId, rawSource);
         track = {
           source: rawSource,
           text: '',
@@ -2328,6 +2357,97 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           : {}),
         snapshot: formatLiveExecutionSnapshot(liveOnlySnap),
       };
+    }
+
+    if (name === 'ui_observe') {
+      if (!this.options.workerBridge?.uiObserve) {
+        return { ok: false, error: 'computer_use_bridge_unavailable' };
+      }
+      const query =
+        typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
+      const maxNodes =
+        typeof args.maxNodes === 'number' && Number.isFinite(args.maxNodes)
+          ? Math.max(5, Math.min(80, Math.round(args.maxNodes)))
+          : 50;
+      return this.options.workerBridge.uiObserve({
+        sessionId,
+        ...(query ? { query } : {}),
+        ...(app ? { app } : {}),
+        maxNodes,
+      });
+    }
+
+    if (name === 'ui_act') {
+      if (!this.options.workerBridge?.uiAct) {
+        return { ok: false, error: 'computer_use_bridge_unavailable' };
+      }
+      const rawAct = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+      const allowedActs = new Set(['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll']);
+      if (!allowedActs.has(rawAct)) {
+        return { ok: false, error: 'invalid_ui_act_action' };
+      }
+      const ref = typeof args.ref === 'string' && args.ref.trim() ? args.ref.trim() : undefined;
+      const query =
+        typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+      const x = typeof args.x === 'number' && Number.isFinite(args.x) ? args.x : undefined;
+      const y = typeof args.y === 'number' && Number.isFinite(args.y) ? args.y : undefined;
+      const text = typeof args.text === 'string' ? args.text : undefined;
+      const key = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : undefined;
+      const direction =
+        args.direction === 'up' ? 'up' : args.direction === 'down' ? 'down' : undefined;
+      const amount =
+        typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : undefined;
+      const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
+      return this.options.workerBridge.uiAct({
+        sessionId,
+        action: rawAct as 'click' | 'dblclick' | 'fill' | 'type' | 'press' | 'hover' | 'scroll',
+        ...(ref ? { ref } : {}),
+        ...(query ? { query } : {}),
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(text !== undefined ? { text } : {}),
+        ...(key ? { key } : {}),
+        ...(direction ? { direction } : {}),
+        ...(amount !== undefined ? { amount } : {}),
+        ...(args.submit === true ? { submit: true } : {}),
+        ...(app ? { app } : {}),
+        ...(args.confirm === true ? { confirm: true } : {}),
+      });
+    }
+
+    if (name === 'ui_pointer') {
+      if (!this.options.workerBridge?.uiPointer) {
+        return { ok: false, error: 'computer_use_bridge_unavailable' };
+      }
+      const rawAct = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+      const allowedPtr = new Set(['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel']);
+      if (!allowedPtr.has(rawAct)) {
+        return { ok: false, error: 'invalid_ui_pointer_action' };
+      }
+      const x = typeof args.x === 'number' && Number.isFinite(args.x) ? args.x : undefined;
+      const y = typeof args.y === 'number' && Number.isFinite(args.y) ? args.y : undefined;
+      if (x === undefined || y === undefined) {
+        return { ok: false, error: 'missing_coordinates' };
+      }
+      const endX =
+        typeof args.endX === 'number' && Number.isFinite(args.endX) ? args.endX : undefined;
+      const endY =
+        typeof args.endY === 'number' && Number.isFinite(args.endY) ? args.endY : undefined;
+      const deltaY =
+        typeof args.deltaY === 'number' && Number.isFinite(args.deltaY) ? args.deltaY : undefined;
+      const app = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
+      return this.options.workerBridge.uiPointer({
+        sessionId,
+        action: rawAct as 'click' | 'dblclick' | 'right_click' | 'move' | 'drag' | 'wheel',
+        x,
+        y,
+        ...(endX !== undefined ? { endX } : {}),
+        ...(endY !== undefined ? { endY } : {}),
+        ...(deltaY !== undefined ? { deltaY } : {}),
+        ...(app ? { app } : {}),
+        ...(args.confirm === true ? { confirm: true } : {}),
+      });
     }
 
     if (name === 'open_url_or_app') {

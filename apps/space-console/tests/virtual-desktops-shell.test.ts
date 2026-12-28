@@ -325,7 +325,7 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
   assert.match(workbenchSrc, /desktopView\.deliverable/);
   assert.match(workbenchSrc, /desktopView\.stage/);
 
-  // Zero `backdrop-filter: blur(...)` or `--hi0-os-surface-blur` in any OS stylesheet (glassBlur: 0px)
+  // Zero raw `backdrop-filter: blur(...)` literals; OS shell overlays use the sanctioned `--hi0-os-surface-blur` token.
   for (const relCss of [
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/hi0-workspace-strip.css',
@@ -336,8 +336,21 @@ test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surface
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.doesNotMatch(
       css,
-      /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*(?:blur\s*\(|var\(\s*--hi0-os-surface-blur\s*\))/i,
-      `${relCss} must never apply backdrop-filter blur`,
+      /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i,
+      `${relCss} must never hardcode raw backdrop-filter: blur(...) literals`,
+    );
+  }
+  for (const frostedCss of [
+    'src/managed-agent/hi0-shell-rail.css',
+    'src/managed-agent/hi0-workspace-strip.css',
+    'src/managed-agent/right-companion-drawer.css',
+    'src/artifacts/artifacts-library-window.css',
+  ]) {
+    const css = readFileSync(resolve(consoleRoot, frostedCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.match(
+      css,
+      /backdrop-filter\s*:\s*var\(\s*--hi0-os-surface-blur\s*\)/i,
+      `${frostedCss} must apply the unified frosted OS surface token --hi0-os-surface-blur`,
     );
   }
 });

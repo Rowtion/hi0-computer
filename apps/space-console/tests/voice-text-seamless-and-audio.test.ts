@@ -449,9 +449,9 @@ test('Goal 5: partial SSE live voice turns hydrate full history without loss and
   resetManagedAgentStoreForTest();
 });
 
-test('Goal 5: Hi0ImPanel live voice overlay shows in-flight voice turns immediately with zero duplicates and allows sending while running', async () => {
+test('Goal 5: Hi0ImPanel filters channel==="voice" ASR fragments out of the Right IM UI while preserving text messages & CJK formatting helper', async () => {
   const { I18nProvider } = await import('../src/i18n');
-  const { Hi0ImPanel, formatImDisplayMessageText, resolveImPanelLiveVoiceOverlay } = await import(
+  const { Hi0ImPanel, formatImDisplayMessageText } = await import(
     '../src/managed-agent/Hi0ImPanel'
   );
 
@@ -465,12 +465,12 @@ test('Goal 5: Hi0ImPanel live voice overlay shows in-flight voice turns immediat
     'Keep  exact  typed  text',
   );
 
-  const persisted: ManagedMessage[] = [
+  const mixedSessionMessages: ManagedMessage[] = [
     {
       id: 'm1',
       sessionId: 'msess_main',
       role: 'user',
-      text: '你好',
+      text: '向左滑一下',
       channel: 'voice',
       createdAt: 10_000,
     },
@@ -478,96 +478,30 @@ test('Goal 5: Hi0ImPanel live voice overlay shows in-flight voice turns immediat
       id: 'm2',
       sessionId: 'msess_main',
       role: 'assistant',
-      text: '我在听',
+      text: '好的，已经滑了',
       channel: 'voice',
       createdAt: 10_800,
     },
-  ];
-
-  // 1. User starts a new utterance -> immediately shown
-  assert.deepEqual(
-    resolveImPanelLiveVoiceOverlay({
-      persistedMessages: persisted,
-      liveVoiceActive: true,
-      turnTranscript: { userText: '向左滑一下', assistantText: '', updatedAt: 12_000 },
-    }),
-    { userText: '向左滑一下', assistantText: null },
-  );
-
-  // 2. Repeated identical utterance ("你好") after an older turn is NOT falsely suppressed
-  assert.deepEqual(
-    resolveImPanelLiveVoiceOverlay({
-      persistedMessages: persisted,
-      liveVoiceActive: true,
-      turnTranscript: { userText: '你好', assistantText: '', updatedAt: 13_000 },
-    }),
-    { userText: '你好', assistantText: null },
-  );
-
-  // 3. User utterance persists via SSE while AI begins speaking -> user deduped, assistant shown live
-  const afterUserPersisted: ManagedMessage[] = [
-    ...persisted,
     {
       id: 'm3',
-      sessionId: 'msess_main',
-      role: 'user',
-      text: '向左滑一下',
-      channel: 'voice',
-      createdAt: 12_100,
-    },
-  ];
-  assert.deepEqual(
-    resolveImPanelLiveVoiceOverlay({
-      persistedMessages: afterUserPersisted,
-      liveVoiceActive: true,
-      turnTranscript: { userText: '向左滑一下', assistantText: '好的，已经滑了', updatedAt: 12_400 },
-    }),
-    { userText: null, assistantText: '好的，已经滑了' },
-  );
-
-  // 4. Assistant reply persists via SSE -> BOTH live overlays hide cleanly (zero duplicate)
-  const afterBothPersisted: ManagedMessage[] = [
-    ...afterUserPersisted,
-    {
-      id: 'm4',
-      sessionId: 'msess_main',
-      role: 'assistant',
-      text: '好的，已经滑了',
-      channel: 'voice',
-      createdAt: 12_500,
-    },
-  ];
-  assert.deepEqual(
-    resolveImPanelLiveVoiceOverlay({
-      persistedMessages: afterBothPersisted,
-      liveVoiceActive: true,
-      turnTranscript: { userText: '向左滑一下', assistantText: '好的，已经滑了', updatedAt: 12_400 },
-    }),
-    { userText: null, assistantText: null },
-  );
-
-  // 5. Newer IM text message arrives AFTER old voice transcript -> stale voice transcript is hidden
-  const afterImText: ManagedMessage[] = [
-    ...afterBothPersisted,
-    {
-      id: 'm5',
       sessionId: 'msess_main',
       role: 'user',
       text: '记住我的宠物叫小白',
       channel: 'text',
       createdAt: 15_000,
     },
+    {
+      id: 'm4',
+      sessionId: 'msess_main',
+      role: 'assistant',
+      text: '记住了，小白！',
+      channel: 'text',
+      createdAt: 15_200,
+    },
   ];
-  assert.deepEqual(
-    resolveImPanelLiveVoiceOverlay({
-      persistedMessages: afterImText,
-      liveVoiceActive: true,
-      turnTranscript: { userText: '旧语音', assistantText: '旧回复', updatedAt: 12_400 },
-    }),
-    { userText: null, assistantText: null },
-  );
 
-  // 6. SSR render includes live voice bubbles seamlessly
+  // SSR render of Hi0ImPanel filters out channel==='voice' turns so the Right IM Drawer stays
+  // a clean text chat while backend session still retains shared Voice+Text memory.
   const session: ManagedSessionDetail = {
     id: 'msess_main',
     agentId: 'default-operator',
@@ -578,8 +512,8 @@ test('Goal 5: Hi0ImPanel live voice overlay shows in-flight voice turns immediat
     provider: 'gemini',
     model: 'gemini-2.5-flash',
     createdAt: 10_000,
-    updatedAt: 12_100,
-    messages: afterUserPersisted,
+    updatedAt: 15_200,
+    messages: mixedSessionMessages,
   };
   const html = renderToStaticMarkup(
     React.createElement(
@@ -589,23 +523,23 @@ test('Goal 5: Hi0ImPanel live voice overlay shows in-flight voice turns immediat
         configured: true,
         session,
         streaming: null,
-        liveVoiceActive: true,
-        liveVoiceTurnTranscript: {
-          userText: '向左滑一下',
-          assistantText: '正在为你操作',
-          updatedAt: 12_400,
-        },
         onSendPrompt: () => undefined,
         onCancel: () => undefined,
         onAnswerQuestion: () => undefined,
       }),
     ),
   );
-  assert.ok(html.includes('正在为你操作'), 'Live in-flight assistant voice reply must render in Hi0ImPanel');
+  assert.ok(html.includes('记住我的宠物叫小白'), 'Typed IM text turns must render cleanly in Hi0ImPanel');
+  assert.ok(html.includes('记住了，小白！'), 'Text assistant replies must render cleanly in Hi0ImPanel');
   assert.equal(
-    (html.match(/向左滑一下/g) ?? []).length,
-    1,
-    'Persisted user voice turn must NOT render twice in Hi0ImPanel',
+    html.includes('向左滑一下'),
+    false,
+    'Voice ASR fragments (channel === "voice") must NOT clutter the Right IM Drawer UI',
+  );
+  assert.equal(
+    html.includes('好的，已经滑了'),
+    false,
+    'Voice assistant turns (channel === "voice") must NOT clutter the Right IM Drawer UI',
   );
 });
 
@@ -727,10 +661,10 @@ test('Goal 1 & 4: HostBrowserViewport non-fighting resize arbitration + App/Wlan
     /onLiveDesktopSpawned=\{\(\) => \{\s*void managedActions\.refreshDesktops\(\);/m,
     'desktop.spawned from Live Voice must immediately refresh Top Agent-Spaces Bar desktops',
   );
-  assert.match(
+  assert.doesNotMatch(
     appSrc,
-    /liveVoiceTurnTranscript=\{liveVoiceTurnTranscript\}/,
-    'RightCompanionDrawer must receive liveVoiceTurnTranscript for real-time Voice->IM display',
+    /liveVoiceTurnTranscript=\{/,
+    'RightCompanionDrawer must stay free of per-token live voice transcript re-render plumbing',
   );
 
   assert.match(

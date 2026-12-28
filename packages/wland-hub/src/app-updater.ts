@@ -350,7 +350,7 @@ function escapePsSingle(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-export function shellQuote(value: string): string {
+function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 

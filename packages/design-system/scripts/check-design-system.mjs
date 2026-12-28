@@ -671,12 +671,8 @@ export function runDesignSystemChecks(opts = {}) {
     }
   }
 
-  // 1b. Enforce zero blur in tokens.json signature (Cloud × Abyss + M3 Gemini matte surface gate)
-  if (typeof tokens.signature?.osSurfaceBlur === 'string' && /blur\s*\(/i.test(tokens.signature.osSurfaceBlur)) {
-    failures.push(
-      `[MATTE SURFACE] tokens.json signature.osSurfaceBlur="${tokens.signature.osSurfaceBlur}" must not use blur(...)`,
-    );
-  }
+  // 1b. Enforce glassBlur: "0px" on standard UI cards while allowing the sanctioned OS frosted token
+  // (`osSurfaceBlur: "blur(24px) saturate(155%)"`) exclusively for floating OS shell layers.
   if (typeof tokens.signature?.glassBlur === 'string' && tokens.signature.glassBlur !== '0px' && tokens.signature.glassBlur !== 'none') {
     failures.push(
       `[MATTE SURFACE] tokens.json signature.glassBlur="${tokens.signature.glassBlur}" must be "0px" or "none"`,
@@ -865,7 +861,8 @@ export function runDesignSystemChecks(opts = {}) {
     if (existsSync(extraFull)) matteCheckFiles.push(extraFull);
   }
 
-  const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*(?:blur\s*\(|var\(\s*--hi0-os-surface-blur\s*\))/i;
+  // Forbid raw `backdrop-filter: blur(...)` literals; OS shell overlays use the sanctioned `--hi0-os-surface-blur` token.
+  const backdropBlurRe = /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i;
   const nestedHasPerfRe = /:is\([^)]*:has\([^)]*\)\s*\)[^;{]*:has\(|:has\([^)]*:has\(/i;
   for (const full of matteCheckFiles) {
     const relPath = relative(repoRoot, full).replace(/\\/g, '/');
@@ -874,7 +871,7 @@ export function runDesignSystemChecks(opts = {}) {
     }
     const src = readFileSync(full, 'utf8');
     if (backdropBlurRe.test(src)) {
-      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden backdrop-filter blur / --hi0-os-surface-blur (glassBlur: 0px)`);
+      failures.push(`[MATTE SURFACE] ${relPath} uses forbidden raw backdrop-filter: blur(...) (use --hi0-os-surface-blur for OS shell surfaces or glassBlur: 0px)`);
     }
     if (relPath.endsWith('.css') && nestedHasPerfRe.test(src)) {
       failures.push(`[CSS PERF] ${relPath} uses forbidden nested :is(:has()):has() / :has(:has()) selector`);

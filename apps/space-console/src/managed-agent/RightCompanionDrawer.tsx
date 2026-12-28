@@ -10,7 +10,6 @@ import type {
   ManagedSessionSummary,
   ManagedStreamingTurnState,
 } from './types';
-import type { LiveVoiceTurnTranscript } from './live-voice-preferences';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import './right-companion-drawer.css';
 
@@ -24,8 +23,6 @@ export interface RightCompanionDrawerProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
-  liveVoiceActive?: boolean;
-  liveVoiceTurnTranscript?: LiveVoiceTurnTranscript | null;
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   sending?: boolean;
   lastError?: string | null;
@@ -66,8 +63,6 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   configured,
   session,
   streaming,
-  liveVoiceActive = false,
-  liveVoiceTurnTranscript = null,
   artifactsBySessionId,
   sending,
   lastError,
@@ -124,8 +119,6 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
             configured={configured}
             session={session}
             streaming={streaming}
-            liveVoiceActive={liveVoiceActive}
-            liveVoiceTurnTranscript={liveVoiceTurnTranscript}
             artifactsBySessionId={artifactsBySessionId}
             focusInputSeq={focusInputSeq}
             prefillDraft={prefillDraft}

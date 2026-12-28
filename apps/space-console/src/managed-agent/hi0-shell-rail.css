@@ -91,6 +91,8 @@
   gap: 6px;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-shell-rail-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-shell-rail-border);
   box-shadow: var(--hi0-shell-rail-shadow);
   pointer-events: auto;

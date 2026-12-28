@@ -146,7 +146,11 @@ test('check-design-system.mjs enforces byte-drift, backdrop-filter ban, literal 
     const { failures } = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot });
     assert.ok(failures.some((f) => f.includes('[BYTE DRIFT]') && f.includes('foot-dark.ini')));
     assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad.css')));
-    assert.ok(failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad-var-blur.css')));
+    assert.equal(
+      failures.some((f) => f.includes('[MATTE SURFACE]') && f.includes('bad-var-blur.css')),
+      false,
+      'Sanctioned OS shell --hi0-os-surface-blur token must remain allowed',
+    );
     assert.ok(failures.some((f) => f.includes('[CSS PERF]') && f.includes('bad-var-blur.css')));
     assert.ok(failures.some((f) => f.includes('[ANTI-SLOP]') && f.includes('slop.tsx')));
     assert.ok(failures.some((f) => f.includes('[I18N PARITY]') && f.includes('onlyZh')));

@@ -18,8 +18,8 @@ export interface LiveVoiceUsageSnapshot {
   updatedAt: number;
 }
 
-/** Stable default Google Live Voice engine (`gemini-live-1`: native mid-session `input`, $0 idle suspend). */
-export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
+/** Default real-time full-duplex Google Live Voice engine (`gemini-live-duplex-1`). */
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
 
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
 const LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY = 'hi0.liveVoice.experimentalDuplex.v1';
@@ -34,18 +34,19 @@ function notifyExperimentalDuplexListeners(): void {
 }
 
 /**
- * Reads the default-off Developer/Experimental toggle for `gemini-live-duplex-1`.
- * Automatically migrates any legacy persisted `gemini-live-duplex-1` model preference off
- * to stable `gemini-live-1` unless the explicit experimental flag is set to `'1'`.
+ * Reads whether full-duplex `gemini-live-duplex-1` is enabled (defaults to `true` for sub-second
+ * real-time responsiveness; users can explicitly toggle it off to `'0'` to fall back to `gemini-live-1`).
  */
 export function readPersistedExperimentalDuplexEnabled(): boolean {
   try {
     if (typeof localStorage !== 'undefined') {
       const explicit = localStorage.getItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY);
+      if (explicit === '0' || explicit === 'false') {
+        return false;
+      }
       if (explicit === '1' || explicit === 'true') {
         return true;
       }
-      // Clean up any legacy pre-PR-1.5 model key so users seamlessly land on stable `gemini-live-1`.
       if (localStorage.getItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY) !== null) {
         localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
       }
@@ -53,18 +54,14 @@ export function readPersistedExperimentalDuplexEnabled(): boolean {
   } catch {
     // Ignore storage access errors
   }
-  return false;
+  return true;
 }
 
 export function writePersistedExperimentalDuplexEnabled(enabled: boolean): boolean {
   const next = Boolean(enabled);
   try {
     if (typeof localStorage !== 'undefined') {
-      if (next) {
-        localStorage.setItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY, '1');
-      } else {
-        localStorage.removeItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY);
-      }
+      localStorage.setItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY, next ? '1' : '0');
       localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
     }
   } catch {
@@ -77,7 +74,7 @@ export function writePersistedExperimentalDuplexEnabled(enabled: boolean): boole
 export function resolvePreferredLiveVoiceModel(
   experimentalDuplexEnabled = readPersistedExperimentalDuplexEnabled(),
 ): PreferredLiveVoiceModel {
-  return experimentalDuplexEnabled ? 'gemini-live-duplex-1' : DEFAULT_LIVE_VOICE_MODEL;
+  return experimentalDuplexEnabled ? 'gemini-live-duplex-1' : 'gemini-live-1';
 }
 
 function subscribeExperimentalDuplex(listener: () => void): () => void {
@@ -91,7 +88,7 @@ export function useExperimentalDuplexEnabled(): boolean {
   return useSyncExternalStore(
     subscribeExperimentalDuplex,
     readPersistedExperimentalDuplexEnabled,
-    () => false,
+    () => true,
   );
 }
 

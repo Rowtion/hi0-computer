@@ -212,6 +212,9 @@ export function isExplicitWorkerStopIntent(rawTranscript: string): boolean {
 }
 
 type LiveArbitratedToolName =
+  | 'ui_observe'
+  | 'ui_act'
+  | 'ui_pointer'
   | 'open_url_or_app'
   | 'browser_action'
   | 'desktop_input'
@@ -219,7 +222,7 @@ type LiveArbitratedToolName =
   | 'close_window'
   | 'dispatch_or_steer_worker';
 
-type LiveActionOrigin = 'voice_tool' | 'tier0_local_fast_path';
+type LiveActionOrigin = 'voice_tool' | 'tier0_local_fast_path' | 'helium_sidecar';
 
 export interface LiveArbitratedActionCall {
   tool: LiveArbitratedToolName;
@@ -276,6 +279,14 @@ function computeDefaultDedupeKey(tool: LiveArbitratedToolName, args: Record<stri
 
 function isVisualVerificationAction(call: LiveArbitratedActionCall): boolean {
   if (call.visualMutating === false) return false;
+  if (call.tool === 'ui_act') {
+    const act = typeof call.args.action === 'string' ? call.args.action : '';
+    return act === 'click' || act === 'dblclick' || act === 'fill' || act === 'type' || act === 'scroll';
+  }
+  if (call.tool === 'ui_pointer') {
+    const act = typeof call.args.action === 'string' ? call.args.action : '';
+    return act === 'click' || act === 'dblclick' || act === 'right_click' || act === 'drag' || act === 'wheel';
+  }
   if (call.tool === 'browser_action') {
     const act = typeof call.args.action === 'string' ? call.args.action : '';
     return act === 'click_text' || act === 'scroll' || act === 'back' || act === 'forward' || act === 'reload';
@@ -290,6 +301,8 @@ function isVisualVerificationAction(call: LiveArbitratedActionCall): boolean {
 function shouldPushFreshFrameAfterAction(call: LiveArbitratedActionCall): boolean {
   if (call.visualMutating === false) return false;
   return (
+    call.tool === 'ui_act' ||
+    call.tool === 'ui_pointer' ||
     call.tool === 'open_url_or_app' ||
     call.tool === 'browser_action' ||
     call.tool === 'desktop_input' ||
@@ -464,8 +477,12 @@ export class LiveActionArbiter {
       await Promise.resolve(this.options.onAfterVisualMutation()).catch(() => undefined);
     }
 
-    // 6. Sync Tier-0 local fast-path receipts straight back to Live voice (never behind the mouth's back)
-    if (origin === 'tier0_local_fast_path' && finalResult.ok && this.options.onLocalActionReceipt) {
+    // 6. Passively sync local/sidecar action receipts into Live voice context without triggering unsolicited turns
+    if (
+      (origin === 'tier0_local_fast_path' || origin === 'helium_sidecar') &&
+      finalResult.ok &&
+      this.options.onLocalActionReceipt
+    ) {
       const summary = formatLocalReceipt(call, finalResult);
       if (summary) {
         this.options.onLocalActionReceipt(summary, call);
@@ -484,16 +501,51 @@ function formatLocalReceipt(
   call: LiveArbitratedActionCall,
   result: LiveArbitratedActionResult,
 ): string | null {
+  const tag = call.origin === 'helium_sidecar' ? 'Sidecar action' : 'Local fast action';
   if (call.tool === 'close_window') {
-    return `[Local fast action ${result.actionId}] Closed the active browser tab/window.`;
+    return `[${tag} ${result.actionId}] Closed the active browser tab/window.`;
+  }
+  if (call.tool === 'open_url_or_app') {
+    const target =
+      typeof call.args.url === 'string'
+        ? call.args.url
+        : typeof call.args.app === 'string'
+          ? call.args.app
+          : typeof call.args.query === 'string'
+            ? call.args.query
+            : 'target';
+    return `[${tag} ${result.actionId}] Opened ${target}.`;
+  }
+  if (call.tool === 'ui_act') {
+    const act = typeof call.args.action === 'string' ? call.args.action : 'action';
+    const ref = typeof call.args.ref === 'string' ? ` ${call.args.ref}` : '';
+    const q = typeof call.args.query === 'string' ? ` "${call.args.query}"` : '';
+    const coords =
+      typeof call.args.x === 'number' && typeof call.args.y === 'number'
+        ? ` (${Math.round(call.args.x)},${Math.round(call.args.y)})`
+        : '';
+    return `[${tag} ${result.actionId}] Executed ui_act ${act}${ref}${q}${coords}.`;
+  }
+  if (call.tool === 'ui_pointer') {
+    const act = typeof call.args.action === 'string' ? call.args.action : 'click';
+    const coords =
+      typeof call.args.x === 'number' && typeof call.args.y === 'number'
+        ? ` (${Math.round(call.args.x)},${Math.round(call.args.y)})`
+        : '';
+    return `[${tag} ${result.actionId}] Executed ui_pointer ${act}${coords}.`;
+  }
+  if (call.tool === 'browser_action') {
+    const act = typeof call.args.action === 'string' ? call.args.action : 'action';
+    const label = typeof call.args.text === 'string' ? ` "${call.args.text}"` : '';
+    return `[${tag} ${result.actionId}] Executed browser ${act}${label}.`;
   }
   if (call.tool === 'configure_system') {
     const keys = Object.keys(call.args).filter((k) => k !== 'inspect');
     if (keys.length === 0) return null;
-    return `[Local fast action ${result.actionId}] Applied system preferences (${keys.join(', ')}).`;
+    return `[${tag} ${result.actionId}] Applied system preferences (${keys.join(', ')}).`;
   }
   if (call.tool === 'desktop_input' && call.args.action === 'stop') {
-    return `[Local fast action ${result.actionId}] Stopped active key burst.`;
+    return `[${tag} ${result.actionId}] Stopped active key burst.`;
   }
   return null;
 }

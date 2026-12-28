@@ -310,7 +310,6 @@ export interface SpiritOrbDockProps {
   useSubtitlePortal?: boolean;
   onToggleLiveVoice?: () => void;
   onLiveVoiceActiveChange?: (active: boolean) => void;
-  onLiveVoiceTurnTranscriptChange?: (transcript: LiveVoiceTurnTranscript | null) => void;
   onLiveDesktopSpawned?: (info: LiveVoiceDesktopSpawnedInfo) => void;
   onToggleLiveVoiceModel?: () => void;
   onClearLiveOutput?: () => void;
@@ -386,7 +385,6 @@ export function SpiritOrbDock({
   useSubtitlePortal = true,
   onToggleLiveVoice,
   onLiveVoiceActiveChange,
-  onLiveVoiceTurnTranscriptChange,
   onLiveDesktopSpawned,
   onObstacleRectChange,
   initialStage = 'orb',
@@ -1177,33 +1175,14 @@ export function SpiritOrbDock({
   const effectiveLiveVoiceActive = controlledLiveVoiceActive ?? liveVoice.active;
   const onLiveVoiceActiveChangeRef = useRef(onLiveVoiceActiveChange);
   onLiveVoiceActiveChangeRef.current = onLiveVoiceActiveChange;
-  const onLiveVoiceTurnTranscriptChangeRef = useRef(onLiveVoiceTurnTranscriptChange);
-  onLiveVoiceTurnTranscriptChangeRef.current = onLiveVoiceTurnTranscriptChange;
 
   useEffect(() => {
     onLiveVoiceActiveChange?.(effectiveLiveVoiceActive);
   }, [effectiveLiveVoiceActive, onLiveVoiceActiveChange]);
 
-  useEffect(() => {
-    onLiveVoiceTurnTranscriptChange?.(
-      effectiveLiveVoiceActive ? liveVoiceState.turnTranscript : null,
-    );
-  }, [
-    effectiveLiveVoiceActive,
-    liveVoiceState.turnTranscript,
-    onLiveVoiceTurnTranscriptChange,
-  ]);
-
   useEffect(
     () => () => {
       onLiveVoiceActiveChangeRef.current?.(false);
-    },
-    [],
-  );
-
-  useEffect(
-    () => () => {
-      onLiveVoiceTurnTranscriptChangeRef.current?.(null);
     },
     [],
   );

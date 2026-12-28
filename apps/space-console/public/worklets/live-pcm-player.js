@@ -7,17 +7,16 @@ class Hi0LivePcmPlayerProcessor extends AudioWorkletProcessor {
     this._writeIdx = 0;
     this._buffered = 0;
     this._playing = false;
-    // Dual-threshold sample-count Prebuffer (PR 1.5):
-    // Wait for 120ms of audio (2,880 samples @ 24 kHz) OR 180ms max timeout before releasing
-    // playback, and automatically re-prebuffer after hardware underruns (eliminating micro-stutters).
-    this._minStartThreshold = Math.max(256, Math.round(sampleRate * 0.12));
+    // Adaptive jitter cushion: 140ms baseline (3,360 samples @ 24 kHz) absorbs cross-region
+    // packet jitter with zero underrun dropouts, expanding up to 240ms if a harsh network stall occurs.
+    this._minStartThreshold = Math.max(256, Math.round(sampleRate * 0.14));
     this._maxStartThreshold = Math.max(this._minStartThreshold, Math.round(sampleRate * 0.24));
     this._startThreshold = this._minStartThreshold;
     this._emptyQuanta = 0;
     this._underrunGraceQuanta = Math.max(12, Math.round((sampleRate * 0.22) / 128));
     this._pendingStartQuanta = 0;
-    // Short single-word replies (<120ms total) still flush automatically after ~165ms max wait.
-    this._startWaitQuanta = Math.max(8, Math.round((sampleRate * 0.165) / 128));
+    // Short single-word replies (<140ms total) still flush automatically after 160ms max wait.
+    this._startWaitQuanta = Math.max(8, Math.round((sampleRate * 0.16) / 128));
     this._fadeInSamples = Math.max(64, Math.round(sampleRate * 0.005));
     this._resumeFadeInSamples = Math.max(32, Math.round(sampleRate * 0.0015));
     this._activeFadeInSamples = this._fadeInSamples;

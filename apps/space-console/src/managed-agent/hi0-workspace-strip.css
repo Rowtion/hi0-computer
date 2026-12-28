@@ -38,6 +38,8 @@
   box-sizing: border-box;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-os-pill-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-pill-shadow);
   overflow-x: auto;
@@ -303,6 +305,8 @@
   box-sizing: border-box;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--hi0-os-surface-bg-strong);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   color: var(--md-sys-color-on-surface);
@@ -516,6 +520,8 @@
   padding: 12px 14px;
   border-radius: var(--md-sys-shape-corner-lg);
   background: var(--hi0-os-surface-bg-strong);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   display: flex;
@@ -542,6 +548,8 @@
   inset: 0;
   z-index: 4575;
   background: var(--hi0-os-scrim);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -652,6 +660,8 @@
   height: 30px;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-os-pill-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   color: var(--md-sys-color-on-surface);
   display: inline-flex;
@@ -664,6 +674,8 @@
   max-width: 86%;
   border-radius: var(--md-sys-shape-corner-full);
   background: var(--hi0-os-pill-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   display: inline-flex;
   align-items: center;

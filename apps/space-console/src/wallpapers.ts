@@ -5,7 +5,7 @@ import { hubFetch } from './lib/hub-auth';
 const PICSUM_ORIGIN = 'https://picsum.photos';
 const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
 const MAX_CACHED_PHOTOS = 8;
-export const PHOTO_MAX_DIMENSION = 3840;
+const PHOTO_MAX_DIMENSION = 3840;
 const THUMB_W = 560;
 const THUMB_H = 350;
 const LIGHT_LUMA_THRESHOLD = 0.52;

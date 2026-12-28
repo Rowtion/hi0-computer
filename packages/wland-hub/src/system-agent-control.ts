@@ -68,7 +68,11 @@ export function normalizePersistedLiveVoicePreferences(
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
   const baseModel: LiveVoiceModel =
-    fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : DEFAULT_LIVE_VOICE_MODEL;
+    fallback?.model === 'gemini-live-1'
+      ? 'gemini-live-1'
+      : fallback?.model === 'gemini-live-duplex-1'
+        ? 'gemini-live-duplex-1'
+        : DEFAULT_LIVE_VOICE_MODEL;
   const baseInteraction: 'voice' | 'text' =
     fallback?.orbDefaultInteraction === 'text' ? 'text' : 'voice';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles

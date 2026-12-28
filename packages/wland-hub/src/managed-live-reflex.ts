@@ -716,6 +716,7 @@ const CANONICAL_QUERY_SITES: ReadonlyArray<{ pattern: RegExp; url: string }> = [
   { pattern: /\bproduct\s*hunt\b/i, url: 'https://www.producthunt.com/' },
   { pattern: /\barxiv\b/i, url: 'https://arxiv.org/' },
   { pattern: /\bwikipedia\b/i, url: 'https://www.wikipedia.org/' },
+  { pattern: /^(?:(?:open|play|打|玩|打开)\s*)*2048(?:\s*(?:game|online|小?游戏|网页版?))?$/i, url: 'https://play2048.co/' },
 ];
 
 const ANTI_BOT_CHALLENGE_RE =
@@ -2854,15 +2855,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       if (input.action === 'reload') {
         stopActiveKeyBurst();
         lastFocusedKeyTargetId = null;
-        emitPointer({
-          summary: isZhUi() ? '刷新页面' : 'Reloading page',
-          tool: 'ui_pointer',
-          windowKey: 'host-browser',
-          kind: 'click',
-          x: 112,
-          y: 26,
-          durationMs: 1800,
-        });
         const res = await runCdpCommand(cdpBackend.cdpCommand, 'Page.reload', {}, targetId);
         await notifyVisualMutation();
         return {
@@ -2907,21 +2899,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           { entryId: targetEntry.id },
           targetId,
         );
-        emitPointer({
-          summary: isZhUi()
-            ? input.action === 'back'
-              ? '返回上一页'
-              : '前进到下一页'
-            : input.action === 'back'
-              ? 'Going back'
-              : 'Going forward',
-          tool: 'ui_pointer',
-          windowKey: 'host-browser',
-          kind: 'click',
-          x: input.action === 'back' ? 38 : 74,
-          y: 26,
-          durationMs: 1800,
-        });
         await notifyVisualMutation();
         return {
           ok: nav.ok,

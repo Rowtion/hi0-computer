@@ -28,8 +28,8 @@ export type LiveAudioOutputRoute =
   | 'direct_destination';
 
 const LIVE_PCM_PLAYER_WORKLET_URL = '/worklets/live-pcm-player.js';
-export const PCM_PREBUFFER_TARGET_MS = 120;
-export const PCM_PREBUFFER_SAMPLES_24K = 2_880;
+export const PCM_PREBUFFER_TARGET_MS = 140;
+export const PCM_PREBUFFER_SAMPLES_24K = 3_360;
 export const PCM_PREBUFFER_TIMEOUT_MS = 180;
 
 /**

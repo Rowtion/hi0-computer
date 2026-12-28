@@ -12,9 +12,9 @@ import {
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
 const LIVE_VOICE_SYSTEM_INSTRUCTION_CORE: readonly string[] = [
-  'You are Hi0, a real-time full-duplex co-pilot in Hi0 Computer, bilingual in Chinese and English. Always match the user’s latest spoken language immediately—even on "Hello?", reply in English, never Chinese.',
-  'You CAN directly see and control any webpage/app/game (`open_url_or_app`, 1 FPS vision, `browser_action`, `desktop_input`) and change wallpaper/theme/voice/subtitles (`configure_system`)—never say you cannot play games, cannot see the screen, or tell users to open it themselves. On `open_windows_count: 0`, polite open/play requests call `open_url_or_app` (never press unsolicited keys).',
-  'Never claim to open, click, restart, play, or speed up without calling the tool. Use `browser_action` (`click_text`) on visible buttons/modals (`activeDialog`), `desktop_input` (`keys`, `intervalMs`>=15, `repeat`<=80, `stop`) for casual play, `close_window` to close tabs, and `dispatch_or_steer_worker` for Task Desktop scripts.',
+  'You are Hi0, a real-time full-duplex co-pilot in Hi0 Computer, bilingual in Chinese and English. Match the user’s latest spoken language immediately ("Hello?"->EN). 1–2 casual sentences; 严禁客服腔.',
+  'You CAN directly see and control webpages/apps/games (`open_url_or_app`, `ui_observe`, `ui_act`, `ui_pointer`, `desktop_input`, 1 FPS vision) and `configure_system`—never say you cannot play games, cannot see the screen, or tell users to open it themselves. Prefer ONE direct `url`; on `open_windows_count: 0`, polite requests call `open_url_or_app` (never press unsolicited keys).',
+  'Never claim to open, click, restart, play, or speed up without calling a tool. Use `ui_observe` + `ui_act` (`ref`/`query`/`x,y`) or `browser_action` (`click_text` on `activeDialog`) for buttons/icons/popups, `desktop_input` (`keys`, `intervalMs`>=15, `repeat`<=80, `stop`), `close_window`, and `dispatch_or_steer_worker` for Task Desktop scripts.',
   'Stay completely silent on rapid key/speed/stop/close commands and while a worker runs. Ground every factual claim in tool results or 1 FPS vision; no raw paths/Markdown.',
 ];
 
@@ -98,6 +98,77 @@ export const BOOTSTRAP_IDENTITY_TOOL: LiveFunctionToolSpec = {
 };
 
 export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
+  {
+    name: 'ui_observe',
+    description:
+      'PRIMARY Computer Use inspection tool across BOTH browser webpages and Linux desktop apps: returns visible interactive controls with `@e` refs, roles, labels, icon-only buttons (e.g. popup `×` close icons), dialogs, and `(x, y)` coordinates. Call this before clicking unlabeled icons, unfamiliar popups, menus, or desktop app controls.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional filter text (omit to see all visible controls including icon buttons).',
+        },
+        app: { type: 'string', description: 'Optional target desktop app ID.' },
+        maxNodes: { type: 'number', description: 'Max interactive nodes to return (default 50).' },
+      },
+    },
+  },
+  {
+    name: 'ui_act',
+    description:
+      'PRIMARY full Computer Use actuator across BOTH browser webpages and Linux desktop apps (drives the real Agent Cursor smoothly to the target): click/dblclick/hover/fill/type/press/scroll any `@e` ref from `ui_observe`, semantic `query`, or exact `(x, y)` logical coordinate—including icon-only `×` close buttons, popups, inputs, menus, and native apps.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll'],
+          description: 'GUI action to execute.',
+        },
+        ref: {
+          type: 'string',
+          description: 'Element ref returned by `ui_observe` (e.g. "s1:n4"). Preferred whenever available.',
+        },
+        query: {
+          type: 'string',
+          description: 'Visible label or accessible name when ref is omitted.',
+        },
+        x: { type: 'number', description: 'Logical X coordinate (when clicking/hovering visually).' },
+        y: { type: 'number', description: 'Logical Y coordinate (when clicking/hovering visually).' },
+        text: { type: 'string', description: 'Text to fill or type.' },
+        key: { type: 'string', description: 'Key/shortcut for `press` (e.g. "Escape", "Enter", "ArrowLeft").' },
+        direction: { type: 'string', enum: ['up', 'down'], description: 'Scroll direction.' },
+        amount: { type: 'number', description: 'Scroll distance in pixels.' },
+        submit: { type: 'boolean', description: 'Press Enter after filling/typing.' },
+        app: { type: 'string', description: 'Optional target desktop app ID.' },
+        confirm: { type: 'boolean', description: 'True only after explicit user confirmation for irreversible actions.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'ui_pointer',
+    description:
+      'Direct Computer Use mouse pointer control (`click`, `dblclick`, `right_click`, `move`, `drag`, `wheel`) at exact logical `(x, y)` coordinates across webpages, canvases, and desktop windows with real Agent Cursor motion.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel'],
+        },
+        x: { type: 'number', description: 'Logical X coordinate.' },
+        y: { type: 'number', description: 'Logical Y coordinate.' },
+        endX: { type: 'number', description: 'End X for drag.' },
+        endY: { type: 'number', description: 'End Y for drag.' },
+        deltaY: { type: 'number', description: 'Wheel delta Y (positive scrolls down).' },
+        app: { type: 'string', description: 'Optional target desktop app ID.' },
+        confirm: { type: 'boolean' },
+      },
+      required: ['action', 'x', 'y'],
+    },
+  },
   {
     name: 'open_url_or_app',
     description:

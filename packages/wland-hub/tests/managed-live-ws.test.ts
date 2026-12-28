@@ -238,7 +238,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
 
     const readyFrame = receivedBrowserMessages.find((m) => m.type === 'live.ready')!;
-    assert.equal(readyFrame.model, 'gemini-live-1');
+    assert.equal(readyFrame.model, 'gemini-live-duplex-1');
     assert.equal(readyFrame.mode, 'interactions_live');
     assert.equal(readyFrame.inputSampleRateHz, 16_000);
     assert.equal(readyFrame.outputSampleRateHz, 24_000);
@@ -3060,14 +3060,14 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'live voice hot-switched to Puck + subtitle style emitted',
     );
 
-    // Default initial voice is Aoede on gemini-live-1; after `configure_system`, upstream hot-swapped to Puck!
-    assert.equal(upstreamCreates[0]?.model, 'gemini-live-1');
+    // Default initial voice is Aoede on gemini-live-duplex-1; after `configure_system`, upstream hot-swapped to Puck!
+    assert.equal(upstreamCreates[0]?.model, 'gemini-live-duplex-1');
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Puck' }],
     });
 
@@ -3250,11 +3250,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     );
     assert.equal(upstreamInputs.length, 0);
     assert.deepEqual(upstreamCreates[0]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Aoede' }],
     });
     assert.deepEqual(upstreamCreates[1]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Charon' }],
     });
     assert.match(String(upstreamCreates[1]?.system_instruction), /current_voice: Charon/);
@@ -3285,7 +3285,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'PUT /api/system/preferences hot-swapped active Live Voice to Fenrir',
     );
     assert.deepEqual(upstreamCreates[2]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Fenrir' }],
     });
 
@@ -3299,7 +3299,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'WS voice.switch hot-swapped active Live Voice to Kore',
     );
     assert.deepEqual(upstreamCreates[3]?.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'medium',
       speech_config: [{ voice: 'Kore' }],
     });
   });
@@ -9319,11 +9319,11 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'live.ready for Pass 5 test',
     );
 
-    // Confirm interaction.create uses thinking_level: 'low' on default gemini-live-1
+    // Confirm interaction.create uses thinking_level: 'medium' on default gemini-live-duplex-1
     const createMsg = upstreamMsgs.find((m) => m.event_type === 'interaction.create')!;
     assert.equal(
       (createMsg.generation_config as Record<string, unknown>)?.thinking_level,
-      'low',
+      'medium',
     );
 
     // Capability question "Can you play 2048?" must NOT start an unsolicited key burst (even after 550ms!)

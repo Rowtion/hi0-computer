@@ -10,7 +10,7 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 
-export type BrowserBackendKind = 'host-cdp';
+type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 export type HostBrowserUnavailableReason =
   | 'no_host_browser'
@@ -36,7 +36,7 @@ export interface HostBrowserContextRequest {
   viewportY: number;
 }
 
-export interface HostBrowserStatusResponse {
+interface HostBrowserStatusResponse {
   ok: boolean;
   backend: BrowserBackendKind | string;
   available: boolean;

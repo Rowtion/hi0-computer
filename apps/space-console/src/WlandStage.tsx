@@ -82,6 +82,11 @@ import {
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
+const preloadBrowserWindowChunks = (): void => {
+  void import('./components/Hi0BrowserWindow').catch(() => {});
+  void import('./components/HostBrowserViewport').catch(() => {});
+};
+
 const Hi0BrowserWindow = lazyWithReload(() =>
   import('./components/Hi0BrowserWindow').then((mod) => ({ default: mod.Hi0BrowserWindow })),
 );
@@ -1694,6 +1699,33 @@ export const WlandStage = memo(function WlandStage({
     ),
   );
 
+  // Quietly warm core browser window chunks on idle after mount so opening or restoring a tab
+  // never flashes a floating "Loading…" Suspense pill on top of the blurred desktop wallpaper.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+    const warm = () => {
+      if (cancelled) return;
+      preloadBrowserWindowChunks();
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(warm, { timeout: 400 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = window.setTimeout(warm, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
   const browserActiveTabIdRef = useRef(browserActiveTabId);
   const browserMinimizedRef = useRef(browserMinimized);
   const browserMaximizedRef = useRef(browserMaximized);
@@ -1748,7 +1780,9 @@ export const WlandStage = memo(function WlandStage({
       if (!showBrowserInstallGuideRef.current) {
         windowZMapRef.current.delete(HOST_BROWSER_WINDOW_KEY);
       }
-    } else if (becameNonEmpty) {
+    } else {
+      preloadBrowserWindowChunks();
+      if (becameNonEmpty) {
       if (showBrowserInstallGuideRef.current) {
         showBrowserInstallGuideRef.current = false;
         setShowBrowserInstallGuide(false);
@@ -1775,6 +1809,7 @@ export const WlandStage = memo(function WlandStage({
           setBrowserFocused(true);
           browserFocusedRef.current = true;
         }
+      }
       }
     }
     requestAnimationFrame(() => publishCurrent());

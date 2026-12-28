@@ -5478,6 +5478,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     fetchImpl: proxyFetch,
     arbiter,
     broadcastActivityEvent,
+    getMcpRuntime: () => mcpRuntime,
     getShadow: () => shadow,
     vm: options.vm,
     hostBrowser: hostBrowserRoutes.getRuntimeBridge(),

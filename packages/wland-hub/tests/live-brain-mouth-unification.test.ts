@@ -11,7 +11,12 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { InputArbiter } from '../src/arbiter.js';
 import { LiveActionArbiter } from '../src/live/live-action-arbiter.js';
 import { LiveBootstrapOrchestrator } from '../src/live/live-bootstrap-orchestrator.js';
+import {
+  CONTRADICTORY_ACTION_REFUSAL_RE,
+  queryHeliumToolSidecar,
+} from '../src/live/live-helium-sidecar.js';
 import { LiveImBridge } from '../src/live/live-im-bridge.js';
+import { buildReflexSearchUrl } from '../src/managed-live-reflex.js';
 import { createManagedLiveWebSocketController } from '../src/managed-live-ws.js';
 import { createHubServer } from '../src/server.js';
 
@@ -199,7 +204,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     });
 
     const clientMsgs: Record<string, unknown>[] = [];
-    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?model=gemini-live-1`, {
       headers: { Origin: `http://127.0.0.1:${livePort}` },
     });
     closers.push(() => {
@@ -278,7 +283,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
 
     const clientMsgs: Record<string, unknown>[] = [];
     const clientWs = new WebSocket(
-      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc`,
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&model=gemini-live-1`,
       {
         headers: {
           Origin: `http://127.0.0.1:${hub.port}`,
@@ -856,7 +861,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
 
     const clientMsgs: Record<string, unknown>[] = [];
     const clientWs = new WebSocket(
-      `ws://127.0.0.1:${hub.port}/api/managed/live?sessionId=${encodeURIComponent(delegatedTask.id)}`,
+      `ws://127.0.0.1:${hub.port}/api/managed/live?model=gemini-live-1&sessionId=${encodeURIComponent(delegatedTask.id)}`,
       {
         headers: {
           Origin: `http://127.0.0.1:${hub.port}`,
@@ -893,5 +898,218 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       'session.switch targeting a delegated Task Desktop must keep Live Voice anchored on main',
     );
     assert.equal(createCount, 1, 'gemini-live-1 must never trigger silent reconnect/refreshSilentContext');
+  });
+
+  it('Scenario 11: Multimodal Helium Computer Use sidecar uses gemini-helium (MINIMAL) with screenshot inlineData + ui_act, and routes 2048 cleanly to play2048.co', async () => {
+    assert.equal(buildReflexSearchUrl('2048'), 'https://play2048.co/');
+    assert.equal(buildReflexSearchUrl('play 2048 game'), 'https://play2048.co/');
+    assert.equal(
+      CONTRADICTORY_ACTION_REFUSAL_RE.test("I can't change your wallpaper directly, open settings yourself"),
+      true,
+    );
+    assert.equal(
+      CONTRADICTORY_ACTION_REFUSAL_RE.test('我无法直接更改主题，需要你自己打开设置'),
+      true,
+    );
+
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | null = null;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      name: 'ui_act',
+                      args: { action: 'click', ref: 's1:n2' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const res = await queryHeliumToolSidecar({
+      apiKey: 'AIzaSyHeliumTestKey',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      fetchFn: fakeFetch,
+      signal: new AbortController().signal,
+      timeoutMs: 2_000,
+      promptText: JSON.stringify({
+        userUtterance: '把弹窗关掉',
+        uiObserve: { nodes: [{ ref: 's1:n2', role: 'button', name: 'close icon button in "Welcome to 2048"', x: 836, y: 196 }] },
+      }),
+      screenshotJpegBase64: Buffer.from('fake-jpeg-bytes').toString('base64'),
+      includeBrowserTools: true,
+    });
+    assert.equal(res.model, 'gemini-helium');
+    assert.match(capturedUrl, /\/models\/gemini-helium:generateContent$/);
+    const genCfg = (capturedBody as Record<string, unknown> | null)?.generationConfig as
+      | Record<string, unknown>
+      | undefined;
+    assert.deepEqual(genCfg?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+    const parts = (
+      (capturedBody as { contents?: Array<{ parts?: Array<Record<string, unknown>> }> } | null)
+        ?.contents?.[0]?.parts ?? []
+    );
+    assert.ok(
+      parts.some(
+        (p) =>
+          (p.inlineData as { mimeType?: string } | undefined)?.mimeType === 'image/jpeg',
+      ),
+      'Multimodal Computer Use sidecar must attach the live JPEG screenshot as inlineData',
+    );
+    assert.deepEqual(res.functionCall, {
+      name: 'ui_act',
+      args: { action: 'click', ref: 's1:n2' },
+    });
+  });
+
+  it('Scenario 12: Live Voice ui_observe + ui_act route directly through mcpRuntime and emit real onHighlight Agent Cursor coordinates (ZERO fake hardcoded coords)', async () => {
+    const baseDir = makeTempDir('cu-mcp');
+    const workspaceDir = makeTempDir('cu-mcp-work');
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const activityEvents: Array<Record<string, unknown>> = [];
+    const mcpCalls: Array<{ tool: string; input: Record<string, unknown> }> = [];
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_cu_1' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_cu_obs',
+                name: 'ui_observe',
+                arguments: {},
+              }),
+            );
+          }, 20);
+        } else if (msg.event_type === 'function_result' && msg.call_id === 'fc_cu_obs') {
+          ws.send(
+            JSON.stringify({
+              event_type: 'function_call',
+              call_id: 'fc_cu_act',
+              name: 'ui_act',
+              arguments: { action: 'click', ref: 's1:n2' },
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyCuMcpTestKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+      broadcastActivityEvent: (ev) => {
+        activityEvents.push(ev as unknown as Record<string, unknown>);
+      },
+      getMcpRuntime: () => ({
+        executeTool: async (tool, input = {}, hooks) => {
+          mcpCalls.push({ tool, input });
+          if (tool === 'ui_observe') {
+            return {
+              ok: true,
+              data: {
+                url: 'https://play2048.co/',
+                title: '2048',
+                channel: 'cdp',
+                nodes: [
+                  {
+                    ref: 's1:n2',
+                    role: 'button',
+                    name: 'close icon button in "Welcome to 2048"',
+                    x: 822,
+                    y: 184,
+                    width: 28,
+                    height: 28,
+                  },
+                ],
+              },
+            };
+          }
+          if (tool === 'ui_act') {
+            hooks?.onHighlight?.({
+              x: 822,
+              y: 184,
+              width: 28,
+              height: 28,
+              windowKey: 'host-browser',
+              kind: 'click',
+              to: { x: 836, y: 198 },
+              label: 'close icon button in "Welcome to 2048"',
+            });
+            return { ok: true, data: { acted: true, ref: 's1:n2', uiChanged: true } };
+          }
+          return { ok: true, data: {} };
+        },
+      }),
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_cu_act'),
+      2_500,
+      'ui_act function_result returned via real mcpRuntime',
+    );
+    assert.deepEqual(
+      mcpCalls.map((c) => c.tool),
+      ['ui_observe', 'ui_act'],
+      'Live Voice must dispatch ui_observe & ui_act straight into mcpRuntime',
+    );
+    const highlights = activityEvents.filter((e) => e.type === 'activity.highlight');
+    assert.equal(highlights.length, 1, 'Only real onHighlight cursor event must be emitted');
+    const hl = highlights[0]?.highlight as { to?: { x: number; y: number }; windowKey?: string };
+    assert.deepEqual(hl?.to, { x: 836, y: 198 });
+    assert.equal(hl?.windowKey, 'host-browser');
   });
 });

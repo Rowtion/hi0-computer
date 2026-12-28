@@ -14,12 +14,10 @@ import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
 import type {
   ManagedInputMode,
-  ManagedMessage,
   ManagedSessionDetail,
   ManagedSessionSummary,
   ManagedStreamingTurnState,
 } from './types';
-import type { LiveVoiceTurnTranscript } from './live-voice-preferences';
 import { getStableMessageRowKey, type LedgerManagedMessage } from './thread-state-ledger';
 import type { ManagedPromptImageAttachment } from './useManagedAgent';
 import './hi0-im-panel.css';
@@ -48,86 +46,6 @@ export function formatImDisplayMessageText(
     .replace(CJK_AFTER_PUNCT_WS_RE, '$1');
 }
 
-function normalizeImVoiceCompare(raw: string | undefined): string {
-  return formatImDisplayMessageText((raw ?? '').replace(/\s+/g, ' '), 'voice');
-}
-
-/**
- * Computes live in-flight Voice transcript bubbles to display seamlessly at the bottom of
- * `Hi0ImPanel` while Live Voice is speaking/listening, and automatically suppresses them
- * the moment the matching persisted message arrives via SSE (zero duplicates, zero stale tail).
- */
-export function resolveImPanelLiveVoiceOverlay(input: {
-  persistedMessages: readonly Pick<ManagedMessage, 'role' | 'text' | 'createdAt'>[];
-  liveVoiceActive: boolean;
-  turnTranscript: LiveVoiceTurnTranscript | null | undefined;
-}): { userText: string | null; assistantText: string | null } {
-  const { persistedMessages, liveVoiceActive, turnTranscript } = input;
-  if (!liveVoiceActive || !turnTranscript) {
-    return { userText: null, assistantText: null };
-  }
-  const rawUser = normalizeImVoiceCompare(turnTranscript.userText);
-  const rawAssistant = normalizeImVoiceCompare(turnTranscript.assistantText);
-  if (!rawUser && !rawAssistant) {
-    return { userText: null, assistantText: null };
-  }
-
-  const lastMsg =
-    persistedMessages.length > 0 ? persistedMessages[persistedMessages.length - 1]! : null;
-  if (
-    lastMsg &&
-    typeof lastMsg.createdAt === 'number' &&
-    lastMsg.createdAt > turnTranscript.updatedAt + 500
-  ) {
-    return { userText: null, assistantText: null };
-  }
-
-  const tail = persistedMessages.slice(-4);
-  let showUser = Boolean(rawUser);
-  if (showUser) {
-    if (rawAssistant) {
-      // AI is replying: user utterance is already persisted if the most recent user message matches
-      const lastUserInTail = [...tail].reverse().find((m) => m.role === 'user');
-      if (lastUserInTail && normalizeImVoiceCompare(lastUserInTail.text) === rawUser) {
-        showUser = false;
-      }
-    } else if (
-      lastMsg &&
-      lastMsg.role === 'user' &&
-      normalizeImVoiceCompare(lastMsg.text) === rawUser
-    ) {
-      showUser = false;
-    }
-  }
-
-  let showAssistant = Boolean(rawAssistant);
-  if (showAssistant) {
-    // Assistant reply is already persisted if the latest message (or an assistant message after the
-    // latest user message) already matches the live voice transcript.
-    let latestAssistantAfterLastUser: Pick<ManagedMessage, 'role' | 'text' | 'createdAt'> | null =
-      null;
-    for (let i = tail.length - 1; i >= 0; i -= 1) {
-      const m = tail[i]!;
-      if (m.role === 'user') break;
-      if (m.role === 'assistant') {
-        latestAssistantAfterLastUser = m;
-        break;
-      }
-    }
-    if (
-      latestAssistantAfterLastUser &&
-      normalizeImVoiceCompare(latestAssistantAfterLastUser.text) === rawAssistant
-    ) {
-      showAssistant = false;
-    }
-  }
-
-  return {
-    userText: showUser ? rawUser : null,
-    assistantText: showAssistant ? rawAssistant : null,
-  };
-}
-
 export interface Hi0ImLinkedArtifactInfo {
   sessionId: string;
   artifactId: string;
@@ -140,8 +58,6 @@ export interface Hi0ImPanelProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
-  liveVoiceActive?: boolean;
-  liveVoiceTurnTranscript?: LiveVoiceTurnTranscript | null;
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   focusInputSeq?: number;
   prefillDraft?: { text: string; seq: number } | null;
@@ -220,8 +136,6 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   configured,
   session,
   streaming,
-  liveVoiceActive = false,
-  liveVoiceTurnTranscript = null,
   artifactsBySessionId,
   focusInputSeq = 0,
   prefillDraft = null,
@@ -251,23 +165,13 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
     }
     return session.messages.filter((m) => {
       if (m.sidecar) return false;
+      // Voice turns remain in shared backend Agent memory, but the Right IM Drawer renders
+      // pure text IM conversation so noisy voice ASR fragments never clutter the chat window.
+      if (m.channel === 'voice') return false;
       if (m.role !== 'user' && m.role !== 'assistant') return false;
       return typeof m.text === 'string' && m.text.trim().length > 0;
     });
   }, [session]);
-
-  const liveVoiceOverlay = useMemo(
-    () =>
-      resolveImPanelLiveVoiceOverlay({
-        persistedMessages: messages,
-        liveVoiceActive,
-        turnTranscript: liveVoiceTurnTranscript,
-      }),
-    [liveVoiceActive, liveVoiceTurnTranscript, messages],
-  );
-  const hasLiveVoiceOverlay = Boolean(
-    liveVoiceOverlay.userText || liveVoiceOverlay.assistantText,
-  );
 
   const isMainRunning = session?.status === 'running' || Boolean(streaming);
   const streamingText = streaming?.text?.trim() ?? '';
@@ -292,8 +196,8 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
     });
   }, [prefillDraft]);
 
-  // Smoothly keep latest reply in view when messages or live voice transcripts grow
-  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${streamingText.length}:${liveVoiceOverlay.userText?.length ?? 0}:${liveVoiceOverlay.assistantText?.length ?? 0}`;
+  // Smoothly keep latest reply in view when messages or streaming text grow
+  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${streamingText.length}`;
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -410,7 +314,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
               </Button>
             ) : null}
           </div>
-        ) : messages.length === 0 && !isMainRunning && !hasLiveVoiceOverlay ? (
+        ) : messages.length === 0 && !isMainRunning ? (
           <div className="hi0-im__empty">
             <p className="hi0-im__empty-title">{t('companionDrawer.emptyTitle' as never)}</p>
             <p className="hi0-im__empty-hint">{t('companionDrawer.emptyHint' as never)}</p>
@@ -489,26 +393,6 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
                 </div>
               );
             })}
-
-            {liveVoiceOverlay.userText ? (
-              <div className="hi0-im__turn" data-live-voice-turn="user">
-                <div className="hi0-im__row hi0-im__row--user">
-                  <div className="hi0-im__bubble-user">
-                    <p className="hi0-im__user-text">{liveVoiceOverlay.userText}</p>
-                  </div>
-                </div>
-              </div>
-            ) : null}
-
-            {liveVoiceOverlay.assistantText ? (
-              <div className="hi0-im__turn" data-live-voice-turn="assistant">
-                <div className="hi0-im__row hi0-im__row--assistant">
-                  <div className="hi0-im__prose">
-                    <ManagedMarkdown text={liveVoiceOverlay.assistantText} />
-                  </div>
-                </div>
-              </div>
-            ) : null}
 
             {isMainRunning ? (
               <div className="hi0-im__row hi0-im__row--assistant">

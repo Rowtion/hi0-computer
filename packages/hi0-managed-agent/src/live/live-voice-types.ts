@@ -9,9 +9,9 @@ export type LiveVoiceEngineMode = 'gemini-live-1' | 'gemini-live-duplex-1';
 export type LiveMidSessionInputMode = 'queue' | 'immediate';
 export type GeminiLiveThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
 
-/** Default production native bidirectional Live Voice model (`gemini-live-1` stable). */
-export const GEMINI_LIVE_DEFAULT_MODEL: LiveVoiceEngineMode = 'gemini-live-1';
-/** Experimental overlapping full-duplex Live model (`gemini-live-duplex-1` preview). */
+/** Default real-time full-duplex Live Voice model (`gemini-live-duplex-1`: sub-second overlap, interim ASR, WebRTC standby). */
+export const GEMINI_LIVE_DEFAULT_MODEL: LiveVoiceEngineMode = 'gemini-live-duplex-1';
+/** Full-duplex Live model constant (`gemini-live-duplex-1`). */
 export const GEMINI_LIVE_DUPLEX_DEFAULT_MODEL = 'gemini-live-duplex-1' as const;
 
 export const GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ = 16_000;
@@ -42,6 +42,9 @@ export interface LiveVoiceTransportCapabilities {
 export function normalizeLiveVoiceModel(raw: unknown): LiveVoiceEngineMode {
   if (typeof raw === 'string') {
     const clean = raw.trim().toLowerCase().replace(/^models\//, '');
+    if (clean === 'gemini-live-1') {
+      return 'gemini-live-1';
+    }
     if (clean === 'gemini-live-duplex-1') {
       return 'gemini-live-duplex-1';
     }
@@ -182,6 +185,38 @@ export interface GeminiLiveSynthesizeUiInput {
 }
 
 export interface GeminiLiveWorkerBridge {
+  uiObserve?: (input: {
+    sessionId: string;
+    query?: string;
+    app?: string;
+    maxNodes?: number;
+  }) => Promise<Record<string, unknown>>;
+  uiAct?: (input: {
+    sessionId: string;
+    action: 'click' | 'dblclick' | 'fill' | 'type' | 'press' | 'hover' | 'scroll';
+    ref?: string;
+    query?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+    direction?: 'up' | 'down';
+    amount?: number;
+    submit?: boolean;
+    app?: string;
+    confirm?: boolean;
+  }) => Promise<Record<string, unknown>>;
+  uiPointer?: (input: {
+    sessionId: string;
+    action: 'click' | 'dblclick' | 'right_click' | 'move' | 'drag' | 'wheel';
+    x: number;
+    y: number;
+    endX?: number;
+    endY?: number;
+    deltaY?: number;
+    app?: string;
+    confirm?: boolean;
+  }) => Promise<Record<string, unknown>>;
   openUrlOrApp?: (input: GeminiLiveOpenUrlOrAppInput) => Promise<Record<string, unknown>>;
   browserAction?: (input: GeminiLiveBrowserActionInput) => Promise<Record<string, unknown>>;
   desktopInput?: (input: GeminiLiveDesktopInput) => Promise<Record<string, unknown>>;

@@ -28,7 +28,7 @@ export async function load(url, context, nextLoad) {
 `;
 register(`data:text/javascript,${encodeURIComponent(cssStubLoader)}`, import.meta.url);
 
-test('live-voice-preferences defaults to gemini-live-1 and migrates legacy duplex storage off unless experimental toggle is enabled', () => {
+test('live-voice-preferences defaults to gemini-live-duplex-1 and allows explicit opt-out to gemini-live-1', () => {
   const store = new Map<string, string>();
   const origLocalStorage = globalThis.localStorage;
   Object.defineProperty(globalThis, 'localStorage', {
@@ -45,19 +45,19 @@ test('live-voice-preferences defaults to gemini-live-1 and migrates legacy duple
   });
 
   try {
-    assert.equal(DEFAULT_LIVE_VOICE_MODEL, 'gemini-live-1');
+    assert.equal(DEFAULT_LIVE_VOICE_MODEL, 'gemini-live-duplex-1');
     store.set('hi0.liveVoice.model.v1', 'gemini-live-duplex-1');
-    assert.equal(readPersistedExperimentalDuplexEnabled(), false);
-    assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-1');
-    assert.equal(store.has('hi0.liveVoice.model.v1'), false, 'Legacy key must be migrated away');
-
-    writePersistedExperimentalDuplexEnabled(true);
     assert.equal(readPersistedExperimentalDuplexEnabled(), true);
     assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-duplex-1');
+    assert.equal(store.has('hi0.liveVoice.model.v1'), false, 'Legacy key must be migrated away');
 
     writePersistedExperimentalDuplexEnabled(false);
     assert.equal(readPersistedExperimentalDuplexEnabled(), false);
     assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-1');
+
+    writePersistedExperimentalDuplexEnabled(true);
+    assert.equal(readPersistedExperimentalDuplexEnabled(), true);
+    assert.equal(resolvePreferredLiveVoiceModel(), 'gemini-live-duplex-1');
   } finally {
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
@@ -79,23 +79,23 @@ test('isLeadingZeroPcmChunk drops <= 4-byte / <= 2-sample all-zero PCM headers a
   assert.equal(isLeadingZeroPcmChunk(new Float32Array(240)), false);
 });
 
-test('PcmPrebufferGate enforces 120ms (2,880 samples @ 24kHz) + 180ms timeout and re-prebuffers after underrun', () => {
-  assert.equal(PCM_PREBUFFER_TARGET_MS, 120);
-  assert.equal(PCM_PREBUFFER_SAMPLES_24K, 2_880);
+test('PcmPrebufferGate enforces 140ms (3,360 samples @ 24kHz) + 180ms timeout and re-prebuffers after underrun', () => {
+  assert.equal(PCM_PREBUFFER_TARGET_MS, 140);
+  assert.equal(PCM_PREBUFFER_SAMPLES_24K, 3_360);
   assert.equal(PCM_PREBUFFER_TIMEOUT_MS, 180);
 
   const gate = new PcmPrebufferGate({ sampleRateHz: 24_000 });
-  assert.equal(gate.targetSamples, 2_880);
+  assert.equal(gate.targetSamples, 3_360);
   assert.equal(gate.isPlaying, false);
 
-  assert.equal(gate.pushSamples(2_400, 1000), false);
+  assert.equal(gate.pushSamples(2_880, 1000), false);
   assert.equal(gate.isPlaying, false);
   assert.equal(gate.pushSamples(480, 1020), true);
   assert.equal(gate.isPlaying, true);
 
-  assert.deepEqual(gate.consumeSamples(2_000), { played: 2_000, underrun: false });
+  assert.deepEqual(gate.consumeSamples(2_500), { played: 2_500, underrun: false });
   assert.equal(gate.isPlaying, true);
-  assert.deepEqual(gate.consumeSamples(1_000), { played: 880, underrun: true });
+  assert.deepEqual(gate.consumeSamples(1_000), { played: 860, underrun: true });
   assert.equal(gate.isPlaying, false, 'Hardware underrun must re-enter Prebuffer cleanly');
   assert.equal(gate.underruns, 1);
 

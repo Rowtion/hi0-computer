@@ -4517,7 +4517,8 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     await transport.detach();
   });
 
-  it('defaults to gemini-live-1 (store:false, thinking_level:"low", array speech_config), sends ZERO idle silence keepalive, and delivers mid-session input (queue/immediate) over WebSocket without reconnect', async () => {
+  it('defaults to gemini-live-duplex-1 and supports explicit gemini-live-1 (store:false, thinking_level:"minimal", array speech_config), sends ZERO idle silence keepalive, preserves user transcript source across output.interrupted, and delivers mid-session input (queue/immediate) over WebSocket without reconnect', async () => {
+    assert.equal(GEMINI_LIVE_DEFAULT_MODEL, 'gemini-live-duplex-1');
     const sentFrames: Record<string, unknown>[] = [];
     let activePeer: MockWsPeer | null = null;
     const mockServer = await startMockWsServer((peer, hooks) => {
@@ -4535,6 +4536,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     cleanups.push(() => mockServer.close());
 
     const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
       silenceThresholdMs: 40,
       keepaliveCheckIntervalMs: 15,
       resolveCredentials: () => ({
@@ -4553,7 +4555,6 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       recentMessages: [],
     }));
 
-    assert.equal(transport.modelId, GEMINI_LIVE_DEFAULT_MODEL);
     assert.equal(transport.modelId, 'gemini-live-1');
     assert.equal(transport.capabilities.supportsMidSessionInput, true);
     assert.equal(transport.capabilities.supportsIdleAutoSuspend, true);
@@ -4564,10 +4565,51 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(createFrame.model, 'gemini-live-1');
     assert.equal(createFrame.store, false);
     assert.deepEqual(createFrame.generation_config, {
-      thinking_level: 'low',
+      thinking_level: 'minimal',
       speech_config: [{ voice: 'Fola' }],
     });
     assert.doesNotMatch(String(createFrame.system_instruction), /Model backchannel frequency/i);
+
+    // Regression guard: `output.interrupted` during user barge-in must NEVER wipe an in-flight
+    // `source: 'user'` transcript track (otherwise subsequent deltas without `source` mislabel
+    // user speech as assistant output!).
+    const bargeEvents: ManagedDuplexAudioEvent[] = [];
+    const unsubBarge = transport.subscribe((ev) => bargeEvents.push(ev));
+    activePeer!.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_model_active',
+      source: 'model',
+    });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_user_barge',
+      source: 'user',
+    });
+    activePeer!.sendJson({ event_type: 'output.interrupted' });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_user_barge',
+      text: 'Can you open it?',
+    });
+    activePeer!.sendJson({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_user_barge',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    unsubBarge();
+    assert.ok(
+      bargeEvents.some(
+        (ev) => ev.type === 'audio.transcript.input' && ev.text.includes('Can you open it?'),
+      ),
+      'User transcript must remain audio.transcript.input even after output.interrupted',
+    );
+    assert.equal(
+      bargeEvents.some(
+        (ev) => ev.type === 'audio.transcript.output' && ev.delta.includes('Can you open it?'),
+      ),
+      false,
+      'User speech must NEVER be mislabeled as audio.transcript.output',
+    );
 
     // Wait > 3x silenceThresholdMs: gemini-live-1 MUST emit ZERO silence keepalive frames
     await new Promise((r) => setTimeout(r, 140));
@@ -4649,6 +4691,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
 
     const dcSent: Array<Record<string, unknown>> = [];
     const liveV1 = new GeminiLiveTransport({
+      model: 'gemini-live-1',
       fetchImpl: fetchMock,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyWebRtcV1Key_01',
@@ -4670,7 +4713,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(createBodies[0]?.model, 'gemini-live-1');
     assert.equal(
       (createBodies[0]?.generation_config as Record<string, unknown>)?.thinking_level,
-      'low',
+      'minimal',
     );
     assert.equal(
       liveV1.notifySystemEvent('[Task] Report finished.'),
@@ -4738,6 +4781,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     });
 
     const live = new GeminiLiveTransport({
+      model: 'gemini-live-1',
       fetchImpl: fetchMock,
       preconnectPool: pool,
       resolveCredentials: () => ({

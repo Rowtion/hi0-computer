@@ -53,13 +53,16 @@ test('Local read-only HTTP MCP Design Registry serves Cloud × Abyss tokens, UI 
       assert.equal(tool.annotations.readOnlyHint, true);
     }
 
-    // 4. Read tokens -> confirms osSurfaceBlur === 'none' & glassBlur === '0px'
+    // 4. Read tokens -> confirms glassBlur === '0px' & sanctioned OS frosted token osSurfaceBlur
     const sigRes = await rpc('tools/call', {
       name: 'design_get_tokens',
       arguments: { section: 'signature' },
     });
     assert.equal(sigRes.result.structuredContent.signature.glassBlur, '0px');
-    assert.equal(sigRes.result.structuredContent.signature.osSurfaceBlur, 'none');
+    assert.equal(
+      sigRes.result.structuredContent.signature.osSurfaceBlur,
+      'blur(24px) saturate(155%)',
+    );
 
     // 5. List canonical UI components & fetch component source (rejecting traversal)
     const compRes = await rpc('tools/call', {

@@ -240,7 +240,7 @@ export interface ManagedToolTrace {
 }
 
 export type LiveVoiceModel = 'gemini-live-1' | 'gemini-live-duplex-1';
-export const DEFAULT_LIVE_VOICE_MODEL: LiveVoiceModel = 'gemini-live-1';
+export const DEFAULT_LIVE_VOICE_MODEL: LiveVoiceModel = 'gemini-live-duplex-1';
 
 export interface ManagedTurnUsage {
   inputTokens?: number;

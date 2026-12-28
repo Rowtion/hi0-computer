@@ -97,7 +97,7 @@ export function isChromeHousekeepingHost(rawHost: string): boolean {
 /**
  * Bounded sanitized ring buffer of blocked egress attempts (inspired by anthropics/sandbox-runtime).
  */
-export class EgressViolationStore {
+class EgressViolationStore {
   private readonly maxSize: number;
   private events: EgressViolationEvent[] = [];
   private nextId = 1;

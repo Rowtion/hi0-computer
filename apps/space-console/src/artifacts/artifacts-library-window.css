@@ -25,6 +25,8 @@
   flex-direction: column;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--hi0-os-surface-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
   border: 1px solid var(--hi0-os-surface-border);
   box-shadow: var(--hi0-os-surface-shadow);
   color: var(--md-sys-color-on-surface);

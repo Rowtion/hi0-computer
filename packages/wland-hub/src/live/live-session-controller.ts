@@ -7,6 +7,7 @@ import {
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
   GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
   GeminiLiveTransport,
+  isNativeGoogleGeminiUrl,
   matchInstantLiveSystemReflex,
   normalizeExactHi0VoiceId,
   normalizeLiveVoiceModel,
@@ -20,7 +21,12 @@ import {
   type LiveWebSocketLike,
   type SharedCapabilityRegistry,
 } from '@hi0/managed-agent';
-import type { LiveVoiceModel, ManagedSessionStatus, McpToolName } from '@hi0/protocol';
+import type {
+  ActivityHighlightKind,
+  LiveVoiceModel,
+  ManagedSessionStatus,
+  McpToolName,
+} from '@hi0/protocol';
 import WebSocket from 'ws';
 import type { ActivityStreamEvent, WorkspaceOutputItem } from '../activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from '../arbiter.js';
@@ -48,7 +54,12 @@ import {
   parseInstantDirectionalKeys,
 } from './live-action-arbiter.js';
 import { LiveBootstrapOrchestrator } from './live-bootstrap-orchestrator.js';
+import {
+  CONTRADICTORY_ACTION_REFUSAL_RE,
+  queryHeliumToolSidecar,
+} from './live-helium-sidecar.js';
 import { LiveImBridge } from './live-im-bridge.js';
+import { classifyIrreversibleControlCommitment } from '../ui-commitment-guard.js';
 import {
   buildLiveStageExtras,
   buildLiveStageOpenWindows,
@@ -101,12 +112,38 @@ function isSessionBusyStatus(status: ManagedSessionStatus | string | undefined):
   return status === 'running' || status === 'waiting_question' || status === 'waiting_human';
 }
 
+interface LiveMcpRuntimeLike {
+  executeTool: (
+    tool: McpToolName,
+    input?: Record<string, unknown>,
+    hooks?: {
+      onHighlight?: (highlight: {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        windowKey?: string;
+        kind?: ActivityHighlightKind;
+        from?: { x: number; y: number };
+        to?: { x: number; y: number };
+        label?: string;
+      }) => void;
+      sessionId?: string;
+    },
+  ) => Promise<{
+    ok: boolean;
+    data?: unknown;
+    error?: { code?: string; message?: string };
+  }>;
+}
+
 export interface ManagedLiveWebSocketDeps {
   host: ManagedAgentHost;
   getServerPort: () => number;
   extraAllowedOrigins?: readonly string[];
   authenticateRequest: (req: IncomingMessage, url: URL) => ManagedLiveRequestAuth;
   ensureVaultReady?: () => Promise<boolean>;
+  getMcpRuntime?: () => LiveMcpRuntimeLike | null | undefined;
   getShadow?: () => ShadowCompositor | undefined;
   vm?: LiveReflexVmLike;
   hostBrowser?: LiveReflexHostBrowserLike | null;
@@ -157,6 +194,9 @@ export interface ManagedLiveWebSocketDeps {
   stageHydrationTargetsTimeoutMs?: number;
   stageHydrationEvalTimeoutMs?: number;
   idleMonologueSilenceMs?: number;
+  heliumSidecarEnabled?: boolean;
+  heliumSidecarGraceMs?: number;
+  heliumSidecarTimeoutMs?: number;
   heartbeatIntervalMs?: number;
   heartbeatMaxMissedPongs?: number;
   wsBackpressureSoftBytes?: number;
@@ -363,6 +403,12 @@ export async function runLiveClientSession(
   let lastInstantSpeedReflexAt = 0;
   let lastInstantSpeedMode: 'faster' | 'max' | 'slower' | null = null;
   let lastCasualPlayCommandAt = 0;
+  let lastLocalOrSidecarActionAt = 0;
+  let lastVoiceToolCallAt = 0;
+  const inFlightVoiceToolCalls = new Set<string>();
+  const suppressedRefusalQueryIds = new Set<string>();
+  const recentVoiceTurnsForSidecar: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  let activeSidecarAbort: AbortController | null = null;
   let suppressDirectionalAckUntil = 0;
   let utteranceDispatchedDirections: string[] = [];
   const pendingInterimDirectionDispatches: Array<{ keys: string[]; at: number }> = [];
@@ -419,11 +465,13 @@ export async function runLiveClientSession(
       },
     });
 
+  let lastRealCursorPoint: { x: number; y: number } | null = null;
+
   const emitLiveAgentCursor = (opts: {
     summary: string;
     tool?: McpToolName;
     windowKey?: 'host-browser' | 'stage';
-    kind?: 'click' | 'move' | 'drag' | 'element';
+    kind?: ActivityHighlightKind;
     x?: number;
     y?: number;
     width?: number;
@@ -435,6 +483,12 @@ export async function runLiveClientSession(
     if (cleanedUp || !deps.broadcastActivityEvent) return;
     const cleanSummary = redactSecretText(opts.summary).replace(/\s+/g, ' ').trim().slice(0, 72);
     if (!cleanSummary) return;
+    const targetX = opts.to?.x ?? opts.x;
+    const targetY = opts.to?.y ?? opts.y;
+    if (targetX === undefined || targetY === undefined) return;
+    const fromPt = opts.from ?? lastRealCursorPoint ?? undefined;
+    const toPt = { x: Math.round(targetX), y: Math.round(targetY) };
+    lastRealCursorPoint = toPt;
     deps.broadcastActivityEvent({
       type: 'activity.highlight',
       actionId: `live_cursor_${Date.now()}_${randomUUID().slice(0, 6)}`,
@@ -445,17 +499,134 @@ export async function runLiveClientSession(
       tool: opts.tool ?? 'ui_pointer',
       summary: cleanSummary,
       highlight: {
-        x: opts.x ?? 760,
-        y: opts.y ?? 140,
-        width: opts.width ?? 0,
-        height: opts.height ?? 0,
-        ...(opts.from ? { from: opts.from } : {}),
-        ...(opts.to ? { to: opts.to } : {}),
+        x: Math.round(opts.x ?? targetX),
+        y: Math.round(opts.y ?? targetY),
+        width: Math.round(opts.width ?? 0),
+        height: Math.round(opts.height ?? 0),
+        ...(fromPt ? { from: fromPt } : {}),
+        to: toPt,
         space: 'viewport_logical',
         kind: opts.kind ?? 'move',
         windowKey: opts.windowKey ?? 'stage',
         durationMs: opts.durationMs ?? 2400,
       },
+    });
+  };
+
+  const executeMcpComputerUse = async (
+    tool: McpToolName,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const runtime = deps.getMcpRuntime?.();
+    if (!runtime) {
+      return { ok: false, error: 'mcp_runtime_unavailable' };
+    }
+    const isZhUi = deps.getUiLanguage?.() !== 'en';
+    const res = await runtime.executeTool(tool, input, {
+      sessionId: activeSessionId,
+      onHighlight: (rect) => {
+        const cx = Math.round(rect.to?.x ?? rect.x + rect.width / 2);
+        const cy = Math.round(rect.to?.y ?? rect.y + rect.height / 2);
+        const resolvedWindowKey: 'host-browser' | 'stage' =
+          rect.windowKey === 'host-browser'
+            ? 'host-browser'
+            : !rect.windowKey && deps.hostBrowser?.isRunning()
+              ? 'host-browser'
+              : 'stage';
+        const fallbackLabel =
+          tool === 'ui_pointer'
+            ? isZhUi
+              ? '操作指针'
+              : 'Pointer action'
+            : isZhUi
+              ? '操作界面元素'
+              : 'Clicking control';
+        emitLiveAgentCursor({
+          summary: rect.label?.trim() || fallbackLabel,
+          tool,
+          windowKey: resolvedWindowKey,
+          kind: rect.kind ?? 'click',
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+          ...(rect.from ? { from: rect.from } : {}),
+          to: { x: cx, y: cy },
+          durationMs: 2200,
+        });
+      },
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error?.message || res.error?.code || `${tool}_failed`,
+        ...(res.error?.code ? { code: res.error.code } : {}),
+      };
+    }
+    if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+      return { ok: true, ...(res.data as Record<string, unknown>) };
+    }
+    return { ok: true, data: res.data };
+  };
+
+  const formatCompactObserveForLlm = (
+    rawObserve: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const rawNodes = Array.isArray(rawObserve.nodes) ? rawObserve.nodes : [];
+    const compactNodes = rawNodes.slice(0, 60).map((n) => {
+      const rec = (n ?? {}) as Record<string, unknown>;
+      return {
+        ...(typeof rec.ref === 'string' ? { ref: rec.ref } : {}),
+        ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
+        ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim().slice(0, 80) } : {}),
+        ...(typeof rec.text === 'string' && rec.text.trim() && rec.text !== rec.name
+          ? { text: rec.text.trim().slice(0, 60) }
+          : {}),
+        ...(typeof rec.x === 'number' ? { x: Math.round(rec.x) } : {}),
+        ...(typeof rec.y === 'number' ? { y: Math.round(rec.y) } : {}),
+        ...(typeof rec.width === 'number' ? { w: Math.round(rec.width) } : {}),
+        ...(typeof rec.height === 'number' ? { h: Math.round(rec.height) } : {}),
+        ...(rec.inViewport === false ? { inViewport: false } : {}),
+      };
+    });
+    const hbVp = deps.hostBrowser?.getStatus?.()?.viewport;
+    return {
+      ok: rawObserve.ok !== false,
+      ...(typeof rawObserve.url === 'string' ? { url: rawObserve.url } : {}),
+      ...(typeof rawObserve.title === 'string' ? { title: rawObserve.title } : {}),
+      ...(typeof rawObserve.channel === 'string' ? { channel: rawObserve.channel } : {}),
+      ...(typeof rawObserve.app === 'string' ? { app: rawObserve.app } : {}),
+      viewport:
+        hbVp && hbVp.width > 0 && hbVp.height > 0
+          ? { width: hbVp.width, height: hbVp.height }
+          : { width: 1280, height: 800 },
+      nodeCount: compactNodes.length,
+      nodes: compactNodes,
+    };
+  };
+
+  const closeActiveWindowUnified = async (): Promise<Record<string, unknown>> => {
+    if (deps.hostBrowser?.isRunning()) {
+      const hasActiveHostTab = deps.hostBrowser.getActiveTabId
+        ? Boolean(deps.hostBrowser.getActiveTabId())
+        : true;
+      if (hasActiveHostTab) {
+        const closedRes = await reflexActuators.browserAction({
+          sessionId: activeSessionId,
+          action: 'close',
+        });
+        if (closedRes.ok !== false && closedRes.closed !== false) {
+          return closedRes;
+        }
+      }
+    }
+    const mcpRes = await executeMcpComputerUse('app_window', { action: 'close' });
+    if (mcpRes.ok) {
+      return { ok: true, action: 'close', closed: true, ...mcpRes };
+    }
+    return reflexActuators.browserAction({
+      sessionId: activeSessionId,
+      action: 'close',
     });
   };
 
@@ -567,7 +738,26 @@ export async function runLiveClientSession(
     dispatchWakePrompt: (prompt) => transport.notifySystemEvent(prompt),
   });
 
-  // 2. Single-Authority Action Arbiter (ZERO racing Tool Grounder!)
+  const heliumSidecarGraceMs = Math.max(0, Math.floor(deps.heliumSidecarGraceMs ?? 550));
+  const heliumSidecarTimeoutMs = Math.max(800, Math.floor(deps.heliumSidecarTimeoutMs ?? 3_800));
+
+  const recordSidecarTurn = (role: 'user' | 'assistant', text: string): void => {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    recentVoiceTurnsForSidecar.push({ role, text: clean.slice(0, 240) });
+    while (recentVoiceTurnsForSidecar.length > 6) {
+      recentVoiceTurnsForSidecar.shift();
+    }
+  };
+
+  const abortActiveSidecar = (): void => {
+    if (activeSidecarAbort) {
+      activeSidecarAbort.abort();
+      activeSidecarAbort = null;
+    }
+  };
+
+  // 2. Single-Authority Action Arbiter (all voice tools, Tier-0 fast paths, and Helium sidecar converge here)
   const actionArbiter = new LiveActionArbiter({
     arbiter: deps.arbiter,
     getCleanFrameDigest: () => {
@@ -585,9 +775,10 @@ export async function runLiveClientSession(
       }
     },
     onLocalActionReceipt: (receipt) => {
-      if (transport?.capabilities.supportsMidSessionInput) {
-        transport.sendMidSessionInput(receipt, 'queue');
-      }
+      // Record passively into pending tool-result piggybacks instead of firing `sendMidSessionInput('queue')`,
+      // which on `gemini-live-1` forces the model to treat the receipt as a new user turn and speak unprompted.
+      lastLocalOrSidecarActionAt = Date.now();
+      transport?.recordPassiveUpdate(receipt);
     },
   });
 
@@ -719,6 +910,7 @@ export async function runLiveClientSession(
   }> => {
     bootstrapOrchestrator.markMissionStarted();
     reflexActuators.stopActiveKeyBurst();
+    abortActiveSidecar();
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();
     recentLocalKeyReflexes.length = 0;
@@ -864,10 +1056,10 @@ export async function runLiveClientSession(
     };
   };
 
-  // 3. Configure System helper (shared by voice tool & Tier-0 local system fast path)
+  // 3. Configure System helper (shared by voice tool, Tier-0 local fast path, and Helium sidecar)
   const executeConfigureSystem = async (
     patch: Hi0SystemControlPatch,
-    origin: 'voice_tool' | 'tier0_local_fast_path' = 'voice_tool',
+    origin: 'voice_tool' | 'tier0_local_fast_path' | 'helium_sidecar' = 'voice_tool',
     instantReflexMeta?: {
       category: 'subtitles' | 'theme' | 'wallpaper' | 'voice' | 'settings';
       signature: string;
@@ -938,36 +1130,6 @@ export async function runLiveClientSession(
         ),
       },
       async () => {
-        const isZhUi = deps.getUiLanguage?.() !== 'en';
-        if (filteredPatch.wallpaper || filteredPatch.wallpaperPath) {
-          emitLiveAgentCursor({
-            summary: isZhUi ? '正在更换壁纸' : 'Changing wallpaper',
-            tool: 'ui_pointer',
-            windowKey: 'stage',
-            x: 780,
-            y: 140,
-            durationMs: 2200,
-          });
-        } else if (filteredPatch.openSettings && filteredPatch.openSettings !== 'close') {
-          emitLiveAgentCursor({
-            summary: isZhUi ? '打开系统设置' : 'Opening settings',
-            tool: 'ui_pointer',
-            windowKey: 'stage',
-            x: 780,
-            y: 140,
-            durationMs: 2200,
-          });
-        } else if (!filteredPatch.inspect) {
-          emitLiveAgentCursor({
-            summary: isZhUi ? '调整系统偏好' : 'Updating preferences',
-            tool: 'ui_pointer',
-            windowKey: 'stage',
-            x: 780,
-            y: 140,
-            durationMs: 2000,
-          });
-        }
-
         const prevVoice = transport.currentVoiceName ?? voiceName;
         const effectivePatch: Hi0SystemControlPatch = { ...filteredPatch };
         if (effectivePatch.voice && effectivePatch.voice === prevVoice) {
@@ -1078,6 +1240,13 @@ export async function runLiveClientSession(
       };
     },
     onToolCall: (telemetry) => {
+      if (telemetry.status === 'started') {
+        inFlightVoiceToolCalls.add(telemetry.callId);
+        lastVoiceToolCallAt = Date.now();
+        abortActiveSidecar();
+      } else {
+        inFlightVoiceToolCalls.delete(telemetry.callId);
+      }
       visionStreamer?.markActivity({ pushIfWoken: false });
       const cleanDetail = formatLiveToolCallDetail(telemetry.args);
       sendClientJson({
@@ -1103,51 +1272,79 @@ export async function runLiveClientSession(
       ) {
         markAllowedModelReplyTrigger();
       }
-      if (telemetry.status === 'started') {
-        const isZhUi = deps.getUiLanguage?.() !== 'en';
-        const cursorSummary =
-          telemetry.name === 'stage_control'
-            ? cleanDetail
-              ? isZhUi
-                ? `整理窗口 · ${cleanDetail}`
-                : `Stage · ${cleanDetail}`
-              : isZhUi
-                ? '正在整理桌面窗口'
-                : 'Updating desktop stage'
-            : telemetry.name === 'open_url_or_app'
-              ? cleanDetail
-                ? isZhUi
-                  ? `打开 · ${cleanDetail}`
-                  : `Opening ${cleanDetail}`
-                : isZhUi
-                  ? '正在打开页面…'
-                  : 'Opening…'
-              : telemetry.name === 'dispatch_or_steer_worker'
-                ? isZhUi
-                  ? '已在后台开启任务…'
-                  : 'Starting background task…'
-                : telemetry.name === 'synthesize_intelligent_ui'
-                  ? isZhUi
-                    ? '正在构建作品…'
-                    : 'Building artifact…'
-                  : telemetry.name === 'configure_system'
-                    ? isZhUi
-                      ? '正在调整系统设置…'
-                      : 'Updating system…'
-                    : '';
-        if (cursorSummary) {
-          emitLiveAgentCursor({
-            summary: cursorSummary,
-            tool: 'ui_pointer',
-            windowKey: 'stage',
-            x: 740,
-            y: 360,
-            durationMs: 2200,
-          });
-        }
-      }
     },
     workerBridge: {
+      uiObserve: async (input) =>
+        actionArbiter.execute(
+          {
+            tool: 'ui_observe',
+            args: input as unknown as Record<string, unknown>,
+            origin: 'voice_tool',
+            visualMutating: false,
+            dedupeWindowMs: 300,
+          },
+          async () => {
+            const raw = await executeMcpComputerUse('ui_observe', {
+              ...(input.query ? { query: input.query } : {}),
+              ...(input.app ? { app: input.app } : {}),
+              maxNodes: input.maxNodes ?? 50,
+            });
+            return raw.ok ? formatCompactObserveForLlm(raw) : raw;
+          },
+        ),
+      uiAct: async (input) => {
+        clearCasualPlayFallbackTimer();
+        return actionArbiter.execute(
+          {
+            tool: 'ui_act',
+            args: input as unknown as Record<string, unknown>,
+            origin: 'voice_tool',
+            commitmentTargetText: input.query || input.text,
+            confirmed: input.confirm === true,
+            dedupeWindowMs: 1_200,
+          },
+          async () => {
+            const deltaY =
+              input.action === 'scroll'
+                ? (input.direction === 'up' ? -1 : 1) * Math.max(120, Math.round(input.amount ?? 520))
+                : undefined;
+            return executeMcpComputerUse('ui_act', {
+              action: input.action,
+              ...(input.ref ? { ref: input.ref } : {}),
+              ...(input.query ? { query: input.query } : {}),
+              ...(input.x !== undefined ? { x: input.x } : {}),
+              ...(input.y !== undefined ? { y: input.y } : {}),
+              ...(input.text !== undefined ? { text: input.text } : {}),
+              ...(input.key ? { key: input.key } : {}),
+              ...(deltaY !== undefined ? { deltaY } : {}),
+              ...(input.submit === true ? { submit: true } : {}),
+              ...(input.app ? { app: input.app } : {}),
+            });
+          },
+        );
+      },
+      uiPointer: async (input) => {
+        clearCasualPlayFallbackTimer();
+        return actionArbiter.execute(
+          {
+            tool: 'ui_pointer',
+            args: input as unknown as Record<string, unknown>,
+            origin: 'voice_tool',
+            confirmed: input.confirm === true,
+            dedupeWindowMs: 800,
+          },
+          () =>
+            executeMcpComputerUse('ui_pointer', {
+              action: input.action,
+              x: input.x,
+              y: input.y,
+              ...(input.endX !== undefined ? { endX: input.endX } : {}),
+              ...(input.endY !== undefined ? { endY: input.endY } : {}),
+              ...(input.deltaY !== undefined ? { deltaY: input.deltaY } : {}),
+              ...(input.app ? { app: input.app } : {}),
+            }),
+        );
+      },
       openUrlOrApp: async (input) =>
         actionArbiter.execute(
           {
@@ -1214,6 +1411,24 @@ export async function runLiveClientSession(
             const activeTid = deps.hostBrowser?.getActiveTabId?.() ?? undefined;
             emitLiveActivity('browsing', activeTid ? { activeTabIds: [activeTid] } : undefined);
             try {
+              if (input.action === 'close') {
+                return await closeActiveWindowUnified();
+              }
+              if (input.action === 'read_page' && deps.getMcpRuntime?.()) {
+                const observed = await executeMcpComputerUse('ui_observe', { maxNodes: 50 });
+                if (observed.ok) {
+                  return formatCompactObserveForLlm(observed);
+                }
+              }
+              if (input.action === 'click_text' && input.text?.trim() && deps.getMcpRuntime?.()) {
+                const mcpClick = await executeMcpComputerUse('ui_act', {
+                  action: 'click',
+                  query: input.text.trim(),
+                });
+                if (mcpClick.ok) {
+                  return mcpClick;
+                }
+              }
               const out = await reflexActuators.browserAction(input);
               await uiSynthesisBridge.emitDiscoveredStageSources(out);
               return out;
@@ -1750,6 +1965,507 @@ export async function runLiveClientSession(
     uiSynthesisBridge.reset();
   };
 
+  const runArbiterGatedHeliumSidecar = async (
+    utterance: string,
+    turnStartedAt: number,
+    turnSeq: number,
+  ): Promise<void> => {
+    if (deps.heliumSidecarEnabled === false || cleanedUp || bootstrapOrchestrator.isBootstrapMode) {
+      return;
+    }
+    const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
+    const apiKey = latestCreds?.apiKey?.trim() ?? '';
+    if (!apiKey) return;
+    const effectiveBaseUrl =
+      latestCreds.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta';
+    if (!deps.fetchImpl && !isNativeGoogleGeminiUrl(effectiveBaseUrl)) {
+      return;
+    }
+
+    abortActiveSidecar();
+    const turnAbort = new AbortController();
+    activeSidecarAbort = turnAbort;
+
+    const isSuperseded = (): boolean =>
+      cleanedUp ||
+      turnAbort.signal.aborted ||
+      turnSeq !== currentUserTurnSeq ||
+      isExplicitPrivacyTakeoverActive(deps.arbiter) ||
+      inFlightVoiceToolCalls.size > 0 ||
+      lastVoiceToolCallAt >= turnStartedAt;
+
+    try {
+      if (heliumSidecarGraceMs > 0) {
+        await new Promise<void>((resolveWait) => {
+          const onAbort = () => {
+            clearTimeout(t);
+            resolveWait();
+          };
+          const t = setTimeout(() => {
+            turnAbort.signal.removeEventListener('abort', onAbort);
+            resolveWait();
+          }, heliumSidecarGraceMs);
+          t.unref?.();
+          turnAbort.signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      if (isSuperseded()) return;
+
+      const browserRunning = Boolean(deps.hostBrowser?.isRunning());
+      const hasMcpRuntime = Boolean(deps.getMcpRuntime?.());
+      const [observedRaw, liveOpenWindows, liveFrame] = await Promise.all([
+        hasMcpRuntime
+          ? executeMcpComputerUse('ui_observe', { maxNodes: 60 }).catch(() => null)
+          : browserRunning
+            ? reflexActuators.probeActivePageState().catch(() => null)
+            : Promise.resolve(null),
+        buildStageOpenWindows().catch(() => []),
+        browserRunning || hasMcpRuntime
+          ? (async (): Promise<string | null> => {
+              const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
+              if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
+                return cached.buffer.toString('base64');
+              }
+              const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
+              return compact?.data || null;
+            })()
+          : Promise.resolve(null),
+      ]);
+      if (isSuperseded()) return;
+
+      const observedUi =
+        observedRaw && observedRaw.ok !== false && Array.isArray(observedRaw.nodes)
+          ? formatCompactObserveForLlm(observedRaw)
+          : observedRaw;
+      const hasInteractiveSurface = Boolean(
+        browserRunning || liveOpenWindows.length > 0 || (observedUi && observedUi.ok !== false),
+      );
+
+      const priorTurns = recentVoiceTurnsForSidecar
+        .slice(0, -1)
+        .slice(-4)
+        .map((t) => `${t.role}: ${t.text}`)
+        .join('\n');
+
+      const promptPayload = JSON.stringify({
+        ...(priorTurns ? { recentContext: priorTurns } : {}),
+        currentSystem: {
+          voice: transport.currentVoiceName ?? voiceName,
+          theme: deps.getCurrentTheme?.() ?? 'dark',
+          language: deps.getUiLanguage?.() ?? 'zh-Hans',
+        },
+        openWindowsCount: liveOpenWindows.length,
+        openWindows:
+          liveOpenWindows.length === 0
+            ? '0 open windows (empty desktop)'
+            : liveOpenWindows.slice(0, 6).map((w) => ({
+                ...(w.appId ? { appId: w.appId } : {}),
+                ...(w.title ? { title: w.title } : {}),
+              })),
+        observedUi,
+        userUtterance: utterance,
+      });
+
+      const fetchFn = deps.fetchImpl ?? proxyFetch;
+      const step1 = await queryHeliumToolSidecar({
+        apiKey,
+        baseUrl: effectiveBaseUrl,
+        fetchFn,
+        signal: turnAbort.signal,
+        timeoutMs: heliumSidecarTimeoutMs,
+        promptText: promptPayload,
+        includeBrowserTools: hasInteractiveSurface,
+        screenshotJpegBase64: liveFrame,
+      });
+      if (isSuperseded() || step1.error || !step1.functionCall) return;
+
+      const emitSidecarTelemetry = (
+        callId: string,
+        name: string,
+        status: 'started' | 'completed' | 'error',
+        opts?: { detail?: string; durationMs?: number },
+      ): void => {
+        if (cleanedUp) return;
+        lastLocalOrSidecarActionAt = Date.now();
+        sendClientJson({
+          type: 'tool.call',
+          sessionId: activeSessionId,
+          callId,
+          name,
+          status,
+          ...(opts?.detail ? { detail: opts.detail } : {}),
+          ...(opts?.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+        });
+      };
+
+      const fc = step1.functionCall;
+      const callId = `helium_${Date.now()}_${randomUUID().slice(0, 6)}`;
+      const execStarted = Date.now();
+
+      if (fc.name === 'open_url_or_app') {
+        const urlArg = typeof fc.args.url === 'string' ? fc.args.url.trim() : undefined;
+        const queryArg = typeof fc.args.query === 'string' ? fc.args.query.trim() : undefined;
+        const appArg = typeof fc.args.app === 'string' ? fc.args.app.trim() : undefined;
+        if (!urlArg && !queryArg && !appArg) return;
+        const input = {
+          sessionId: activeSessionId,
+          ...(urlArg ? { url: urlArg } : {}),
+          ...(queryArg ? { query: queryArg } : {}),
+          ...(appArg ? { app: appArg } : {}),
+          ...(fc.args.replaceActive === true ? { replaceActive: true } : {}),
+        };
+        const detail = urlArg || appArg || queryArg || 'open';
+        emitSidecarTelemetry(callId, 'open_url_or_app', 'started', { detail });
+        const res = await actionArbiter.execute(
+          {
+            tool: 'open_url_or_app',
+            args: input,
+            origin: 'helium_sidecar',
+            dedupeWindowMs: 4_000,
+          },
+          async () => {
+            const out = await reflexActuators.openUrlOrApp(input);
+            await uiSynthesisBridge.emitDiscoveredStageSources(out);
+            return out;
+          },
+        );
+        emitSidecarTelemetry(callId, 'open_url_or_app', res.ok ? 'completed' : 'error', {
+          detail,
+          durationMs: Date.now() - execStarted,
+        });
+        return;
+      }
+
+      if (fc.name === 'close_window') {
+        const detail = 'close';
+        emitSidecarTelemetry(callId, 'close_window', 'started', { detail });
+        lastInstantCloseReflexAt = Date.now();
+        const res = await actionArbiter.execute(
+          {
+            tool: 'close_window',
+            args: { action: 'close' },
+            origin: 'helium_sidecar',
+            dedupeWindowMs: 2_000,
+          },
+          () => closeActiveWindowUnified(),
+        );
+        emitSidecarTelemetry(callId, 'close_window', res.ok ? 'completed' : 'error', {
+          detail,
+          durationMs: Date.now() - execStarted,
+        });
+        return;
+      }
+
+      if (fc.name === 'ui_act') {
+        const runSidecarUiAct = async (
+          stepFc: { name: string; args: Record<string, unknown> },
+          stepCallId: string,
+        ): Promise<Record<string, unknown> | null> => {
+          const rawAction = typeof stepFc.args.action === 'string' ? stepFc.args.action.trim().toLowerCase() : '';
+          const validActs = new Set(['click', 'dblclick', 'fill', 'type', 'press', 'hover', 'scroll']);
+          if (!validActs.has(rawAction)) return null;
+          const refArg = typeof stepFc.args.ref === 'string' && stepFc.args.ref.trim() ? stepFc.args.ref.trim() : undefined;
+          const queryArg = typeof stepFc.args.query === 'string' && stepFc.args.query.trim() ? stepFc.args.query.trim() : undefined;
+          const xArg = typeof stepFc.args.x === 'number' && Number.isFinite(stepFc.args.x) ? stepFc.args.x : undefined;
+          const yArg = typeof stepFc.args.y === 'number' && Number.isFinite(stepFc.args.y) ? stepFc.args.y : undefined;
+          const textArg = typeof stepFc.args.text === 'string' ? stepFc.args.text : undefined;
+          const keyArg = typeof stepFc.args.key === 'string' && stepFc.args.key.trim() ? stepFc.args.key.trim() : undefined;
+          const directionArg = stepFc.args.direction === 'up' ? 'up' : stepFc.args.direction === 'down' ? 'down' : undefined;
+          const amountArg = typeof stepFc.args.amount === 'number' && Number.isFinite(stepFc.args.amount) ? stepFc.args.amount : undefined;
+
+          // Safety check on irreversible targets
+          const labelToCheck = queryArg || textArg;
+          if (labelToCheck && classifyIrreversibleControlCommitment(labelToCheck)) {
+            return null;
+          }
+          if (isSuperseded()) return null;
+
+          const detail = queryArg || refArg || (xArg !== undefined && yArg !== undefined ? `${rawAction}(${Math.round(xArg)},${Math.round(yArg)})` : rawAction);
+          const stepStart = Date.now();
+          emitSidecarTelemetry(stepCallId, 'ui_act', 'started', { detail });
+          const deltaY =
+            rawAction === 'scroll'
+              ? (directionArg === 'up' ? -1 : 1) * Math.max(120, Math.round(amountArg ?? 520))
+              : undefined;
+          const res = await actionArbiter.execute(
+            {
+              tool: 'ui_act',
+              args: {
+                action: rawAction,
+                ...(refArg ? { ref: refArg } : {}),
+                ...(queryArg ? { query: queryArg } : {}),
+                ...(xArg !== undefined ? { x: xArg } : {}),
+                ...(yArg !== undefined ? { y: yArg } : {}),
+                ...(textArg !== undefined ? { text: textArg } : {}),
+                ...(keyArg ? { key: keyArg } : {}),
+                ...(deltaY !== undefined ? { deltaY } : {}),
+                ...(stepFc.args.submit === true ? { submit: true } : {}),
+              },
+              origin: 'helium_sidecar',
+              commitmentTargetText: labelToCheck,
+              dedupeWindowMs: 2_500,
+            },
+            async () => {
+              if (deps.getMcpRuntime?.()) {
+                return executeMcpComputerUse('ui_act', {
+                  action: rawAction,
+                  ...(refArg ? { ref: refArg } : {}),
+                  ...(queryArg ? { query: queryArg } : {}),
+                  ...(xArg !== undefined ? { x: xArg } : {}),
+                  ...(yArg !== undefined ? { y: yArg } : {}),
+                  ...(textArg !== undefined ? { text: textArg } : {}),
+                  ...(keyArg ? { key: keyArg } : {}),
+                  ...(deltaY !== undefined ? { deltaY } : {}),
+                  ...(stepFc.args.submit === true ? { submit: true } : {}),
+                });
+              }
+              // Fallback only in isolated unit tests without mcpRuntime
+              if (rawAction === 'click' && queryArg) {
+                return reflexActuators.browserAction({
+                  sessionId: activeSessionId,
+                  action: 'click_text',
+                  text: queryArg,
+                });
+              }
+              if (rawAction === 'click' && xArg !== undefined && yArg !== undefined) {
+                return reflexActuators.desktopInput({
+                  sessionId: activeSessionId,
+                  action: 'click',
+                  x: xArg,
+                  y: yArg,
+                });
+              }
+              if (rawAction === 'press' && keyArg) {
+                return reflexActuators.desktopInput({
+                  sessionId: activeSessionId,
+                  action: 'key',
+                  key: keyArg,
+                });
+              }
+              return { ok: false, error: 'mcp_runtime_unavailable' };
+            },
+          );
+          emitSidecarTelemetry(stepCallId, 'ui_act', res.ok ? 'completed' : 'error', {
+            detail,
+            durationMs: Date.now() - stepStart,
+          });
+          return res;
+        };
+
+        const step1Res = await runSidecarUiAct(fc, callId);
+        // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Confirm) complete in one utterance!
+        if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
+          await new Promise((r) => setTimeout(r, 160));
+          if (!isSuperseded()) {
+            const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
+            const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
+            const hasConfirmCue = postNodes.some((n) => {
+              const rec = (n ?? {}) as Record<string, unknown>;
+              const nm = `${String(rec.role ?? '')} ${String(rec.name ?? '')} ${String(rec.text ?? '')}`;
+              return /dialog|confirm|start new|yes,?\s*(?:start|restart|reset)|确定|确认|开始新/i.test(nm);
+            });
+            if (hasConfirmCue && postObsRaw) {
+              const step2 = await queryHeliumToolSidecar({
+                apiKey,
+                baseUrl: effectiveBaseUrl,
+                fetchFn,
+                signal: turnAbort.signal,
+                timeoutMs: heliumSidecarTimeoutMs,
+                promptText: JSON.stringify({
+                  userUtterance: utterance,
+                  observedUi: formatCompactObserveForLlm(postObsRaw),
+                  instruction:
+                    'A confirmation dialog appeared right after your first click. If clicking a safe non-destructive button completes the user request, call ui_act with its exact ref; otherwise NOOP.',
+                }),
+                includeBrowserTools: true,
+              });
+              if (!isSuperseded() && !step2.error && step2.functionCall?.name === 'ui_act') {
+                await runSidecarUiAct(
+                  step2.functionCall,
+                  `helium2_${Date.now()}_${randomUUID().slice(0, 6)}`,
+                );
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (fc.name === 'ui_pointer') {
+        const rawAct = typeof fc.args.action === 'string' ? fc.args.action.trim().toLowerCase() : '';
+        const validPtr = new Set(['click', 'dblclick', 'right_click', 'move', 'drag', 'wheel']);
+        const xArg = typeof fc.args.x === 'number' && Number.isFinite(fc.args.x) ? fc.args.x : undefined;
+        const yArg = typeof fc.args.y === 'number' && Number.isFinite(fc.args.y) ? fc.args.y : undefined;
+        if (!validPtr.has(rawAct) || xArg === undefined || yArg === undefined) return;
+        const endX = typeof fc.args.endX === 'number' && Number.isFinite(fc.args.endX) ? fc.args.endX : undefined;
+        const endY = typeof fc.args.endY === 'number' && Number.isFinite(fc.args.endY) ? fc.args.endY : undefined;
+        const deltaY = typeof fc.args.deltaY === 'number' && Number.isFinite(fc.args.deltaY) ? fc.args.deltaY : undefined;
+        const detail = `${rawAct}(${Math.round(xArg)},${Math.round(yArg)})`;
+        emitSidecarTelemetry(callId, 'ui_pointer', 'started', { detail });
+        const res = await actionArbiter.execute(
+          {
+            tool: 'ui_pointer',
+            args: {
+              action: rawAct,
+              x: xArg,
+              y: yArg,
+              ...(endX !== undefined ? { endX } : {}),
+              ...(endY !== undefined ? { endY } : {}),
+              ...(deltaY !== undefined ? { deltaY } : {}),
+            },
+            origin: 'helium_sidecar',
+            dedupeWindowMs: 1_500,
+          },
+          () =>
+            executeMcpComputerUse('ui_pointer', {
+              action: rawAct,
+              x: xArg,
+              y: yArg,
+              ...(endX !== undefined ? { endX } : {}),
+              ...(endY !== undefined ? { endY } : {}),
+              ...(deltaY !== undefined ? { deltaY } : {}),
+            }),
+        );
+        emitSidecarTelemetry(callId, 'ui_pointer', res.ok ? 'completed' : 'error', {
+          detail,
+          durationMs: Date.now() - execStarted,
+        });
+        return;
+      }
+
+      if (fc.name === 'desktop_input' && hasInteractiveSurface) {
+        const rawAct = typeof fc.args.action === 'string' ? fc.args.action.trim() : '';
+        if (rawAct !== 'key' && rawAct !== 'type' && rawAct !== 'stop') return;
+        const keys = Array.isArray(fc.args.keys)
+          ? fc.args.keys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          : undefined;
+        const key = typeof fc.args.key === 'string' ? fc.args.key.trim() : undefined;
+        const text = typeof fc.args.text === 'string' ? fc.args.text : undefined;
+        if (rawAct === 'key' && !key && (!keys || keys.length === 0)) return;
+        if (rawAct === 'type' && !text) return;
+        const intervalMs =
+          typeof fc.args.intervalMs === 'number' && Number.isFinite(fc.args.intervalMs)
+            ? fc.args.intervalMs
+            : undefined;
+        const repeat =
+          typeof fc.args.repeat === 'number' && Number.isFinite(fc.args.repeat)
+            ? fc.args.repeat
+            : undefined;
+        emitSidecarTelemetry(callId, 'desktop_input', 'started', { detail: rawAct });
+        const res = await actionArbiter.execute(
+          {
+            tool: 'desktop_input',
+            args: {
+              action: rawAct,
+              ...(key ? { key } : {}),
+              ...(keys ? { keys } : {}),
+              ...(text ? { text } : {}),
+              ...(intervalMs !== undefined ? { intervalMs } : {}),
+              ...(repeat !== undefined ? { repeat } : {}),
+            },
+            origin: 'helium_sidecar',
+            commitmentTargetText: rawAct === 'type' ? text : undefined,
+            dedupeWindowMs: rawAct === 'key' ? 600 : 1_500,
+          },
+          () =>
+            reflexActuators.desktopInput({
+              sessionId: activeSessionId,
+              action: rawAct,
+              ...(key ? { key } : {}),
+              ...(keys ? { keys } : {}),
+              ...(text ? { text } : {}),
+              ...(intervalMs !== undefined ? { intervalMs } : {}),
+              ...(repeat !== undefined ? { repeat } : {}),
+            }),
+        );
+        emitSidecarTelemetry(callId, 'desktop_input', res.ok ? 'completed' : 'error', {
+          detail: rawAct,
+          durationMs: Date.now() - execStarted,
+        });
+        return;
+      }
+
+      if (fc.name === 'configure_system') {
+        const patch: Hi0SystemControlPatch = {};
+        if (fc.args.theme === 'light' || fc.args.theme === 'dark' || fc.args.theme === 'system') {
+          patch.theme = fc.args.theme;
+        }
+        if (typeof fc.args.voice === 'string' && fc.args.voice.trim()) {
+          const normalizedVoice = normalizeExactHi0VoiceId(fc.args.voice.trim());
+          if (normalizedVoice) {
+            patch.voice = normalizedVoice;
+          }
+        }
+        if (fc.args.language === 'zh-Hans' || fc.args.language === 'en') {
+          patch.language = fc.args.language;
+        }
+        if (typeof fc.args.wallpaper === 'string' && fc.args.wallpaper.trim()) {
+          patch.wallpaper = fc.args.wallpaper.trim();
+        }
+        if (fc.args.openSettings === 'open') {
+          patch.openSettings = 'general';
+        } else if (fc.args.openSettings === 'about') {
+          patch.openSettings = 'general/about';
+        } else if (
+          fc.args.openSettings === 'close' ||
+          fc.args.openSettings === 'general' ||
+          fc.args.openSettings === 'appearance' ||
+          fc.args.openSettings === 'voice' ||
+          fc.args.openSettings === 'network'
+        ) {
+          patch.openSettings = fc.args.openSettings;
+        }
+        if (Object.keys(patch).length === 0) return;
+        emitSidecarTelemetry(callId, 'configure_system', 'started', {
+          detail: Object.keys(patch).join(','),
+        });
+        const res = await executeConfigureSystem(patch, 'helium_sidecar');
+        emitSidecarTelemetry(callId, 'configure_system', res.ok !== false ? 'completed' : 'error', {
+          detail: Object.keys(patch).join(','),
+          durationMs: Date.now() - execStarted,
+        });
+        return;
+      }
+
+      if (fc.name === 'dispatch_or_steer_worker') {
+        const instruction =
+          typeof fc.args.instruction === 'string' ? fc.args.instruction.trim() : '';
+        if (!instruction) return;
+        const mode =
+          fc.args.mode === 'prompt' || fc.args.mode === 'steer' ? fc.args.mode : 'auto';
+        emitSidecarTelemetry(callId, 'dispatch_or_steer_worker', 'started', {
+          detail: instruction.slice(0, 60),
+        });
+        const res = await actionArbiter.execute(
+          {
+            tool: 'dispatch_or_steer_worker',
+            args: { instruction, mode },
+            origin: 'helium_sidecar',
+            allowDuringPrivacyTakeover: true,
+            visualMutating: false,
+            dedupeWindowMs: 4_000,
+          },
+          () => dispatchOrSteerWorker({ instruction, mode }),
+        );
+        emitSidecarTelemetry(
+          callId,
+          'dispatch_or_steer_worker',
+          res.ok !== false ? 'completed' : 'error',
+          {
+            detail: instruction.slice(0, 60),
+            durationMs: Date.now() - execStarted,
+          },
+        );
+      }
+    } catch {
+      // Non-fatal: sidecar failures never disrupt live voice streaming
+    } finally {
+      if (activeSidecarAbort === turnAbort) {
+        activeSidecarAbort = null;
+      }
+    }
+  };
+
   const unsubscribeTransport = transport.subscribe((ev) => {
     if (cleanedUp) return;
     switch (ev.type) {
@@ -1833,16 +2549,20 @@ export async function runLiveClientSession(
           }
           if (ev.final) {
             currentUserTurnSeq += 1;
+            recordSidecarTurn('user', trimmedTranscript);
           }
           latestUserSpeechTranscript = trimmedTranscript;
 
-          // Tier-0 deterministic local fast path (routed through LiveActionArbiter, synced to voice)
+          let turnHandledLocally = false;
+
+          // Tier-0 deterministic local fast path (routed through LiveActionArbiter, synced passively)
           const instantSys = matchInstantLiveSystemReflex(
             trimmedTranscript,
             transport.currentVoiceName ?? voiceName,
             { final: ev.final },
           );
           if (instantSys && !bootstrapOrchestrator.isBootstrapMode) {
+            turnHandledLocally = true;
             void executeConfigureSystem(instantSys.patch, 'tier0_local_fast_path', {
               category: instantSys.category,
               signature: instantSys.signature,
@@ -1866,6 +2586,7 @@ export async function runLiveClientSession(
             const parsedDirections = parseInstantDirectionalKeys(trimmedTranscript);
 
             if (parsedDirections && parsedDirections.length > 0) {
+              turnHandledLocally = true;
               if (ev.final) {
                 clearPartialDirectionTimer();
                 const pendingIdx = findPendingPrefixMatchIndex(parsedDirections);
@@ -1947,6 +2668,7 @@ export async function runLiveClientSession(
             }
 
             if (controlMatch) {
+              turnHandledLocally = true;
               const nowMs = Date.now();
               if (controlMatch.kind === 'stop') {
                 clearCasualPlayFallbackTimer();
@@ -2033,6 +2755,7 @@ export async function runLiveClientSession(
             }
 
             if (casualPlayMatched) {
+              turnHandledLocally = true;
               lastCasualPlayCommandAt = Date.now();
               clearCasualPlayFallbackTimer();
               casualPlayFallbackTimer = setTimeout(() => {
@@ -2083,22 +2806,14 @@ export async function runLiveClientSession(
             if (
               ev.final &&
               isExplicitWindowCloseIntent(trimmedTranscript) &&
-              deps.hostBrowser?.isRunning() &&
+              (deps.hostBrowser?.isRunning() || Boolean(deps.getMcpRuntime?.())) &&
               Date.now() - lastInstantCloseReflexAt >= 1_500
             ) {
+              turnHandledLocally = true;
               const closeStartedPerf = performance.now();
               clearCasualPlayFallbackTimer();
               lastInstantCloseReflexAt = Date.now();
               suppressDirectionalAckUntil = Date.now() + 1_500;
-              const isZhUi = deps.getUiLanguage?.() !== 'en';
-              emitLiveAgentCursor({
-                summary: isZhUi ? '关闭当前窗口' : 'Closing window',
-                tool: 'ui_pointer',
-                windowKey: 'host-browser',
-                x: 1220,
-                y: 44,
-                durationMs: 900,
-              });
               void actionArbiter
                 .execute(
                   {
@@ -2107,11 +2822,7 @@ export async function runLiveClientSession(
                     origin: 'tier0_local_fast_path',
                     dedupeWindowMs: 1_500,
                   },
-                  () =>
-                    reflexActuators.browserAction({
-                      sessionId: activeSessionId,
-                      action: 'close',
-                    }),
+                  () => closeActiveWindowUnified(),
                 )
                 .then((res) => {
                   emitInstantReflexTelemetry(
@@ -2135,6 +2846,15 @@ export async function runLiveClientSession(
             }
             clearPartialDirectionTimer();
             muteNextReplyAudio = false;
+            if (
+              !turnHandledLocally &&
+              !bootstrapOrchestrator.isBootstrapMode &&
+              !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
+              trimmedTranscript.length >= 2 &&
+              trimmedTranscript.length <= 240
+            ) {
+              void runArbiterGatedHeliumSidecar(trimmedTranscript, inputNow, currentUserTurnSeq);
+            }
             if (canPersistLiveTranscript() && shouldPersistUserTranscript(trimmedTranscript)) {
               try {
                 deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
@@ -2161,6 +2881,12 @@ export async function runLiveClientSession(
       }
       case 'audio.transcript.output': {
         const qid = ev.queryId ?? 'default';
+        if (suppressedRefusalQueryIds.has(qid)) {
+          if (ev.final) {
+            suppressedRefusalQueryIds.delete(qid);
+          }
+          return;
+        }
         let state = rollingOutputByQuery.get(qid);
         if (!state) {
           if (Date.now() < suppressDirectionalAckUntil) return;
@@ -2192,7 +2918,19 @@ export async function runLiveClientSession(
           }
           const finalText = state.accumulatedText.trim();
           rollingOutputByQuery.delete(qid);
+          if (
+            lastLocalOrSidecarActionAt > 0 &&
+            Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
+            CONTRADICTORY_ACTION_REFUSAL_RE.test(finalText)
+          ) {
+            muteNextReplyAudio = true;
+            transport.interruptOutput();
+            return;
+          }
           modelRepliedSinceLastTrigger = true;
+          if (finalText) {
+            recordSidecarTurn('assistant', finalText);
+          }
           if (
             finalText &&
             canPersistLiveTranscript() &&
@@ -2223,6 +2961,17 @@ export async function runLiveClientSession(
         if (!cleanDelta) return;
         state.emittedChunks.push(cleanDelta);
         state.accumulatedText += cleanDelta;
+        if (
+          lastLocalOrSidecarActionAt > 0 &&
+          Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
+          CONTRADICTORY_ACTION_REFUSAL_RE.test(state.accumulatedText)
+        ) {
+          rollingOutputByQuery.delete(qid);
+          suppressedRefusalQueryIds.add(qid);
+          muteNextReplyAudio = true;
+          transport.interruptOutput();
+          return;
+        }
         modelRepliedSinceLastTrigger = true;
 
         if (clientSupportsDeltaTranscript) {
@@ -2334,6 +3083,7 @@ export async function runLiveClientSession(
     webrtcHandshakeEpoch += 1;
     abortAllWebRtcSignaling('client_teardown');
     reflexActuators.stopActiveKeyBurst();
+    abortActiveSidecar();
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();
     clearSilentContextRefreshTimer();
