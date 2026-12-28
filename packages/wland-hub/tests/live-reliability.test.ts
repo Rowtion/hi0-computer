@@ -456,8 +456,15 @@ describe('live reliability: timeouts, guarded races, and vision lease recovery',
           windows: () => [{ id: 'w1', hidden: false, minimized: false, width: 1280, height: 800 }],
           screenshotEncoded: async () => {
             shadowFallbackCalls += 1;
+            const frame = Buffer.alloc(64, (shadowFallbackCalls * 37) & 0xff);
+            frame[0] = 0xff;
+            frame[1] = 0xd8;
+            frame[2] = 0xff;
+            frame[3] = 0xe0;
+            frame[frame.length - 2] = 0xff;
+            frame[frame.length - 1] = 0xd9;
             return {
-              data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]),
+              data: frame,
               mimeType: 'image/jpeg',
               width: 640,
               height: 400,

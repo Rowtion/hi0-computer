@@ -8,18 +8,11 @@ import {
   type IconButtonProps,
 } from "../components/arc/button/button";
 import { Input as BaseInput } from "../components/arc/input/input";
-import {
-  Textarea as BaseTextarea,
-  type TextareaProps,
-} from "../components/arc/textarea/textarea";
-import {
-  PasswordField as BasePasswordField,
-  type PasswordFieldProps,
-} from "../components/arc/password-field/password-field";
+import { Textarea as BaseTextarea } from "../components/arc/textarea/textarea";
+import { PasswordField as BasePasswordField } from "../components/arc/password-field/password-field";
 import {
   Select as BaseSelect,
   type SelectOption,
-  type SelectProps,
 } from "../components/arc/select/select";
 import { Switch as BaseSwitch } from "../components/arc/switch/switch";
 import { Checkbox as BaseCheckbox } from "../components/arc/checkbox/checkbox";
@@ -34,7 +27,6 @@ import {
 import { Tooltip as BaseTooltip } from "../components/arc/tooltip/tooltip";
 import {
   ExpandingSearch as BaseExpandingSearch,
-  type ExpandingSearchItem,
   type ExpandingSearchProps,
 } from "../components/arc/expanding-search/expanding-search";
 import { Badge as BaseBadge } from "../vendor/arc/registry/components/badge/badge";
@@ -42,25 +34,16 @@ import { Alert as BaseAlert } from "../vendor/arc/registry/components/alert/aler
 import "./arc.css";
 
 export { motionTokens } from "../components/arc/motion-tokens";
-export {
-  LiveAnnouncerProvider,
-  useLiveAnnouncer,
-  type AnnounceOptions,
-  type AnnouncePoliteness,
-} from "./live-announcer";
+export { LiveAnnouncerProvider, useLiveAnnouncer } from "./live-announcer";
 export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
 export type {
   ButtonProps,
-  ExpandingSearchItem,
   ExpandingSearchProps,
   IconButtonProps,
   OverlayDialogProps,
-  PasswordFieldProps,
   SelectOption,
-  SelectProps,
-  TextareaProps,
 };
 export {
   ChromeButton,
@@ -73,12 +56,7 @@ export {
   ToggleButton,
   ResourceMeter,
   useRovingList,
-  type ChromeButtonProps,
   type DisclosureButtonProps,
-  type VisuallyHiddenProps,
-  type StatusBadgeProps,
-  type ToggleButtonProps,
-  type ResourceMeterProps,
 } from "./a11y-primitives";
 
 export function Button(props: ButtonProps) {

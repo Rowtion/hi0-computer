@@ -10,7 +10,7 @@ import {
   requestMcpViewerTokenRefresh,
 } from '../lib/hub-auth';
 
-export type BrowserBackendKind = 'host-cdp';
+type BrowserBackendKind = 'host-cdp';
 export type HostBrowserActiveSurface = 'host-browser' | 'wayland' | null;
 export type HostBrowserUnavailableReason =
   | 'no_host_browser'
@@ -36,7 +36,7 @@ export interface HostBrowserContextRequest {
   viewportY: number;
 }
 
-export interface HostBrowserStatusResponse {
+interface HostBrowserStatusResponse {
   ok: boolean;
   backend: BrowserBackendKind | string;
   available: boolean;
@@ -68,7 +68,26 @@ export interface HostBrowserCursorMessage {
   x: number;
   y: number;
   action?: string;
+  sessionId?: string;
+  client?: string;
+  targetId?: string;
   ts: number;
+}
+
+/**
+ * Synchronize the user's active Virtual Desktop focus (`session:<id>`, `client:<id>`, `home`, or `null`)
+ * to Hub's HostBrowserManager so background desktops never hijack the active screencast tab.
+ */
+export async function syncHostBrowserViewerFocus(ownerKey: string | null): Promise<void> {
+  try {
+    await hubFetch('/api/browser/viewer-focus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerKey }),
+    });
+  } catch {
+    // Non-fatal if browser is not running or Hub temporarily unreachable
+  }
 }
 
 export interface ContainedRect {
@@ -376,7 +395,11 @@ export function resolveHostBrowserPointerHighlight(opts: {
   if (!opts.isHostBrowserMode || !opts.browserVisible) {
     return null;
   }
-  if (opts.isAgentControl && opts.actionHighlight && !opts.targetsNonBrowserWayland) {
+  if (
+    opts.actionHighlight &&
+    opts.actionHighlight.windowKey !== 'stage' &&
+    !opts.targetsNonBrowserWayland
+  ) {
     return opts.actionHighlight;
   }
   if (opts.hostBrowserCursor) {

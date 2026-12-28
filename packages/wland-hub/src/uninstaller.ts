@@ -25,6 +25,13 @@ import {
   type VmRuntimeKind,
 } from './platform.js';
 import { resolveVmRuntimeKind } from './vm-driver-factory.js';
+import {
+  detectWindowsWslRuntime,
+  execWslCommand,
+  isWslBinaryPath,
+  resolveModernWslBinary,
+  type WslRuntimePrecheckFn,
+} from './wsl-runtime-probe.js';
 
 export interface UninstallExecResult {
   ok: boolean;
@@ -124,6 +131,7 @@ export interface UninstallerDeps {
   shellPid?: number | null;
   rmFn?: UninstallerRmFn;
   execFn?: (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult>;
+  precheckWslRuntimeFn?: WslRuntimePrecheckFn;
   spawnDetachedCleanupFn?: (args: {
     shellPid: number | null;
     appBundlePath: string | null;
@@ -136,16 +144,6 @@ const DEFAULT_IMAGE_NAME = 'hi0-runtime:v1';
 const REPO_SENTINEL_FILES = ['.git', 'package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'] as const;
 const WIN_ACTIVE_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
 
-function resolveWslExecutableForWin(env: NodeJS.ProcessEnv): string {
-  const pf = env.ProgramFiles || 'C:\\Program Files';
-  const modernWsl = join(pf, 'WSL', 'wsl.exe');
-  const modernSvc = join(pf, 'WSL', 'wslservice.exe');
-  if (existsSync(modernWsl) && existsSync(modernSvc)) {
-    return modernWsl;
-  }
-  return 'wsl.exe';
-}
-
 export function makeDefaultExecFn(
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
@@ -155,45 +153,68 @@ export function makeDefaultExecFn(
     options?: HostCommandOptions,
   ) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }> = execHostCommand,
 ): (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult> {
-  const toolEnv =
-    platform === 'win32' ? { ...buildHostToolEnv(env, platform), WSL_UTF8: '1' } : buildHostToolEnv(env, platform);
-  return (file, args, timeoutMs = 15_000) => {
-    const isWsl = platform === 'win32' && file === 'wsl.exe';
-    const resolvedFile = isWsl ? resolveWslExecutableForWin(env) : file;
-    const decode = (val: Buffer | string | undefined): string =>
-      (isWsl ? decodeWslOutput(val ?? '') : String(val ?? '')).trim();
-    const execPromise = isWsl
-      ? execFileFn(resolvedFile, args, {
-          timeout: timeoutMs,
+  const toolEnv = buildHostToolEnv(env, platform);
+  return async (file, args, timeoutMs = 15_000): Promise<UninstallExecResult> => {
+    const isWsl = platform === 'win32' && isWslBinaryPath(file);
+    const resolvedFile =
+      isWsl && file.trim().toLowerCase() === 'wsl.exe' ? resolveModernWslBinary(env) : file;
+
+    if (isWsl) {
+      try {
+        const { stdout, stderr } = await execWslCommand(resolvedFile, args, {
+          timeoutMs,
           env: toolEnv,
-          windowsHide: true,
-          encoding: 'buffer',
-        })
-      : execFileFn(resolvedFile, args, {
-          timeout: timeoutMs,
-          env: toolEnv,
-          windowsHide: true,
+          execFileFn,
         });
-    return execPromise
-      .then(({ stdout, stderr }) => ({
-        ok: true,
-        stdout: decode(stdout),
-        stderr: decode(stderr),
-      }))
-      .catch((err: unknown) => {
+        return {
+          ok: true,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+        };
+      } catch (err: unknown) {
         const e = err as {
           stdout?: Buffer | string;
           stderr?: Buffer | string;
           message?: string;
-          code?: string;
+          code?: string | number | null;
         };
         return {
           ok: false,
-          stdout: decode(e?.stdout),
-          stderr: decode(e?.stderr),
-          error: e?.code === 'ENOENT' ? `${resolvedFile} not found` : (e?.message ?? String(err)),
+          stdout: decodeWslOutput(e?.stdout ?? '').trim(),
+          stderr: decodeWslOutput(e?.stderr ?? '').trim(),
+          error:
+            e?.code === 'ENOENT'
+              ? `${resolvedFile} not found`
+              : decodeWslOutput(e?.message ?? String(err)).trim(),
         };
+      }
+    }
+
+    try {
+      const { stdout, stderr } = await execFileFn(resolvedFile, args, {
+        timeout: timeoutMs,
+        env: toolEnv,
+        windowsHide: true,
       });
+      return {
+        ok: true,
+        stdout: String(stdout ?? '').trim(),
+        stderr: String(stderr ?? '').trim(),
+      };
+    } catch (err: unknown) {
+      const e = err as {
+        stdout?: Buffer | string;
+        stderr?: Buffer | string;
+        message?: string;
+        code?: string;
+      };
+      return {
+        ok: false,
+        stdout: String(e?.stdout ?? '').trim(),
+        stderr: String(e?.stderr ?? '').trim(),
+        error: e?.code === 'ENOENT' ? `${resolvedFile} not found` : (e?.message ?? String(err)),
+      };
+    }
   };
 }
 
@@ -514,6 +535,20 @@ function resolveInstalledSkillDirs(homeDir: string): string[] {
   });
 }
 
+function isManagedHi0Image(imageRef: string): boolean {
+  const trimmed = imageRef.trim();
+  if (!trimmed) return false;
+  const lastSlash = trimmed.lastIndexOf('/');
+  const leaf = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+  return /^(?:hi0-runtime|hi0-snapshot|hi0-rollback)(?:[:@]|$)/i.test(leaf);
+}
+
+function hasExplicitImageTagOrDigest(name: string): boolean {
+  const lastSlash = name.lastIndexOf('/');
+  const leaf = lastSlash >= 0 ? name.slice(lastSlash + 1) : name;
+  return leaf.includes(':') || leaf.includes('@');
+}
+
 function parseAppleContainerIds(listStdout: string, vmName: string): string[] {
   const ids = new Set<string>();
   const targetLower = vmName.toLowerCase();
@@ -526,7 +561,7 @@ function parseAppleContainerIds(listStdout: string, vmName: string): string[] {
     if (
       id.toLowerCase() === targetLower ||
       id.toLowerCase() === 'hi0-computer' ||
-      /hi0-runtime/i.test(image)
+      isManagedHi0Image(image)
     ) {
       ids.add(id);
     }
@@ -538,12 +573,17 @@ function parseAppleContainerImages(imageLsStdout: string): string[] {
   const refs = new Set<string>();
   for (const line of imageLsStdout.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed || /^NAME\s+/i.test(trimmed)) continue;
+    if (!trimmed || /^NAME(?:\s+|$)/i.test(trimmed)) continue;
     const cols = trimmed.split(/\s+/);
     const name = cols[0] ?? '';
     const tag = cols[1] ?? '';
-    if (!/hi0-runtime/i.test(name)) continue;
-    refs.add(tag && tag !== '<none>' ? `${name}:${tag}` : name);
+    const ref = hasExplicitImageTagOrDigest(name)
+      ? name.replace(/:<none>$/i, '')
+      : tag && tag !== '<none>'
+        ? `${name}:${tag}`
+        : name;
+    if (!isManagedHi0Image(ref)) continue;
+    refs.add(ref);
   }
   return Array.from(refs);
 }
@@ -575,16 +615,8 @@ function parseDockerImageRefs(stdout: string): string[] {
   return Array.from(refs);
 }
 
-function defaultSpawnDetachedMacCleanup(args: {
-  shellPid: number | null;
-  appBundlePath: string | null;
-  baseDataDir: string | null;
-}): void {
-  const scriptPath = join(
-    tmpdir(),
-    `hi0-uninstall-${process.pid}-${randomBytes(12).toString('hex')}.sh`,
-  );
-  const script = [
+export function buildDetachedMacCleanupScript(): string {
+  return [
     '#!/bin/sh',
     'SHELL_PID="$1"',
     'APP_BUNDLE="$2"',
@@ -593,9 +625,11 @@ function defaultSpawnDetachedMacCleanup(args: {
     'sleep 0.7',
     'if [ -n "$SHELL_PID" ] && [ "$SHELL_PID" -gt 1 ] 2>/dev/null; then',
     '  kill -TERM "$SHELL_PID" 2>/dev/null || true',
-    '  for _ in 1 2 3 4 5 6 7 8 9 10; do',
+    '  i=0',
+    '  while [ "$i" -lt 32 ]; do',
     '    kill -0 "$SHELL_PID" 2>/dev/null || break',
     '    sleep 0.25',
+    '    i=$((i + 1))',
     '  done',
     'fi',
     'if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then',
@@ -607,6 +641,18 @@ function defaultSpawnDetachedMacCleanup(args: {
     'rm -f "$SELF" 2>/dev/null || true',
     '',
   ].join('\n');
+}
+
+function defaultSpawnDetachedMacCleanup(args: {
+  shellPid: number | null;
+  appBundlePath: string | null;
+  baseDataDir: string | null;
+}): void {
+  const scriptPath = join(
+    tmpdir(),
+    `hi0-uninstall-${process.pid}-${randomBytes(12).toString('hex')}.sh`,
+  );
+  const script = buildDetachedMacCleanupScript();
   writeFileSync(scriptPath, script, { flag: 'wx', mode: 0o700 });
   spawnDetachedSafely(
     '/bin/sh',
@@ -628,10 +674,10 @@ function defaultSpawnDetachedMacCleanup(args: {
   );
 }
 
-export async function inspectUninstallPlan(
+async function inspectUninstallPlanInternal(
   deps: UninstallerDeps = {},
   options: Pick<UninstallOptions, 'externalUninstall'> = {},
-): Promise<UninstallPlan> {
+): Promise<{ plan: UninstallPlan; wslBin: string }> {
   const externalUninstall = Boolean(options.externalUninstall);
   const platform = deps.platform ?? process.platform;
   const homeDir = deps.homeDir ?? homedir();
@@ -650,6 +696,7 @@ export async function inspectUninstallPlan(
   let images: string[] = [];
   let appleContainerInstalled = false;
   let appleContainerUninstallCommand: string | null = null;
+  let wslBin = 'wsl.exe';
 
   if (runtimeKind === 'apple-container') {
     const ver = await execFn('container', ['--version'], 5_000);
@@ -666,24 +713,37 @@ export async function inspectUninstallPlan(
         : 'brew uninstall --cask container';
     }
   } else if (runtimeKind === 'wsl2') {
-    const list = await execFn('wsl.exe', ['-l', '-q'], 6_000);
-    if (list.ok) {
-      const distros = decodeWslOutput(list.stdout)
-        .split(/\r?\n/)
-        .map((s) => s.replace(/^\uFEFF/, '').trim())
-        .filter(Boolean);
-      const vmLower = vmName.toLowerCase();
-      containers = distros.filter((d) => {
-        const lower = d.toLowerCase();
-        return (
-          lower === vmLower ||
-          lower.startsWith(`${vmLower}-`) ||
-          lower === 'hi0-computer' ||
-          lower === 'hi0computer' ||
-          lower.startsWith('hi0computer-') ||
-          lower === 'hi0-space'
-        );
-      });
+    let canQueryWsl = true;
+    if (deps.precheckWslRuntimeFn || (platform === 'win32' && !deps.execFn)) {
+      const precheck = await (deps.precheckWslRuntimeFn
+        ? deps.precheckWslRuntimeFn()
+        : detectWindowsWslRuntime(env));
+      if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
+        canQueryWsl = false;
+      } else if (precheck.modernWslExePath) {
+        wslBin = precheck.modernWslExePath;
+      }
+    }
+    if (canQueryWsl) {
+      const list = await execFn(wslBin, ['-l', '-q'], 6_000);
+      if (list.ok) {
+        const distros = decodeWslOutput(list.stdout)
+          .split(/\r?\n/)
+          .map((s) => s.replace(/^\uFEFF/, '').trim())
+          .filter(Boolean);
+        const vmLower = vmName.toLowerCase();
+        containers = distros.filter((d) => {
+          const lower = d.toLowerCase();
+          return (
+            lower === vmLower ||
+            lower.startsWith(`${vmLower}-`) ||
+            lower === 'hi0-computer' ||
+            lower === 'hi0computer' ||
+            lower.startsWith('hi0computer-') ||
+            lower === 'hi0-space'
+          );
+        });
+      }
     }
   } else {
     const bin = runtimeKind === 'podman' ? 'podman' : 'docker';
@@ -749,24 +809,35 @@ export async function inspectUninstallPlan(
   );
 
   return {
-    platform,
-    runtimeKind,
-    vmName,
-    imageName,
-    containers,
-    images,
-    connectedMcpClients,
-    installedSkillDirs,
-    appDataPaths,
-    workspaceDir,
-    workspaceExists,
-    workspaceBytes,
-    workspaceProtectedReason,
-    appBundlePath,
-    appleContainerInstalled,
-    appleContainerUninstallCommand,
-    estimatedAppDataBytes,
+    plan: {
+      platform,
+      runtimeKind,
+      vmName,
+      imageName,
+      containers,
+      images,
+      connectedMcpClients,
+      installedSkillDirs,
+      appDataPaths,
+      workspaceDir,
+      workspaceExists,
+      workspaceBytes,
+      workspaceProtectedReason,
+      appBundlePath,
+      appleContainerInstalled,
+      appleContainerUninstallCommand,
+      estimatedAppDataBytes,
+    },
+    wslBin,
   };
+}
+
+export async function inspectUninstallPlan(
+  deps: UninstallerDeps = {},
+  options: Pick<UninstallOptions, 'externalUninstall'> = {},
+): Promise<UninstallPlan> {
+  const { plan } = await inspectUninstallPlanInternal(deps, options);
+  return plan;
 }
 
 export async function executeUninstall(
@@ -787,7 +858,7 @@ export async function executeUninstall(
   const env = deps.env ?? process.env;
   const hubUrl = (deps.hubUrl ?? env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL).replace(/\/+$/, '');
   const execFn = deps.execFn ?? makeDefaultExecFn(platform, env);
-  const plan = await inspectUninstallPlan(deps, { externalUninstall });
+  const { plan, wslBin } = await inspectUninstallPlanInternal(deps, { externalUninstall });
 
   const steps: UninstallStepResult[] = [];
   const errors: string[] = [];
@@ -824,7 +895,7 @@ export async function executeUninstall(
       }
 
       if (plan.images.length === 0) {
-        steps.push({ id: 'runtime-images', status: 'skipped', detail: 'No hi0-runtime images found' });
+        steps.push({ id: 'runtime-images', status: 'skipped', detail: 'No Hi0 images found' });
       } else if (dryRun) {
         steps.push({
           id: 'runtime-images',
@@ -861,11 +932,11 @@ export async function executeUninstall(
       } else {
         const wslErrors: string[] = [];
         for (const distro of plan.containers) {
-          await execFn('wsl.exe', ['--terminate', distro], 15_000);
-          let unreg = await execFn('wsl.exe', ['--unregister', distro], 30_000);
+          await execFn(wslBin, ['--terminate', distro], 15_000);
+          let unreg = await execFn(wslBin, ['--unregister', distro], 30_000);
           if (!unreg.ok) {
             await new Promise((r) => setTimeout(r, 600));
-            unreg = await execFn('wsl.exe', ['--unregister', distro], 30_000);
+            unreg = await execFn(wslBin, ['--unregister', distro], 30_000);
           }
           if (!unreg.ok) wslErrors.push(`${distro}: ${unreg.error || unreg.stderr}`);
         }

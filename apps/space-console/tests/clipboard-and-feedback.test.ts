@@ -234,9 +234,7 @@ test('optimistic state rollback and global ActionFeedbackProvider are wired acro
   assert.match(appSrc, /const prevWallpaperUrl = customWallpaperUrl;/, 'handleRemoveCustomWallpaper must snapshot wallpaper');
   assert.match(appSrc, /feedback\.agentControlFailed/, 'App.tsx agent control handlers must warn on failure');
   assert.match(appSrc, /feedback\.wallpaperUploadFailed/, 'handleWallpaperFile must warn on failure');
-
-  const drawerSrc = readFileSync(join(SRC_DIR, 'agent-island/AgentActivityDrawer.tsx'), 'utf8');
-  assert.match(drawerSrc, /feedback\.allowDomainFailed/, 'handleAllowBlockedDomain must warn on failure');
+  assert.match(appSrc, /feedback\.allowDomainFailed/, 'handleAllowBlockedDomain must warn on failure');
 });
 
 test('WlandStage bridges guest clipboard reads through copyTextToClipboard and skips sync during agent control', () => {

@@ -3,9 +3,10 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { DockerVmDriver } from '../src/docker-vm-driver.js';
 import { createHubServer } from '../src/server.js';
@@ -969,4 +970,409 @@ test('Pre-warmed first execShell() avoids cold-start supervisor boot latency', a
     warmVm.closeShellDispatcher();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function unresponsiveAbortShellSupervisorSpec(pidFile: string): GuestExecSpec {
+  const script = `
+import json, os, sys
+with open(${JSON.stringify(pidFile)}, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+    f.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    t = msg.get("type")
+    if t == "init":
+        sys.stdout.write("__HI0_SH_READY__ {}\\n")
+        sys.stdout.flush()
+    elif t == "abort":
+        # Intentionally ignore abort frames to simulate a wedged supervisor
+        continue
+    elif t == "run":
+        continue
+`;
+  return {
+    command: 'python3',
+    args: ['-u', '-c', script],
+    env: process.env,
+  };
+}
+
+test('ShellDispatcher tears down unresponsive supervisor on abort fallback, triggers onFailure, and recovers on next execute', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-abort-teardown-'));
+  const pidFile1 = join(dir, 'wedged-1.pid');
+  const pidFile2 = join(dir, 'wedged-2.pid');
+  const failureReasons: string[] = [];
+  let spawnNum = 0;
+
+  const dispatcher = new ShellDispatcher(
+    (runnerPyCode) => {
+      spawnNum += 1;
+      if (spawnNum === 1) return unresponsiveAbortShellSupervisorSpec(pidFile1);
+      if (spawnNum === 3) return unresponsiveAbortShellSupervisorSpec(pidFile2);
+      return localPythonSpawnSpec(runnerPyCode);
+    },
+    {
+      idleTimeoutMs: 60_000,
+      onFailure: (reason) => failureReasons.push(reason),
+    },
+  );
+
+  try {
+    // 1. Timeout on wedged supervisor -> settles with 124, kills child, clears readyPromise, calls onFailure
+    const timeoutRes = await dispatcher.execute('sleep 30', {
+      cwd: dir,
+      timeoutMs: 120,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(timeoutRes.exitCode, 124);
+    assert.match(timeoutRes.stderr, /Command timed out after 120ms/);
+    assert.equal(dispatcher.stats().alive, false);
+    assert.equal((dispatcher as unknown as { readyPromise: unknown }).readyPromise, null);
+    assert.ok(failureReasons.length >= 1, 'Expected onFailure callback on wedged timeout teardown');
+    const wedgedPid1 = Number(readFileSync(pidFile1, 'utf8').trim());
+    assert.equal(await waitForPidDead(wedgedPid1), true, 'Wedged supervisor must be killed');
+
+    // 2. Next command spawns fresh healthy supervisor and succeeds
+    const recovered1 = await dispatcher.execute('echo recovered-after-timeout', {
+      cwd: dir,
+      timeoutMs: 5_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(recovered1.exitCode, 0);
+    assert.equal(recovered1.stdout.trim(), 'recovered-after-timeout');
+    assert.equal(dispatcher.stats().spawns, 2);
+
+    // 3. AbortSignal on wedged supervisor -> settles with 130, tears down, and recovers on next execute
+    dispatcher.reset();
+    await dispatcher.warmup();
+    const failuresBeforeAbort = failureReasons.length;
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 100);
+    const abortRes = await dispatcher.execute('sleep 30', {
+      cwd: dir,
+      timeoutMs: 15_000,
+      maxBytes: 1024 * 1024,
+      signal: ac.signal,
+    });
+    assert.equal(abortRes.exitCode, 130);
+    assert.match(abortRes.stderr, /Job cancelled/);
+    assert.equal(dispatcher.stats().alive, false);
+    assert.ok(failureReasons.length > failuresBeforeAbort, 'Expected onFailure on wedged abort teardown');
+    const wedgedPid2 = Number(readFileSync(pidFile2, 'utf8').trim());
+    assert.equal(await waitForPidDead(wedgedPid2), true, 'Second wedged supervisor must be killed');
+
+    const recovered2 = await dispatcher.execute('echo recovered-after-abort', {
+      cwd: dir,
+      timeoutMs: 5_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(recovered2.exitCode, 0);
+    assert.equal(recovered2.stdout.trim(), 'recovered-after-abort');
+    assert.equal(dispatcher.stats().spawns, 4);
+  } finally {
+    dispatcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ShellDispatcher settles and tears down immediately when writing abort frame fails without waiting for fallback timer', async () => {
+  const failureReasons: string[] = [];
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, {
+    idleTimeoutMs: 60_000,
+    onFailure: (reason) => failureReasons.push(reason),
+  });
+
+  try {
+    await dispatcher.warmup();
+    const ac = new AbortController();
+    const runPromise = dispatcher.execute('sleep 30', {
+      cwd: '/tmp',
+      timeoutMs: 15_000,
+      maxBytes: 1024 * 1024,
+      signal: ac.signal,
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const internal = dispatcher as unknown as {
+      child: { stdin: { end: () => void } } | null;
+    };
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.end();
+
+    const t0 = performance.now();
+    ac.abort();
+    const res = await runPromise;
+    const elapsedMs = performance.now() - t0;
+
+    assert.equal(res.exitCode, 130);
+    assert.match(res.stderr, /Job cancelled/);
+    assert.ok(elapsedMs < 600, `Expected immediate abort settlement (<600ms), got ${elapsedMs.toFixed(1)}ms`);
+    assert.equal(dispatcher.stats().alive, false);
+    assert.ok(failureReasons.length >= 1);
+
+    const next = await dispatcher.execute('echo healthy-again', {
+      cwd: '/tmp',
+      timeoutMs: 5_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(next.exitCode, 0);
+    assert.equal(next.stdout.trim(), 'healthy-again');
+    assert.equal(dispatcher.stats().spawns, 2);
+  } finally {
+    dispatcher.close();
+  }
+});
+
+test('ShellDispatcher recovers once from sync and async stdin EPIPE failures (preserving stdin payload), skips retry after output, and fails cleanly when respawn also fails', async () => {
+  const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const internal = dispatcher as unknown as {
+    child: {
+      stdin: {
+        end: () => void;
+        write: (chunk: unknown, cb?: (err?: Error | null) => void) => boolean;
+        emit: (event: string, err: Error) => boolean;
+      };
+    } | null;
+  };
+
+  try {
+    // 1. Synchronous stdin failure (writableEnded = true) -> respawn once & preserve stdin payload
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.end();
+
+    const syncRes = await dispatcher.execute('cat', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+      stdin: 'sync-stdin-recovery\n',
+    });
+    assert.equal(syncRes.exitCode, 0, syncRes.stderr);
+    assert.equal(syncRes.stdout, 'sync-stdin-recovery\n');
+    assert.equal(dispatcher.stats().spawns, 2);
+
+    // 2. Asynchronous EPIPE from stdin.write callback -> respawn once & preserve stdin payload
+    assert.ok(internal.child?.stdin);
+    const stdin2 = internal.child.stdin;
+    stdin2.write = (_chunk: unknown, cb?: (err?: Error | null) => void) => {
+      process.nextTick(() => {
+        const err = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+        cb?.(err);
+        stdin2.emit('error', err);
+      });
+      return true;
+    };
+
+    const asyncRes = await dispatcher.execute('cat', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+      stdin: 'async-epipe-recovery\n',
+    });
+    assert.equal(asyncRes.exitCode, 0, asyncRes.stderr);
+    assert.equal(asyncRes.stdout, 'async-epipe-recovery\n');
+    assert.equal(dispatcher.stats().spawns, 3);
+
+    // 3. No retry after output has already been produced
+    let sawOutput = false;
+    let resolveOutputSeen!: () => void;
+    const outputSeen = new Promise<void>((r) => {
+      resolveOutputSeen = r;
+    });
+    const noRetryPromise = dispatcher.execute('echo partial-output; sleep 30', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+      onChunk: (stream, chunk) => {
+        if (stream === 'stdout' && chunk.includes('partial-output') && !sawOutput) {
+          sawOutput = true;
+          resolveOutputSeen();
+        }
+      },
+    });
+    await outputSeen;
+    assert.ok(internal.child?.stdin);
+    internal.child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    const noRetryRes = await noRetryPromise;
+    assert.equal(noRetryRes.exitCode, 1);
+    assert.match(noRetryRes.stdout, /partial-output/);
+    assert.equal(dispatcher.stats().spawns, 3, 'Must not retry after guest output has started');
+  } finally {
+    dispatcher.close();
+  }
+
+  // 4. When single respawn attempt also fails, settle cleanly without hanging or looping
+  let attempt = 0;
+  const brokenRespawn = new ShellDispatcher(
+    (runnerPyCode) => {
+      attempt += 1;
+      if (attempt === 1) return localPythonSpawnSpec(runnerPyCode);
+      return { command: '/nonexistent/hi0-shell-respawn-fail', args: [], env: process.env };
+    },
+    { idleTimeoutMs: 60_000, bootTimeoutMs: 2_000 },
+  );
+  try {
+    await brokenRespawn.warmup();
+    const brokenInternal = brokenRespawn as unknown as {
+      child: { stdin: { end: () => void } } | null;
+    };
+    brokenInternal.child?.stdin.end();
+    const failRes = await brokenRespawn.execute('echo should-fail-cleanly', {
+      cwd: '/tmp',
+      timeoutMs: 5_000,
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(failRes.exitCode, 1);
+    assert.ok(failRes.stderr.length > 0);
+    assert.equal(brokenRespawn.stats().spawns, 2, 'Must limit respawn retry to a single attempt');
+  } finally {
+    brokenRespawn.close();
+  }
+});
+
+const SHELL_DISPATCHER_MODULE_URL = pathToFileURL(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../src/shell-dispatcher.ts'),
+).href;
+
+async function runIsolatedNodeScript(
+  script: string,
+  timeoutMs = 10_000,
+): Promise<{ stdout: string; stderr: string; elapsedMs: number }> {
+  const t0 = performance.now();
+  const { stdout, stderr } = await execFileAsync(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', script],
+    {
+      cwd: resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+      timeout: timeoutMs,
+      env: process.env,
+    },
+  );
+  return { stdout, stderr, elapsedMs: performance.now() - t0 };
+}
+
+test('ShellDispatcher keeps handles referenced during standalone cold execute() and unrefs idle supervisor after completion', async () => {
+  const { stdout, elapsedMs } = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      (runnerPyCode) => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(0.15)\\n' + runnerPyCode],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 10_000 },
+    );
+    const res = await dispatcher.execute('echo standalone-cold-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    console.log(JSON.stringify({ exitCode: res.exitCode, stdout: res.stdout.trim(), stats: dispatcher.stats() }));
+    // Intentionally omit dispatcher.close(): idle supervisor must be unreferenced so Node exits promptly.
+  `);
+
+  const parsed = JSON.parse(stdout.trim()) as {
+    exitCode: number;
+    stdout: string;
+    stats: { spawns: number; executions: number; alive: boolean };
+  };
+  assert.equal(parsed.exitCode, 0);
+  assert.equal(parsed.stdout, 'standalone-cold-ok');
+  assert.deepEqual(parsed.stats, { spawns: 1, executions: 1, alive: true });
+  assert.ok(
+    elapsedMs < 8_000,
+    `Expected process to exit promptly after idle unref (well under 60s idleTimeoutMs), took ${elapsedMs.toFixed(0)}ms`,
+  );
+});
+
+test('ShellDispatcher promotes concurrent background warmup({ keepAlive: false }) when foreground execute() joins', async () => {
+  const { stdout, elapsedMs } = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      (runnerPyCode) => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(0.2)\\n' + runnerPyCode],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 10_000 },
+    );
+    const warmupPromise = dispatcher.warmup({ keepAlive: false });
+    const execPromise = dispatcher.execute('echo promoted-warmup-ok', {
+      cwd: '/tmp',
+      timeoutMs: 10_000,
+      maxBytes: 1024 * 1024,
+    });
+    const [, res] = await Promise.all([warmupPromise, execPromise]);
+    console.log(JSON.stringify({ exitCode: res.exitCode, stdout: res.stdout.trim(), stats: dispatcher.stats() }));
+  `);
+
+  const parsed = JSON.parse(stdout.trim()) as {
+    exitCode: number;
+    stdout: string;
+    stats: { spawns: number; executions: number; alive: boolean };
+  };
+  assert.equal(parsed.exitCode, 0);
+  assert.equal(parsed.stdout, 'promoted-warmup-ok');
+  assert.deepEqual(parsed.stats, { spawns: 1, executions: 1, alive: true });
+  assert.ok(
+    elapsedMs < 8_000,
+    `Expected process to exit promptly after promoted execute() finished, took ${elapsedMs.toFixed(0)}ms`,
+  );
+});
+
+test('ShellDispatcher background warmup({ keepAlive: false }) never blocks Node.js process exit and foreground boot timeout cleans up refs', async () => {
+  const bg = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      () => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(15)'],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 15_000 },
+    );
+    void dispatcher.warmup({ keepAlive: false });
+    console.log('bg-exiting');
+  `);
+  assert.equal(bg.stdout.trim(), 'bg-exiting');
+  assert.ok(
+    bg.elapsedMs < 4_000,
+    `Expected background warmup({ keepAlive: false }) not to block process exit, took ${bg.elapsedMs.toFixed(0)}ms`,
+  );
+
+  const bootTimeout = await runIsolatedNodeScript(`
+    import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
+    const dispatcher = new ShellDispatcher(
+      () => ({
+        command: 'python3',
+        args: ['-u', '-c', 'import time; time.sleep(15)'],
+        env: process.env,
+      }),
+      { idleTimeoutMs: 60_000, bootTimeoutMs: 200 },
+    );
+    try {
+      await dispatcher.execute('echo unreachable', {
+        cwd: '/tmp',
+        timeoutMs: 10_000,
+        maxBytes: 1024 * 1024,
+      });
+      console.log('unexpected-success');
+    } catch (err) {
+      console.log(JSON.stringify({ error: err instanceof Error ? err.message : String(err), alive: dispatcher.stats().alive }));
+    }
+  `);
+  const parsedTimeout = JSON.parse(bootTimeout.stdout.trim()) as { error: string; alive: boolean };
+  assert.match(parsedTimeout.error, /timed out during startup/);
+  assert.equal(parsedTimeout.alive, false);
+  assert.ok(
+    bootTimeout.elapsedMs < 4_000,
+    `Expected process to exit promptly after foreground boot timeout, took ${bootTimeout.elapsedMs.toFixed(0)}ms`,
+  );
 });

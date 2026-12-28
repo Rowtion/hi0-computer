@@ -1,0 +1,398 @@
+/* Hi0 Material Design 3 Expressive Navigation Rail
+ * Built strictly on Hi0 M3 canonical color roles (--md-sys-color-*), shape tokens (--md-sys-shape-*),
+ * state layers, and elevation shadows. Automatically adapts to Light & Dark themes.
+ * Zero raw color literals, zero px border-radius, zero backdrop-filter blur.
+ */
+
+.hi0-m3-rail {
+  --hi0-shell-rail-width: 54px;
+  --hi0-shell-rail-bg: var(--hi0-os-pill-bg);
+  --hi0-shell-rail-border: var(--hi0-os-surface-border);
+  --hi0-shell-rail-ink: var(--md-sys-color-on-surface);
+  --hi0-shell-rail-ink-muted: var(--md-sys-color-on-surface-variant);
+  --hi0-shell-rail-accent: var(--md-sys-color-primary);
+  --hi0-shell-rail-shadow: var(--hi0-os-pill-shadow);
+
+  position: fixed;
+  top: 50%;
+  left: 14px;
+  z-index: 4240;
+  width: var(--hi0-shell-rail-width);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  transform: translate3d(0, -50%, 0);
+  pointer-events: none;
+  user-select: none;
+  transition:
+    opacity var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate);
+}
+
+.hi0-m3-rail[data-shell-edge='right'] {
+  left: auto;
+  right: 14px;
+}
+
+.hi0-m3-rail[data-receded='true'] {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(-16px, -50%, 0);
+}
+
+.hi0-m3-rail[data-shell-edge='right'][data-receded='true'] {
+  transform: translate3d(16px, -50%, 0);
+}
+
+/* Outlined M3 variant: flat crisp surface with subtle outline-variant stroke */
+.hi0-m3-rail[data-shell-form='outlined'] {
+  --hi0-shell-rail-bg: var(--md-sys-color-surface);
+  --hi0-shell-rail-border: var(--md-sys-color-outline-variant);
+  --hi0-shell-rail-shadow: var(--md-sys-elevation-1);
+}
+
+/* Docked full-height M3 Navigation Rail variant */
+.hi0-m3-rail[data-shell-layout='docked'] {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  max-height: 100vh;
+  transform: none;
+}
+
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] {
+  left: auto;
+  right: 0;
+}
+
+.hi0-m3-rail[data-shell-layout='docked'][data-receded='true'] {
+  transform: translate3d(-100%, 0, 0);
+}
+
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'][data-receded='true'] {
+  transform: translate3d(100%, 0, 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-m3-rail {
+    transition: opacity 120ms linear;
+  }
+}
+
+/* ── Floating / Docked Surface Container (Concentric pill geometry: 7px inset + 40px circle = 27px outer radius) ── */
+.hi0-m3-rail__surface {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 7px;
+  gap: 6px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--hi0-shell-rail-bg);
+  backdrop-filter: var(--hi0-os-surface-blur);
+  -webkit-backdrop-filter: var(--hi0-os-surface-blur);
+  border: 1px solid var(--hi0-shell-rail-border);
+  box-shadow: var(--hi0-shell-rail-shadow);
+  pointer-events: auto;
+  user-select: none;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: visible;
+  scrollbar-width: none;
+}
+
+.hi0-m3-rail__surface::-webkit-scrollbar {
+  display: none;
+}
+
+.hi0-m3-rail[data-shell-layout='docked'] .hi0-m3-rail__surface {
+  height: 100%;
+  padding: 16px 6px 14px;
+  justify-content: space-between;
+  border-radius: var(--md-sys-shape-corner-none);
+  border-top: 0;
+  border-bottom: 0;
+  border-left: 0;
+  box-shadow: none;
+}
+
+.hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] .hi0-m3-rail__surface {
+  border-right: 0;
+  border-left: 1px solid var(--hi0-shell-rail-border);
+}
+
+.hi0-m3-rail__upper,
+.hi0-m3-rail__lower {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.hi0-m3-rail__group {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ── M3 Tonal Dividers ── */
+.hi0-m3-rail__divider {
+  width: 24px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--md-sys-color-outline-variant);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.hi0-m3-rail__subdivider {
+  width: 16px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--md-sys-color-outline-variant);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+/* ── M3 Destination Pills (44x32 canonical active indicator pill) ── */
+.hi0-m3-rail__slot {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-m3-rail__dest {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  border: 0;
+  color: var(--hi0-shell-rail-ink-muted);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-rail__dest:hover {
+  background: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--hi0-shell-rail-ink);
+}
+
+.hi0-m3-rail__dest:active {
+  transform: scale(0.95);
+}
+
+.hi0-m3-rail__dest:focus-visible {
+  outline: var(--hi0-focus-ring-width) solid var(--md-sys-color-primary);
+  outline-offset: var(--hi0-focus-ring-offset);
+}
+
+/* Canonical Material Design 3 Active Indicator Pill */
+.hi0-m3-rail__dest[data-active='true'] {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-weight: 600;
+}
+
+.hi0-m3-rail__dest[data-active='true']:hover {
+  background: color-mix(
+    in oklab,
+    var(--md-sys-color-secondary-container) 92%,
+    var(--md-sys-color-on-secondary-container) 8%
+  );
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.hi0-m3-rail__marker {
+  position: relative;
+  z-index: 1;
+  letter-spacing: -0.01em;
+}
+
+.hi0-m3-rail__marker-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: currentColor;
+  opacity: 0.72;
+  transition:
+    width var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-rail__dest[data-active='true'] .hi0-m3-rail__marker-dot {
+  width: 14px;
+  opacity: 1;
+}
+
+/* Compact M3 Status Badge Dot on Task / External Desktops */
+.hi0-m3-rail__status-dot {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-outline);
+  box-shadow: 0 0 0 1.5px var(--hi0-shell-rail-bg);
+  pointer-events: none;
+}
+
+.hi0-m3-rail__dest[data-active='true'] .hi0-m3-rail__status-dot {
+  box-shadow: 0 0 0 1.5px var(--md-sys-color-secondary-container);
+}
+
+.hi0-m3-rail__status-dot[data-status='running'] {
+  background: var(--md-sys-color-primary);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hi0-m3-rail__status-dot[data-status='running'] {
+    animation: hi0-m3-rail-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+.hi0-m3-rail__status-dot[data-status='delivered'] {
+  background: var(--md-sys-color-tertiary);
+}
+
+.hi0-m3-rail__status-dot[data-status='waiting_human'],
+.hi0-m3-rail__status-dot[data-status='waiting_question'] {
+  background: var(--hi0-warning);
+}
+
+.hi0-m3-rail__status-dot[data-status='error'] {
+  background: var(--md-sys-color-error);
+}
+
+.hi0-m3-rail__status-dot[data-status='external'] {
+  background: var(--hi0-ext-dot-color, var(--md-sys-color-primary));
+}
+
+@keyframes hi0-m3-rail-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+/* Hover / focus-within close micro-chip for completed task desktops */
+.hi0-m3-rail__close {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 4px);
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  color: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-1);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-m3-rail[data-shell-edge='right'] .hi0-m3-rail__close {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.hi0-m3-rail__slot:hover .hi0-m3-rail__close,
+.hi0-m3-rail__slot:focus-within .hi0-m3-rail__close {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .hi0-m3-rail__close {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.hi0-m3-rail__close:hover {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  border-color: transparent;
+}
+
+/* Subtle M3 edge handle for the floating Companion Sheet (auto-docks opposite rail) */
+.hi0-companion-handle {
+  position: fixed;
+  right: 6px;
+  top: 50%;
+  transform: translate3d(0, -50%, 0);
+  z-index: 4235;
+  width: 16px;
+  height: 72px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border-radius: var(--md-sys-shape-corner-full);
+  opacity: 0.45;
+  transition:
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-desktop-root[data-shell-edge='right'] .hi0-companion-handle {
+  right: auto;
+  left: 6px;
+}
+
+.hi0-companion-handle:hover,
+.hi0-companion-handle:focus-visible {
+  opacity: 1;
+}
+
+.hi0-companion-handle__pill {
+  width: 4px;
+  height: 36px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-on-surface-variant);
+  box-shadow: var(--md-sys-elevation-1);
+  transition:
+    width var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    height var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.hi0-companion-handle:hover .hi0-companion-handle__pill {
+  width: 4px;
+  height: 48px;
+  background: var(--md-sys-color-primary);
+}

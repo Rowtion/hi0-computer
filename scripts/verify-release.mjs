@@ -4,7 +4,7 @@
  *
  * Verifies:
  *   1. Local build outputs & macOS Hi0.app / DMG artifact freshness (zero stale bundle drift)
- *   2. Remote dl.hi0.app slim runtime manifest & multi-arch artifact availability (unless --offline)
+ *   2. Remote dl.hi0.dev slim runtime manifest & multi-arch artifact availability (unless --offline)
  *   3. Live isolated Hub contract smoke on ephemeral `port: 0` (never touches live port 1108):
  *      - Isolated previewOrigin + MCP App CSP `frameDomains`
  *      - Sandboxed HTML Quick Look (`Origin: null`, `CORP: cross-origin`, sibling PNG/JSON, no sidebar-blocking frame-ancestors)
@@ -32,6 +32,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertVersionParity } from './check-version-parity.mjs';
+import {
+  auditPythonSitePackagesPth,
+  checkNodeVersionCve2026143945,
+} from './security-release-checks.mjs';
 import { verifyWindowsBundle, verifyWindowsEmbeddedCliBoot } from './verify-win-bundle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -57,7 +61,7 @@ function resolveWinArch() {
 
 const WIN_ARCH = resolveWinArch();
 const MANIFEST_URL =
-  process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.app/runtime/v1/manifest.json';
+  process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.dev/runtime/v1/manifest.json';
 
 const results = [];
 
@@ -104,6 +108,30 @@ const targetVersion = String(process.env.HI0_VERSION || version).trim();
 await runCheck('Cross-manifest version parity', async () => {
   const res = assertVersionParity({ rootDir: ROOT, expectedVersion: targetVersion });
   return `v${res.version} (manifest ${res.winFileVersion})`;
+});
+
+// 0.5 Node.js CVE-2026-143945 & Python site-packages .pth anomaly audit
+await runCheck('Node.js CVE-2026-143945 guardrail', async () => {
+  const check = checkNodeVersionCve2026143945(process.version);
+  if (!check.ok && process.env.HI0_ALLOW_DEV_NODE !== '1') {
+    throw new Error(check.reason);
+  }
+  return check.ok ? `Node ${check.version} safe` : `WARN bypassed via HI0_ALLOW_DEV_NODE=1 (${check.reason})`;
+});
+
+await runCheck('Python site-packages .pth anomaly check', async () => {
+  const candidateDirs = (process.env.HI0_AUDIT_SITE_PACKAGES || '')
+    .split(':')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const audit = auditPythonSitePackagesPth(candidateDirs);
+  assert.ok(
+    audit.ok,
+    `Anomalous .pth files detected: ${audit.findings.map((f) => `${f.file} (${f.reason})`).join('; ')}`,
+  );
+  return candidateDirs.length > 0
+    ? `audited ${candidateDirs.length} site-packages dirs (0 anomalies)`
+    : 'no extra site-packages dirs passed (check helper ready)';
 });
 
 // 1. Workspace build artifacts
@@ -321,7 +349,7 @@ if (
 
 // 3. Remote runtime image manifest & multi-arch HEAD check
 if (!OFFLINE) {
-  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.app)', async () => {
+  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.dev)', async () => {
     const res = await fetch(MANIFEST_URL, { cache: 'no-store' });
     assert.equal(res.status, 200, `Manifest returned HTTP ${res.status}`);
     const manifest = await res.json();

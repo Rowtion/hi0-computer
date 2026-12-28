@@ -152,7 +152,7 @@ export interface StripSlotRect {
   parentKey?: string | null;
 }
 
-export interface AgentStageWindowSnapshot {
+interface AgentStageWindowSnapshot {
   key: string;
   appId: string;
   title: string;

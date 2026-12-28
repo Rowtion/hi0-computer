@@ -176,7 +176,8 @@ export type DesktopWidgetKind =
   | 'feed-card'
   | 'clock-card'
   | 'custom-html'
-  | 'intelligent-ui';
+  | 'intelligent-ui'
+  | 'artifact-card';
 
 export type DesktopWidgetSlot =
   | 'top-left'
@@ -211,10 +212,70 @@ export interface DesktopWidgetItem<TUi = unknown> {
   items?: DesktopWidgetFeedEntry[];
   html?: string;
   ui?: TUi;
+  artifactId?: string;
   updatedAt: number;
 }
 
 export const MAX_CUSTOM_HTML_CHARS = 24_000;
+export const MAX_SHELL_SCOPED_CSS_CHARS = 8_000;
+
+export type Hi0ShellForm = 'material' | 'outlined';
+export type Hi0ShellEdge = 'left' | 'right';
+export type Hi0ShellLayout = 'floating' | 'docked' | 'split';
+export type Hi0ShellMarkerStyle = 'numeral' | 'kanji' | 'dot';
+
+export interface Hi0ShellStyleTokens {
+  plate?: string;
+  plateHover?: string;
+  ink?: string;
+  muted?: string;
+  border?: string;
+  rim?: string;
+  cord?: string;
+  accent?: string;
+}
+
+export interface Hi0ShellStyleSpec {
+  form: Hi0ShellForm;
+  edge: Hi0ShellEdge;
+  layout: Hi0ShellLayout;
+  markers: Hi0ShellMarkerStyle;
+  railWidthPx: number;
+  tokens?: Hi0ShellStyleTokens;
+  scopedCss?: string;
+}
+
+export type Hi0ShellStyleInput = Partial<Omit<Hi0ShellStyleSpec, 'tokens'>> & {
+  tokens?: Partial<Hi0ShellStyleTokens> | null;
+};
+
+export const DEFAULT_SHELL_STYLE: Hi0ShellStyleSpec = {
+  form: 'material',
+  edge: 'left',
+  layout: 'floating',
+  markers: 'numeral',
+  railWidthPx: 56,
+};
+
+/**
+ * Sanitizes Agent-authored scoped CSS for the Hi0 Shell Navigation Rail so custom styles cannot
+ * load external URLs, break out of `<style>`, hide interactive chrome, or hijack positioning.
+ */
+export function sanitizeShellScopedCss(raw: string): string {
+  return raw
+    .slice(0, MAX_SHELL_SCOPED_CSS_CHARS)
+    .replace(/<\/?style\b[^>]*>/gi, '')
+    .replace(/@import\b[^;{}]*(?:;|$)/gi, '')
+    .replace(/url\(\s*(['"]?)\s*(?:https?:|\/\/|data:|javascript:)[^)]*\)/gi, 'none')
+    .replace(/expression\s*\([^)]*\)/gi, 'none')
+    .replace(/backdrop-filter\s*:[^;{}]+;?/gi, '')
+    .replace(/-webkit-backdrop-filter\s*:[^;{}]+;?/gi, '')
+    .replace(/display\s*:\s*none\b[^;{}]*;?/gi, '')
+    .replace(/visibility\s*:\s*hidden\b[^;{}]*;?/gi, '')
+    .replace(/pointer-events\s*:\s*none\b[^;{}]*;?/gi, '')
+    .replace(/position\s*:\s*(?:fixed|absolute)\b[^;{}]*;?/gi, '')
+    .trim();
+}
 
 /**
  * Strips `<script>`, `<meta>`, `<link>`, `<base>`, `<iframe>`, `<object>`, `<embed>`,

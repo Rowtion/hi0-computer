@@ -4,6 +4,8 @@ import {
   CheckSquare,
   Download,
   FolderOutput,
+  Layers,
+  Pin,
   Plus,
   RotateCcw,
   Search,
@@ -13,6 +15,13 @@ import {
 import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
+import {
+  buildAuthenticatedArtifactThumbUrl,
+  notifyArtifactsChanged,
+  removeArtifactLocally,
+  useArtifactsList,
+  type ArtifactSummaryItem,
+} from '../artifacts/artifacts-list-store';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
 import { hubFetch } from '../lib/hub-auth';
@@ -113,10 +122,39 @@ export function OutputsGalleryView({
   }, [searchFocusSignal]);
 
   const ownerFallback = t('outputs.ownerFallback');
+  const artifacts = useArtifactsList();
+
+  const artifactById = useMemo(() => {
+    const map = new Map<string, ArtifactSummaryItem>();
+    for (const art of artifacts) {
+      if (!art.archived) map.set(art.id, art);
+    }
+    return map;
+  }, [artifacts]);
+
+  const unifiedOutputs = useMemo<readonly LiveWorkspaceOutput[]>(() => {
+    const projectedArtifacts: LiveWorkspaceOutput[] = [];
+    for (const art of artifactById.values()) {
+      projectedArtifacts.push({
+        path: `artifact:${art.id}`,
+        name: `${art.title || art.id}.html`,
+        title: art.title,
+        area: 'out',
+        size: 0,
+        mtimeMs: art.updatedAt || art.createdAt,
+        createdAtMs: art.createdAt || art.updatedAt,
+        isDirectory: false,
+        previewPath: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
+        ownerDisplayName: ownerFallback,
+      });
+    }
+    if (projectedArtifacts.length === 0) return outputs;
+    return [...projectedArtifacts, ...outputs];
+  }, [artifactById, outputs, ownerFallback]);
 
   const agentOptions = useMemo(
-    () => extractOutputAgents(outputs, ownerFallback),
-    [outputs, ownerFallback],
+    () => extractOutputAgents(unifiedOutputs, ownerFallback),
+    [unifiedOutputs, ownerFallback],
   );
 
   // Reset agent filter if the selected agent no longer has any items
@@ -131,17 +169,17 @@ export function OutputsGalleryView({
   }, [agentOptions, filters.agentId]);
 
   const { items, categoryCounts, totalNonDir } = useMemo(
-    () => filterAndSortGalleryOutputs(outputs, filters),
-    [outputs, filters],
+    () => filterAndSortGalleryOutputs(unifiedOutputs, filters),
+    [unifiedOutputs, filters],
   );
 
   const validRelSet = useMemo(() => {
     const s = new Set<string>();
-    for (const o of outputs) {
+    for (const o of unifiedOutputs) {
       if (!o.isDirectory) s.add(normalizeWorkspaceRel(o.path));
     }
     return s;
-  }, [outputs]);
+  }, [unifiedOutputs]);
 
   const activeSelectedRels = useMemo(
     () => selectedRels.filter((rel) => validRelSet.has(rel)),
@@ -152,10 +190,10 @@ export function OutputsGalleryView({
 
   const selectedItems = useMemo(
     () =>
-      outputs.filter(
+      unifiedOutputs.filter(
         (o) => !o.isDirectory && selectedRelSet.has(normalizeWorkspaceRel(o.path)),
       ),
-    [outputs, selectedRelSet],
+    [unifiedOutputs, selectedRelSet],
   );
 
   const filtersActive = hasActiveGalleryFilters(filters);
@@ -232,6 +270,24 @@ export function OutputsGalleryView({
 
     for (const rel of activeSelectedRels) {
       try {
+        if (rel.startsWith('artifact:')) {
+          const artId = rel.slice('artifact:'.length).trim();
+          const res = await hubFetch(`/api/artifacts/${encodeURIComponent(artId)}`, {
+            method: 'DELETE',
+          });
+          const body = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (res.ok && body?.ok) {
+            succeeded.add(rel);
+            removeArtifactLocally(artId);
+            notifyArtifactsChanged();
+          } else if (!firstError) {
+            firstError = body?.error || t('quickLook.deleteFailed');
+          }
+          continue;
+        }
         const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
           method: 'DELETE',
         });
@@ -518,17 +574,35 @@ export function OutputsGalleryView({
             {items.map((item) => {
               const rel = normalizeWorkspaceRel(item.path);
               const isSelected = selectedRelSet.has(rel);
-              const isImg = isImageOutputItem(item);
+              const artId = rel.startsWith('artifact:') ? rel.slice('artifact:'.length).trim() : null;
+              const artifactMeta = artId ? artifactById.get(artId) ?? null : null;
+              const isImg = !artifactMeta && isImageOutputItem(item);
               const displayTitle = item.title?.trim() || item.name;
-              const extBadge =
-                extractFileExtension(item.name).replace(/^\./, '').toUpperCase() || 'FILE';
+              const extBadge = artifactMeta
+                ? `v${artifactMeta.latestVersion || 1}`
+                : extractFileExtension(item.name).replace(/^\./, '').toUpperCase() || 'FILE';
               const agentLabel = item.ownerDisplayName?.trim() || ownerFallback;
               const ts = item.mtimeMs || item.createdAtMs || 0;
 
               const cardContent = (
                 <>
                   <div className="hi0-og-card__preview">
-                    {isImg ? (
+                    {artifactMeta ? (
+                      item.previewPath ? (
+                        <OutputThumbnail
+                          src={item.previewPath}
+                          name={item.name}
+                          alt={displayTitle}
+                          iconSize={34}
+                          fallbackIcon={<Layers size={32} strokeWidth={1.6} aria-hidden="true" />}
+                          imgClassName="hi0-og-card__img"
+                        />
+                      ) : (
+                        <div className="hi0-og-card__icon-stage">
+                          <Layers size={32} strokeWidth={1.6} aria-hidden="true" />
+                        </div>
+                      )
+                    ) : isImg ? (
                       <OutputThumbnail
                         src={buildOutputThumbUrl(item.previewPath || item.path, item.mtimeMs, 420)}
                         name={item.name}
@@ -541,7 +615,12 @@ export function OutputsGalleryView({
                         <OutputFileIcon name={item.name} isDirectory={false} size={34} />
                       </div>
                     )}
-                    <span className="hi0-og-card__ext">{extBadge}</span>
+                    <span className="hi0-og-card__ext">
+                      {artifactMeta?.pinned ? (
+                        <Pin size={10} strokeWidth={2.2} style={{ marginRight: 3 }} aria-hidden="true" />
+                      ) : null}
+                      {extBadge}
+                    </span>
                     {selectionMode ? (
                       <span
                         className="hi0-og-card__check"

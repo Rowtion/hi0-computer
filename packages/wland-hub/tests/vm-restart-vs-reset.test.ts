@@ -614,6 +614,10 @@ test('AppleContainerVmDriver: ensureRunning() reconnect preserves hasPendingQuot
           const { readFileSync } = await import('node:fs');
           return readFileSync(join(vm.appsDir, '.hi0-mount-id'), 'utf8');
         }
+        if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/workspace/.hi0/.hi0-mount-id') {
+          const { readFileSync } = await import('node:fs');
+          return readFileSync(join(vm.workspaceDir, '.hi0', '.hi0-mount-id'), 'utf8');
+        }
         if (args[0] === 'delete') {
           running = false;
           return '';

@@ -18,14 +18,17 @@ import {
 } from './connector-broker.js';
 import {
   ConnectorHttpError,
-  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   fetchWithConnectorTimeout,
-  type FetchWithConnectorTimeoutOptions,
 } from './connector-http.js';
 import {
   handlePhase2ConnectorRoutes,
   type Phase2ConnectorHttpRouteDeps,
 } from './connector-http-routes.js';
+import {
+  reportConnectorError,
+  type ConnectorErrorEvent,
+  type ConnectorErrorReporter,
+} from './connector-telemetry.js';
 import {
   buildBotGitAuthor,
   HostConnectorVault,
@@ -39,6 +42,7 @@ import {
   type ConnectorApprovalPolicy,
   type ConnectorId,
   type ConnectorPublicSnapshot,
+  type ConnectorRuntimeHealth,
   type GitHubConnectorPublicStatus,
   type GitHubConnectorSecrets,
   type HostConnectorVaultOptions,
@@ -49,8 +53,6 @@ import {
 } from './connector-vault.js';
 import {
   buildGitHubAppManifest,
-  DEFAULT_GITHUB_API_BASE,
-  DEFAULT_GITHUB_WEB_BASE,
   GitHubAppConnector,
   isRepoInAllowlist,
   renderGitHubManifestLaunchHtml,
@@ -80,8 +82,6 @@ import {
 import {
   buildSlackAppManifestYaml,
   buildSlackManifestUrl,
-  DEFAULT_SLACK_API_BASE,
-  DEFAULT_SLACK_APPS_NEW_BASE,
   SlackSocketConnector,
   type BuildSlackManifestOptions,
   type SlackInboundRoutingMetadata,
@@ -92,9 +92,6 @@ import {
 } from './slack-socket-connector.js';
 import {
   chunkTelegramMessage,
-  DEFAULT_TELEGRAM_API_BASE,
-  DEFAULT_TELEGRAM_PAIRING_TTL_MS,
-  DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC,
   isChatIdInAllowlist,
   TELEGRAM_MAX_MESSAGE_CHUNK_CHARS,
   TelegramPollingConnector,
@@ -124,14 +121,6 @@ export {
   ConnectorHttpError,
   containsGitHubBotMention,
   createConnectorAgentTools,
-  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
-  DEFAULT_GITHUB_API_BASE,
-  DEFAULT_GITHUB_WEB_BASE,
-  DEFAULT_SLACK_API_BASE,
-  DEFAULT_SLACK_APPS_NEW_BASE,
-  DEFAULT_TELEGRAM_API_BASE,
-  DEFAULT_TELEGRAM_PAIRING_TTL_MS,
-  DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC,
   extractIssueNumberFromGitHubUrl,
   fetchWithConnectorTimeout,
   GitHubAppConnector,
@@ -161,13 +150,15 @@ export {
   type ConnectorApprovalPolicy,
   type ConnectorApprovalStatus,
   type ConnectorCallOutcome,
+  type ConnectorErrorEvent,
+  type ConnectorErrorReporter,
   type ConnectorId,
   type ConnectorPublicSnapshot,
+  type ConnectorRuntimeHealth,
   type ConnectorToolDefinition,
   type ConnectorToolExecutionContext,
   type ConnectorToolSchema,
   type ConnectorToolSearchHit,
-  type FetchWithConnectorTimeoutOptions,
   type GitHubAppConnectorOptions,
   type GitHubAppManifest,
   type GitHubAutonomyBatchResult,
@@ -223,6 +214,7 @@ export interface CreateConnectorSubsystemOptions {
   onSlackInboundTask?: SlackInboundTaskHandler;
   onTelegramInboundTask?: TelegramInboundTaskHandler;
   onGitHubAutonomyTask?: (task: GitHubAutonomyDispatchedTask) => void;
+  onError?: ConnectorErrorReporter;
   autoConnectSlackOnBoot?: boolean;
   autoConnectTelegramOnBoot?: boolean;
 }
@@ -290,6 +282,7 @@ export function createConnectorSubsystem(
     httpTimeoutMs: options.connectorHttpTimeoutMs,
     gitExecImpl: options.gitExecImpl,
     getWorkspaceDir: options.getWorkspaceDir,
+    onError: options.onError,
   });
 
   const githubAutonomy = new GitHubAutonomyWorkflow({
@@ -305,6 +298,7 @@ export function createConnectorSubsystem(
     httpTimeoutMs: options.connectorHttpTimeoutMs,
     wsHandshakeTimeoutMs: options.slackWsHandshakeTimeoutMs,
     onInboundTask: options.onSlackInboundTask,
+    onError: options.onError,
     autoReconnect: Boolean(options.autoConnectSlackOnBoot),
     reconnectDelayMs: options.slackReconnectDelayMs,
     reconnectMaxDelayMs: options.slackReconnectMaxDelayMs,
@@ -321,6 +315,7 @@ export function createConnectorSubsystem(
     getWorkspaceDir: options.getWorkspaceDir,
     captureStagePhoto: options.captureStagePhoto,
     onInboundTask: options.onTelegramInboundTask,
+    onError: options.onError,
   });
 
   const broker = new ConnectorBroker({ vault });
@@ -341,6 +336,14 @@ export function createConnectorSubsystem(
 
   if (options.autoConnectSlackOnBoot && initialSnap.slack.connected) {
     void slack.connectSocketMode().catch((err) => {
+      reportConnectorError({
+        vault,
+        connector: 'slack',
+        operation: 'socket.boot_connect',
+        err,
+        fallbackCode: 'SLACK_BOOT_CONNECT_FAILED',
+        onError: options.onError,
+      });
       slack.scheduleReconnect(err);
     });
   }
@@ -397,7 +400,17 @@ export function createConnectorSubsystem(
                   threadTs: slackRoute.threadTs,
                   text: redactSecretText(lastAssistantText),
                 })
-                .catch(() => undefined);
+                .catch((err) => {
+                  reportConnectorError({
+                    vault,
+                    connector: 'slack',
+                    operation: 'reply.turn_completed',
+                    err,
+                    fallbackCode: 'SLACK_REPLY_FAILED',
+                    isDispatch: true,
+                    onError: options.onError,
+                  });
+                });
             }
           } else if (ev.type === 'turn.failed' && !ev.cancelled) {
             void slack
@@ -406,7 +419,17 @@ export function createConnectorSubsystem(
                 threadTs: slackRoute.threadTs,
                 text: `Hi0 turn failed: ${redactSecretText(ev.error || 'unknown error')}`,
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                reportConnectorError({
+                  vault,
+                  connector: 'slack',
+                  operation: 'reply.turn_failed',
+                  err,
+                  fallbackCode: 'SLACK_REPLY_FAILED',
+                  isDispatch: true,
+                  onError: options.onError,
+                });
+              });
           }
         }
       }
@@ -436,7 +459,17 @@ export function createConnectorSubsystem(
                     ? { replyToMessageId: tgRoute.replyToMessageId }
                     : {}),
                 })
-                .catch(() => undefined);
+                .catch((err) => {
+                  reportConnectorError({
+                    vault,
+                    connector: 'telegram',
+                    operation: 'reply.turn_completed',
+                    err,
+                    fallbackCode: 'TELEGRAM_REPLY_FAILED',
+                    isDispatch: true,
+                    onError: options.onError,
+                  });
+                });
             }
           } else if (ev.type === 'turn.failed' && !ev.cancelled) {
             void telegram
@@ -447,7 +480,17 @@ export function createConnectorSubsystem(
                   ? { replyToMessageId: tgRoute.replyToMessageId }
                   : {}),
               })
-              .catch(() => undefined);
+              .catch((err) => {
+                reportConnectorError({
+                  vault,
+                  connector: 'telegram',
+                  operation: 'reply.turn_failed',
+                  err,
+                  fallbackCode: 'TELEGRAM_REPLY_FAILED',
+                  isDispatch: true,
+                  onError: options.onError,
+                });
+              });
           }
         }
       }
@@ -455,6 +498,7 @@ export function createConnectorSubsystem(
 
     if (!options.onSlackInboundTask) {
       slack.setInboundTaskHandler(async (task) => {
+        await host.ensureVaultReady?.().catch(() => false);
         if (!host.isConfigured()) {
           await task.replyInThread(
             'Hi0 Managed Agent has no active model provider configured yet. Open Hi0 Settings -> Agent & Models to connect one.',
@@ -488,6 +532,7 @@ export function createConnectorSubsystem(
 
     if (!options.onTelegramInboundTask) {
       telegram.setInboundTaskHandler(async (task) => {
+        await host.ensureVaultReady?.().catch(() => false);
         if (!host.isConfigured()) {
           await task.reply(
             'Hi0 Managed Agent has no active model provider configured yet. Open Hi0 Settings -> Agent & Models to connect one.',

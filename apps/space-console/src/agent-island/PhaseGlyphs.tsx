@@ -3,10 +3,10 @@ import {
   Eye,
   FilePenLine,
   FileSearch,
-  FileText,
   FlaskConical,
   Globe,
   Hand,
+  Layers,
   MousePointerClick,
   Search,
   Terminal,
@@ -49,7 +49,7 @@ export function PhaseKindIcon({
     case 'run':
       return <Terminal {...props} />;
     default:
-      return <FileText {...props} />;
+      return <Layers {...props} />;
   }
 }
 

@@ -47,12 +47,26 @@ import { createVmDriver, resolveVmRuntimeKind } from '../src/vm-driver-factory.j
 import { createHubServer } from '../src/server.js';
 import { WslRuntimeInstaller } from '../src/wsl-runtime-installer.js';
 import {
+  defaultExecWsl as sharedDefaultExecWsl,
+  detectWindowsWslRuntime as sharedDetectWindowsWslRuntime,
+  execWslCommand,
+  isWslBinaryPath,
+  resolveModernWslBinary,
+} from '../src/wsl-runtime-probe.js';
+import {
+  buildWslElevationLauncherCommand,
+  buildWslExt4CacheEnvEntries,
   buildWslInstallPowerShellScript,
+  classifyWslElevationLaunchFailure,
   defaultExecWsl,
+  detectWindowsWslRuntime,
   evaluateWslInstallOutcome,
+  evaluateWslWorkspacePerformanceAdvisory,
   parseWslInstallScriptResult,
+  resolveWindowsSystem32Path,
   toWslDistroName,
   WSL_ACTIVE_DISTRO_FILENAME,
+  WSL_EXT4_CACHE_ENV,
   WSL2_KERNEL_UPDATE_MSI_URL,
   WSL2_MODERN_MSI_GITHUB_URL,
   WSL2_MODERN_MSI_MIRROR_URL,
@@ -452,12 +466,12 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
           JSON.stringify({
             image: 'hi0-runtime:v1',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
             platforms: {
               'linux/amd64:wsl-rootfs': {
                 arch: 'amd64',
                 format: 'wsl-rootfs',
-                url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar',
+                url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar',
                 sizeBytes: payloadBytes.length,
                 compression: 'none',
               },
@@ -475,7 +489,7 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
     const mgr = new RuntimeBootstrapManager({
       driver: fakeDriver,
       cacheDir: dir,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: fakeFetch,
     });
 
@@ -484,7 +498,7 @@ test('RuntimeBootstrapManager resolves multi-platform manifest entries for Windo
     assert.equal(snap.runtimeEngine, 'wsl2');
     assert.equal(snap.runtimeImageFormat, 'wsl-rootfs');
     assert.equal(snap.guestArch, 'amd64');
-    assert.equal(snap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar');
+    assert.equal(snap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar');
     assert.ok(importedPath.includes('amd64'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -791,8 +805,29 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
   writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
 
   try {
-    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
+    // Legacy portable folder (Hi0.exe + runtime without unins000.exe) is rejected
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), false);
     assert.equal(isValidSelfUpdateTargetApp(dir, 'win32'), false);
+
+    // Adding unins000.exe marks a standard Inno Setup installation
+    writeFileSync(join(installDir, 'unins000.exe'), 'MZ_UNINS');
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
+
+    // Presence of hi0-portable.marker disables self-update even if unins000.exe exists
+    const portableMarker = join(installDir, 'hi0-portable.marker');
+    writeFileSync(portableMarker, 'portable');
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), false);
+    const portableUpdater = new MacAppUpdater({
+      cacheDir,
+      targetAppPath: installDir,
+      shellPid: 4321,
+      platform: 'win32',
+      verifyWindowsAuthenticode: false,
+    });
+    assert.equal(portableUpdater.canSelfUpdate(), false);
+    assert.equal(portableUpdater.getWindowsTargetFormat(), 'portable');
+    rmSync(portableMarker, { force: true });
+    assert.equal(isValidSelfUpdateTargetApp(installDir, 'win32'), true);
 
     // Unsigned Windows builds without configured signer subject/thumbprint return canSelfUpdate=false
     const unsignedUpdater = new MacAppUpdater({
@@ -832,7 +867,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     // Missing SHA-256 is rejected on Windows
     const missingShaSnap = await updater.downloadAndStage({
       version: '0.1.8',
-      url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
       sha256: null,
     });
     assert.equal(missingShaSnap.phase, 'error');
@@ -841,7 +876,7 @@ test('MacAppUpdater supports Windows in-app self-update with SHA-256, PE verific
     // Valid Cloudflare R2 download + SHA-256 + PE MZ verification succeeds and stages in cacheDir/updates
     const readySnap = await updater.downloadAndStage({
       version: '0.1.8',
-      url: 'https://dl.hi0.app/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
+      url: 'https://dl.hi0.dev/releases/v0.1.8/Hi0-0.1.8-win-x64-setup.exe',
       sha256,
       sizeBytes: peBytes.length,
     });
@@ -918,7 +953,7 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     const installedPaths: string[] = [];
     const installer = new WslRuntimeInstaller({
       cacheDir: dir,
-      mirrorUrl: 'https://dl.hi0.app/runtime/v1/wsl-test.msi',
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
       upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
       expectedSha256: sha256,
       expectedSizeBytes: payload.length,
@@ -955,6 +990,97 @@ test('WslRuntimeInstaller downloads via parallel HTTP Range, verifies SHA-256, r
     assert.equal(existsSync(installedPaths[0]), false);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslRuntimeInstaller commits success state before MSI cleanup and retries transient EBUSY errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-ebusy-'));
+  try {
+    const payload = Buffer.from('wsl-msi-ebusy-test-payload');
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    let removeAttempts = 0;
+    let phaseDuringFirstCleanup: string | null = null;
+    let msiPathDuringFirstCleanup: string | null = 'unset';
+    let installedPath = '';
+
+    const installer = new WslRuntimeInstaller({
+      cacheDir: dir,
+      expectedSha256: sha256,
+      expectedSizeBytes: payload.length,
+      fetchFn: async () => new Response(payload, { status: 200 }),
+      installMsiFn: async (msiPath) => {
+        installedPath = msiPath;
+        return { ok: true, needsReboot: false, output: 'installed' };
+      },
+      cleanupRetryDelaysMs: [1, 1, 1],
+      removeFileFn: async (targetPath) => {
+        removeAttempts += 1;
+        if (removeAttempts === 1) {
+          const midSnap = installer.getSnapshot();
+          phaseDuringFirstCleanup = midSnap.phase;
+          msiPathDuringFirstCleanup = midSnap.msiPath;
+        }
+        if (removeAttempts <= 2) {
+          const err = new Error('resource busy or locked') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }
+        rmSync(targetPath, { force: true });
+      },
+    });
+
+    const snap = await installer.installAndWait();
+    assert.equal(phaseDuringFirstCleanup, 'done');
+    assert.equal(msiPathDuringFirstCleanup, null);
+    assert.equal(removeAttempts, 3);
+    assert.equal(snap.phase, 'done');
+    assert.equal(snap.needsReboot, false);
+    assert.equal(snap.msiPath, null);
+    assert.equal(snap.error, null);
+    assert.equal(existsSync(installedPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslRuntimeInstaller preserves done and needs_reboot state when MSI cleanup fails with persistent EPERM', async () => {
+  for (const needsReboot of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-eperm-'));
+    try {
+      const payload = Buffer.from(`wsl-msi-eperm-test-${needsReboot}`);
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const retryDelays = [1, 1, 1];
+      let removeAttempts = 0;
+
+      const installer = new WslRuntimeInstaller({
+        cacheDir: dir,
+        expectedSha256: sha256,
+        expectedSizeBytes: payload.length,
+        fetchFn: async () => new Response(payload, { status: 200 }),
+        installMsiFn: async () => ({
+          ok: true,
+          needsReboot,
+          output: needsReboot ? 'reboot required' : 'installed',
+        }),
+        cleanupRetryDelaysMs: retryDelays,
+        removeFileFn: async () => {
+          removeAttempts += 1;
+          const err = new Error('operation not permitted') as NodeJS.ErrnoException;
+          err.code = 'EPERM';
+          throw err;
+        },
+      });
+
+      const snap = await installer.installAndWait();
+      assert.equal(removeAttempts, 1 + retryDelays.length);
+      assert.equal(snap.phase, needsReboot ? 'needs_reboot' : 'done');
+      assert.equal(snap.needsReboot, needsReboot);
+      assert.equal(snap.msiPath, null);
+      assert.equal(snap.error, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 });
 
@@ -1246,7 +1372,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         format: 'oci',
         version: '1.1.0',
         sha256: 'b'.repeat(64),
-        url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+        url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
       },
       { image: 'hi0-runtime:v1', arch: 'arm64', format: 'oci' },
     ),
@@ -1294,7 +1420,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
             arch: 'arm64',
             format: 'oci',
             version: '1.1.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
             sizeBytes: payloadV110.length,
             sha256: shaV110,
             compression: 'none',
@@ -1312,7 +1438,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr1 = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: manifestFetch,
     });
     const snap1 = await mgr1.start();
@@ -1332,7 +1458,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr1NextBoot = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () => {
         boot2NetworkCalls += 1;
         throw new Error('should not fetch network during staged update import');
@@ -1352,7 +1478,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
     const mgr2 = new RuntimeBootstrapManager({
       driver: upgradeDriver,
       cacheDir: cache1,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: manifestFetch,
     });
     const snap2 = await mgr2.start();
@@ -1378,7 +1504,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         },
       },
       cacheDir: cacheOffline,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () => {
         throw new Error('ENETUNREACH offline');
       },
@@ -1399,7 +1525,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
         },
       },
       cacheDir: cacheOldRemote,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: async () =>
         new Response(
           JSON.stringify({
@@ -1407,7 +1533,7 @@ test('RuntimeBootstrapManager persists image marker, upgrades stale 0.2.2 image 
             arch: 'arm64',
             format: 'oci',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar',
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         ),
@@ -1531,6 +1657,9 @@ test('Windows release pipeline signs installer, uninstaller, and binaries with o
   assert.doesNotMatch(buildWin, /\$signToolCmd\s*=.*\/p\b/);
   // Must not sign the portable ZIP archive itself
   assert.doesNotMatch(buildWin, /Invoke-AuthenticodeSign\s+-FilePath\s+\$PortableZip/);
+  // Must define Invoke-AuthenticodeSign exactly once so staging uses Resolve-SignToolPath and retries
+  const signFnDefs = buildWin.match(/\bfunction\s+Invoke-AuthenticodeSign\b/gi) ?? [];
+  assert.equal(signFnDefs.length, 1, 'expected exactly one Invoke-AuthenticodeSign definition in scripts/build-win.ps1');
 
   // 3. release.yml package-windows configures optional PFX signing, exports signer pins, and always cleans up PFX
   const pkgWinMatch = releaseYml.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
@@ -2026,12 +2155,12 @@ test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 imp
           JSON.stringify({
             image: 'hi0-runtime:v1',
             version: '1.0.0',
-            url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+            url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
             platforms: {
               [`linux/${driver.guestArch}:wsl-rootfs`]: {
                 arch: driver.guestArch,
                 format: 'wsl-rootfs',
-                url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+                url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
                 sizeBytes: payload.length,
                 sha256,
                 compression: 'gzip',
@@ -2050,7 +2179,7 @@ test('RuntimeBootstrapManager.start with forceRetry aborts an in-flight WSL2 imp
     const mgr = new RuntimeBootstrapManager({
       driver,
       cacheDir: join(dir, 'cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: fakeFetch,
     });
 
@@ -2089,7 +2218,7 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
 
     const installer = new WslRuntimeInstaller({
       cacheDir: dir,
-      mirrorUrl: 'https://dl.hi0.app/runtime/v1/wsl-test.msi',
+      mirrorUrl: 'https://dl.hi0.dev/runtime/v1/wsl-test.msi',
       upstreamUrl: 'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi',
       expectedSha256: sha256,
       expectedSizeBytes: payload.length,
@@ -2100,7 +2229,7 @@ test('WslRuntimeInstaller rejects disallowed redirects and allows official GitHu
         assert.equal(init?.redirect, 'manual');
         const url = String(input);
         requested.push(url);
-        if (url.startsWith('https://dl.hi0.app/')) {
+        if (url.startsWith('https://dl.hi0.dev/')) {
           return new Response(null, {
             status: 302,
             headers: { location: 'http://127.0.0.1:9999/internal-probe-canary' },
@@ -2360,12 +2489,12 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const dualManifest = {
       image: 'hi0-runtime:v1',
       version: '1.2.0',
-      url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
       platforms: {
         'linux/amd64:wsl-vhdx': {
           arch: 'amd64',
           format: 'wsl-vhdx',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
           sizeBytes: gzVhdx.length,
           uncompressedSizeBytes: rawVhdx.length,
           sha256: vhdxSha,
@@ -2374,7 +2503,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
         'linux/amd64:wsl-rootfs': {
           arch: 'amd64',
           format: 'wsl-rootfs',
-          url: 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
           sizeBytes: rootfsGz.length,
           sha256: rootfsSha,
           compression: 'gzip',
@@ -2395,6 +2524,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
       execWsl: async (args) => {
         modernCalls.push([...args]);
         if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--version') return { stdout: 'WSL version: 2.3.26.0\nKernel version: 5.15.167.4-1\n', stderr: '' };
         if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
         return { stdout: '', stderr: '' };
       },
@@ -2432,12 +2562,12 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const modernMgr = new RuntimeBootstrapManager({
       driver: modernDriver,
       cacheDir: join(dir, 'modern-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: dualFetch,
     });
     const modernSnap = await modernMgr.start();
     assert.equal(modernSnap.phase, 'ready');
-    assert.equal(modernSnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz');
+    assert.equal(modernSnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz');
     assert.ok(modernCalls.some((c) => c[0] === '--import-in-place'));
     assert.equal(modernMgr.readInstalledImageState()?.format, 'wsl-vhdx');
 
@@ -2471,7 +2601,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const legacyMgr = new RuntimeBootstrapManager({
       driver: legacyDriver,
       cacheDir: join(dir, 'legacy-cache'),
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: dualFetch,
     });
     const legacySnap = await legacyMgr.start();
@@ -2479,7 +2609,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     assert.equal(legacyDriver.imageFormat, 'wsl-rootfs');
     assert.equal(legacyDriver.supportsVhdxImport(), false);
     assert.equal(legacySnap.runtimeImageFormat, 'wsl-rootfs');
-    assert.equal(legacySnap.sourceUrl, 'https://dl.hi0.app/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
+    assert.equal(legacySnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
     assert.ok(legacyCalls.some((c) => c[0] === '--import'));
     assert.equal(legacyCalls.some((c) => c[0] === '--import-in-place'), false);
 
@@ -2491,6 +2621,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
       guestArch: 'amd64',
       execWsl: async (args) => {
         if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--version') return { stdout: 'WSL version: 2.3.26.0\n', stderr: '' };
         if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
         return { stdout: '', stderr: '' };
       },
@@ -2517,7 +2648,7 @@ test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl
     const tamperedMgr = new RuntimeBootstrapManager({
       driver: tamperedDriver,
       cacheDir: tamperedCache,
-      manifestUrl: 'https://dl.hi0.app/runtime/v1/manifest.json',
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
       fetchFn: tamperedFetch,
     });
     const tamperedSnap = await tamperedMgr.start();
@@ -2583,4 +2714,586 @@ test('computeRuntimeDiskPreflightBytes handles zstd streaming and fallback decom
   assert.equal(zstdFallbackFresh, Math.round(archiveSize * 3.0));
   assert.ok(zstdStreamFresh < zstdFallbackFresh, 'streaming zstd should need less space than temp-file fallback');
   assert.ok(zstdWslUpgrade > zstdStreamFresh, 'side-by-side WSL2 zstd upgrade must reserve VHDX headroom');
+});
+
+test('resolveWindowsSystem32Path resolves SystemRoot, falls back to WINDIR, and defaults to C:\\Windows', () => {
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: 'D:\\Windows', WINDIR: 'E:\\Win' }),
+    'D:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: 'D:\\Windows\\' }),
+    'D:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', { SystemRoot: '   ', WINDIR: 'E:\\Win' }),
+    'E:\\Win\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path('reg.exe', {}),
+    'C:\\Windows\\System32\\reg.exe',
+  );
+  assert.equal(
+    resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe'], {}),
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+});
+
+test('buildWslInstallPowerShellScript resolves dism.exe and curl.exe from System32 and preserves Invoke-WebRequest fallback', () => {
+  const script = buildWslInstallPowerShellScript({
+    resultPath: 'C:\\Temp\\hi0-wsl-result.json',
+    msiTempPath: 'C:\\Windows\\Temp\\hi0-wsl-update.msi',
+    needsKernelUpdate: false,
+  });
+
+  assert.ok(script.includes('$system32 = Join-Path $env:SystemRoot "System32"'));
+  assert.ok(script.includes('$dismBin = Join-Path $system32 "dism.exe"'));
+  assert.ok(script.includes('$curlBin = Join-Path $system32 "curl.exe"'));
+  assert.ok(script.includes('if (Test-Path -LiteralPath $curlBin)'));
+  assert.ok(script.includes('Invoke-Step ("curl.exe " + $url) $curlBin'));
+  assert.ok(script.includes('Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing'));
+
+  // Never invoke bare curl.exe or dism.exe via PATH
+  assert.doesNotMatch(script, /Get-Command\s+"curl\.exe"/);
+  assert.doesNotMatch(script, /Invoke-Step\s+[^\r\n]+"curl\.exe"/);
+  assert.doesNotMatch(script, /Invoke-Step\s+[^\r\n]+"dism\.exe"/);
+
+  // All three DISM calls use $dismBin
+  const dismCalls = script.match(/Invoke-Step\s+"DISM[^"]+"\s+\$dismBin\b/g);
+  assert.equal(dismCalls?.length, 3);
+});
+
+test('WSL elevation launcher isolates Win32 error 1223 and does not report non-1223 launch failures as UAC cancellation', () => {
+  const psPath = resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe'], {
+    SystemRoot: 'C:\\Windows',
+  });
+  const launcherCmd = buildWslElevationLauncherCommand(psPath, 'QQBCAA==');
+
+  assert.ok(
+    launcherCmd.includes("-FilePath 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'"),
+  );
+  assert.ok(launcherCmd.includes('$_.Exception.NativeErrorCode'));
+  assert.ok(launcherCmd.includes('$_.Exception.InnerException.NativeErrorCode'));
+  assert.ok(launcherCmd.includes('if ($nativeCode -eq 1223) { exit 1223 }'));
+  assert.match(launcherCmd, /exit 1\s*\}$/);
+  assert.doesNotMatch(launcherCmd, /catch\s*\{\s*\[Console\]::Error\.WriteLine\([^)]+\);\s*exit 1223\s*\}/);
+
+  if (process.platform === 'win32') {
+    const errors = execFileSync(
+      psPath,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseInput('${launcherCmd.replace(/'/g, "''")}', [ref]$t, [ref]$e) | Out-Null; if ($e.Count -gt 0) { $e | ForEach-Object { $_.Message }; exit 1 }`,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(errors.trim(), '');
+  }
+
+  // Genuine UAC cancellation (Win32 ERROR_CANCELLED = 1223)
+  const uacCanceled = classifyWslElevationLaunchFailure({
+    exitCode: 1223,
+    stdout: '',
+    stderr: 'This command cannot be run due to the error: The operation was canceled by the user.',
+  });
+  assert.equal(uacCanceled.ok, false);
+  assert.equal(uacCanceled.needsReboot, false);
+  assert.match(uacCanceled.output, /已取消管理员授权/);
+
+  // Non-1223 host launch failure (e.g. missing binary / access denied / policy error) must NOT report UAC cancellation
+  const hostLaunchErr = classifyWslElevationLaunchFailure({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'This command cannot be run due to the error: The system cannot find the file specified.',
+  });
+  assert.equal(hostLaunchErr.ok, false);
+  assert.equal(hostLaunchErr.needsReboot, false);
+  assert.doesNotMatch(hostLaunchErr.output, /已取消管理员授权/);
+  assert.match(hostLaunchErr.output, /未能获取管理员授权/);
+
+  // Non-1223 spawn ENOENT with exit code 1
+  const spawnEnoent = classifyWslElevationLaunchFailure({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'spawn C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe ENOENT',
+  });
+  assert.equal(spawnEnoent.ok, false);
+  assert.doesNotMatch(spawnEnoent.output, /已取消管理员授权/);
+  assert.match(spawnEnoent.output, /未能获取管理员授权/);
+});
+
+test('WslVmDriver gates wsl-vhdx on WSL version >= 0.67.6 across locales and never spawns --version when hasModernWsl is false', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-ver-gate-'));
+  try {
+    const versionCases: Array<{
+      label: string;
+      versionStdout?: string;
+      versionThrows?: boolean;
+      expectVhdx: boolean;
+    }> = [
+      {
+        label: 'below 0.67.6 (0.66.2.0)',
+        versionStdout: 'WSL version: 0.66.2.0\nKernel version: 5.15.57.1\n',
+        expectVhdx: false,
+      },
+      {
+        label: 'just below 0.67.6 (0.67.5.0)',
+        versionStdout: 'WSL version: 0.67.5.0\nKernel version: 5.15.62.1\n',
+        expectVhdx: false,
+      },
+      {
+        label: 'exact 0.67.6',
+        versionStdout: 'WSL version: 0.67.6\nKernel version: 5.15.62.1\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'exact 0.67.6.0',
+        versionStdout: 'WSL version: 0.67.6.0\nKernel version: 5.15.62.1\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'newer English (2.3.26.0)',
+        versionStdout: 'WSL version: 2.3.26.0\nKernel version: 5.15.167.4-1\nWSLg version: 1.0.65\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'newer Simplified Chinese with fullwidth colon',
+        versionStdout: 'WSL 版本： 2.1.5.0\n内核版本： 5.15.146.1-2\nWSLg 版本： 1.0.60\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'below 0.67.6 Japanese',
+        versionStdout: 'WSL バージョン: 0.67.5.0\nカーネル バージョン: 5.15.62.1\n',
+        expectVhdx: false,
+      },
+      {
+        label: 'exact 0.67.6 German',
+        versionStdout: 'WSL-Version: 0.67.6.0\nKernelversion: 5.15.62.1\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'newer French',
+        versionStdout: 'Version WSL : 2.0.9.0\nVersion du noyau : 5.15.133.1-1\n',
+        expectVhdx: true,
+      },
+      {
+        label: 'unparseable empty output',
+        versionStdout: '',
+        expectVhdx: false,
+      },
+      {
+        label: 'unparseable garbage output',
+        versionStdout: 'unexpected wsl output without version\n',
+        expectVhdx: false,
+      },
+      {
+        label: 'Windows version line only (must not misparse as WSL version)',
+        versionStdout: 'Windows version: 10.0.22621.1\n',
+        expectVhdx: false,
+      },
+      {
+        label: '--version command throws',
+        versionThrows: true,
+        expectVhdx: false,
+      },
+    ];
+
+    for (const tc of versionCases) {
+      const driver = new WslVmDriver({
+        baseDataDir: join(dir, 'data'),
+        guestArch: 'amd64',
+        precheckWslRuntime: async () => ({
+          hasModernWsl: true,
+          hasLegacyWin10Kernel: false,
+        }),
+        execWsl: async (args) => {
+          if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+          if (args[0] === '--version') {
+            if (tc.versionThrows) throw new Error('Invalid command line option: --version');
+            return { stdout: tc.versionStdout ?? '', stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        },
+      });
+      const diag = await driver.getEngineDiagnostics();
+      assert.equal(diag.available, true, `${tc.label}: engine should remain available`);
+      assert.equal(
+        driver.supportsVhdxImport(),
+        tc.expectVhdx,
+        `${tc.label}: supportsVhdxImport() mismatch`,
+      );
+      assert.equal(
+        driver.imageFormat,
+        tc.expectVhdx ? 'wsl-vhdx' : 'wsl-rootfs',
+        `${tc.label}: imageFormat mismatch`,
+      );
+    }
+
+    // Zero-popup constraint: never spawn wsl.exe --version when hasModernWsl is false
+    const legacyCalls: string[][] = [];
+    const legacyDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'legacy-data'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execWsl: async (args) => {
+        legacyCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const legacyDiag = await legacyDriver.getEngineDiagnostics();
+    assert.equal(legacyDiag.available, true);
+    assert.equal(legacyDriver.supportsVhdxImport(), false);
+    assert.equal(legacyDriver.imageFormat, 'wsl-rootfs');
+    assert.equal(
+      legacyCalls.some((c) => c[0] === '--version'),
+      false,
+      'must never invoke wsl.exe --version when hasModernWsl is false',
+    );
+
+    // Even if --status fails on legacy Win10 kernel, never fall back to wsl.exe --version
+    const legacyFailCalls: string[][] = [];
+    const legacyFailDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'legacy-fail-data'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: true,
+      }),
+      execWsl: async (args) => {
+        legacyFailCalls.push([...args]);
+        throw new Error('wsl --status exited with code 1');
+      },
+    });
+    const legacyFailDiag = await legacyFailDriver.getEngineDiagnostics();
+    assert.equal(legacyFailDiag.available, false);
+    assert.equal(
+      legacyFailCalls.some((c) => c[0] === '--version'),
+      false,
+      'must never invoke wsl.exe --version on --status error when hasModernWsl is false',
+    );
+
+    // And when neither modern WSL nor legacy Win10 kernel is installed, never spawn wsl.exe at all
+    const missingCalls: string[][] = [];
+    const missingDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'missing-data'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: false,
+        hasLegacyWin10Kernel: false,
+      }),
+      execWsl: async (args) => {
+        missingCalls.push([...args]);
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const missingDiag = await missingDriver.getEngineDiagnostics();
+    assert.equal(missingDiag.available, false);
+    assert.equal(missingCalls.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('RuntimeBootstrapManager automatically falls back from wsl-vhdx to wsl-rootfs on import failure and preserves IMPORT_FAILED when fallback fails or is unavailable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-vhdx-fallback-'));
+  try {
+    const rawVhdx = Buffer.from('vhdx-fallback-payload-'.repeat(256), 'utf8');
+    const gzVhdx = gzipSync(rawVhdx);
+    const vhdxSha = createHash('sha256').update(gzVhdx).digest('hex');
+
+    const rootfsTar = Buffer.from('rootfs-recovery-payload-'.repeat(128), 'utf8');
+    const rootfsGz = gzipSync(rootfsTar);
+    const rootfsSha = createHash('sha256').update(rootfsGz).digest('hex');
+
+    const dualManifest = {
+      image: 'hi0-runtime:v1',
+      version: '1.2.0',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      platforms: {
+        'linux/amd64:wsl-vhdx': {
+          arch: 'amd64',
+          format: 'wsl-vhdx',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.gz',
+          sizeBytes: gzVhdx.length,
+          uncompressedSizeBytes: rawVhdx.length,
+          sha256: vhdxSha,
+          compression: 'gzip',
+        },
+        'linux/amd64:wsl-rootfs': {
+          arch: 'amd64',
+          format: 'wsl-rootfs',
+          url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz',
+          sizeBytes: rootfsGz.length,
+          sha256: rootfsSha,
+          compression: 'gzip',
+        },
+      },
+    };
+
+    const makeDualFetch = (manifestObj: unknown, fetchedUrls: string[]): typeof fetch => {
+      return async (input) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.endsWith('manifest.json')) {
+          return new Response(JSON.stringify(manifestObj), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('.vhdx.gz')) {
+          return new Response(gzVhdx, {
+            status: 200,
+            headers: { 'Content-Length': String(gzVhdx.length) },
+          });
+        }
+        return new Response(rootfsGz, {
+          status: 200,
+          headers: { 'Content-Length': String(rootfsGz.length) },
+        });
+      };
+    };
+
+    // 1. VHDX --import-in-place fails -> cleans up failed VHDX cache, disables VHDX for session,
+    //    falls back to wsl-rootfs, completes import, and records format: 'wsl-rootfs'.
+    const recoverCalls: string[][] = [];
+    const recoverFetched: string[] = [];
+    const recoverCacheDir = join(dir, 'recover-cache');
+    const recoverDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'recover-data'),
+      workspaceDir: join(dir, 'recover-space'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+      }),
+      execWsl: async (args) => {
+        recoverCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--version') return { stdout: 'WSL version: 2.3.26.0\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        if (args[0] === '--import-in-place') {
+          throw new Error('Invalid command line option: --import-in-place');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    recoverDriver.ensureRunning = async () => ({
+      runtime: 'wsl2',
+      vmName: recoverDriver.distroName,
+      image: recoverDriver.image,
+      workspaceDir: join(dir, 'recover-space'),
+      vmRunning: true,
+      waylandReady: true,
+      apps: [],
+    });
+
+    const recoverMgr = new RuntimeBootstrapManager({
+      driver: recoverDriver,
+      cacheDir: recoverCacheDir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
+      fetchFn: makeDualFetch(dualManifest, recoverFetched),
+    });
+    const recoverSnap = await recoverMgr.start();
+    assert.equal(recoverSnap.phase, 'ready');
+    assert.equal(recoverSnap.runtimeImageFormat, 'wsl-rootfs');
+    assert.equal(recoverSnap.sourceUrl, 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64-rootfs.tar.gz');
+    assert.equal(recoverDriver.supportsVhdxImport(), false);
+    assert.equal(recoverDriver.imageFormat, 'wsl-rootfs');
+    assert.equal(recoverMgr.readInstalledImageState()?.format, 'wsl-rootfs');
+    assert.equal(recoverCalls.filter((c) => c[0] === '--import-in-place').length, 1);
+    assert.equal(recoverCalls.filter((c) => c[0] === '--import').length, 1);
+    assert.equal(
+      existsSync(join(recoverCacheDir, 'hi0-runtime_v1-amd64.vhdx.gz.part')),
+      false,
+      'failed VHDX cache file must be cleaned up',
+    );
+
+    // 2. When fallback wsl-rootfs import also fails, limit to one retry and preserve IMPORT_FAILED
+    const doubleFailCalls: string[][] = [];
+    const doubleFailFetched: string[] = [];
+    const doubleFailDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'double-fail-data'),
+      workspaceDir: join(dir, 'double-fail-space'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+      }),
+      execWsl: async (args) => {
+        doubleFailCalls.push([...args]);
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--version') return { stdout: 'WSL version: 2.3.26.0\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        if (args[0] === '--import-in-place') {
+          throw new Error('Invalid command line option: --import-in-place');
+        }
+        if (args[0] === '--import') {
+          throw new Error('wsl --import failed: disk I/O error');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const doubleFailMgr = new RuntimeBootstrapManager({
+      driver: doubleFailDriver,
+      cacheDir: join(dir, 'double-fail-cache'),
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
+      fetchFn: makeDualFetch(dualManifest, doubleFailFetched),
+    });
+    const doubleFailSnap = await doubleFailMgr.start();
+    assert.equal(doubleFailSnap.phase, 'error');
+    assert.equal(doubleFailSnap.errorCode, 'IMPORT_FAILED');
+    assert.equal(doubleFailCalls.filter((c) => c[0] === '--import-in-place').length, 1);
+    assert.equal(doubleFailCalls.filter((c) => c[0] === '--import').length, 1);
+    assert.equal(
+      doubleFailFetched.filter((u) => u.endsWith('-rootfs.tar.gz')).length,
+      1,
+      'must limit fallback to a single wsl-rootfs retry per bootstrap run',
+    );
+
+    // 3. When manifest has no wsl-rootfs entry, preserve IMPORT_FAILED without downloading unrelated arch tarballs
+    const vhdxOnlyManifest = {
+      image: 'hi0-runtime:v1',
+      version: '1.2.0',
+      url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.gz',
+      platforms: {
+        'linux/amd64:wsl-vhdx': dualManifest.platforms['linux/amd64:wsl-vhdx'],
+      },
+    };
+    const noRootfsFetched: string[] = [];
+    const noRootfsDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'no-rootfs-data'),
+      workspaceDir: join(dir, 'no-rootfs-space'),
+      guestArch: 'amd64',
+      precheckWslRuntime: async () => ({
+        hasModernWsl: true,
+        hasLegacyWin10Kernel: false,
+      }),
+      execWsl: async (args) => {
+        if (args[0] === '--status') return { stdout: 'Default Version: 2\n', stderr: '' };
+        if (args[0] === '--version') return { stdout: 'WSL version: 2.3.26.0\n', stderr: '' };
+        if (args[0] === '--list' && args[1] === '--quiet') return { stdout: '', stderr: '' };
+        if (args[0] === '--import-in-place') {
+          throw new Error('Invalid command line option: --import-in-place');
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const noRootfsMgr = new RuntimeBootstrapManager({
+      driver: noRootfsDriver,
+      cacheDir: join(dir, 'no-rootfs-cache'),
+      manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
+      fetchFn: makeDualFetch(vhdxOnlyManifest, noRootfsFetched),
+    });
+    const noRootfsSnap = await noRootfsMgr.start();
+    assert.equal(noRootfsSnap.phase, 'error');
+    assert.equal(noRootfsSnap.errorCode, 'IMPORT_FAILED');
+    assert.equal(
+      noRootfsFetched.some((u) => u.endsWith('-arm64.tar.gz')),
+      false,
+      'must not fall back to an unrelated arm64 top-level tarball when amd64 wsl-rootfs is absent',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('wsl-runtime-probe exports are shared with wsl-vm-driver and resolve modern WSL binaries + decode UTF-16LE', async () => {
+  assert.equal(defaultExecWsl, sharedDefaultExecWsl);
+  assert.equal(detectWindowsWslRuntime, sharedDetectWindowsWslRuntime);
+
+  assert.equal(isWslBinaryPath('wsl.exe'), true);
+  assert.equal(isWslBinaryPath('C:\\Program Files\\WSL\\wsl.exe'), true);
+  assert.equal(isWslBinaryPath('/mnt/c/Program Files/WSL/wsl.exe'), true);
+  assert.equal(isWslBinaryPath('docker'), false);
+
+  const tmpPf = mkdtempSync(join(tmpdir(), 'hi0-pf-wsl-'));
+  try {
+    // Missing WSL dir -> falls back to bare wsl.exe
+    assert.equal(resolveModernWslBinary({ ProgramFiles: tmpPf }), 'wsl.exe');
+
+    // Present wsl.exe + wslservice.exe -> resolves full path
+    const wslDir = join(tmpPf, 'WSL');
+    mkdirSync(wslDir, { recursive: true });
+    writeFileSync(join(wslDir, 'wsl.exe'), '', 'utf8');
+    writeFileSync(join(wslDir, 'wslservice.exe'), '', 'utf8');
+    assert.equal(resolveModernWslBinary({ ProgramFiles: tmpPf }), join(wslDir, 'wsl.exe'));
+  } finally {
+    rmSync(tmpPf, { recursive: true, force: true });
+  }
+
+  // execWslCommand decodes BOM-less UTF-16LE stderr on failure and forces WSL_UTF8=1 + buffer + windowsHide
+  let seenEnv: NodeJS.ProcessEnv | undefined;
+  let seenEncoding: unknown;
+  let seenWindowsHide: unknown;
+  await assert.rejects(
+    () =>
+      execWslCommand('C:\\Program Files\\WSL\\wsl.exe', ['--status'], {
+        timeoutMs: 3_000,
+        env: { CUSTOM_KEY: '1' },
+        execFileFn: async (_file, _args, options) => {
+          seenEnv = options?.env;
+          seenEncoding = options?.encoding;
+          seenWindowsHide = options?.windowsHide;
+          throw Object.assign(new Error('garbled'), {
+            code: 1,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.from('Catastrophic failure (0x8000ffff)\r\n', 'utf16le'),
+          });
+        },
+      }),
+    (err: unknown) => {
+      const e = err as Error & { stderr?: string; code?: number };
+      assert.equal(e.message, 'Catastrophic failure (0x8000ffff)');
+      assert.equal(e.stderr, 'Catastrophic failure (0x8000ffff)\n');
+      assert.equal(e.code, 1);
+      return true;
+    },
+  );
+  assert.equal(seenEnv?.WSL_UTF8, '1');
+  assert.equal(seenEnv?.CUSTOM_KEY, '1');
+  assert.equal(seenEncoding, 'buffer');
+  assert.equal(seenWindowsHide, true);
+});
+
+test('WslVmDriver injects native ext4 cache env vars and flags drvfs workspace performance advisory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-ext4-cache-'));
+  try {
+    const driver = new WslVmDriver({
+      workspaceDir: dir,
+      baseDataDir: dir,
+      displayPort: 48080,
+      launcherPort: 48081,
+    });
+    const args = driver.buildEntrypointCommandArgs();
+    for (const entry of buildWslExt4CacheEnvEntries()) {
+      assert.ok(args.includes(entry), `Expected WSL entrypoint args to include ${entry}`);
+    }
+    assert.equal(WSL_EXT4_CACHE_ENV.NPM_CONFIG_CACHE, '/var/cache/hi0-ext4/npm');
+    assert.equal(WSL_EXT4_CACHE_ENV.PNPM_STORE_DIR, '/var/cache/hi0-ext4/pnpm-store');
+    assert.equal(WSL_EXT4_CACHE_ENV.UV_CACHE_DIR, '/var/cache/hi0-ext4/uv');
+    assert.equal(WSL_EXT4_CACHE_ENV.PIP_CACHE_DIR, '/var/cache/hi0-ext4/pip');
+    assert.equal(WSL_EXT4_CACHE_ENV.CARGO_HOME, '/var/cache/hi0-ext4/cargo');
+    assert.equal(WSL_EXT4_CACHE_ENV.TMPDIR, '/var/cache/hi0-ext4/tmp');
+    assert.equal(WSL_EXT4_CACHE_ENV.HI0_FAST_WORK_DIR, '/home/agent/work');
+
+    const drvfsWin = evaluateWslWorkspacePerformanceAdvisory('C:\\Users\\Alice\\Hi0');
+    assert.equal(drvfsWin.isDrvfs, true);
+    assert.equal(drvfsWin.severity, 'warn');
+    assert.equal(drvfsWin.slowdownFactorEstimate, 8.4);
+
+    const drvfsMnt = evaluateWslWorkspacePerformanceAdvisory('/mnt/c/Users/Alice/Hi0');
+    assert.equal(drvfsMnt.isDrvfs, true);
+
+    const nativeExt4 = evaluateWslWorkspacePerformanceAdvisory('/home/agent/work/repo');
+    assert.equal(nativeExt4.isDrvfs, false);
+    assert.equal(nativeExt4.severity, 'info');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

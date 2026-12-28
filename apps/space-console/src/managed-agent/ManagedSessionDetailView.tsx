@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -64,6 +64,7 @@ import {
   type ManagedMessage,
   type ManagedSessionBudget,
   type ManagedSessionDetail,
+  type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedStreamingTurnState,
   type ManagedToolTrace,
@@ -77,16 +78,46 @@ import {
 import './managed-stage.css';
 import './managed-session-view.css';
 
+interface LinkedTaskDesktopCardInfo {
+  sessionId: string;
+  desktopSlot: number | null;
+  title: string;
+  status: ManagedSessionStatus;
+  phaseLabel?: string;
+  startedAt?: number;
+  artifactId?: string | null;
+  artifactTitle?: string | null;
+  artifactPreviewUrl?: string | null;
+}
+
 export interface ManagedSessionDetailViewProps {
   configured: boolean;
   session: ManagedSessionDetail | ManagedSessionSummary | null;
   streaming: ManagedStreamingTurnState | null;
+  /** Currently focused desktop id (`'home'`, task session id, or `'ext:<client>'`). */
+  activeDesktopId?: 'home' | string;
+  /** Live metadata map for task desktops referenced by `msg.linkedSessionId` in the persistent `main` IM thread. */
+  linkedDesktopsById?: ReadonlyMap<string, LinkedTaskDesktopCardInfo>;
+  /** Running task desktops (e.g. voice-spawned) not yet anchored to a message in the persistent stream. */
+  runningUnlinkedDesktops?: readonly LinkedTaskDesktopCardInfo[];
+  /** Increment to focus the single IM composer textarea immediately (e.g. from Spirit Orb keyboard button or Cmd+K). */
+  focusInputSeq?: number;
+  /** Optional prefill text pushed from a desktop quick-action. */
+  prefillDraft?: { text: string; seq: number } | null;
   /** Deliverables strictly belonging to this task/session (matched by sessionId). */
   taskOutputs?: readonly LiveWorkspaceOutput[];
   /** Full workspace outputs map so per-step paths resolve to clickable Quick Look previews. */
   outputsByRel?: ReadonlyMap<string, LiveWorkspaceOutput>;
   sending?: boolean;
   lastError?: string | null;
+  /** Hide legacy session CRUD header when embedded in the Right IM Venue Sheet. */
+  compactCompanion?: boolean;
+  onOpenLinkedDesktop?: (sessionId: string) => void;
+  onOpenLinkedArtifact?: (
+    artifactId: string,
+    meta?: { title?: string; previewUrl?: string | null },
+  ) => void;
+  onCancelLinkedSession?: (sessionId: string) => void;
   onCreateSession: () => void | Promise<unknown>;
   onDeleteSession: (sessionId: string) => void | Promise<unknown>;
   onRerunSession?: (promptText: string) => void | Promise<unknown>;
@@ -457,6 +488,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   outputsByRel,
   taskOutputs,
   frameIndexByKey,
+  compactCompanion = false,
   onOpenOutput,
   onOpenReplayAt,
 }: {
@@ -467,6 +499,7 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   outputsByRel: ReadonlyMap<string, LiveWorkspaceOutput>;
   taskOutputs: LiveWorkspaceOutput[];
   frameIndexByKey: ReadonlyMap<string, number>;
+  compactCompanion?: boolean;
   onOpenOutput?: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -481,7 +514,9 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
       ? t('activity.managed.roleUser')
       : msg.role === 'system'
         ? t('activity.managed.roleSystem')
-        : t('activity.managed.roleAssistant');
+        : compactCompanion
+          ? 'Hi0'
+          : t('activity.managed.roleAssistant');
   const clock = formatClockTime(msg.createdAt, false);
   const turnTotalTokens = sumTurnTokens(msg.usage);
   const turnUsageBreakdown = useMemo(() => {
@@ -587,14 +622,144 @@ const ManagedHistoryTurnItem = memo(function ManagedHistoryTurnItem({
   );
 });
 
+function formatCompactDuration(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+const LinkedTaskInlineCard = memo(function LinkedTaskInlineCard({
+  info,
+  isCurrentDesktop,
+  onOpenDesktop,
+  onOpenArtifact,
+  onCancel,
+}: {
+  info: LinkedTaskDesktopCardInfo;
+  isCurrentDesktop: boolean;
+  onOpenDesktop?: (sessionId: string) => void;
+  onOpenArtifact?: (
+    artifactId: string,
+    meta?: { title?: string; previewUrl?: string | null },
+  ) => void;
+  onCancel?: (sessionId: string) => void;
+}) {
+  const { t } = useI18n();
+  const isRunning =
+    info.status === 'running' ||
+    info.status === 'waiting_question' ||
+    info.status === 'waiting_human';
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning]);
+
+  const cardStatus = isRunning
+    ? 'running'
+    : info.status === 'error'
+      ? 'error'
+      : info.artifactId
+        ? 'delivered'
+        : 'idle';
+
+  const statusText = isRunning
+    ? info.startedAt
+      ? formatCompactDuration(nowMs - info.startedAt)
+      : t('managed.status.running')
+    : info.status === 'error'
+      ? t('managed.status.error')
+      : info.status === 'cancelled'
+        ? t('managed.status.cancelled')
+        : info.artifactId
+          ? t('imTaskCard.delivered' as never)
+          : t('managed.status.completed');
+
+  const displayTitle = info.artifactTitle || info.title || t('managed.reopenSessionFallback');
+
+  return (
+    <div className="hi0-im-task-card" data-status={cardStatus} data-linked-session={info.sessionId}>
+      <div className="hi0-im-task-card__head">
+        <div className="hi0-im-task-card__title-row">
+          <span className="hi0-im-task-card__dot" data-status={cardStatus} aria-hidden="true" />
+          <span className="hi0-im-task-card__title" title={displayTitle}>
+            {displayTitle}
+          </span>
+        </div>
+        <span className="hi0-im-task-card__status tabular-nums">{statusText}</span>
+      </div>
+
+      {isRunning && info.phaseLabel ? (
+        <p className="hi0-im-task-card__phase">{info.phaseLabel}</p>
+      ) : null}
+
+      <div className="hi0-im-task-card__actions">
+        {info.artifactId && onOpenArtifact ? (
+          <ChromeButton
+            type="button"
+            className="hi0-im-task-card__btn hi0-im-task-card__btn--primary"
+            onClick={() =>
+              onOpenArtifact(info.artifactId!, {
+                title: info.artifactTitle ?? info.title,
+                previewUrl: info.artifactPreviewUrl ?? null,
+              })
+            }
+          >
+            <ArrowUpRight size={12.5} aria-hidden="true" />
+            <span>{t('imTaskCard.openArtifact' as never)}</span>
+          </ChromeButton>
+        ) : null}
+
+        {onOpenDesktop && !isCurrentDesktop ? (
+          <ChromeButton
+            type="button"
+            className="hi0-im-task-card__btn"
+            onClick={() => onOpenDesktop(info.sessionId)}
+          >
+            <span>
+              {info.desktopSlot
+                ? t('imTaskCard.viewDesktopSlot' as never, { slot: String(info.desktopSlot) })
+                : t('imTaskCard.viewDesktop' as never)}
+            </span>
+          </ChromeButton>
+        ) : null}
+
+        {isRunning && onCancel ? (
+          <ChromeButton
+            type="button"
+            className="hi0-im-task-card__btn hi0-im-task-card__btn--danger"
+            onClick={() => onCancel(info.sessionId)}
+          >
+            <Square size={10.5} aria-hidden="true" />
+            <span>{t('managed.stopAction')}</span>
+          </ChromeButton>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
 export function ManagedSessionDetailView({
   configured,
   session,
   streaming,
+  activeDesktopId = 'home',
+  linkedDesktopsById,
+  runningUnlinkedDesktops,
+  focusInputSeq = 0,
+  prefillDraft = null,
   taskOutputs = [],
   outputsByRel,
   sending = false,
   lastError = null,
+  compactCompanion = false,
+  onOpenLinkedDesktop,
+  onOpenLinkedArtifact,
+  onCancelLinkedSession,
   onCreateSession,
   onDeleteSession,
   onRerunSession,
@@ -631,6 +796,69 @@ export function ManagedSessionDetailView({
   const [maxStepsDraft, setMaxStepsDraft] = useState('');
   const [maxSpendDraft, setMaxSpendDraft] = useState('');
   const [savingBudget, setSavingBudget] = useState(false);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const lastPrefillSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!prefillDraft || prefillDraft.seq === lastPrefillSeqRef.current) return;
+    lastPrefillSeqRef.current = prefillDraft.seq;
+    setDraft(prefillDraft.text);
+  }, [prefillDraft]);
+
+  useEffect(() => {
+    if (!focusInputSeq) return;
+    const focusNow = () => {
+      const target =
+        composerRef.current?.querySelector<HTMLTextAreaElement | HTMLInputElement>(
+          'textarea, input',
+        ) ?? null;
+      if (target && !target.disabled) {
+        target.focus({ preventScroll: true });
+        try {
+          const len = target.value.length;
+          target.setSelectionRange(len, len);
+        } catch {
+          // Ignore selection error
+        }
+      }
+    };
+    const raf = window.requestAnimationFrame(focusNow);
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusInputSeq]);
+
+  useEffect(() => {
+    const composerEl = composerRef.current;
+    if (!composerEl) return;
+    const scrollContainer = composerEl.closest<HTMLElement>('.hi0-act-sheet__scroll');
+    if (!scrollContainer) return;
+
+    const COMPOSER_CLEARANCE_PX = 12;
+    const FALLBACK_SCROLL_PAD_PX = 132;
+
+    const syncScrollPadding = () => {
+      const rectHeight = composerEl.getBoundingClientRect().height;
+      const measuredHeight = Math.ceil(rectHeight || composerEl.offsetHeight || 0);
+      const nextPad =
+        measuredHeight > 0 ? measuredHeight + COMPOSER_CLEARANCE_PX : FALLBACK_SCROLL_PAD_PX;
+      scrollContainer.style.setProperty('--hi0-sheet-scroll-pad-end', `${nextPad}px`);
+    };
+
+    syncScrollPadding();
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        syncScrollPadding();
+      });
+      observer.observe(composerEl);
+    }
+
+    return () => {
+      observer?.disconnect();
+      scrollContainer.style.removeProperty('--hi0-sheet-scroll-pad-end');
+    };
+  }, [session?.id]);
 
   const modeOptions = useMemo(
     () => [
@@ -673,6 +901,33 @@ export function ManagedSessionDetailView({
     setOpenThoughts((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
   }, []);
 
+  const messages =
+    session && 'messages' in session && Array.isArray(session.messages)
+      ? session.messages
+      : EMPTY_DETAIL_MESSAGES;
+
+  // Map each linked task desktop ID to its LATEST message index in the persistent IM thread
+  // so every delegated task displays one crisp, reactive status/deliverable card without duplicates.
+  const latestMessageIdByLinkedSession = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages) {
+      if (m.linkedSessionId) {
+        map.set(m.linkedSessionId, m.id);
+      }
+    }
+    return map;
+  }, [messages]);
+
+  useEffect(() => {
+    if (!compactCompanion) return;
+    streamEndRef.current?.scrollIntoView({ block: 'end', behavior: 'auto' });
+  }, [compactCompanion, messages.length, runningUnlinkedDesktops?.length]);
+
+  const firstUserPrompt = useMemo(() => {
+    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
+    return firstUser?.text.trim() ?? '';
+  }, [messages]);
+
   if (!session) {
     return (
       <div className="hi0-msess__empty-wrap">
@@ -701,10 +956,6 @@ export function ManagedSessionDetailView({
     session.status === 'waiting_question' ||
     session.status === 'waiting_human';
 
-  const messages =
-    'messages' in session && Array.isArray(session.messages)
-      ? session.messages
-      : EMPTY_DETAIL_MESSAGES;
   const updatedClock = formatClockTime(session.updatedAt, false);
   const displayTitle = resolveTaskDisplayTitle(
     session,
@@ -735,11 +986,6 @@ export function ManagedSessionDetailView({
             : session.status === 'cancelled'
               ? t('managed.status.cancelled')
               : t('managed.status.completed');
-
-  const firstUserPrompt = useMemo(() => {
-    const firstUser = messages.find((m) => m.role === 'user' && m.text.trim().length > 0);
-    return firstUser?.text.trim() ?? '';
-  }, [messages]);
 
   const hasPendingAttachments = pendingImages.length > 0 || pendingFiles.length > 0;
   const canSubmitIdle =
@@ -864,6 +1110,7 @@ export function ManagedSessionDetailView({
 
   return (
     <div className="hi0-msess">
+      {!compactCompanion ? (
       <header className="hi0-msess__header">
         <div className="hi0-msess__heading">
           <h1 className="hi0-msess__title">{displayTitle}</h1>
@@ -987,6 +1234,7 @@ export function ManagedSessionDetailView({
           </Button>
         </div>
       </header>
+      ) : null}
 
       {budgetOpen && onUpdateBudget ? (
         <section className="hi0-msess__budget-panel" aria-label={t('managed.budget.title')}>
@@ -1066,27 +1314,75 @@ export function ManagedSessionDetailView({
       ) : null}
 
       <div className="hi0-msess__stream">
-        {messages.map((msg) => (
-          <ManagedHistoryTurnItem
-            key={msg.id}
-            sessionId={session.id}
-            msg={msg}
-            thoughtOpen={Boolean(openThoughts[msg.id])}
-            onToggleThought={handleToggleThought}
-            outputsByRel={resolvedOutputsMap}
-            taskOutputs={mutableTaskOutputs}
-            frameIndexByKey={frameIndexByKey}
-            onOpenOutput={onOpenOutput}
-            onOpenReplayAt={handleOpenReplayAt}
-          />
-        ))}
+        {compactCompanion &&
+        messages.length === 0 &&
+        !streaming &&
+        !session.pendingQuestion &&
+        (!runningUnlinkedDesktops || runningUnlinkedDesktops.length === 0) ? (
+          <div className="hi0-msess__companion-empty">
+            <p className="hi0-msess__companion-empty-title">
+              {t('companionDrawer.emptyTitle' as never)}
+            </p>
+            <p className="hi0-msess__companion-empty-hint">
+              {t('companionDrawer.emptyHint' as never)}
+            </p>
+          </div>
+        ) : null}
+
+        {messages.map((msg) => {
+          const linkedInfo =
+            msg.linkedSessionId &&
+            latestMessageIdByLinkedSession.get(msg.linkedSessionId) === msg.id
+              ? linkedDesktopsById?.get(msg.linkedSessionId) ?? null
+              : null;
+          return (
+            <div key={msg.id} className="hi0-msess__turn-group">
+              <ManagedHistoryTurnItem
+                sessionId={session.id}
+                msg={msg}
+                thoughtOpen={Boolean(openThoughts[msg.id])}
+                onToggleThought={handleToggleThought}
+                outputsByRel={resolvedOutputsMap}
+                taskOutputs={mutableTaskOutputs}
+                frameIndexByKey={frameIndexByKey}
+                compactCompanion={compactCompanion}
+                onOpenOutput={onOpenOutput}
+                onOpenReplayAt={handleOpenReplayAt}
+              />
+              {linkedInfo ? (
+                <LinkedTaskInlineCard
+                  info={linkedInfo}
+                  isCurrentDesktop={activeDesktopId === linkedInfo.sessionId}
+                  onOpenDesktop={onOpenLinkedDesktop}
+                  onOpenArtifact={onOpenLinkedArtifact}
+                  onCancel={onCancelLinkedSession}
+                />
+              ) : null}
+            </div>
+          );
+        })}
+
+        {runningUnlinkedDesktops && runningUnlinkedDesktops.length > 0
+          ? runningUnlinkedDesktops.map((info) => (
+              <LinkedTaskInlineCard
+                key={`unlinked:${info.sessionId}`}
+                info={info}
+                isCurrentDesktop={activeDesktopId === info.sessionId}
+                onOpenDesktop={onOpenLinkedDesktop}
+                onOpenArtifact={onOpenLinkedArtifact}
+                onCancel={onCancelLinkedSession}
+              />
+            ))
+          : null}
 
         {/* Live streaming assistant turn */}
         {streaming &&
         (streaming.text.trim() || streaming.thought.trim() || streaming.tools.length > 0) ? (
           <article className="hi0-msess__turn" data-role="assistant" data-streaming="true">
             <div className="hi0-msess__turn-head">
-              <span className="hi0-msess__role">{t('activity.managed.roleAssistant')}</span>
+              <span className="hi0-msess__role">
+                {compactCompanion ? 'Hi0' : t('activity.managed.roleAssistant')}
+              </span>
               <Badge size="sm" tone="info">
                 {t('managed.status.running')}
               </Badge>
@@ -1139,9 +1435,11 @@ export function ManagedSessionDetailView({
         {session.status === 'error' && lastError ? (
           <Alert tone="danger" title={lastError} />
         ) : null}
+        <div ref={streamEndRef} aria-hidden="true" />
       </div>
 
       <div
+        ref={composerRef}
         className="hi0-msess__composer"
         data-drag-active={dragActive ? 'true' : 'false'}
         onDragEnter={(ev) => {
@@ -1333,7 +1631,9 @@ export function ManagedSessionDetailView({
               disabled={sending}
               placeholder={
                 configured
-                  ? t('activity.managed.resumePlaceholder')
+                  ? compactCompanion
+                    ? t('companionDrawer.placeholder' as never)
+                    : t('activity.managed.resumePlaceholder')
                   : t('managed.composerUnconfiguredPlaceholder')
               }
               onChange={(ev) => setDraft(ev.target.value)}

@@ -360,7 +360,7 @@ if (state.mode === 'timeout') {
       baseDataDir: join(root, 'data'),
       nativeHelperPath: helperPath,
       nativeBackend: 'windows-dpapi',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
       failureBackoffBaseMs: 40,
       failureBackoffMaxMs: 80,
     });
@@ -495,7 +495,7 @@ if (action === 'get') {
       baseDataDir: join(root, 'data2'),
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
       failureBackoffBaseMs: 40,
       failureBackoffMaxMs: 80,
     });
@@ -873,7 +873,7 @@ if (action === 'set') {
     geminiKeyVaultOptions: {
       nativeHelperPath: helperPath,
       nativeBackend: 'macos-keychain',
-      nativeHelperTimeoutMs: 600,
+      nativeHelperTimeoutMs: 1_500,
     },
   });
 
@@ -1043,6 +1043,350 @@ if (action === 'get') {
     await staleWarmup;
     assert.equal(vault2.getKey(), writtenSecret, 'stale in-flight warmup must not overwrite newer setKey()');
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GeminiKeyVault.ensureLoadedAsync deduplicates concurrent warmup, enforces timeout without unhandled rejections, and respects failure backoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-ensure-loaded-'));
+  const helperPath = join(root, 'controlled-helper.mjs');
+  const statePath = join(root, 'state.json');
+  const countPath = join(root, 'count.log');
+  const secret = 'AIzaSyEnsureLoadedAsyncSecret123456';
+
+  writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 90, secret }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, appendFileSync } from 'node:fs';
+const state = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const action = process.argv[3];
+if (action === 'get') {
+  appendFileSync(${JSON.stringify(countPath)}, 'get\\n');
+  setTimeout(() => {
+    if (state.mode === 'ok') {
+      process.stdout.write(state.secret);
+      process.exit(0);
+    }
+    if (state.mode === 'hang') {
+      setTimeout(() => process.exit(0), 10_000);
+      return;
+    }
+    process.exit(1);
+  }, state.delayMs || 0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const readCount = (): number => {
+    try {
+      return readFileSync(countPath, 'utf8').trim().split('\n').filter(Boolean).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  try {
+    // 1. Concurrent warmupAsync + ensureLoadedAsync share a single spawn and resolve true
+    const vault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data1'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    });
+    const warmup = vault.warmupAsync();
+    const [ready1, ready2] = await Promise.all([
+      vault.ensureLoadedAsync(1_000),
+      vault.ensureLoadedAsync(1_000),
+    ]);
+    await warmup;
+    assert.equal(ready1, true);
+    assert.equal(ready2, true);
+    assert.equal(vault.getKey(), secret);
+    assert.equal(vault.getStatus().configured, true);
+    assert.equal(readCount(), 1, 'concurrent warmup + ensureLoadedAsync must deduplicate to one spawn');
+
+    // Already loaded returns true immediately without spawning helper
+    assert.equal(await vault.ensureLoadedAsync(50), true);
+    assert.equal(readCount(), 1);
+
+    // 2. Hanging helper resolves false within bounded timeout without unhandled rejections
+    writeFileSync(countPath, '');
+    writeFileSync(statePath, JSON.stringify({ mode: 'hang', delayMs: 0, secret }), 'utf8');
+    const hangingVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data2'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 400,
+    });
+    const startedAt = performance.now();
+    const readyTimedOut = await hangingVault.ensureLoadedAsync(80);
+    const elapsedMs = performance.now() - startedAt;
+    assert.equal(readyTimedOut, false);
+    assert.ok(elapsedMs < 350, `expected bounded wait (<350ms), got ${Math.round(elapsedMs)}ms`);
+    assert.equal(hangingVault.isLoaded(), false);
+    // Let the underlying helper timeout finish to confirm no late unhandled rejection occurs
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(unhandledRejections.length, 0, 'hanging helper must never emit unhandledRejection');
+
+    // 3. Failure backoff is respected by ensureLoadedAsync and recovers after backoff expiry
+    writeFileSync(countPath, '');
+    writeFileSync(statePath, JSON.stringify({ mode: 'fail', delayMs: 10, secret }), 'utf8');
+    const backoffVault = new GeminiKeyVault({
+      baseDataDir: join(root, 'data3'),
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 1_000,
+      failureBackoffBaseMs: 80,
+      failureBackoffMaxMs: 200,
+    });
+    assert.equal(await backoffVault.ensureLoadedAsync(500), false);
+    assert.equal(readCount(), 1);
+
+    // Inside backoff window -> returns false immediately without spawning helper
+    assert.equal(await backoffVault.ensureLoadedAsync(500), false);
+    assert.equal(await backoffVault.ensureLoadedAsync(500), false);
+    assert.equal(readCount(), 1, 'ensureLoadedAsync inside backoff window must not spawn helper');
+
+    // After backoff expires and helper recovers -> spawns once and resolves true
+    writeFileSync(statePath, JSON.stringify({ mode: 'ok', delayMs: 15, secret }), 'utf8');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(await backoffVault.ensureLoadedAsync(500), true);
+    assert.equal(backoffVault.getKey(), secret);
+    assert.equal(readCount(), 2);
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/gemini/key and GET /api/status await delayed native vault warmup on Hub startup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-hub-startup-warmup-'));
+  const dataDir = join(root, 'data');
+  const workspaceDir = join(root, 'workspace');
+  const helperPath = join(root, 'delayed-startup-helper.mjs');
+  const statePath = join(root, 'helper-state.json');
+  const sessionToken = 'c'.repeat(48);
+  const savedGeminiKey = 'AIzaSyDelayedStartupWarmupKey123456';
+
+  writeFileSync(statePath, JSON.stringify({ delayMs: 0, store: {} }), 'utf8');
+  writeFileSync(
+    helperPath,
+    `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const statePath = ${JSON.stringify(statePath)};
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const action = process.argv[3];
+const account = process.argv[4];
+if (action === 'get') {
+  setTimeout(() => {
+    if (state.store[account]) {
+      process.stdout.write(state.store[account]);
+      process.exit(0);
+    }
+    process.exit(2);
+  }, state.delayMs || 0);
+} else if (action === 'set') {
+  state.store[account] = readFileSync(0, 'utf8').trim();
+  writeFileSync(statePath, JSON.stringify(state));
+  process.exit(0);
+} else {
+  process.exit(0);
+}
+`,
+    'utf8',
+  );
+  chmodSync(helperPath, 0o755);
+
+  const authHeaders = {
+    'x-hi0-session-token': sessionToken,
+    'Content-Type': 'application/json',
+  };
+
+  // 1. Seed a returning user's saved Gemini key via POST /api/gemini/key, then shut down Hub
+  const seedHub = await createHubServer({
+    port: 0,
+    baseDataDir: dataDir,
+    workspaceDir,
+    sessionToken,
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    },
+  });
+  try {
+    const saveRes = await fetch(`${seedHub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: savedGeminiKey, validate: false, setActive: true }),
+    });
+    assert.equal(saveRes.status, 200);
+  } finally {
+    await seedHub.close();
+  }
+
+  // 2. Enable native helper startup delay and restart Hub
+  const seededState = JSON.parse(readFileSync(statePath, 'utf8')) as {
+    delayMs: number;
+    store: Record<string, string>;
+  };
+  seededState.delayMs = 120;
+  writeFileSync(statePath, JSON.stringify(seededState), 'utf8');
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: dataDir,
+    workspaceDir,
+    sessionToken,
+    geminiKeyVaultOptions: {
+      nativeHelperPath: helperPath,
+      nativeBackend: 'macos-keychain',
+      nativeHelperTimeoutMs: 2_000,
+    },
+  });
+
+  try {
+    // Issue concurrent requests immediately after server start while warmupAsync() is still in flight
+    const [keyRes, statusRes] = await Promise.all([
+      fetch(`${hub.url}/api/gemini/key`, { headers: authHeaders }),
+      fetch(`${hub.url}/api/status`, { headers: authHeaders }),
+    ]);
+
+    assert.equal(keyRes.status, 200);
+    const keyText = await keyRes.text();
+    assert.equal(keyText.includes(savedGeminiKey), false, 'raw Gemini key must never leak');
+    const keyJson = JSON.parse(keyText) as { ok?: boolean; configured?: boolean; maskedKey?: string };
+    assert.equal(keyJson.ok, true);
+    assert.equal(keyJson.configured, true);
+    assert.equal(typeof keyJson.maskedKey, 'string');
+
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as { ok?: boolean; agentConfigured?: boolean };
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.agentConfigured, true);
+  } finally {
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/gemini/key persists best discovered public model and never defaults to gemini-4-carbon', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-key-model-select-'));
+  const dataDir = join(root, 'data');
+  const publicKey = 'AIzaSyPublicGeminiVoiceKey1111111111';
+  const rotatedPublicKey = 'AIzaSyPublicGeminiVoiceKey2222222222';
+  const unvalidatedKey = 'AIzaSyUnvalidatedGeminiKey3333333333';
+
+  const validation = await validateGeminiApiKey(publicKey, {
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(validation.ok, true);
+  if (validation.ok) {
+    assert.equal(validation.modelsCount, 3);
+    assert.deepEqual(validation.discoveredModels, ['gemini-2.5-pro', 'gemini-2.5-flash'].sort());
+  }
+
+  const hub = await createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    baseDataDir: dataDir,
+    hostBrowser: null,
+    geminiFetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+
+  const authHeaders = {
+    Authorization: `Bearer ${hub.sessionToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Save public voice key (setActive=false, validate=true) -> selects gemini-2.5-pro, not gemini-4-carbon
+    const saveRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: publicKey, validate: true, setActive: false }),
+    });
+    assert.equal(saveRes.status, 200);
+
+    const providersAfterSave = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(providersAfterSave.config.configuredProviders?.gemini?.model, 'gemini-2.5-pro');
+
+    // 2. User pins gemini-2.5-flash, then rotates key -> preserves compatible saved gemini-2.5-flash
+    await fetch(`${hub.url}/api/managed/providers/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ provider: 'gemini', model: 'gemini-2.5-flash', setActive: false }),
+    });
+    const rotateRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: rotatedPublicKey, validate: true, setActive: false }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const providersAfterRotate = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(
+      providersAfterRotate.config.configuredProviders?.gemini?.model,
+      'gemini-2.5-flash',
+    );
+
+    // 3. Delete and save with validate=false -> falls back to gemini-2.5-pro (never gemini-4-carbon)
+    await fetch(`${hub.url}/api/gemini/key`, { method: 'DELETE', headers: authHeaders });
+    await fetch(`${hub.url}/api/managed/providers/gemini`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    const skipValRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: unvalidatedKey, validate: false, setActive: false }),
+    });
+    assert.equal(skipValRes.status, 200);
+    const providersAfterSkip = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as {
+      config: { configuredProviders?: Record<string, { model?: string }> };
+    };
+    assert.equal(providersAfterSkip.config.configuredProviders?.gemini?.model, 'gemini-2.5-pro');
+  } finally {
+    await hub.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

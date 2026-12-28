@@ -905,4 +905,116 @@ describe('wland-hub SQLite Priority Queue & Cron Scheduler', () => {
     assert.deepEqual(dispatched, [`${session2.id}:Subsequent healthy task`]);
     assert.equal(backend.getQueuedTask!(task.id)?.status, 'completed');
   });
+
+  it('dispatches up to 3 distinct virtual task desktops concurrently, queues the 4th until a slot frees, and never double-dispatches the same session', async () => {
+    const dataDir = makeTempDir('multi-desktop-concurrency');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const store = new ManagedSessionStore({ dbPath });
+
+    const activeSessions = new Set<string>();
+    const releases = new Map<string, () => void>();
+    const startedPrompts: string[] = [];
+    let maxConcurrent = 0;
+    let schedulerRef: ManagedTaskScheduler | null = null;
+
+    const s1 = store.createSession({ title: 'Desktop 1', sessionKind: 'task' });
+    const s2 = store.createSession({ title: 'Desktop 2', sessionKind: 'task' });
+    const s3 = store.createSession({ title: 'Desktop 3', sessionKind: 'task' });
+    const s4 = store.createSession({ title: 'Desktop 4', sessionKind: 'task' });
+
+    const backend: ManagedTaskSchedulerBackend = {
+      listQueuedTasks: (opts) => store.listQueuedTasks(opts),
+      getQueuedTask: (id) => store.getQueuedTask(id),
+      enqueueTask: (input) => store.enqueueTask(input),
+      updateQueuedTask: (id, patch) => store.updateQueuedTask(id, patch),
+      deleteQueuedTask: (id) => store.deleteQueuedTask(id),
+      claimNextReadyTask: (now, opts) => store.claimNextReadyTask(now, opts),
+      hasPendingTaskForSchedule: (scheduleId) => store.hasPendingTaskForSchedule(scheduleId),
+      listSchedules: (opts) => store.listSchedules(opts),
+      getSchedule: (id) => store.getSchedule(id),
+      listDueSchedules: (now) => store.listDueSchedules(now),
+      createSchedule: (input) => store.createSchedule(input),
+      updateSchedule: (id, patch) => store.updateSchedule(id, patch),
+      markScheduleDispatched: (id, info) => store.markScheduleDispatched(id, info),
+      promoteSchedule: (id, input) => store.promoteSchedule(id, input),
+      deleteSchedule: (id) => store.deleteSchedule(id),
+      hasActiveTurn: () => activeSessions.size > 0,
+      getRunningSessionId: () => activeSessions.values().next().value ?? null,
+      getActiveTaskSessionCount: () => activeSessions.size,
+      getMaxConcurrentTaskDesktops: () => 3,
+      isSessionActive: (sid) => activeSessions.has(sid),
+      listActiveSessionIds: () => Array.from(activeSessions),
+      getSession: (id) => store.getSessionDetail(id),
+      createSession: (opts) => {
+        const created = store.createSession(opts);
+        return store.getSessionDetail(created.id) ?? { ...created, messages: [] };
+      },
+      startQueuedTaskTurn: async (sessionId, prompt) => {
+        assert.equal(
+          activeSessions.has(sessionId),
+          false,
+          `Must never double-dispatch active session ${sessionId}`,
+        );
+        activeSessions.add(sessionId);
+        maxConcurrent = Math.max(maxConcurrent, activeSessions.size);
+        startedPrompts.push(prompt);
+        void new Promise<void>((resolve) => {
+          releases.set(prompt, resolve);
+        }).then(() => {
+          activeSessions.delete(sessionId);
+          schedulerRef?.onTurnFinished({
+            sessionId,
+            hasRemainingActiveTurns: activeSessions.size > 0,
+          });
+        });
+      },
+    };
+
+    schedulerRef = new ManagedTaskScheduler({
+      backend,
+      isHumanLocked: () => false,
+      acquireAgentControlIfUnlocked: () => true,
+      tickIntervalMs: 60_000,
+    });
+    closers.push(() => {
+      schedulerRef?.close();
+      store.close();
+    });
+
+    // Enqueue 4 distinct desktop tasks + 1 URGENT second task on s1 (should wait for s1, not starve s2/s3)
+    const t1 = store.enqueueTask({ sessionId: s1.id, prompt: 'D1-first', priority: 'URGENT' });
+    store.enqueueTask({ sessionId: s1.id, prompt: 'D1-second', priority: 'URGENT' });
+    const t2 = store.enqueueTask({ sessionId: s2.id, prompt: 'D2-first', priority: 'HIGH' });
+    const t3 = store.enqueueTask({ sessionId: s3.id, prompt: 'D3-first', priority: 'MEDIUM' });
+    const t4 = store.enqueueTask({ sessionId: s4.id, prompt: 'D4-first', priority: 'LOW' });
+
+    await schedulerRef.tick();
+
+    // Exactly 3 distinct desktops (s1, s2, s3) should be active simultaneously; s4 & D1-second remain queued
+    assert.equal(activeSessions.size, 3);
+    assert.equal(maxConcurrent, 3);
+    assert.deepEqual(startedPrompts, ['D1-first', 'D2-first', 'D3-first']);
+    assert.equal(store.getQueuedTask(t1.id)?.status, 'running');
+    assert.equal(store.getQueuedTask(t2.id)?.status, 'running');
+    assert.equal(store.getQueuedTask(t3.id)?.status, 'running');
+    assert.equal(store.getQueuedTask(t4.id)?.status, 'queued');
+
+    // Finish D1-first -> freed slot should immediately promote D1-second (URGENT on now-free s1)
+    releases.get('D1-first')?.();
+    await waitForCondition(() => startedPrompts.includes('D1-second'), 3_000, 'D1-second promotion');
+    assert.equal(activeSessions.size, 3);
+    assert.equal(store.getQueuedTask(t4.id)?.status, 'queued');
+
+    // Finish D2-first -> freed slot should immediately promote D4-first
+    releases.get('D2-first')?.();
+    await waitForCondition(() => startedPrompts.includes('D4-first'), 3_000, 'D4-first promotion');
+    assert.equal(activeSessions.size, 3);
+
+    // Finish remaining tasks cleanly
+    releases.get('D3-first')?.();
+    releases.get('D1-second')?.();
+    releases.get('D4-first')?.();
+    await waitForCondition(() => activeSessions.size === 0, 3_000, 'all tasks drained');
+    assert.equal(maxConcurrent, 3);
+  });
 });

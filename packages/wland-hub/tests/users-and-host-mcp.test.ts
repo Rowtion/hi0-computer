@@ -522,7 +522,7 @@ test('Hub /api/mcp/clients 1-click install provisions Bearer token, enforces Cod
     assert.equal(testConnJson.configWritten, true);
     assert.equal(testConnJson.mcpReachable, true);
     assert.equal(testConnJson.liveHandshake, true);
-    assert.equal(testConnJson.toolCount, 4);
+    assert.equal(testConnJson.toolCount, 8);
 
     const getMcpRes = await fetch(`${hub.url}/mcp`, { method: 'GET' });
     assert.equal(getMcpRes.status, 405);
@@ -1466,6 +1466,163 @@ test('Settings-provisioned per-client Bearer token passes POST /mcp initialize w
     } finally {
       await hub.close();
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/mcp/clients/:id/manual-config provisions a real token without writing disk configs, and install re-enables disabled externalAgentAccess for live /test verification', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-mcp-manual-and-reenable-'));
+  const hubHome = join(tmp, 'hub-home');
+  mkdirSync(hubHome, { recursive: true });
+  try {
+    const hub = await createHubServer({
+      port: 0,
+      host: '127.0.0.1',
+      hostHomeDir: hubHome,
+      usersStorePath: join(tmp, 'users.json'),
+      baseDataDir: tmp,
+      hostBrowser: null,
+    });
+    const auth = { 'X-Hi0-Session-Token': hub.sessionToken };
+    try {
+      // 1. POST /api/mcp/clients/claude-code/manual-config returns a real Bearer token without creating ~/.claude.json
+      const manualRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/manual-config`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(manualRes.status, 200);
+      const manualJson = (await manualRes.json()) as {
+        ok: boolean;
+        manualCommand: string;
+        client?: { configured?: boolean };
+      };
+      assert.equal(manualJson.ok, true);
+      assert.doesNotMatch(manualJson.manualCommand, /<YOUR_HI0_TOKEN>/);
+      assert.match(manualJson.manualCommand, /Authorization: Bearer hi0_u_/);
+      assert.equal(existsSync(join(hubHome, '.claude.json')), false);
+
+      // 2. Also verify stdio client (antigravity) gets HI0_TOKEN injected without touching mcp_config.json
+      const agyManualRes = await fetch(`${hub.url}/api/mcp/clients/antigravity/manual-config`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(agyManualRes.status, 200);
+      const agyManualJson = (await agyManualRes.json()) as { ok: boolean; manualCommand: string };
+      assert.equal(agyManualJson.ok, true);
+      assert.match(agyManualJson.manualCommand, /"HI0_TOKEN":\s*"hi0_u_/);
+      assert.equal(existsSync(join(hubHome, '.gemini', 'config', 'mcp_config.json')), false);
+
+      // 3. Disable master External Agent Access switch, then click 1-click install on claude-code -> auto re-enables externalAgentAccess
+      const disableRes = await fetch(`${hub.url}/api/system/external-agent-access`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(disableRes.status, 200);
+
+      const installRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/install`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(installRes.status, 200);
+
+      const statusRes = await fetch(`${hub.url}/api/system/external-agent-access`, { headers: auth });
+      const statusJson = (await statusRes.json()) as { ok: boolean; enabled: boolean };
+      assert.equal(statusJson.enabled, true);
+
+      // 4. POST /api/mcp/clients/claude-code/test succeeds with real /mcp JSON-RPC ping
+      const testRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/test`, {
+        method: 'POST',
+        headers: auth,
+      });
+      assert.equal(testRes.status, 200);
+      const testJson = (await testRes.json()) as {
+        ok: boolean;
+        externalAccessEnabled: boolean;
+        userReady: boolean;
+        configWritten: boolean;
+        mcpReachable: boolean;
+        latencyMs: number;
+      };
+      assert.equal(testJson.ok, true);
+      assert.equal(testJson.externalAccessEnabled, true);
+      assert.equal(testJson.userReady, true);
+      assert.equal(testJson.configWritten, true);
+      assert.equal(testJson.mcpReachable, true);
+      assert.ok(testJson.latencyMs >= 1);
+
+      // 5. Turning External Agent Access OFF causes /test to report externalAccessEnabled: false clearly
+      await fetch(`${hub.url}/api/system/external-agent-access`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...auth },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const disabledTestRes = await fetch(`${hub.url}/api/mcp/clients/claude-code/test`, {
+        method: 'POST',
+        headers: auth,
+      });
+      const disabledTestJson = (await disabledTestRes.json()) as {
+        ok: boolean;
+        externalAccessEnabled: boolean;
+        error?: string;
+      };
+      assert.equal(disabledTestJson.ok, false);
+      assert.equal(disabledTestJson.externalAccessEnabled, false);
+      assert.match(disabledTestJson.error ?? '', /External Agent Access is disabled/i);
+    } finally {
+      await hub.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('OsUserManager SHA-256 token index stays synchronized across create, rotateToken, remove, and reload', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-token-index-'));
+  try {
+    const storePath = join(tmp, 'users.json');
+    const mgr = new OsUserManager({ storePath });
+
+    // Create 100 users and verify every token resolves to the exact user
+    const created: Array<{ id: string; token: string }> = [];
+    for (let i = 0; i < 100; i += 1) {
+      const user = mgr.create({ id: `bench-agent-${i}`, displayName: `Bench Agent ${i}` });
+      created.push({ id: user.id, token: user.token });
+    }
+    for (const entry of created) {
+      assert.equal(mgr.resolveByToken(entry.token)?.id, entry.id);
+    }
+
+    // Invalid tokens (missing prefix, unknown same-length, unknown different-length) all return null safely
+    assert.equal(mgr.resolveByToken(''), null);
+    assert.equal(mgr.resolveByToken('not-a-valid-prefix'), null);
+    assert.equal(mgr.resolveByToken('hi0_u_ffffffffffffffffffffffff'), null);
+    assert.equal(mgr.resolveByToken('hi0_u_short'), null);
+    assert.equal(mgr.resolveByToken('hi0_u_way_too_long_token_value_exceeding_30_bytes'), null);
+
+    // rotateToken invalidates old token and indexes new token immediately
+    const target = created[42]!;
+    const rotated = mgr.rotateToken(target.id)!;
+    assert.ok(rotated);
+    assert.notEqual(rotated.token, target.token);
+    assert.equal(mgr.resolveByToken(target.token), null, 'Old token must be invalidated after rotateToken()');
+    assert.equal(mgr.resolveByToken(rotated.token)?.id, target.id, 'New token must resolve after rotateToken()');
+
+    // remove invalidates token immediately
+    const toRemove = created[7]!;
+    assert.equal(mgr.remove(toRemove.id).ok, true);
+    assert.equal(mgr.resolveByToken(toRemove.token), null, 'Removed user token must be rejected immediately');
+
+    // Reload from disk reconstructs the SHA-256 index accurately
+    mgr.close();
+    const reloaded = new OsUserManager({ storePath });
+    assert.equal(reloaded.resolveByToken(rotated.token)?.id, target.id);
+    assert.equal(reloaded.resolveByToken(target.token), null);
+    assert.equal(reloaded.resolveByToken(toRemove.token), null);
+    assert.equal(reloaded.resolveByToken(created[0]!.token)?.id, created[0]!.id);
+    assert.equal(reloaded.resolveByToken(created[99]!.token)?.id, created[99]!.id);
+    reloaded.close();
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

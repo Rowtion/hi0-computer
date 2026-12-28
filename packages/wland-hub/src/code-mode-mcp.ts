@@ -1,3 +1,4 @@
+import { ARTIFACT_MCP_TOOL_DEFINITIONS } from './artifacts/artifact-mcp.js';
 import type { McpToolSchemaDescriptor } from './mcp-runtime.js';
 
 export const CODE_MODE_DEFAULT_TIMEOUT_MS = 60_000;
@@ -165,6 +166,12 @@ export const CODE_MODE_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] 
   },
 ];
 
+/** Complete external MCP surface: 4 Code Mode tools + 4 unified Artifact Platform tools. */
+export const ALL_EXTERNAL_MCP_TOOL_DEFINITIONS: readonly McpToolSchemaDescriptor[] = [
+  ...CODE_MODE_MCP_TOOL_DEFINITIONS,
+  ...ARTIFACT_MCP_TOOL_DEFINITIONS,
+];
+
 export interface McpInstructionsContext {
   userId?: string;
   userDisplayName?: string;
@@ -207,7 +214,7 @@ export function buildMcpServerInstructions(ctx: McpInstructionsContext = {}): st
   parts.push(
     'Workflow: (1) Call `hi0_search(query=...)` once at start to inspect windows, apps, and recipes; pass `workspacePath` only when operating on a specific host folder. ' +
       '(2) Put generation, filtering, retries, and continuous GUI loops inside ONE `hi0_execute` Python script with pre-imported `hi0` SDK (`hi0.app.*`, `hi0.ui.*`, `hi0.files.*`, `hi0.phase`, `hi0.deliver`, `hi0.result`); check DOM (`hi0.ui.observe`) or canvas pixel changes (`hi0.ui.screenshot()`) inside Python rather than pausing for repeated LLM roundtrips, and set `includeScreenshot=true` on the final call to verify visually. ' +
-      '(3) Write final deliverables to `/workspace/out` (or linked `/projects/<name>`) and call `hi0.deliver(path, title)` in the user language — never publish scratch/debug files. ' +
+      '(3) For interactive deliverables (dashboards, charts, React TSX apps, 3D/diagrams, slides, micro-apps), prefer `hi0_artifact_publish` (with offline libs at `/__hi0_libs/` and optional `db`/`assets`/`sample`/`downloads`/`backend` capabilities) + `hi0_artifact_check` for multi-viewport visual verification — it works instantaneously even when the Linux VM is off; for ordinary files write to `/workspace/out` (or linked `/projects/<name>`) and call `hi0.deliver(path, title)` in the user language. ' +
       '(4) Pure Wayland (no XWayland): built-ins are `foot` terminal and Host GPU Browser (`hi0.app.launch("https://...")`). Install CLI tools, Python packages (`uv`), or Wayland-native GUI apps (GTK/Qt-Wayland/Electron-Wayland) freely via passwordless cap-locked `sudo apt-get update && sudo apt-get install -y <pkg>`; avoid X11-only GUI apps (fail with WAYLAND_INCOMPATIBLE). ' +
       '(5) Call `human_takeover` for login, 2FA, CAPTCHA, payment, or confirmation; Hi0 never custodies passwords.',
   );

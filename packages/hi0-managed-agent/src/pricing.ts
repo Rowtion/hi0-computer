@@ -325,11 +325,18 @@ export function estimateUsageCostUsd(
  * Normalize a partial usage object, dropping negative/non-finite fields.
  * Returns `undefined` when no valid token fields are present.
  */
+type NumericUsageKey =
+  | 'inputTokens'
+  | 'outputTokens'
+  | 'cacheReadTokens'
+  | 'cacheWriteTokens'
+  | 'reasoningTokens';
+
 export function normalizeTurnUsage(usage?: ManagedTurnUsage | null): ManagedTurnUsage | undefined {
   if (!usage) return undefined;
   const out: ManagedTurnUsage = {};
   let hasAny = false;
-  const setIfValid = (key: keyof ManagedTurnUsage, val: unknown) => {
+  const setIfValid = (key: NumericUsageKey, val: unknown) => {
     if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
       out[key] = Math.floor(val);
       hasAny = true;
@@ -340,6 +347,10 @@ export function normalizeTurnUsage(usage?: ManagedTurnUsage | null): ManagedTurn
   setIfValid('cacheReadTokens', usage.cacheReadTokens);
   setIfValid('cacheWriteTokens', usage.cacheWriteTokens);
   setIfValid('reasoningTokens', usage.reasoningTokens);
+  if (usage.partial === true) {
+    out.partial = true;
+    hasAny = true;
+  }
   return hasAny ? out : undefined;
 }
 
@@ -372,5 +383,6 @@ export function mergeTurnUsage(
   if (cacheReadTokens !== undefined) merged.cacheReadTokens = cacheReadTokens;
   if (cacheWriteTokens !== undefined) merged.cacheWriteTokens = cacheWriteTokens;
   if (reasoningTokens !== undefined) merged.reasoningTokens = reasoningTokens;
+  if (left.partial || right.partial) merged.partial = true;
   return merged;
 }

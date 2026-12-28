@@ -7,6 +7,18 @@ export * from './sandbox-kernel-tools.js';
 export * from './resilient-fetch.js';
 export * from './anthropic-messages-fetch.js';
 export * from './google-interactions-fetch.js';
+export {
+  BackgroundPreCompactor,
+  buildStructuredCompactionSummary,
+  DEFAULT_VISUAL_EPOCH_PROMPT_TOKEN_CEILING,
+  formatCompactionHandoffBlock,
+  shouldProactivelyRotateEpoch,
+  type BackgroundPreCompactorOptions,
+  type ReadyPreCompactionOutcome,
+  type StaleSummaryGuardContext,
+  type StaleSummaryGuardHook,
+  type StaleSummaryGuardResult,
+} from './context-compactor.js';
 export * from './model-catalog.js';
 export * from './pricing.js';
 export * from './providers.js';
