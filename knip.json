@@ -35,6 +35,7 @@
         "src/hi0-cli.ts",
         "src/jpeg-worker.ts",
         "src/png-worker.ts",
+        "src/shadow-compositor-worker.ts",
         "mcp-app-ui/*.ts",
         "tests/*.test.ts"
       ]

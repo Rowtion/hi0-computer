@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import {
   createHeadless,
   encodePNG,
@@ -10,6 +11,14 @@ import {
 } from 'wland/headless';
 import { cropRgbaImage, encodeJPEG, encodeJPEGAsync, type CropRegion } from './image-codec.js';
 import { maskRgbaRegions, type RedactRect } from './redaction.js';
+import type {
+  ShadowWorkerActiveWindowJpegResult,
+  ShadowWorkerInboundMessage,
+  ShadowWorkerOutboundMessage,
+  ShadowWorkerScreenshotEncodedResult,
+  ShadowWorkerStateSync,
+} from './shadow-compositor-protocol.js';
+import { resolveHubWorkerUrl } from './singleton-worker-pool.js';
 
 const KEY_ALIASES: Record<string, string> = {
   ctrl: 'ControlLeft',
@@ -370,7 +379,8 @@ export class ShadowCompositor {
   private upstreamWsUrl: string;
   private readonly onWindowsSync?: (windows: HeadlessWindow[]) => void;
   private headless: Headless | null = null;
-  private connecting: Promise<Headless> | null = null;
+  private worker: Worker | null = null;
+  private connecting: Promise<Headless | void> | null = null;
   private synced = false;
   private lastCommitAt = 0;
   private commitSeq = 0;
@@ -394,6 +404,7 @@ export class ShadowCompositor {
     }
   >();
   private stripOrder: string[] = [];
+  private lastStripSlots: StripSlotRect[] = [];
   private knownFloating = new Set<string>();
   private activeFocusKey: string | null = null;
   private activeFocusAppId: string | null = null;
@@ -408,7 +419,36 @@ export class ShadowCompositor {
   private readonly frameIntervalMs: number;
   private readonly isBusy?: () => boolean;
   private readonly createHeadlessFn: typeof createHeadless;
+  private readonly hasCustomCreateHeadless: boolean;
   private readonly encodePngFn: typeof encodePNG;
+  private readonly disableWorker: boolean;
+  private readonly inWorkerEncode: boolean;
+  private readonly workerUrlOverride?: URL;
+  private readonly createWorkerFn: (workerUrl: URL) => Worker;
+  private readonly onCommitPush?: (seq: number, at: number) => void;
+  private readonly onLinkClose?: (takenOver?: boolean) => void;
+  private readonly onLinkError?: (detail: string) => void;
+  private externalTickActive = false;
+  private lastWorkerTickActive = false;
+  private workerRpcSeq = 0;
+  private pendingWorkerRpcs = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private workerConnectCallbacks: {
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+  private cachedWindows: HeadlessWindow[] = [];
+  private cachedFocused: HeadlessWindow | null = null;
+  private cachedStageSnapshot: AgentStageSnapshot | null = null;
+  private cachedStripSlots: StripSlotRect[] = [];
+  private cachedManualLayouts: ManualWindowLayout[] = [];
   private lastActivityAt = Date.now();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -426,6 +466,20 @@ export class ShadowCompositor {
     createHeadlessFn?: typeof createHeadless;
     /** Optional PNG encoder override (primarily for deterministic unit tests). */
     encodePngFn?: typeof encodePNG;
+    /** Optional worker script URL override (primarily for unit tests). */
+    workerUrl?: URL;
+    /** Optional worker factory override (primarily for unit tests). */
+    createWorker?: (workerUrl: URL) => Worker;
+    /** Force in-process headless mode (used inside the compositor worker thread itself). */
+    disableWorker?: boolean;
+    /** Encode JPEG synchronously in-thread (used inside the compositor worker thread). */
+    inWorkerEncode?: boolean;
+    /** Internal worker hook invoked on every commit without enabling tickTimer. */
+    onCommitPush?: (seq: number, at: number) => void;
+    /** Internal worker hook invoked when the underlying headless link closes. */
+    onLinkClose?: (takenOver?: boolean) => void;
+    /** Internal worker hook invoked when the underlying headless link errors. */
+    onLinkError?: (detail: string) => void;
   }) {
     this.upstreamWsUrl = options.upstreamWsUrl;
     this.onWindowsSync = options.onWindowsSync;
@@ -438,15 +492,260 @@ export class ShadowCompositor {
         ? Math.max(16, Math.min(250, Math.round(options.frameIntervalMs)))
         : 33;
     this.isBusy = options.isBusy;
+    this.hasCustomCreateHeadless = typeof options.createHeadlessFn === 'function';
     this.createHeadlessFn = options.createHeadlessFn ?? createHeadless;
     this.encodePngFn = options.encodePngFn ?? encodePNG;
+    this.disableWorker = options.disableWorker === true;
+    this.inWorkerEncode = options.inWorkerEncode === true;
+    this.workerUrlOverride = options.workerUrl;
+    this.createWorkerFn = options.createWorker ?? ((url: URL) => new Worker(url));
+    this.onCommitPush = options.onCommitPush;
+    this.onLinkClose = options.onLinkClose;
+    this.onLinkError = options.onLinkError;
+  }
+
+  private shouldUseWorker(): boolean {
+    if (this.disableWorker || this.hasCustomCreateHeadless || this.headless !== null) {
+      return false;
+    }
+    return resolveHubWorkerUrl('shadow-compositor-worker.js', this.workerUrlOverride) !== null;
+  }
+
+  private isWorkerActive(): boolean {
+    return this.worker !== null && this.headless === null;
+  }
+
+  private updateWorkerRef(): void {
+    if (!this.worker) return;
+    if (this.workerConnectCallbacks || this.pendingWorkerRpcs.size > 0) {
+      this.worker.ref();
+    } else {
+      this.worker.unref();
+    }
+  }
+
+  private postWorkerMessage(msg: ShadowWorkerInboundMessage): void {
+    if (!this.worker) return;
+    try {
+      this.worker.postMessage(msg);
+    } catch {
+      // Ignore postMessage errors if worker is already closing
+    }
+  }
+
+  private applyWorkerState(state: ShadowWorkerStateSync): void {
+    this.cachedWindows = state.windows;
+    this.cachedFocused = state.focused;
+    this.activeFocusKey = state.activeFocusKey;
+    this.activeFocusAppId = state.activeFocusAppId;
+    this.cachedStageSnapshot = state.stageSnapshot;
+    this.cachedStripSlots = state.stripSlots;
+    this.cachedManualLayouts = state.manualLayouts;
+    if (state.commitSeq > this.commitSeq) {
+      this.commitSeq = state.commitSeq;
+    }
+    if (state.digest) {
+      this.desktopFrameDigestCache = {
+        commitSeq: state.digest.commitSeq,
+        hash: state.digest.hash,
+      };
+    }
+  }
+
+  private teardownWorker(err?: Error, wakeWaiters = false): void {
+    if (this.workerConnectCallbacks) {
+      const cb = this.workerConnectCallbacks;
+      this.workerConnectCallbacks = null;
+      clearTimeout(cb.timer);
+      cb.reject(err ?? new Error('ShadowCompositor worker disconnected'));
+    }
+    const w = this.worker;
+    this.worker = null;
+    this.synced = false;
+    this.lastWorkerTickActive = false;
+    if (this.pendingWorkerRpcs.size > 0) {
+      const reason = err ?? new Error('ShadowCompositor worker disconnected');
+      const entries = Array.from(this.pendingWorkerRpcs.values());
+      this.pendingWorkerRpcs.clear();
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+        entry.reject(reason);
+      }
+    }
+    this.windowPreviewCache.clear();
+    this.desktopFrameDigestCache = null;
+    this.encodedShotCache.clear();
+    this.activeWindowJpegCache.clear();
+    this.cachedWindows = [];
+    this.cachedFocused = null;
+    this.cachedStageSnapshot = null;
+    this.cachedStripSlots = [];
+    this.cachedManualLayouts = [];
+    if (wakeWaiters) {
+      if (this.windowChangeWaiters.size > 0) {
+        const list = Array.from(this.windowChangeWaiters);
+        this.windowChangeWaiters.clear();
+        for (const wake of list) wake();
+      }
+      if (this.commitWaiters.size > 0) {
+        const list = Array.from(this.commitWaiters);
+        this.commitWaiters.clear();
+        for (const wake of list) wake();
+      }
+    }
+    if (w) {
+      try {
+        w.postMessage({ type: 'disconnect' } satisfies ShadowWorkerInboundMessage);
+      } catch {
+        // Ignore if worker already closed
+      }
+      w.unref();
+      void w.terminate().catch(() => null);
+    }
+  }
+
+  private callWorkerRpc<T>(
+    buildMessage: (id: number) => ShadowWorkerInboundMessage,
+    timeoutMs = 15_000,
+  ): Promise<T> {
+    if (!this.worker || !this.synced) {
+      return Promise.reject(new Error('ShadowCompositor worker is not connected'));
+    }
+    const w = this.worker;
+    const id = ++this.workerRpcSeq;
+    const msg = buildMessage(id);
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingWorkerRpcs.has(id)) return;
+        const timeoutErr = new Error(`ShadowCompositor worker RPC timed out after ${timeoutMs}ms`);
+        if (this.worker === w) {
+          this.teardownWorker(timeoutErr, true);
+        } else {
+          this.pendingWorkerRpcs.delete(id);
+          reject(timeoutErr);
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingWorkerRpcs.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      this.updateWorkerRef();
+      try {
+        w.postMessage(msg);
+      } catch (err) {
+        this.pendingWorkerRpcs.delete(id);
+        clearTimeout(timer);
+        this.updateWorkerRef();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** @internal Used by shadow-compositor-worker.ts to drive scoped ticks from main-thread consumers. */
+  setExternalTickActive(active: boolean): void {
+    this.externalTickActive = active;
+    this.syncTickTimer();
+  }
+
+  /** @internal Used by shadow-compositor-worker.ts to export cached facade state. */
+  exportWorkerState(includeDigest: boolean): ShadowWorkerStateSync {
+    const stageSnapshot = this.isConnected() ? this.getStageSnapshot() : null;
+    const windows = this.windows();
+    const focused = this.headless && this.synced ? (this.headless.focused() ?? null) : null;
+    const digest = includeDigest && this.isConnected() ? this.getDesktopFrameDigest() : null;
+    return {
+      windows,
+      focused,
+      activeFocusKey: this.activeFocusKey,
+      activeFocusAppId: this.activeFocusAppId,
+      stageSnapshot,
+      stripSlots: [...this.lastStripSlots],
+      manualLayouts: this.getManualWindowLayouts().windows,
+      commitSeq: this.commitSeq,
+      digest,
+    };
+  }
+
+  /** @internal Used by shadow-compositor-worker.ts to type a single line on the worker thread. */
+  workerTypeLine(text: string, windowKey?: string): boolean {
+    const hl = this.headless;
+    if (!hl || !this.synced) {
+      throw new Error('ShadowCompositor not connected');
+    }
+    if (windowKey) {
+      const cur = hl.focused();
+      if (!cur || cur.key !== windowKey) {
+        const target = hl.window(windowKey);
+        if (target && !target.hidden) {
+          if (target.minimized) hl.restore(windowKey);
+          hl.raise(windowKey);
+          hl.tick();
+        }
+      }
+    }
+    try {
+      hl.type(text);
+      hl.tick();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** @internal Used by shadow-compositor-worker.ts to trigger clipboard paste on the worker thread. */
+  workerPasteFromClipboard(terminalPaste?: boolean, windowKey?: string): void {
+    const hl = this.headless;
+    if (!hl || !this.synced) {
+      throw new Error('ShadowCompositor not connected');
+    }
+    if (windowKey) {
+      const cur = hl.focused();
+      if (!cur || cur.key !== windowKey) {
+        const target = hl.window(windowKey);
+        if (target && !target.hidden) {
+          if (target.minimized) hl.restore(windowKey);
+          hl.raise(windowKey);
+          hl.tick();
+        }
+      }
+    }
+    if (terminalPaste) {
+      hl.press('ControlLeft', 'ShiftLeft', 'KeyV');
+    } else {
+      hl.press('ControlLeft', 'KeyV');
+    }
+    hl.tick();
+  }
+
+  /** @internal Used by shadow-compositor-worker.ts to press Enter on the worker thread. */
+  workerPressEnter(windowKey?: string): void {
+    const hl = this.headless;
+    if (!hl || !this.synced) {
+      throw new Error('ShadowCompositor not connected');
+    }
+    if (windowKey) {
+      const cur = hl.focused();
+      if (!cur || cur.key !== windowKey) {
+        const target = hl.window(windowKey);
+        if (target && !target.hidden) {
+          if (target.minimized) hl.restore(windowKey);
+          hl.raise(windowKey);
+          hl.tick();
+        }
+      }
+    }
+    hl.press('Enter');
+    hl.tick();
   }
 
   private hasActiveTickConsumers(): boolean {
     return (
       this.commitListeners.size > 0 ||
       this.commitWaiters.size > 0 ||
-      this.windowChangeWaiters.size > 0
+      this.windowChangeWaiters.size > 0 ||
+      this.externalTickActive
     );
   }
 
@@ -458,6 +757,17 @@ export class ShadowCompositor {
   }
 
   private syncTickTimer(): void {
+    if (this.isWorkerActive()) {
+      this.stopTickTimer();
+      if (this.synced) {
+        const active = this.hasActiveTickConsumers();
+        if (active !== this.lastWorkerTickActive) {
+          this.lastWorkerTickActive = active;
+          this.postWorkerMessage({ type: 'setTickActive', active });
+        }
+      }
+      return;
+    }
     if (this.headless && this.synced && this.hasActiveTickConsumers()) {
       if (!this.tickTimer) {
         this.tickTimer = setInterval(() => {
@@ -495,12 +805,12 @@ export class ShadowCompositor {
   private scheduleIdleCheck(): void {
     this.clearIdleTimer();
     if (this.idleDisconnectMs <= 0) return;
-    if (!this.headless && !this.connecting) return;
+    if (!this.headless && !this.worker && !this.connecting) return;
     const elapsed = Date.now() - this.lastActivityAt;
     const delay = Math.max(50, this.idleDisconnectMs - elapsed);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (!this.headless && !this.connecting) return;
+      if (!this.headless && !this.worker && !this.connecting) return;
       if (
         this.commitWaiters.size > 0 ||
         this.windowChangeWaiters.size > 0 ||
@@ -541,6 +851,16 @@ export class ShadowCompositor {
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
     this.activeWindowJpegCache.clear();
+    if (this.cachedStageSnapshot) {
+      this.cachedStageSnapshot = {
+        ...this.cachedStageSnapshot,
+        viewport: { width: w, height: h },
+      };
+    }
+    if (this.isWorkerActive() && this.synced) {
+      this.postWorkerMessage({ type: 'setViewport', width: w, height: h });
+      return true;
+    }
     if (this.headless && this.synced) {
       try {
         this.headless.setOutput(w, h);
@@ -553,7 +873,7 @@ export class ShadowCompositor {
   }
 
   isConnected(): boolean {
-    return this.headless !== null && this.synced;
+    return (this.headless !== null || this.worker !== null) && this.synced;
   }
 
   getCommitSeq(): number {
@@ -566,6 +886,14 @@ export class ShadowCompositor {
    * returns it immediately when commitSeq has not advanced.
    */
   getDesktopFrameDigest(): { commitSeq: number; hash: string } | null {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return null;
+      const cached = this.desktopFrameDigestCache;
+      if (!cached || cached.commitSeq !== this.commitSeq) {
+        this.postWorkerMessage({ type: 'refreshDigest' });
+      }
+      return cached ? { commitSeq: cached.commitSeq, hash: cached.hash } : null;
+    }
     if (!this.headless || !this.synced) return null;
     this.headless.tick();
     const cached = this.desktopFrameDigestCache;
@@ -838,6 +1166,26 @@ export class ShadowCompositor {
     appId: string;
     commitSeq: number;
   } | null {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return null;
+      const stageSnap = this.cachedStageSnapshot;
+      const visible = (stageSnap?.windows ?? []).filter(
+        (w) => !w.minimized && w.width > 0 && w.height > 0,
+      );
+      if (visible.length === 0) return null;
+      const target =
+        (options?.windowKey ? visible.find((w) => w.key === options.windowKey) : undefined) ??
+        visible.find((w) => w.focused) ??
+        visible[visible.length - 1];
+      if (!target) return null;
+      const isLight = options?.matteTheme === 'light';
+      const clampedQ = Math.max(40, Math.min(95, Math.round(options?.quality ?? 90)));
+      const cacheKey = `${target.key}:${clampedQ}:${isLight ? 'light' : 'dark'}`;
+      const cached = this.activeWindowJpegCache.get(cacheKey);
+      return cached && cached.commitSeq === this.commitSeq && this.commitSeq > 0
+        ? cached.result
+        : null;
+    }
     try {
       const prep = this.prepareActiveWindowCrop(options);
       if (!prep) return null;
@@ -868,15 +1216,64 @@ export class ShadowCompositor {
     quality?: number;
     matteTheme?: 'dark' | 'light';
   }): Promise<ReturnType<ShadowCompositor['captureActiveWindowJpeg']>> {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return null;
+      this.touchActivity();
+      const stageSnap = this.cachedStageSnapshot;
+      const visible = (stageSnap?.windows ?? []).filter(
+        (w) => !w.minimized && w.width > 0 && w.height > 0,
+      );
+      const target =
+        (options?.windowKey ? visible.find((w) => w.key === options.windowKey) : undefined) ??
+        visible.find((w) => w.focused) ??
+        visible[visible.length - 1];
+      const isLight = options?.matteTheme === 'light';
+      const clampedQ = Math.max(40, Math.min(95, Math.round(options?.quality ?? 90)));
+      const cacheKey = target
+        ? `${target.key}:${clampedQ}:${isLight ? 'light' : 'dark'}`
+        : null;
+      if (cacheKey) {
+        const cached = this.activeWindowJpegCache.get(cacheKey);
+        if (cached && cached.commitSeq === this.commitSeq && this.commitSeq > 0) {
+          return cached.result;
+        }
+      }
+      try {
+        const res = await this.callWorkerRpc<ShadowWorkerActiveWindowJpegResult | null>((id) => ({
+          type: 'rpc',
+          id,
+          op: 'captureActiveWindowJpeg',
+          options,
+        }));
+        if (!res) return null;
+        const formatted = {
+          data: Buffer.from(res.buffer),
+          width: res.width,
+          height: res.height,
+          offsetX: res.offsetX,
+          offsetY: res.offsetY,
+          windowId: res.windowId,
+          title: res.title,
+          appId: res.appId,
+          commitSeq: res.commitSeq,
+        };
+        const storeKey = `${res.windowId}:${clampedQ}:${isLight ? 'light' : 'dark'}`;
+        return this.storeActiveWindowJpegCache(storeKey, res.commitSeq, formatted);
+      } catch {
+        return null;
+      }
+    }
     try {
-      const prep = this.prepareActiveWindowCrop(options, true);
+      const prep = this.prepareActiveWindowCrop(options, !this.inWorkerEncode);
       if (!prep) return null;
       if (prep.kind === 'cached') return prep.result;
-      const data = await encodeJPEGAsync(
-        { width: prep.cw, height: prep.ch, data: prep.out },
-        prep.clampedQ,
-        { transferBuffer: prep.owned },
-      );
+      const data = this.inWorkerEncode
+        ? encodeJPEG({ width: prep.cw, height: prep.ch, data: prep.out }, prep.clampedQ)
+        : await encodeJPEGAsync(
+            { width: prep.cw, height: prep.ch, data: prep.out },
+            prep.clampedQ,
+            { transferBuffer: prep.owned },
+          );
       return this.storeActiveWindowJpegCache(prep.cacheKey, prep.seqAtCapture, {
         data,
         width: prep.cw,
@@ -893,13 +1290,20 @@ export class ShadowCompositor {
     }
   }
 
-  async ensureConnected(timeoutMs = 5000): Promise<Headless> {
+  async ensureConnected(timeoutMs = 5000): Promise<Headless | void> {
     this.touchActivity();
     if (this.headless && this.synced) {
       return this.headless;
     }
+    if (this.worker && this.synced) {
+      return;
+    }
     if (this.connecting) {
       return this.connecting;
+    }
+
+    if (this.shouldUseWorker()) {
+      return this.ensureWorkerConnected(timeoutMs);
     }
 
     const myGeneration = this.connectGeneration;
@@ -972,6 +1376,7 @@ export class ShadowCompositor {
                   // Ignore transient tick errors if link is closing
                 }
               }
+              this.onCommitPush?.(this.commitSeq, this.lastCommitAt);
               if (this.commitWaiters.size > 0) {
                 const list = Array.from(this.commitWaiters);
                 this.commitWaiters.clear();
@@ -995,11 +1400,13 @@ export class ShadowCompositor {
               if (hl && this.headless === hl) {
                 this.headless = null;
               }
+              this.onLinkClose?.(Boolean(ev.takenOver));
               if (ev.takenOver) {
                 clearTimeout(timer);
                 rejectSync(new Error('ShadowCompositor taken over by another viewer'));
               }
             } else if (ev.type === 'error') {
+              this.onLinkError?.(ev.detail || 'ShadowCompositor link error');
               clearTimeout(timer);
               rejectSync(new Error(ev.detail || 'ShadowCompositor link error'));
             }
@@ -1062,6 +1469,172 @@ export class ShadowCompositor {
     }
   }
 
+  private async ensureWorkerConnected(timeoutMs: number): Promise<void> {
+    const workerUrl = resolveHubWorkerUrl('shadow-compositor-worker.js', this.workerUrlOverride);
+    if (!workerUrl) {
+      throw new Error('ShadowCompositor worker script unavailable');
+    }
+    const myGeneration = this.connectGeneration;
+    const job = (async () => {
+      if (this.worker) {
+        this.teardownWorker(new Error('ShadowCompositor reconnecting'));
+      }
+      const w = this.createWorkerFn(workerUrl);
+      this.worker = w;
+
+      const syncPromise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (this.worker === w && this.workerConnectCallbacks) {
+            this.teardownWorker(new Error('Timed out waiting for ShadowCompositor sync'), true);
+          }
+        }, timeoutMs);
+        timer.unref?.();
+        this.workerConnectCallbacks = { resolve, reject, timer };
+      });
+      this.updateWorkerRef();
+
+      w.on('message', (msg: ShadowWorkerOutboundMessage) => {
+        if (this.worker !== w || myGeneration !== this.connectGeneration) return;
+        if (msg.type === 'synced') {
+          this.synced = true;
+          this.applyWorkerState(msg.state);
+          this.touchActivity();
+          this.lastWorkerTickActive = this.hasActiveTickConsumers();
+          this.postWorkerMessage({ type: 'setTickActive', active: this.lastWorkerTickActive });
+          if (this.workerConnectCallbacks) {
+            const cb = this.workerConnectCallbacks;
+            this.workerConnectCallbacks = null;
+            clearTimeout(cb.timer);
+            this.updateWorkerRef();
+            cb.resolve();
+          }
+          return;
+        }
+        if (msg.type === 'commit') {
+          this.commitSeq = Math.max(this.commitSeq + 1, msg.commitSeq);
+          this.lastCommitAt = msg.at || Date.now();
+          if (this.commitWaiters.size > 0) {
+            const list = Array.from(this.commitWaiters);
+            this.commitWaiters.clear();
+            this.syncTickTimer();
+            for (const wake of list) wake();
+          }
+          if (this.commitListeners.size > 0) {
+            for (const listener of this.commitListeners) {
+              try {
+                listener(this.commitSeq);
+              } catch {
+                // Never allow a viewer callback to break the compositor loop
+              }
+            }
+          }
+          return;
+        }
+        if (msg.type === 'windowsChange') {
+          this.applyWorkerState(msg.state);
+          this.onWindowsSync?.(this.windows());
+          if (this.windowChangeWaiters.size > 0) {
+            const list = Array.from(this.windowChangeWaiters);
+            this.windowChangeWaiters.clear();
+            this.syncTickTimer();
+            for (const wake of list) wake();
+          }
+          return;
+        }
+        if (msg.type === 'state') {
+          this.applyWorkerState(msg.state);
+          return;
+        }
+        if (msg.type === 'digest') {
+          this.desktopFrameDigestCache = {
+            commitSeq: msg.digest.commitSeq,
+            hash: msg.digest.hash,
+          };
+          return;
+        }
+        if (msg.type === 'reply') {
+          const entry = this.pendingWorkerRpcs.get(msg.id);
+          if (!entry) return;
+          this.pendingWorkerRpcs.delete(msg.id);
+          clearTimeout(entry.timer);
+          this.updateWorkerRef();
+          if (msg.ok) {
+            if (msg.state) {
+              this.applyWorkerState(msg.state);
+            }
+            entry.resolve(msg.result);
+          } else {
+            entry.reject(new Error(msg.error || 'ShadowCompositor worker RPC failed'));
+          }
+          return;
+        }
+        if (msg.type === 'close') {
+          const reason = msg.takenOver
+            ? new Error('ShadowCompositor taken over by another viewer')
+            : new Error('ShadowCompositor link closed');
+          this.teardownWorker(reason, true);
+          return;
+        }
+        if (msg.type === 'error') {
+          this.teardownWorker(new Error(msg.detail || 'ShadowCompositor link error'), true);
+        }
+      });
+
+      w.on('messageerror', (err) => {
+        if (this.worker === w) {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.teardownWorker(
+            new Error(`ShadowCompositor worker message deserialization error: ${detail}`),
+            true,
+          );
+        }
+      });
+
+      w.on('error', (err) => {
+        if (this.worker === w) {
+          this.teardownWorker(err instanceof Error ? err : new Error(String(err)), true);
+        }
+      });
+
+      w.on('exit', (code) => {
+        if (this.worker === w) {
+          this.teardownWorker(new Error(`ShadowCompositor worker exited (code ${code})`), true);
+        }
+      });
+
+      const initialTickActive = this.hasActiveTickConsumers();
+      this.lastWorkerTickActive = initialTickActive;
+      try {
+        w.postMessage({
+          type: 'connect',
+          upstreamWsUrl: this.upstreamWsUrl,
+          viewport: { ...this.viewport },
+          frameIntervalMs: this.frameIntervalMs,
+          timeoutMs,
+          tickActive: initialTickActive,
+        } satisfies ShadowWorkerInboundMessage);
+      } catch (err) {
+        this.teardownWorker(err instanceof Error ? err : new Error(String(err)), true);
+        throw err;
+      }
+
+      await syncPromise;
+      if (myGeneration !== this.connectGeneration) {
+        this.teardownWorker(new Error('ShadowCompositor disconnected after sync'), true);
+        throw new Error('ShadowCompositor disconnected after sync');
+      }
+    })();
+
+    this.connecting = job;
+    try {
+      await job;
+    } finally {
+      if (this.connecting === job) {
+        this.connecting = null;
+      }
+    }
+  }
+
   private connectGeneration = 0;
 
   disconnect(): void {
@@ -1078,6 +1651,9 @@ export class ShadowCompositor {
     this.desktopFrameDigestCache = null;
     this.encodedShotCache.clear();
     this.activeWindowJpegCache.clear();
+    if (this.worker) {
+      this.teardownWorker(new Error('ShadowCompositor disconnected'), true);
+    }
     if (this.windowChangeWaiters.size > 0) {
       const list = Array.from(this.windowChangeWaiters);
       this.windowChangeWaiters.clear();
@@ -1113,6 +1689,11 @@ export class ShadowCompositor {
   }
 
   arrangeStrip(preferredFocusKey?: string): StripSlotRect[] {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return [];
+      this.postWorkerMessage({ type: 'arrangeStrip', preferredFocusKey });
+      return [...this.cachedStripSlots];
+    }
     const hl = this.headless;
     if (!hl || !this.synced || this.arranging) return [];
 
@@ -1301,7 +1882,9 @@ export class ShadowCompositor {
     } finally {
       this.arranging = false;
     }
-    return [...slots, ...floatingSlots];
+    const combined = [...slots, ...floatingSlots];
+    this.lastStripSlots = combined;
+    return combined;
   }
 
   getManualWindowLayouts(): {
@@ -1310,6 +1893,14 @@ export class ShadowCompositor {
     focusedAppId: string | null;
     windows: ManualWindowLayout[];
   } {
+    if (this.isWorkerActive()) {
+      return {
+        viewport: { ...this.viewport },
+        focusedKey: this.activeFocusKey,
+        focusedAppId: this.activeFocusAppId,
+        windows: [...this.cachedManualLayouts],
+      };
+    }
     if (this.headless && this.synced) {
       const liveKeys = new Set(this.headless.windows().map((w) => w.key));
       for (const k of Array.from(this.manualLayouts.keys())) {
@@ -1344,6 +1935,24 @@ export class ShadowCompositor {
   }
 
   getStageSnapshot(): AgentStageSnapshot | null {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return null;
+      this.touchActivity();
+      if (!this.cachedStageSnapshot) {
+        return {
+          viewport: { ...this.viewport },
+          focusedKey: this.activeFocusKey,
+          commitSeq: this.commitSeq,
+          windows: [],
+        };
+      }
+      return {
+        viewport: { ...this.cachedStageSnapshot.viewport },
+        focusedKey: this.cachedStageSnapshot.focusedKey,
+        commitSeq: this.commitSeq,
+        windows: this.cachedStageSnapshot.windows.map((w) => ({ ...w, commitSeq: this.commitSeq })),
+      };
+    }
     if (!this.headless || !this.synced) return null;
     this.touchActivity();
     const slots = this.arrangeStrip();
@@ -1379,6 +1988,28 @@ export class ShadowCompositor {
   }
 
   async getWindowPreviewPng(windowKey: string): Promise<Buffer | null> {
+    if (this.isWorkerActive()) {
+      if (!this.synced) return null;
+      this.touchActivity();
+      const win = this.cachedWindows.find((w) => w.key === windowKey);
+      if (!win || win.minimized || win.hidden) return null;
+      const now = Date.now();
+      const cached = this.windowPreviewCache.get(windowKey);
+      if (cached && (cached.seq === this.commitSeq || now - cached.at < 80)) {
+        return cached.png;
+      }
+      try {
+        const { png } = await this.screenshotPng(windowKey, { scale: 1 });
+        this.windowPreviewCache.set(windowKey, { seq: this.commitSeq, at: now, png });
+        if (this.windowPreviewCache.size > 24) {
+          const oldest = this.windowPreviewCache.keys().next().value;
+          if (oldest) this.windowPreviewCache.delete(oldest);
+        }
+        return png;
+      } catch {
+        return null;
+      }
+    }
     if (!this.headless || !this.synced) return null;
     this.touchActivity();
     this.headless.tick();
@@ -1407,12 +2038,15 @@ export class ShadowCompositor {
   }
 
   windows(): HeadlessWindow[] {
+    if (this.isWorkerActive()) {
+      return this.synced ? [...this.cachedWindows] : [];
+    }
     return this.headless && this.synced ? this.headless.windows() : [];
   }
 
   findWindow(query: { windowId?: string; app?: string } = {}): HeadlessWindow | undefined {
-    if (!this.headless || !this.synced) return undefined;
-    const list = this.headless.windows();
+    if (!this.isConnected()) return undefined;
+    const list = this.windows();
     if (query.windowId) {
       const exact = list.find((w) => w.key === query.windowId);
       if (exact) return exact;
@@ -1430,7 +2064,8 @@ export class ShadowCompositor {
         });
       if (byApp) return byApp;
     }
-    return this.headless.focused() ?? list.find((w) => !w.minimized && !w.hidden) ?? list[0];
+    const focused = this.isWorkerActive() ? this.cachedFocused : this.headless?.focused();
+    return focused ?? list.find((w) => !w.minimized && !w.hidden) ?? list[0];
   }
 
   private waitForCommitOrTimeout(ms: number): Promise<void> {
@@ -1455,12 +2090,12 @@ export class ShadowCompositor {
   }
 
   async waitForWindow(appOrTitle: string, timeoutMs = 4000): Promise<HeadlessWindow | undefined> {
-    const hl = await this.ensureConnected();
+    await this.ensureConnected();
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const needles = expandWindowAppNeedles(appOrTitle);
     const findMatch = () => {
-      if (typeof hl.tick === 'function') hl.tick();
-      return hl.windows().find((w) => {
+      if (this.headless && typeof this.headless.tick === 'function') this.headless.tick();
+      return this.windows().find((w) => {
         const id = w.appId.toLowerCase();
         const title = w.title.toLowerCase();
         return needles.some((n) => id.includes(n) || title.includes(n));
@@ -1482,13 +2117,13 @@ export class ShadowCompositor {
   }
 
   async waitForSettle(quietMs = 200, timeoutMs = 5000): Promise<boolean> {
-    const hl = await this.ensureConnected();
+    await this.ensureConnected();
     const startedAt = Date.now();
     const deadline = startedAt + Math.max(0, timeoutMs);
     const startedSeq = this.commitSeq;
     const minQuiet = Math.max(0, quietMs);
     while (true) {
-      if (typeof hl.tick === 'function') hl.tick();
+      if (this.headless && typeof this.headless.tick === 'function') this.headless.tick();
       const now = Date.now();
       const elapsedSinceCommit = now - this.lastCommitAt;
       if (this.commitSeq > startedSeq && elapsedSinceCommit >= minQuiet) {
@@ -1515,7 +2150,7 @@ export class ShadowCompositor {
    * stays quiet for `quietMs`, instead of unconditionally sleeping `maxMs`.
    */
   async waitForFrameSettle(maxMs = 240, quietMs = 35): Promise<boolean> {
-    if (!this.headless || !this.synced) {
+    if (!this.isConnected()) {
       await new Promise((r) => setTimeout(r, Math.min(maxMs, 60)));
       return false;
     }
@@ -1546,7 +2181,7 @@ export class ShadowCompositor {
     maxMs = 150,
     opts?: { sinceCommitSeq?: number; commitGraceMs?: number },
   ): Promise<boolean> {
-    if (!this.headless || !this.synced || maxMs <= 0) return false;
+    if (!this.isConnected() || maxMs <= 0) return false;
     const hasBaseline =
       typeof opts?.sinceCommitSeq === 'number' && Number.isFinite(opts.sinceCommitSeq);
     const sinceCommitSeq = hasBaseline ? opts.sinceCommitSeq! : undefined;
@@ -1631,7 +2266,21 @@ export class ShadowCompositor {
       layout?: 'maximize' | 'left' | 'right' | 'center';
     } = {},
   ): Promise<HeadlessWindow> {
-    const hl = await this.ensureConnected();
+    const connectedHl = await this.ensureConnected();
+    if (this.isWorkerActive()) {
+      return await this.callWorkerRpc<HeadlessWindow>((id) => ({
+        type: 'rpc',
+        id,
+        op: 'windowAction',
+        query,
+        action,
+        params,
+      }));
+    }
+    const hl = connectedHl ?? this.headless;
+    if (!hl) {
+      throw new Error('ShadowCompositor not connected');
+    }
     const win = this.findWindow(query);
     if (!win) {
       throw new Error(`Window not found (${query.windowId ?? query.app ?? 'active'})`);
@@ -1767,7 +2416,20 @@ export class ShadowCompositor {
     deltaY?: number;
     key?: string;
   }): Promise<void> {
-    const hl = await this.ensureConnected();
+    const connectedHl = await this.ensureConnected();
+    if (this.isWorkerActive()) {
+      await this.callWorkerRpc<null>((id) => ({
+        type: 'rpc',
+        id,
+        op: 'pointerAction',
+        params,
+      }));
+      return;
+    }
+    const hl = connectedHl ?? this.headless;
+    if (!hl) {
+      throw new Error('ShadowCompositor not connected');
+    }
     const x = Math.round(params.x ?? 0);
     const y = Math.round(params.y ?? 0);
     const btn: Button = params.button ?? 'left';
@@ -1839,9 +2501,53 @@ export class ShadowCompositor {
       onStrokeStart?: (stroke: Array<{ x: number; y: number }>, strokeIndex: number, estDurationMs: number) => void;
     } = {},
   ): Promise<{ strokeCount: number; pointCount: number; eventCount: number }> {
-    const hl = await this.ensureConnected();
+    const connectedHl = await this.ensureConnected();
     const btn: Button = options.button ?? 'left';
     const stepDelayMs = Math.max(0, Math.min(Math.round(options.stepDelayMs ?? 6), 60));
+    if (this.isWorkerActive()) {
+      let strokeCount = 0;
+      let pointCount = 0;
+      let eventCount = 0;
+      for (const stroke of strokes) {
+        if (!Array.isArray(stroke) || stroke.length === 0) continue;
+        const strokeIdx = strokeCount;
+        strokeCount += 1;
+        if (options.onStrokeStart) {
+          let segSteps = 0;
+          for (let i = 1; i < stroke.length; i += 1) {
+            const d = Math.hypot(stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y);
+            segSteps +=
+              options.stepsPerSegment !== undefined
+                ? Math.max(1, Math.min(Math.round(options.stepsPerSegment), 24))
+                : Math.max(1, Math.min(10, Math.ceil(d / 16)));
+          }
+          const estDurationMs = Math.max(240, Math.min(2400, segSteps * Math.max(6, stepDelayMs) + 120));
+          options.onStrokeStart(stroke, strokeIdx, estDurationMs);
+        }
+        const res = await this.callWorkerRpc<{ strokeCount: number; pointCount: number; eventCount: number }>(
+          (id) => ({
+            type: 'rpc',
+            id,
+            op: 'pointerStrokeSingle',
+            stroke,
+            button: btn,
+            stepDelayMs,
+            stepsPerSegment: options.stepsPerSegment,
+          }),
+          30_000,
+        );
+        pointCount += res.pointCount;
+        eventCount += res.eventCount;
+        if (stepDelayMs > 0 && strokeCount < strokes.length) {
+          await new Promise((r) => setTimeout(r, Math.max(12, stepDelayMs * 2)));
+        }
+      }
+      return { strokeCount, pointCount, eventCount };
+    }
+    const hl = connectedHl ?? this.headless;
+    if (!hl) {
+      throw new Error('ShadowCompositor not connected');
+    }
     let strokeCount = 0;
     let pointCount = 0;
     let eventCount = 0;
@@ -1927,11 +2633,93 @@ export class ShadowCompositor {
     } = {},
   ): Promise<{ method: 'wland_type' | 'clipboard_paste' }> {
     const run = async (): Promise<{ method: 'wland_type' | 'clipboard_paste' }> => {
-      const hl = await this.ensureConnected();
+      const connectedHl = await this.ensureConnected();
       const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const hasNonAsciiOrEmoji = (s: string) => /[^\x20-\x7E]/.test(s);
       const hasNonBmp = (s: string) => /[\uD800-\uDFFF]/.test(s);
       let method: 'wland_type' | 'clipboard_paste' = 'wland_type';
+
+      if (this.isWorkerActive()) {
+        const pasteTextWorker = async (value: string) => {
+          if (!options.clipboardCopy) {
+            throw new Error('Focused app rejected unicode key typing and clipboard copy unavailable');
+          }
+          await options.clipboardCopy(Buffer.from(value, 'utf8').toString('utf8'));
+          await new Promise((r) => setTimeout(r, 60));
+          await this.callWorkerRpc<null>((id) => ({
+            type: 'rpc',
+            id,
+            op: 'pasteFromClipboard',
+            terminalPaste: options.terminalPaste,
+            windowKey: options.windowKey,
+          }));
+          method = 'clipboard_paste';
+          await new Promise((r) => setTimeout(r, 35));
+        };
+
+        if (normalized.length > 0) {
+          if (
+            options.clipboardCopy &&
+            (normalized.includes('\n') || hasNonBmp(normalized) || hasNonAsciiOrEmoji(normalized))
+          ) {
+            await pasteTextWorker(normalized);
+          } else if (!normalized.includes('\n')) {
+            const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({
+              type: 'rpc',
+              id,
+              op: 'typeLine',
+              text: normalized,
+              windowKey: options.windowKey,
+            }));
+            if (!typed) {
+              await pasteTextWorker(normalized);
+            }
+          } else {
+            const lines = normalized.split('\n');
+            for (let i = 0; i < lines.length; i += 1) {
+              const line = lines[i];
+              if (line.length > 0) {
+                const { typed } = await this.callWorkerRpc<{ typed: boolean }>((id) => ({
+                  type: 'rpc',
+                  id,
+                  op: 'typeLine',
+                  text: line,
+                  windowKey: options.windowKey,
+                }));
+                if (!typed) {
+                  await pasteTextWorker(line);
+                }
+              }
+              if (i < lines.length - 1) {
+                await new Promise((r) => setTimeout(r, 30));
+                await this.callWorkerRpc<null>((id) => ({
+                  type: 'rpc',
+                  id,
+                  op: 'pressEnter',
+                  windowKey: options.windowKey,
+                }));
+                await new Promise((r) => setTimeout(r, 30));
+              }
+            }
+          }
+        }
+
+        if (options.pressEnter) {
+          await new Promise((r) => setTimeout(r, 40));
+          await this.callWorkerRpc<null>((id) => ({
+            type: 'rpc',
+            id,
+            op: 'pressEnter',
+            windowKey: options.windowKey,
+          }));
+        }
+        return { method };
+      }
+
+      const hl = connectedHl ?? this.headless;
+      if (!hl) {
+        throw new Error('ShadowCompositor not connected');
+      }
 
       const ensureTargetFocused = () => {
         if (!options.windowKey) return;
@@ -2061,8 +2849,7 @@ export class ShadowCompositor {
     croppedRegion?: CropRegion;
     redactedCount: number;
   }> {
-    const hl = await this.ensureConnected();
-    hl.tick();
+    const connectedHl = await this.ensureConnected();
     const scale = opts?.scale ?? 1;
     const format = opts?.format === 'png' ? 'png' : 'jpeg';
     const quality =
@@ -2108,6 +2895,45 @@ export class ShadowCompositor {
         redactedCount: cached.redactedCount,
       };
     }
+
+    if (this.isWorkerActive()) {
+      const shot = await this.callWorkerRpc<ShadowWorkerScreenshotEncodedResult>((id) => ({
+        type: 'rpc',
+        id,
+        op: 'screenshotEncoded',
+        windowRef,
+        scale,
+        format,
+        quality,
+        region: opts?.region,
+        redactRects: validRedactRects.length > 0 ? validRedactRects : undefined,
+        redactPad,
+      }));
+      const res = {
+        data: Buffer.from(shot.buffer),
+        mimeType: shot.mimeType,
+        width: shot.width,
+        height: shot.height,
+        fullWidth: shot.fullWidth,
+        fullHeight: shot.fullHeight,
+        ...(shot.croppedRegion ? { croppedRegion: shot.croppedRegion } : {}),
+        redactedCount: shot.redactedCount,
+      };
+      if (shot.seqAtCapture > 0 && shot.seqAtCapture === this.commitSeq) {
+        if (this.encodedShotCache.size >= 4) {
+          const oldestKey = this.encodedShotCache.keys().next().value;
+          if (oldestKey !== undefined) this.encodedShotCache.delete(oldestKey);
+        }
+        this.encodedShotCache.set(cacheKey, { seq: shot.seqAtCapture, ...res });
+      }
+      return res;
+    }
+
+    const hl = connectedHl ?? this.headless;
+    if (!hl) {
+      throw new Error('ShadowCompositor not connected');
+    }
+    hl.tick();
 
     const seqAtCapture = this.commitSeq;
     const raw = hl.screenshot(windowRef ? { window: windowRef, scale } : { scale });
@@ -2172,9 +2998,11 @@ export class ShadowCompositor {
         redactedCount,
       });
     }
-    const jpeg = await encodeJPEGAsync(targetImg, quality, {
-      transferBuffer: targetImg !== raw,
-    });
+    const jpeg = this.inWorkerEncode
+      ? encodeJPEG(targetImg, quality)
+      : await encodeJPEGAsync(targetImg, quality, {
+          transferBuffer: targetImg !== raw,
+        });
     return storeCache({
       data: jpeg,
       mimeType: 'image/jpeg',
