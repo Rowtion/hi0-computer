@@ -36,7 +36,7 @@ export function checkNodeVersionCve2026143945(versionString) {
   return { ok: true, version: clean };
 }
 
-export const DEFAULT_ALLOWED_PYTHON_PTH_FILES = new Set([
+const DEFAULT_ALLOWED_PYTHON_PTH_FILES = new Set([
   '_distutils_hack.pth',
   'distutils-precedence.pth',
   'easy-install.pth',
