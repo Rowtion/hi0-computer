@@ -144,6 +144,30 @@ export {
   type UseLiveDuplexVoiceResult,
 };
 
+export function hasActiveLiveVoiceTakeoverResources(refs: {
+  ws: unknown;
+  webrtcClient: unknown;
+  fallbackCtx: unknown;
+  mediaStream: unknown;
+  transportSupervisor: unknown;
+  wsReadiness: unknown;
+  pendingFallbackSink: unknown;
+  prewarmedMic: unknown;
+  preUnlockedAudioCtx: unknown;
+}): boolean {
+  return Boolean(
+    refs.ws ||
+      refs.webrtcClient ||
+      refs.fallbackCtx ||
+      refs.mediaStream ||
+      refs.transportSupervisor ||
+      refs.wsReadiness ||
+      refs.pendingFallbackSink ||
+      refs.prewarmedMic ||
+      refs.preUnlockedAudioCtx,
+  );
+}
+
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
@@ -1056,8 +1080,25 @@ export function useLiveDuplexVoice(
   }, [releaseAllResources, voiceLevelChannel]);
 
   const stopSilentlyForTakeover = useCallback(() => {
-    if (!wsRef.current && !webrtcClientRef.current && !fallbackCtxRef.current && !mediaStreamRef.current) {
+    if (
+      !hasActiveLiveVoiceTakeoverResources({
+        ws: wsRef.current,
+        webrtcClient: webrtcClientRef.current,
+        fallbackCtx: fallbackCtxRef.current,
+        mediaStream: mediaStreamRef.current,
+        transportSupervisor: transportSupervisorRef.current,
+        wsReadiness: wsReadinessRef.current,
+        pendingFallbackSink: pendingFallbackSinkRef.current,
+        prewarmedMic: prewarmedMicRef.current,
+        preUnlockedAudioCtx: preUnlockedAudioCtxRef.current,
+      })
+    ) {
       return;
+    }
+    const unclaimedCtx = preUnlockedAudioCtxRef.current;
+    preUnlockedAudioCtxRef.current = null;
+    if (unclaimedCtx && unclaimedCtx.state !== 'closed') {
+      closeAudioContextTracked(unclaimedCtx);
     }
     releaseAllResources({ playStopChime: false });
     abortUnfinishedSpatialDeliverable();
@@ -1074,7 +1115,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [releaseAllResources, voiceLevelChannel]);
+  }, [closeAudioContextTracked, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
 
   const liveVoiceTabIdRef = useRef<string>(
     `lv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
