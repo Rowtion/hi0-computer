@@ -115,14 +115,12 @@ export LOGNAME=guiuser
 export SHELL=/bin/bash
 export PYTHONUSERBASE=/opt/hi0-apps/user/python
 export PATH="/opt/hi0-apps/user/bin:/opt/hi0-apps/user/python/bin:/opt/hi0-apps/user/npm-global/bin:/opt/hi0-apps/user/pnpm:/opt/hi0-apps/user/bun/bin:/opt/hi0-apps/user/cargo/bin:/opt/hi0-apps/user/go/bin:/opt/hi0-apps/user/mise/shims:/home/guiuser/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/games"
-export CARGO_HOME=/opt/hi0-apps/user/cargo
 export RUSTUP_HOME=/opt/hi0-apps/user/rustup
 export GOPATH=/opt/hi0-apps/user/go
 export GOMODCACHE=/opt/hi0-apps/user/go/pkg/mod
 export PNPM_HOME=/opt/hi0-apps/user/pnpm
 export UV_TOOL_DIR=/opt/hi0-apps/user/uv/tools
 export UV_TOOL_BIN_DIR=/opt/hi0-apps/user/bin
-export UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/hi0-apps/user/uv/cache}"
 if [ "${HI0_WSL_MODE:-0}" = "1" ]; then
   export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-/var/cache/hi0-ext4/npm}"
   export PNPM_STORE_DIR="${PNPM_STORE_DIR:-/var/cache/hi0-ext4/pnpm-store}"
@@ -131,6 +129,9 @@ if [ "${HI0_WSL_MODE:-0}" = "1" ]; then
   export CARGO_HOME="${CARGO_HOME:-/var/cache/hi0-ext4/cargo}"
   export TMPDIR="${TMPDIR:-/var/cache/hi0-ext4/tmp}"
   export HI0_FAST_WORK_DIR="${HI0_FAST_WORK_DIR:-/home/agent/work}"
+else
+  export CARGO_HOME="${CARGO_HOME:-/opt/hi0-apps/user/cargo}"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/hi0-apps/user/uv/cache}"
 fi
 export MISE_DATA_DIR=/opt/hi0-apps/user/mise
 export XDG_CONFIG_HOME=/home/guiuser/.config
