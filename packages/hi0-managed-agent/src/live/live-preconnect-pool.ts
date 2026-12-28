@@ -1,7 +1,20 @@
+import { createHash } from 'node:crypto';
 import type { LiveVoiceEngineMode } from './live-voice-types.js';
 
 export const LIVE_PRECONNECT_MAX_AGE_MS = 10_000;
 export const LIVE_PRECREATED_TICKET_MAX_AGE_MS = 25_000;
+
+/**
+ * Deterministic one-way fingerprint for Live API credentials (`apiKey` + normalized `baseUrl`)
+ * so a pre-created interaction ticket is never reused across API key or endpoint changes.
+ */
+export function computeLiveCredentialFingerprint(apiKey: string, baseUrl?: string): string {
+  return createHash('sha256')
+    .update(apiKey.trim())
+    .update('\0')
+    .update((baseUrl ?? '').trim())
+    .digest('hex');
+}
 
 export interface PrecreatedLiveInteractionTicket {
   readonly interactionId: string;
@@ -10,6 +23,9 @@ export interface PrecreatedLiveInteractionTicket {
   readonly sessionId: string;
   readonly createdAt: number;
   readonly networkGeneration: number;
+  readonly bootstrapMode?: boolean;
+  readonly bootstrapLocale?: 'zh-Hans' | 'en';
+  readonly credentialFingerprint?: string;
 }
 
 export interface LivePreconnectPoolOptions {
@@ -117,6 +133,9 @@ export class LivePreconnectPool {
     model: LiveVoiceEngineMode;
     voice: string;
     sessionId: string;
+    bootstrapMode?: boolean;
+    bootstrapLocale?: 'zh-Hans' | 'en';
+    credentialFingerprint?: string;
   }): PrecreatedLiveInteractionTicket {
     const ticket: PrecreatedLiveInteractionTicket = {
       interactionId: input.interactionId,
@@ -125,29 +144,54 @@ export class LivePreconnectPool {
       sessionId: input.sessionId,
       createdAt: this.now(),
       networkGeneration: this.networkGeneration,
+      ...(input.bootstrapMode !== undefined ? { bootstrapMode: input.bootstrapMode } : {}),
+      ...(input.bootstrapLocale !== undefined ? { bootstrapLocale: input.bootstrapLocale } : {}),
+      ...(input.credentialFingerprint !== undefined
+        ? { credentialFingerprint: input.credentialFingerprint }
+        : {}),
     };
     this.ticket = ticket;
     return ticket;
   }
 
   /**
-   * Consume the cached ticket at most once if it matches session, model, voice,
-   * network generation, and TTL. Always clears any expired or mismatched ticket.
+   * Consume the cached ticket at most once if it matches session (or any accepted alternate),
+   * model, voice, bootstrap mode/locale, credential fingerprint, network generation, and TTL.
+   * Always clears any expired or mismatched ticket in a single atomic pass.
    */
   takeTicket(match: {
     sessionId: string;
+    alternateSessionIds?: readonly string[];
     model: LiveVoiceEngineMode;
     voice: string;
+    bootstrapMode?: boolean;
+    bootstrapLocale?: 'zh-Hans' | 'en';
+    credentialFingerprint?: string;
   }): PrecreatedLiveInteractionTicket | null {
     const existing = this.ticket;
     if (!existing) return null;
     this.ticket = null;
     const ageMs = this.now() - existing.createdAt;
+    const sessionMatches =
+      existing.sessionId === match.sessionId ||
+      Boolean(match.alternateSessionIds?.includes(existing.sessionId));
+    const bootstrapMatches = Boolean(existing.bootstrapMode) === Boolean(match.bootstrapMode);
+    const localeMatches =
+      !match.bootstrapMode ||
+      existing.bootstrapLocale === undefined ||
+      (existing.bootstrapLocale === (match.bootstrapLocale ?? 'en'));
+    const credsMatch =
+      !existing.credentialFingerprint ||
+      !match.credentialFingerprint ||
+      existing.credentialFingerprint === match.credentialFingerprint;
     if (
       ageMs < 0 ||
       ageMs > this.ticketTtlMs ||
       existing.networkGeneration !== this.networkGeneration ||
-      existing.sessionId !== match.sessionId ||
+      !sessionMatches ||
+      !bootstrapMatches ||
+      !localeMatches ||
+      !credsMatch ||
       existing.model !== match.model ||
       existing.voice !== match.voice
     ) {

@@ -179,9 +179,6 @@ test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding
   assert.match(consoleCss, /\[data-overlayscrollbars-viewport\]/);
   assert.match(consoleCss, /--hi0-scroll-padding-end:\s*\d+px/);
 
-  const drawerSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'), 'utf8');
-  assert.match(drawerSrc, /scrollPaddingBlockEnd=/);
-
   const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
   assert.match(activityCss, /scroll-padding-block-end:\s*var\(--hi0-sheet-scroll-pad-end,\s*0px\)/);
   assert.match(activityCss, /scroll-padding-block-end:\s*var\(--hi0-sheet-scroll-pad-end,\s*132px\)/);

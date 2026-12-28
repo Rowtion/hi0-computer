@@ -21,7 +21,7 @@ function stripGreetingPunctuation(raw: string): string {
  * Identifies low-signal voice mic-check or greeting-only session titles (e.g. "Live Voice", "你好。",
  * "Hello hello.", "晚上好。") so real tasks stay clearly scannable in Task History.
  */
-export function isTrivialVoiceGreetingTitle(rawTitle: string): boolean {
+function isTrivialVoiceGreetingTitle(rawTitle: string): boolean {
   const clean = stripGreetingPunctuation(rawTitle);
   if (!clean) return true;
   const compact = clean.replace(/\s+/g, '');

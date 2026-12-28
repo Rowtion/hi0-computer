@@ -53,7 +53,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
       return 'space-stage';
     }
     if (
-      /\/src\/managed-agent\/(useManagedAgent|managed-agent-sse|thread-state-ledger)\.ts$/.test(
+      /\/src\/managed-agent\/(useManagedAgent|managed-agent-reducer|managed-agent-sse|thread-state-ledger)\.ts$/.test(
         normalized,
       )
     ) {

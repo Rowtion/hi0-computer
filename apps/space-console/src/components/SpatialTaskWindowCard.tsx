@@ -88,6 +88,7 @@ export interface SpatialTaskWindowData {
   onDismissBlocked?: () => void;
   onHandback?: () => void;
   onUnlockHuman?: () => void;
+  onResumeAgent?: () => Promise<unknown> | void;
   onStop?: () => void;
   onOpenOutput: (path: string) => void;
   onMinimize: () => void;
@@ -311,6 +312,7 @@ export function SpatialTaskWindowCard({
     countNeedsYouDecisions({
       pendingQuestion: task.pendingQuestion ?? null,
       awaitingHuman: task.controlState === 'AWAITING_HUMAN',
+      paused: task.controlState === 'PAUSED',
       blockedNotice: task.controlState === 'HUMAN_TAKEOVER' ? task.blockedNotice ?? null : null,
       blockedEgressDomain: task.blockedEgressDomain ?? null,
       pendingApprovals: task.pendingApprovals ?? [],
@@ -459,6 +461,8 @@ export function SpatialTaskWindowCard({
               awaitingHuman={task.controlState === 'AWAITING_HUMAN'}
               takeoverReason={task.takeoverReason ?? null}
               onHandback={() => task.onHandback?.()}
+              paused={task.controlState === 'PAUSED'}
+              onResumeAgent={task.onResumeAgent}
               blockedNotice={task.blockedNotice ?? null}
               controlLocked={Boolean(task.controlLocked)}
               onResolveBlockedNotice={() => {

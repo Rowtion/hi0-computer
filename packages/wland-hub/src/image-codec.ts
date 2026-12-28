@@ -778,3 +778,581 @@ export async function encodeJPEGAsync(
     return encodeJPEG(image, quality);
   }
 }
+
+export interface JpegLumaBlockGrid {
+  readonly width: number;
+  readonly height: number;
+  readonly blockCols: number;
+  readonly blockRows: number;
+  /** Dequantized 8x8 block mean luminance in [0, 255]. */
+  readonly luma: Uint8Array;
+  /** Dequantized per-block mean Cb chrominance in [0, 255] (128 for grayscale). */
+  readonly cb: Uint8Array;
+  /** Dequantized per-block mean Cr chrominance in [0, 255] (128 for grayscale). */
+  readonly cr: Uint8Array;
+  /**
+   * Quality-invariant dequantized low/mid-frequency L1 AC energy signature (`k = 1..20`, scaled by `>> 4`)
+   * so iso-luminant pattern changes are caught while cross-quality re-encoding stays stable.
+   */
+  readonly acEnergy: Uint16Array;
+}
+
+interface JpegDecodeHuffmanTable {
+  readonly minCode: Int32Array;
+  readonly maxCode: Int32Array;
+  readonly valPtr: Int32Array;
+  readonly values: Uint8Array;
+}
+
+function buildDecodeHuffmanTable(
+  counts16: ArrayLike<number>,
+  values: ArrayLike<number>,
+): JpegDecodeHuffmanTable | null {
+  const minCode = new Int32Array(17);
+  const maxCode = new Int32Array(17);
+  const valPtr = new Int32Array(17);
+  maxCode.fill(-1);
+  let code = 0;
+  let ptr = 0;
+  for (let len = 1; len <= 16; len += 1) {
+    const n = counts16[len - 1] ?? 0;
+    if (n < 0 || ptr + n > values.length) return null;
+    if (n > 0) {
+      valPtr[len] = ptr;
+      minCode[len] = code;
+      code += n;
+      if (code > 1 << len) return null;
+      maxCode[len] = code - 1;
+      ptr += n;
+    }
+    code <<= 1;
+  }
+  const vals = new Uint8Array(values.length);
+  for (let i = 0; i < values.length; i += 1) {
+    vals[i] = (values[i] ?? 0) & 0xff;
+  }
+  return { minCode, maxCode, valPtr, values: vals };
+}
+
+function buildDefaultQuantZigzag(stdTable: readonly number[]): Uint16Array {
+  const out = new Uint16Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    out[ZIGZAG[i]!] = Math.max(1, stdTable[i]!);
+  }
+  return out;
+}
+
+const DEFAULT_QUANT_Y_ZIGZAG = buildDefaultQuantZigzag(STD_Y_QUANT);
+const DEFAULT_QUANT_UV_ZIGZAG = buildDefaultQuantZigzag(STD_UV_QUANT);
+
+const DEFAULT_DECODE_DC_TABLES: ReadonlyArray<JpegDecodeHuffmanTable> = [
+  buildDecodeHuffmanTable(STD_DC_LUM_NR.slice(1, 17), STD_DC_LUM_VAL)!,
+  buildDecodeHuffmanTable(STD_DC_CHR_NR.slice(1, 17), STD_DC_CHR_VAL)!,
+];
+
+const DEFAULT_DECODE_AC_TABLES: ReadonlyArray<JpegDecodeHuffmanTable> = [
+  buildDecodeHuffmanTable(STD_AC_LUM_NR.slice(1, 17), STD_AC_LUM_VAL)!,
+  buildDecodeHuffmanTable(STD_AC_CHR_NR.slice(1, 17), STD_AC_CHR_VAL)!,
+];
+
+/**
+ * Decodes the 8x8 DCT block grid (dequantized Y/Cb/Cr DC means + quality-invariant dequantized
+ * low/mid-frequency Y AC L1 energy) directly from a real Baseline (`SOF0`/`SOF1`) or Progressive
+ * (`SOF2` DC-first) JPEG buffer.
+ *
+ * Because DCT coefficients are strictly block-local, a 1-pixel blinking cursor only affects the
+ * single MCU containing it — completely immune to downstream Huffman scan-byte shifting.
+ */
+export function decodeJpegLumaBlockGrid(jpeg: Uint8Array): JpegLumaBlockGrid | null {
+  const len = jpeg.length;
+  if (len < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    return null;
+  }
+
+  const quantTables: Uint16Array[] = [
+    new Uint16Array(DEFAULT_QUANT_Y_ZIGZAG),
+    new Uint16Array(DEFAULT_QUANT_UV_ZIGZAG),
+    new Uint16Array(DEFAULT_QUANT_UV_ZIGZAG),
+    new Uint16Array(DEFAULT_QUANT_UV_ZIGZAG),
+  ];
+  const dcTables: Array<JpegDecodeHuffmanTable | undefined> = [
+    DEFAULT_DECODE_DC_TABLES[0],
+    DEFAULT_DECODE_DC_TABLES[1],
+    undefined,
+    undefined,
+  ];
+  const acTables: Array<JpegDecodeHuffmanTable | undefined> = [
+    DEFAULT_DECODE_AC_TABLES[0],
+    DEFAULT_DECODE_AC_TABLES[1],
+    undefined,
+    undefined,
+  ];
+
+  let width = 0;
+  let height = 0;
+  let isProgressive = false;
+  let restartInterval = 0;
+  let maxH = 1;
+  let maxV = 1;
+  interface SofComponent {
+    id: number;
+    h: number;
+    v: number;
+    qtId: number;
+  }
+  let sofComponents: SofComponent[] = [];
+
+  let pos = 2;
+  while (pos < len) {
+    while (pos < len && jpeg[pos] !== 0xff) {
+      pos += 1;
+    }
+    while (pos < len && jpeg[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= len) return null;
+    const marker = jpeg[pos++]!;
+    if (marker === 0x00 || marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (marker === 0xd9) {
+      return null;
+    }
+    if (pos + 2 > len) return null;
+    const segLen = (jpeg[pos]! << 8) | jpeg[pos + 1]!;
+    if (segLen < 2 || pos + segLen > len) return null;
+    const segStart = pos + 2;
+    const segEnd = pos + segLen;
+    pos = segEnd;
+
+    if (marker === 0xdb) {
+      // DQT
+      let p = segStart;
+      while (p < segEnd) {
+        const pqTq = jpeg[p++]!;
+        const pq = pqTq >> 4;
+        const tq = pqTq & 0x0f;
+        if ((pq !== 0 && pq !== 1) || tq > 3) return null;
+        const elemSize = pq === 0 ? 1 : 2;
+        if (p + 64 * elemSize > segEnd) return null;
+        const qt = quantTables[tq]!;
+        for (let i = 0; i < 64; i += 1) {
+          const qVal = pq === 0 ? jpeg[p + i]! : (jpeg[p + i * 2]! << 8) | jpeg[p + i * 2 + 1]!;
+          qt[i] = Math.max(1, qVal);
+        }
+        p += 64 * elemSize;
+      }
+    } else if (marker === 0xdd) {
+      // DRI
+      if (segEnd - segStart < 2) return null;
+      restartInterval = (jpeg[segStart]! << 8) | jpeg[segStart + 1]!;
+    } else if (marker === 0xc4) {
+      // DHT
+      let p = segStart;
+      while (p < segEnd) {
+        if (p + 17 > segEnd) return null;
+        const tcTh = jpeg[p++]!;
+        const tc = tcTh >> 4;
+        const th = tcTh & 0x0f;
+        if ((tc !== 0 && tc !== 1) || th > 3) return null;
+        const counts = jpeg.subarray(p, p + 16);
+        p += 16;
+        let symTotal = 0;
+        for (let i = 0; i < 16; i += 1) {
+          symTotal += counts[i]!;
+        }
+        if (symTotal > 256 || p + symTotal > segEnd) return null;
+        const vals = jpeg.subarray(p, p + symTotal);
+        p += symTotal;
+        const table = buildDecodeHuffmanTable(counts, vals);
+        if (!table) return null;
+        if (tc === 0) dcTables[th] = table;
+        else acTables[th] = table;
+      }
+    } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      // SOF0 (Baseline), SOF1 (Extended Sequential), SOF2 (Progressive)
+      if (segEnd - segStart < 6) return null;
+      const precision = jpeg[segStart]!;
+      if (precision !== 8) return null;
+      height = (jpeg[segStart + 1]! << 8) | jpeg[segStart + 2]!;
+      width = (jpeg[segStart + 3]! << 8) | jpeg[segStart + 4]!;
+      const numComp = jpeg[segStart + 5]!;
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        width > 8192 ||
+        height > 8192 ||
+        numComp <= 0 ||
+        numComp > 4 ||
+        segStart + 6 + numComp * 3 > segEnd
+      ) {
+        return null;
+      }
+      isProgressive = marker === 0xc2;
+      maxH = 1;
+      maxV = 1;
+      sofComponents = [];
+      const seenCompIds = new Set<number>();
+      let p = segStart + 6;
+      for (let i = 0; i < numComp; i += 1) {
+        const id = jpeg[p]!;
+        const hv = jpeg[p + 1]!;
+        const h = hv >> 4;
+        const v = hv & 0x0f;
+        const qtId = jpeg[p + 2]!;
+        p += 3;
+        if (h <= 0 || v <= 0 || h > 4 || v > 4 || qtId > 3 || seenCompIds.has(id)) return null;
+        seenCompIds.add(id);
+        if (h > maxH) maxH = h;
+        if (v > maxV) maxV = v;
+        sofComponents.push({ id, h, v, qtId });
+      }
+      // Require Y component to be sampled at full MCU grid resolution (all standard 4:4:4/4:2:2/4:2:0/gray)
+      if (sofComponents[0]!.h !== maxH || sofComponents[0]!.v !== maxV) {
+        return null;
+      }
+    } else if (marker === 0xda) {
+      // SOS: decode entropy-coded scan
+      if (width <= 0 || height <= 0 || sofComponents.length === 0) return null;
+      if (segEnd - segStart < 4) return null;
+      const ns = jpeg[segStart]!;
+      if (ns <= 0 || ns > 4 || segStart + 1 + ns * 2 + 3 > segEnd) return null;
+      interface ScanComp {
+        sof: SofComponent;
+        td: number;
+        ta: number;
+        dcPred: number;
+        channel: 0 | 1 | 2 | -1; // 0=Y, 1=Cb, 2=Cr, -1=other
+      }
+      const yComp = sofComponents[0]!;
+      const cbComp = sofComponents.length >= 3 ? sofComponents[1]! : null;
+      const crComp = sofComponents.length >= 3 ? sofComponents[2]! : null;
+      const scanComps: ScanComp[] = [];
+      const seenScanIds = new Set<number>();
+      let p = segStart + 1;
+      let includesY = false;
+      for (let i = 0; i < ns; i += 1) {
+        const cs = jpeg[p]!;
+        const tdTa = jpeg[p + 1]!;
+        p += 2;
+        if (seenScanIds.has(cs)) return null;
+        seenScanIds.add(cs);
+        const sof = sofComponents.find((c) => c.id === cs);
+        if (!sof) return null;
+        const td = tdTa >> 4;
+        const ta = tdTa & 0x0f;
+        if (td > 3 || ta > 3) return null;
+        const channel: 0 | 1 | 2 | -1 =
+          sof.id === yComp.id
+            ? 0
+            : cbComp && sof.id === cbComp.id
+              ? 1
+              : crComp && sof.id === crComp.id
+                ? 2
+                : -1;
+        if (channel === 0) includesY = true;
+        scanComps.push({ sof, td, ta, dcPred: 0, channel });
+      }
+      const ss = jpeg[p]!;
+      const se = jpeg[p + 1]!;
+      const ahAl = jpeg[p + 2]!;
+      const ah = ahAl >> 4;
+      const al = ahAl & 0x0f;
+
+      if (!includesY) {
+        // Non-Y scan (e.g., progressive chroma scan); skip entropy bytes to next marker
+        while (pos < len) {
+          if (jpeg[pos] === 0xff) {
+            const nxt = jpeg[pos + 1];
+            if (nxt !== undefined && nxt !== 0x00 && nxt !== 0xff && (nxt < 0xd0 || nxt > 0xd7)) {
+              break;
+            }
+          }
+          pos += 1;
+        }
+        continue;
+      }
+      if (isProgressive && (ss !== 0 || se !== 0 || ah !== 0)) {
+        return null;
+      }
+
+      const blockCols = Math.ceil(width / 8);
+      const blockRows = Math.ceil(height / 8);
+      const totalBlocks = blockCols * blockRows;
+      if (totalBlocks <= 0 || totalBlocks > 1_048_576) return null;
+
+      const luma = new Uint8Array(totalBlocks);
+      const cb = new Uint8Array(totalBlocks);
+      const cr = new Uint8Array(totalBlocks);
+      cb.fill(128);
+      cr.fill(128);
+      const acEnergy = new Uint16Array(totalBlocks);
+      const yQuant = quantTables[yComp.qtId]!;
+      const yQuantDc = yQuant[0] ?? 16;
+      const cbQuantDc = cbComp ? (quantTables[cbComp.qtId]![0] ?? 17) : 17;
+      const crQuantDc = crComp ? (quantTables[crComp.qtId]![0] ?? 17) : 17;
+      const decodeAc = !isProgressive && se > 0;
+      const AC_BAND_MAX_K = 20;
+
+      let scanPos = pos;
+      let bitBuf = 0;
+      let bitCount = 0;
+      let markerHit = 0;
+      let expectedRst = 0;
+
+      const readScanByte = (): number => {
+        if (markerHit !== 0 || scanPos >= len) return -1;
+        const b = jpeg[scanPos++]!;
+        if (b !== 0xff) return b;
+        while (scanPos < len && jpeg[scanPos] === 0xff) {
+          scanPos += 1;
+        }
+        if (scanPos >= len) {
+          markerHit = 0xd9;
+          return -1;
+        }
+        const next = jpeg[scanPos++]!;
+        if (next === 0x00) return 0xff;
+        markerHit = next;
+        return -1;
+      };
+
+      const readBit = (): number => {
+        if (bitCount === 0) {
+          const b = readScanByte();
+          if (b < 0) return -1;
+          bitBuf = b;
+          bitCount = 8;
+        }
+        bitCount -= 1;
+        return (bitBuf >> bitCount) & 1;
+      };
+
+      const readBits = (n: number): number => {
+        let val = 0;
+        let remaining = n;
+        while (remaining > 0) {
+          if (bitCount === 0) {
+            const b = readScanByte();
+            if (b < 0) return -1;
+            bitBuf = b;
+            bitCount = 8;
+          }
+          const take = remaining < bitCount ? remaining : bitCount;
+          bitCount -= take;
+          val = (val << take) | ((bitBuf >> bitCount) & ((1 << take) - 1));
+          remaining -= take;
+        }
+        return val;
+      };
+
+      const decodeSym = (table: JpegDecodeHuffmanTable): number => {
+        let code = 0;
+        for (let bitLen = 1; bitLen <= 16; bitLen += 1) {
+          const bit = readBit();
+          if (bit < 0) return -1;
+          code = (code << 1) | bit;
+          if (code <= table.maxCode[bitLen]!) {
+            const idx = table.valPtr[bitLen]! + (code - table.minCode[bitLen]!);
+            return table.values[idx] ?? -1;
+          }
+        }
+        return -1;
+      };
+
+      const extendSign = (bits: number, bitsLen: number): number => {
+        if (bitsLen === 0) return 0;
+        const half = 1 << (bitsLen - 1);
+        return bits < half ? bits - ((1 << bitsLen) - 1) : bits;
+      };
+
+      const consumeRestart = (): boolean => {
+        bitBuf = 0;
+        bitCount = 0;
+        const wantMarker = 0xd0 + expectedRst;
+        if (markerHit !== 0) {
+          if (markerHit !== wantMarker) return false;
+          markerHit = 0;
+          expectedRst = (expectedRst + 1) & 7;
+          return true;
+        }
+        if (scanPos >= len || jpeg[scanPos] !== 0xff) {
+          return false;
+        }
+        while (scanPos < len && jpeg[scanPos] === 0xff) {
+          scanPos += 1;
+        }
+        if (scanPos >= len || jpeg[scanPos] !== wantMarker) {
+          return false;
+        }
+        scanPos += 1;
+        expectedRst = (expectedRst + 1) & 7;
+        return true;
+      };
+
+      const interleaved = scanComps.length > 1;
+      const mcuCols = interleaved ? Math.ceil(width / (maxH * 8)) : blockCols;
+      const mcuRows = interleaved ? Math.ceil(height / (maxV * 8)) : blockRows;
+      let mcuCount = 0;
+
+      for (let mr = 0; mr < mcuRows; mr += 1) {
+        for (let mc = 0; mc < mcuCols; mc += 1) {
+          if (restartInterval > 0 && mcuCount > 0 && mcuCount % restartInterval === 0) {
+            if (!consumeRestart()) return null;
+            for (const comp of scanComps) {
+              comp.dcPred = 0;
+            }
+          }
+          mcuCount += 1;
+
+          for (const comp of scanComps) {
+            const dcTable = dcTables[comp.td];
+            const acTable = decodeAc ? acTables[comp.ta] : undefined;
+            if (!dcTable || (decodeAc && !acTable)) return null;
+
+            const vCount = interleaved ? comp.sof.v : 1;
+            const hCount = interleaved ? comp.sof.h : 1;
+            for (let bv = 0; bv < vCount; bv += 1) {
+              for (let bh = 0; bh < hCount; bh += 1) {
+                const dcCat = decodeSym(dcTable);
+                if (dcCat < 0 || dcCat > 15) return null;
+                let diff = 0;
+                if (dcCat > 0) {
+                  const rawBits = readBits(dcCat);
+                  if (rawBits < 0) return null;
+                  diff = extendSign(rawBits, dcCat);
+                }
+                comp.dcPred += diff;
+
+                let dequantAcSum = 0;
+                if (decodeAc && acTable) {
+                  let k = 1;
+                  while (k < 64) {
+                    const rs = decodeSym(acTable);
+                    if (rs < 0) return null;
+                    const run = rs >> 4;
+                    const size = rs & 0x0f;
+                    if (size === 0) {
+                      if (run === 15) {
+                        k += 16;
+                      } else {
+                        break;
+                      }
+                    } else {
+                      k += run;
+                      if (k >= 64) return null;
+                      const acBits = readBits(size);
+                      if (acBits < 0) return null;
+                      if (comp.channel === 0 && k <= AC_BAND_MAX_K) {
+                        const acVal = extendSign(acBits, size);
+                        const mag = acVal < 0 ? -acVal : acVal;
+                        dequantAcSum += mag * yQuant[k]!;
+                      }
+                      k += 1;
+                    }
+                  }
+                }
+
+                if (comp.channel === 0) {
+                  const row = mr * vCount + bv;
+                  const col = mc * hCount + bh;
+                  if (row < blockRows && col < blockCols) {
+                    const idx = row * blockCols + col;
+                    const dcVal = isProgressive ? comp.dcPred << al : comp.dcPred;
+                    const meanY = Math.round((dcVal * yQuantDc) / 8 + 128);
+                    luma[idx] = meanY < 0 ? 0 : meanY > 255 ? 255 : meanY;
+                    const scaledAc = dequantAcSum >> 4;
+                    acEnergy[idx] = scaledAc > 65535 ? 65535 : scaledAc;
+                  }
+                } else if (interleaved && (comp.channel === 1 || comp.channel === 2)) {
+                  const dcVal = isProgressive ? comp.dcPred << al : comp.dcPred;
+                  const cQuantDc = comp.channel === 1 ? cbQuantDc : crQuantDc;
+                  const meanC = Math.round((dcVal * cQuantDc) / 8 + 128);
+                  const clampedC = meanC < 0 ? 0 : meanC > 255 ? 255 : meanC;
+                  const targetPlane = comp.channel === 1 ? cb : cr;
+                  const scaleH = Math.max(1, Math.floor(maxH / hCount));
+                  const scaleV = Math.max(1, Math.floor(maxV / vCount));
+                  const baseRow = (mr * vCount + bv) * scaleV;
+                  const baseCol = (mc * hCount + bh) * scaleH;
+                  for (let dy = 0; dy < scaleV; dy += 1) {
+                    const r = baseRow + dy;
+                    if (r >= blockRows) break;
+                    const rowOff = r * blockCols;
+                    for (let dx = 0; dx < scaleH; dx += 1) {
+                      const c = baseCol + dx;
+                      if (c >= blockCols) break;
+                      targetPlane[rowOff + c] = clampedC;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        width,
+        height,
+        blockCols,
+        blockRows,
+        luma,
+        cb,
+        cr,
+        acEnergy,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes the fraction `[0, 1]` of decoded 8x8 blocks that changed materially (in luminance,
+ * chrominance, or dequantized low/mid-frequency AC energy) between two JPEG frames.
+ * Resilient to Huffman scan-byte shifting caused by 1-pixel blinking cursors and quality changes.
+ */
+export function computeLumaBlockGridChangeRatio(
+  prev: JpegLumaBlockGrid,
+  next: JpegLumaBlockGrid,
+  options?: {
+    lumaDeltaThreshold?: number;
+    chromaDeltaThreshold?: number;
+    acDeltaThreshold?: number;
+  },
+): number {
+  if (
+    prev.blockCols !== next.blockCols ||
+    prev.blockRows !== next.blockRows ||
+    prev.luma.length === 0 ||
+    prev.luma.length !== next.luma.length
+  ) {
+    return 1;
+  }
+  const lumaThresh = options?.lumaDeltaThreshold ?? 3;
+  const chromaThresh = options?.chromaDeltaThreshold ?? 8;
+  const acThresh = options?.acDeltaThreshold ?? 24;
+  const total = prev.luma.length;
+  let changed = 0;
+  for (let i = 0; i < total; i += 1) {
+    const dLuma = Math.abs(prev.luma[i]! - next.luma[i]!);
+    if (dLuma > lumaThresh) {
+      changed += 1;
+      continue;
+    }
+    const dCb = Math.abs((prev.cb[i] ?? 128) - (next.cb[i] ?? 128));
+    const dCr = Math.abs((prev.cr[i] ?? 128) - (next.cr[i] ?? 128));
+    if (dCb > chromaThresh || dCr > chromaThresh) {
+      changed += 1;
+      continue;
+    }
+    const pAc = prev.acEnergy[i]!;
+    const nAc = next.acEnergy[i]!;
+    const dAc = Math.abs(pAc - nAc);
+    const adaptiveAcThresh = Math.max(acThresh, Math.round(Math.max(pAc, nAc) * 0.35));
+    if (dAc > adaptiveAcThresh) {
+      changed += 1;
+    }
+  }
+  return changed / total;
+}

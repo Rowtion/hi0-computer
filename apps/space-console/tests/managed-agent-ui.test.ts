@@ -1570,10 +1570,10 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     snapPointToSafeEdgeRail,
   } = await import('../src/managed-agent/SpiritOrbDock');
   const {
-    AgentActivityDrawer,
     countNeedsYouDecisions,
     isTrustedPhysicalEvent,
   } = await import('../src/agent-island');
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
 
   // 1. Default silhouette is 1:1 'sphere' (E-v13), legacy 'spirit' normalizes to 'sphere', and 'nebula' (Archetype 4) is supported
   assert.equal(DEFAULT_ORB_STYLE.silhouette, 'sphere');
@@ -1736,55 +1736,8 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
     4,
   );
 
-  const sereneIdleIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: false,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(sereneIdleIslandHtml, /data-serene="true"/);
-
-  const managedRunningIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      managedRunning: true,
-      managedStatusSummary: 'hi0_execute · PHASE_ALPHA',
-      onStopManaged: () => undefined,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(managedRunningIslandHtml, /data-state="working"/);
-  assert.match(managedRunningIslandHtml, /PHASE_ALPHA/);
-  assert.match(managedRunningIslandHtml, /data-action="stop-agent"/);
-
-  const needsYouIslandHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
+  const needsYouTrayHtml = renderToStaticMarkup(
+    React.createElement(NeedsYouTray, {
       pendingQuestion: {
         requestId: 'rq_77',
         sessionId: 's_77',
@@ -1810,27 +1763,18 @@ test('v0.4 Spirit Orb E-v13 8-state machine, 1:1 sphere + nebula silhouettes, 3D
           argHash: '9f86d081884c7d65',
         },
       ],
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
+      onAnswerQuestion: () => undefined,
+      onDecideApproval: () => undefined,
     }),
   );
-  assert.match(needsYouIslandHtml, /data-mode="needs-you"/);
-  assert.match(needsYouIslandHtml, /Needs You/);
-  assert.match(needsYouIslandHtml, /Which report format do you prefer\?/);
-  assert.match(needsYouIslandHtml, /Merge a pull request on GitHub/);
-  assert.match(needsYouIslandHtml, /Merge PR #42 into main/);
-  assert.match(needsYouIslandHtml, /Technical details/);
-  assert.doesNotMatch(needsYouIslandHtml, /github_merge_pr/);
-  assert.doesNotMatch(needsYouIslandHtml, /#9f86d081/);
-  assert.match(needsYouIslandHtml, /data-action="approve-connector"/);
+  assert.match(needsYouTrayHtml, /Needs You/);
+  assert.match(needsYouTrayHtml, /Which report format do you prefer\?/);
+  assert.match(needsYouTrayHtml, /Merge a pull request on GitHub/);
+  assert.match(needsYouTrayHtml, /Merge PR #42 into main/);
+  assert.match(needsYouTrayHtml, /Technical details/);
+  assert.doesNotMatch(needsYouTrayHtml, /github_merge_pr/);
+  assert.doesNotMatch(needsYouTrayHtml, /#9f86d081/);
+  assert.match(needsYouTrayHtml, /data-action="approve-connector"/);
 });
 
 test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active worker turn without interruption', async () => {
@@ -1984,11 +1928,8 @@ test('Duplex sidecar ask + turn.heartbeat SSE reducer & store preserve active wo
   setMcpViewerTokenForTest(null);
 });
 
-test('Shell convergence: ambient top Dynamic Island hides during idle & built-in Agent runs, surfaces on Needs You/intervention, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
-  const {
-    AgentActivityDrawer,
-    shouldShowAmbientDynamicIsland,
-  } = await import('../src/agent-island/AgentActivityDrawer');
+test('Shell convergence: retires legacy AgentActivityDrawer, surfaces NeedsYouTray interventions cleanly, and Spirit Orb preserves E-v13 matte sphere + capsule eyes + 6-anchor magnetic snapping + top-right inward avoidance', async () => {
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
   const { ZeroSpiritOrb, resolveZeroOrbState } = await import(
     '../src/managed-agent/ZeroSpiritOrb'
   );
@@ -2002,73 +1943,14 @@ test('Shell convergence: ambient top Dynamic Island hides during idle & built-in
     snapPointToMagneticAnchor,
   } = await import('../src/managed-agent/SpiritOrbDock');
 
-  // 1. Dynamic Island ambient quiet mode: hidden during idle & built-in Agent runs, surfaces on Needs You / Takeover / Blocked / Paused / Locked / Toast / Open
-  assert.equal(
-    shouldShowAmbientDynamicIsland({
-      ambientHidden: true,
-      open: false,
-      needsYouCount: 0,
-      hasBlockedDomain: false,
-      isBlocked: false,
-      isPaused: false,
-      isLockedMode: false,
-      toastCount: 0,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldShowAmbientDynamicIsland({
-      ambientHidden: true,
-      open: false,
-      needsYouCount: 1,
-      hasBlockedDomain: false,
-      isBlocked: false,
-      isPaused: false,
-      isLockedMode: false,
-      toastCount: 0,
-    }),
-    true,
-  );
-
-  const baseDrawerProps = {
-    open: false,
-    onOpenChange: () => undefined,
-    controlState: 'AGENT_CONTROL' as const,
-    entries: [],
-    recentOutputs: [],
-    recentClientCount: 0,
-    mcpClientsLoaded: true,
-    connectedAgentCount: 1,
-    managedRunning: true,
-    managedStatusSummary: 'hi0_execute · fetching sources',
-    blockedNotice: null,
-    onDismissBlocked: () => undefined,
-    onHandback: () => undefined,
-    onLockHuman: () => undefined,
-    onOpenOutput: () => undefined,
-  };
-
-  const quietRunningHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseDrawerProps,
-      ambientHidden: true,
-    }),
-  );
-  assert.equal(
-    quietRunningHtml,
-    '',
-    'Top Dynamic Island must stay completely hidden during built-in Agent execution when ambientHidden=true',
-  );
-
+  // 1. NeedsYouTray surfaces explicit human takeover interventions cleanly
   const interventionHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseDrawerProps,
-      ambientHidden: true,
-      controlState: 'AWAITING_HUMAN',
+    React.createElement(NeedsYouTray, {
+      awaitingHuman: true,
       takeoverReason: 'Complete CAPTCHA to continue',
+      onHandback: () => undefined,
     }),
   );
-  assert.match(interventionHtml, /hi0-di-shell/);
   assert.match(interventionHtml, /Complete CAPTCHA to continue/);
 
   // 2. Spirit Orb E-v13 restrained 9-state machine (speaking uses floating 3D capsule eyes; zero ^ ^ celebrate crescent eyes and zero top specular glare)

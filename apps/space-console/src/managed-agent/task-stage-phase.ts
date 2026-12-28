@@ -125,3 +125,39 @@ export function resolveLiveTaskPhaseLabel(
   }
   return t('taskStage.phaseStarting');
 }
+
+const CJK_CHAR_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const LATIN_WORD_RE = /[A-Za-z]{3,}/;
+
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(?:^|\s)[#>*]+\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractLatestThoughtHeading(
+  rawThought: string | null | undefined,
+  locale?: 'zh-Hans' | 'en',
+): string | null {
+  const text = (rawThought ?? '').trim();
+  if (!text) return null;
+  let candidate = '';
+  const boldHeadings = text.match(/\*\*([^*\n]{2,80})\*\*/g);
+  if (boldHeadings && boldHeadings.length > 0) {
+    candidate = boldHeadings[boldHeadings.length - 1]!.replace(/^\*\*|\*\*$/g, '').trim();
+  } else {
+    const clean = stripInlineMarkdown(text);
+    if (!clean) return null;
+    candidate = clean.split(/(?<=[。！？.!?])\s+/)[0]?.trim() || clean;
+  }
+  if (!candidate) return null;
+  if (locale === 'zh-Hans' && LATIN_WORD_RE.test(candidate) && !CJK_CHAR_RE.test(candidate)) {
+    return null;
+  }
+  return candidate.length > 56 ? `${candidate.slice(0, 56).trim()}…` : candidate;
+}

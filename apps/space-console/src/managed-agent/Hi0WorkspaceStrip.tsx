@@ -86,13 +86,13 @@ export interface Hi0WorkspaceStripProps {
 }
 
 /**
- * Top Floating Agent-Task Spaces Bar + Option A Calm Frosted Execution Flow Popover
+ * Top Floating Agent-Task Spaces Bar + Calm Matte Execution Flow Popover
  * + macOS Mission Control Spaces Overview (`⊞` / `Ctrl+↑`).
  *
  * Design invariants:
  * - Strictly centered (`left: 50%`); never shifts left when Right IM Drawer opens.
  * - Hidden completely when idle/alone on Home (`主空间`).
- * - Unified frosted OS material (`--hi0-os-pill-bg` + `--hi0-os-surface-blur`) with ZERO rainbow borders.
+ * - Unified Cloud × Abyss + M3 Gemini matte OS material (`--hi0-os-pill-bg` + `0.5px` top rim light, `glassBlur: 0px`) with ZERO rainbow borders.
  * - ZERO duplicate `••` Spirit Orb icons (Home uses `<Home />` + semantic label `主空间`).
  */
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
@@ -499,7 +499,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             </ChromeButton>
           </div>
 
-          {/* Running-task close guard confirmation bar (calm frosted surface) */}
+          {/* Running-task close guard confirmation bar (calm matte surface) */}
           {confirmTargetTask ? (
             <div
               className="hi0-workspace-confirm-popover"
@@ -530,7 +530,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             </div>
           ) : null}
 
-          {/* Option A: Calm Frosted Execution Flow Popover (ZERO rainbow border!) */}
+          {/* Option A: Calm Matte Execution Flow Popover (ZERO rainbow border!) */}
           {flowPopoverOpen && resolvedFlowTask && !confirmTargetTask ? (
             <section
               className="hi0-execution-popover"

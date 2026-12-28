@@ -1,7 +1,22 @@
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
+import {
+  buildGeminiInteractionsRestBaseUrl,
+  computeLiveCredentialFingerprint,
+  DEFAULT_HI0_LIVE_VOICE,
+  GEMINI_LIVE_DEFAULT_MODEL,
+  GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+  GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
+  GeminiLiveTransport,
+  LIVE_PRECONNECT_MAX_AGE_MS,
+  LIVE_PRECREATED_TICKET_MAX_AGE_MS,
+  LivePreconnectPool,
+  normalizeLiveVoiceModel,
+  type LiveVoiceEngineMode,
+} from '@hi0/managed-agent';
 import { WebSocketServer } from 'ws';
 import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
+import { proxyFetch } from './proxy-fetch.js';
 import {
   authorizeLiveUpgradeRequest,
   DEFAULT_LIVE_WS_BACKPRESSURE_HARD_BYTES,
@@ -20,24 +35,17 @@ import {
   canonicalizeReflexKey,
   isExplicitWindowCloseIntent,
   isExplicitWorkerStopIntent,
-  LiveActionArbiter,
   matchInstantCasualPlayReflex,
   matchInstantInteractiveControlReflex,
   parseInstantDirectionalKeys,
   type InstantInteractiveControlMatch,
 } from './live/live-action-arbiter.js';
-import { LiveBootstrapOrchestrator } from './live/live-bootstrap-orchestrator.js';
-import { LiveImBridge } from './live/live-im-bridge.js';
 import {
   runLiveClientSession,
   type ManagedLiveWebSocketDeps,
 } from './live/live-session-controller.js';
-import { LiveUiSynthesisBridge } from './live/live-ui-synthesis-bridge.js';
-import {
-  downscaleJpegForLiveVision,
-  LiveVisionStreamer,
-  type LiveVisionState,
-} from './live/live-vision-streamer.js';
+import { buildLiveStageExtras } from './live/live-session-helpers.js';
+import { downscaleJpegForLiveVision } from './live/live-vision-streamer.js';
 
 export {
   MANAGED_LIVE_WS_PATH,
@@ -50,20 +58,30 @@ export {
   isExplicitWindowCloseIntent,
   isExplicitWorkerStopIntent,
   downscaleJpegForLiveVision,
-  LiveActionArbiter,
-  LiveImBridge,
-  LiveBootstrapOrchestrator,
-  LiveUiSynthesisBridge,
-  LiveVisionStreamer,
   type ManagedLiveRequestAuth,
   type ManagedLiveWebSocketDeps,
   type InstantInteractiveControlMatch,
-  type LiveVisionState,
 };
+
+interface LivePrewarmRequestOptions {
+  sessionId?: string;
+  model?: string;
+  voice?: string;
+  bootstrap?: boolean;
+  locale?: 'zh-Hans' | 'en';
+  createTicket?: boolean;
+}
+
+interface LivePrewarmResult {
+  ok: boolean;
+  warmed: boolean;
+  interactionPrecreated: boolean;
+}
 
 export interface ManagedLiveWebSocketController {
   readonly path: string;
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, url: URL): boolean;
+  prewarmLiveSession(options?: LivePrewarmRequestOptions): Promise<LivePrewarmResult>;
   switchActiveVoice(nextVoice: string, options?: { announce?: boolean }): Promise<number>;
   notifyActiveSessions(text: string): number;
   abortSyntheses(filter?: { outputId?: string; title?: string }): number;
@@ -140,6 +158,73 @@ export function createManagedLiveWebSocketController(
   >();
   let closed = false;
 
+  const ownedPreconnectPool = !deps.preconnectPool;
+  const effectiveFetch = deps.fetchImpl ?? proxyFetch;
+  const preconnectPool =
+    deps.preconnectPool ??
+    new LivePreconnectPool({
+      maxPreconnectAgeMs: deps.preconnectMaxAgeMs ?? LIVE_PRECONNECT_MAX_AGE_MS,
+      ticketTtlMs: deps.preconnectTicketTtlMs ?? LIVE_PRECREATED_TICKET_MAX_AGE_MS,
+      warmEndpoint: async (signal) => {
+        if (closed) return;
+        const creds = deps.host.resolveLiveVoiceCredentials('');
+        const apiKey = creds?.apiKey?.trim() ?? '';
+        if (!apiKey) return;
+        const restBase = buildGeminiInteractionsRestBaseUrl(creds?.baseUrl);
+        try {
+          // Warm the exact upstream origin/TLS keep-alive pool without hitting /interactions
+          const res = await effectiveFetch(restBase, {
+            method: 'HEAD',
+            headers: { 'x-goog-api-key': apiKey },
+            signal,
+          });
+          await res.body?.cancel?.().catch(() => undefined);
+        } catch {
+          // Best-effort TLS keep-alive warming; never surface transient probe errors
+        }
+      },
+    });
+  let prewarmAutoStopTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredRotationTimer: ReturnType<typeof setTimeout> | null = null;
+  let prewarmInFlight: { key: string; promise: Promise<LivePrewarmResult> } | null = null;
+
+  const clearPrewarmAutoStopTimer = (): void => {
+    if (prewarmAutoStopTimer) {
+      clearTimeout(prewarmAutoStopTimer);
+      prewarmAutoStopTimer = null;
+    }
+    if (deferredRotationTimer) {
+      clearTimeout(deferredRotationTimer);
+      deferredRotationTimer = null;
+    }
+  };
+
+  const startPreconnectRotationWindow = (autoStopMs?: number, immediate = true): void => {
+    if (closed) return;
+    clearPrewarmAutoStopTimer();
+    if (immediate) {
+      preconnectPool.startRotation();
+    } else {
+      // Active session is already initiating an upstream handshake at t=0; schedule 10s keep-alive rotation afterward
+      deferredRotationTimer = setTimeout(() => {
+        deferredRotationTimer = null;
+        if (!closed && activeBridges.size > 0) {
+          preconnectPool.startRotation();
+        }
+      }, deps.preconnectMaxAgeMs ?? LIVE_PRECONNECT_MAX_AGE_MS);
+      deferredRotationTimer.unref?.();
+    }
+    if (typeof autoStopMs === 'number' && autoStopMs > 0) {
+      prewarmAutoStopTimer = setTimeout(() => {
+        prewarmAutoStopTimer = null;
+        if (activeBridges.size === 0) {
+          preconnectPool.stopRotation();
+        }
+      }, autoStopMs);
+      prewarmAutoStopTimer.unref?.();
+    }
+  };
+
   const bindBridgeToSession = async (
     bridge: LiveClientBridge,
     nextSessionId: string,
@@ -182,6 +267,10 @@ export function createManagedLiveWebSocketController(
   const registryHooks = {
     backpressureSoftBytes,
     backpressureHardBytes,
+    preconnectPool,
+    notifyPreconnectActive: () => {
+      startPreconnectRotationWindow(undefined, false);
+    },
     bindBridgeToSession,
     registerBridge: (bridge: LiveClientBridge) => {
       activeBridges.add(bridge);
@@ -190,6 +279,13 @@ export function createManagedLiveWebSocketController(
       activeBridges.delete(bridge);
       if (activeBridgesBySessionId.get(bridge.sessionId) === bridge) {
         activeBridgesBySessionId.delete(bridge.sessionId);
+      }
+      if (activeBridges.size === 0 && !prewarmAutoStopTimer) {
+        if (deferredRotationTimer) {
+          clearTimeout(deferredRotationTimer);
+          deferredRotationTimer = null;
+        }
+        preconnectPool.stopRotation();
       }
     },
     registerCleanup: (fn: () => Promise<void>) => {
@@ -292,6 +388,131 @@ export function createManagedLiveWebSocketController(
       }
       return true;
     },
+    async prewarmLiveSession(
+      options?: LivePrewarmRequestOptions,
+    ): Promise<LivePrewarmResult> {
+      if (closed) {
+        return { ok: false, warmed: false, interactionPrecreated: false };
+      }
+      const bootstrapMode = options?.bootstrap === true;
+      const resolvedModel: LiveVoiceEngineMode = normalizeLiveVoiceModel(
+        options?.model?.trim() || deps.getDefaultVoiceModel?.() || GEMINI_LIVE_DEFAULT_MODEL,
+      );
+      const resolvedVoice =
+        options?.voice?.trim() ||
+        deps.getDefaultVoice?.()?.trim() ||
+        DEFAULT_HI0_LIVE_VOICE;
+      const bootstrapLocale: 'zh-Hans' | 'en' = options?.locale
+        ?.trim()
+        .toLowerCase()
+        .startsWith('zh')
+        ? 'zh-Hans'
+        : 'en';
+      const mainSessionId =
+        typeof deps.host.getOrCreateMainSession === 'function'
+          ? deps.host.getOrCreateMainSession().id
+          : '';
+      const rawSessionId = options?.sessionId?.trim() || '';
+      const requestedSession = rawSessionId ? deps.host.getSession(rawSessionId) : null;
+      const targetSessionId = bootstrapMode
+        ? 'bootstrap'
+        : requestedSession?.sessionKind === 'task' && requestedSession.parentSessionId
+          ? mainSessionId || rawSessionId
+          : rawSessionId || mainSessionId;
+      const prewarmKey = `${bootstrapMode ? 'boot' : 'std'}|${bootstrapMode ? bootstrapLocale : ''}|${targetSessionId}|${resolvedModel}|${resolvedVoice}|${options?.createTicket === false ? 'noticket' : 'ticket'}`;
+      if (prewarmInFlight && prewarmInFlight.key === prewarmKey) {
+        return prewarmInFlight.promise;
+      }
+      const run = (async (): Promise<LivePrewarmResult> => {
+        if (deps.ensureVaultReady) {
+          await deps.ensureVaultReady().catch(() => false);
+        }
+        if (closed) {
+          return { ok: false, warmed: false, interactionPrecreated: false };
+        }
+        const creds = deps.host.resolveLiveVoiceCredentials(
+          bootstrapMode ? mainSessionId : targetSessionId,
+        );
+        if (!creds?.apiKey?.trim()) {
+          return { ok: true, warmed: false, interactionPrecreated: false };
+        }
+
+        // 1. Start 10s TLS keep-alive rotation (with bounded 30s auto-stop if no WS connects)
+        startPreconnectRotationWindow(30_000);
+        const warmed = await preconnectPool.ensureWarm().catch(() => false);
+        if (closed || options?.createTicket === false) {
+          return { ok: true, warmed, interactionPrecreated: false };
+        }
+
+        // 2. Act 0/1 single-use pre-created WebRTC interaction ticket (consumed 0ms on connect).
+        // Populate full stage extras (userContextBlock, archived memory, open windows, outputs)
+        // for non-bootstrap sessions so prewarmed interactions never suffer voice context amnesia.
+        const stageExtrasSourceDeps = {
+          host: deps.host,
+          arbiter: deps.arbiter,
+          getShadow: deps.getShadow,
+          hostBrowser: deps.hostBrowser,
+          listRecentOutputs: deps.listRecentOutputs,
+          getUiLanguage: deps.getUiLanguage,
+          getApproximateLocation: deps.getApproximateLocation,
+          stageExtrasCdpTimeoutMs: deps.stageExtrasCdpTimeoutMs,
+        };
+        const ephemeral = new GeminiLiveTransport({
+          model: resolvedModel,
+          ...(bootstrapMode ? { bootstrapMode: true, bootstrapLocale } : {}),
+          ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),
+          fetchImpl: effectiveFetch,
+          resolveCredentials: (sid) => {
+            const latest = deps.host.resolveLiveVoiceCredentials(sid) ?? creds;
+            return {
+              apiKey: latest.apiKey,
+              ...(latest.baseUrl ? { baseUrl: latest.baseUrl } : {}),
+            };
+          },
+        });
+        try {
+          const snapshotSessionId = bootstrapMode ? mainSessionId || 'bootstrap' : targetSessionId;
+          const prepared = await ephemeral.prepareWebRtcInteraction(
+            {
+              sessionId: snapshotSessionId,
+              inputSampleRateHz: GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
+              outputSampleRateHz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
+              voiceName: resolvedVoice,
+              ...(!bootstrapMode
+                ? { getStageExtras: () => buildLiveStageExtras(stageExtrasSourceDeps) }
+                : {}),
+            },
+            () =>
+              deps.host.getLiveExecutionSnapshot(snapshotSessionId, { includeStageFrame: false }),
+          );
+          if (!closed && prepared.interactionId.trim()) {
+            const latestCreds = deps.host.resolveLiveVoiceCredentials(snapshotSessionId) ?? creds;
+            preconnectPool.storeTicket({
+              interactionId: prepared.interactionId.trim(),
+              model: prepared.model,
+              voice: prepared.voice || resolvedVoice,
+              sessionId: targetSessionId,
+              bootstrapMode,
+              ...(bootstrapMode ? { bootstrapLocale } : {}),
+              credentialFingerprint: computeLiveCredentialFingerprint(
+                latestCreds.apiKey,
+                latestCreds.baseUrl,
+              ),
+            });
+            return { ok: true, warmed, interactionPrecreated: true };
+          }
+          return { ok: true, warmed, interactionPrecreated: false };
+        } catch {
+          return { ok: true, warmed, interactionPrecreated: false };
+        }
+      })().finally(() => {
+        if (prewarmInFlight?.promise === run) {
+          prewarmInFlight = null;
+        }
+      });
+      prewarmInFlight = { key: prewarmKey, promise: run };
+      return run;
+    },
     async switchActiveVoice(
       nextVoice: string,
       options?: { announce?: boolean },
@@ -337,6 +558,12 @@ export function createManagedLiveWebSocketController(
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      clearPrewarmAutoStopTimer();
+      if (ownedPreconnectPool) {
+        preconnectPool.dispose();
+      } else {
+        preconnectPool.stopRotation();
+      }
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
       }

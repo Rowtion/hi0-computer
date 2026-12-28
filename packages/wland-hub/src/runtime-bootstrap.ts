@@ -36,7 +36,7 @@ import {
   type RuntimeImageFormat,
 } from './vm-driver.js';
 
-export type RuntimeBootstrapPhase =
+type RuntimeBootstrapPhase =
   | 'idle'
   | 'checking'
   | 'need_container_cli'
@@ -84,7 +84,7 @@ interface BundledRuntimeImageSpec {
   isGzip: boolean;
 }
 
-export type RuntimeBackgroundUpdateStatus =
+type RuntimeBackgroundUpdateStatus =
   | 'idle'
   | 'checking'
   | 'downloading'

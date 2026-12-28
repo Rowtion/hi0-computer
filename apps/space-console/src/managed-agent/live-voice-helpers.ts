@@ -920,7 +920,7 @@ export function syncGracefulHangupOnPlaybackTransition(
   }, delayMs);
 }
 
-export type MicDisconnectReason = 'track_ended' | 'devicechange';
+type MicDisconnectReason = 'track_ended' | 'devicechange';
 
 export interface MicDisconnectRecoveryOptions {
   initialStream: MediaStream;

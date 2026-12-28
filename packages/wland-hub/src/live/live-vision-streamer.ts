@@ -10,6 +10,11 @@ import {
   raceWithTimeout,
   withTimeoutOrNull,
 } from '../async-timeout.js';
+import {
+  computeLumaBlockGridChangeRatio,
+  decodeJpegLumaBlockGrid,
+  type JpegLumaBlockGrid,
+} from '../image-codec.js';
 import type { LiveReflexHostBrowserLike } from '../managed-live-reflex.js';
 import type { ShadowCompositor } from '../shadow-compositor.js';
 import type { VmStatus } from '../vm-driver.js';
@@ -109,26 +114,17 @@ export async function downscaleJpegForLiveVision(
 }
 
 /**
- * Computes a lightweight byte-block change ratio in `[0, 1]` between two compact JPEG payloads
+ * Computes a decoded 8x8 luma-block change ratio in `[0, 1]` between two JPEG frames
  * to suppress sub-1.5% idle micro-flickers (blinking cursors, status bar seconds).
+ * Fails open (`1`) if either payload cannot be decoded as a valid JPEG so real mutations
+ * are never accidentally dropped.
  */
-function estimateFrameBlockChangeRatio(prev: Buffer, next: Buffer, blocks = 64): number {
-  if (prev.length === 0 || next.length === 0) return 1;
-  if (prev.equals(next)) return 0;
-  const lenRatioDiff = Math.abs(prev.length - next.length) / Math.max(prev.length, next.length);
-  if (lenRatioDiff >= 0.04) {
-    return Math.min(1, lenRatioDiff * 4);
-  }
-  const sampleCount = Math.max(8, blocks);
-  let changed = 0;
-  for (let i = 0; i < sampleCount; i += 1) {
-    const idxA = Math.floor((i * prev.length) / sampleCount);
-    const idxB = Math.floor((i * next.length) / sampleCount);
-    if (Math.abs((prev[idxA] ?? 0) - (next[idxB] ?? 0)) > 6) {
-      changed += 1;
-    }
-  }
-  return changed / sampleCount;
+function estimateDecodedFrameChangeRatio(
+  prevGrid: JpegLumaBlockGrid | null,
+  nextGrid: JpegLumaBlockGrid | null,
+): number {
+  if (!prevGrid || !nextGrid) return 1;
+  return computeLumaBlockGridChangeRatio(prevGrid, nextGrid);
 }
 
 export interface LiveVisionStreamerOptions {
@@ -187,7 +183,7 @@ export class LiveVisionStreamer {
   private lastSentAt = 0;
   private lastAttemptAt = 0;
   private lastSentFrameHash = '';
-  private lastSentFrameBuffer: Buffer | null = null;
+  private lastSentLumaGrid: JpegLumaBlockGrid | null = null;
 
   // Monotonic dirty-tracking sequence numbers
   private latestWaylandCommitSeq = 0;
@@ -324,7 +320,7 @@ export class LiveVisionStreamer {
 
   reset(): void {
     this.lastSentFrameHash = '';
-    this.lastSentFrameBuffer = null;
+    this.lastSentLumaGrid = null;
     this.lastSentWaylandCommitSeq = -1;
     this.lastSentBrowserFrameSeq = -1;
     this.lastSentBrowserTargetId = '';
@@ -635,20 +631,23 @@ export class LiveVisionStreamer {
       }
 
       const frameHash = createHash('sha1').update(frame.data).digest('hex');
+      if (!force && frameHash === this.lastSentFrameHash) {
+        this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+        return false;
+      }
+
       const frameBuf = Buffer.from(frame.data, 'base64');
+      const nextLumaGrid = decodeJpegLumaBlockGrid(frameBuf);
 
       if (!force) {
-        if (frameHash === this.lastSentFrameHash) {
-          this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
-          return false;
-        }
-        // Suppress sub-1.5% micro-flickers (blinking cursors, clock ticks) when no recent activity
+        // Suppress sub-1.5% micro-flickers (blinking cursors, clock ticks) using decoded 8x8 luma/chroma/AC blocks
         const quietMs = this.now() - this.lastActivityAt;
         if (
-          this.lastSentFrameBuffer &&
+          this.lastSentLumaGrid &&
+          nextLumaGrid &&
           quietMs > 3_000 &&
           this.microFlickerThresholdRatio > 0 &&
-          estimateFrameBlockChangeRatio(this.lastSentFrameBuffer, frameBuf) <
+          estimateDecodedFrameChangeRatio(this.lastSentLumaGrid, nextLumaGrid) <
             this.microFlickerThresholdRatio
         ) {
           this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
@@ -660,7 +659,7 @@ export class LiveVisionStreamer {
       if (sent) {
         this.lastSentAt = this.now();
         this.lastSentFrameHash = frameHash;
-        this.lastSentFrameBuffer = frameBuf;
+        this.lastSentLumaGrid = nextLumaGrid;
         this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
       }
       return sent;

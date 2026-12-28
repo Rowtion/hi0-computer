@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import {
   DEFAULT_SHELL_STYLE,
-  type DesktopWidgetFeedEntry,
   type DesktopWidgetItem as ProtocolDesktopWidgetItem,
-  type DesktopWidgetKind,
   type DesktopWidgetSlot,
-  type DesktopWidgetTone,
   type Hi0ShellStyleInput,
   type Hi0ShellStyleSpec,
 } from '@hi0/protocol';
@@ -19,18 +16,9 @@ import {
   normalizeClientOrbStyle,
   type AgentOrbStyle,
 } from './orb-style';
-import {
-  applyServerScheduledTasksSnapshot,
-  refreshActivityScheduledTasks,
-} from './activity-sidebar-store';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
-export type {
-  DesktopWidgetFeedEntry,
-  DesktopWidgetKind,
-  DesktopWidgetSlot,
-  DesktopWidgetTone,
-};
+export type { DesktopWidgetSlot };
 
 export type DesktopWidgetItem = ProtocolDesktopWidgetItem<Hi0UiDocument>;
 
@@ -180,8 +168,6 @@ function startDesktopSse(): void {
                 };
                 if (parsed.type === 'desktop.updated' && parsed.state) {
                   applyServerState(parsed.state);
-                } else if (parsed.type === 'schedules.updated' && Array.isArray(parsed.tasks)) {
-                  applyServerScheduledTasksSnapshot(parsed.tasks);
                 }
               } catch {
                 // Ignore malformed frame
@@ -212,12 +198,10 @@ function acquireDesktopLease(): () => void {
   activeLeases += 1;
   if (activeLeases === 1 && typeof window !== 'undefined') {
     void refreshDesktopCustomization();
-    void refreshActivityScheduledTasks();
     startDesktopSse();
     tokenUnsub = onMcpViewerTokenChange(() => {
       stopDesktopSse();
       void refreshDesktopCustomization();
-      void refreshActivityScheduledTasks();
       startDesktopSse();
     });
   }

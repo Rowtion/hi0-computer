@@ -278,76 +278,7 @@ test('Hi0Onboarding orders the 6 Tier-1 clients strictly and pre-checks unconnec
   assert.match(appSrc, /hi0-mcp-hub-offline/);
 });
 
-test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no redundant Manual pill), and Blocked egress domain quick-allow', async () => {
-  const { AgentActivityDrawer } = await import('../src/agent-island');
-  const workingHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [
-        {
-          actionId: '1',
-          client: 'claude-code',
-          tier: 'T1',
-          tool: 'hi0_execute',
-          summary: 'Running script',
-          phaseTitle: 'Running script',
-          status: 'running',
-          startedAt: Date.now(),
-          outputTail: '',
-        },
-      ],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(workingHtml, /data-action="stop-agent"/, 'Working state must render Stop action');
-
-  // Between tool calls while still in AGENT_CONTROL, Dynamic Island stays in the single unified working pill
-  // with Stop (never flashing a separate "Agent Running [Take Over]" pill)
-  const agentGapHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [
-        {
-          actionId: 'done-gap-1',
-          client: 'antigravity',
-          tier: 'T0',
-          tool: 'hi0_execute',
-          summary: 'Browse GitHub Trending',
-          phaseTitle: 'Browse GitHub Trending',
-          status: 'ok',
-          startedAt: Date.now() - 3000,
-          outputTail: '',
-        },
-      ],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(agentGapHtml, /data-state="working"/, 'AGENT_CONTROL tool gap must remain in working state');
-  assert.match(agentGapHtml, /data-action="stop-agent"/, 'AGENT_CONTROL tool gap must keep unified Stop action');
-  assert.doesNotMatch(agentGapHtml, /data-action="take-over"/, 'Separate Take Over button must be retired');
-
+test('Settled Activity glyphs stay neutral without pass/fail checkmarks and NeedsYouTray renders blocked egress quick-allow', async () => {
   // Settled Activity glyphs never render pass/fail checkmarks or error crosses
   const { PhaseStatusCircle, RunCompletionRing } = await import('../src/agent-island/PhaseGlyphs');
   const settledPhaseHtml = renderToStaticMarkup(
@@ -359,96 +290,13 @@ test('AgentActivityDrawer wires Working + Stop, single Locked takeover state (no
   );
   assert.equal(settledRingHtml, '', 'Settled runs must omit pass/fail completion ring badges');
 
-  const unlockedIdleHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: false,
-      entries: [
-        {
-          actionId: 'done-1',
-          client: 'claude-code',
-          tier: 'T1',
-          tool: 'hi0_execute',
-          summary: 'Completed script',
-          status: 'ok',
-          startedAt: Date.now() - 500,
-          outputTail: '',
-        },
-      ],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(unlockedIdleHtml, /data-state="ready"/, 'Unlocked HUMAN_TAKEOVER is quiet idle ready state, never redundant Manual');
-  assert.doesNotMatch(unlockedIdleHtml, /data-action="hand-back"/, 'Unlocked idle must not nag with a Resume/Hand Back button');
-
-  const emptyReadyHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: false,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(emptyReadyHtml, /data-state="ready"/, 'Dynamic Island must remain persistently visible in Ready state even before any activity runs');
-
-  const lockedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: true,
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onUnlockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(lockedHtml, /data-state="locked"/, 'Explicit human lock must render locked state');
-
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
   const egressBlockedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
+    React.createElement(NeedsYouTray, {
       blockedEgressDomain: 'api.stripe.com',
-      onQuickAllowDomain: () => undefined,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
+      onAllowDomain: () => undefined,
+      onDismissDomain: () => undefined,
+      onOpenNetworkSettings: () => undefined,
     }),
   );
   assert.match(egressBlockedHtml, /api\.stripe\.com/);
@@ -742,88 +590,6 @@ test('Quick Look Studio iframe CSP allows loopback/hi0.localhost origins and MCP
   assert.equal(opened.length, 0);
 });
 
-test('UX P0-3 Dynamic Island state machine distinguishes PAUSED, unified AGENT_CONTROL working, AWAITING_HUMAN, and locked state', async () => {
-  const { AgentActivityDrawer } = await import('../src/agent-island');
-
-  const baseProps = {
-    open: false,
-    onOpenChange: () => undefined,
-    entries: [],
-    recentOutputs: [],
-    recentClientCount: 1,
-    mcpClientsLoaded: true,
-    connectedAgentCount: 1,
-    blockedNotice: null,
-    onDismissBlocked: () => undefined,
-    onHandback: () => undefined,
-    onLockHuman: () => undefined,
-    onUnlockHuman: () => undefined,
-    onPauseAgent: () => undefined,
-    onResumeAgent: () => undefined,
-    onOpenOutput: () => undefined,
-  };
-
-  // 1. Explicit PAUSED state renders paused pill + Resume CTA
-  const pausedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseProps,
-      controlState: 'PAUSED',
-    }),
-  );
-  assert.match(pausedHtml, /data-state="paused"/);
-  assert.match(pausedHtml, /data-action="resume-agent"/);
-
-  // 2. AGENT_CONTROL (including between tool calls) stays in unified working pill with Stop CTA (no separate Take Over)
-  const shieldIdleHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseProps,
-      controlState: 'AGENT_CONTROL',
-    }),
-  );
-  assert.match(shieldIdleHtml, /data-state="working"/);
-  assert.match(shieldIdleHtml, /data-action="stop-agent"/);
-  assert.doesNotMatch(shieldIdleHtml, /data-action="take-over"/);
-  assert.match(shieldIdleHtml, /Agent Active/);
-
-  const shieldUnconnectedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseProps,
-      controlState: 'AGENT_CONTROL',
-      connectedAgentCount: 0,
-      mcpClientsLoaded: true,
-    }),
-  );
-  assert.match(
-    shieldUnconnectedHtml,
-    /data-action="stop-agent"/,
-    'Unconnected AGENT_CONTROL with control shield active must expose unified Stop CTA',
-  );
-  assert.doesNotMatch(shieldUnconnectedHtml, /data-action="take-over"/);
-
-  // 3. AWAITING_HUMAN exposes Hand Back CTA (distinct from locked Unlock CTA)
-  const awaitingHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseProps,
-      controlState: 'AWAITING_HUMAN',
-      controlLocked: false,
-    }),
-  );
-  assert.match(awaitingHtml, /Waiting for you/);
-  assert.match(awaitingHtml, /data-action="hand-back"/);
-  assert.doesNotMatch(awaitingHtml, /data-action="unlock-human"/);
-
-  // 4. Locked state exposes Unlock CTA (distinct from Hand Back)
-  const lockedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...baseProps,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: true,
-    }),
-  );
-  assert.match(lockedHtml, /data-state="locked"/);
-  assert.match(lockedHtml, /data-action="unlock-human"/);
-});
-
 test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px media query, Quick Look dark iframe, hidden Dock, platform labels, and viewerToken plumbing', async () => {
   // P0-4: Frameless Windows shell chrome is rendered outside hubOffline and in AppErrorBoundary
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
@@ -967,7 +733,7 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
   assert.match(nativeMgrSrc, /hi0-act-fullscreen/, 'Activity must open as a pure full-screen matte canvas');
 });
 
-test('Connected custom agents hide onboarding connect prompt box in Dynamic Island and Settings uses single-row External Agent Access toggle', () => {
+test('Settings uses single-row External Agent Access toggle without hardcoded built-in client list', () => {
   const extRowSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),
     'utf8',
@@ -975,15 +741,6 @@ test('Connected custom agents hide onboarding connect prompt box in Dynamic Isla
   assert.match(extRowSrc, /\/api\/system\/external-agent-access/);
   assert.match(extRowSrc, /data-control="external-agent-access-switch"/);
   assert.doesNotMatch(extRowSrc, /BUILTIN_AGENT_META|Claude Code.*Codex.*Grok/s);
-
-  const connectViewSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/DynamicIslandConnectView.tsx'),
-    'utf8',
-  );
-  assert.match(
-    connectViewSrc,
-    /\{!customHandshakeConnected \? \(\s*<pre\s+className="hi0-di-custom__prompt"/,
-  );
 });
 
 test('Settings polish: no sidebar search, no duplicate firewall row, no brew uninstall hint, zero left icon boxes on preference rows, full workspace path, unified danger buttons, clean wallpaper/auto-theme preview', () => {
@@ -1044,10 +801,10 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
     appSrc,
     /const agentStageMode =\s*\(controlState === 'AGENT_CONTROL' \|\| controlState === 'AWAITING_HUMAN'\) && !setupModalOpen;/,
   );
-  // 2) AgentActivityDrawer is suppressed while HandoffBanner is visible (single top bar, zero overlap on browser tabs)
+  // 2) Floating NeedsYouTray fallback is suppressed during abyss bootstrap and while HandoffBanner is visible (single top bar, zero overlap on browser tabs)
   assert.match(
     appSrc,
-    /\{!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen \? \(/,
+    /const floatingNeedsYouVisible =\s*voiceBootstrapPhase !== 'abyss' &&\s*!handoffVisible &&\s*!folderApprovalVisible &&\s*!fullscreenWindow &&\s*!setupModalOpen/,
   );
   // 3) WlandStage preserves Agent Stage during AWAITING_HUMAN without classic desktop relayout churn
   const stageSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
@@ -1075,15 +832,9 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // 6) Quick Look auto-preview requires activity.snapshot hydration + mtime >= agentRunStartedAt - 2000
   assert.match(appSrc, /activitySnapshotReadyRef\.current/);
   assert.match(appSrc, /if \(o\.mtimeMs < runStartFloor\) return false;/);
-  // 7) Dynamic Island pins active hi0_execute phase title, throttles churn, and uses 430px compact width
-  const islandSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
-    'utf8',
-  );
-  assert.match(islandSrc, /const runningCodeModeEntry = useMemo/);
-  assert.match(islandSrc, /const minDwellMs = 320;/);
-  assert.match(islandSrc, /morphMode === 'compact'\s*\?\s*430/);
-  // 8) No duplicate bottom narration pill (single top Dynamic Island status surface per DESIGN.md)
+  // 7) Legacy AgentActivityDrawer is retired; active task phases surface via Hi0WorkspaceStrip
+  assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
+  // 8) No duplicate bottom narration pill
   assert.doesNotMatch(stageSrc, /hi0-agent-bottom|hi0-agent-narration/);
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   assert.doesNotMatch(consoleCss, /\.hi0-agent-bottom|\.hi0-agent-narration/);
@@ -1095,54 +846,6 @@ test('v0.3.5 UI polish: StageLiveStreamStrip, full-screen Activity, slim Dock, a
   const { StageLiveStreamStrip, extractLiveTailLines } = await import(
     '../src/components/StageLiveStreamStrip'
   );
-
-  // Expanded Dynamic Island is stream-only (no tablist, no Outputs tab, no 12-item outputs list) with expand action
-  const { AgentActivityDrawer } = await import('../src/agent-island');
-  const expandedDrawerHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: true,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [
-        {
-          actionId: 'e1',
-          client: 'claude-code',
-          userDisplayName: 'Claude Code',
-          tier: 'T1',
-          tool: 'hi0_execute',
-          summary: 'Running test suite',
-          phaseTitle: 'Running test suite',
-          status: 'running',
-          startedAt: Date.now(),
-          outputTail: '',
-        },
-      ],
-      recentOutputs: Array.from({ length: 14 }, (_, i) => ({
-        path: `/workspace/out/file-${i + 1}.txt`,
-        name: `file-${i + 1}.txt`,
-        area: 'out' as const,
-        isDirectory: false,
-        size: 128,
-        mtimeMs: Date.now(),
-      })),
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
-      onExpandWindow: () => undefined,
-    }),
-  );
-  assert.match(expandedDrawerHtml, /role="tablist"/);
-  assert.match(expandedDrawerHtml, /data-action="open-connect"/);
-  assert.match(expandedDrawerHtml, /data-action="expand-activity"/);
-  assert.doesNotMatch(expandedDrawerHtml, />Outputs</);
-  assert.doesNotMatch(expandedDrawerHtml, /hi0-island__outputs-wrap/);
-  assert.doesNotMatch(expandedDrawerHtml, /file-1\.txt/);
 
   // Hi0ActivityApp renders a clear overflow action when a run has more than 8 deliverables
   const { Hi0ActivityApp } = await import('../src/native-apps/Hi0ActivityApp');
@@ -1498,8 +1201,8 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     'z-index token scale must strictly order voice-ambient < fullscreen-exit < fullscreen overlays < island < open island < settings < launcher < subtitles scrim < subtitles < voice pill < dialog < toast < onboarding < error recovery < portal popovers < security handoff < Windows caption controls',
   );
 
-  // 2. DesktopToastLayer renders independently, and AgentActivityDrawer no longer renders .hi0-di-toast-tray
-  const { DesktopToastLayer, AgentActivityDrawer, shouldShowFullscreenExitZone } = await import(
+  // 2. DesktopToastLayer renders independently
+  const { DesktopToastLayer, shouldShowFullscreenExitZone } = await import(
     '../src/agent-island'
   );
   const toastHtml = renderToStaticMarkup(
@@ -1522,29 +1225,6 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   assert.match(toastHtml, /Workspace synced/);
   assert.match(toastHtml, /Updated 3 files/);
   assert.match(toastHtml, /class="[^"]*\bhi0-di-micro-btn\b[^"]*"/);
-
-  const drawerHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 0,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.doesNotMatch(
-    drawerHtml,
-    /hi0-di-toast-tray/,
-    'AgentActivityDrawer must not embed .hi0-di-toast-tray inside .hi0-di-anchor',
-  );
 
   // 3. CSS layering rules: toast tray uses --z-toast with pointer-events: none; toasts keep pointer-events: auto;
   //    .hi0-fs-exit-zone uses --z-fullscreen-exit below all overlays; onboarding & win controls remain untouched
@@ -1697,20 +1377,11 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   const onboardingCss = readFileSync(resolve(consoleRoot, 'src/onboarding/onboarding.css'), 'utf8');
   assert.match(onboardingCss, /z-index:\s*6000;/);
 
-  // 4. App.tsx mounts DesktopToastLayer outside the AgentActivityDrawer conditional guard, defers startup toasts
-  //    while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
+  // 4. App.tsx mounts DesktopToastLayer cleanly outside setupModalOpen, retires AgentActivityDrawer,
+  //    defers startup toasts while setupModalOpen is true, and gates .hi0-fs-exit-zone + resets fsBarPeek via fsExitZoneVisible
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  const drawerGuardIdx = appSrc.indexOf(
-    '{!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (',
-  );
-  const toastLayerIdx = appSrc.indexOf('<DesktopToastLayer');
-  assert.ok(drawerGuardIdx > 0 && toastLayerIdx > drawerGuardIdx);
-  const betweenDrawerAndToast = appSrc.slice(drawerGuardIdx, toastLayerIdx);
-  assert.match(
-    betweenDrawerAndToast,
-    /<AgentActivityDrawer[\s\S]*?\/>\s*<\/>\s*\)\s*:\s*null\}/,
-    'DesktopToastLayer must mount outside the AgentActivityDrawer conditional guard',
-  );
+  assert.doesNotMatch(appSrc, /<AgentActivityDrawer\b/);
+  assert.match(appSrc, /<DesktopToastLayer\b/);
   assert.match(appSrc, /pendingSetupToastsRef/);
   assert.match(appSrc, /if \(!fsExitZoneVisible\) \{\s*setFsBarPeek\(false\);\s*\}/);
   assert.match(appSrc, /\{fsExitZoneVisible \? \(\s*<div\s+className="hi0-fs-exit-zone"/);
@@ -1749,7 +1420,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
   }
 });
 
-test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now, Manage in Settings, workspace routing, and shared client helper/store', async () => {
+test('Shared AI client helper/store and Settings MCP routing converge cleanly without legacy Dynamic Island connect view', async () => {
   const { setLocale } = await import('../src/i18n');
   await setLocale('en', { persist: false, syncStorage: false });
 
@@ -1758,10 +1429,6 @@ test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now,
     resolveBuiltinClientStatus,
     filterTier1Clients,
   } = await import('../src/onboarding/ai-agents');
-  const { AgentActivityDrawer } = await import('../src/agent-island');
-  const { DynamicIslandConnectView } = await import(
-    '../src/agent-island/DynamicIslandConnectView'
-  );
 
   const sampleClients = filterTier1Clients([
     {
@@ -1816,85 +1483,7 @@ test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now,
   assert.equal(resolveBuiltinClientStatus(sampleClients[1]), 'connected');
   assert.equal(resolveBuiltinClientStatus(sampleClients[2]), 'upgrade');
 
-  // 1) DynamicIslandConnectView with 0 connected agents shows enabled "Skip for now", "Manage in Settings", and upgrade badge
-  const unconnectedClients = sampleClients.map((c) => ({ ...c, connected: false }));
-  const zeroConnHtml = renderToStaticMarkup(
-    React.createElement(DynamicIslandConnectView, {
-      clients: unconnectedClients,
-      customUsers: [],
-      onClose: () => undefined,
-      onManageInSettings: () => undefined,
-    }),
-  );
-  assert.match(zeroConnHtml, /data-variant="skip"[^>]*>Skip for now</);
-  assert.doesNotMatch(zeroConnHtml, /hi0-di-connect__done[^>]*disabled/);
-  assert.match(zeroConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
-  assert.match(zeroConnHtml, /data-upgrade="true"/);
-
-  // 2) DynamicIslandConnectView with >= 1 connected agents shows enabled "Done" and "Manage in Settings"
-  const oneConnHtml = renderToStaticMarkup(
-    React.createElement(DynamicIslandConnectView, {
-      clients: sampleClients,
-      customUsers: [],
-      onClose: () => undefined,
-      onManageInSettings: () => undefined,
-    }),
-  );
-  assert.match(oneConnHtml, /data-variant="done"[^>]*>Done</);
-  assert.match(oneConnHtml, /hi0-di-connect__manage[^>]*>.*Manage in Settings/);
-
-  // 3) AgentActivityDrawer expanded toolbar ALWAYS renders persistent Agents tab with count when connected >= 1
-  const expandedActivityHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: true,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      hostMcpClients: sampleClients,
-      customAgentUsers: [],
-      onOpenMcpSettings: () => undefined,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(expandedActivityHtml, /data-action="open-connect"/);
-  assert.match(expandedActivityHtml, />Agents</);
-  assert.match(expandedActivityHtml, /hi0-di-tab__agent-count[^>]*>1</);
-
-  // 4) AgentActivityDrawer opens directly in connect view when requestedTab.tab === 'connect' even with >= 1 connected agent
-  const requestedConnectHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: true,
-      onOpenChange: () => undefined,
-      requestedTab: { tab: 'connect', seq: 1 },
-      controlState: 'HUMAN_TAKEOVER',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      hostMcpClients: sampleClients,
-      customAgentUsers: [],
-      onOpenMcpSettings: () => undefined,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(requestedConnectHtml, /data-action="open-connect"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-action="open-connect"/);
-  assert.match(requestedConnectHtml, /Connect your AI client/);
-  assert.match(requestedConnectHtml, /Manage in Settings/);
-
-  // 5) Onboarding reads from shared useMcpClientsLease store, and App routes workspace shortcuts to openDynamicIslandConnect
+  // Onboarding reads from shared useMcpClientsLease store, and App routes MCP settings directly to SettingsModal('mcp')
   const onboardingSrc = readFileSync(
     resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'),
     'utf8',
@@ -1903,19 +1492,16 @@ test('Unified Dynamic Island quick connect: persistent Agents tab, Skip for now,
   assert.match(onboardingSrc, /selectDetectedBuiltinClients\(/);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
-  assert.match(appSrc, /const openDynamicIslandConnect = useCallback/);
-  assert.match(appSrc, /requestedTab=\{drawerRequestedTab\}/);
   assert.match(appSrc, /onOpenMcpSettings=\{\(\) => openSettingsAt\('mcp'\)\}/);
-  assert.match(appSrc, /onOpenMcpSettings=\{openDynamicIslandConnect\}/);
+  assert.doesNotMatch(appSrc, /openDynamicIslandConnect/);
 });
 
-test('HostFolderApprovalBanner, HandoffBanner, and AgentActivityDrawer render labeled action pills and truthful stop/unlock copy', async () => {
+test('HostFolderApprovalBanner and HandoffBanner render labeled action pills and truthful stop/unlock copy', async () => {
   const { setLocale } = await import('../src/i18n');
   await setLocale('en', { persist: false });
 
   const { HostFolderApprovalBanner } = await import('../src/security/HostFolderApprovalBanner');
   const { HandoffBanner } = await import('../src/security/HandoffBanner');
-  const { AgentActivityDrawer } = await import('../src/agent-island');
 
   const pendingRequest = [
     {
@@ -1987,97 +1573,6 @@ test('HostFolderApprovalBanner, HandoffBanner, and AgentActivityDrawer render la
     }),
   );
   assert.match(handoffWaitingHtml, />Hand Back</);
-
-  // 4. AgentActivityDrawer: labeled Stop, Unlock Agent, Lock, Unlock, Hand Back + truthful Stopped copy
-  const drawerBase = {
-    onOpenChange: () => undefined,
-    entries: [],
-    recentOutputs: [],
-    recentClientCount: 1,
-    mcpClientsLoaded: true,
-    connectedAgentCount: 1,
-    blockedNotice: null,
-    onDismissBlocked: () => undefined,
-    onHandback: () => undefined,
-    onLockHuman: () => undefined,
-    onUnlockHuman: () => undefined,
-    onPauseAgent: () => undefined,
-    onResumeAgent: () => undefined,
-    onOpenOutput: () => undefined,
-  };
-
-  const pausedCollapsedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: false,
-      controlState: 'PAUSED',
-    }),
-  );
-  assert.match(pausedCollapsedHtml, /Stopped/);
-  assert.match(pausedCollapsedHtml, />Unlock Agent</);
-  assert.doesNotMatch(pausedCollapsedHtml, />Paused</);
-  assert.doesNotMatch(pausedCollapsedHtml, />Resume</);
-
-  const pausedExpandedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: true,
-      controlState: 'PAUSED',
-    }),
-  );
-  assert.match(pausedExpandedHtml, /Stopped · Unlock to allow new agent runs/);
-  assert.match(pausedExpandedHtml, />Unlock Agent</);
-
-  const workingExpandedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: true,
-      controlState: 'AGENT_CONTROL',
-    }),
-  );
-  assert.match(workingExpandedHtml, /data-action="stop-agent"[^>]*>.*>Stop</s);
-
-  const idleExpandedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: true,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: false,
-    }),
-  );
-  assert.match(idleExpandedHtml, /data-action="lock-human"[^>]*>.*>Lock</s);
-
-  const lockedExpandedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: true,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: true,
-    }),
-  );
-  assert.match(lockedExpandedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
-
-  const lockedCollapsedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: false,
-      controlState: 'HUMAN_TAKEOVER',
-      controlLocked: true,
-    }),
-  );
-  assert.match(lockedCollapsedHtml, /data-action="unlock-human"[^>]*>.*>Unlock</s);
-  assert.doesNotMatch(lockedCollapsedHtml, /hi0-di-lock-orb/);
-
-  const awaitingCollapsedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      ...drawerBase,
-      open: false,
-      controlState: 'AWAITING_HUMAN',
-      controlLocked: false,
-    }),
-  );
-  assert.match(awaitingCollapsedHtml, /data-action="hand-back"[^>]*>.*>Hand Back</s);
-  assert.doesNotMatch(awaitingCollapsedHtml, /hi0-di-lock-orb/);
 });
 
 test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without Apple Container fallback', async () => {
@@ -2133,14 +1628,14 @@ test('Hi0Onboarding selects Linux Docker/Podman copy and recheck action without 
   assert.match(src, /const activeEngineSnap = isWslEngine \? wslInstaller : isAppleEngine \? appleInstaller : null;/);
 });
 
-test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and AgentActivityDrawer Manage firewall shortcut', async () => {
+test('SettingsModal exposes Network & Firewall route, inline Language switcher, Maintenance subpage, and NeedsYouTray Manage firewall shortcut', async () => {
   const { loadI18nNamespace } = await import('../src/i18n');
   await Promise.all([
     loadI18nNamespace('settings', 'en'),
     loadI18nNamespace('settings', 'zh-Hans'),
   ]);
   const { SettingsModal } = await import('../src/settings/SettingsModal');
-  const { AgentActivityDrawer } = await import('../src/agent-island');
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
 
   const baseSettingsProps = {
     open: true,
@@ -2195,22 +1690,13 @@ test('SettingsModal exposes Network & Firewall route, inline Language switcher, 
   assert.match(maintenanceHtml, /Factory Reset/);
   assert.match(maintenanceHtml, /Uninstall/);
 
-  // 4. AgentActivityDrawer blocked-domain alert renders Manage firewall shortcut alongside Allow
+  // 4. NeedsYouTray blocked-domain alert renders Manage firewall shortcut alongside Allow
   const blockedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      blockedNotice: null,
+    React.createElement(NeedsYouTray, {
       blockedEgressDomain: 'api.anthropic.com',
+      onAllowDomain: () => undefined,
+      onDismissDomain: () => undefined,
       onOpenNetworkSettings: () => undefined,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
     }),
   );
   assert.match(blockedHtml, /api\.anthropic\.com/);
@@ -2271,31 +1757,9 @@ test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays a
   assert.match(dockSrc, /window\.addEventListener\('scroll'/);
   assert.match(dockSrc, /data-hidden/);
 
-  // App.tsx passes fullscreenOverlayActive to AgentActivityDrawer and dockHidden to DockOutputsStack
-  assert.match(appSrc, /fullscreenOverlayActive=\{activityFullscreenOpen \|\| Boolean\(quickLookPath\)\}/);
+  // App.tsx passes dockHidden to DockOutputsStack and renders DesktopToastLayer with hi0-di-toast-tray
   assert.match(appSrc, /dockHidden=\{dockHidden\}/);
-
-  // AgentActivityDrawer stamps data-fullscreen-overlay="true" while DesktopToastLayer carries hi0-di-toast-tray
-  const { AgentActivityDrawer } = await import('../src/agent-island/AgentActivityDrawer');
   const { DesktopToastLayer } = await import('../src/agent-island/DesktopToastLayer');
-  const overlayHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: false,
-      fullscreenOverlayActive: true,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.match(overlayHtml, /class="hi0-di-anchor arc-ui"[^>]*data-fullscreen-overlay="true"/);
   const toastOverlayHtml = renderToStaticMarkup(
     React.createElement(DesktopToastLayer, {
       topBarOffset: 'island',

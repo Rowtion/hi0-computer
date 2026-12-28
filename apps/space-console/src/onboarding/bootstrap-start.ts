@@ -1,4 +1,4 @@
-export type RuntimeBootstrapPhase =
+type RuntimeBootstrapPhase =
   | 'idle'
   | 'checking'
   | 'need_container_cli'

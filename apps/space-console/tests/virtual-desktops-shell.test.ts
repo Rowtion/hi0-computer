@@ -179,7 +179,7 @@ test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders se
   assert.match(activeHtml, /data-mission-control-trigger="true"/);
 });
 
-test('ArtifactsLibraryWindow renders frameless frosted gallery with underline tabs, grid/list toggle, New button, and share globe', async () => {
+test('ArtifactsLibraryWindow renders frameless matte gallery with underline tabs, grid/list toggle, New button, and share globe', async () => {
   const { ArtifactsLibraryWindow } = await import('../src/artifacts/ArtifactsLibraryWindow');
   const artifacts: ArtifactSummaryItem[] = [
     {
@@ -300,7 +300,7 @@ test('RightCompanionDrawer renders whisper-quiet handle when closed and borderle
   assert.match(openHtml, /hi0-im__artifact-card/);
 });
 
-test('Pure-OS architectural invariants: token-based frosted OS surfaces (zero raw backdrop-filter: blur), per-desktop WlandStage filtering, and Artifact toggle', () => {
+test('Pure-OS architectural invariants: matte Cloud × Abyss + M3 Gemini surfaces (zero backdrop-filter: blur), per-desktop WlandStage filtering, and Artifact toggle', () => {
   const useManagedSrc = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/useManagedAgent.ts'),
     'utf8',
@@ -325,35 +325,67 @@ test('Pure-OS architectural invariants: token-based frosted OS surfaces (zero ra
   assert.match(workbenchSrc, /desktopView\.deliverable/);
   assert.match(workbenchSrc, /desktopView\.stage/);
 
-  // Zero raw `backdrop-filter: blur(...)` in any OS stylesheet (must reference canonical --hi0-os-surface-blur token)
+  // Zero `backdrop-filter: blur(...)` or `--hi0-os-surface-blur` in any OS stylesheet (glassBlur: 0px)
   for (const relCss of [
     'src/managed-agent/hi0-shell-rail.css',
     'src/managed-agent/hi0-workspace-strip.css',
     'src/managed-agent/hi0-im-panel.css',
     'src/managed-agent/right-companion-drawer.css',
     'src/artifacts/artifacts-library-window.css',
-    'src/settings/shell-style-settings.css',
   ]) {
     const css = readFileSync(resolve(consoleRoot, relCss), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.doesNotMatch(
       css,
-      /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*blur\s*\(/i,
-      `${relCss} must never hardcode backdrop-filter: blur(...)`,
+      /(?:-webkit-)?backdrop-filter\s*:\s*[^;]*(?:blur\s*\(|var\(\s*--hi0-os-surface-blur\s*\))/i,
+      `${relCss} must never apply backdrop-filter blur`,
     );
   }
 });
 
-test('ShellStyleSettingsSection renders Material Tonal and Outlined visual cards plus Edge, Layout, and Markers controls', async () => {
-  const { loadI18nNamespace } = await import('../src/i18n');
-  await loadI18nNamespace('settings');
-  const { ShellStyleSettingsSection } = await import(
-    '../src/settings/ShellStyleSettingsSection'
+test('Phase 2.1/2.2 convergence: retires Shibumi ShellStyleSettingsSection, ActivitySidebar, and AgentActivityDrawer while preserving converged shell and thought heading extraction', async () => {
+  const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
+  assert.doesNotMatch(settingsSrc, /ShellStyleSettingsSection|shibumi/i);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /<ActivitySidebar\b|<AgentActivityDrawer\b|activity-sidebar-store/);
+  assert.match(appSrc, /<Hi0ShellRail\b/);
+  assert.match(appSrc, /<Hi0WorkspaceStrip\b/);
+  assert.match(appSrc, /<RightCompanionDrawer\b/);
+  assert.match(appSrc, /<NeedsYouTray\b/);
+  assert.match(appSrc, /voiceBootstrapPhase !== 'abyss'/);
+  assert.match(appSrc, /data-strip-visible=\{workspaceStripVisible \? 'true' : 'false'\}/);
+  assert.match(appSrc, /pendingQuestion=\{floatingPendingQuestion\}/);
+
+  // Floating NeedsYouTray matte fallback card must be clickable (pointer-events: auto),
+  // styled with canonical matte OS surface tokens, and stacked cleanly above Hi0WorkspaceStrip!
+  const diCss = readFileSync(
+    resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'),
+    'utf8',
   );
-  const html = renderToStaticMarkup(React.createElement(ShellStyleSettingsSection));
-  assert.match(html, /data-shell-style-settings="true"/);
-  assert.match(html, /data-shell-form-option="material"/);
-  assert.match(html, /data-shell-form-option="outlined"/);
-  assert.doesNotMatch(html, /shibumi|V3/i);
+  const stripCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  );
+  const stripZMatch = stripCss.match(/\.hi0-workspace-strip-host\s*\{[\s\S]*?z-index:\s*(\d+)/);
+  const overlayZMatch = diCss.match(
+    /\.hi0-di-anchor\[data-needs-you-overlay='true'\]\s*\{[\s\S]*?z-index:\s*(\d+)/,
+  );
+  assert.ok(stripZMatch && overlayZMatch, 'Both workspace strip and floating NeedsYouTray overlay must declare z-index');
+  assert.ok(
+    Number(overlayZMatch[1]) > Number(stripZMatch[1]),
+    `Floating NeedsYouTray overlay z-index (${overlayZMatch[1]}) must exceed Hi0WorkspaceStrip (${stripZMatch[1]})`,
+  );
+  const cardMatch = diCss.match(/\.hi0-di-card\s*\{[\s\S]*?\}/);
+  assert.ok(cardMatch, 'dynamic-island-morph.css must style .hi0-di-card for floating NeedsYouTray');
+  assert.match(cardMatch[0], /pointer-events:\s*auto/);
+  assert.match(cardMatch[0], /background:\s*var\(--hi0-os-surface-bg\)/);
+  assert.match(cardMatch[0], /box-shadow:\s*var\(--hi0-os-surface-shadow\)/);
+  assert.doesNotMatch(cardMatch[0], /backdrop-filter\s*:/i);
+
+  const { extractLatestThoughtHeading } = await import('../src/managed-agent/task-stage-phase');
+  assert.equal(extractLatestThoughtHeading('**分析季度收入表** 并生成图表', 'zh-Hans'), '分析季度收入表');
+  assert.equal(extractLatestThoughtHeading('Structuring tactical enemy operators', 'zh-Hans'), null);
+  assert.equal(extractLatestThoughtHeading('Inspecting chart layout', 'en'), 'Inspecting chart layout');
 });
 
 test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles while open, labels browser_script/desktop_input/browser_action accurately, and collapses consecutive completed steps', async () => {

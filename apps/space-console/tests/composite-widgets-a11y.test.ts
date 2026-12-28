@@ -114,31 +114,6 @@ test('ExpandingSearch exposes aria-expanded on trigger and keeps clear button ke
   assert.doesNotMatch(clearSnippet, /tabIndex=\{-1\}/, 'Clear button must remain keyboard focusable');
 });
 
-test('AgentActivityDrawer expanded view renders Tabs with matching tabpanel controls', async () => {
-  const { AgentActivityDrawer } = await import('../src/agent-island');
-  const html = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: true,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-
-  assert.match(html, /role="tablist"/);
-  assert.match(html, /role="tab"[^>]*aria-controls="[^"]+"/);
-  assert.match(html, /role="tabpanel"/);
-});
-
 test('Hi0Onboarding language picker includes visible autonym in trigger accessible name', async () => {
   const { Hi0Onboarding } = await import('../src/onboarding/Hi0Onboarding');
   const html = renderToStaticMarkup(

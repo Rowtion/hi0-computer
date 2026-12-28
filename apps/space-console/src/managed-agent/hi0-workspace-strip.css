@@ -1,4 +1,4 @@
-/* Hi0 Material Design 3 Top Agent-Task Spaces Bar + Calm Frosted Execution Flow Popover
+/* Hi0 Material Design 3 Top Agent-Task Spaces Bar + Calm Matte Execution Flow Popover
  * + macOS Mission Control Spaces Overview.
  *
  * Invariants:
@@ -294,7 +294,7 @@
   line-height: 1;
 }
 
-/* ── Option A: Calm Frosted Execution Flow Popover (ZERO rainbow border!) ── */
+/* ── Option A: Calm Matte Execution Flow Popover (ZERO rainbow border!) ── */
 .hi0-execution-popover {
   pointer-events: auto;
   margin-top: 10px;

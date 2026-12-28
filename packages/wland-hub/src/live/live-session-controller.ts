@@ -15,6 +15,7 @@ import {
   StreamingLiveTranscriptSanitizer,
   type GeminiLiveStageExtras,
   type Hi0SystemControlPatch,
+  type LivePreconnectPool,
   type LiveVoiceEngineMode,
   type LiveWebSocketLike,
   type SharedCapabilityRegistry,
@@ -23,11 +24,9 @@ import type { LiveVoiceModel, ManagedSessionStatus, McpToolName } from '@hi0/pro
 import WebSocket from 'ws';
 import type { ActivityStreamEvent, WorkspaceOutputItem } from '../activity.js';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from '../arbiter.js';
-import { withTimeoutOrNull } from '../async-timeout.js';
 import type { ManagedAgentHost } from '../managed-agent-host.js';
 import {
   createLiveReflexActuators,
-  isBlankOrNewTabPageUrl,
   type LiveReflexHostBrowserLike,
   type LiveReflexVmLike,
 } from '../managed-live-reflex.js';
@@ -51,6 +50,13 @@ import {
 import { LiveBootstrapOrchestrator } from './live-bootstrap-orchestrator.js';
 import { LiveImBridge } from './live-im-bridge.js';
 import {
+  buildLiveStageExtras,
+  buildLiveStageOpenWindows,
+  formatLiveToolCallDetail,
+  LiveTranscriptDeduper,
+  RollingMicAudioBuffer,
+} from './live-session-helpers.js';
+import {
   LiveUiSynthesisBridge,
   type ActiveCanvasAppState,
   type CanvasCardRef,
@@ -70,7 +76,6 @@ import {
   type OutboundFramePriority,
 } from './live-ws-gateway.js';
 
-const MAX_ROLLING_MIC_CLIP_BYTES = 30 * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ * 2;
 const STAGE_VISION_CDP_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SHADOW_TIMEOUT_MS = 1_500;
 const STAGE_VISION_SNAPSHOT_TIMEOUT_MS = 1_500;
@@ -156,6 +161,9 @@ export interface ManagedLiveWebSocketDeps {
   heartbeatMaxMissedPongs?: number;
   wsBackpressureSoftBytes?: number;
   wsBackpressureHardBytes?: number;
+  preconnectPool?: LivePreconnectPool;
+  preconnectMaxAgeMs?: number;
+  preconnectTicketTtlMs?: number;
   createUpstreamWebSocket?: (url: string) => LiveWebSocketLike;
   fetchImpl?: typeof fetch;
   getDefaultVoice?: () => string | undefined;
@@ -183,6 +191,8 @@ export interface ManagedLiveWebSocketDeps {
 export interface LiveSessionRegistryHooks {
   readonly backpressureSoftBytes: number;
   readonly backpressureHardBytes: number;
+  readonly preconnectPool?: LivePreconnectPool;
+  readonly notifyPreconnectActive?: () => void;
   readonly bindBridgeToSession: (bridge: LiveClientBridge, nextSessionId: string) => Promise<void>;
   readonly registerBridge: (bridge: LiveClientBridge) => void;
   readonly unregisterBridge: (bridge: LiveClientBridge) => void;
@@ -286,12 +296,17 @@ export async function runLiveClientSession(
   };
 
   const requestedSessionId = url.searchParams.get('sessionId')?.trim() ?? '';
+  let initialDelegatedTaskSessionId: string | null = null;
   let activeSessionId = '';
   if (bootstrapParam) {
     activeSessionId = `bootstrap_${randomUUID().slice(0, 8)}`;
   } else if (requestedSessionId) {
     const requestedSession = deps.host.getSession(requestedSessionId);
-    if (
+    if (requestedSession?.sessionKind === 'task' && requestedSession.parentSessionId) {
+      // Never allow a delegated Task Desktop URL parameter to hijack Live Voice off the unified `main` timeline
+      activeSessionId = resolveMainVoiceSessionId();
+      initialDelegatedTaskSessionId = requestedSession.id;
+    } else if (
       requestedSession &&
       (requestedSession.sessionKind === 'main' ||
         isSessionBusyStatus(requestedSession.status) ||
@@ -335,11 +350,7 @@ export async function runLiveClientSession(
   let upstreamReadyLogged = false;
   let firstAudioOutLogged = false;
   let latestUserSpeechTranscript = '';
-  let lastPersistedUserTranscript = '';
-  let lastPersistedUserTranscriptAt = 0;
-  let lastPersistedAssistantTranscript = '';
-  let lastPersistedAssistantTranscriptAt = 0;
-  let activeBackgroundWorkerSessionId: string | null = null;
+  let activeBackgroundWorkerSessionId: string | null = initialDelegatedTaskSessionId;
   let lastWorkerDispatchedAt = 0;
   let lastExplicitUserStopIntentAt = 0;
   let lastAllowedModelReplyTriggerAt = Date.now();
@@ -365,8 +376,7 @@ export async function runLiveClientSession(
   let casualPlayFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let silentContextRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const rollingMicChunks: Buffer[] = [];
-  let rollingMicBytes = 0;
+  const rollingMicAudio = new RollingMicAudioBuffer();
   const rollingOutputByQuery = new Map<
     string,
     {
@@ -388,6 +398,7 @@ export async function runLiveClientSession(
     ),
   );
   const TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS = 1_500;
+  const transcriptDeduper = new LiveTranscriptDeduper(TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS);
 
   let teardownClientRef:
     | ((closeOptions?: { code: number; reason: string }) => Promise<void>)
@@ -497,224 +508,50 @@ export async function runLiveClientSession(
   };
 
   const recordRollingMicChunk = (rawPcm: Buffer | Uint8Array | string): void => {
-    const buf =
-      typeof rawPcm === 'string'
-        ? Buffer.from(rawPcm.replace(/^data:[^;,]+;base64,/i, '').replace(/\s+/g, ''), 'base64')
-        : Buffer.isBuffer(rawPcm)
-          ? rawPcm
-          : Buffer.from(rawPcm.buffer, rawPcm.byteOffset, rawPcm.byteLength);
-    const aligned = buf.byteLength & ~1;
-    if (aligned <= 0) return;
-    const copy = Buffer.from(buf.subarray(0, aligned));
-    rollingMicChunks.push(copy);
-    rollingMicBytes += copy.byteLength;
-    while (rollingMicBytes > MAX_ROLLING_MIC_CLIP_BYTES && rollingMicChunks.length > 1) {
-      const evicted = rollingMicChunks.shift();
-      if (evicted) rollingMicBytes -= evicted.byteLength;
-    }
+    rollingMicAudio.recordChunk(rawPcm);
   };
 
-  const sliceRecentRollingMicBytes = (seconds: number): Buffer => {
-    if (rollingMicBytes <= 0 || rollingMicChunks.length === 0) {
-      return Buffer.alloc(0);
-    }
-    const clampedSec = Math.max(1, Math.min(30, seconds));
-    const wantedBytes = Math.min(
-      rollingMicBytes,
-      (Math.round(clampedSec * GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ) * 2) & ~1,
-    );
-    const full =
-      rollingMicChunks.length === 1
-        ? rollingMicChunks[0]!
-        : Buffer.concat(rollingMicChunks, rollingMicBytes);
-    const startOffset = Math.max(0, full.byteLength - wantedBytes) & ~1;
-    return full.subarray(startOffset);
-  };
+  const sliceRecentRollingMicBytes = (seconds: number): Buffer =>
+    rollingMicAudio.sliceRecentSeconds(seconds);
 
   const canPersistLiveTranscript = (): boolean =>
     !bootstrapOrchestrator.isBootstrapMode &&
     Boolean(deps.host.getSession(resolveVoiceTranscriptSessionId()));
 
-  const shouldPersistUserTranscript = (text: string): boolean => {
-    const now = Date.now();
-    if (
-      text === lastPersistedUserTranscript &&
-      now - lastPersistedUserTranscriptAt < TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS
-    ) {
-      return false;
-    }
-    lastPersistedUserTranscript = text;
-    lastPersistedUserTranscriptAt = now;
-    return true;
+  const shouldPersistUserTranscript = (text: string): boolean =>
+    transcriptDeduper.shouldPersistUser(text);
+
+  const shouldPersistAssistantTranscript = (text: string): boolean =>
+    transcriptDeduper.shouldPersistAssistant(text);
+
+  const stageExtrasSourceDeps = {
+    host: deps.host,
+    arbiter: deps.arbiter,
+    getShadow: deps.getShadow,
+    hostBrowser: deps.hostBrowser,
+    listRecentOutputs: deps.listRecentOutputs,
+    getUiLanguage: deps.getUiLanguage,
+    getApproximateLocation: deps.getApproximateLocation,
+    stageExtrasCdpTimeoutMs,
   };
 
-  const shouldPersistAssistantTranscript = (text: string): boolean => {
-    const now = Date.now();
-    if (
-      text === lastPersistedAssistantTranscript &&
-      now - lastPersistedAssistantTranscriptAt < TRANSCRIPT_REPEAT_DEDUPE_WINDOW_MS
-    ) {
-      return false;
-    }
-    lastPersistedAssistantTranscript = text;
-    lastPersistedAssistantTranscriptAt = now;
-    return true;
-  };
-
-  const buildStageOpenWindows = async (
+  const buildStageOpenWindows = (
     canvasApp?: ActiveCanvasAppState | null,
     canvasCards?: readonly CanvasCardRef[],
     prefetchedHostBrowserTargets?: readonly CdpTarget[],
-  ): Promise<NonNullable<GeminiLiveStageExtras['openWindows']>> => {
-    const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
-    const shadow = observeBlocked ? undefined : deps.getShadow?.();
-    const rawWindows = shadow ? shadow.windows() : [];
-    const visibleWaylandCount = rawWindows.filter(
-      (w) => !w.hidden && !w.minimized && w.width > 0 && w.height > 0,
-    ).length;
-    const hostBrowserForeground =
-      !observeBlocked &&
-      Boolean(deps.hostBrowser?.isRunning()) &&
-      (deps.hostBrowser?.shouldPreferForDesktopScreenshot
-        ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandCount)
-        : visibleWaylandCount === 0);
+  ): Promise<NonNullable<GeminiLiveStageExtras['openWindows']>> =>
+    buildLiveStageOpenWindows(
+      stageExtrasSourceDeps,
+      canvasApp,
+      canvasCards,
+      prefetchedHostBrowserTargets,
+    );
 
-    const openWindows = rawWindows
-      .filter((w) => !w.hidden)
-      .slice(0, 12)
-      .map((w, idx) => ({
-        ...(w.appId ? { appId: w.appId } : {}),
-        ...(w.title ? { title: redactSecretText(w.title).slice(0, 140) } : {}),
-        active: !hostBrowserForeground && !canvasApp && idx === 0 && !w.minimized,
-      }));
-
-    if (!observeBlocked && deps.hostBrowser?.isRunning()) {
-      const targets =
-        prefetchedHostBrowserTargets !== undefined
-          ? prefetchedHostBrowserTargets
-          : ((await withTimeoutOrNull(
-              deps.hostBrowser
-                .cdpTargets({ timeoutMs: stageExtrasCdpTimeoutMs })
-                .catch(() => []),
-              stageExtrasCdpTimeoutMs + 50,
-            )) ?? []);
-      const pageTargets = targets.filter(
-        (t) =>
-          t.type === 'page' &&
-          !t.url.startsWith('devtools://') &&
-          !t.url.startsWith('chrome-extension://') &&
-          !isBlankOrNewTabPageUrl(t.url),
-      );
-      for (let i = 0; i < Math.min(4, pageTargets.length); i += 1) {
-        const pt = pageTargets[i]!;
-        const cleanTitle = redactSecretText(pt.title || pt.url).slice(0, 140);
-        const entry = {
-          appId: 'chromium',
-          ...(cleanTitle ? { title: cleanTitle } : {}),
-          active: !canvasApp && hostBrowserForeground && i === 0,
-        };
-        if (hostBrowserForeground && i === 0) {
-          openWindows.unshift(entry);
-        } else {
-          openWindows.push(entry);
-        }
-      }
-    }
-
-    if (canvasCards && canvasCards.length > 0) {
-      const seenCardIds = new Set<string>();
-      for (const card of [...canvasCards].reverse()) {
-        if (!card.outputId || seenCardIds.has(card.outputId)) continue;
-        seenCardIds.add(card.outputId);
-        const isPrimary = canvasApp?.outputId === card.outputId;
-        const suffix = isPrimary && canvasApp?.lastEvent ? ` — ${canvasApp.lastEvent}` : '';
-        openWindows.unshift({
-          appId: card.kind === 'html' ? 'hi0-interactive-app' : 'hi0-canvas-card',
-          title: redactSecretText(`[id=${card.outputId}] ${card.title}${suffix}`).slice(0, 180),
-          active: isPrimary,
-        });
-      }
-    } else if (canvasApp) {
-      const appSummary = canvasApp.lastEvent
-        ? `[id=${canvasApp.outputId}] ${canvasApp.title} — ${canvasApp.lastEvent}`
-        : `[id=${canvasApp.outputId}] ${canvasApp.title}`;
-      openWindows.unshift({
-        appId: canvasApp.kind === 'html' ? 'hi0-interactive-app' : 'hi0-canvas-card',
-        title: redactSecretText(appSummary).slice(0, 180),
-        active: true,
-      });
-    }
-
-    return openWindows.slice(0, 12);
-  };
-
-  const buildStageExtras = async (
+  const buildStageExtras = (
     canvasApp?: ActiveCanvasAppState | null,
     canvasCards?: readonly CanvasCardRef[],
-  ): Promise<GeminiLiveStageExtras> => {
-    const observeBlocked = isExplicitPrivacyTakeoverActive(deps.arbiter);
-    const [hostBrowserTargets, rawOutputs] = await Promise.all([
-      !observeBlocked && deps.hostBrowser?.isRunning()
-        ? withTimeoutOrNull(
-            deps.hostBrowser
-              .cdpTargets({ timeoutMs: stageExtrasCdpTimeoutMs })
-              .catch(() => []),
-            stageExtrasCdpTimeoutMs + 50,
-          ).then((targets) => targets ?? [])
-        : Promise.resolve<readonly CdpTarget[] | undefined>(undefined),
-      (async () => (await deps.listRecentOutputs?.()) ?? [])(),
-    ]);
-    const openWindows = await buildStageOpenWindows(canvasApp, canvasCards, hostBrowserTargets);
-    const seenOutNames = new Set<string>();
-    const recentOutputs: Array<{ path: string; name: string }> = [];
-    for (const item of rawOutputs) {
-      if (recentOutputs.length >= 6) break;
-      const rawName = (item.name || item.path.split('/').pop() || '').trim();
-      if (!rawName) continue;
-      const cleanRel = item.path.replace(/^\/?workspace\/(?:out\/)?/i, '').replace(/^\/+/, '');
-      const segments = cleanRel.split('/').filter(Boolean);
-      const displayName =
-        segments.length >= 2 && /\.(?:js|mjs|cjs|ts|tsx|jsx|css|map)$/i.test(rawName)
-          ? segments[0]!
-          : rawName;
-      const key = displayName.toLowerCase();
-      if (seenOutNames.has(key)) continue;
-      seenOutNames.add(key);
-      recentOutputs.push({ path: displayName, name: displayName });
-    }
-    const userContextBlock = deps.host.getUserContextBlock?.(deps.getUiLanguage?.()) || '';
-    const approximateLocation = deps.getApproximateLocation?.()?.trim() || '';
-
-    const recentConversationTurns: Array<{ role: 'user' | 'model'; text: string }> = [];
-    try {
-      const existingMain = deps.host
-        .listSessions(100)
-        .sessions.find((sess) => sess.sessionKind === 'main');
-      const mainSess = existingMain ? deps.host.getSession(existingMain.id) : null;
-      if (mainSess && Array.isArray(mainSess.messages) && mainSess.messages.length > 0) {
-        for (const msg of mainSess.messages.slice(-10)) {
-          const text = typeof msg.text === 'string' ? msg.text.replace(/\s+/g, ' ').trim() : '';
-          if (!text) continue;
-          if (msg.role === 'user' || msg.role === 'assistant') {
-            recentConversationTurns.push({
-              role: msg.role === 'assistant' ? 'model' : 'user',
-              text: text.slice(0, 480),
-            });
-          }
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-
-    return {
-      openWindows,
-      ...(recentOutputs.length > 0 ? { recentOutputs } : {}),
-      ...(userContextBlock ? { userContextBlock } : {}),
-      ...(approximateLocation ? { approximateLocation } : {}),
-      ...(recentConversationTurns.length > 0 ? { recentConversationTurns } : {}),
-    };
-  };
+  ): Promise<GeminiLiveStageExtras> =>
+    buildLiveStageExtras(stageExtrasSourceDeps, canvasApp, canvasCards);
 
   // Forward-declared hooks wired once all 6 subsystem instances are constructed
   let visionStreamer!: LiveVisionStreamer;
@@ -1213,6 +1050,7 @@ export async function runLiveClientSession(
     model: resolvedLiveModel,
     ...(bootstrapParam ? { bootstrapMode: true, bootstrapLocale } : {}),
     ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),
+    ...(registry.preconnectPool ? { preconnectPool: registry.preconnectPool } : {}),
     minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
@@ -1241,47 +1079,7 @@ export async function runLiveClientSession(
     },
     onToolCall: (telemetry) => {
       visionStreamer?.markActivity({ pushIfWoken: false });
-      const rawDetail = (() => {
-        const a = telemetry.args;
-        if (!a || typeof a !== 'object') return '';
-        if (typeof a.query === 'string' && a.query.trim()) return a.query.trim();
-        if (Array.isArray(a.queries)) {
-          const firstQ = a.queries.find(
-            (q): q is string => typeof q === 'string' && q.trim().length > 0,
-          );
-          if (firstQ) return firstQ.trim();
-        }
-        const rawUrl =
-          typeof a.url === 'string' && a.url.trim()
-            ? a.url.trim()
-            : Array.isArray(a.urls)
-              ? a.urls
-                  .find((u): u is string => typeof u === 'string' && u.trim().length > 0)
-                  ?.trim() ?? ''
-              : '';
-        if (rawUrl) {
-          try {
-            const parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
-            return parsed.hostname.replace(/^www\./, '');
-          } catch {
-            return rawUrl;
-          }
-        }
-        if (typeof a.app === 'string' && a.app.trim()) return a.app.trim();
-        if (typeof a.title === 'string' && a.title.trim()) return a.title.trim();
-        if (typeof a.goal === 'string' && a.goal.trim()) return a.goal.trim();
-        if (typeof a.instruction === 'string' && a.instruction.trim()) return a.instruction.trim();
-        if (typeof a.text === 'string' && a.text.trim()) return a.text.trim();
-        if (Array.isArray(a.keys) && a.keys.length > 0) {
-          return `keys:${a.keys.slice(0, 6).join(',')}${typeof a.repeat === 'number' && a.repeat > 1 ? `x${a.repeat}` : ''}`;
-        }
-        if (typeof a.key === 'string' && a.key.trim()) return `key:${a.key.trim()}`;
-        if (typeof a.action === 'string' && a.action.trim()) return `action:${a.action.trim()}`;
-        return '';
-      })();
-      const cleanDetail = rawDetail
-        ? redactSecretText(rawDetail).replace(/\s+/g, ' ').trim().slice(0, 48)
-        : '';
+      const cleanDetail = formatLiveToolCallDetail(telemetry.args);
       sendClientJson({
         type: 'tool.call',
         sessionId: activeSessionId || telemetry.sessionId,
@@ -1661,10 +1459,15 @@ export async function runLiveClientSession(
     isCleanedUp: () => cleanedUp,
     isClientOpen: () => clientWs.readyState === WebSocket.OPEN,
     getActiveSessionId: () => activeSessionId,
-    ensureSessionForSynthesis: (titleHint) => {
+    ensureSessionForSynthesis: () => {
+      if (bootstrapOrchestrator.isBootstrapMode) {
+        // Keep Act 1–3 bootstrap anchored while persisting synthesized outputs under unified `main`
+        return resolveMainVoiceSessionId();
+      }
       if (!deps.host.getSession(activeSessionId)) {
-        const created = deps.host.createSession({ title: titleHint });
-        activeSessionId = created.id;
+        // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
+        const mainId = resolveMainVoiceSessionId();
+        activeSessionId = mainId;
         transport.setSessionId(activeSessionId);
         void registry.bindBridgeToSession(clientBridge, activeSessionId);
         sendClientJson({
@@ -1767,7 +1570,14 @@ export async function runLiveClientSession(
     clearSilentContextRefreshTimer();
     silentContextRefreshTimer = setTimeout(() => {
       silentContextRefreshTimer = null;
-      if (cleanedUp || bootstrapOrchestrator.isBootstrapMode || !transport.connected) return;
+      if (
+        cleanedUp ||
+        bootstrapOrchestrator.isBootstrapMode ||
+        !transport.connected ||
+        transport.capabilities.supportsMidSessionInput
+      ) {
+        return;
+      }
       flushPendingAssistantTranscripts();
       void transport
         .refreshSilentContext()
@@ -1809,6 +1619,9 @@ export async function runLiveClientSession(
     },
   });
   imBridge.start();
+  if (initialDelegatedTaskSessionId) {
+    imBridge.registerDelegatedTask(initialDelegatedTaskSessionId);
+  }
 
   let webrtcActiveMode = requestedTransport === 'webrtc';
   let webrtcFallbackTriggered = false;
@@ -1924,10 +1737,7 @@ export async function runLiveClientSession(
   const resetSessionState = (): void => {
     rollingOutputByQuery.clear();
     latestUserSpeechTranscript = '';
-    lastPersistedUserTranscript = '';
-    lastPersistedUserTranscriptAt = 0;
-    lastPersistedAssistantTranscript = '';
-    lastPersistedAssistantTranscriptAt = 0;
+    transcriptDeduper.reset();
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();
     clearSilentContextRefreshTimer();
@@ -2722,6 +2532,7 @@ export async function runLiveClientSession(
           ) {
             return;
           }
+          registry.preconnectPool?.invalidateAll();
           const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
           sendClientJson({
             type: 'webrtc.error',
@@ -2767,6 +2578,7 @@ export async function runLiveClientSession(
       webrtcActiveMode = false;
       webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
       abortAllWebRtcSignaling('webrtc_fallback');
+      registry.preconnectPool?.invalidateAll();
       bootstrapOrchestrator.onWebRtcFallback(firstAudioOutLogged || rollingOutputByQuery.size > 0);
       transport.resetWebRtcBridgeOnly();
       void attachWebSocketUpstream();
@@ -2890,17 +2702,34 @@ export async function runLiveClientSession(
       }
     } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
       const candidateId = parsed.sessionId.trim();
-      if (candidateId && deps.host.getSession(candidateId)) {
-        if (candidateId !== activeSessionId) {
-          resetSessionState();
+      const candidateSession = candidateId ? deps.host.getSession(candidateId) : null;
+      if (candidateSession) {
+        if (candidateSession.sessionKind === 'task' && candidateSession.parentSessionId) {
+          // Delegated Task Desktops remain background workers; keep Live Voice anchored on `main`!
+          activeBackgroundWorkerSessionId = candidateSession.id;
+          imBridge.registerDelegatedTask(candidateSession.id);
+          const mainId = resolveMainVoiceSessionId();
+          if (activeSessionId !== mainId) {
+            activeSessionId = mainId;
+            transport.setSessionId(activeSessionId);
+            void registry.bindBridgeToSession(clientBridge, activeSessionId);
+          }
+          sendClientJson({
+            type: 'session.switched',
+            sessionId: activeSessionId,
+          });
+        } else {
+          if (candidateId !== activeSessionId) {
+            resetSessionState();
+          }
+          activeSessionId = candidateId;
+          transport.setSessionId(activeSessionId);
+          void registry.bindBridgeToSession(clientBridge, activeSessionId);
+          sendClientJson({
+            type: 'session.switched',
+            sessionId: activeSessionId,
+          });
         }
-        activeSessionId = candidateId;
-        transport.setSessionId(activeSessionId);
-        void registry.bindBridgeToSession(clientBridge, activeSessionId);
-        sendClientJson({
-          type: 'session.switched',
-          sessionId: activeSessionId,
-        });
       }
     } else if (msgType === 'app.context') {
       uiSynthesisBridge.handleClientAppContext(parsed);
@@ -2937,6 +2766,8 @@ export async function runLiveClientSession(
 
   await registry.bindBridgeToSession(clientBridge, activeSessionId);
   if (cleanedUp) return;
+
+  registry.notifyPreconnectActive?.();
 
   if (webrtcActiveMode) {
     webrtcHandshakeEpoch += 1;

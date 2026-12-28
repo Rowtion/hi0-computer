@@ -15,20 +15,10 @@ import {
   resolveHostBrowserSurfaceHandoff,
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
-  useHostBrowserController,
-  type BrowserBackendKind,
-  type ContainedRect,
-  type HostBrowserActiveSurface,
   type HostBrowserContextRequest,
   type HostBrowserCursorMessage,
-  type HostBrowserDownloadNotice,
   type HostBrowserStateMessage,
-  type HostBrowserStatusResponse,
-  type HostBrowserSurfaceHandoffDecision,
-  type HostBrowserSurfaceHandoffInput,
-  type HostBrowserUnavailableReason,
   type HostBrowserViewportSize,
-  type UseHostBrowserControllerOptions,
 } from './host-browser-helpers';
 
 export {
@@ -43,25 +33,12 @@ export {
   resolveHostBrowserSurfaceHandoff,
   shouldHideWaylandStatusPill,
   shouldSleepHostBrowserStream,
-  useHostBrowserController,
-  type BrowserBackendKind,
-  type ContainedRect,
-  type HostBrowserActiveSurface,
-  type HostBrowserContextRequest,
-  type HostBrowserCursorMessage,
-  type HostBrowserDownloadNotice,
-  type HostBrowserStateMessage,
-  type HostBrowserStatusResponse,
-  type HostBrowserSurfaceHandoffDecision,
-  type HostBrowserSurfaceHandoffInput,
-  type HostBrowserUnavailableReason,
   type HostBrowserViewportSize,
-  type UseHostBrowserControllerOptions,
 };
 
 export const HOST_BROWSER_FRAME_MAGIC = 0x48; // 'H'
 export const HOST_BROWSER_FRAME_FORMAT_JPEG = 0x01;
-export const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
+const HOST_BROWSER_FRAME_HEADER_BYTES = 10;
 
 const MIN_MEASURED_VIEWPORT_PX = 100;
 const MIN_BROWSER_VIEWPORT_WIDTH = 280;

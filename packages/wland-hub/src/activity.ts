@@ -24,7 +24,6 @@ import type { ShellRunRecord } from './shell-stream.js';
 
 export type {
   ActivityEntry,
-  ActivityHighlight,
   ActivityLiveHierarchy,
   PendingHostFolderLinkRequest,
   WorkspaceOutputItem,

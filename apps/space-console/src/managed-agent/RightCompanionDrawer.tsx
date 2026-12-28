@@ -53,7 +53,7 @@ export interface RightCompanionDrawerProps {
 /**
  * Single Persistent Borderless Right IM Drawer for Hi0.
  * Voice (bottom Spirit Orb) = face-to-face conversation;
- * This borderless frosted Right IM Sheet = the single persistent text messaging venue sharing
+ * This Cloud × Abyss + M3 Gemini matte Right IM Sheet = the single persistent text messaging venue sharing
  * the exact same long-lived session (100% decoupled from ManagedSessionDetailView).
  */
 export const RightCompanionDrawer = memo(function RightCompanionDrawer({

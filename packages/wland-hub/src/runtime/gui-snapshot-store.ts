@@ -257,6 +257,44 @@ export function createGuiSnapshotStore(deps: {
     };
   }
 
+  function peekStaticFrame(
+    scopeKey: string,
+    digest: string,
+    maxAgeMs?: number,
+  ): StaticFrameCacheEntry | null {
+    const existing = staticFrameCacheByScope.get(scopeKey);
+    if (!existing) return null;
+    if (
+      typeof maxAgeMs === 'number' &&
+      maxAgeMs > 0 &&
+      Date.now() - existing.cachedAt > maxAgeMs
+    ) {
+      staticFrameCacheByScope.delete(scopeKey);
+      return null;
+    }
+    if (existing.digest === digest) {
+      return existing;
+    }
+    return null;
+  }
+
+  function invalidateStaticFrames(scopePrefix?: string): void {
+    if (!scopePrefix) {
+      staticFrameCacheByScope.clear();
+      return;
+    }
+    const isNamespacePrefix = scopePrefix.endsWith(':');
+    for (const key of staticFrameCacheByScope.keys()) {
+      if (
+        isNamespacePrefix
+          ? key.startsWith(scopePrefix)
+          : key === scopePrefix || key.startsWith(`${scopePrefix}|`)
+      ) {
+        staticFrameCacheByScope.delete(key);
+      }
+    }
+  }
+
   /**
    * Static-frame cache reuse (Tier 2): when the frame digest for `scopeKey` is unchanged,
    * returns the cached payload (`hit: true`) without re-encoding or regenerating tokens.
@@ -265,15 +303,21 @@ export function createGuiSnapshotStore(deps: {
     scopeKey: string,
     digest: string,
     createPayload: () => string,
+    options?: { captureId?: string; maxAgeMs?: number },
   ): { hit: boolean; entry: StaticFrameCacheEntry } {
     const existing = staticFrameCacheByScope.get(scopeKey);
-    if (existing && existing.digest === digest) {
+    const expired =
+      existing !== undefined &&
+      typeof options?.maxAgeMs === 'number' &&
+      options.maxAgeMs > 0 &&
+      Date.now() - existing.cachedAt > options.maxAgeMs;
+    if (existing && !expired && existing.digest === digest) {
       return { hit: true, entry: existing };
     }
     const entry: StaticFrameCacheEntry = {
       digest,
       payload: createPayload(),
-      captureId: nextCaptureId(),
+      captureId: options?.captureId ?? nextCaptureId(),
       cachedAt: Date.now(),
     };
     setBoundedMap(staticFrameCacheByScope, scopeKey, entry, MAX_STATIC_FRAMES);
@@ -361,7 +405,7 @@ export function createGuiSnapshotStore(deps: {
       }
     }
     latestSnapByScope.delete(scopeKey);
-    staticFrameCacheByScope.delete(scopeKey);
+    invalidateStaticFrames(scopeKey);
   }
 
   function invalidateIsolatedWorlds(targetId?: string, cdpPort?: number): void {
@@ -377,6 +421,13 @@ export function createGuiSnapshotStore(deps: {
 
   function invalidateCdpSnapshots(targetId?: string, cdpPort?: number): void {
     invalidateIsolatedWorlds(targetId, cdpPort);
+    const portTag = cdpPort === undefined ? 'pipe' : String(cdpPort);
+    if (targetId) {
+      invalidateStaticFrames(`cdp:${portTag}:${targetId}`);
+      invalidateStaticFrames(`cdp:${portTag}:default`);
+    } else {
+      invalidateStaticFrames(`cdp:${portTag}:`);
+    }
     for (const [sid, rec] of snapshots.entries()) {
       const portMatches = rec.cdpPort === cdpPort;
       if (
@@ -403,7 +454,9 @@ export function createGuiSnapshotStore(deps: {
     recordSnapshot,
     issueElementToken,
     validateElementToken,
+    peekStaticFrame,
     getOrRecordStaticFrame,
+    invalidateStaticFrames,
     getInvalidatedSnapshotIds,
     recordLastClickAt,
     recordIsolatedWorld,

@@ -516,4 +516,382 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(rejectedCalls, 20);
     boundedOrch.dispose();
   });
+
+  it('LivePreconnectPool production wiring: rotates warm TLS probes and consumes single-use Act 0/1 pre-created WebRTC ticket via /api/managed/live/prewarm', async () => {
+    const baseDir = makeTempDir('preconnect-prod');
+    const workspaceDir = makeTempDir('preconnect-prod-work');
+    let headWarmCount = 0;
+    let createCount = 0;
+    const webrtcExchangedIds: string[] = [];
+
+    const upstreamServer = createServer((req, res) => {
+      const path = req.url ?? '';
+      if (req.method === 'HEAD' && (path === '/v1beta' || path === '/v1beta/')) {
+        headWarmCount += 1;
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          createCount += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: `int_prewarm_${createCount}`, status: 'idle' }));
+          return;
+        }
+        if (req.method === 'POST' && path.endsWith(':webrtc')) {
+          const idMatch = path.match(/\/interactions\/([^:]+):webrtc$/);
+          if (idMatch?.[1]) webrtcExchangedIds.push(idMatch[1]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ answer_sdp: 'v=0\r\ns=prewarm-answer\r\n' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => new Promise<void>((r) => upstreamServer.close(() => r())));
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreconnectProdKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    // 1. Act 0 prewarm via production HTTP endpoint -> warms TLS endpoint + pre-creates ticket!
+    const prewarmRes = await fetch(`http://127.0.0.1:${hub.port}/api/managed/live/prewarm`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({ bootstrap: true }),
+    });
+    assert.equal(prewarmRes.status, 200);
+    const prewarmJson = (await prewarmRes.json()) as {
+      ok: boolean;
+      warmed: boolean;
+      interactionPrecreated: boolean;
+    };
+    assert.equal(prewarmJson.ok, true);
+    assert.equal(prewarmJson.interactionPrecreated, true);
+    assert.ok(headWarmCount >= 1, `Expected TLS warm HEAD probe to fire, got ${headWarmCount}`);
+    assert.equal(createCount, 1, 'Prewarm must create exactly 1 upstream interaction ticket');
+
+    // 2. Act 1 WebRTC connect consumes the single-use ticket with ZERO additional POST /v1beta/interactions!
+    const clientMsgs1: Record<string, unknown>[] = [];
+    const ws1 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&bootstrap=1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.close();
+    });
+    ws1.on('message', (d, bin) => {
+      if (!bin) clientMsgs1.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((r) => ws1.once('open', r));
+    ws1.send(JSON.stringify({ type: 'webrtc.offer', offerSdp: 'v=0\r\ns=offer1\r\n' }));
+    await waitForCondition(() => clientMsgs1.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer 1');
+
+    assert.equal(createCount, 1, 'Act 1 WebRTC connect must reuse pre-created ticket without extra POST /v1beta/interactions');
+    assert.deepEqual(webrtcExchangedIds, ['int_prewarm_1']);
+    ws1.close();
+
+    // 3. Second connection must NOT reuse the consumed single-use ticket -> creates fresh ticket #2!
+    const clientMsgs2: Record<string, unknown>[] = [];
+    const ws2 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&bootstrap=1`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close();
+    });
+    ws2.on('message', (d, bin) => {
+      if (!bin) clientMsgs2.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((r) => ws2.once('open', r));
+    ws2.send(JSON.stringify({ type: 'webrtc.offer', offerSdp: 'v=0\r\ns=offer2\r\n' }));
+    await waitForCondition(() => clientMsgs2.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer 2');
+
+    assert.equal(createCount, 2, 'Consumed single-use ticket must never be reused by a later connection');
+    assert.deepEqual(webrtcExchangedIds, ['int_prewarm_1', 'int_prewarm_2']);
+  });
+
+  it('LivePreconnectPool production wiring: normal prewarm preserves userContextBlock, normalizes delegated task sessionId to main, and rejects locale/credential mismatches', async () => {
+    const baseDir = makeTempDir('preconnect-ctx');
+    const workspaceDir = makeTempDir('preconnect-ctx-work');
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const webrtcExchangedIds: string[] = [];
+
+    const upstreamServer = createServer((req, res) => {
+      const path = req.url ?? '';
+      if (req.method === 'HEAD' && (path === '/v1beta' || path === '/v1beta/')) {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        if (req.method === 'POST' && path === '/v1beta/interactions') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+          createdBodies.push(parsed);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ id: `int_ctx_${createdBodies.length}`, status: 'idle' }));
+          return;
+        }
+        if (req.method === 'POST' && path.endsWith(':webrtc')) {
+          const idMatch = path.match(/\/interactions\/([^:]+):webrtc$/);
+          if (idMatch?.[1]) webrtcExchangedIds.push(idMatch[1]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ answer_sdp: 'v=0\r\ns=ctx-answer\r\n' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => new Promise<void>((r) => upstreamServer.close(() => r())));
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreconnectCtxKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+    // Inject deterministic user profile context on main host
+    hub.managedAgentHost.getUserContextBlock = () =>
+      '<user_profile_data>\n- Preferred name: Ling\n- Role: Systems Architect\n</user_profile_data>';
+
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    const delegatedTask = hub.managedAgentHost.createSession({
+      title: 'Delegated Research Desktop',
+      sessionKind: 'task',
+      parentSessionId: mainSess.id,
+    });
+
+    // 1. Prewarm passing the delegated task sessionId -> must normalize to main AND include userContextBlock!
+    const prewarmRes = await fetch(`http://127.0.0.1:${hub.port}/api/managed/live/prewarm`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({ sessionId: delegatedTask.id }),
+    });
+    assert.equal(prewarmRes.status, 200);
+    assert.equal(createdBodies.length, 1);
+    const sysInstr = String(createdBodies[0]?.system_instruction ?? '');
+    assert.match(
+      sysInstr,
+      /Preferred name: Ling/,
+      'Non-bootstrap prewarm must include userContextBlock so prewarmed voice sessions never have amnesia',
+    );
+
+    // 2. Connect WS with delegatedTask.id -> controller anchors on main and consumes pre-created ticket!
+    const msgs1: Record<string, unknown>[] = [];
+    const ws1 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&sessionId=${encodeURIComponent(delegatedTask.id)}`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (ws1.readyState === WebSocket.OPEN) ws1.close();
+    });
+    ws1.on('message', (d, bin) => {
+      if (!bin) msgs1.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((r) => ws1.once('open', r));
+    ws1.send(JSON.stringify({ type: 'webrtc.offer', offerSdp: 'v=0\r\ns=ctx-offer1\r\n' }));
+    await waitForCondition(() => msgs1.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer ctx1');
+    assert.equal(
+      createdBodies.length,
+      1,
+      'Delegated task sessionId prewarm must match main-anchored live connect with 0 extra POST /v1beta/interactions',
+    );
+    assert.deepEqual(webrtcExchangedIds, ['int_ctx_1']);
+    ws1.close();
+
+    // 3. Prewarm bootstrap in zh-Hans, then connect bootstrap in en -> locale mismatch MUST reject ticket!
+    await fetch(`http://127.0.0.1:${hub.port}/api/managed/live/prewarm`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({ bootstrap: true, locale: 'zh-Hans' }),
+    });
+    assert.equal(createdBodies.length, 2);
+
+    const msgs2: Record<string, unknown>[] = [];
+    const ws2 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&bootstrap=1&locale=en`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (ws2.readyState === WebSocket.OPEN) ws2.close();
+    });
+    ws2.on('message', (d, bin) => {
+      if (!bin) msgs2.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((r) => ws2.once('open', r));
+    ws2.send(JSON.stringify({ type: 'webrtc.offer', offerSdp: 'v=0\r\ns=ctx-offer2\r\n' }));
+    await waitForCondition(() => msgs2.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer ctx2');
+    assert.equal(createdBodies.length, 3, 'Mismatched bootstrapLocale must reject stale prewarm ticket');
+    assert.deepEqual(webrtcExchangedIds, ['int_ctx_1', 'int_ctx_3']);
+    ws2.close();
+
+    // 4. Prewarm with API key #1, rotate to API key #2 -> credential fingerprint mismatch MUST reject ticket!
+    await fetch(`http://127.0.0.1:${hub.port}/api/managed/live/prewarm`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+      body: JSON.stringify({ bootstrap: true, locale: 'en' }),
+    });
+    assert.equal(createdBodies.length, 4);
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPreconnectCtxKey_02_Rotated',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const msgs3: Record<string, unknown>[] = [];
+    const ws3 = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?transport=webrtc&bootstrap=1&locale=en`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (ws3.readyState === WebSocket.OPEN) ws3.close();
+    });
+    ws3.on('message', (d, bin) => {
+      if (!bin) msgs3.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((r) => ws3.once('open', r));
+    ws3.send(JSON.stringify({ type: 'webrtc.offer', offerSdp: 'v=0\r\ns=ctx-offer3\r\n' }));
+    await waitForCondition(() => msgs3.some((m) => m.type === 'webrtc.answer'), 2_000, 'webrtc.answer ctx3');
+    assert.equal(createdBodies.length, 5, 'Rotated API key must reject prewarm ticket created with old credentials');
+    assert.deepEqual(webrtcExchangedIds, ['int_ctx_1', 'int_ctx_3', 'int_ctx_5']);
+    ws3.close();
+  });
+
+  it('activeSessionId audit: delegated Task Desktop session.switch never hijacks Live Voice off unified main timeline', async () => {
+    const baseDir = makeTempDir('main-anchor');
+    const workspaceDir = makeTempDir('main-anchor-work');
+    let createCount = 0;
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          createCount += 1;
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: `int_anchor_${createCount}` }));
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyAnchorAuditKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const mainSess = hub.managedAgentHost.getOrCreateMainSession();
+    const delegatedTask = hub.managedAgentHost.createSession({
+      title: 'Background Task Desktop',
+      sessionKind: 'task',
+      parentSessionId: mainSess.id,
+    });
+
+    const clientMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?sessionId=${encodeURIComponent(delegatedTask.id)}`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (d, bin) => {
+      if (!bin) clientMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(() => clientMsgs.some((m) => m.type === 'live.ready'), 2_000, 'live.ready');
+    const ready = clientMsgs.find((m) => m.type === 'live.ready')!;
+    assert.equal(
+      ready.sessionId,
+      mainSess.id,
+      'Connecting with a delegated task sessionId must remain anchored on unified main',
+    );
+
+    // Explicitly sending session.switch for the delegated task desktop must still stay anchored on main!
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: delegatedTask.id }));
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'session.switched'),
+      1_500,
+      'session.switched reply',
+    );
+    const switched = clientMsgs.find((m) => m.type === 'session.switched')!;
+    assert.equal(
+      switched.sessionId,
+      mainSess.id,
+      'session.switch targeting a delegated Task Desktop must keep Live Voice anchored on main',
+    );
+    assert.equal(createCount, 1, 'gemini-live-1 must never trigger silent reconnect/refreshSilentContext');
+  });
 });

@@ -175,21 +175,6 @@ test('Hi0Onboarding renders non-blocking activation handoff step with openTipKey
   assert.match(onboardingSrc, /useMcpClientsLease\(/);
 });
 
-test('DynamicIslandConnectView preserves uncopied custom slots, caches tokens via store, provides Discard Slot, and warns before rotation', () => {
-  const connectViewSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/DynamicIslandConnectView.tsx'),
-    'utf8',
-  );
-  assert.doesNotMatch(connectViewSrc, /cleanupUnusedEphemeralSlot|ephemeralCustomRef/);
-  assert.match(connectViewSrc, /cachePendingCustomToken/);
-  assert.match(connectViewSrc, /getPendingCustomToken/);
-  assert.match(connectViewSrc, /clearPendingCustomToken/);
-  assert.match(connectViewSrc, /data-action="discard-custom-slot"/);
-  assert.match(connectViewSrc, /drawer\.connect\.customDiscard/);
-  assert.match(connectViewSrc, /drawer\.connect\.customRegenerateWarning/);
-  assert.match(connectViewSrc, /useMcpClientsLease\(true,\s*true\)/);
-});
-
 test('ExternalAgentAccessRow displays 3-state live handshake status in Settings', () => {
   const extRowSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ExternalAgentAccessRow.tsx'),

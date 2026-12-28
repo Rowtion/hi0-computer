@@ -44,8 +44,8 @@ function formatOpenedRelative(ts: number, locale: string): string {
 }
 
 /**
- * Frameless Material Design 3 + Unified Frosted OS Artifacts Library.
- * - Shares unified frosted OS surface (`--hi0-os-surface-bg` + `--hi0-os-surface-blur`).
+ * Frameless Material Design 3 + Cloud × Abyss Matte OS Artifacts Library.
+ * - Shares unified matte OS surface (`--hi0-os-surface-bg` + `0.5px` top rim light, `glassBlur: 0px`).
  * - Editorial header (`您的作品库`), pill search (`🔍 搜索 ⌘F`), minimal underline tabs (`全部`/`最近`/`已分享`),
  *   grid/list toggle, and `+ 新建`.
  * - Frameless 3-column 16:10 gallery with crisp light-mode definition, dark-mode bright-thumbnail

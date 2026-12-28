@@ -1,6 +1,6 @@
 /* Hi0 Frameless Artifacts Library Window
  * - Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-surface-bg`, 0px backdrop blur).
- * - Cool slate frosted tint in Light mode so white thumbnails never melt; obsidian frosted tint
+ * - Cool slate matte tonal tint in Light mode so white thumbnails never melt; obsidian matte tonal tint
  *   with subtle thumbnail brightness moderation & vignette in Dark mode (`防创可贴`).
  * - Generous bottom padding (`56px`) + bottom scroll fade so row 2 never clips against the bottom.
  * - Strictly SSOT tokens, zero raw color literals, zero px border-radius.

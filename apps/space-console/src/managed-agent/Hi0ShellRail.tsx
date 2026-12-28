@@ -22,7 +22,7 @@ export interface Hi0ShellRailProps {
 }
 
 /**
- * Pure Fixed System Navigation Rail (Material Design 3 Expressive + Unified Frosted OS Surface).
+ * Pure Fixed System Navigation Rail (Cloud × Abyss + Material Design 3 Gemini Matte Surface).
  * Holds strictly the 3 permanent OS destinations (Artifacts Library, Apps Launchpad | Settings),
  * while dynamic Agent Task Spaces live cleanly in the Top Floating Agent-Spaces Bar.
  */

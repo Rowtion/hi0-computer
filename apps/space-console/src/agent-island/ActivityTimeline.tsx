@@ -139,7 +139,7 @@ function parseAnsiSpans(input: string): AnsiSpan[] {
   return spans;
 }
 
-export function formatClockElapsed(ms: number): string {
+function formatClockElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;

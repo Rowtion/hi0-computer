@@ -3215,6 +3215,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     sendJson,
     sseHeartbeatMs: options.managedSseHeartbeatMs,
     ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
+    prewarmLiveSession: async (prewarmOpts) =>
+      managedLiveWsRef
+        ? managedLiveWsRef.prewarmLiveSession(prewarmOpts)
+        : { ok: true, warmed: false, interactionPrecreated: false },
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,

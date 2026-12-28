@@ -19,12 +19,9 @@ import { hubFetch } from '../lib/hub-auth';
 
 export {
   DEFAULT_LOCALE,
-  FALLBACK_LOCALE,
   SUPPORTED_LOCALES,
-  detectBrowserLocale,
   normalizeLocale,
   type LocaleId,
-  type LocaleOption,
   type MessageDict,
   type MessageVars,
 };

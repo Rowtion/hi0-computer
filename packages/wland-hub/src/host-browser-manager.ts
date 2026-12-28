@@ -9,17 +9,11 @@ import type { HostEgressProxy } from './egress-proxy.js';
 import { redactSecretText } from './redaction.js';
 import {
   HostBrowserDiagnosticsStore,
-  type HostBrowserConsoleEntry,
-  type HostBrowserConsoleLevel,
   type HostBrowserConsoleQuery,
   type HostBrowserConsoleResult,
-  type HostBrowserDialogAction,
-  type HostBrowserDialogEntry,
   type HostBrowserDialogPolicy,
   type HostBrowserDialogQuery,
   type HostBrowserDialogResult,
-  type HostBrowserDialogType,
-  type HostBrowserNetworkEntry,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
 } from './host-browser-diagnostics.js';
@@ -33,17 +27,11 @@ import {
 } from './host-browser-launcher.js';
 
 export type {
-  HostBrowserConsoleEntry,
-  HostBrowserConsoleLevel,
   HostBrowserConsoleQuery,
   HostBrowserConsoleResult,
-  HostBrowserDialogAction,
-  HostBrowserDialogEntry,
   HostBrowserDialogPolicy,
   HostBrowserDialogQuery,
   HostBrowserDialogResult,
-  HostBrowserDialogType,
-  HostBrowserNetworkEntry,
   HostBrowserNetworkQuery,
   HostBrowserNetworkResult,
 };

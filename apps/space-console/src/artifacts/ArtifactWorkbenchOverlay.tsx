@@ -43,7 +43,7 @@ const WORKBENCH_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce
 
 /**
  * Dedicated Human-First Artifact Workbench floating above the Agent's Niri stage
- * while keeping the Spirit Orb & Composer (z-index 4260) and ActivitySidebar (4265)
+ * while keeping the Spirit Orb & Composer (z-index 4260) and Hi0ShellRail
  * live, unobstructed, and interactive at all times.
  */
 export function ArtifactWorkbenchOverlay({
@@ -189,7 +189,7 @@ export function ArtifactWorkbenchOverlay({
       onClick={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         // Never dismiss the Workbench when clicking inside the bottom Spirit Orb rail
-        // or the top-left ActivitySidebar trigger zone (even if a hover satellite just faded).
+        // or the top-left OS safe corner.
         if (typeof window !== 'undefined') {
           const bottomSafeBand = window.innerHeight <= 760 ? 96 : 112;
           if (ev.clientY >= window.innerHeight - bottomSafeBand) return;

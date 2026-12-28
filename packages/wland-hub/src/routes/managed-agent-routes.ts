@@ -64,6 +64,14 @@ export interface ManagedAgentRouteDeps {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
   ensureVaultReady?: () => Promise<boolean>;
+  prewarmLiveSession?: (options?: {
+    sessionId?: string;
+    model?: string;
+    voice?: string;
+    bootstrap?: boolean;
+    locale?: 'zh-Hans' | 'en';
+    createTicket?: boolean;
+  }) => Promise<{ ok: boolean; warmed: boolean; interactionPrecreated: boolean }>;
 }
 
 export interface ManagedAgentRouteController {
@@ -223,6 +231,41 @@ export function createManagedAgentRouteController(
     if (method === 'GET' && pathname === '/api/managed/status') {
       await ensureVaultReady?.().catch(() => false);
       sendJson(res, 200, host.getStatus());
+      return true;
+    }
+
+    // POST /api/managed/live/prewarm (Act 0/1 TLS preconnect + single-use WebRTC interaction ticket)
+    if (method === 'POST' && pathname === '/api/managed/live/prewarm') {
+      try {
+        const body = await readJsonBody(req);
+        if (!deps.prewarmLiveSession) {
+          sendJson(res, 200, { ok: true, warmed: false, interactionPrecreated: false });
+          return true;
+        }
+        const result = await deps.prewarmLiveSession({
+          ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? { sessionId: body.sessionId.trim() }
+            : {}),
+          ...(typeof body.model === 'string' && body.model.trim()
+            ? { model: body.model.trim() }
+            : {}),
+          ...(typeof body.voice === 'string' && body.voice.trim()
+            ? { voice: body.voice.trim() }
+            : {}),
+          ...(body.bootstrap === true ? { bootstrap: true } : {}),
+          ...(typeof body.locale === 'string' && body.locale.trim()
+            ? {
+                locale: body.locale.trim().toLowerCase().startsWith('zh')
+                  ? ('zh-Hans' as const)
+                  : ('en' as const),
+              }
+            : {}),
+          ...(typeof body.createTicket === 'boolean' ? { createTicket: body.createTicket } : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
       return true;
     }
 

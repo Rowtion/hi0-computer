@@ -175,18 +175,6 @@ test('window-actions geometry helpers clamp nudges and resizes and buildWindowAc
   assert.ok(moveLeftMax && moveLeftMax.type === 'item' && moveLeftMax.disabled);
 });
 
-test('AgentActivityDrawer has no clickable span alert triggers', () => {
-  const drawerSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
-    'utf8',
-  );
-  assert.doesNotMatch(
-    drawerSrc,
-    /<span[^>]*className="hi0-di-alert__text"[^>]*onClick/,
-    'Alert triggers must not be clickable <span> elements',
-  );
-});
-
 test('ShellWindowChrome exposes a keyboard-focusable host window zoom button when Windows controls are absent', async () => {
   const { ShellWindowChrome } = await import('../src/components/ShellWindowChrome');
   const { I18nProvider } = await import('../src/i18n');

@@ -1,17 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import {
   DEFAULT_LIVE_SUBTITLE_STYLE,
-  DEFAULT_SUBTITLE_FONT_SIZE_PX,
-  MAX_SUBTITLE_FONT_SIZE_PX,
-  MIN_SUBTITLE_FONT_SIZE_PX,
-  SUBTITLE_FONT_STEP_PX,
   applySubtitleStylePatch,
-  clampSubtitleFontSizePx,
-  normalizeSubtitleColor,
-  normalizeSubtitlePlacement,
   normalizeSubtitleStylePatch,
-  type LiveSubtitlePlacement,
-  type LiveSubtitleSizeAction,
   type LiveSubtitleStyle,
   type LiveSubtitleStylePatch,
 } from '@hi0/protocol';
@@ -19,17 +10,6 @@ import { perceivedLuma } from './orb-style';
 
 export {
   DEFAULT_LIVE_SUBTITLE_STYLE,
-  DEFAULT_SUBTITLE_FONT_SIZE_PX,
-  MAX_SUBTITLE_FONT_SIZE_PX,
-  MIN_SUBTITLE_FONT_SIZE_PX,
-  SUBTITLE_FONT_STEP_PX,
-  applySubtitleStylePatch,
-  clampSubtitleFontSizePx,
-  normalizeSubtitleColor,
-  normalizeSubtitlePlacement,
-  normalizeSubtitleStylePatch,
-  type LiveSubtitlePlacement,
-  type LiveSubtitleSizeAction,
   type LiveSubtitleStyle,
   type LiveSubtitleStylePatch,
 };

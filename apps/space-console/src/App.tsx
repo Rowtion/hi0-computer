@@ -47,19 +47,11 @@ import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLi
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import type { LiveVoiceTurnTranscript } from './managed-agent/live-voice-preferences';
-import { resolveLiveTaskPhaseLabel } from './managed-agent/task-stage-phase';
-import { useManagedSessionStreaming } from './managed-agent/useManagedAgent';
 import {
-  applyServerScheduledTasksSnapshot,
   extractLatestThoughtHeading,
-  resetActivitySidebarStoreForTest,
-  selectActivityTaskCards,
-  setActivitySidebarOpen,
-  useActivityScheduledTasks,
-  useActivitySidebarOpen,
-  type ActivityScheduledTaskItem,
-  type ActivityTaskCardItem,
-} from './managed-agent/activity-sidebar-store';
+  resolveLiveTaskPhaseLabel,
+} from './managed-agent/task-stage-phase';
+import { useManagedSessionStreaming } from './managed-agent/useManagedAgent';
 import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
@@ -122,7 +114,7 @@ import {
   shouldShowFullscreenExitZone,
   type DesktopToastOffset,
 } from './agent-island/DesktopToastLayer';
-import { countNeedsYouDecisions } from './agent-island/NeedsYouTray';
+import { countNeedsYouDecisions } from './agent-island/needs-you-count';
 import type { SpatialTaskWindowData } from './components/SpatialTaskWindowCard';
 import type {
   BlockedAgentNotice,
@@ -166,21 +158,9 @@ import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
 import { SettingsModal } from './settings/SettingsModal';
-let activitySidebarLoadPromise: Promise<{
-  default: typeof import('./managed-agent/ActivitySidebar').ActivitySidebar;
-}> | null = null;
-const loadActivitySidebarModule = () => {
-  if (!activitySidebarLoadPromise) {
-    activitySidebarLoadPromise = import('./managed-agent/ActivitySidebar')
-      .then((m) => ({ default: m.ActivitySidebar }))
-      .catch((err) => {
-        activitySidebarLoadPromise = null;
-        throw err;
-      });
-  }
-  return activitySidebarLoadPromise;
-};
-const ActivitySidebar = lazyWithReload(loadActivitySidebarModule);
+const NeedsYouTray = lazyWithReload(() =>
+  import('./agent-island/NeedsYouTray').then((m) => ({ default: m.NeedsYouTray })),
+);
 const ArtifactsLibraryWindow = lazyWithReload(() =>
   import('./artifacts/ArtifactsLibraryWindow').then((m) => ({
     default: m.ArtifactsLibraryWindow,
@@ -235,21 +215,6 @@ const DockOutputsStack = lazyWithReload(() =>
 const SystemContextMenu = lazyWithReload(() =>
   import('./SystemContextMenu').then((m) => ({ default: m.SystemContextMenu })),
 );
-let agentActivityDrawerLoadPromise: Promise<{
-  default: typeof import('./agent-island/AgentActivityDrawer').AgentActivityDrawer;
-}> | null = null;
-const loadAgentActivityDrawerModule = () => {
-  if (!agentActivityDrawerLoadPromise) {
-    agentActivityDrawerLoadPromise = import('./agent-island/AgentActivityDrawer')
-      .then((m) => ({ default: m.AgentActivityDrawer }))
-      .catch((err) => {
-        agentActivityDrawerLoadPromise = null;
-        throw err;
-      });
-  }
-  return agentActivityDrawerLoadPromise;
-};
-const AgentActivityDrawer = lazyWithReload(loadAgentActivityDrawerModule);
 const Hi0Onboarding = lazyWithReload(() =>
   Promise.all([
     import('./onboarding/Hi0Onboarding'),
@@ -295,7 +260,6 @@ import {
   applyActivityDone,
   applyActivitySnapshot,
   applyActivityStart,
-  getActivityEntriesSnapshot,
   useActivityEntries,
   useActivitySummaryMeta,
   useLiveHierarchies,
@@ -312,6 +276,7 @@ import {
   getHubStatusSnapshot,
   isWaylandSystemWaking,
   refreshHubStatus,
+  resumeAgentControl,
   setHubApps,
   setHubBootstrapIssue,
   setHubControlPatch,
@@ -549,7 +514,6 @@ export function App() {
   const openOnboardingSetup = useCallback(
     (step: OnboardingSetupStep = 'login') => {
       setSettingsOpen(false);
-      setActivityDrawerOpen(false);
       setLauncherOpen(false);
       setOnboardingStepReq((prev) => ({
         step,
@@ -735,7 +699,6 @@ export function App() {
       setLauncherOpen(false);
       setSearchQuery('');
       setQuickLookPath(null);
-      setActivitySidebarOpen(false);
       setNativeApps((prev) =>
         prev.activity.open
           ? { ...prev, activity: { ...prev.activity, open: false, minimized: false } }
@@ -867,16 +830,6 @@ export function App() {
   );
   const [recentMcpClients, setRecentMcpClients] = useState<Array<{ name: string; lastSeenAt: number }>>([]);
   const [blockedNotice, setBlockedNotice] = useState<BlockedAgentNotice | null>(null);
-  const [activityDrawerOpen, setActivityDrawerOpen] = useState(false);
-  const [drawerRequestedTab, setDrawerRequestedTab] = useState<{
-    tab: 'stream' | 'connect';
-    seq: number;
-  } | null>(null);
-  const openDynamicIslandConnect = useCallback(() => {
-    setLauncherOpen(false);
-    setDrawerRequestedTab((prev) => ({ tab: 'connect', seq: (prev?.seq ?? 0) + 1 }));
-    setActivityDrawerOpen(true);
-  }, []);
   const [actionHighlight, setActionHighlight] = useState<LiveActivityHighlight | null>(null);
   const [highlightsByDesktop, setHighlightsByDesktop] = useState<
     Record<string, LiveActivityHighlight>
@@ -1140,10 +1093,7 @@ export function App() {
   const autoConnectPromptedRef = useRef(false);
 
   // Unified shared /api/mcp/clients poller (paused when hidden or embedded)
-  const mcpClientsSnap = useMcpClientsLease(!embedMode);
-  const hostMcpClients = mcpClientsSnap.clients;
-  const customAgentUsers = mcpClientsSnap.customUsers;
-  const mcpClientsLoaded = mcpClientsSnap.loaded;
+  useMcpClientsLease(!embedMode);
 
   // Built-in Managed Agent shell slice (excludes high-frequency streaming/sidecar slices) + stable actions
   const managedAgent = useManagedAgentShell(!embedMode);
@@ -1175,7 +1125,6 @@ export function App() {
     centerX: number;
     centerY: number;
   } | null>(null);
-  const [islandNeedsYouCount, setIslandNeedsYouCount] = useState<number | null>(null);
   const requestOrbStage = useCallback((stage: SpiritOrbStage, prefillDraft?: string) => {
     setOrbRequestedStage((prev) => ({
       stage,
@@ -1183,45 +1132,14 @@ export function App() {
       ...(prefillDraft !== undefined ? { prefillDraft } : {}),
     }));
   }, []);
-  const activitySidebarOpen = useActivitySidebarOpen();
-  const scheduledTasks = useActivityScheduledTasks();
-  const [activityRequestedFocus, setActivityRequestedFocus] = useState<{
-    taskKey?: string | null;
-    seq: number;
-  } | null>(null);
-  const requestOpenActivitySidebar = useCallback((taskKey?: string | null) => {
-    wlandRef.current?.input.blur();
-    setActivityDrawerOpen(false);
-    setLauncherOpen(false);
-    setActivityRequestedFocus((prev) => ({
-      taskKey: taskKey ?? null,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
-    setActivitySidebarOpen(true);
-  }, []);
-
-  useEffect(() => {
-    if (activitySidebarOpen) {
-      wlandRef.current?.input.blur();
-    }
-  }, [activitySidebarOpen]);
-
-  useEffect(() => {
-    if (!managedAgent.loaded) return;
-    applyServerScheduledTasksSnapshot(managedAgent.schedules);
-  }, [managedAgent.loaded, managedAgent.schedules]);
 
   useEffect(() => {
     void loadI18nNamespace('settings');
     const timer = window.setTimeout(() => {
-      void loadActivitySidebarModule();
-      void loadAgentActivityDrawerModule();
       void loadDesktopWindowsCardModule();
     }, 80);
     return () => window.clearTimeout(timer);
   }, []);
-  const connectedAgentCount = mcpClientsSnap.connectedCount + (managedAgent.configured ? 1 : 0);
-  const agentStatusLoaded = mcpClientsLoaded && managedAgent.loaded;
 
   const wlandRef = useRef<Wland | null>(null);
   const hostBrowserOpenRef = useRef<((url?: string) => Promise<boolean>) | null>(null);
@@ -1232,7 +1150,6 @@ export function App() {
   // Sync onboarding reset & launch compatibility notifications from shared hub-status store
   useEffect(() => {
     if (needsOnboardingReset && !embedMode && !settingsOpenRef.current) {
-      resetActivitySidebarStoreForTest();
       try {
         localStorage.removeItem('hi0.onboarding.v1.done');
         sessionStorage.removeItem('hi0.stage.sessionId');
@@ -1357,7 +1274,6 @@ export function App() {
       if (!data.initialized) {
         setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
         if (!embedMode) {
-          resetActivitySidebarStoreForTest();
           setOnboardingStepReq((prev) => ({
             step: 'login',
             seq: prev.seq + 1,
@@ -2098,10 +2014,6 @@ export function App() {
     [sendControl, consoleClientId, notifyWarning, t],
   );
 
-  const handleLockHuman = useCallback(() => {
-    handleTakeover(true);
-  }, [handleTakeover]);
-
   const handleUnlockHuman = useCallback(() => {
     handleTakeover(false);
   }, [handleTakeover]);
@@ -2134,69 +2046,16 @@ export function App() {
     }
   }, [sendControl, consoleClientId, notifyWarning, t]);
 
-  const handlePauseAgent = useCallback(() => {
-    const shellSnap = getManagedAgentShellSnapshot();
-    const managedRunning =
-      shellSnap.activeSession?.status === 'running' ||
-      shellSnap.activeSession?.status === 'waiting_question' ||
-      shellSnap.stageSession?.status === 'running' ||
-      shellSnap.stageSession?.status === 'waiting_question';
-    if (managedRunning) {
-      void managedActions.cancel();
+  const handleResumeAgent = useCallback(async () => {
+    const result = await resumeAgentControl({
+      clientId: consoleClientId,
+      sendControl,
+      fallbackError: t('desktop.error.serviceUnavailable'),
+    });
+    if (!result.ok) {
+      notifyWarning(t('feedback.agentControlFailed'), result.error);
     }
-    const hasRunningExternalMcp = getActivityEntriesSnapshot().some(
-      (entry) => entry.status === 'running' && Boolean(entry.client) && entry.client !== 'hi0-builtin',
-    );
-    if (managedRunning && !hasRunningExternalMcp) {
-      handleTakeover(false);
-      return;
-    }
-    const prevSnap = getHubStatusSnapshot();
-    const prevControl = {
-      controlState: prevSnap.controlState,
-      controlLocked: prevSnap.controlLocked,
-      waitingExternalTakeover: prevSnap.waitingExternalTakeover,
-    };
-    setHubControlPatch({ controlState: 'PAUSED' });
-    const sent = sendControl({ type: 'control.pause', clientId: consoleClientId });
-    if (!sent) {
-      void (async () => {
-        try {
-          const res = await hubFetch('/api/control/pause', { method: 'POST' });
-          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-          if (!res.ok || data?.ok === false) {
-            setHubControlPatch(prevControl);
-            notifyWarning(
-              t('feedback.agentControlFailed'),
-              data?.error ?? t('desktop.error.serviceUnavailable'),
-            );
-          }
-        } catch {
-          setHubControlPatch(prevControl);
-          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
-        }
-      })();
-    }
-  }, [consoleClientId, handleTakeover, managedActions, notifyWarning, sendControl, t]);
-
-  const handleResumeAgent = useCallback(() => {
-    const sent = sendControl({ type: 'control.resume', clientId: consoleClientId });
-    if (!sent) {
-      void (async () => {
-        try {
-          const res = await hubFetch('/api/control/resume', { method: 'POST' });
-          const data = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
-          if (!res.ok || data?.ok === false) {
-            notifyWarning(
-              t('feedback.agentControlFailed'),
-              data?.error ?? t('desktop.error.serviceUnavailable'),
-            );
-          }
-        } catch {
-          notifyWarning(t('feedback.agentControlFailed'), t('desktop.error.serviceUnavailable'));
-        }
-      })();
-    }
+    return result;
   }, [sendControl, consoleClientId, notifyWarning, t]);
 
   // Mark workspace outputs as seen whenever the user is viewing the Historical Tasks panel
@@ -2395,7 +2254,6 @@ export function App() {
   async function launchApp(id: RuntimeAppId) {
     if (id === 'files') {
       setLauncherOpen(false);
-      setActivityDrawerOpen(false);
       openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       return;
     }
@@ -3375,7 +3233,6 @@ export function App() {
         else void launchApp(canonical);
       },
       onOpenOutputs: () => {
-        setActivityDrawerOpen(false);
         setLauncherOpen(false);
         openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
       },
@@ -3435,7 +3292,7 @@ export function App() {
       if (appId === '__hi0_activity__') {
         setLauncherOpen(false);
         setSearchQuery('');
-        requestOpenActivitySidebar(null);
+        openNativeApp('activity');
         return;
       }
       if (appId === '__hi0_settings__') {
@@ -3446,7 +3303,7 @@ export function App() {
       }
       void launchApp(appId);
     },
-    [controlState, launchApp, openArtifactWorkbench, requestOpenActivitySidebar],
+    [controlState, launchApp, openArtifactWorkbench, openNativeApp],
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
@@ -3629,7 +3486,6 @@ export function App() {
     );
     const skipLiveVoice = Boolean(latestManaged.loaded && !hasGeminiKey);
     setSettingsOpen(false);
-    setActivityDrawerOpen(false);
     setLauncherOpen(false);
     setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
     setVoiceBootstrapPhase('abyss');
@@ -3716,7 +3572,6 @@ export function App() {
   );
 
   const managedIsRunning = managedAgent.stageSession?.status === 'running';
-  const managedHeartbeat = managedAgent.stageHeartbeat;
 
   const managedPendingQuestion =
     managedAgent.stageSession?.pendingQuestion ??
@@ -3834,36 +3689,6 @@ export function App() {
     ? streamingBySessionForSidebar?.[activeRunningManagedSessionId] ?? null
     : null;
 
-  const activityTaskCards = useMemo(
-    () =>
-      selectActivityTaskCards({
-        sessions: managedAgent.sessions,
-        sessionDetails: managedAgent.sessionDetails,
-        heartbeatsBySession: managedAgent.heartbeatsBySession,
-        streamingBySession: streamingBySessionForSidebar,
-        liveHierarchies,
-        activityEntries,
-        outputs: recentOutputs,
-        scheduledTasks,
-        locale,
-        fallbackUntitled: t('activity.managed.untitled'),
-        thinkingLabel: t('managed.stage.thinking'),
-        completedStepLabel: t('activitySidebar.stepEmpty'),
-      }),
-    [
-      activityEntries,
-      liveHierarchies,
-      locale,
-      managedAgent.heartbeatsBySession,
-      managedAgent.sessionDetails,
-      managedAgent.sessions,
-      recentOutputs,
-      scheduledTasks,
-      streamingBySessionForSidebar,
-      t,
-    ],
-  );
-
   // Foreground/Background Spatial Order: ONLY float the ambient desktop pointer on an open desktop;
   // never let a background code/build task invade a foreground browser, Artifact Workbench, or window.
   const hasForegroundSurfaceOpen =
@@ -3877,11 +3702,9 @@ export function App() {
 
   const ambientStagePointerHighlight = useMemo<LiveActivityHighlight | null>(() => {
     if (!activeRunningManagedSessionId || hasForegroundSurfaceOpen) return null;
-    const runningCard = activityTaskCards.find(
-      (card) => card.sessionId === activeRunningManagedSessionId && card.status === 'running',
-    );
+    const activeHeartbeat = managedAgent.heartbeatsBySession[activeRunningManagedSessionId] ?? null;
     const activePhaseTitle =
-      runningCard?.hierarchy.phases.find((p) => p.status === 'running')?.title?.trim() ||
+      activeHeartbeat?.detail?.trim() ||
       extractLatestThoughtHeading(activeRunningLiveProgress?.thought, locale) ||
       t('managed.stage.thinking');
     return {
@@ -3900,48 +3723,11 @@ export function App() {
   }, [
     activeRunningLiveProgress?.thought,
     activeRunningManagedSessionId,
-    activityTaskCards,
     hasForegroundSurfaceOpen,
     locale,
+    managedAgent.heartbeatsBySession,
     t,
   ]);
-
-  const handleAskAboutTask = useCallback(
-    (card: ActivityTaskCardItem) => {
-      if (typeof window !== 'undefined' && window.innerWidth < 820) {
-        setActivitySidebarOpen(false);
-      }
-      const askPrefix = `${t('activitySidebar.askTaskPromptPrefix', { title: card.title })} `;
-      if (card.sessionId) {
-        managedActions.reopenStageSession(card.sessionId);
-        requestOrbStage('capsule', askPrefix);
-      } else {
-        void managedActions.createNewSession();
-        requestOrbStage('capsule', askPrefix);
-      }
-    },
-    [managedActions, requestOrbStage, t],
-  );
-
-  const handleRunScheduledTask = useCallback(
-    (item: ActivityScheduledTaskItem) => {
-      void managedActions.sendPrompt(item.prompt, 'prompt', { forceNewSession: true });
-    },
-    [managedActions],
-  );
-
-  const handleModifyScheduleInChat = useCallback(
-    (item: ActivityScheduledTaskItem) => {
-      if (typeof window !== 'undefined' && window.innerWidth < 820) {
-        setActivitySidebarOpen(false);
-      }
-      requestOrbStage(
-        'capsule',
-        `${t('activitySidebar.modifyScheduleDraft', { title: item.title })} `,
-      );
-    },
-    [requestOrbStage, t],
-  );
 
   const handleDrawerOpenNetworkSettings = useCallback(() => {
     openSettingsAt('network');
@@ -4009,11 +3795,11 @@ export function App() {
       onDismissBlocked: () => setBlockedNotice(null),
       onHandback: handleHandback,
       onUnlockHuman: handleUnlockHuman,
+      onResumeAgent: handleResumeAgent,
       onStop: () => void managedActions.cancel(),
       onOpenOutput: (path) => void handleOpenWorkspaceOutput(path),
       onMinimize: () => {
         setTaskWindowState((prev) => (prev ? { ...prev, visible: false, minimized: true } : prev));
-        setActivityDrawerOpen(true);
       },
       onClose: () => {
         setTaskWindowState((prev) => (prev ? { ...prev, visible: false, minimized: false } : prev));
@@ -4035,6 +3821,7 @@ export function App() {
     handleDrawerOpenNetworkSettings,
     handleHandback,
     handleOpenWorkspaceOutput,
+    handleResumeAgent,
     handleUnlockHuman,
     latestManagedAssistantSummary,
     liveHierarchies,
@@ -4050,15 +3837,33 @@ export function App() {
   const fallbackNeedsYouCount = countNeedsYouDecisions({
     pendingQuestion: managedPendingQuestion,
     awaitingHuman: controlState === 'AWAITING_HUMAN',
+    paused: controlState === 'PAUSED',
     blockedNotice: controlState === 'HUMAN_TAKEOVER' ? blockedNotice : null,
     blockedEgressDomain: approvalsState.activeBlockedDomain,
     pendingApprovals: approvalsState.pendingApprovals,
   });
-  const stageNeedsYouCount = islandNeedsYouCount ?? fallbackNeedsYouCount;
-
-  // Retire separate top Dynamic Island special case for external MCP agents — they now appear
-  // cleanly on their own Virtual Desktops on the Material Design 3 Navigation Rail (`ext:<client>`).
-  const ambientDynamicIslandHidden = !embedMode;
+  const stageNeedsYouCount = fallbackNeedsYouCount;
+  const floatingPendingQuestion =
+    managedPendingQuestion &&
+    (!spiritOrbDockVisible ||
+      managedAgent.stageSession?.pendingQuestion?.requestId !== managedPendingQuestion.requestId)
+      ? managedPendingQuestion
+      : null;
+  const floatingNeedsYouCount = countNeedsYouDecisions({
+    pendingQuestion: floatingPendingQuestion,
+    paused: controlState === 'PAUSED',
+    blockedNotice: controlState === 'HUMAN_TAKEOVER' ? blockedNotice : null,
+    blockedEgressDomain: approvalsState.activeBlockedDomain,
+    pendingApprovals: approvalsState.pendingApprovals,
+  });
+  const floatingNeedsYouVisible =
+    voiceBootstrapPhase !== 'abyss' &&
+    !handoffVisible &&
+    !folderApprovalVisible &&
+    !fullscreenWindow &&
+    !setupModalOpen &&
+    !spatialTaskWindowData &&
+    floatingNeedsYouCount > 0;
 
   const openTaskDesktops = useMemo(() => {
     return managedAgent.sessions
@@ -4411,7 +4216,7 @@ export function App() {
 
   const { announce } = useLiveAnnouncer();
   const fallbackActivityPillVisible =
-    !ambientDynamicIslandHidden &&
+    embedMode &&
     !handoffVisible &&
     !folderApprovalVisible &&
     !liveStreamVisible &&
@@ -4438,8 +4243,7 @@ export function App() {
   const topBannerVisible =
     handoffVisible ||
     folderApprovalVisible ||
-    !ambientDynamicIslandHidden ||
-    activityDrawerOpen ||
+    floatingNeedsYouVisible ||
     stageNeedsYouCount > 0 ||
     controlState === 'PAUSED' ||
     (controlState === 'HUMAN_TAKEOVER' && controlLocked) ||
@@ -4476,16 +4280,15 @@ export function App() {
     if (handoffVisible || folderApprovalVisible) {
       return 'handoff';
     }
-    const islandVisible =
+    const floatingAlertVisible =
       !fullscreenWindow &&
       !setupModalOpen &&
-      (!ambientDynamicIslandHidden ||
-        activityDrawerOpen ||
+      (floatingNeedsYouVisible ||
         stageNeedsYouCount > 0 ||
         Boolean(blockedNotice) ||
         controlState === 'PAUSED' ||
         (controlState === 'HUMAN_TAKEOVER' && controlLocked));
-    return islandVisible ? 'island' : 'none';
+    return floatingAlertVisible ? 'island' : 'none';
   })();
 
   const shownWallpaper = useWallpaper((s) => s.shown);
@@ -4614,25 +4417,13 @@ export function App() {
     [refreshStatus],
   );
 
-  const handleDrawerAgentChanged = useCallback(() => {
-    void refreshMcpClients();
-  }, []);
-
   const handleDrawerDismissBlocked = useCallback(() => {
     setBlockedNotice(null);
   }, []);
 
-  const handleDrawerOpenOutput = useCallback((path: string) => {
-    void asyncHandlersRef.current.handleOpenWorkspaceOutput(path);
-  }, []);
-
-  const handleDrawerExpandWindow = useCallback(() => {
-    requestOpenActivitySidebar(null);
-  }, [requestOpenActivitySidebar]);
-
   const handleStreamOpenActivity = useCallback(() => {
-    requestOpenActivitySidebar(null);
-  }, [requestOpenActivitySidebar]);
+    openNativeApp('activity');
+  }, [openNativeApp]);
 
   const handleNativeOpenQuickLook = useCallback(
     (
@@ -4705,7 +4496,6 @@ export function App() {
       data-agent-active={agentActive}
       data-agent-stage={agentStageMode}
       data-agent-working={agentWorking}
-      data-activity-sidebar-open={activitySidebarOpen && !embedMode ? 'true' : undefined}
       data-fullscreen={Boolean(fullscreenWindow)}
       data-spatial-overview={browserCanvasSummary.overviewActive ? 'true' : undefined}
       data-windows-foreground={
@@ -4798,54 +4588,9 @@ export function App() {
                   settingsOpen={settingsOpen}
                   onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
                   onToggleLaunchpad={() => {
-                    setActivityDrawerOpen(false);
                     setLauncherOpen((v) => !v);
                   }}
                   onOpenControlCenter={() => setSettingsOpen((v) => !v)}
-                />
-              </Suspense>
-            ) : null}
-
-            {activitySidebarOpen ? (
-              <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
-                <ActivitySidebar
-                  visible={activitySidebarOpen}
-                  receded={
-                    voiceBootstrapPhase === 'abyss' ||
-                    browserCanvasSummary.overviewActive ||
-                    activityFullscreenOpen ||
-                    launcherOpen ||
-                    Boolean(fullscreenWindow)
-                  }
-                  open={activitySidebarOpen}
-                  onOpenChange={setActivitySidebarOpen}
-                  requestedFocus={activityRequestedFocus}
-                  cards={activityTaskCards}
-                  scheduledTasks={scheduledTasks}
-                  sessionDetails={managedAgent.sessionDetails}
-                  controlState={controlState}
-                  controlLocked={controlLocked}
-                  takeoverReason={takeoverReason}
-                  blockedNotice={blockedNotice}
-                  onDismissBlocked={handleDrawerDismissBlocked}
-                  onHandback={handleHandback}
-                  onUnlockHuman={handleUnlockHuman}
-                  onAnswerQuestion={(requestId, answers, action, sessionId) =>
-                    managedActions.answerQuestion(
-                      requestId,
-                      answers,
-                      action,
-                      sessionId ?? managedPendingQuestion?.sessionId,
-                    )
-                  }
-                  onAskAboutTask={handleAskAboutTask}
-                  onStopTask={(sessionId) => void managedActions.cancel(sessionId)}
-                  onRunScheduledTask={handleRunScheduledTask}
-                  onModifyScheduleInChat={handleModifyScheduleInChat}
-                  onOpenOutputItem={(relPath, siblings, originRect) => {
-                    markOutputsSeen();
-                    openQuickLook(relPath, siblings, originRect);
-                  }}
                 />
               </Suspense>
             ) : null}
@@ -4986,7 +4731,6 @@ export function App() {
                     else void launchApp('foot');
                   }}
                   onOpenOutputs={() => {
-                    setActivityDrawerOpen(false);
                     setLauncherOpen(false);
                     openNativeApp('activity', ACTIVITY_OUTPUTS_TARGET);
                   }}
@@ -5169,72 +4913,49 @@ export function App() {
         </div>
       ) : null}
 
-      {/* Invisible native top drag strip + always-on Windows caption controls + Centered Floating Status Capsule */}
+      {/* Invisible native top drag strip + always-on Windows caption controls */}
       <ShellWindowChrome
         windowsShell={windowsShell}
         showDragStrip={!fullscreenWindow && !setupModalOpen}
       />
 
-      <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
-        {!handoffVisible && !folderApprovalVisible && !fullscreenWindow && !setupModalOpen ? (
-          <>
-            <AgentActivityDrawer
-            embedMode={embedMode}
-            ambientHidden={ambientDynamicIslandHidden}
-            suppressed={voiceBootstrapPhase === 'abyss'}
-            handoffActive={handoffVisible}
-            fullscreenOverlayActive={activityFullscreenOpen || Boolean(quickLookPath)}
-            open={activityDrawerOpen}
-            onOpenChange={setActivityDrawerOpen}
-            requestedTab={drawerRequestedTab}
-            onOpenMcpSettings={() => openSettingsAt('mcp')}
-            controlState={controlState}
-            controlLocked={controlLocked}
-            agentStageActive={agentStageMode}
-            recentOutputs={recentOutputs}
-            recentClientCount={recentMcpClients.length}
-            mcpClientsLoaded={agentStatusLoaded}
-            connectedAgentCount={connectedAgentCount}
-            hostMcpClients={hostMcpClients}
-            customAgentUsers={customAgentUsers}
-            onAgentChanged={handleDrawerAgentChanged}
-            managedRunning={managedIsRunning}
-            managedSessionId={managedAgent.stageSession?.id ?? null}
-            managedHeartbeat={managedHeartbeat}
-            managedLiveTail={managedLiveTail}
-            onStopManaged={() => void managedActions.cancel()}
-            pendingQuestion={managedPendingQuestion}
-            onAnswerQuestion={(requestId, answers, action) =>
-              managedActions.answerQuestion(
-                requestId,
-                answers,
-                action,
-                managedPendingQuestion?.sessionId,
-              )
-            }
-            onNeedsYouCountChange={setIslandNeedsYouCount}
-            takeoverReason={takeoverReason}
-            pendingApprovals={approvalsState.pendingApprovals}
-            decidingApprovalId={approvalsState.decidingApprovalId}
-            onDecideApproval={handleDecideApproval}
-            blockedNotice={blockedNotice}
-            blockedEgressDomain={approvalsState.activeBlockedDomain}
-            allowingDomain={approvalsState.allowingDomain}
-            onQuickAllowDomain={handleAllowBlockedDomain}
-            onDismissDomain={handleDismissBlockedDomain}
-            onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
-            onDismissBlocked={handleDrawerDismissBlocked}
-            onHandback={handleHandback}
-            onLockHuman={handleLockHuman}
-            onUnlockHuman={handleUnlockHuman}
-            onPauseAgent={handlePauseAgent}
-              onResumeAgent={handleResumeAgent}
-              onOpenOutput={handleDrawerOpenOutput}
-              onExpandWindow={handleDrawerExpandWindow}
-            />
-          </>
-        ) : null}
-      </Suspense>
+      {floatingNeedsYouVisible ? (
+        <div
+          className="hi0-di-anchor"
+          data-needs-you-overlay="true"
+          data-strip-visible={workspaceStripVisible ? 'true' : 'false'}
+        >
+          <div className="hi0-di-card" data-open="true">
+            <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
+              <NeedsYouTray
+                pendingQuestion={floatingPendingQuestion}
+                onAnswerQuestion={(requestId, answers, action) =>
+                  managedActions.answerQuestion(
+                    requestId,
+                    answers,
+                    action,
+                    floatingPendingQuestion?.sessionId,
+                  )
+                }
+                pendingApprovals={approvalsState.pendingApprovals}
+                decidingApprovalId={approvalsState.decidingApprovalId}
+                onDecideApproval={handleDecideApproval}
+                paused={controlState === 'PAUSED'}
+                onResumeAgent={handleResumeAgent}
+                blockedNotice={controlState === 'HUMAN_TAKEOVER' ? blockedNotice : null}
+                controlLocked={controlLocked}
+                onResolveBlockedNotice={controlLocked ? handleUnlockHuman : handleHandback}
+                onDismissBlocked={handleDrawerDismissBlocked}
+                blockedEgressDomain={approvalsState.activeBlockedDomain}
+                allowingDomain={approvalsState.allowingDomain}
+                onAllowDomain={(domain) => void handleAllowBlockedDomain(domain)}
+                onDismissDomain={handleDismissBlockedDomain}
+                onOpenNetworkSettings={handleDrawerOpenNetworkSettings}
+              />
+            </Suspense>
+          </div>
+        </div>
+      ) : null}
       {!setupModalOpen ? (
         <DesktopToastLayer
           toasts={toasts}
@@ -5603,7 +5324,6 @@ export function App() {
               outputs={recentOutputs}
               unseenCount={unseenOutputsCount}
               onToggleOutputs={() => {
-                setActivityDrawerOpen(false);
                 setLauncherOpen(false);
                 if (activityFullscreenOpen) {
                   closeNativeApp('activity');
@@ -5618,7 +5338,7 @@ export function App() {
         );
       })() : null}
 
-      {/* Layer 4: Frosted Glass Applications Launchpad */}
+      {/* Layer 4: Matte Tonal Applications Launchpad */}
       <OverlayDialog
         open={launcherOpen}
         onOpenChange={setLauncherOpen}
@@ -5799,7 +5519,7 @@ export function App() {
           onOpenQuickLook={handleNativeOpenQuickLook}
           onOpenHostFileManager={handleNativeOpenHostFileManager}
           onFilesUploaded={handleSpaceFilesUploaded}
-          onOpenMcpSettings={openDynamicIslandConnect}
+          onOpenMcpSettings={() => openSettingsAt('mcp')}
           onOpenAgentSettings={handleNativeOpenAgentSettings}
         />
       </SurfaceErrorBoundary>
@@ -5909,8 +5629,7 @@ export function App() {
               void managedActions.refreshStatus();
             }}
             onOpenMcpConnect={() => {
-              setSettingsOpen(false);
-              openDynamicIslandConnect();
+              openSettingsAt('mcp');
             }}
             onOpenOnboarding={openOnboardingSetup}
             onReplayVoiceBootstrap={handleReplayVoiceBootstrap}
@@ -5923,9 +5642,6 @@ export function App() {
               autoConnectPromptedRef.current = false;
               void refreshMcpClients();
               if (removedRuntime || removedAppData) {
-                if (removedAppData) {
-                  resetActivitySidebarStoreForTest();
-                }
                 try {
                   localStorage.removeItem('hi0.onboarding.v1.done');
                   sessionStorage.removeItem('hi0.stage.sessionId');

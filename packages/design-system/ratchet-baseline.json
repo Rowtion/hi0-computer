@@ -14,13 +14,6 @@
       "rawButtons": 8,
       "tsxColors": 17
     },
-    "apps/space-console/src/agent-island/AgentActivityDrawer.tsx": {
-      "rawButtons": 11,
-      "tsxColors": 5
-    },
-    "apps/space-console/src/agent-island/DynamicIslandConnectView.tsx": {
-      "rawButtons": 11
-    },
     "apps/space-console/src/agent-island/MotionPrimitives.tsx": {
       "tsxColors": 3
     },

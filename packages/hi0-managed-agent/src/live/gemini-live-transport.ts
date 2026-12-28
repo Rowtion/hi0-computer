@@ -32,6 +32,7 @@ import {
   sanitizeLiveTranscriptText,
   scrubSecretText,
 } from './live-transcript-sanitizer.js';
+import { computeLiveCredentialFingerprint } from './live-preconnect-pool.js';
 import {
   GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
@@ -658,6 +659,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     options: ManagedDuplexAudioAttachOptions & {
       handshakeEpoch?: number;
       isEpochCurrent?: () => boolean;
+      getStageExtras?: () => Promise<GeminiLiveStageExtras | null> | GeminiLiveStageExtras | null;
     },
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
@@ -683,6 +685,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       signal: attemptSignal,
       handshakeEpoch: _attemptEpoch,
       isEpochCurrent: _attemptEpochCheck,
+      getStageExtras: overrideGetStageExtras,
       ...baseAttachOptions
     } = options;
     this.attachedOptions = baseAttachOptions;
@@ -705,7 +708,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         .then(() => getSnapshot())
         .catch(() => null),
       Promise.resolve()
-        .then(() => this.options.workerBridge?.getStageExtras?.(options.sessionId) ?? null)
+        .then(
+          () =>
+            overrideGetStageExtras?.() ??
+            this.options.workerBridge?.getStageExtras?.(options.sessionId) ??
+            null,
+        )
         .catch(() => null),
     ]);
     if (isStaleOrAborted()) {
@@ -715,11 +723,17 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const model = this.resolveLiveModel();
     const voiceName = options.voiceName?.trim() || '';
 
-    // Zero-wait Act 0 pre-created interaction ticket fast path (single-use, TTL + network-gen checked)
+    // Zero-wait Act 0/1 pre-created interaction ticket fast path (single-use atomic match)
     const precreatedTicket = this.options.preconnectPool?.takeTicket({
       sessionId: options.sessionId,
+      ...(this.options.bootstrapMode ? { alternateSessionIds: ['bootstrap'] } : {}),
       model,
       voice: voiceName,
+      bootstrapMode: Boolean(this.options.bootstrapMode),
+      ...(this.options.bootstrapMode
+        ? { bootstrapLocale: this.options.bootstrapLocale ?? 'en' }
+        : {}),
+      credentialFingerprint: computeLiveCredentialFingerprint(apiKey, creds.baseUrl),
     });
     if (precreatedTicket && precreatedTicket.interactionId.trim()) {
       this.interactionId = precreatedTicket.interactionId.trim();

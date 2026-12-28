@@ -6,7 +6,7 @@ import { useActionFeedback } from '../lib/action-feedback';
 import { Button } from '../ui';
 import './dynamic-island-morph.css';
 
-export interface DesktopToastItem {
+interface DesktopToastItem {
   id: string;
   title: string;
   body?: string;

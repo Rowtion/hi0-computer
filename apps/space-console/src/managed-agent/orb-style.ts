@@ -2,12 +2,9 @@ import {
   DEFAULT_ORB_STYLE,
   ORB_EYE_STYLES,
   ORB_PRESET_DEFINITIONS,
-  ORB_SILHOUETTES,
   normalizeOrbSilhouette,
   type AgentOrbEyeStyle,
-  type AgentOrbPreset,
   type AgentOrbSilhouette,
-  type AgentOrbSilhouetteInput,
   type AgentOrbStyle,
   type AgentOrbStyleInput,
   type NormalizedAgentOrbStyle,
@@ -16,18 +13,9 @@ import {
 
 export {
   DEFAULT_ORB_STYLE,
-  ORB_EYE_STYLES,
-  ORB_PRESET_DEFINITIONS,
-  ORB_SILHOUETTES,
-  normalizeOrbSilhouette,
-  type AgentOrbEyeStyle,
-  type AgentOrbPreset,
-  type AgentOrbSilhouette,
-  type AgentOrbSilhouetteInput,
   type AgentOrbStyle,
   type AgentOrbStyleInput,
   type NormalizedAgentOrbStyle,
-  type OrbPresetDefinition,
 };
 
 type OrbPresetItem = OrbPresetDefinition;

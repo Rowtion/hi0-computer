@@ -18,9 +18,7 @@ import {
 } from './connector-broker.js';
 import {
   ConnectorHttpError,
-  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
   fetchWithConnectorTimeout,
-  type FetchWithConnectorTimeoutOptions,
 } from './connector-http.js';
 import {
   handlePhase2ConnectorRoutes,
@@ -55,8 +53,6 @@ import {
 } from './connector-vault.js';
 import {
   buildGitHubAppManifest,
-  DEFAULT_GITHUB_API_BASE,
-  DEFAULT_GITHUB_WEB_BASE,
   GitHubAppConnector,
   isRepoInAllowlist,
   renderGitHubManifestLaunchHtml,
@@ -86,8 +82,6 @@ import {
 import {
   buildSlackAppManifestYaml,
   buildSlackManifestUrl,
-  DEFAULT_SLACK_API_BASE,
-  DEFAULT_SLACK_APPS_NEW_BASE,
   SlackSocketConnector,
   type BuildSlackManifestOptions,
   type SlackInboundRoutingMetadata,
@@ -98,9 +92,6 @@ import {
 } from './slack-socket-connector.js';
 import {
   chunkTelegramMessage,
-  DEFAULT_TELEGRAM_API_BASE,
-  DEFAULT_TELEGRAM_PAIRING_TTL_MS,
-  DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC,
   isChatIdInAllowlist,
   TELEGRAM_MAX_MESSAGE_CHUNK_CHARS,
   TelegramPollingConnector,
@@ -130,14 +121,6 @@ export {
   ConnectorHttpError,
   containsGitHubBotMention,
   createConnectorAgentTools,
-  DEFAULT_CONNECTOR_HTTP_TIMEOUT_MS,
-  DEFAULT_GITHUB_API_BASE,
-  DEFAULT_GITHUB_WEB_BASE,
-  DEFAULT_SLACK_API_BASE,
-  DEFAULT_SLACK_APPS_NEW_BASE,
-  DEFAULT_TELEGRAM_API_BASE,
-  DEFAULT_TELEGRAM_PAIRING_TTL_MS,
-  DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC,
   extractIssueNumberFromGitHubUrl,
   fetchWithConnectorTimeout,
   GitHubAppConnector,
@@ -176,7 +159,6 @@ export {
   type ConnectorToolExecutionContext,
   type ConnectorToolSchema,
   type ConnectorToolSearchHit,
-  type FetchWithConnectorTimeoutOptions,
   type GitHubAppConnectorOptions,
   type GitHubAppManifest,
   type GitHubAutonomyBatchResult,

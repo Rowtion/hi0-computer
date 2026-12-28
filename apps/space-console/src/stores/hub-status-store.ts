@@ -7,13 +7,14 @@ import type {
 import type { GuestAppInfo } from '../app-catalog';
 import { DEFAULT_GUEST_APPS } from '../app-catalog';
 import { hubFetch } from '../lib/hub-auth';
+import { hubMutate } from '../lib/hub-mutation';
 import type { RuntimeGpuInfo, RuntimeResourcesInfo } from '../settings/SettingsModal';
 import type { StageBootstrapIssue } from '../WlandStage';
 
 export type NetworkEgressMode = 'all' | 'allowlist' | 'none';
 export type VmLifecycleState = 'running' | 'paused' | 'stopped';
 
-export interface LaunchCompatibilityIssue {
+interface LaunchCompatibilityIssue {
   code: string;
   app: string;
   title?: string;
@@ -397,6 +398,40 @@ export function setHubControlPatch(patch: {
   emit();
 }
 
+export async function resumeAgentControl(options: {
+  clientId: string;
+  sendControl?: (cmd: { type: 'control.resume'; clientId: string }) => boolean;
+  fallbackError: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const sent =
+    options.sendControl?.({
+      type: 'control.resume',
+      clientId: options.clientId,
+    }) ?? false;
+  if (sent) {
+    return { ok: true };
+  }
+  const result = await hubMutate<{
+    ok?: boolean;
+    control?: { state?: ControlState; locked?: boolean };
+  }>('/api/control/resume', {
+    init: { method: 'POST' },
+    fallbackError: options.fallbackError,
+    fetchImpl: options.fetchImpl,
+  });
+  if (!result.ok) {
+    return { ok: false, error: result.error };
+  }
+  if (result.data.control?.state) {
+    setHubControlPatch({
+      controlState: result.data.control.state,
+      controlLocked: Boolean(result.data.control.locked),
+    });
+  }
+  return { ok: true };
+}
+
 export function applyHubReadinessPatch(patch: {
   vm?: RuntimeVmReadiness;
   bootstrap?: RuntimeBootstrapReadiness;
@@ -745,18 +780,6 @@ export function getHubStatusAppSliceSnapshot(): HubStatusAppSlice {
   return appSliceSnapshot;
 }
 
-export function useHubStatusSelector<T>(selector: (s: HubStatusSnapshot) => T): T {
-  return useSyncExternalStore(
-    subscribe,
-    () => selector(snapshot),
-    () => selector(snapshot),
-  );
-}
-
-/**
- * Subscribes to non-resource, non-GPU hub status fields so fluctuating VM resource
- * polls (`memoryAvailableMb`, `diskFreeGb`) never re-render the root App shell.
- */
 export function useHubStatusAppSlice(): HubStatusAppSlice {
   return useSyncExternalStore(
     subscribe,

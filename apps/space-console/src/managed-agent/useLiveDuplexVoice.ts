@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { hubFetch } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
   isLeadingZeroPcmChunk,
@@ -77,8 +78,6 @@ export {
   LIVE_CAPTION_COMPLETED_TTL_MS,
   resolveVisibleDualTrackCaptions,
   type LiveVoiceCaption,
-  type LiveVoiceRecentToolCall,
-  type LiveVoiceTransportMode,
 };
 
 import {
@@ -708,7 +707,37 @@ export function useLiveDuplexVoice(
     closingAudioCtxPromiseRef.current = p;
   }, []);
 
-  const prewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number }) => {
+  const lastLivePrewarmRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+
+  const triggerLivePreconnectPrewarm = useCallback(
+    (opts?: { bootstrap?: boolean; force?: boolean }) => {
+      if (!configured && !opts?.force) return;
+      const model = resolvePreferredLiveVoiceModel();
+      const voice = getPreferredLiveVoice();
+      const prewarmKey = `${opts?.bootstrap ? 'boot' : 'std'}|${locale}|${model}|${voice}|${sessionId ?? ''}`;
+      const now = Date.now();
+      if (
+        lastLivePrewarmRef.current.key === prewarmKey &&
+        now - lastLivePrewarmRef.current.at < 8_000
+      ) {
+        return;
+      }
+      lastLivePrewarmRef.current = { key: prewarmKey, at: now };
+      void hubFetch('/api/managed/live/prewarm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(sessionId ? { sessionId } : {}),
+          model,
+          voice,
+          ...(opts?.bootstrap ? { bootstrap: true, locale } : {}),
+        }),
+      }).catch(() => undefined);
+    },
+    [configured, locale, sessionId],
+  );
+
+  const prewarmMic = useCallback((opts?: { force?: boolean; ttlMs?: number; skipPreconnectPrewarm?: boolean }) => {
     const force = Boolean(opts?.force);
     const ttlMs = typeof opts?.ttlMs === 'number' && opts.ttlMs > 0 ? opts.ttlMs : 1_800;
     if (
@@ -723,6 +752,9 @@ export function useLiveDuplexVoice(
       !navigator.mediaDevices?.getUserMedia
     ) {
       return;
+    }
+    if (!opts?.skipPreconnectPrewarm) {
+      triggerLivePreconnectPrewarm({ force });
     }
     const entry: {
       promise: Promise<MediaStream>;
@@ -758,11 +790,12 @@ export function useLiveDuplexVoice(
       }
     }, ttlMs);
     prewarmedMicRef.current = entry;
-  }, [cancelPrewarmMic, configured, status]);
+  }, [cancelPrewarmMic, configured, status, triggerLivePreconnectPrewarm]);
 
   const prepareBootstrapAudio = useCallback(
     (opts?: { silent?: boolean }) => {
       const silent = Boolean(opts?.silent);
+      triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
       if (silent || typeof window === 'undefined') return;
       const AudioCtxCtor =
         window.AudioContext ??
@@ -781,9 +814,9 @@ export function useLiveDuplexVoice(
           // Non-fatal
         }
       }
-      prewarmMic({ force: true, ttlMs: 12_000 });
+      prewarmMic({ force: true, ttlMs: 12_000, skipPreconnectPrewarm: true });
     },
-    [prewarmMic],
+    [prewarmMic, triggerLivePreconnectPrewarm],
   );
 
   const cancelBootstrapAudioPrep = useCallback(() => {

@@ -41,7 +41,7 @@ function isAllowedWslDownloadUrl(rawUrl: string): boolean {
   return false;
 }
 
-export type WslInstallPhase =
+type WslInstallPhase =
   | 'idle'
   | 'downloading'
   | 'verifying'
