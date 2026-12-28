@@ -552,7 +552,7 @@ export function UninstallSection() {
     assert.ok(addr && typeof addr === 'object');
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    const cdpPort = 39400 + Math.floor(Math.random() * 1000);
+    const cdpPort = await allocateFreePort();
     chrome = spawn(
       chromeBin,
       [

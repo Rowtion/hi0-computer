@@ -22,10 +22,10 @@ updates:
     commit-message:
       prefix: "chore"
     ignore:
-      # Keep @types/node aligned with the pinned/bundled Node.js 22.15.0 runtime (.node-version).
+      # Keep @types/node aligned with the pinned/bundled Node.js 24.x LTS runtime (.node-version).
       - dependency-name: "@types/node"
         versions:
-          - ">= 23.0.0"
+          - ">= 25.0.0"
       # Vite 8 switches from Rollup to Rolldown and requires a dedicated vite.config.ts manualChunks migration.
       - dependency-name: "vite"
         versions:
@@ -33,6 +33,10 @@ updates:
       - dependency-name: "@vitejs/plugin-react"
         versions:
           - ">= 6.0.0"
+      # Motion 14/15 restructures layout/drag feature graphs and forces eager modulepreload of lazy motion-features chunks.
+      - dependency-name: "motion"
+        versions:
+          - ">= 14.0.0"
     groups:
       vite-stack:
         patterns:

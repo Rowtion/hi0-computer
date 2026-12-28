@@ -91,7 +91,7 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
   RUNTIME_DIR="$RESOURCES_DIR/runtime"
   mkdir -p "$RUNTIME_DIR/packages" "$RUNTIME_DIR/apps/space-console"
 
-  NODE_VERSION="${HI0_NODE_VERSION:-22.15.0}"
+  NODE_VERSION="${HI0_NODE_VERSION:-24.24.0}"
   NODE_SRC="${HI0_NODE_BIN:-}"
 
   is_standalone_node() {
@@ -137,6 +137,10 @@ if [[ "${HI0_BUNDLE_RUNTIME:-0}" == "1" ]]; then
     fi
 
     case "$version" in
+      24.24.0)
+        printf '%s\n' "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"
+        return 0
+        ;;
       22.15.0)
         printf '%s\n' "92eb58f54d172ed9dee320b8450f1390db629d4262c936d5c074b25a110fed02"
         return 0
