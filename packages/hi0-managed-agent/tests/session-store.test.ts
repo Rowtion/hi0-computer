@@ -14,6 +14,10 @@ import {
   type ProviderSecretStore,
 } from '../src/index.ts';
 
+function getLatestEventSeq(store: ManagedSessionStore, sessionId?: string): number {
+  return store.listEventsAfter(0, sessionId, 5000).at(-1)?.seq ?? 0;
+}
+
 test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leaks raw secrets in public config, messages, or events', () => {
   const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-sec-'));
   const vaultSubdir = join(rootDir, 'secure-db');
@@ -83,10 +87,8 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
 
     // Public projections NEVER leak any raw secret string
     const publicCfgJson = JSON.stringify(store.getPublicConfig());
-    const statusJson = JSON.stringify(store.getStatusResponse());
     for (const secret of [rawAnthropicKey, rawShortSecret, rawOAuthAccess, rawOAuthRefresh]) {
       assert.equal(publicCfgJson.includes(secret), false, `Public config leaked ${secret}`);
-      assert.equal(statusJson.includes(secret), false, `Status response leaked ${secret}`);
     }
     assert.equal(store.getPublicConfig().configuredProviders.codex?.oauthConnected, true);
     assert.equal(
@@ -115,7 +117,7 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     assert.equal(msg.text.includes(rawOAuthAccess), false);
     assert.ok(msg.text.includes('[REDACTED]'));
 
-    const asstWithToolSecrets = store.appendMessage({
+    store.appendMessage({
       sessionId: session.id,
       role: 'assistant',
       text: 'Checked credentials.',
@@ -128,19 +130,6 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
           endedAt: 120,
           inputPreview: `curl -H "x-api-key: ${rawAnthropicKey}"`,
           outputPreview: `refresh=${rawOAuthRefresh}`,
-        },
-      ],
-    });
-    store.updateMessage(asstWithToolSecrets.id, {
-      toolTraces: [
-        {
-          callId: 'tc_sec_1',
-          toolName: 'shell',
-          status: 'completed',
-          startedAt: 100,
-          endedAt: 130,
-          inputPreview: `key=${rawShortSecret}`,
-          outputPreview: `token=${rawOAuthAccess} / ${rawOAuthRefresh}`,
         },
       ],
     });
@@ -167,7 +156,6 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     unsubscribe();
 
     const allEventsJson = JSON.stringify({
-      status: store.getStatusResponse(),
       sessions: store.listSessions(),
       failedEvent,
       observedEvents,
@@ -267,11 +255,12 @@ test('ManagedSessionStore shares single WAL DB with SqliteDurableWorld, supports
     });
     assert.equal(store.getSession(s1.id)?.title, 'Build an interactive SVG chart in /workspace');
 
-    const assistantMsg = store.appendMessage({
+    store.appendMessage({
       sessionId: s1.id,
       role: 'assistant',
-      text: 'Working on it...',
+      text: 'Created chart.svg in /workspace!',
       thought: 'Checking files first',
+      stopReason: 'end_turn',
       toolTraces: [
         {
           callId: 'tc_1',
@@ -283,12 +272,8 @@ test('ManagedSessionStore shares single WAL DB with SqliteDurableWorld, supports
         },
       ],
     });
-    store.updateMessage(assistantMsg.id, {
-      text: 'Created chart.svg in /workspace!',
-      stopReason: 'end_turn',
-    });
 
-    const seqBeforeDeltas = store.getLatestEventSeq();
+    const seqBeforeDeltas = getLatestEventSeq(store);
     const e1 = store.appendEvent({
       type: 'text.delta',
       sessionId: s1.id,
@@ -497,7 +482,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
   try {
     store.updateProviderConfig({ provider: 'anthropic', apiKey: rawSecret, setActive: true });
     const session = store.createSession({ title: 'Causal Coalescing' });
-    const seqStart = store.getLatestEventSeq(session.id);
+    const seqStart = getLatestEventSeq(store, session.id);
 
     const observed: ManagedSessionEvent[] = [];
     const unsub = store.subscribe((ev) => observed.push(ev), { sessionId: session.id });
@@ -604,7 +589,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
     assert.deepEqual(replayed, observed);
 
     // 2,000-token turn generates < 150 rows and replays completely within default LIMIT 500
-    const seqBefore2k = store.getLatestEventSeq(session.id);
+    const seqBefore2k = getLatestEventSeq(store, session.id);
     let expected2k = '';
     store.appendEvent({ type: 'turn.started', sessionId: session.id, turnId: 'turn_2k' });
     for (let i = 0; i < 2000; i += 1) {
@@ -628,7 +613,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
     assert.equal(joined2k, expected2k);
 
     // Unflushed delta before close() must be persisted durably on shutdown
-    const seqBeforeClose = store.getLatestEventSeq(session.id);
+    const seqBeforeClose = getLatestEventSeq(store, session.id);
     store.enqueueDeltaEvent({
       type: 'sidecar.delta',
       sessionId: session.id,
@@ -934,7 +919,7 @@ test('ManagedSessionStore flushes idle first deltas immediately, defers split-se
 
     // 4. Fresh idle session with a live subscriber stays well under 150 SQLite rows for a 2,000-token burst
     const burstSession = store.createSession({ title: '2k Burst Leading Edge' });
-    const burstSeqStart = store.getLatestEventSeq(burstSession.id);
+    const burstSeqStart = getLatestEventSeq(store, burstSession.id);
     const burstObserved: ManagedSessionEvent[] = [];
     const unsubBurst = store.subscribe((ev) => burstObserved.push(ev), {
       sessionId: burstSession.id,
@@ -2114,7 +2099,7 @@ test('ManagedSessionStore.promoteSchedule atomically commits task + schedule met
   }
 });
 
-test('ManagedSessionStore binds FTS5 rowid to message seq across append, update, delete, and search', () => {
+test('ManagedSessionStore binds FTS5 rowid to message seq across append, delete, and search', () => {
   const store = new ManagedSessionStore();
   try {
     const hasFts = Boolean(
@@ -2167,43 +2152,9 @@ test('ManagedSessionStore binds FTS5 rowid to message seq across append, update,
     ]);
     assert.ok(ftsRows.every((r) => r.rowid !== sidecarSeq));
 
-    // Update message text: old FTS entry deleted by rowid and reinserted with same rowid = seq
-    store.updateMessage(m1.id, { text: 'omega finalized 架构设计' });
-    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
-    const omegaHits = store.searchMessageHistory({ query: 'omega', limit: 5 });
-    assert.equal(omegaHits.length, 1);
-    assert.equal(omegaHits[0]!.messageId, m1.id);
-    const cjkHits = store.searchMessageHistory({ query: '架构设计', limit: 5 });
-    assert.equal(cjkHits.length, 1);
-    assert.equal(cjkHits[0]!.messageId, m1.id);
-
-    const rowAfterUpdate = store.db
-      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
-      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
-    assert.deepEqual(
-      rowAfterUpdate ? { rowid: rowAfterUpdate.rowid, message_seq: rowAfterUpdate.message_seq } : undefined,
-      { rowid: m1Seq, message_seq: m1Seq },
-    );
-
-    // Updating to punctuation-only removes the FTS row; updating again reinserts with rowid = seq
-    store.updateMessage(m1.id, { text: '...' });
-    assert.equal(
-      store.db.prepare('SELECT rowid FROM managed_messages_fts WHERE rowid = ?').get(m1Seq),
-      undefined,
-    );
-    store.updateMessage(m1.id, { text: 'restored searchable payload' });
-    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 1);
-    const rowAfterRestore = store.db
-      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
-      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
-    assert.deepEqual(
-      rowAfterRestore ? { rowid: rowAfterRestore.rowid, message_seq: rowAfterRestore.message_seq } : undefined,
-      { rowid: m1Seq, message_seq: m1Seq },
-    );
-
     // Delete s1: purges s1 FTS rows by rowid while leaving s2 intact
     assert.equal(store.deleteSession(s1.id), true);
-    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 0);
+    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
     const remainingFts = (
       store.db
         .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts')
@@ -2223,7 +2174,6 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
     const seedStore = new ManagedSessionStore({ dbPath });
     let s1Id: string;
     let s2Id: string;
-    let m1Id: string;
     let m1Seq: number;
     let m2Seq: number;
     try {
@@ -2255,7 +2205,6 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
         role: 'assistant',
         text: 'legacy searchable beta',
       });
-      m1Id = m1.id;
       m1Seq = (
         seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m1.id) as {
           seq: number;
@@ -2306,11 +2255,8 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
         { rowid: m2Seq, message_seq: m2Seq },
       ]);
 
-      // Search, update, and delete all work on migrated rows
+      // Search and delete work on migrated rows
       assert.equal(migratedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 1);
-      migratedStore.updateMessage(m1Id, { text: 'updated after migration gamma' });
-      assert.equal(migratedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 1);
-      assert.equal(migratedStore.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
 
       // Insert an unindexed tail row directly into managed_messages to test incremental MAX(rowid) backfill
       migratedStore.db
@@ -2337,7 +2283,7 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
       assert.equal(deltaHits[0]!.messageId, 'mmsg_tail_delta');
 
       assert.equal(reopenedStore.deleteSession(s1Id), true);
-      assert.equal(reopenedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 0);
+      assert.equal(reopenedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 0);
       assert.equal(reopenedStore.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
     } finally {
       reopenedStore.close();
