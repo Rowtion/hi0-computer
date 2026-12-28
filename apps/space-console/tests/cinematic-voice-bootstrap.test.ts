@@ -15,9 +15,12 @@ import {
   isAct0EngineCheckPending,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  shouldDismissDockedMissions,
+  shouldPersistOnboardingOnPhaseChange,
   shouldTriggerDawnReveal,
   stripOnboardingQueryParam,
 } from '../src/onboarding/voice-bootstrap-state';
+import { resolveInitialOnboardingGate } from '../src/onboarding/onboarding-gate';
 
 const assetLoaderSource = `
 export async function load(url, context, nextLoad) {
@@ -698,7 +701,7 @@ test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gate
   // App.tsx forwards skipLiveVoice to SpiritOrbDock.startBootstrapVoice
   const startIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
   assert.ok(startIdx >= 0);
-  const startSlice = appSrc.slice(startIdx, startIdx + 700);
+  const startSlice = appSrc.slice(startIdx, startIdx + 800);
   assert.ok(startSlice.includes('skipLiveVoice: Boolean(opts.skipLiveVoice)'));
 
   // SpiritOrbDock.startBootstrapVoice returns before liveStartVoice when skipLiveVoice is true
@@ -739,4 +742,159 @@ test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gate
   const alertSlice = dockSrc.slice(alertIdx, alertIdx + 1800);
   assert.ok(alertSlice.includes('onClick={handleBootstrapExitAction}'));
   assert.equal(alertSlice.includes('onClick={onCompleteVoiceBootstrap}'), false);
+});
+
+test('Act 2 dawn reveal persists onboarding once per run and resolves reload gate to done', () => {
+  // Never persist during abyss or revealing, or before runtime is ready
+  assert.equal(
+    shouldPersistOnboardingOnPhaseChange({
+      prevPhase: 'abyss',
+      nextPhase: 'revealing',
+      runtimeReady: true,
+      alreadyPersisted: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPersistOnboardingOnPhaseChange({
+      prevPhase: 'revealing',
+      nextPhase: 'docked_missions',
+      runtimeReady: false,
+      alreadyPersisted: false,
+    }),
+    false,
+  );
+
+  // Persist on revealing -> docked_missions once runtime is ready
+  assert.equal(
+    shouldPersistOnboardingOnPhaseChange({
+      prevPhase: 'revealing',
+      nextPhase: 'docked_missions',
+      runtimeReady: true,
+      alreadyPersisted: false,
+    }),
+    true,
+  );
+
+  // Never double-persist in the same run
+  assert.equal(
+    shouldPersistOnboardingOnPhaseChange({
+      prevPhase: 'revealing',
+      nextPhase: 'docked_missions',
+      runtimeReady: true,
+      alreadyPersisted: true,
+    }),
+    false,
+  );
+
+  // Reloading after stripping ?onboarding=1 and setting hi0.onboarding.v1.done resolves to 'done'
+  const cleanedPath = stripOnboardingQueryParam('http://127.0.0.1:17700/?onboarding=1&tab=home');
+  assert.equal(cleanedPath, '/?tab=home');
+  const cleanedSearch = new URL(cleanedPath!, 'http://127.0.0.1:17700').search;
+  assert.equal(
+    resolveInitialOnboardingGate({ search: '?onboarding=1&tab=home', doneFlag: null }),
+    'open',
+  );
+  assert.equal(
+    resolveInitialOnboardingGate({ search: cleanedSearch, doneFlag: 'true' }),
+    'done',
+  );
+
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('onBootstrapPhaseChange={handleBootstrapPhaseChange}'));
+  assert.ok(appSrc.includes('shouldPersistOnboardingOnPhaseChange('));
+  assert.ok(appSrc.includes('onboardingCompletionPersistedRef.current'));
+  // handleReplayVoiceBootstrap resets the per-run guard without removing hi0.onboarding.v1.done
+  const replayIdx = appSrc.indexOf('const handleReplayVoiceBootstrap = useCallback(');
+  assert.ok(replayIdx >= 0);
+  const replaySlice = appSrc.slice(replayIdx, replayIdx + 700);
+  assert.ok(replaySlice.includes('onboardingCompletionPersistedRef.current = false'));
+  assert.equal(replaySlice.includes("localStorage.removeItem('hi0.onboarding.v1.done')"), false);
+});
+
+test('docked_missions pills dismiss on finalized user speech, desktop occlusion, or capsule text submit', () => {
+  const abyssCaption = { text: 'Call me Alex', final: true, updatedAt: 1_000 };
+
+  // Never dismiss outside docked_missions
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'abyss',
+      userCaption: { text: 'Hello', final: true, updatedAt: 2_000 },
+      userCaptionBaseline: null,
+      backdropOccluded: true,
+      backdropOccludedBaseline: false,
+    }),
+    null,
+  );
+
+  // Stale caption carried over from abyss must NOT immediately dismiss pills
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'docked_missions',
+      userCaption: abyssCaption,
+      userCaptionBaseline: abyssCaption,
+      backdropOccluded: false,
+      backdropOccludedBaseline: false,
+    }),
+    null,
+  );
+
+  // Non-final interim speech must NOT dismiss pills yet
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'docked_missions',
+      userCaption: { text: 'What is the', final: false, updatedAt: 2_000 },
+      userCaptionBaseline: abyssCaption,
+      backdropOccluded: false,
+      backdropOccludedBaseline: false,
+    }),
+    null,
+  );
+
+  // New finalized user voice turn dismisses pills
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'docked_missions',
+      userCaption: { text: 'What is the weather in Tokyo?', final: true, updatedAt: 2_500 },
+      userCaptionBaseline: abyssCaption,
+      backdropOccluded: false,
+      backdropOccludedBaseline: false,
+    }),
+    'user_speech',
+  );
+
+  // Desktop occlusion (backdropOccluded becoming true) dismisses pills
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'docked_missions',
+      userCaption: abyssCaption,
+      userCaptionBaseline: abyssCaption,
+      backdropOccluded: true,
+      backdropOccludedBaseline: false,
+    }),
+    'backdrop_occluded',
+  );
+
+  // Already occluded on enter does not immediately dismiss
+  assert.equal(
+    shouldDismissDockedMissions({
+      bootstrapPhase: 'docked_missions',
+      userCaption: null,
+      userCaptionBaseline: null,
+      backdropOccluded: true,
+      backdropOccludedBaseline: true,
+    }),
+    null,
+  );
+
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
+  assert.ok(dockSrc.includes('shouldDismissDockedMissions('));
+  assert.ok(dockSrc.includes('liveVoice.completeBootstrap({ userTranscript: liveVoice.userCaption?.text })'));
+  const submitIdx = dockSrc.indexOf('const submitWithMode = useCallback(');
+  const handleSubmitIdx = dockSrc.indexOf('const handleSubmit = useCallback(');
+  const submitSlice = dockSrc.slice(submitIdx, handleSubmitIdx);
+  assert.ok(submitSlice.includes("bootstrapPhase === 'docked_missions'"));
+  assert.ok(submitSlice.includes('liveVoice.completeBootstrap()'));
+  assert.ok(voiceSrc.includes('userTranscript?: string'));
 });

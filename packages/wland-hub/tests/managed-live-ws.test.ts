@@ -9925,4 +9925,380 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     'attach_failed close frame should include the error reason',
   );
   });
+
+  it('bootstrap.complete without speech creates zero ghost sessions, enables stage vision, and lazily promotes bootstrap_<uuid> on the first subsequent voice turn', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-lazy-promote');
+    const workspaceDir = makeTempDir('ws-bootstrap-lazy-promote');
+    const secretGeminiKey = 'AIzaSyBootstrapLazyPromote_123';
+
+    let upstreamSock: WebSocket | null = null;
+    const upstreamMessages: Array<Record<string, unknown>> = [];
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMessages.push(parsed);
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_bootstrap_lazy_promote',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const tinyJpegBase64 = Buffer.alloc(256, 0xd8).toString('base64');
+    let stageVisionCaptureCount = 0;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        captureStageFrame: async () => {
+          stageVisionCaptureCount += 1;
+          return { mimeType: 'image/jpeg', data: tinyJpegBase64 };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => clientWs.once('open', resolve));
+
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'live.ready'),
+      3_000,
+      'live.ready received',
+    );
+    const readyMsg = clientMsgs.find((m) => m.type === 'live.ready')!;
+    assert.match(String(readyMsg.sessionId), /^bootstrap_/);
+    assert.equal(stageVisionCaptureCount, 0, 'Stage vision must stay paused while in bootstrap mode');
+
+    // Explicit bootstrap.complete (e.g., pill dismiss or desktop occlusion) without speaking
+    clientWs.send(JSON.stringify({ type: 'bootstrap.complete' }));
+
+    // Stage vision starts streaming once bootstrapMode clears, while Task History still has 0 ghost sessions
+    await waitForCondition(
+      () => stageVisionCaptureCount >= 1,
+      3_000,
+      'stage vision capture enabled after bootstrap.complete',
+    );
+    assert.equal(
+      hub.managedAgentHost.listSessions(20).sessions.length,
+      0,
+      'bootstrap.complete without user speech/text must create ZERO ghost sessions',
+    );
+
+    // Now simulate a natural voice turn (user speaks + assistant responds)
+    assert.ok(upstreamSock);
+    const sock = upstreamSock as WebSocket;
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_u_post',
+        source: 'user',
+      }),
+    );
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_u_post',
+        text: 'What is the weather in Tokyo?',
+      }),
+    );
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_u_post',
+      }),
+    );
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_a_post',
+        source: 'model',
+      }),
+    );
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_a_post',
+        text: 'It is sunny and 22 degrees in Tokyo.',
+      }),
+    );
+    sock.send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_a_post',
+      }),
+    );
+
+    await waitForCondition(
+      () =>
+        clientMsgs.some(
+          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+        ) &&
+        hub.managedAgentHost.listSessions(20).sessions.length === 1 &&
+        (hub.managedAgentHost.getSession(hub.managedAgentHost.listSessions(20).sessions[0]!.id)
+          ?.messages.length ?? 0) >= 2,
+      3_000,
+      'lazy session promotion and persisted user + assistant transcripts',
+    );
+
+    const switchedMsg = clientMsgs.find(
+      (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+    )!;
+    const promotedId = String(switchedMsg.sessionId);
+    const detail = hub.managedAgentHost.getSession(promotedId);
+    assert.ok(detail);
+    assert.equal(detail.messages.length, 2);
+    assert.equal(detail.messages[0]?.role, 'user');
+    assert.equal(detail.messages[0]?.text, 'What is the weather in Tokyo?');
+    assert.equal(detail.messages[1]?.role, 'assistant');
+    assert.equal(detail.messages[1]?.text, 'It is sunny and 22 degrees in Tokyo.');
+
+    clientWs.close();
+  });
+
+  it('bootstrap.complete with userTranscript promotes bootstrap_<uuid> on first docked_missions speech and saves both turns, and text.input promotes lazily too', async () => {
+    const baseDir = makeTempDir('hub-bootstrap-speech-promote');
+    const workspaceDir = makeTempDir('ws-bootstrap-speech-promote');
+    const secretGeminiKey = 'AIzaSyBootstrapSpeechPromote_456';
+
+    let upstreamSock: WebSocket | null = null;
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_bootstrap_speech_promote',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: secretGeminiKey,
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      model: 'gemini-4-neon',
+      setActive: true,
+    });
+
+    // Scenario A: User speaks while pills are visible (bootstrapMode still true when audio.transcript.input arrives)
+    const clientMsgsA: Array<Record<string, unknown>> = [];
+    const wsA = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (wsA.readyState === WebSocket.OPEN) wsA.close();
+    });
+    wsA.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgsA.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => wsA.once('open', resolve));
+    await waitForCondition(() => clientMsgsA.some((m) => m.type === 'live.ready'), 3_000, 'wsA ready');
+
+    // Upstream delivers user speech while bootstrapMode is still true
+    const sockA = upstreamSock! as WebSocket;
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_u_docked',
+        source: 'user',
+      }),
+    );
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_u_docked',
+        text: 'Summarize my downloads folder',
+      }),
+    );
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_u_docked',
+      }),
+    );
+    await waitForCondition(
+      () =>
+        clientMsgsA.some(
+          (m) => m.type === 'transcript.input' && m.final === true && m.text === 'Summarize my downloads folder',
+        ),
+      2_000,
+      'transcript.input received by client',
+    );
+    assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, 0);
+
+    // Client dismisses pills and sends bootstrap.complete with userTranscript
+    wsA.send(
+      JSON.stringify({
+        type: 'bootstrap.complete',
+        userTranscript: 'Summarize my downloads folder',
+      }),
+    );
+    await waitForCondition(
+      () =>
+        clientMsgsA.some(
+          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+        ),
+      2_000,
+      'session.switched emitted on bootstrap.complete with userTranscript',
+    );
+
+    // Assistant replies in the newly promoted session
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.start',
+        transcript_id: 'tr_a_docked',
+        source: 'model',
+      }),
+    );
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.delta',
+        transcript_id: 'tr_a_docked',
+        text: 'You have 3 PDFs in your downloads folder.',
+      }),
+    );
+    sockA.send(
+      JSON.stringify({
+        event_type: 'output.transcript.stop',
+        transcript_id: 'tr_a_docked',
+      }),
+    );
+
+    const promotedA = String(
+      clientMsgsA.find(
+        (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+      )!.sessionId,
+    );
+    await waitForCondition(
+      () => (hub.managedAgentHost.getSession(promotedA)?.messages.length ?? 0) >= 2,
+      2_000,
+      'both user and assistant turns persisted in promoted session',
+    );
+    const detailA = hub.managedAgentHost.getSession(promotedA)!;
+    assert.equal(detailA.messages[0]?.role, 'user');
+    assert.equal(detailA.messages[0]?.text, 'Summarize my downloads folder');
+    assert.equal(detailA.messages[1]?.role, 'assistant');
+    assert.equal(detailA.messages[1]?.text, 'You have 3 PDFs in your downloads folder.');
+    wsA.close();
+
+    // Scenario B: text.input after bootstrap.complete lazily promotes bootstrap_<uuid>
+    const clientMsgsB: Array<Record<string, unknown>> = [];
+    const wsB = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?bootstrap=1&locale=en`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (wsB.readyState === WebSocket.OPEN) wsB.close();
+    });
+    wsB.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      clientMsgsB.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => wsB.once('open', resolve));
+    await waitForCondition(() => clientMsgsB.some((m) => m.type === 'live.ready'), 3_000, 'wsB ready');
+
+    const countBeforeB = hub.managedAgentHost.listSessions(20).sessions.length;
+    wsB.send(JSON.stringify({ type: 'bootstrap.complete' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(hub.managedAgentHost.listSessions(20).sessions.length, countBeforeB);
+
+    wsB.send(JSON.stringify({ type: 'text.input', text: 'Check system status' }));
+    await waitForCondition(
+      () =>
+        clientMsgsB.some(
+          (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+        ),
+      2_000,
+      'text.input lazily promoted bootstrap session',
+    );
+    const promotedB = String(
+      clientMsgsB.find(
+        (m) => m.type === 'session.switched' && !String(m.sessionId).startsWith('bootstrap_'),
+      )!.sessionId,
+    );
+    const detailB = hub.managedAgentHost.getSession(promotedB)!;
+    const lastMsgB = detailB.messages[detailB.messages.length - 1];
+    assert.equal(lastMsgB?.role, 'user');
+    assert.equal(lastMsgB?.text, 'Check system status');
+    wsB.close();
+  });
 });

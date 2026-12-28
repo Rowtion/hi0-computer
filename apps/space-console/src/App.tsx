@@ -140,6 +140,7 @@ import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
   evaluateAbyssBootstrapPoll,
+  shouldPersistOnboardingOnPhaseChange,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
 } from './onboarding/voice-bootstrap-state';
@@ -491,6 +492,9 @@ export function App() {
 
   // Single-orb first-boot voice awakening state (Zero Duplicate Orb / Zero Duplicate Voice Hook)
   const [voiceBootstrapPhase, setVoiceBootstrapPhase] = useState<VoiceBootstrapPhase>('inactive');
+  const voiceBootstrapPhaseRef = useRef<VoiceBootstrapPhase>(voiceBootstrapPhase);
+  voiceBootstrapPhaseRef.current = voiceBootstrapPhase;
+  const onboardingCompletionPersistedRef = useRef<boolean>(false);
   const [liveVoiceActive, setLiveVoiceActive] = useState(false);
   const [voiceBootstrapRuntime, setVoiceBootstrapRuntime] = useState<{
     ready: boolean;
@@ -3312,6 +3316,8 @@ export function App() {
       onboardingWakeExitTimerRef.current = null;
     }
     spiritOrbDockRef.current?.stopBootstrapVoice();
+    voiceBootstrapPhaseRef.current = 'inactive';
+    onboardingCompletionPersistedRef.current = false;
     setVoiceBootstrapPhase('inactive');
     setVoiceBootstrapRuntime({ ready: false, percent: 0 });
     setOnboardingStepReq((prev) => ({ ...prev, seq: prev.seq + 1, reconfigure: false }));
@@ -3415,9 +3421,9 @@ export function App() {
     waylandReady,
   ]);
 
-  const handleCompleteVoiceBootstrap = useCallback(() => {
-    setVoiceBootstrapPhase('inactive');
-    spiritOrbDockRef.current?.completeBootstrap();
+  const persistVoiceBootstrapCompletion = useCallback(() => {
+    if (onboardingCompletionPersistedRef.current) return;
+    onboardingCompletionPersistedRef.current = true;
     if (waylandReady || voiceBootstrapRuntime.ready) {
       try {
         localStorage.setItem('hi0.onboarding.v1.done', 'true');
@@ -3442,11 +3448,46 @@ export function App() {
     }).catch(() => null);
   }, [voiceBootstrapRuntime.ready, waylandReady]);
 
+  const handleBootstrapPhaseChange = useCallback(
+    (nextPhase: VoiceBootstrapPhase) => {
+      const prevPhase = voiceBootstrapPhaseRef.current;
+      voiceBootstrapPhaseRef.current = nextPhase;
+      setVoiceBootstrapPhase(nextPhase);
+      if (
+        shouldPersistOnboardingOnPhaseChange({
+          prevPhase,
+          nextPhase,
+          runtimeReady: Boolean(waylandReady || voiceBootstrapRuntime.ready),
+          alreadyPersisted: onboardingCompletionPersistedRef.current,
+        })
+      ) {
+        persistVoiceBootstrapCompletion();
+      }
+    },
+    [persistVoiceBootstrapCompletion, voiceBootstrapRuntime.ready, waylandReady],
+  );
+
+  const handleCompleteVoiceBootstrap = useCallback(() => {
+    voiceBootstrapPhaseRef.current = 'inactive';
+    setVoiceBootstrapPhase('inactive');
+    spiritOrbDockRef.current?.completeBootstrap();
+    if (waylandReady || voiceBootstrapRuntime.ready) {
+      try {
+        localStorage.setItem('hi0.onboarding.v1.done', 'true');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    persistVoiceBootstrapCompletion();
+  }, [persistVoiceBootstrapCompletion, voiceBootstrapRuntime.ready, waylandReady]);
+
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
+      onboardingCompletionPersistedRef.current = false;
+      voiceBootstrapPhaseRef.current = 'abyss';
       setVoiceBootstrapPhase('abyss');
       // Synchronously start single-orb live voice inside the originating user click stack
       spiritOrbDockRef.current?.startBootstrapVoice({
@@ -3488,6 +3529,8 @@ export function App() {
     setSettingsOpen(false);
     setLauncherOpen(false);
     setVoiceBootstrapRuntime({ ready: Boolean(waylandReady), percent: waylandReady ? 100 : 12 });
+    onboardingCompletionPersistedRef.current = false;
+    voiceBootstrapPhaseRef.current = 'abyss';
     setVoiceBootstrapPhase('abyss');
     spiritOrbDockRef.current?.startBootstrapVoice({ silent: false, skipLiveVoice });
   }, [waylandReady]);
@@ -5907,7 +5950,7 @@ export function App() {
         bootstrapPhase={voiceBootstrapPhase}
         bootstrapRuntimeReady={Boolean(waylandReady || voiceBootstrapRuntime.ready)}
         bootstrapRuntimePercent={waylandReady ? 100 : voiceBootstrapRuntime.percent}
-        onBootstrapPhaseChange={setVoiceBootstrapPhase}
+        onBootstrapPhaseChange={handleBootstrapPhaseChange}
         onCompleteVoiceBootstrap={handleCompleteVoiceBootstrap}
         onAbortVoiceBootstrapToOnboarding={handleAbortVoiceBootstrapToOnboarding}
         onLaunchBootstrapMission={handleLaunchBootstrapMission}

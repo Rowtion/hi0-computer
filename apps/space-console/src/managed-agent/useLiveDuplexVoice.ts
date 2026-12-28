@@ -3144,12 +3144,18 @@ export function useLiveDuplexVoice(
     [],
   );
 
-  const completeBootstrap = useCallback(() => {
+  const completeBootstrap = useCallback((opts?: { userTranscript?: string }) => {
     bootstrapActiveRef.current = false;
     const sock = wsRef.current;
     if (sock && sock.readyState === WebSocket.OPEN) {
+      const cleanTranscript = opts?.userTranscript?.trim();
       try {
-        sock.send(JSON.stringify({ type: 'bootstrap.complete' }));
+        sock.send(
+          JSON.stringify({
+            type: 'bootstrap.complete',
+            ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
+          }),
+        );
       } catch {
         // Ignore send race
       }

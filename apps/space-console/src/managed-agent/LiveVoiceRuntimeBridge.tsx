@@ -25,6 +25,7 @@ export interface LiveVoiceRuntimeState {
   active: boolean;
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
+  userCaption: LiveVoiceCaption | null;
   hasAssistantCaption: boolean;
   turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
@@ -50,7 +51,7 @@ export interface LiveVoiceRuntimeController {
   resumeBlockedAudio: () => Promise<boolean>;
   sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
-  completeBootstrap: () => void;
+  completeBootstrap: (opts?: { userTranscript?: string }) => void;
   sendBootstrapProgress: (ready: boolean) => boolean;
   sendBootstrapStageCue: (
     cue: 'ready' | 'quiet_pause' | 'mission_running',
@@ -140,6 +141,7 @@ export function LiveVoiceRuntimeBridge({
       active: liveVoice.active,
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
+      userCaption: liveVoice.userCaption,
       hasAssistantCaption,
       turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
@@ -154,6 +156,7 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.active,
     liveVoice.status,
     liveVoice.voiceLevelChannel,
+    liveVoice.userCaption,
     hasAssistantCaption,
     liveVoice.turnTranscript,
     liveVoice.error,

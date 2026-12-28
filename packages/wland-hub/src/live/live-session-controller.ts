@@ -1654,6 +1654,22 @@ export async function runLiveClientSession(
     },
   });
 
+  const ensurePersistedLiveSession = (): string => {
+    if (deps.host.getSession(activeSessionId)) {
+      return activeSessionId;
+    }
+    // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
+    const mainId = resolveMainVoiceSessionId();
+    activeSessionId = mainId;
+    transport.setSessionId(activeSessionId);
+    void registry.bindBridgeToSession(clientBridge, activeSessionId);
+    sendClientJson({
+      type: 'session.switched',
+      sessionId: activeSessionId,
+    });
+    return activeSessionId;
+  };
+
   // 5. UI Synthesis Bridge
   uiSynthesisBridge = new LiveUiSynthesisBridge({
     host: deps.host,
@@ -1679,18 +1695,7 @@ export async function runLiveClientSession(
         // Keep Act 1–3 bootstrap anchored while persisting synthesized outputs under unified `main`
         return resolveMainVoiceSessionId();
       }
-      if (!deps.host.getSession(activeSessionId)) {
-        // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
-        const mainId = resolveMainVoiceSessionId();
-        activeSessionId = mainId;
-        transport.setSessionId(activeSessionId);
-        void registry.bindBridgeToSession(clientBridge, activeSessionId);
-        sendClientJson({
-          type: 'session.switched',
-          sessionId: activeSessionId,
-        });
-      }
-      return activeSessionId;
+      return ensurePersistedLiveSession();
     },
     getLatestUserTranscript: () => latestUserSpeechTranscript,
     buildStageOpenWindows,
@@ -1760,6 +1765,7 @@ export async function runLiveClientSession(
         shouldPersistAssistantTranscript(finalSpoken)
       ) {
         try {
+          ensurePersistedLiveSession();
           deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
             role: 'assistant',
             text: finalSpoken,
@@ -2857,6 +2863,7 @@ export async function runLiveClientSession(
             }
             if (canPersistLiveTranscript() && shouldPersistUserTranscript(trimmedTranscript)) {
               try {
+                ensurePersistedLiveSession();
                 deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
                   role: 'user',
                   text: trimmedTranscript,
@@ -2937,6 +2944,7 @@ export async function runLiveClientSession(
             shouldPersistAssistantTranscript(finalText)
           ) {
             try {
+              ensurePersistedLiveSession();
               deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
                 role: 'assistant',
                 text: finalText,
@@ -3368,6 +3376,7 @@ export async function runLiveClientSession(
       latestUserSpeechTranscript = cleanText;
       if (canPersistLiveTranscript() && shouldPersistUserTranscript(cleanText)) {
         try {
+          ensurePersistedLiveSession();
           deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
             role: 'user',
             text: cleanText,
@@ -3431,6 +3440,26 @@ export async function runLiveClientSession(
         .catch(() => undefined);
     } else if (msgType === 'bootstrap.complete') {
       bootstrapOrchestrator.complete();
+      if (typeof parsed.userTranscript === 'string') {
+        const cleanUserTranscript = sanitizeLiveTranscriptText(
+          redactSecretText(parsed.userTranscript),
+          { trim: true },
+        );
+        if (cleanUserTranscript && shouldPersistUserTranscript(cleanUserTranscript)) {
+          try {
+            ensurePersistedLiveSession();
+            deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
+              role: 'user',
+              text: cleanUserTranscript,
+              titleHint: cleanUserTranscript.slice(0, 48),
+              channel: 'voice',
+            });
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+      void visionStreamer.pushImmediateFrame();
     } else if (msgType === 'bootstrap.stage_cue') {
       bootstrapOrchestrator.handleStageCue(
         typeof parsed.cue === 'string' ? parsed.cue : '',
