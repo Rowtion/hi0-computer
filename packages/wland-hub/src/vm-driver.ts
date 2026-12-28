@@ -957,6 +957,8 @@ export abstract class BaseHttpGuestVmDriver {
   private systemStartedCache: { expiresAt: number } | null = null;
   private pendingSystemStarted: Promise<void> | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
+  protected probeCacheGeneration = 0;
+  protected engineProbeCacheGeneration = 0;
   private cdpTargetsUnsupported = false;
   private cdpTargetsCacheGeneration = 0;
 
@@ -1246,10 +1248,12 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   invalidateProbeCache(opts?: { keepEngine?: boolean }): void {
+    this.probeCacheGeneration += 1;
     this.vmRunningCache = null;
     this.cdpTargetsUnsupported = false;
     this.cdpTargetsCacheGeneration += 1;
     if (!opts?.keepEngine) {
+      this.engineProbeCacheGeneration += 1;
       this.engineDiagnosticsCache = null;
       this.pendingEngineDiagnostics = null;
       this.systemStartedCache = null;
@@ -1474,20 +1478,25 @@ export abstract class BaseHttpGuestVmDriver {
     if (this.pendingEngineDiagnostics) {
       return this.pendingEngineDiagnostics;
     }
+    const engineGen = this.engineProbeCacheGeneration;
     const job = this.probeEngineDiagnostics()
       .then((diag) => {
-        if (diag.available && this.probeCacheTtlMs > 0) {
-          this.engineDiagnosticsCache = {
-            value: diag,
-            expiresAt: Date.now() + this.probeCacheTtlMs,
-          };
-        } else {
-          this.engineDiagnosticsCache = null;
+        if (this.engineProbeCacheGeneration === engineGen) {
+          if (diag.available && this.probeCacheTtlMs > 0) {
+            this.engineDiagnosticsCache = {
+              value: diag,
+              expiresAt: Date.now() + this.probeCacheTtlMs,
+            };
+          } else {
+            this.engineDiagnosticsCache = null;
+          }
         }
         return diag;
       })
       .catch((err) => {
-        this.invalidateProbeCache();
+        if (this.engineProbeCacheGeneration === engineGen) {
+          this.invalidateProbeCache();
+        }
         throw err;
       })
       .finally(() => {
@@ -1540,14 +1549,17 @@ export abstract class BaseHttpGuestVmDriver {
         );
       });
     }
+    const engineGen = this.engineProbeCacheGeneration;
     const job = this.ensureSystemStartedUncached(signal)
       .then(() => {
-        if (this.probeCacheTtlMs > 0) {
+        if (this.engineProbeCacheGeneration === engineGen && this.probeCacheTtlMs > 0) {
           this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
         }
       })
       .catch((err) => {
-        this.invalidateProbeCache();
+        if (this.engineProbeCacheGeneration === engineGen) {
+          this.invalidateProbeCache();
+        }
         throw err;
       })
       .finally(() => {
@@ -3481,12 +3493,18 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     if (!opts?.bypassCache && this.pendingContainerState) {
       return this.pendingContainerState;
     }
+    const probeGen = this.probeCacheGeneration;
+    const engineGen = this.engineProbeCacheGeneration;
     const job = this.inspectContainerStateUncached()
       .then((probe) => {
-        if (probe.engineActive) {
+        if (probe.engineActive && this.engineProbeCacheGeneration === engineGen) {
           this.markEngineReady();
         }
-        if (probe.cacheable && this.probeCacheTtlMs > 0) {
+        if (
+          probe.cacheable &&
+          this.probeCacheTtlMs > 0 &&
+          this.probeCacheGeneration === probeGen
+        ) {
           this.containerStateCache = {
             value: probe.state,
             expiresAt: Date.now() + this.probeCacheTtlMs,
@@ -3689,7 +3707,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }> {
-    const containerState = await this.inspectContainerState();
+    const containerState = await this.inspectContainerState({ bypassCache: true });
     const wasRunning = containerState.running;
     let already = wasRunning;
     if (already) {
