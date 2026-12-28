@@ -389,7 +389,7 @@ export class GeminiLiveWebRtcClient {
    * Reacts directly on the WebRTC `"events"` DataChannel (0 ms local latency, before Hub relay):
    * - Never forces `jitterBufferTarget = 0` / `playoutDelayHint = 0`, keeping Chromium's native
    *   NetEQ adaptive jitter buffer healthy (zero trans-Pacific dropouts or PLC robotic artifacts).
-   * - Pure full-duplex `gemini-live-duplex-1`: never hard-cuts playback on client-side speech start.
+   * - Handles `output.interrupted` with immediate 15ms smooth fade-out + buffer/caption flush.
    */
   private handleLocalAudioLifecycleEvent(event: Record<string, unknown>): void {
     const eventType = typeof event.event_type === 'string' ? event.event_type : '';

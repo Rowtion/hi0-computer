@@ -1,11 +1,102 @@
+import { useSyncExternalStore } from 'react';
+
 export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
 
-export type PreferredLiveVoiceModel = 'gemini-live-duplex-1';
+export type PreferredLiveVoiceModel = 'gemini-live-1' | 'gemini-live-duplex-1';
 
 export type LiveVoiceTransportMode = 'webrtc' | 'websocket';
 
-export const LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
+export type LiveVisionState = 'active' | 'standby' | 'paused_privacy';
+
+export interface LiveVoiceUsageSnapshot {
+  inputTokens?: number;
+  outputTokens?: number;
+  audioInputTokens?: number;
+  audioOutputTokens?: number;
+  totalTokens?: number;
+  partial?: boolean;
+  updatedAt: number;
+}
+
+/** Stable default Google Live Voice engine (`gemini-live-1`: native mid-session `input`, $0 idle suspend). */
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
+
+/** Alias retained for existing callers; defaults to stable `gemini-live-1`. */
+export const LIVE_VOICE_MODEL: PreferredLiveVoiceModel = DEFAULT_LIVE_VOICE_MODEL;
+
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
+const LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY = 'hi0.liveVoice.experimentalDuplex.v1';
+const LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v1';
+
+const experimentalDuplexListeners = new Set<() => void>();
+
+function notifyExperimentalDuplexListeners(): void {
+  for (const listener of experimentalDuplexListeners) {
+    listener();
+  }
+}
+
+/**
+ * Reads the default-off Developer/Experimental toggle for `gemini-live-duplex-1`.
+ * Automatically migrates any legacy persisted `gemini-live-duplex-1` model preference off
+ * to stable `gemini-live-1` unless the explicit experimental flag is set to `'1'`.
+ */
+export function readPersistedExperimentalDuplexEnabled(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const explicit = localStorage.getItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY);
+      if (explicit === '1' || explicit === 'true') {
+        return true;
+      }
+      // Clean up any legacy pre-PR-1.5 model key so users seamlessly land on stable `gemini-live-1`.
+      if (localStorage.getItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY) !== null) {
+        localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return false;
+}
+
+export function writePersistedExperimentalDuplexEnabled(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (next) {
+        localStorage.setItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY, '1');
+      } else {
+        localStorage.removeItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY);
+      }
+      localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  notifyExperimentalDuplexListeners();
+  return next;
+}
+
+export function resolvePreferredLiveVoiceModel(
+  experimentalDuplexEnabled = readPersistedExperimentalDuplexEnabled(),
+): PreferredLiveVoiceModel {
+  return experimentalDuplexEnabled ? 'gemini-live-duplex-1' : DEFAULT_LIVE_VOICE_MODEL;
+}
+
+function subscribeExperimentalDuplex(listener: () => void): () => void {
+  experimentalDuplexListeners.add(listener);
+  return () => {
+    experimentalDuplexListeners.delete(listener);
+  };
+}
+
+export function useExperimentalDuplexEnabled(): boolean {
+  return useSyncExternalStore(
+    subscribeExperimentalDuplex,
+    readPersistedExperimentalDuplexEnabled,
+    () => false,
+  );
+}
 
 export function readPersistedLiveVoiceVolume(): number {
   try {

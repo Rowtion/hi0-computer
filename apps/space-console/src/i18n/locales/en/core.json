@@ -173,7 +173,7 @@
   "onboarding.os.modelSysPinnedHint": "Auto-selected the best available model for your account",
   "onboarding.os.modelSysLegacyKeyNote": "This key returned older models only; auto-selected the best available model",
   "onboarding.os.modelSysRoleVoice": "Live Duplex Voice",
-  "onboarding.os.modelSysVoiceGeminiDesc": "gemini-live-duplex-1 · Real-time full-duplex speech, proactive action, and desktop control",
+  "onboarding.os.modelSysVoiceGeminiDesc": "gemini-live-1 · Real-time bidirectional voice, instant interrupts, and desktop control",
   "onboarding.os.modelSysVoiceOptionalDesc": "Optional · Add a Gemini key for live voice, or continue with text & canvas",
   "onboarding.os.modelSysVoiceAddBtn": "Add Voice Key",
   "onboarding.os.modelSysFinishCta": "Finish & Enter Desktop",

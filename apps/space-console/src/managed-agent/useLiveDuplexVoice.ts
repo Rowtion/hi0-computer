@@ -3,6 +3,7 @@ import { t, useI18n, type LocaleId, type MessageKey } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
 import { GeminiLiveWebRtcClient } from './gemini-live-webrtc-client';
 import {
+  isLeadingZeroPcmChunk,
   LoopbackWebRtcPcmSink,
   probeStalledAudioContext,
   resumeBlockedVoicePlayback,
@@ -52,9 +53,11 @@ import {
 } from './spatial-deliverable-store';
 
 import {
-  LIVE_VOICE_MODEL,
   readPersistedLiveVoiceVolume,
+  resolvePreferredLiveVoiceModel,
+  useExperimentalDuplexEnabled,
   writePersistedLiveVoiceVolume,
+  type LiveVisionState,
   type LiveVoiceBootstrapSignal,
   type LiveVoiceCaption,
   type LiveVoiceRecentToolCall,
@@ -63,6 +66,7 @@ import {
   type LiveVoiceStatus,
   type LiveVoiceTransportMode,
   type LiveVoiceTurnTranscript,
+  type LiveVoiceUsageSnapshot,
   createVoiceLevelChannel,
   type LiveVoiceLevelChannel,
   type LiveVoiceVisualOutput,
@@ -1189,7 +1193,12 @@ export function useLiveDuplexVoice(
   const playbackBlockedRef = useRef(false);
   const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeTransport, setActiveTransport] = useState<LiveVoiceTransportMode | null>(null);
-  const preferredModel: PreferredLiveVoiceModel = LIVE_VOICE_MODEL;
+  const [visionState, setVisionState] = useState<LiveVisionState>('active');
+  const [liveUsage, setLiveUsage] = useState<LiveVoiceUsageSnapshot | null>(null);
+  const experimentalDuplexEnabled = useExperimentalDuplexEnabled();
+  const preferredModel: PreferredLiveVoiceModel = resolvePreferredLiveVoiceModel(
+    experimentalDuplexEnabled,
+  );
   const preferredVoice = usePreferredLiveVoice();
   const subtitleStyle = useLiveSubtitleStyle();
 
@@ -2184,11 +2193,10 @@ export function useLiveDuplexVoice(
       }
       const samples = decodePcm16ToFloat32(rawPcm);
       if (samples.length === 0) return;
-      // Discard empty or <= 4-byte (<= 2-sample) leading all-zero 24 kHz PCM chunks
+      // Discard leading <= 4-byte (<= 2-sample) all-zero 24 kHz PCM chunks before TTFA & playback
       if (
-        audioDiagRef.current.enqueuedChunks === 0 &&
-        samples.length <= 2 &&
-        samples.every((s) => Math.abs(s) < 1e-6)
+        (audioDiagRef.current.enqueuedChunks === 0 || !sink.isOutputActive()) &&
+        isLeadingZeroPcmChunk(samples)
       ) {
         return;
       }
@@ -2260,7 +2268,8 @@ export function useLiveDuplexVoice(
       // Immediately silence any other open Hi0 tab running Live Voice before dialing a new session
       broadcastLiveVoiceClaim();
 
-      const targetModel: PreferredLiveVoiceModel = LIVE_VOICE_MODEL;
+      const targetModel: PreferredLiveVoiceModel =
+        overrideModel ?? resolvePreferredLiveVoiceModel();
       const claimedPrewarm = isSilentStart ? null : prewarmedMicRef.current;
       if (claimedPrewarm) {
         prewarmedMicRef.current = null;
@@ -3059,6 +3068,37 @@ export function useLiveDuplexVoice(
               if (sendJsonSafe({ type: 'bootstrap.audio_ready' })) {
                 bootstrapAudioReadySentEpochRef.current = myEpoch;
               }
+            }
+            return;
+          }
+          case 'live.vision.state': {
+            const nextState = msg.state;
+            if (
+              nextState === 'active' ||
+              nextState === 'standby' ||
+              nextState === 'paused_privacy'
+            ) {
+              setVisionState(nextState);
+            }
+            return;
+          }
+          case 'live.usage': {
+            const rawUsage = msg.usage;
+            if (rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage)) {
+              const rec = rawUsage as Record<string, unknown>;
+              setLiveUsage({
+                ...(typeof rec.inputTokens === 'number' ? { inputTokens: rec.inputTokens } : {}),
+                ...(typeof rec.outputTokens === 'number' ? { outputTokens: rec.outputTokens } : {}),
+                ...(typeof rec.audioInputTokens === 'number'
+                  ? { audioInputTokens: rec.audioInputTokens }
+                  : {}),
+                ...(typeof rec.audioOutputTokens === 'number'
+                  ? { audioOutputTokens: rec.audioOutputTokens }
+                  : {}),
+                ...(typeof rec.totalTokens === 'number' ? { totalTokens: rec.totalTokens } : {}),
+                ...(typeof rec.partial === 'boolean' ? { partial: rec.partial } : {}),
+                updatedAt: Date.now(),
+              });
             }
             return;
           }
@@ -4115,6 +4155,9 @@ export function useLiveDuplexVoice(
       resumeBlockedAudio,
       activeModel,
       activeTransport,
+      visionState,
+      liveUsage,
+      experimentalDuplexEnabled,
       preferredVoice,
       setPreferredVoice: setPreferredLiveVoice,
       preferredModel,
@@ -4146,10 +4189,12 @@ export function useLiveDuplexVoice(
       clearLiveOutput,
       completeBootstrap,
       errorCode,
+      experimentalDuplexEnabled,
       launchBootstrapMission,
       liveActivityPhase,
       liveOutput,
       liveSources,
+      liveUsage,
       localizedError,
       playbackBlocked,
       preferredModel,
@@ -4170,6 +4215,7 @@ export function useLiveDuplexVoice(
       toggle,
       turnTranscript,
       userCaption,
+      visionState,
       voiceLevelChannel,
     ],
   );
