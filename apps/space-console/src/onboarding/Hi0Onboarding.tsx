@@ -862,6 +862,7 @@ export function Hi0Onboarding({
   const geminiKeyErrorId = useId();
   const geminiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const silentPrewarmStartedRef = useRef(false);
+  const spaceSelectStartedRef = useRef(false);
   const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
     configured: boolean;
     maskedKey?: string;
@@ -1078,6 +1079,14 @@ export function Hi0Onboarding({
     return true;
   });
 
+  useEffect(() => {
+    if (!spaceInitialized) {
+      spaceSelectStartedRef.current = false;
+    }
+  }, [spaceInitialized]);
+
+  const prewarmTargetDir = chosenDir || defaultSpaceDir || '';
+
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
   // the user pastes their Gemini API Key in Act 0.
@@ -1091,8 +1100,15 @@ export function Hi0Onboarding({
       markPrewarmStarted: () => {
         silentPrewarmStartedRef.current = true;
       },
+      hasStartedSpaceSelect: () => spaceSelectStartedRef.current,
+      markSpaceSelectStarted: () => {
+        spaceSelectStartedRef.current = true;
+      },
+      resetSpaceSelectStarted: () => {
+        spaceSelectStartedRef.current = false;
+      },
       spaceInitialized,
-      targetDir: chosenDir || defaultSpaceDir || '',
+      targetDir: prewarmTargetDir,
       selectSpaceDir,
       onSpaceSelected: (resolvedDir) => {
         setChosenDir(resolvedDir);
@@ -1139,7 +1155,7 @@ export function Hi0Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [open, reconfigureMode, spaceInitialized, chosenDir, defaultSpaceDir, onSpaceInitialized]);
+  }, [open, reconfigureMode, spaceInitialized, prewarmTargetDir, onSpaceInitialized]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
@@ -1936,6 +1952,19 @@ export function Hi0Onboarding({
           return;
         }
         if (onStartVoiceBootstrap && directWakeAllowed) {
+          if (!spaceInitialized) {
+            const targetDir = (editingDir ? draftDir : chosenDir || defaultSpaceDir || '').trim();
+            if (targetDir) {
+              const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
+              if (selRes.ok) {
+                const resolvedDir = selRes.spaceDir || targetDir;
+                spaceSelectStartedRef.current = true;
+                setChosenDir(resolvedDir);
+                setDraftDir(resolvedDir);
+                onSpaceInitialized(resolvedDir);
+              }
+            }
+          }
           setWakingToAbyss(true);
           onStartVoiceBootstrap({ runtimeReady: isReady, silent });
         } else {
@@ -1952,17 +1981,23 @@ export function Hi0Onboarding({
       }
     },
     [
+      chosenDir,
+      defaultSpaceDir,
       directWakeAllowed,
+      draftDir,
+      editingDir,
       exiting,
       handleEnterDesktop,
       isReady,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
       onPrepareVoiceBootstrap,
+      onSpaceInitialized,
       onStartVoiceBootstrap,
       reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
+      spaceInitialized,
       t,
       voiceKeyDraft,
     ],

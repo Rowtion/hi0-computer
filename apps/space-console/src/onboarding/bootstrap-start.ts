@@ -205,6 +205,9 @@ export async function runOnboardingPrewarm(options: {
   isCancelled: () => boolean;
   hasStartedPrewarm: () => boolean;
   markPrewarmStarted: () => void;
+  hasStartedSpaceSelect?: () => boolean;
+  markSpaceSelectStarted?: () => void;
+  resetSpaceSelectStarted?: () => void;
   spaceInitialized: boolean;
   targetDir: string;
   selectSpaceDir: (dir: string) => Promise<{ ok: boolean; spaceDir?: string }>;
@@ -220,6 +223,9 @@ export async function runOnboardingPrewarm(options: {
     isCancelled,
     hasStartedPrewarm,
     markPrewarmStarted,
+    hasStartedSpaceSelect,
+    markSpaceSelectStarted,
+    resetSpaceSelectStarted,
     spaceInitialized,
     targetDir,
     selectSpaceDir,
@@ -289,14 +295,10 @@ export async function runOnboardingPrewarm(options: {
 
   if (isCancelled()) return;
 
-  if (vmAlreadyLive) {
-    if (!isBlockedForRecovery(bootData?.bootstrap)) {
-      reconcileLiveVm();
-      return;
-    }
-  }
-
-  if (bootData?.ok && bootData.bootstrap) {
+  const liveVmReadyToReconcile = vmAlreadyLive && !isBlockedForRecovery(bootData?.bootstrap);
+  if (liveVmReadyToReconcile) {
+    reconcileLiveVm();
+  } else if (bootData?.ok && bootData.bootstrap) {
     onBootstrap(bootData.bootstrap);
     if (bootData.bootstrap.phase !== 'idle' || bootData.bootstrap.needsReboot) {
       onClearWsError();
@@ -307,17 +309,25 @@ export async function runOnboardingPrewarm(options: {
     }
   }
 
-  // Silent prewarm: auto-initialize default visible space dir and start container bootstrap
-  // immediately when bootstrap is idle (or absent) and not blocked for recovery.
+  // Auto-initialize default visible space dir independently of the bootstrap prewarm latch
+  // so an empty targetDir on mount or a transient failure never permanently blocks space selection.
+  const trimmedTargetDir = targetDir.trim();
+  if (!spaceInitialized && trimmedTargetDir && !(hasStartedSpaceSelect?.() ?? false)) {
+    markSpaceSelectStarted?.();
+    const selRes = await selectSpaceDir(trimmedTargetDir).catch(() => ({ ok: false as const }));
+    if (!isCancelled() && selRes.ok) {
+      onSpaceSelected(selRes.spaceDir || trimmedTargetDir);
+    } else {
+      resetSpaceSelectStarted?.();
+    }
+  }
+
+  if (isCancelled() || liveVmReadyToReconcile) return;
+
+  // Silent prewarm: start container bootstrap immediately when bootstrap is idle (or absent)
+  // and not blocked for recovery.
   if (!hasStartedPrewarm()) {
     markPrewarmStarted();
-    const trimmedTargetDir = targetDir.trim();
-    if (!spaceInitialized && trimmedTargetDir) {
-      const selRes = await selectSpaceDir(trimmedTargetDir).catch(() => ({ ok: false as const }));
-      if (!isCancelled() && selRes.ok) {
-        onSpaceSelected(selRes.spaceDir || trimmedTargetDir);
-      }
-    }
     if (!isCancelled()) {
       onConfirmed();
       const initialPhase = bootData?.bootstrap?.phase;
