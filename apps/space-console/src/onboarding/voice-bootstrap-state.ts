@@ -216,7 +216,7 @@ export function shouldPersistOnboardingOnPhaseChange(input: {
 
 interface DockedMissionUserCaptionLike {
   text: string;
-  final: boolean;
+  final?: boolean;
   updatedAt: number;
 }
 
@@ -233,14 +233,15 @@ export function shouldDismissDockedMissions(input: {
 }): 'user_speech' | 'backdrop_occluded' | null {
   if (input.bootstrapPhase !== 'docked_missions') return null;
   const caption = input.userCaption;
+  const isFinal = caption !== null && caption.final !== false;
   const isNewUserCaption =
     caption !== null &&
     (input.userCaptionBaseline === null ||
-      caption !== input.userCaptionBaseline &&
+      (caption !== input.userCaptionBaseline &&
         (caption.updatedAt !== input.userCaptionBaseline.updatedAt ||
           caption.text !== input.userCaptionBaseline.text ||
-          caption.final !== input.userCaptionBaseline.final));
-  if (isNewUserCaption && caption.final && caption.text.trim().length > 0) {
+          caption.final !== input.userCaptionBaseline.final)));
+  if (isNewUserCaption && isFinal && caption.text.trim().length > 0) {
     return 'user_speech';
   }
   if (!input.backdropOccludedBaseline && input.backdropOccluded) {

@@ -890,7 +890,7 @@ test('docked_missions pills dismiss on finalized user speech, desktop occlusion,
   const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
   const voiceSrc = readFileSync(resolve(SRC, 'managed-agent/useLiveDuplexVoice.ts'), 'utf8');
   assert.ok(dockSrc.includes('shouldDismissDockedMissions('));
-  assert.ok(dockSrc.includes('liveVoice.completeBootstrap({ userTranscript: liveVoice.userCaption?.text })'));
+  assert.ok(dockSrc.includes('liveVoice.completeBootstrap({ userTranscript: liveVoice.finalizedUserTurn?.text })'));
   const submitIdx = dockSrc.indexOf('const submitWithMode = useCallback(');
   const handleSubmitIdx = dockSrc.indexOf('const handleSubmit = useCallback(');
   const submitSlice = dockSrc.slice(submitIdx, handleSubmitIdx);

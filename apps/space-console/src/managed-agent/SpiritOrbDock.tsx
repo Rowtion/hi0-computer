@@ -111,7 +111,7 @@ const INITIAL_LIVE_VOICE_STATE: LiveVoiceRuntimeState = {
   active: false,
   status: 'idle',
   voiceLevelChannel: createVoiceLevelChannel(0),
-  userCaption: null,
+  finalizedUserTurn: null,
   hasAssistantCaption: false,
   turnTranscript: null,
   error: null,
@@ -1112,18 +1112,20 @@ export function SpiritOrbDock({
   // In `docked_missions`, dismiss the optional try-me mission pills and exit Live Voice bootstrap
   // mode as soon as the user speaks a finalized turn or opens a desktop window (`backdropOccluded`).
   const dockedMissionsEnteredRef = useRef(false);
-  const dockedMissionsUserCaptionBaselineRef = useRef<LiveVoiceCaption | null>(null);
+  const dockedMissionsUserTurnBaselineRef = useRef<{ text: string; updatedAt: number } | null>(
+    null,
+  );
   const dockedMissionsBackdropBaselineRef = useRef(false);
   useEffect(() => {
     if (bootstrapPhase !== 'docked_missions') {
       dockedMissionsEnteredRef.current = false;
-      dockedMissionsUserCaptionBaselineRef.current = null;
+      dockedMissionsUserTurnBaselineRef.current = null;
       dockedMissionsBackdropBaselineRef.current = false;
       return;
     }
     if (!dockedMissionsEnteredRef.current) {
       dockedMissionsEnteredRef.current = true;
-      dockedMissionsUserCaptionBaselineRef.current = liveVoice.userCaption;
+      dockedMissionsUserTurnBaselineRef.current = liveVoice.finalizedUserTurn;
       dockedMissionsBackdropBaselineRef.current = backdropOccluded;
       return;
     }
@@ -1132,13 +1134,13 @@ export function SpiritOrbDock({
     }
     const dismissReason = shouldDismissDockedMissions({
       bootstrapPhase,
-      userCaption: liveVoice.userCaption,
-      userCaptionBaseline: dockedMissionsUserCaptionBaselineRef.current,
+      userCaption: liveVoice.finalizedUserTurn,
+      userCaptionBaseline: dockedMissionsUserTurnBaselineRef.current,
       backdropOccluded,
       backdropOccludedBaseline: dockedMissionsBackdropBaselineRef.current,
     });
     if (dismissReason === 'user_speech') {
-      liveVoice.completeBootstrap({ userTranscript: liveVoice.userCaption?.text });
+      liveVoice.completeBootstrap({ userTranscript: liveVoice.finalizedUserTurn?.text });
       onCompleteVoiceBootstrap?.();
     } else if (dismissReason === 'backdrop_occluded') {
       liveVoice.completeBootstrap();

@@ -21,11 +21,16 @@ import {
 } from './useLiveDuplexVoice';
 import { registerLiveVoiceRuntimeBridge } from './live-voice-bridge-registry';
 
+interface LiveVoiceFinalizedUserTurn {
+  text: string;
+  updatedAt: number;
+}
+
 export interface LiveVoiceRuntimeState {
   active: boolean;
   status: LiveVoiceStatus;
   voiceLevelChannel: LiveVoiceLevelChannel;
-  userCaption: LiveVoiceCaption | null;
+  finalizedUserTurn: LiveVoiceFinalizedUserTurn | null;
   hasAssistantCaption: boolean;
   turnTranscript: LiveVoiceTurnTranscript | null;
   error: string | null;
@@ -135,13 +140,30 @@ export function LiveVoiceRuntimeBridge({
   }, [controllerRef]);
 
   const hasAssistantCaption = Boolean(liveVoice.assistantCaption?.text);
+  const lastFinalizedUserTurnRef = useRef<{ text: string; updatedAt: number } | null>(null);
+  if (!liveVoice.active) {
+    lastFinalizedUserTurnRef.current = null;
+  } else if (liveVoice.userCaption?.final && liveVoice.userCaption.text.trim().length > 0) {
+    const prev = lastFinalizedUserTurnRef.current;
+    if (
+      prev === null ||
+      prev.updatedAt !== liveVoice.userCaption.updatedAt ||
+      prev.text !== liveVoice.userCaption.text
+    ) {
+      lastFinalizedUserTurnRef.current = {
+        text: liveVoice.userCaption.text,
+        updatedAt: liveVoice.userCaption.updatedAt,
+      };
+    }
+  }
+  const finalizedUserTurn = lastFinalizedUserTurnRef.current;
 
   useEffect(() => {
     onStateChangeRef.current({
       active: liveVoice.active,
       status: liveVoice.status,
       voiceLevelChannel: liveVoice.voiceLevelChannel,
-      userCaption: liveVoice.userCaption,
+      finalizedUserTurn,
       hasAssistantCaption,
       turnTranscript: liveVoice.turnTranscript,
       error: liveVoice.error,
@@ -156,7 +178,7 @@ export function LiveVoiceRuntimeBridge({
     liveVoice.active,
     liveVoice.status,
     liveVoice.voiceLevelChannel,
-    liveVoice.userCaption,
+    finalizedUserTurn,
     hasAssistantCaption,
     liveVoice.turnTranscript,
     liveVoice.error,
