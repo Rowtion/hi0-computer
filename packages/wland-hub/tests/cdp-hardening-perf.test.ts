@@ -1672,7 +1672,7 @@ test('OBSERVE_EXPRESSION matches multi-word queries across <br>/inline children 
   assert.equal(beyondCapInnerTextReads, 0);
 });
 
-test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across light DOM, shadow DOM, and iframes', () => {
+test('OBSERVE_EXPRESSION uses scope text pre-check and leaf-container selector across light DOM, shadow DOM, and iframes', () => {
   let nonMatchingInnerTextReads = 0;
 
   const topDoc = makeFakeRoot({
@@ -1804,7 +1804,7 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       topDoc.containerQueryCount += 1;
-      return [];
+      return [lightNonMatch, lightMatch, unmatchedShadowHost, matchedShadowHost];
     }
     return [checkoutBtn];
   };
@@ -1815,7 +1815,7 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       unmatchedShadowRoot.containerQueryCount += 1;
-      return [];
+      return [unmatchedShadowP];
     }
     return [];
   };
@@ -1826,7 +1826,7 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       matchedShadowRoot.containerQueryCount += 1;
-      return [];
+      return [matchedShadowP];
     }
     return [];
   };
@@ -1837,7 +1837,7 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       iframeDoc.containerQueryCount += 1;
-      return [];
+      return [iframeMatch];
     }
     return [];
   };
@@ -1859,15 +1859,15 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
   assert.equal(missRes.nodes.length, 1);
   assert.equal(missRes.nodes[0].role, 'document');
 
-  // Matched query walks topDoc.body + matchedShadowRoot (both via topDoc.createTreeWalker) and iframeDoc.body,
-  // skipping unmatchedShadowRoot via scope pre-check and never calling container querySelectorAll.
+  // Matched query scans leaf containers once per matched scope without invoking SHOW_TEXT TreeWalker,
+  // skipping unmatchedShadowRoot via scope pre-check and reading zero innerText on non-matching candidates.
   const hitRes = runObserveInProcess(topDoc, fakeWindow, 'snap-tw-hit', 60, 'Checkout');
-  assert.equal(topDoc.treeWalkerCount, 2); // topDoc.body + matchedShadowRoot (unmatchedShadowRoot skipped)
-  assert.equal(iframeDoc.treeWalkerCount, 1);
-  assert.equal(topDoc.containerQueryCount, 0);
+  assert.equal(topDoc.treeWalkerCount, 0);
+  assert.equal(iframeDoc.treeWalkerCount, 0);
+  assert.equal(topDoc.containerQueryCount, 1);
   assert.equal(unmatchedShadowRoot.containerQueryCount, 0);
-  assert.equal(matchedShadowRoot.containerQueryCount, 0);
-  assert.equal(iframeDoc.containerQueryCount, 0);
+  assert.equal(matchedShadowRoot.containerQueryCount, 1);
+  assert.equal(iframeDoc.containerQueryCount, 1);
   assert.equal(nonMatchingInnerTextReads, 0);
   assert.deepEqual(
     hitRes.nodes.map((n) => ({ tag: n.tag, text: n.text, x: n.x, y: n.y })),
@@ -1880,8 +1880,9 @@ test('OBSERVE_EXPRESSION uses scope text pre-check and text TreeWalker across li
   );
 });
 
-test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCRIPT skipping, and 12-match cap', () => {
+test('OBSERVE_EXPRESSION leaf-container selector handles multi-word <br>/inline children, SCRIPT wrapper exclusion, regex metacharacters, and 12-match cap', () => {
   let beyondCapInnerTextReads = 0;
+  let childCountSkipInnerTextReads = 0;
 
   const topDoc = makeFakeRoot({ textContent: null, enableTreeWalker: true });
 
@@ -1915,7 +1916,7 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
     ownerDocument: topDoc,
   });
 
-  // <div><script>const s = "Checkout Summary";</script></div> must not match via script text node
+  // <div><script>const s = "Checkout Summary";</script></div> must not match via empty innerText fallback
   const scriptWrapper = makeFakeEl({
     tagName: 'div',
     textContent: 'const s = "Checkout Summary";',
@@ -1930,8 +1931,22 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
     ownerDocument: topDoc,
   });
 
+  // Element with childElementCount > 2 must skip before innerText read even if children array is empty
+  const deepChildCountDiv = Object.assign(
+    makeFakeEl({
+      tagName: 'div',
+      textContent: 'Checkout Summary wrapper',
+      childrenCount: 0,
+      onInnerTextRead: () => {
+        childCountSkipInnerTextReads += 1;
+      },
+      ownerDocument: topDoc,
+    }),
+    { childElementCount: 3 },
+  );
+
   topDoc.body = {
-    textContent: 'CheckoutSummary CheckoutSummary const s = "Checkout Summary";',
+    textContent: 'CheckoutSummary CheckoutSummary const s = "Checkout Summary"; Checkout Summary wrapper',
     textNodes: [
       { nodeValue: 'Checkout', parentElement: brParagraph },
       { nodeValue: 'Summary', parentElement: brParagraph },
@@ -1943,11 +1958,11 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
   topDoc.querySelectorAll = (sel: string) => {
     if (sel === '*') {
       topDoc.starQueryCount += 1;
-      return [brParagraph, inlineDiv, spanCheckout, spanSummary, scriptWrapper, nestedScript];
+      return [brParagraph, inlineDiv, spanCheckout, spanSummary, scriptWrapper, nestedScript, deepChildCountDiv];
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       topDoc.containerQueryCount += 1;
-      return [];
+      return [brParagraph, inlineDiv, spanCheckout, spanSummary, scriptWrapper, deepChildCountDiv];
     }
     return [];
   };
@@ -1959,8 +1974,9 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
   };
 
   const multiWordRes = runObserveInProcess(topDoc, fakeWindow, 'snap-tw-mw', 60, 'Checkout Summary');
-  assert.equal(topDoc.treeWalkerCount, 1);
-  assert.equal(topDoc.containerQueryCount, 0);
+  assert.equal(topDoc.treeWalkerCount, 0);
+  assert.equal(topDoc.containerQueryCount, 1);
+  assert.equal(childCountSkipInnerTextReads, 0);
   assert.deepEqual(
     multiWordRes.nodes.map((n) => ({ tag: n.tag, text: n.text })),
     [
@@ -1969,7 +1985,33 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
     ],
   );
 
-  // Verify 12-match cap stops TreeWalker traversal and innerText reads after 12 matches
+  // Verify regex metacharacters in anchorToken are properly escaped
+  const regexDoc = makeFakeRoot({ textContent: null });
+  const regexExact = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Price (USD) $19.99 [sale]+',
+    ownerDocument: regexDoc,
+  });
+  const regexFalsePositive = makeFakeEl({
+    tagName: 'span',
+    textContent: 'Price (USD) $19X99 [sale]+',
+    ownerDocument: regexDoc,
+  });
+  regexDoc.body = {
+    textContent: `${regexExact.textContent} ${regexFalsePositive.textContent}`,
+  };
+  regexDoc.querySelectorAll = (sel: string) => {
+    if (sel === '*') return [regexExact, regexFalsePositive];
+    if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') return [regexExact, regexFalsePositive];
+    return [];
+  };
+  const regexRes = runObserveInProcess(regexDoc, fakeWindow, 'snap-regex', 60, 'Price (USD) $19.99 [sale]+');
+  assert.deepEqual(
+    regexRes.nodes.map((n) => n.text),
+    ['Price (USD) $19.99 [sale]+'],
+  );
+
+  // Verify 12-match cap stops candidate scanning and innerText reads after 12 matches
   const capDoc = makeFakeRoot({ textContent: null, enableTreeWalker: true });
   const manyMatches = Array.from({ length: 15 }, (_, idx) =>
     makeFakeEl({
@@ -1992,16 +2034,32 @@ test('OBSERVE_EXPRESSION TreeWalker handles multi-word <br>/inline children, SCR
     }
     if (sel === 'p,span,div,li,td,th,label,h4,h5,h6') {
       capDoc.containerQueryCount += 1;
-      return [];
+      return manyMatches;
     }
     return [];
   };
 
   const capRes = runObserveInProcess(capDoc, fakeWindow, 'snap-tw-cap', 60, 'Checkout');
-  assert.equal(capDoc.treeWalkerCount, 1);
-  assert.equal(capDoc.containerQueryCount, 0);
+  assert.equal(capDoc.treeWalkerCount, 0);
+  assert.equal(capDoc.containerQueryCount, 1);
   assert.equal(capRes.nodes.length, 12);
   assert.equal(beyondCapInnerTextReads, 0);
+});
+
+test('regression: OBSERVE_EXPRESSION query extra-match block does not reintroduce SHOW_TEXT TreeWalker or splitHost scans', () => {
+  const startIdx = OBSERVE_EXPRESSION.indexOf('const { entries, scopes } = deepQueryAllWithScopes(document, selector);');
+  const endIdx = OBSERVE_EXPRESSION.indexOf('const reg = (window.__hi0Refs = window.__hi0Refs || {});');
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected query extra-match block in OBSERVE_EXPRESSION');
+  const extraMatchBlock = OBSERVE_EXPRESSION.slice(startIdx, endIdx);
+
+  assert.equal(extraMatchBlock.includes('createTreeWalker'), false, 'extra-match block must not use TreeWalker');
+  assert.equal(extraMatchBlock.includes('SHOW_TEXT'), false, 'extra-match block must not use NodeFilter.SHOW_TEXT');
+  assert.equal(extraMatchBlock.includes('splitHost'), false, 'extra-match block must not scan splitHost.textContent');
+  assert.ok(extraMatchBlock.includes('new RegExp('), 'extra-match block should precompile an anchor RegExp');
+  assert.ok(
+    extraMatchBlock.includes("scope.root.querySelectorAll('p,span,div,li,td,th,label,h4,h5,h6')"),
+    'extra-match block should scan leaf containers via querySelectorAll',
+  );
 });
 
 test('buildObserveHelperKey is deterministic and versions on expression changes', () => {
