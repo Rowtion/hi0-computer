@@ -497,5 +497,23 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(firedPrompts.length, 1, 'Act 1 greeting must fire strictly once');
     assert.equal(orch.hasAttemptedGreeting, true);
     orch.dispose();
+
+    // Unready transport returning false must stop cleanly after bounded retries (never infinite timer loop)
+    let rejectedCalls = 0;
+    const boundedOrch = new LiveBootstrapOrchestrator({
+      enabled: true,
+      locale: 'en',
+      isCleanedUp: () => false,
+      dispatchWakePrompt: () => {
+        rejectedCalls += 1;
+        return false;
+      },
+    });
+    for (let i = 0; i < 20; i += 1) {
+      boundedOrch.fireAwakeningOnce();
+    }
+    assert.equal(boundedOrch.hasAttemptedGreeting, false);
+    assert.equal(rejectedCalls, 20);
+    boundedOrch.dispose();
   });
 });

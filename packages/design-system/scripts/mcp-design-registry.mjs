@@ -10,7 +10,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -19,6 +19,20 @@ const defaultRepoRoot = resolve(defaultPkgRoot, '..', '..');
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MAX_BODY_BYTES = 64 * 1024;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
+function isLoopbackOrigin(originHeader) {
+  if (!originHeader) return true;
+  try {
+    const parsed = new URL(String(originHeader));
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function buildDesignRegistryCatalog({
   pkgRoot = defaultPkgRoot,
@@ -52,7 +66,9 @@ export function buildDesignRegistryCatalog({
       }
       components.push({
         file: relative(repoRoot, full).replace(/\\/g, '/'),
+        name: ent.name,
         exports: [...new Set(exportsFound)].sort(),
+        source: src,
       });
     }
   }
@@ -71,7 +87,7 @@ export function buildDesignRegistryCatalog({
     ],
   };
 
-  return { tokens, designMd, components, guardrails };
+  return { tokens, designMd, components, guardrails, uiDir };
 }
 
 export function handleDesignMcpRpc(rpcRequest, catalog) {
@@ -144,6 +160,19 @@ export function handleDesignMcpRpc(rpcRequest, catalog) {
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
           },
           {
+            name: 'design_get_component',
+            description: 'Read canonical UI primitive source code from apps/space-console/src/ui by filename or exported symbol.',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Component filename (e.g. "Button.tsx") or exported symbol (e.g. "Button")' },
+              },
+              required: ['name'],
+              additionalProperties: false,
+            },
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+          },
+          {
             name: 'design_get_guardrails',
             description: 'Read canonical Cloud × Abyss + M3 Gemini guardrails and DESIGN.md guidance.',
             inputSchema: {
@@ -188,19 +217,64 @@ export function handleDesignMcpRpc(rpcRequest, catalog) {
 
     if (name === 'design_list_components') {
       const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-      const filtered = q
+      const filtered = (q
         ? catalog.components.filter(
             (c) =>
               c.file.toLowerCase().includes(q) ||
               c.exports.some((sym) => sym.toLowerCase().includes(q)),
           )
-        : catalog.components;
+        : catalog.components
+      ).map(({ file, exports }) => ({ file, exports }));
       return {
         jsonrpc: '2.0',
         id,
         result: {
           content: [{ type: 'text', text: JSON.stringify(filtered, null, 2) }],
           structuredContent: { components: filtered },
+        },
+      };
+    }
+
+    if (name === 'design_get_component') {
+      const target = typeof args.name === 'string' ? args.name.trim() : '';
+      if (!target || target.includes('..') || target.includes('/') || target.includes('\\')) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid component name (must be a canonical ui/ filename or symbol)' },
+        };
+      }
+      const lower = target.toLowerCase();
+      const match = catalog.components.find(
+        (c) =>
+          c.name.toLowerCase() === lower ||
+          c.name.toLowerCase() === `${lower}.tsx` ||
+          c.name.toLowerCase() === `${lower}.ts` ||
+          c.exports.some((sym) => sym.toLowerCase() === lower),
+      );
+      if (!match) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32002, message: `Component not found in canonical UI registry: ${target}` },
+        };
+      }
+      // Double-check containment inside canonical uiDir
+      const resolvedFile = resolve(catalog.uiDir, match.name);
+      if (!resolvedFile.startsWith(`${catalog.uiDir}${sep}`)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Component path outside canonical UI directory' },
+        };
+      }
+      const payload = { file: match.file, exports: match.exports, source: match.source };
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: match.source }],
+          structuredContent: payload,
         },
       };
     }
@@ -280,6 +354,7 @@ export function handleDesignMcpRpc(rpcRequest, catalog) {
       };
     }
     if (uri === 'hi0://design-system/components.json') {
+      const summary = catalog.components.map(({ file, exports }) => ({ file, exports }));
       return {
         jsonrpc: '2.0',
         id,
@@ -288,7 +363,7 @@ export function handleDesignMcpRpc(rpcRequest, catalog) {
             {
               uri,
               mimeType: 'application/json',
-              text: JSON.stringify(catalog.components, null, 2),
+              text: JSON.stringify(summary, null, 2),
             },
           ],
         },
@@ -314,6 +389,19 @@ export function createDesignRegistryServer({
 } = {}) {
   const catalog = buildDesignRegistryCatalog({ pkgRoot, repoRoot });
   const server = createServer((req, res) => {
+    const hostHeader = String(req.headers.host ?? '').trim();
+    if (hostHeader && !LOOPBACK_HOST_RE.test(hostHeader)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: non-loopback Host header rejected' }));
+      return;
+    }
+    const originHeader = req.headers.origin;
+    if (originHeader && !isLoopbackOrigin(originHeader)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: cross-origin request rejected' }));
+      return;
+    }
+
     const urlPath = (req.url ?? '/').split('?')[0];
     if (req.method === 'GET' && urlPath === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });

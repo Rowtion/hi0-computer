@@ -228,4 +228,26 @@ describe('4-Tier Execution Acceleration Stack (Tier 0, Tier 1, Tier 2B)', () => 
       assert.ok(afterInvalid.invalidated_snapshot_ids.includes(snap2));
     }
   });
+
+  it('Tier 1: executeActionBatch with stopOnError=false continues remaining steps and reports ok=false when any step fails', async () => {
+    const executed: string[] = [];
+    const res = await executeActionBatch({
+      sessionId: 'sess_best_effort',
+      stopOnError: false,
+      steps: [
+        { id: 's1', action: 'click', params: { ref: '@e1' } },
+        { id: 's2', action: 'click', params: { ref: '@e_missing' } },
+        { id: 's3', action: 'click', params: { ref: '@e3' } },
+      ],
+      executeStep: async (step) => {
+        executed.push(step.id ?? '');
+        if (step.id === 's2') return { ok: false, error: 'not_found' };
+        return { ok: true };
+      },
+    });
+    assert.deepEqual(executed, ['s1', 's2', 's3']);
+    assert.equal(res.aborted, false);
+    assert.equal(res.ok, false, 'Batch with a failed step must report ok=false even when stopOnError=false');
+    assert.equal(res.completedSteps, 2);
+  });
 });

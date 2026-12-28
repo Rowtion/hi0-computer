@@ -260,4 +260,96 @@ describe('LiveVisionStreamer — event-driven dirty gate, (targetId, seq) cache,
 
     streamer.stop();
   });
+
+  it('never spin-loops when capture returns null or sendVideoFrame rejects, and detects browser tab switches with lower seq', async () => {
+    let captureCount = 0;
+    const commitListeners = new Set<(seq: number) => void>();
+    const shadowEmpty = {
+      windows: () => [],
+      screenshotEncoded: async () => {
+        captureCount += 1;
+        return null;
+      },
+      onCommit: (fn: (seq: number) => void) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    } as unknown as ShadowCompositor;
+
+    let browserSeq = 10;
+    let browserTarget = 'tab_a';
+    let browserBuf = makeJpegBuffer(0x11, 5_000);
+    const frameListeners = new Set<(info: { targetId: string; seq: number }) => void>();
+    let browserRunning = false;
+    let sendAccepts = false;
+    const sentFrames: string[] = [];
+
+    const mockBrowser = {
+      isRunning: () => browserRunning,
+      shouldPreferForDesktopScreenshot: () => browserRunning,
+      getActiveTabId: () => browserTarget,
+      getLatestScreencastJpeg: () =>
+        browserRunning
+          ? {
+              buffer: browserBuf,
+              updatedAt: Date.now(),
+              live: true,
+              capturedAt: Date.now(),
+              targetId: browserTarget,
+              seq: browserSeq,
+            }
+          : null,
+      onScreencastFrame: (fn: (info: { targetId: string; seq: number }) => void) => {
+        frameListeners.add(fn);
+        return () => frameListeners.delete(fn);
+      },
+      cdpCommand: async () => ({ ok: false }),
+    } as unknown as LiveReflexHostBrowserLike;
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_nospin',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => shadowEmpty,
+      hostBrowser: mockBrowser,
+      minIntervalMs: 30,
+      sendVideoFrame: (frame) => {
+        captureCount += 1;
+        if (!sendAccepts) return false;
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    streamer.start();
+    // 1. Emit dirty Wayland commit when stage has 0 windows (capture returns null) -> must NOT spin-loop!
+    for (const fn of commitListeners) fn(1);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(captureCount, 0, 'Empty stage returning null frame must consume dirty seq with zero spin-loop');
+
+    // 2. Browser frame arrives while sendVideoFrame returns false -> must NOT spin-loop at 0ms!
+    browserRunning = true;
+    for (const fn of frameListeners) fn({ targetId: 'tab_a', seq: 10 });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(captureCount <= 2, `Expected bounded attempts when sendVideoFrame rejects, got ${captureCount}`);
+
+    // 3. Accept send, then switch to tab_b with a LOWER seq (seq=2 < 10) -> must detect dirty & push!
+    sendAccepts = true;
+    await new Promise((r) => setTimeout(r, 40));
+    for (const fn of frameListeners) fn({ targetId: 'tab_a', seq: 11 });
+    browserSeq = 11;
+    browserBuf = makeJpegBuffer(0x22, 5_000);
+    await new Promise((r) => setTimeout(r, 50));
+    const afterTabA = sentFrames.length;
+    assert.ok(afterTabA >= 1);
+
+    browserTarget = 'tab_b';
+    browserSeq = 2;
+    browserBuf = makeJpegBuffer(0x77, 5_000);
+    for (const fn of frameListeners) fn({ targetId: 'tab_b', seq: 2 });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentFrames.length, afterTabA + 1, 'Switching to a tab with lower seq must still trigger dirty frame push');
+
+    streamer.stop();
+  });
 });

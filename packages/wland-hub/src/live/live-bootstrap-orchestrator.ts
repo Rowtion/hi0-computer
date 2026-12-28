@@ -13,6 +13,8 @@ export interface LiveBootstrapOrchestratorOptions {
  * (inspired by `openai/openai-live-esp32/startup_greeting.hpp`), permanently eliminating
  * the former 2.6s watchdog double-greeting bug on network jitter.
  */
+const MAX_TRANSPORT_WAIT_RETRIES = 12;
+
 export class LiveBootstrapOrchestrator {
   private readonly locale: 'zh-Hans' | 'en';
   private readonly isCleanedUp: () => boolean;
@@ -22,6 +24,7 @@ export class LiveBootstrapOrchestrator {
   private liveReady = false;
   private clientAudioReady = false;
   private greetingAttempted = false;
+  private transportWaitRetries = 0;
   private quietPauseSent = false;
   private missionStarted = false;
   private waitReadyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -52,6 +55,7 @@ export class LiveBootstrapOrchestrator {
   onLiveReady(): void {
     if (!this.active) return;
     this.liveReady = true;
+    this.transportWaitRetries = 0;
     if (this.greetingAttempted) return;
     if (this.clientAudioReady) {
       this.scheduleAwakening(100);
@@ -87,10 +91,14 @@ export class LiveBootstrapOrchestrator {
     const wakePrompt = this.locale === 'zh-Hans' ? '你好' : 'Hi there';
     const accepted = this.dispatchWakePrompt(wakePrompt);
     if (!accepted) {
-      // Transport not connected yet; retry briefly until transport accepts once
-      this.scheduleAwakening(250);
+      // Transport not connected yet; retry bounded times instead of looping forever
+      if (this.transportWaitRetries < MAX_TRANSPORT_WAIT_RETRIES) {
+        this.transportWaitRetries += 1;
+        this.scheduleAwakening(250);
+      }
       return false;
     }
+    this.transportWaitRetries = 0;
     this.greetingAttempted = true;
     return true;
   }

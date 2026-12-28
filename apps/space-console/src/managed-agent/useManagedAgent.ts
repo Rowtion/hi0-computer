@@ -11,6 +11,7 @@ import {
   reconcileOptimisticMessage,
   sharedThreadStateLedger,
 } from './thread-state-ledger';
+import { sharedHumanInputCoordinator } from './human-input-coordinator';
 import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
@@ -488,7 +489,8 @@ export function applyManagedEventToSnapshot(
     }
     if (existingDetail.messages.some((m) => m.id === msg.id)) return;
     const nextMessages = reconcileOptimisticMessage(existingDetail.messages, msg);
-    sharedThreadStateLedger.recordLiveWrite(sid, ts);
+    // Record live-write watermark on client clock so `requestedAt > lastLiveWriteAt` is clock-domain consistent
+    sharedThreadStateLedger.recordLiveWrite(sid);
     sessionDetails = {
       ...sessionDetails,
       [sid]: {
@@ -517,7 +519,7 @@ export function applyManagedEventToSnapshot(
 
     case 'turn.started': {
       clearSessionHeartbeat();
-      sharedThreadStateLedger.setStreaming(sid, true, ts);
+      sharedThreadStateLedger.setStreaming(sid, true);
       const promptText = ev.userMessage?.text || '';
       patchSummary({
         status: 'running',
@@ -660,7 +662,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'turn.completed': {
-      sharedThreadStateLedger.setStreaming(sid, false, ts);
+      sharedThreadStateLedger.setStreaming(sid, false);
       const curStream = streamingBySession[sid];
       const finalText = ev.message?.text ?? curStream?.text ?? '';
       const turnUsage = ev.usage ?? ev.message?.usage;
@@ -743,6 +745,7 @@ export function applyManagedEventToSnapshot(
     }
 
     case 'turn.failed': {
+      sharedThreadStateLedger.setStreaming(sid, false);
       const errMsg = formatManagedTurnFailureMessage(ev.code, ev.error);
       const isCancelled = Boolean(ev.cancelled) || /cancel|abort/i.test(ev.error || '');
       const nextStatus: ManagedSessionStatus = isCancelled ? 'cancelled' : 'error';
@@ -1222,7 +1225,17 @@ function ensureRunningTurnPoll(sessionId: string, fetchImpl?: typeof fetch): voi
         scheduleNext(delayMs);
         return;
       }
-      void fetchManagedSessionDetail(sessionId);
+      if (sharedHumanInputCoordinator.isHeartbeatSuspended()) {
+        sharedHumanInputCoordinator.enqueueCallback(
+          `turn-poll:${sessionId}`,
+          () => {
+            void fetchManagedSessionDetail(sessionId);
+          },
+          { coalesceKey: `turn-poll:${sessionId}` },
+        );
+      } else {
+        void fetchManagedSessionDetail(sessionId);
+      }
       delayMs = computeNextRunningTurnPollDelayMs(delayMs);
       scheduleNext(delayMs);
     }, waitMs);
@@ -1582,6 +1595,7 @@ export async function fetchManagedSessionDetail(
   fetchImpl?: typeof fetch,
 ): Promise<ManagedSessionDetail | null> {
   if (!sessionId) return null;
+  const requestedAt = Date.now();
   try {
     const res = await hubFetch(
       `/api/managed/sessions/${encodeURIComponent(sessionId)}`,
@@ -1605,18 +1619,21 @@ export async function fetchManagedSessionDetail(
     if (!detail) return null;
     seqGapSessionIds.delete(detail.id);
     hydratedSessionIds.add(detail.id);
-    const isStillActive =
-      detail.status === 'running' ||
-      detail.status === 'waiting_question' ||
-      detail.status === 'waiting_human';
-    if (!isStillActive) {
-      stopRunningTurnPoll(detail.id);
-    }
+    let stopPollAfterMerge = false;
     setSnapshot((prev) => {
-      const mergedDetail = mergeServerSessionDetail(prev.sessionDetails[detail.id], detail);
+      const mergedDetail = mergeServerSessionDetail(prev.sessionDetails[detail.id], detail, {
+        requestedAt,
+        source: 'poll',
+      });
+      const mergedIsStillActive =
+        mergedDetail.status === 'running' ||
+        mergedDetail.status === 'waiting_question' ||
+        mergedDetail.status === 'waiting_human' ||
+        sharedThreadStateLedger.isStreaming(detail.id);
+      stopPollAfterMerge = !mergedIsStillActive;
       let nextStreaming = prev.streamingBySession;
       let nextHeartbeats = prev.heartbeatsBySession;
-      if (!isStillActive) {
+      if (!mergedIsStillActive) {
         if (detail.id in nextStreaming) {
           const copy = { ...nextStreaming };
           delete copy[detail.id];
@@ -1641,6 +1658,9 @@ export async function fetchManagedSessionDetail(
         activeSession: prev.activeSession?.id === detail.id ? mergedDetail : prev.activeSession,
       };
     });
+    if (stopPollAfterMerge) {
+      stopRunningTurnPoll(detail.id);
+    }
     return detail;
   } catch {
     return null;
@@ -1989,6 +2009,7 @@ export async function deleteManagedSession(
     );
     if (!res.ok) return false;
     hydratedSessionIds.delete(id);
+    sharedThreadStateLedger.broadcastReset(id);
     setSnapshot((prev) => {
       const remaining = prev.sessions.filter((s) => s.id !== id);
       const nextDetails = { ...prev.sessionDetails };

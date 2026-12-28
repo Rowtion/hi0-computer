@@ -1,6 +1,7 @@
 import type { LiveVisualOutputPayload } from '../live-output.js';
 import type { LiveSubtitleStylePatch } from '../subtitle-style.js';
 import type { Hi0SystemControlPatch } from '../system-voice.js';
+import type { LivePreconnectPool } from './live-preconnect-pool.js';
 import type { SharedCapabilityRegistry } from '../shared-capabilities.js';
 import type { ManagedLiveExecutionSnapshot } from '../duplex-sidecar.js';
 
@@ -301,8 +302,10 @@ export interface GeminiLiveDuplexTransportOptions {
   model?: LiveVoiceEngineMode;
   /** Lowercase Live Interactions thinking level (`'low'` default on `gemini-live-1`; `'medium'` default on `gemini-live-duplex-1`, where `'minimal'` is rejected). */
   thinkingLevel?: GeminiLiveThinkingLevel;
-  /** Idle standby timeout (seconds) passed via `audio_config.standby_config` on `gemini-live-duplex-1` WebRTC (default 30s). */
+  /** Idle standby timeout (5..60 seconds) passed via `generation_config.audio_config.standby_config` on `gemini-live-duplex-1` WebRTC (default 30s). */
   standbyIdleTimeoutSec?: number;
+  /** Optional two-stage TLS warm-up + single-use pre-created interaction ticket pool. */
+  preconnectPool?: LivePreconnectPool;
   extraSystemInstruction?: string;
   bootstrapMode?: boolean;
   bootstrapLocale?: 'zh-Hans' | 'en';

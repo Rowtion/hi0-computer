@@ -2185,6 +2185,15 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     };
   }
 
+  override async getEnvironment(): Promise<Record<string, unknown>> {
+    const base = await super.getEnvironment();
+    return {
+      ...base,
+      workspacePerformanceAdvisory: evaluateWslWorkspacePerformanceAdvisory(this.workspaceDir),
+      ext4CacheEnv: { ...WSL_EXT4_CACHE_ENV },
+    };
+  }
+
   buildGuestRootSpawnSpec(
     argv: readonly string[],
     options?: GuestRootSpawnOptions,

@@ -126,6 +126,7 @@ export async function executeActionBatch(params: {
   probeUiState?: () => Promise<ActionBatchUiProbeState> | ActionBatchUiProbeState;
   clock?: ElapsedActionClock;
   maxSteps?: number;
+  stopOnError?: boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<ActionBatchResult> {
@@ -133,6 +134,7 @@ export async function executeActionBatch(params: {
   const clock = params.clock ?? new ElapsedActionClock(now);
   const sleep = params.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const maxSteps = Math.max(1, Math.min(20, params.maxSteps ?? 12));
+  const stopOnError = params.stopOnError !== false;
   const boundedSteps = params.steps.slice(0, maxSteps);
   const batchStart = now();
   const outcomes: ActionBatchStepOutcome[] = [];
@@ -186,13 +188,13 @@ export async function executeActionBatch(params: {
         result: { ...res, elapsed_ms: elapsedSincePrev },
         ...(!ok && typeof res.error === 'string' ? { error: res.error } : {}),
       });
-      if (!ok) {
+      if (!ok && stopOnError) {
         return {
           ok: false,
           aborted: true,
           abortedAtIndex: i,
           abortReason: typeof res.error === 'string' ? res.error : 'step_failed',
-          completedSteps: i,
+          completedSteps: outcomes.filter((o) => o.ok).length,
           totalSteps: boundedSteps.length,
           totalElapsedMs: Math.max(0, Math.round(now() - batchStart)),
           elapsed_ms: elapsedSincePrev,
@@ -209,31 +211,34 @@ export async function executeActionBatch(params: {
         id: stepId,
         action: step.action,
         ok: false,
-        aborted: true,
+        aborted: stopOnError,
         elapsed_ms: elapsedSincePrev,
         stepDurationMs: Math.max(0, Math.round(now() - stepStart)),
         error: msg,
       });
-      return {
-        ok: false,
-        aborted: true,
-        abortedAtIndex: i,
-        abortReason: msg,
-        completedSteps: i,
-        totalSteps: boundedSteps.length,
-        totalElapsedMs: Math.max(0, Math.round(now() - batchStart)),
-        elapsed_ms: elapsedSincePrev,
-        steps: outcomes,
-      };
+      if (stopOnError) {
+        return {
+          ok: false,
+          aborted: true,
+          abortedAtIndex: i,
+          abortReason: msg,
+          completedSteps: outcomes.filter((o) => o.ok).length,
+          totalSteps: boundedSteps.length,
+          totalElapsedMs: Math.max(0, Math.round(now() - batchStart)),
+          elapsed_ms: elapsedSincePrev,
+          steps: outcomes,
+        };
+      }
     }
   }
 
   const totalElapsedMs = Math.max(0, Math.round(now() - batchStart));
   const finalElapsed = outcomes.length > 0 ? outcomes[outcomes.length - 1]!.elapsed_ms : 0;
+  const completedSteps = outcomes.filter((o) => o.ok).length;
   return {
-    ok: true,
+    ok: completedSteps === outcomes.length,
     aborted: false,
-    completedSteps: outcomes.length,
+    completedSteps,
     totalSteps: boundedSteps.length,
     totalElapsedMs,
     elapsed_ms: finalElapsed,

@@ -316,29 +316,37 @@ class _UiNamespace:
         return _rpc("ui_act", params)
 
     def batch(self, steps, stop_on_error=True):
-        """Execute a compact multi-step UI action sequence with per-step elapsed_ms and fail-fast abort."""
-        outcomes = []
-        last_ts = time.monotonic()
-        t_start = last_ts
-        for idx, step in enumerate(list(steps)[:20]):
-            now_ts = time.monotonic()
-            elapsed_ms = max(0, int((now_ts - last_ts) * 1000))
-            last_ts = now_ts
-            action = str(step.get("action", "click"))
-            params = dict(step.get("params") or {})
-            method = "ui_type" if action == "type" else ("ui_pointer" if action == "pointer" else "ui_act")
-            payload = params if method != "ui_act" else {"action": action, **params}
-            try:
-                res = _rpc(method, payload)
-                ok = not (isinstance(res, dict) and res.get("ok") is False)
-                outcomes.append({"index": idx, "action": action, "ok": ok, "elapsed_ms": elapsed_ms, "result": res})
-                if not ok and stop_on_error:
-                    return {"ok": False, "aborted": True, "abortedAtIndex": idx, "completedSteps": idx, "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
-            except Exception as err:
-                outcomes.append({"index": idx, "action": action, "ok": False, "elapsed_ms": elapsed_ms, "error": str(err)})
-                if stop_on_error:
-                    return {"ok": False, "aborted": True, "abortedAtIndex": idx, "completedSteps": idx, "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
-        return {"ok": True, "aborted": False, "completedSteps": len(outcomes), "totalElapsedMs": int((time.monotonic() - t_start) * 1000), "steps": outcomes}
+        """Execute a compact multi-step UI action sequence in one Hub round-trip with per-step elapsed_ms, pre-step assertions, and fail-fast abort."""
+        normalized = []
+        for raw in list(steps)[:20]:
+            if not isinstance(raw, dict):
+                continue
+            step_copy = dict(raw)
+            action = str(step_copy.pop("action", "click"))
+            nested_params = step_copy.pop("params", None)
+            params = dict(nested_params) if isinstance(nested_params, dict) else {}
+            entry = {"action": action}
+            for akey in (
+                "id",
+                "assertBefore",
+                "assertUrlContains",
+                "assert_url_contains",
+                "assertTitleContains",
+                "assert_title_contains",
+                "assertRef",
+                "assert_ref",
+                "requireNoActiveDialog",
+                "settleMs",
+                "settle_ms",
+            ):
+                if akey in step_copy:
+                    entry[akey] = step_copy.pop(akey)
+            for k, v in step_copy.items():
+                if k not in params:
+                    params[k] = v
+            entry["params"] = params
+            normalized.append(entry)
+        return _rpc("__hi0_ui_batch__", {"steps": normalized, "stopOnError": bool(stop_on_error)})
 
     def fill(self, target, text, app=None, **extra):
         params = {"action": "fill", "text": text, **extra}

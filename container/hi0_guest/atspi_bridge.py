@@ -188,6 +188,7 @@ class AtspiBridge:
         self._app_cooldowns: dict[str, float] = {}
         self._app_idx_names: dict[int, str] = {}
         self._last_desktop_app_count: int | None = None
+        self._state_diff = AppStateDiffTracker()
 
     def _reconcile_desktop_app_count(self, app_count: int) -> None:
         if (
@@ -582,6 +583,7 @@ class AtspiBridge:
         query: str | None = None,
         include_offscreen: bool = False,
         timeout_sec: float = DEFAULT_OBSERVE_TIMEOUT_SEC,
+        diff: bool = False,
     ) -> dict:
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
         self._acquire_lock(timeout_sec)
@@ -1535,6 +1537,12 @@ class AtspiBridge:
             }
             if modal_blocking and modal_title:
                 out["modalTitle"] = modal_title
+            if diff:
+                diff_pid = target_pid if target_pid is not None else 0
+                diff_win_id = f"{out['appName']}:{picked_win}"
+                out["stateDiff"] = self._state_diff.compute_diff(
+                    diff_pid, diff_win_id, nodes
+                )
             return out
         finally:
             self._lock.release()
@@ -1933,16 +1941,28 @@ class AtspiBridge:
                                 ) from err
                     _check_deadline("set_text")
                     try:
+                        before_val = self._safe_text(target_node)
+                        node_role_l = str(target_node.get_role_name() or "").lower()
+                        is_pw = "password" in node_role_l
                         et = target_node.get_editable_text_iface()
                         if et is not None and Atspi.EditableText.set_text_contents(
                             et, val
                         ):
+                            after_val = self._safe_text(target_node)
+                            type_verification = verify_typed_text(
+                                before_val,
+                                after_val,
+                                val,
+                                is_password=is_pw,
+                                cleared=True,
+                            )
                             return {
                                 "ok": True,
                                 "method": "atspi_editable_text",
                                 "actionName": "set_text_contents",
                                 "bounds": bounds,
                                 "screenBounds": screen_bounds,
+                                "typeVerification": type_verification,
                             }
                     except _ATSPI_ERRORS as err:
                         if self._is_timeout_error(err) or time.monotonic() >= deadline:
@@ -2165,12 +2185,13 @@ def cull_scrollable_rows(
     *,
     margin_px: float = 40.0,
     max_visible: int = 200,
+    assume_sorted: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Culls offscreen rows inside a scrollable container to the visible viewport band.
 
-    Uses binary search on sorted vertical coordinates when rows are monotonically ordered
-    (typical of GTK/Qt/Chromium tables & lists) and falls back to linear clipping otherwise,
-    keeping 5,000+ row containers well under 20ms while preserving 1-row scroll margin.
+    Uses O(log N) binary search when ``assume_sorted=True`` and an exact linear viewport
+    clip pass otherwise (never silently dropping visible rows on sticky-header, grid, or
+    unsorted tables while keeping 5,000+ rows well under 20ms).
 
     Returns ``(visible_rows, culled_count)``.
     """
@@ -2192,20 +2213,8 @@ def cull_scrollable_rows(
         y = float(raw_y)
         return (y, y + h)
 
-    # Probe monotonic top-to-bottom ordering in O(1) across 4 sample points
-    is_monotonic = total >= 32
-    if is_monotonic:
-        sample_indices = (0, total // 3, (2 * total) // 3, total - 1)
-        prev_y = -math.inf
-        for idx in sample_indices:
-            yr = _row_y_range(rows[idx])
-            if yr is None or yr[0] < prev_y:
-                is_monotonic = False
-                break
-            prev_y = yr[0]
-
     visible: list[dict[str, Any]] = []
-    if is_monotonic:
+    if assume_sorted and total >= 32:
         # Binary search for first row whose bottom >= lo_y
         left, right = 0, total
         while left < right:
@@ -2342,6 +2351,7 @@ def verify_typed_text(
     *,
     readable: bool = True,
     is_password: bool = False,
+    cleared: bool = False,
 ) -> dict[str, Any]:
     """3-state TypeVerification (``landed | failed | unverifiable``) for GUI typing."""
     if is_password or not readable or after_value is None:
@@ -2360,6 +2370,14 @@ def verify_typed_text(
             "expectedText": expected,
         }
     before_str = before_value or ""
+    if after_value == before_str and not cleared:
+        return {
+            "status": "failed",
+            "reason": "value_unchanged",
+            "beforeValue": before_str,
+            "afterValue": after_value,
+            "expectedText": expected,
+        }
     if after_value == expected or (
         expected in after_value and after_value != before_str
     ):

@@ -5236,7 +5236,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
     ws.on('message', (raw) => {
       try {
-        const parsed = JSON.parse(raw.toString('utf8')) as { type?: unknown; ts?: unknown };
+        const parsed = parseStrictControlJson<{ type?: unknown; ts?: unknown }>(
+          raw.toString('utf8'),
+          { maxBytes: 16 * 1024, maxDepth: 8, requireObject: true },
+        );
         if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
           sendWebSocketSafely(
             ws,
@@ -5333,7 +5336,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('message', async (raw) => {
       let rawObj: unknown;
       try {
-        rawObj = JSON.parse(raw.toString('utf8'));
+        rawObj = parseStrictControlJson<Record<string, unknown>>(raw.toString('utf8'), {
+          maxBytes: 256 * 1024,
+          requireObject: true,
+        });
       } catch (err) {
         sendWebSocketSafely(
           ws,

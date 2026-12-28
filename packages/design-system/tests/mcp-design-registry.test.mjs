@@ -17,9 +17,15 @@ test('Local read-only HTTP MCP Design Registry serves Cloud × Abyss tokens, UI 
     assert.equal(health.readonly, true);
     assert.match(health.system, /Cloud × Abyss/);
 
-    // 2. Rejects write/mutating HTTP methods cleanly (405)
+    // 2. Rejects write/mutating HTTP methods (405) & cross-origin requests (403)
     const putRes = await fetch(`${baseUrl}/mcp`, { method: 'PUT', body: '{}' });
     assert.equal(putRes.status, 405);
+    const evilOriginRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://evil.example.com' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    assert.equal(evilOriginRes.status, 403);
 
     const rpc = async (method, params = {}) => {
       const res = await fetch(`${baseUrl}/mcp`, {
@@ -37,7 +43,12 @@ test('Local read-only HTTP MCP Design Registry serves Cloud × Abyss tokens, UI 
 
     const toolsList = await rpc('tools/list');
     const names = toolsList.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['design_get_tokens', 'design_list_components', 'design_get_guardrails']);
+    assert.deepEqual(names, [
+      'design_get_tokens',
+      'design_list_components',
+      'design_get_component',
+      'design_get_guardrails',
+    ]);
     for (const tool of toolsList.result.tools) {
       assert.equal(tool.annotations.readOnlyHint, true);
     }
@@ -50,12 +61,25 @@ test('Local read-only HTTP MCP Design Registry serves Cloud × Abyss tokens, UI 
     assert.equal(sigRes.result.structuredContent.signature.glassBlur, '0px');
     assert.equal(sigRes.result.structuredContent.signature.osSurfaceBlur, 'none');
 
-    // 5. List canonical UI components
+    // 5. List canonical UI components & fetch component source (rejecting traversal)
     const compRes = await rpc('tools/call', {
       name: 'design_list_components',
       arguments: { query: 'Button' },
     });
     assert.ok(compRes.result.structuredContent.components.length >= 1);
+
+    const srcRes = await rpc('tools/call', {
+      name: 'design_get_component',
+      arguments: { name: 'Button' },
+    });
+    assert.ok(srcRes.result.structuredContent.source.length > 0);
+    assert.match(srcRes.result.structuredContent.file, /^apps\/space-console\/src\/ui\//);
+
+    const traversalRes = await rpc('tools/call', {
+      name: 'design_get_component',
+      arguments: { name: '../../package.json' },
+    });
+    assert.equal(traversalRes.error?.code, -32602);
 
     // 6. Read guardrails + resources/read
     const guardRes = await rpc('tools/call', {

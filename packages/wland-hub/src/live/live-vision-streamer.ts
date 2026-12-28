@@ -185,6 +185,7 @@ export class LiveVisionStreamer {
   private started = false;
   private lastActivityAt: number;
   private lastSentAt = 0;
+  private lastAttemptAt = 0;
   private lastSentFrameHash = '';
   private lastSentFrameBuffer: Buffer | null = null;
 
@@ -377,8 +378,12 @@ export class LiveVisionStreamer {
     if (browser && typeof browser.onScreencastFrame === 'function') {
       this.hasEventDrivenSource = true;
       this.unsubscribeBrowser = browser.onScreencastFrame(({ targetId, seq }) => {
-        this.latestBrowserTargetId = targetId;
-        this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, seq);
+        if (targetId !== this.latestBrowserTargetId) {
+          this.latestBrowserTargetId = targetId;
+          this.latestBrowserFrameSeq = seq;
+        } else {
+          this.latestBrowserFrameSeq = Math.max(this.latestBrowserFrameSeq, seq);
+        }
         this.scheduleDirtyPush();
       });
     }
@@ -400,7 +405,7 @@ export class LiveVisionStreamer {
     if (this.syncState() !== 'active') return;
     if (!this.isDirty()) return;
 
-    const elapsed = this.now() - this.lastSentAt;
+    const elapsed = this.now() - Math.max(this.lastSentAt, this.lastAttemptAt);
     if (elapsed >= this.minIntervalMs) {
       if (this.throttleTimer) {
         clearTimeout(this.throttleTimer);
@@ -613,6 +618,7 @@ export class LiveVisionStreamer {
 
     let sent = false;
     try {
+      this.lastAttemptAt = this.now();
       const sessionId = this.options.getSessionId();
       const frame = await this.captureCompactStageJpeg(sessionId);
       if (
@@ -621,6 +627,10 @@ export class LiveVisionStreamer {
         !this.options.isConnected() ||
         this.syncState() !== 'active'
       ) {
+        if (!frame) {
+          // Consume captured sequence numbers so an empty/minimized stage never spin-loops
+          this.markSequencesConsumed(capturedWaylandSeq, capturedBrowserTarget, capturedBrowserSeq);
+        }
         return false;
       }
 
@@ -655,9 +665,13 @@ export class LiveVisionStreamer {
       }
       return sent;
     } finally {
-      // If a newer Wayland commit or browser screencast arrived while we were capturing,
-      // schedule a trailing dirty push on the next macrotask AFTER the lease runner clears activeLease.
-      if (this.started && !this.options.isCleanedUp() && this.isDirty()) {
+      // Only schedule a trailing dirty push if a NEWER commit/frame arrived mid-capture
+      // (prevents 0ms CPU spin-loops when capture returns null or sendVideoFrame rejects).
+      const newerEventArrived =
+        this.latestWaylandCommitSeq > capturedWaylandSeq ||
+        this.latestBrowserTargetId !== capturedBrowserTarget ||
+        this.latestBrowserFrameSeq !== capturedBrowserSeq;
+      if (this.started && !this.options.isCleanedUp() && newerEventArrived && this.isDirty()) {
         const trailing = setTimeout(() => {
           this.scheduleDirtyPush();
         }, 0);

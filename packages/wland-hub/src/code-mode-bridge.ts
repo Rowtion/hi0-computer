@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import type { McpToolName } from '@hi0/protocol';
+import { parseStrictControlJson, type McpToolName } from '@hi0/protocol';
 import type { GuestExecSpec } from './vm-driver.js';
 import {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
@@ -532,9 +532,10 @@ export class CodeModeDispatcher {
     if (line.startsWith(CODE_MODE_RPC_PREFIX)) {
       let req: CodeModeRpcRequest & { runId?: string };
       try {
-        req = JSON.parse(line.slice(CODE_MODE_RPC_PREFIX.length)) as CodeModeRpcRequest & {
-          runId?: string;
-        };
+        req = parseStrictControlJson<CodeModeRpcRequest & { runId?: string }>(
+          line.slice(CODE_MODE_RPC_PREFIX.length),
+          { requireObject: true },
+        );
       } catch {
         return;
       }

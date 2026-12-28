@@ -58,6 +58,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  user-select: none;
   border-radius: var(--md-sys-shape-corner-full);
   color: var(--md-sys-color-on-surface-variant);
   background: var(--hi0-os-surface-inner);

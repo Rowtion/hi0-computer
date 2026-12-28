@@ -479,9 +479,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (transportKind === 'webrtc' && caps.supportsStandbyConfig) {
       const rawSec = this.options.standbyIdleTimeoutSec;
       if (rawSec === 0) return undefined;
+      // Google Live Interactions Duplex 1 accepts `idle_timeout_seconds` in [5, 60]
       const idleSec =
         typeof rawSec === 'number' && Number.isFinite(rawSec)
-          ? Math.max(5, Math.min(300, Math.round(rawSec)))
+          ? Math.max(5, Math.min(60, Math.round(rawSec)))
           : DEFAULT_DUPLEX_STANDBY_IDLE_SEC;
       return {
         standby_config: {
@@ -713,6 +714,28 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
     const model = this.resolveLiveModel();
     const voiceName = options.voiceName?.trim() || '';
+
+    // Zero-wait Act 0 pre-created interaction ticket fast path (single-use, TTL + network-gen checked)
+    const precreatedTicket = this.options.preconnectPool?.takeTicket({
+      sessionId: options.sessionId,
+      model,
+      voice: voiceName,
+    });
+    if (precreatedTicket && precreatedTicket.interactionId.trim()) {
+      this.interactionId = precreatedTicket.interactionId.trim();
+      this.activeModel = model;
+      this.activeMode = 'interactions_live';
+      this.hasSessionActivity = false;
+      this.receivedTerminalUsage = false;
+      this.seenUsageDedupeKeys.clear();
+      this.lastUsageTotals = null;
+      return {
+        interactionId: this.interactionId,
+        model,
+        voice: voiceName,
+      };
+    }
+
     const liveThinkingLevel = this.resolveThinkingLevel(model);
     const sysInstruction = this.composeSystemInstruction(model, initialSnapshot, initialExtras);
     const silentSeedInput = this.buildSilentSeedInput(initialExtras);
@@ -736,10 +759,10 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
           store: false,
           system_instruction: sysInstruction,
           ...(silentSeedInput ? { input: silentSeedInput, input_mode: 'silent' } : {}),
-          ...(audioConfig ? { audio_config: audioConfig } : {}),
           generation_config: {
             thinking_level: liveThinkingLevel,
             ...(voiceName ? { speech_config: [{ voice: voiceName }] } : {}),
+            ...(audioConfig ? { audio_config: audioConfig } : {}),
           },
           tools: this.getEffectiveLiveStageTools().map((tool) => ({
             type: 'function',
@@ -1809,6 +1832,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       return;
     }
 
+    const status = typeof msg.status === 'string' ? msg.status.trim().toLowerCase() : '';
+    if (status === 'idle' || status === 'completed') {
+      this.receivedTerminalUsage = true;
+    }
+
     const responseId =
       typeof msg.response_id === 'string' && msg.response_id.trim()
         ? msg.response_id.trim()
@@ -1829,10 +1857,6 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       ...(totalTokens !== undefined ? { totalTokens } : {}),
     };
-    const status = typeof msg.status === 'string' ? msg.status.trim().toLowerCase() : '';
-    if (status === 'idle' || status === 'completed') {
-      this.receivedTerminalUsage = true;
-    }
     if (!sessionId) return;
     this.emit({
       type: 'audio.usage',
@@ -1858,6 +1882,11 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (eventType === 'interaction.status_update') {
       this.emitDeduplicatedUsage(msg, sessionId);
       const status = typeof msg.status === 'string' ? msg.status.trim().toLowerCase() : '';
+      if (status === 'idle' || status === 'completed') {
+        if (this.lastUsageTotals !== null) {
+          this.receivedTerminalUsage = true;
+        }
+      }
       if (status === 'idle' && sessionId) {
         this.emit({
           type: 'audio.turn_idle',

@@ -425,6 +425,13 @@ function validateStrictJsonStructure(
  * - Rejects duplicate object keys and case-colliding security-sensitive keys
  *   (CVE-2026-158226 / CVE-2026-158227).
  */
+function utf8ByteLength(raw: string): number {
+  if (typeof Buffer !== 'undefined' && typeof Buffer.byteLength === 'function') {
+    return Buffer.byteLength(raw, 'utf8');
+  }
+  return new TextEncoder().encode(raw).byteLength;
+}
+
 export function parseStrictControlJson<T = unknown>(
   raw: string,
   opts?: ParseStrictControlJsonOptions,
@@ -434,7 +441,7 @@ export function parseStrictControlJson<T = unknown>(
   }
   const maxBytes = opts?.maxBytes ?? DEFAULT_STRICT_JSON_MAX_BYTES;
   const maxDepth = opts?.maxDepth ?? DEFAULT_STRICT_JSON_MAX_DEPTH;
-  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+  if (utf8ByteLength(raw) > maxBytes) {
     throw new StrictJsonError(
       'STRICT_JSON_TOO_LARGE',
       `JSON payload exceeds ${maxBytes} byte limit`,

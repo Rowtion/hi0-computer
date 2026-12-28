@@ -39,7 +39,11 @@ import {
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
 import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
-import { ElapsedActionClock } from './runtime/tier1-action-batch.js';
+import {
+  ElapsedActionClock,
+  executeActionBatch,
+  type ActionBatchStep,
+} from './runtime/tier1-action-batch.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
 import { validateHostBrowserNavigationUrl } from './host-browser-manager.js';
@@ -1119,6 +1123,168 @@ export function createMcpActionRunner(deps: {
                       });
                     }
                     return { id: rpcReq.id, ok: true, data: { title: phaseTitle } };
+                  }
+
+                  if (rpcReq.method === '__hi0_ui_batch__') {
+                    const batchBlocked = deps.arbiter.guardMcpTool('ui_act');
+                    if (batchBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: batchBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
+                    const rawSteps = Array.isArray(rpcReq.params?.steps) ? rpcReq.params.steps : [];
+                    const stopOnError = rpcReq.params?.stopOnError !== false;
+                    const normalizedSteps: ActionBatchStep[] = [];
+                    for (const raw of rawSteps.slice(0, 20)) {
+                      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+                      const rec = raw as Record<string, unknown>;
+                      const rawAction = typeof rec.action === 'string' ? rec.action.trim() : 'click';
+                      const rawParams =
+                        rec.params && typeof rec.params === 'object' && !Array.isArray(rec.params)
+                          ? ({ ...(rec.params as Record<string, unknown>) } as Record<string, unknown>)
+                          : {};
+                      const assertBeforeInput =
+                        rec.assertBefore && typeof rec.assertBefore === 'object' && !Array.isArray(rec.assertBefore)
+                          ? (rec.assertBefore as Record<string, unknown>)
+                          : undefined;
+                      const urlIncludes =
+                        typeof assertBeforeInput?.urlIncludes === 'string'
+                          ? assertBeforeInput.urlIncludes
+                          : typeof rec.assertUrlContains === 'string'
+                            ? rec.assertUrlContains
+                            : typeof rec.assert_url_contains === 'string'
+                              ? rec.assert_url_contains
+                              : undefined;
+                      const titleIncludes =
+                        typeof assertBeforeInput?.titleIncludes === 'string'
+                          ? assertBeforeInput.titleIncludes
+                          : typeof rec.assertTitleContains === 'string'
+                            ? rec.assertTitleContains
+                            : typeof rec.assert_title_contains === 'string'
+                              ? rec.assert_title_contains
+                              : undefined;
+                      const requireRefPresent =
+                        typeof assertBeforeInput?.requireRefPresent === 'string'
+                          ? assertBeforeInput.requireRefPresent
+                          : typeof rec.assertRef === 'string'
+                            ? rec.assertRef
+                            : typeof rec.assert_ref === 'string'
+                              ? rec.assert_ref
+                              : undefined;
+                      const requireNoActiveDialog =
+                        assertBeforeInput?.requireNoActiveDialog === true ||
+                        rec.requireNoActiveDialog === true;
+                      const settleMs =
+                        typeof rec.settleMs === 'number'
+                          ? rec.settleMs
+                          : typeof rec.settle_ms === 'number'
+                            ? rec.settle_ms
+                            : undefined;
+                      const reservedKeys = new Set([
+                        'id',
+                        'action',
+                        'params',
+                        'assertBefore',
+                        'assertUrlContains',
+                        'assert_url_contains',
+                        'assertTitleContains',
+                        'assert_title_contains',
+                        'assertRef',
+                        'assert_ref',
+                        'requireNoActiveDialog',
+                        'settleMs',
+                        'settle_ms',
+                      ]);
+                      for (const [k, v] of Object.entries(rec)) {
+                        if (!reservedKeys.has(k) && !(k in rawParams)) {
+                          rawParams[k] = v;
+                        }
+                      }
+                      const hasAssertion = Boolean(
+                        urlIncludes || titleIncludes || requireRefPresent || requireNoActiveDialog,
+                      );
+                      normalizedSteps.push({
+                        ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
+                        action: rawAction,
+                        params: rawParams,
+                        ...(hasAssertion
+                          ? {
+                              assertBefore: {
+                                ...(urlIncludes ? { urlIncludes } : {}),
+                                ...(titleIncludes ? { titleIncludes } : {}),
+                                ...(requireRefPresent ? { requireRefPresent } : {}),
+                                ...(requireNoActiveDialog ? { requireNoActiveDialog: true } : {}),
+                              },
+                            }
+                          : {}),
+                        ...(settleMs !== undefined ? { settleMs } : {}),
+                      });
+                    }
+                    const batchResult = await executeActionBatch({
+                      steps: normalizedSteps,
+                      stopOnError,
+                      sessionId: meta?.sessionId ?? 'default',
+                      clock: elapsedActionClock,
+                      probeUiState: async () => {
+                        const obs = await mcpRuntime.executeTool(
+                          'ui_observe',
+                          { maxNodes: 80 },
+                          { userId: osUser.id, sessionId: meta?.sessionId },
+                        );
+                        const d =
+                          obs.ok && obs.data && typeof obs.data === 'object'
+                            ? (obs.data as Record<string, unknown>)
+                            : null;
+                        const nodes = Array.isArray(d?.nodes)
+                          ? (d.nodes as Array<{ ref?: string }>)
+                          : [];
+                        const visibleRefs = new Set(
+                          nodes
+                            .map((n) => (typeof n.ref === 'string' ? n.ref : ''))
+                            .filter(Boolean),
+                        );
+                        return {
+                          ...(typeof d?.url === 'string' ? { url: d.url } : {}),
+                          ...(typeof d?.title === 'string' ? { title: d.title } : {}),
+                          ...(d?.modalBlocking === true
+                            ? {
+                                activeDialog:
+                                  typeof d?.modalTitle === 'string' && d.modalTitle
+                                    ? d.modalTitle
+                                    : 'modal',
+                              }
+                            : {}),
+                          visibleRefs,
+                        };
+                      },
+                      executeStep: async (step) => {
+                        const toolName =
+                          step.action === 'type'
+                            ? 'ui_type'
+                            : step.action === 'pointer'
+                              ? 'ui_pointer'
+                              : 'ui_act';
+                        const payload =
+                          toolName === 'ui_act'
+                            ? { action: step.action, ...(step.params ?? {}) }
+                            : { ...(step.params ?? {}) };
+                        const res = await mcpRuntime.executeTool(toolName, payload, {
+                          userId: osUser.id,
+                          sessionId: meta?.sessionId,
+                        });
+                        return {
+                          ok: res.ok,
+                          ...(res.data !== undefined ? { data: res.data } : {}),
+                          ...(res.error ? { error: res.error.message } : {}),
+                        };
+                      },
+                    });
+                    return { id: rpcReq.id, ok: true, data: batchResult };
                   }
 
                   // Enforce Human-Takeover Privacy Fence (`HUMAN_IN_CONTROL`) on all custom `__hi0_*` RPCs

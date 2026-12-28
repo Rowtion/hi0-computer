@@ -829,6 +829,8 @@ export function createMcpRuntime(options: {
     lastClickAtByRef,
     nextSnapshotId,
     recordSnapshot,
+    validateElementToken,
+    getInvalidatedSnapshotIds,
     recordLastClickAt,
     recordIsolatedWorld,
     recordWindowSensitiveRects,
@@ -2802,7 +2804,7 @@ export function createMcpRuntime(options: {
             ? `atspi:${matchedWin.key}`
             : `atspi:${res.appName ?? reqApp ?? 'default'}:${res.windowTitle || 'main'}`;
           invalidateScopeSnapshots(atspiScopeKey);
-          recordSnapshot(snapId, {
+          const atspiCaptureId = recordSnapshot(snapId, {
             epoch: currentEpoch,
             channel: 'atspi',
             scopeKey: atspiScopeKey,
@@ -2848,6 +2850,7 @@ export function createMcpRuntime(options: {
               bboxAnchor: 'center',
               windowOrigin: { x: winOriginX, y: winOriginY },
               snapshotId: snapId,
+              capture_id: atspiCaptureId,
               appName: res.appName,
               windowTitle: atspiWindowTitle,
               windowId: matchedWin?.key ?? null,
@@ -2872,6 +2875,7 @@ export function createMcpRuntime(options: {
             bboxAnchor: 'center',
             windowOrigin: { x: winOriginX, y: winOriginY },
             snapshotId: snapId,
+            capture_id: atspiCaptureId,
             appName: res.appName,
             windowTitle: atspiWindowTitle,
             windowId: matchedWin?.key ?? null,
@@ -2999,7 +3003,7 @@ export function createMcpRuntime(options: {
           recordWindowSensitiveRects(matchedWin.key, currentEpoch, cdpSensitiveDesktopRects);
         }
 
-        recordSnapshot(snapId, {
+        const cdpCaptureId = recordSnapshot(snapId, {
           epoch: currentEpoch,
           channel: 'cdp',
           scopeKey: cdpScopeKey,
@@ -3033,6 +3037,7 @@ export function createMcpRuntime(options: {
             targetId: resolvedTargetId ?? null,
             ...(effectiveCdpPort !== undefined ? { cdpPort: effectiveCdpPort } : {}),
             snapshotId: snapId,
+            capture_id: cdpCaptureId,
             url: evaluated.value.url,
             title: effectiveTitle,
             viewport: evaluated.value.viewport,
@@ -3056,6 +3061,7 @@ export function createMcpRuntime(options: {
           targetId: resolvedTargetId ?? null,
           ...(effectiveCdpPort !== undefined ? { cdpPort: effectiveCdpPort } : {}),
           snapshotId: snapId,
+          capture_id: cdpCaptureId,
           url: evaluated.value.url,
           title: effectiveTitle,
           ...(safeTextSample ? { textSample: safeTextSample } : {}),
@@ -3078,6 +3084,33 @@ export function createMcpRuntime(options: {
         let cdpPort: number | undefined = reqCdpPort;
 
         let effectiveRef = ref;
+        const rawElementToken =
+          typeof input.element_token === 'string'
+            ? input.element_token
+            : typeof input.elementToken === 'string'
+              ? input.elementToken
+              : undefined;
+        const reqCaptureId =
+          typeof input.capture_id === 'string'
+            ? input.capture_id
+            : typeof input.captureId === 'string'
+              ? input.captureId
+              : undefined;
+        if (rawElementToken !== undefined) {
+          const tokenCheck = validateElementToken(rawElementToken, {
+            consume: true,
+            ...(reqCaptureId ? { requireCaptureId: reqCaptureId } : {}),
+          });
+          if (!tokenCheck.ok) {
+            return makeFail('STALE_REF', tokenCheck.reason, 'reobserve_first', 'not_delivered', {
+              details: {
+                reasonCode: tokenCheck.code,
+                invalidated_snapshot_ids: tokenCheck.invalidated_snapshot_ids,
+              },
+            });
+          }
+          effectiveRef = `${tokenCheck.snapshotId}:${tokenCheck.ref}`;
+        }
         const reqQuery = typeof input.query === 'string' ? input.query.trim() : '';
         if (
           effectiveRef === undefined &&
@@ -3194,14 +3227,24 @@ export function createMcpRuntime(options: {
           snapRecord = parsed ? snapshots.get(parsed.snapId) : undefined;
           const currentEpoch = arbiter.getSnapshot().epoch;
           if (!parsed || !snapRecord || snapRecord.epoch !== currentEpoch) {
-            return makeFail('STALE_REF', `Snapshot ref is missing or expired: ${effectiveRef}`, 'reobserve_first');
+            const invalidated = getInvalidatedSnapshotIds();
+            return makeFail(
+              'STALE_REF',
+              `Snapshot ref is missing or expired: ${effectiveRef}`,
+              'reobserve_first',
+              'not_delivered',
+              invalidated.length > 0 ? { details: { invalidated_snapshot_ids: invalidated } } : undefined,
+            );
           }
           const latestForScope = latestSnapByScope.get(snapRecord.scopeKey);
           if (latestForScope && latestForScope !== parsed.snapId) {
+            const invalidated = getInvalidatedSnapshotIds();
             return makeFail(
               'STALE_REF',
               `Snapshot ref ${effectiveRef} was superseded by ${latestForScope}; call ui_observe again.`,
               'reobserve_first',
+              'not_delivered',
+              invalidated.length > 0 ? { details: { invalidated_snapshot_ids: invalidated } } : undefined,
             );
           }
           resolvedNode = snapRecord.nodes.get(parsed.nodeId);

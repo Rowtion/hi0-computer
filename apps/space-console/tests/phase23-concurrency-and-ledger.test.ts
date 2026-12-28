@@ -9,10 +9,17 @@ import {
 import {
   getStableMessageRowKey,
   reconcileOptimisticMessage,
+  sharedThreadStateLedger,
   ThreadStateLedger,
   type LedgerManagedMessage,
   type ThreadResetBroadcast,
 } from '../src/managed-agent/thread-state-ledger';
+import {
+  applyManagedEventsToStoreForTest,
+  fetchManagedSessionDetail,
+  getManagedAgentSnapshot,
+  resetManagedAgentStoreForTest,
+} from '../src/managed-agent/useManagedAgent';
 
 function makeDetail(
   id: string,
@@ -201,5 +208,71 @@ test('Developer telemetry preference defaults strictly to false', () => {
       configurable: true,
       value: origLocalStorage,
     });
+  }
+});
+
+test('useManagedAgent + sharedThreadStateLedger protects active stream on stale poll and clears streaming on turn.failed', async () => {
+  resetManagedAgentStoreForTest();
+  try {
+    const sid = 'sess_live_integ';
+    const baseTime = Date.now();
+    applyManagedEventsToStoreForTest([
+      {
+        seq: 1,
+        type: 'turn.started',
+        sessionId: sid,
+        timestamp: baseTime,
+        userMessage: {
+          id: 'u_live_1',
+          sessionId: sid,
+          role: 'user',
+          text: 'Run report',
+          createdAt: baseTime,
+        },
+      },
+      {
+        seq: 2,
+        type: 'text.delta',
+        sessionId: sid,
+        timestamp: baseTime + 10,
+        delta: 'Working on report...',
+      },
+    ]);
+
+    assert.equal(sharedThreadStateLedger.isStreaming(sid), true);
+    assert.ok(getManagedAgentSnapshot().streamingBySession[sid]);
+
+    // Stale server poll returning status='idle' MUST NOT clear active streaming state
+    const staleDetail = makeDetail(sid, 'idle', [], baseTime - 500);
+    await fetchManagedSessionDetail(sid, async () =>
+      new Response(JSON.stringify({ ok: true, session: staleDetail }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const afterStalePoll = getManagedAgentSnapshot();
+    assert.equal(afterStalePoll.sessionDetails[sid]?.status, 'running');
+    assert.ok(
+      afterStalePoll.streamingBySession[sid],
+      'Stale poll during active stream must preserve streamingBySession entry',
+    );
+
+    // turn.failed MUST release streaming immunity in sharedThreadStateLedger
+    applyManagedEventsToStoreForTest([
+      {
+        seq: 3,
+        type: 'turn.failed',
+        sessionId: sid,
+        timestamp: baseTime + 50,
+        error: 'upstream timeout',
+      },
+    ]);
+    assert.equal(
+      sharedThreadStateLedger.isStreaming(sid),
+      false,
+      'turn.failed must clear streaming flag so session is never stuck in permanent stream immunity',
+    );
+  } finally {
+    resetManagedAgentStoreForTest();
   }
 });

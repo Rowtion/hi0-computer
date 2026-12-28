@@ -1963,6 +1963,7 @@ export function HostBrowserViewport({
     setKeyboardCaptured(false);
     suppressedActivationKeyRef.current = null;
     imeControllerRef.current?.onBlur(imeInputRef.current);
+    sharedHumanInputCoordinator.endTurnAndFlush();
   };
 
   const handleContextMenu = (ev: React.MouseEvent<HTMLCanvasElement>) => {

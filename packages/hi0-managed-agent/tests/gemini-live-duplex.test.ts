@@ -2533,7 +2533,10 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.equal(createBodies[0]?.model, 'gemini-live-duplex-1');
     const duplexGenCfg = createBodies[0]?.generation_config as Record<string, unknown>;
     assert.equal(duplexGenCfg?.thinking_level, 'medium');
-    assert.equal('audio_config' in (duplexGenCfg ?? {}), false);
+    assert.deepEqual(duplexGenCfg?.audio_config, {
+      standby_config: { idle_timeout_seconds: 30 },
+    });
+    assert.equal('vad_mode' in ((duplexGenCfg?.audio_config as Record<string, unknown>) ?? {}), false);
 
     duplexTransport.handleExternalUpstreamEvent({ event_type: 'output.audio.start' });
     duplexTransport.handleExternalUpstreamEvent({
@@ -4690,11 +4693,12 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       'Abnormal close without terminal usage must emit partial=true usage event',
     );
 
-    // Experimental gemini-live-duplex-1 must reject "minimal" thinking (coercing to "medium") and include standby_config
+    // Experimental gemini-live-duplex-1 must reject "minimal" thinking (coercing to "medium")
+    // and nest `audio_config.standby_config` inside `generation_config` (clamped to [5, 60]s)
     const duplexExp = new GeminiLiveTransport({
       model: 'gemini-live-duplex-1',
       thinkingLevel: 'minimal',
-      standbyIdleTimeoutSec: 30,
+      standbyIdleTimeoutSec: 120,
       fetchImpl: fetchMock,
       resolveCredentials: () => ({
         apiKey: 'AIzaSyWebRtcDuplexKey_01',
@@ -4706,14 +4710,73 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       () => ({ sessionId: 'msess_duplex_rtc', isRunning: false, recentMessages: [] }),
     );
     assert.equal(createBodies[1]?.model, 'gemini-live-duplex-1');
-    assert.equal(
-      (createBodies[1]?.generation_config as Record<string, unknown>)?.thinking_level,
-      'medium',
-    );
-    assert.deepEqual(createBodies[1]?.audio_config, {
-      standby_config: { idle_timeout_seconds: 30 },
+    assert.equal(createBodies[1]?.audio_config, undefined, 'audio_config must be nested inside generation_config');
+    const duplexGenCfg = createBodies[1]?.generation_config as Record<string, unknown>;
+    assert.equal(duplexGenCfg?.thinking_level, 'medium');
+    assert.deepEqual(duplexGenCfg?.audio_config, {
+      standby_config: { idle_timeout_seconds: 60 },
     });
     await duplexExp.detach();
+  });
+
+  it('gemini-live-1 marks terminal usage across deduplicated idle status and consumes preconnectPool tickets', async () => {
+    let fetchCalls = 0;
+    const fetchMock: typeof fetch = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ id: `int_fallback_${fetchCalls}`, status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const pool = new LivePreconnectPool();
+    pool.storeTicket({
+      interactionId: 'int_prewarmed_99',
+      model: 'gemini-live-1',
+      voice: 'Fola',
+      sessionId: 'msess_barge',
+    });
+
+    const live = new GeminiLiveTransport({
+      fetchImpl: fetchMock,
+      preconnectPool: pool,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBargeKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    const events: ManagedDuplexAudioEvent[] = [];
+    live.subscribe((ev) => events.push(ev));
+
+    const prep = await live.prepareWebRtcInteraction(
+      { sessionId: 'msess_barge', voiceName: 'Fola' },
+      () => ({ sessionId: 'msess_barge', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(prep.interactionId, 'int_prewarmed_99');
+    assert.equal(fetchCalls, 0, 'Valid preconnectPool ticket should bypass POST /v1beta/interactions');
+    live.attachWebRtcDataChannelBridge(() => true);
+
+    // Deduplicated usage on in_progress followed by identical cumulative usage on idle must mark terminal
+    live.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      interaction_id: 'int_prewarmed_99',
+      status: 'in_progress',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    live.handleExternalUpstreamEvent({
+      event_type: 'interaction.status_update',
+      interaction_id: 'int_prewarmed_99',
+      status: 'idle',
+      usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
+    });
+    live.handleExternalUpstreamEvent({ event_type: 'interaction.cancelled' });
+    assert.equal(
+      events.some((e) => e.type === 'audio.usage' && e.partial === true),
+      false,
+      'Terminal idle status with matching cumulative usage must not emit spurious partial=true on close',
+    );
+    pool.dispose();
+    await live.detach();
   });
 
   it('LivePreconnectPool rotates warm slots every 10s and enforces single-use ticket TTL and network generation invalidation', async () => {

@@ -133,6 +133,21 @@ class AtspiTier2AccelerationTests(unittest.TestCase):
         unverifiable_canvas = verify_typed_text(None, None, "abc", readable=False)
         self.assertEqual(unverifiable_canvas["status"], "unverifiable")
 
+        # Unchanged text matching expected must fail unless cleared=True
+        failed_same = verify_typed_text("hello", "hello", "hello", cleared=False)
+        self.assertEqual(failed_same["status"], "failed")
+        self.assertEqual(failed_same["reason"], "value_unchanged")
+
+        landed_cleared = verify_typed_text("hello", "hello", "hello", cleared=True)
+        self.assertEqual(landed_cleared["status"], "landed")
+
+    def test_cull_scrollable_rows_preserves_non_monotonic_visible_rows(self) -> None:
+        # Four sample indices (0, 16, 33, 49) appear monotonic, yet index 25 sits inside viewport!
+        rows = [{"ref": f"@r{i}", "y": i * 100.0, "height": 28.0} for i in range(50)]
+        rows[25] = {"ref": "@sticky", "y": 500.0, "height": 28.0}
+        visible, _ = cull_scrollable_rows(rows, 480.0, 560.0, margin_px=10.0)
+        self.assertIn("@sticky", [r["ref"] for r in visible])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
+import { DEFAULT_HI0_HUB_URL, parseStrictControlJson } from '@hi0/protocol';
 import {
   ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
   buildMcpAppResourceDescriptors,
@@ -670,7 +670,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed);
+      parsed = parseStrictControlJson(trimmed);
     } catch {
       sendError(null, -32700, 'Parse error');
       return;
