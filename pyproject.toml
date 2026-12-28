@@ -5,7 +5,7 @@ src = ["container"]
 
 [tool.ruff.lint]
 # Uses Ruff's default strict rule set across container/ without broad ignores.
-extend-select = ["UP015"]
+extend-select = ["W", "B", "I", "UP", "C4", "PIE", "RUF100"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -17,3 +17,6 @@ python_version = "3.13"
 mypy_path = "container"
 ignore_missing_imports = true
 pretty = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
