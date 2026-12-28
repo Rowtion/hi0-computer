@@ -4937,4 +4937,137 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       pool.dispose();
     }
   });
+
+  it('fences WebRTC DataChannel events by bridge attachment, handshakeEpoch, and terminal interaction_id', async () => {
+    let createCount = 0;
+    const fetchMock: typeof fetch = async () => {
+      createCount += 1;
+      return new Response(
+        JSON.stringify({ id: `int_fence_${createCount}`, status: 'idle' }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    };
+
+    const renegotiations: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiations.push(payload),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFenceKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    const prep1 = await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_fence', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_fence', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(prep1.interactionId, 'int_fence_1');
+
+    // Bridge is not yet attached -> external upstream events must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_1',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Attach epoch 1 bridge
+    const sentEpoch1: Record<string, unknown>[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch1.push(payload);
+        return true;
+      },
+      { handshakeEpoch: 1 },
+    );
+
+    // Trigger voice switch -> prepares int_fence_2 and detaches bridge until renegotiation completes
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(renegotiations.length, 1);
+    assert.equal(renegotiations[0]?.interactionId, 'int_fence_2');
+
+    // While bridge is detached during renegotiation, late terminal events must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_1',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Attach epoch 2 bridge
+    const sentEpoch2: Record<string, unknown>[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch2.push(payload);
+        return true;
+      },
+      { emitReady: false, handshakeEpoch: 2 },
+    );
+
+    // Stale attach with epoch 1 must NOT rebind the bridge
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch1.push(payload);
+        return true;
+      },
+      { emitReady: false, handshakeEpoch: 1 },
+    );
+    transport.notifySystemEvent('[Check] active epoch 2 sender');
+    assert.equal(sentEpoch2.length, 1);
+    assert.equal(sentEpoch1.length, 0);
+
+    // Stale epoch 1 event must be ignored
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.completed', interaction_id: 'int_fence_2' },
+      { handshakeEpoch: 1 },
+    );
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Mismatched terminal interaction_id must be ignored for all terminal event variants
+    for (const termType of [
+      'interaction.completed',
+      'interaction.cancelled',
+      'interaction.canceled',
+    ]) {
+      transport.handleExternalUpstreamEvent(
+        { event_type: termType, interaction_id: 'int_fence_1' },
+        { handshakeEpoch: 2 },
+      );
+    }
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // interaction.requires_reconnection detaches the bridge and triggers onWebRtcRenegotiate
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.requires_reconnection' },
+      { handshakeEpoch: 2, interactionId: 'int_fence_2' },
+    );
+    assert.equal(renegotiations.length, 2);
+    assert.equal(renegotiations[1]?.interactionId, 'int_fence_2');
+
+    // Late terminal event with same interaction_id while bridge is detached must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_2',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Re-attach epoch 3 bridge and verify matching epoch + interaction_id closes cleanly
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false, handshakeEpoch: 3 });
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.completed', interaction_id: 'int_fence_2' },
+      { handshakeEpoch: 3, interactionId: 'int_fence_2' },
+    );
+    assert.ok(
+      events.some((e) => e.type === 'audio.closed' && e.closeKind === 'clean'),
+      'Matching epoch and interaction_id terminal event must emit audio.closed cleanly',
+    );
+    await transport.detach();
+  });
 });

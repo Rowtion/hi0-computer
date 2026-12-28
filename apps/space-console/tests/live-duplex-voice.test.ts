@@ -836,6 +836,7 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   assert.deepEqual(openEvents, [{ interactionId: 'int_webrtc_01', renegotiated: false }]);
   assert.deepEqual(signalingOut[1], {
     type: 'webrtc.connected',
+    handshakeEpoch: 1,
     interactionId: 'int_webrtc_01',
   });
 
@@ -848,6 +849,8 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(serverEvents[0]?.event_type, 'function_call');
   assert.equal(signalingOut[2]?.type, 'webrtc.dc_event');
+  assert.equal(signalingOut[2]?.handshakeEpoch, 1);
+  assert.equal(signalingOut[2]?.interactionId, 'int_webrtc_01');
 
   // Outgoing DataChannel event succeeds and enforces 64 KiB SCTP cap
   assert.equal(
@@ -872,6 +875,7 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   createdPcs[1]?.dc?.simulateOpen();
   assert.deepEqual(signalingOut[signalingOut.length - 1], {
     type: 'webrtc.connected',
+    handshakeEpoch: 2,
     interactionId: 'int_webrtc_02',
     announcePrompt: '[System: voice switched]',
   });
@@ -3594,6 +3598,19 @@ test('GeminiLiveWebRtcClient tags webrtc.offer with handshakeEpoch and drops sta
     handshakeEpoch: 2,
   });
   assert.equal(remoteDescs.length, 1);
+
+  // Renegotiate with a higher hub handshakeEpoch adopts at least the hub epoch
+  await client.renegotiate({ interactionId: 'int_epoch_5', handshakeEpoch: 5 });
+  assert.equal(client.handshakeEpoch, 5);
+  assert.equal(signalingOut[signalingOut.length - 1]?.type, 'webrtc.offer');
+  assert.equal(signalingOut[signalingOut.length - 1]?.handshakeEpoch, 5);
+
+  // Stale renegotiate with lower handshakeEpoch is ignored
+  const signalingCountBeforeStale = signalingOut.length;
+  await client.renegotiate({ interactionId: 'int_epoch_3', handshakeEpoch: 3 });
+  assert.equal(client.handshakeEpoch, 5);
+  assert.equal(signalingOut.length, signalingCountBeforeStale);
+
   client.close();
 });
 

@@ -10313,4 +10313,257 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(lastMsgB?.text, 'Check system status');
     wsB.close();
   });
+
+  it('enforces end-to-end WebRTC handshakeEpoch fencing across voice.switch and interaction.requires_reconnection', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-epoch-fence-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'hi0-live-epoch-fence-ws-'));
+    tempDirs.push(baseDir, workspaceDir);
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyEpochFenceKey_01',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      setActive: true,
+    });
+    let createCalls = 0;
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const port = (testHttp.address() as AddressInfo).port;
+    const ctrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => port,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      fetchImpl: (async (url: string | URL) => {
+        const urlStr = String(url);
+        if (urlStr.endsWith(':webrtc')) {
+          return new Response(JSON.stringify({ answer_sdp: 'v=0\r\ns=hub-answer\r\n' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        createCalls += 1;
+        return new Response(
+          JSON.stringify({ id: `int_epoch_fence_${createCalls}`, status: 'idle' }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      }) as typeof fetch,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+    });
+    closers.push(async () => {
+      await ctrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const msgs: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?transport=webrtc&model=gemini-live-1&voice=Aoede`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (ws.readyState === WebSocket.OPEN) ws.close();
+    });
+    ws.on('message', (d, isBinary) => {
+      if (isBinary) return;
+      msgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+
+    // Epoch 1: initial offer -> answer -> connected
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 1,
+        offerSdp: 'v=0\r\ns=offer-1\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 1),
+      2_000,
+      'webrtc.answer epoch 1',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+      }),
+    );
+    await waitForCondition(() => msgs.some((m) => m.type === 'live.ready'), 2_000, 'live.ready');
+
+    // Scenario 1: mid-call voice.switch advances handshakeEpoch -> 2
+    ws.send(JSON.stringify({ type: 'voice.switch', voice: 'Puck', announce: false }));
+    await waitForCondition(
+      () =>
+        msgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_epoch_fence_2',
+        ),
+      2_000,
+      'webrtc.renegotiate for voice.switch',
+    );
+    const renegVoice = msgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_epoch_fence_2',
+    )!;
+    assert.equal(renegVoice.handshakeEpoch, 2);
+
+    // Delayed epoch 1 webrtc.connected and webrtc.dc_event(interaction.completed) must be ignored
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+      }),
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_1',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Stale epoch 1 interaction.completed during voice switch must not close the session',
+    );
+
+    // Complete epoch 2 handshake
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        offerSdp: 'v=0\r\ns=offer-2\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 2),
+      2_000,
+      'webrtc.answer epoch 2',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Late epoch 1 interaction.completed arriving AFTER epoch 2 is connected must also be dropped
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 1,
+        interactionId: 'int_epoch_fence_1',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_1',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Late epoch 1 terminal event after epoch 2 connect must not close the session',
+    );
+
+    // Scenario 2: interaction.requires_reconnection advances handshakeEpoch -> 3 for same interactionId
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        event: { event_type: 'interaction.requires_reconnection' },
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.renegotiate' && m.handshakeEpoch === 3),
+      2_000,
+      'webrtc.renegotiate epoch 3 on requires_reconnection',
+    );
+    const renegReconnect = msgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.handshakeEpoch === 3,
+    )!;
+    assert.equal(renegReconnect.interactionId, 'int_epoch_fence_2');
+
+    // Complete epoch 3 handshake
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.offer',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+        offerSdp: 'v=0\r\ns=offer-3\r\n',
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'webrtc.answer' && m.handshakeEpoch === 3),
+      2_000,
+      'webrtc.answer epoch 3',
+    );
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Delayed epoch 2 terminal event with the SAME interactionId must still be dropped by epoch fencing
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 2,
+        interactionId: 'int_epoch_fence_2',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_2',
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      msgs.some((m) => m.type === 'live.closed'),
+      false,
+      'Delayed epoch 2 interaction.completed with same interactionId must be dropped',
+    );
+
+    // Valid epoch 3 terminal event matching current epoch & interactionId closes cleanly
+    ws.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        handshakeEpoch: 3,
+        interactionId: 'int_epoch_fence_2',
+        event: {
+          event_type: 'interaction.completed',
+          interaction_id: 'int_epoch_fence_2',
+        },
+      }),
+    );
+    await waitForCondition(
+      () => msgs.some((m) => m.type === 'live.closed' && m.closeKind === 'clean'),
+      2_000,
+      'live.closed on valid epoch 3 interaction.completed',
+    );
+    ws.close();
+  });
 });

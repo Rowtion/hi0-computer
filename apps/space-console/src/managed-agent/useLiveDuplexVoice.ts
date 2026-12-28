@@ -2023,6 +2023,18 @@ export function useLiveDuplexVoice(
           }
           case 'webrtc.renegotiate': {
             if (transportModeRef.current !== 'webrtc' || !webrtcClientRef.current) return;
+            const handshakeEpoch =
+              typeof msg.handshakeEpoch === 'number' &&
+              Number.isInteger(msg.handshakeEpoch) &&
+              msg.handshakeEpoch > 0
+                ? msg.handshakeEpoch
+                : undefined;
+            if (
+              handshakeEpoch !== undefined &&
+              handshakeEpoch < webrtcClientRef.current.handshakeEpoch
+            ) {
+              return;
+            }
             const interactionId =
               typeof msg.interactionId === 'string' ? msg.interactionId.trim() : '';
             const announcePrompt =
@@ -2030,6 +2042,7 @@ export function useLiveDuplexVoice(
             if (interactionId) {
               void webrtcClientRef.current.renegotiate({
                 interactionId,
+                ...(handshakeEpoch !== undefined ? { handshakeEpoch } : {}),
                 ...(announcePrompt ? { announcePrompt } : {}),
               });
             }
