@@ -59,9 +59,20 @@ export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-/run/hi0-gui}"
 export PULSE_RUNTIME_PATH="${PULSE_RUNTIME_PATH:-/run/hi0-gui/pulse}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/run/hi0-gui/pulse/native}"
-if [ -z "$(ls -A /usr/lib/*/dri 2>/dev/null || true)" ]; then
+_hi0_gpu_active=0
+case "${HI0_GPU:-auto}" in
+  [Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]|[Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]) ;;
+  *)
+    if [ -f /run/hi0-gui/gpu.json ] && [ ! -L /run/hi0-gui/gpu.json ] && [ -r /run/hi0-gui/gpu.json ] \
+      && grep -Eq '"active"[[:space:]]*:[[:space:]]*true([[:space:]]*[,}]|$)' /run/hi0-gui/gpu.json 2>/dev/null; then
+      _hi0_gpu_active=1
+    fi
+    ;;
+esac
+if [ "$_hi0_gpu_active" -ne 1 ]; then
   export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 fi
+unset _hi0_gpu_active
 
 case ":$PATH:" in
   *":$HI0_USER_APPS_DIR/bin:"*) ;;

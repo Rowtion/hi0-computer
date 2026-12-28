@@ -856,6 +856,133 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 chowned,
             )
 
+    def test_gsk_renderer_gated_on_gpu_json_in_entrypoint_and_profile(self) -> None:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
+            entry_text = f.read()
+        with open(PROFILE_SH, encoding="utf-8") as f:
+            profile_text = f.read()
+
+        self.assertNotIn("/usr/lib/*/dri", entry_text)
+        self.assertNotIn("/usr/lib/*/dri", profile_text)
+        self.assertNotIn("python3", profile_text)
+
+        entry_block = re.search(
+            r"(_hi0_gpu_active=0\n.*?unset _hi0_gpu_active)",
+            entry_text,
+            re.DOTALL,
+        )
+        profile_block = re.search(
+            r"(_hi0_gpu_active=0\n.*?unset _hi0_gpu_active)",
+            profile_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(entry_block)
+        self.assertIsNotNone(profile_block)
+        assert entry_block is not None
+        assert profile_block is not None
+
+        def _eval_snippet(
+            snippet: str,
+            gpu_json_path: str,
+            extra_env: dict[str, str] | None = None,
+        ) -> str:
+            patched = snippet.replace("/run/hi0-gui/gpu.json", gpu_json_path)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp"}
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                [
+                    "sh",
+                    "-eu",
+                    "-c",
+                    f'{patched}\nprintf "%s|%s" "${{GSK_RENDERER-UNSET}}" "${{_hi0_gpu_active-UNSET}}"',
+                ],
+                check=False,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_json = os.path.join(tmp, "gpu.json")
+
+            for label, snippet in (
+                ("entrypoint", entry_block.group(1)),
+                ("profile", profile_block.group(1)),
+            ):
+                # Missing gpu.json -> cairo
+                self.assertEqual(
+                    _eval_snippet(snippet, gpu_json),
+                    "cairo|UNSET",
+                    f"{label}: missing gpu.json",
+                )
+
+                # active: false -> cairo
+                with open(gpu_json, "w", encoding="utf-8") as gf:
+                    json.dump({"active": False, "backend": "software"}, gf, indent=2)
+                self.assertEqual(
+                    _eval_snippet(snippet, gpu_json),
+                    "cairo|UNSET",
+                    f"{label}: active=false",
+                )
+
+                # Malformed gpu.json -> cairo
+                with open(gpu_json, "w", encoding="utf-8") as gf:
+                    gf.write("{broken")
+                self.assertEqual(
+                    _eval_snippet(snippet, gpu_json),
+                    "cairo|UNSET",
+                    f"{label}: malformed gpu.json",
+                )
+
+                # Symlinked gpu.json pointing to active=true -> cairo
+                target = os.path.join(tmp, "real-gpu.json")
+                with open(target, "w", encoding="utf-8") as gf:
+                    json.dump({"active": True, "backend": "d3d12"}, gf, indent=2)
+                os.unlink(gpu_json)
+                os.symlink(target, gpu_json)
+                self.assertEqual(
+                    _eval_snippet(snippet, gpu_json),
+                    "cairo|UNSET",
+                    f"{label}: symlinked gpu.json",
+                )
+                os.unlink(gpu_json)
+
+                # Regular file with active: true -> GSK_RENDERER left unset
+                with open(gpu_json, "w", encoding="utf-8") as gf:
+                    json.dump(
+                        {"available": True, "active": True, "backend": "d3d12"},
+                        gf,
+                        indent=2,
+                    )
+                self.assertEqual(
+                    _eval_snippet(snippet, gpu_json, {"HI0_GPU": "auto"}),
+                    "UNSET|UNSET",
+                    f"{label}: active=true",
+                )
+
+                # HI0_GPU overrides -> cairo
+                for mode in ("software", "off", "0", "false", "SOFTWARE"):
+                    self.assertEqual(
+                        _eval_snippet(snippet, gpu_json, {"HI0_GPU": mode}),
+                        "cairo|UNSET",
+                        f"{label}: HI0_GPU={mode}",
+                    )
+                os.unlink(gpu_json)
+
+            # Interactive profile preserves explicit user GSK_RENDERER override
+            self.assertEqual(
+                _eval_snippet(
+                    profile_block.group(1),
+                    gpu_json,
+                    {"GSK_RENDERER": "gl"},
+                ),
+                "gl|UNSET",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

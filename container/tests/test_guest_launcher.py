@@ -384,9 +384,14 @@ Exec={py_bin}
             server.server_close()
 
     def test_gui_env_wayland_defaults_and_dynamic_gsk_renderer(self) -> None:
-        # No DRI directory present -> GSK_RENDERER=cairo set dynamically
-        empty_glob = os.path.join(self.tmp.name, "no-dri-*", "dri")
-        with mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", empty_glob):
+        gpu_path = os.path.join(self.runtime_dir, "gpu.json")
+        # 1. Missing gpu.json -> GSK_RENDERER=cairo set dynamically
+        with (
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("GSK_RENDERER", None)
+            os.environ.pop("HI0_GPU", None)
             env = guest_launcher._gui_env()
         self.assertEqual(env["GDK_BACKEND"], "wayland")
         self.assertEqual(env["QT_QPA_PLATFORM"], "wayland")
@@ -402,19 +407,99 @@ Exec={py_bin}
         self.assertNotIn("py-tools", env["PATH"])
         self.assertEqual(env.get("GSK_RENDERER"), "cairo")
 
-        # Non-empty DRI directory present -> GSK_RENDERER is NOT forced to cairo
+        # 2. active=false with Mesa DRI files present -> still forces GSK_RENDERER=cairo
         dri_dir = os.path.join(self.tmp.name, "usr-lib", "x86_64-linux-gnu", "dri")
         os.makedirs(dri_dir, exist_ok=True)
         with open(os.path.join(dri_dir, "libdril_dri.so"), "wb") as f:
             f.write(b"\x7fELF")
-        dri_glob = os.path.join(self.tmp.name, "usr-lib", "*", "dri")
+        with open(gpu_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "mode": "auto",
+                    "available": False,
+                    "active": False,
+                    "backend": "software",
+                },
+                f,
+            )
         with (
-            mock.patch.object(guest_launcher, "DRI_GLOB_PATTERN", dri_glob),
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
             mock.patch.dict(os.environ, {}, clear=False),
         ):
             os.environ.pop("GSK_RENDERER", None)
-            env_dri = guest_launcher._gui_env()
-        self.assertNotIn("GSK_RENDERER", env_dri)
+            os.environ.pop("HI0_GPU", None)
+            env_inactive = guest_launcher._gui_env()
+        self.assertEqual(env_inactive.get("GSK_RENDERER"), "cairo")
+
+        # 3. Malformed gpu.json -> falls back safely to GSK_RENDERER=cairo
+        with open(gpu_path, "w", encoding="utf-8") as f:
+            f.write("{not-valid-json")
+        with (
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("GSK_RENDERER", None)
+            os.environ.pop("HI0_GPU", None)
+            env_malformed = guest_launcher._gui_env()
+        self.assertEqual(env_malformed.get("GSK_RENDERER"), "cairo")
+
+        # 4. Symlinked gpu.json -> ignored and falls back safely to GSK_RENDERER=cairo
+        real_active = os.path.join(self.tmp.name, "real-gpu.json")
+        with open(real_active, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "mode": "auto",
+                    "available": True,
+                    "active": True,
+                    "backend": "d3d12",
+                    "wslLibDir": "/usr/lib/wsl/lib",
+                },
+                f,
+            )
+        os.unlink(gpu_path)
+        os.symlink(real_active, gpu_path)
+        with (
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("GSK_RENDERER", None)
+            os.environ.pop("HI0_GPU", None)
+            env_symlink = guest_launcher._gui_env()
+        self.assertEqual(env_symlink.get("GSK_RENDERER"), "cairo")
+        os.unlink(gpu_path)
+
+        # 5. Active d3d12 gpu.json -> GSK_RENDERER stays unset, d3d12 env applied
+        with open(gpu_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "mode": "auto",
+                    "available": True,
+                    "active": True,
+                    "backend": "d3d12",
+                    "wslLibDir": "/usr/lib/wsl/lib",
+                },
+                f,
+            )
+        with (
+            mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
+            mock.patch.dict(os.environ, {"HI0_GPU": "auto"}, clear=False),
+        ):
+            os.environ.pop("GSK_RENDERER", None)
+            env_hw = guest_launcher._gui_env()
+        self.assertNotIn("GSK_RENDERER", env_hw)
+        self.assertEqual(env_hw.get("GALLIUM_DRIVER"), "d3d12")
+
+        # 6. HI0_GPU software overrides beat an active d3d12 gpu.json
+        for override in ("software", "off", "0", "false"):
+            with (
+                mock.patch.object(guest_launcher, "GPU_STATUS_PATH", gpu_path),
+                mock.patch.dict(os.environ, {"HI0_GPU": override}, clear=False),
+            ):
+                os.environ.pop("GSK_RENDERER", None)
+                os.environ.pop("GALLIUM_DRIVER", None)
+                env_override = guest_launcher._gui_env()
+            self.assertEqual(env_override.get("GSK_RENDERER"), "cairo")
+            self.assertNotIn("GALLIUM_DRIVER", env_override)
 
     def test_parse_proc_stat_filters_zombies(self) -> None:
         self.assertEqual(
@@ -973,6 +1058,10 @@ Exec={plain_bin} --foo %U
             sw = guest_launcher.read_gpu_status()
             self.assertFalse(sw["active"])
             self.assertEqual(sw["backend"], "software")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GSK_RENDERER", None)
+                os.environ.pop("HI0_GPU", None)
+                self.assertEqual(guest_launcher._gui_env().get("GSK_RENDERER"), "cairo")
 
             # 2. WSL2 /dev/dxg available -> upgrades Mesa & Blender env to d3d12
             with open(gpu_path, "w", encoding="utf-8") as f:
@@ -990,6 +1079,7 @@ Exec={plain_bin} --foo %U
                     f,
                 )
             with mock.patch.dict(os.environ, {"HI0_GPU": "auto"}, clear=False):
+                os.environ.pop("GSK_RENDERER", None)
                 hw = guest_launcher.read_gpu_status()
                 self.assertTrue(hw["active"])
                 self.assertEqual(hw["backend"], "d3d12")
@@ -1007,15 +1097,22 @@ Exec={plain_bin} --foo %U
                 self.assertIn("/usr/lib/wsl/lib", upgraded["LD_LIBRARY_PATH"])
                 self.assertIn("/usr/lib/wsl/lib", upgraded["PATH"])
 
+                gui_hw = guest_launcher._gui_env()
+                self.assertNotIn("GSK_RENDERER", gui_hw)
+                self.assertEqual(gui_hw["GALLIUM_DRIVER"], "d3d12")
+                self.assertIn("/usr/lib/wsl/lib", gui_hw["LD_LIBRARY_PATH"])
+
                 st = guest_launcher.status_payload()
                 self.assertEqual(st["gpu"]["backend"], "d3d12")
                 self.assertTrue(st["gpu"]["active"])
 
             # 3. Runtime override HI0_GPU=software disables GPU cleanly
             with mock.patch.dict(os.environ, {"HI0_GPU": "software"}, clear=False):
+                os.environ.pop("GSK_RENDERER", None)
                 forced_sw = guest_launcher.read_gpu_status()
                 self.assertFalse(forced_sw["active"])
                 self.assertEqual(forced_sw["backend"], "software")
+                self.assertEqual(guest_launcher._gui_env().get("GSK_RENDERER"), "cairo")
 
     def test_atspi_observe_skips_collapsed_menus_and_uses_bfs_while_query_finds_menu_items(
         self,
