@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { createSandboxKernelTools } from '@hi0/managed-agent';
 import type { ActivityEntry, HubServerEvent } from '@hi0/protocol';
 import { WebSocketServer } from 'ws';
@@ -25,6 +26,7 @@ import {
 } from '../src/image-codec.js';
 import { InputArbiter } from '../src/index.js';
 import { createManagedAgentHost } from '../src/managed-agent-host.js';
+import { READ_PAGE_SUMMARY_EXPR, type RawDomPageSummary } from '../src/managed-live-reflex.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
 import { createMcpRuntime, type McpVmController } from '../src/mcp-runtime.js';
 import {
@@ -2781,4 +2783,206 @@ test('pre-encode RGBA masking + single JPEG pass beats legacy PNG encode + redac
     shutdownJpegWorker();
     shutdownPngWorker();
   }
+});
+
+interface MockDomNode {
+  nodeType: number;
+  tagName?: string;
+  nodeValue?: string;
+  attrs?: Record<string, string>;
+  parentNode: MockDomNode | null;
+  firstChild: MockDomNode | null;
+  nextSibling: MockDomNode | null;
+  childNodes: MockDomNode[];
+  innerText?: string;
+  cloneNode?: (deep?: boolean) => MockDomNode;
+  getAttribute?: (name: string) => string | null;
+}
+
+function createMockElement(
+  tagName: string,
+  children: MockDomNode[] = [],
+  attrs: Record<string, string> = {},
+): MockDomNode {
+  const el: MockDomNode = {
+    nodeType: 1,
+    tagName,
+    attrs,
+    parentNode: null,
+    firstChild: null,
+    nextSibling: null,
+    childNodes: [],
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name]! : null;
+    },
+  };
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]!;
+    child.parentNode = el;
+    child.nextSibling = i + 1 < children.length ? children[i + 1]! : null;
+    el.childNodes.push(child);
+  }
+  el.firstChild = el.childNodes[0] ?? null;
+  return el;
+}
+
+function createMockText(text: string, onRead?: () => void): MockDomNode {
+  const node: MockDomNode = {
+    nodeType: 3,
+    parentNode: null,
+    firstChild: null,
+    nextSibling: null,
+    childNodes: [],
+  };
+  if (onRead) {
+    Object.defineProperty(node, 'nodeValue', {
+      enumerable: true,
+      get() {
+        onRead();
+        return text;
+      },
+    });
+  } else {
+    node.nodeValue = text;
+  }
+  return node;
+}
+
+function evalReadPageSummary(body: MockDomNode, opts?: { title?: string; url?: string }): RawDomPageSummary {
+  const location = {
+    href: opts?.url ?? 'https://example.com/feed',
+    hostname: 'example.com',
+  };
+  const document = {
+    readyState: 'complete',
+    title: opts?.title ?? 'Headingless Page',
+    body,
+    querySelectorAll: () => [],
+  };
+  const window = {
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', opacity: '1' }),
+  };
+  return runInNewContext(READ_PAGE_SUMMARY_EXPR, { document, location, window, URL }) as RawDomPageSummary;
+}
+
+test('READ_PAGE_SUMMARY_EXPR skips excluded tags/roles, bounds textPreview at 1100 chars, and never calls document.body.cloneNode', () => {
+  let cloneCalls = 0;
+  let excludedDescendantReads = 0;
+  let trailingTailReads = 0;
+
+  const excludedChildren: MockDomNode[] = [
+    createMockElement('SCRIPT', [createMockText('script-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('STYLE', [createMockText('style-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('NOSCRIPT', [createMockText('noscript-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('TEMPLATE', [createMockText('template-noise', () => { excludedDescendantReads += 1; })]),
+    // HTML5 DOM reports lowercase tagName for SVG elements
+    createMockElement('svg', [createMockElement('text', [createMockText('svg-noise', () => { excludedDescendantReads += 1; })])]),
+    createMockElement('HEADER', [createMockText('header-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('NAV', [createMockText('nav-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('FOOTER', [createMockText('footer-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('ASIDE', [createMockText('aside-noise', () => { excludedDescendantReads += 1; })]),
+    createMockElement('DIV', [createMockText('role-nav-noise', () => { excludedDescendantReads += 1; })], { role: 'navigation' }),
+    createMockElement('DIV', [createMockText('role-banner-noise', () => { excludedDescendantReads += 1; })], { role: 'banner' }),
+    createMockElement('DIV', [createMockText('role-contentinfo-noise', () => { excludedDescendantReads += 1; })], { role: 'contentinfo' }),
+  ];
+
+  // Build enough visible body blocks to exceed 1,100 chars, followed by a large tail that must never be visited.
+  const mainBlocks: MockDomNode[] = [
+    createMockElement('DIV', [createMockText('  Alpha   block  ')]),
+    createMockElement('DIV', [createMockText('Beta\n\tblock')]),
+  ];
+  for (let i = 0; i < 30; i += 1) {
+    mainBlocks.push(
+      createMockElement('P', [
+        createMockText(`Segment ${i}: bounded preview content verifying early termination at eleven hundred chars.`),
+      ]),
+    );
+  }
+  for (let i = 0; i < 200; i += 1) {
+    mainBlocks.push(
+      createMockElement('P', [
+        createMockText(`TAIL-SENTINEL-${i}`, () => {
+          trailingTailReads += 1;
+        }),
+      ]),
+    );
+  }
+
+  const body = createMockElement('BODY', [
+    ...excludedChildren,
+    createMockElement('MAIN', mainBlocks),
+  ]);
+  body.innerText = 'fallback-inner-text';
+  body.cloneNode = () => {
+    cloneCalls += 1;
+    throw new Error('document.body.cloneNode must not be called');
+  };
+
+  const summary = evalReadPageSummary(body);
+  assert.equal(cloneCalls, 0, 'document.body.cloneNode must not be called');
+  assert.equal(excludedDescendantReads, 0, 'excluded subtrees must be skipped without reading descendant text nodes');
+  assert.equal(trailingTailReads, 0, 'DOM walk must stop once 1,100 characters are collected');
+
+  const preview = summary.textPreview ?? '';
+  assert.ok(preview.length > 0 && preview.length <= 1100, `expected 1..1100 chars, got ${preview.length}`);
+  assert.equal(preview.length, 1100);
+  assert.ok(preview.startsWith('Alpha block Beta block Segment 0:'), `unexpected preview prefix: ${preview.slice(0, 60)}`);
+  for (const forbidden of [
+    'script-noise',
+    'style-noise',
+    'noscript-noise',
+    'template-noise',
+    'svg-noise',
+    'header-noise',
+    'nav-noise',
+    'footer-noise',
+    'aside-noise',
+    'role-nav-noise',
+    'role-banner-noise',
+    'role-contentinfo-noise',
+    'TAIL-SENTINEL-',
+  ]) {
+    assert.equal(preview.includes(forbidden), false, `excluded token ${forbidden} leaked into textPreview`);
+  }
+});
+
+test('READ_PAGE_SUMMARY_EXPR falls back to document.body.innerText when walk is empty or rejected and handles deep nesting iteratively', () => {
+  // 1. All text inside excluded landmarks -> empty walk -> falls back to document.body.innerText
+  const chromeOnlyBody = createMockElement('BODY', [
+    createMockElement('HEADER', [createMockText('Top Header')]),
+    createMockElement('NAV', [createMockText('Main Nav')]),
+    createMockElement('FOOTER', [createMockText('Bottom Footer')]),
+  ]);
+  chromeOnlyBody.innerText = 'Fallback rendered text from landmarks';
+  chromeOnlyBody.cloneNode = () => {
+    throw new Error('cloneNode must not be called');
+  };
+  const chromeOnlySummary = evalReadPageSummary(chromeOnlyBody);
+  assert.equal(chromeOnlySummary.textPreview, 'Fallback rendered text from landmarks');
+
+  // 2. Rejected pattern in walked text -> falls back to document.body.innerText
+  const rejectedBody = createMockElement('BODY', [
+    createMockElement('DIV', [createMockText('function leakBoot() { return 1; }')]),
+  ]);
+  rejectedBody.innerText = 'Clean rendered fallback copy';
+  const rejectedSummary = evalReadPageSummary(rejectedBody);
+  assert.equal(rejectedSummary.textPreview, 'Clean rendered fallback copy');
+
+  // 3. Both walked text and innerText match rejected pattern -> empty textPreview
+  const bothRejectedBody = createMockElement('BODY', [
+    createMockElement('DIV', [createMockText('<meta name="viewport">')]),
+  ]);
+  bothRejectedBody.innerText = '<meta name="viewport">';
+  const bothRejectedSummary = evalReadPageSummary(bothRejectedBody);
+  assert.equal(bothRejectedSummary.textPreview, '');
+
+  // 4. Deeply nested DOM (5,000 levels) must not overflow the call stack
+  let deepest: MockDomNode = createMockText('Deep leaf payload');
+  for (let i = 0; i < 5_000; i += 1) {
+    deepest = createMockElement('DIV', [deepest]);
+  }
+  const deepBody = createMockElement('BODY', [deepest]);
+  deepBody.innerText = '';
+  const deepSummary = evalReadPageSummary(deepBody);
+  assert.equal(deepSummary.textPreview, 'Deep leaf payload');
 });
