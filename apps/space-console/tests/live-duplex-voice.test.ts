@@ -7765,3 +7765,501 @@ test('LiveVoiceRuntimeBridge isolates caption strings from SpiritOrbDock state a
     '50 transcript.output deltas must trigger at most one hasAssistantCaption state change (false -> true)',
   );
 });
+
+test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.closed and non-fatal live.error, immediate teardown on clean live.closed and fatal live.error', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+
+  interface FakeWsInstance {
+    url: string;
+    binaryType: string;
+    readyState: number;
+    bufferedAmount: number;
+    onopen: (() => void) | null;
+    onmessage: ((ev: MessageEvent) => void) | null;
+    onerror: (() => void) | null;
+    onclose: ((ev: CloseEvent) => void) | null;
+    sent: unknown[];
+    closedWith: Array<{ code?: number; reason?: string }>;
+    send: (data: unknown) => void;
+    close: (code?: number, reason?: string) => void;
+    simulateOpen: () => void;
+    simulateJsonMessage: (msg: Record<string, unknown>) => void;
+    simulateClose: (code: number, reason: string) => void;
+  }
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 6_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  };
+
+  const activeHooks: Array<ReturnType<typeof useLiveDuplexVoice>> = [];
+
+  const setupHarness = (opts?: { configured?: boolean }) => {
+    const sockets: FakeWsInstance[] = [];
+    let openSettingsCalls = 0;
+
+    const createMockStream = () => {
+      let stopped = false;
+      const track = {
+        kind: 'audio',
+        enabled: true,
+        readyState: 'live',
+        onended: null as (() => void) | null,
+        stop: () => {
+          stopped = true;
+          track.readyState = 'ended';
+        },
+      };
+      const stream = {
+        getTracks: () => [track],
+        getAudioTracks: () => [track],
+      } as unknown as MediaStream;
+      return {
+        stream,
+        isStopped: () => stopped,
+      };
+    };
+
+    const mic = createMockStream();
+
+    class FakeWebSocket implements FakeWsInstance {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      url: string;
+      binaryType = 'blob';
+      readyState = FakeWebSocket.CONNECTING;
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      sent: unknown[] = [];
+      closedWith: Array<{ code?: number; reason?: string }> = [];
+
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+      }
+
+      send(data: unknown) {
+        this.sent.push(data);
+      }
+
+      close(code?: number, reason?: string) {
+        this.closedWith.push({ code, reason });
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      simulateOpen() {
+        this.readyState = FakeWebSocket.OPEN;
+        this.onopen?.();
+      }
+
+      simulateJsonMessage(msg: Record<string, unknown>) {
+        this.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent);
+      }
+
+      simulateClose(code: number, reason: string) {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.onclose?.({ code, reason } as CloseEvent);
+      }
+    }
+
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      currentTime = 1.0;
+      destination = {};
+      state: AudioContextState = 'running';
+      onstatechange: (() => void) | null = null;
+
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        this.state = 'closed';
+        return Promise.resolve();
+      }
+      createMediaStreamSource() {
+        return { connect: () => undefined, disconnect: () => undefined };
+      }
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.7,
+          getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createScriptProcessor() {
+        return {
+          onaudioprocess: null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createMediaStreamDestination() {
+        return {
+          stream: { getTracks: () => [], getAudioTracks: () => [] },
+          connect: () => undefined,
+          disconnect: () => undefined,
+        };
+      }
+      createBuffer(channels: number, length: number, sampleRate: number) {
+        const data = new Float32Array(length);
+        return {
+          numberOfChannels: channels,
+          length,
+          sampleRate,
+          duration: length / sampleRate,
+          getChannelData: () => data,
+          copyToChannel: (src: Float32Array) => data.set(src.subarray(0, length)),
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null as unknown,
+          onended: null as (() => void) | null,
+          connect: () => undefined,
+          disconnect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+      createOscillator() {
+        return {
+          type: 'sine',
+          frequency: {
+            setValueAtTime: () => undefined,
+            exponentialRampToValueAtTime: () => undefined,
+          },
+          connect: () => undefined,
+          start: () => undefined,
+          stop: () => undefined,
+        };
+      }
+    }
+
+    const storage = new Map<string, string>();
+    const fakeLocalStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    };
+
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = undefined;
+    (globalThis as { document?: unknown }).document = {
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      AudioContext: FakeAudioContext,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => Promise.resolve(mic.stream),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+    const configured = opts?.configured ?? true;
+    function Harness() {
+      capturedHook = useLiveDuplexVoice({
+        sessionId: 'msess_hub_frame_seq',
+        configured,
+        onOpenAgentSettings: () => {
+          openSettingsCalls += 1;
+        },
+      });
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+    assert.ok(capturedHook, 'useLiveDuplexVoice harness must capture hook result');
+    activeHooks.push(capturedHook);
+
+    return {
+      hook: capturedHook as ReturnType<typeof useLiveDuplexVoice>,
+      sockets,
+      mic,
+      getOpenSettingsCalls: () => openSettingsCalls,
+    };
+  };
+
+  try {
+    // 1. live.closed (closeKind: 'abnormal') followed by WebSocket close 1011 -> schedules retry & recovers
+    {
+      const env = setupHarness();
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+      env.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      await startPromise;
+
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.closed',
+        closeKind: 'abnormal',
+        reason: 'Upstream audio transport dropped',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        0,
+        'Abnormal live.closed must not immediately close the socket from the client side',
+      );
+      assert.ok(
+        env.sockets[0]!.onclose,
+        'Abnormal live.closed must keep nextWs.onclose attached for the following 1011 close',
+      );
+      assert.equal(env.mic.isStopped(), false, 'Mic must stay active across abnormal live.closed');
+
+      env.sockets[0]!.simulateClose(1011, 'Upstream audio transport dropped');
+
+      await waitFor(() => env.sockets.length === 2, 2_500);
+      env.sockets[1]!.simulateOpen();
+      env.sockets[1]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      assert.equal(env.mic.isStopped(), false, 'Mic must remain live after automatic reconnect');
+
+      env.hook.stop();
+      assert.equal(env.mic.isStopped(), true);
+    }
+
+    // 2. live.error (code: 'upstream_error') followed by WebSocket close 1011 -> retries up to budget & tears down on exhaustion
+    {
+      const env = setupHarness();
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+      env.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      await startPromise;
+
+      // First failure schedules retry #1
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.error',
+        code: 'upstream_error',
+        error: 'Gemini upstream dropped',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        0,
+        'Non-fatal upstream_error must not immediately tear down the socket',
+      );
+      assert.ok(
+        env.sockets[0]!.onclose,
+        'Non-fatal upstream_error must preserve nextWs.onclose for the following 1011 close',
+      );
+      env.sockets[0]!.simulateClose(1011, 'Upstream live transport closed abnormally');
+
+      await waitFor(() => env.sockets.length === 2, 2_500);
+      assert.equal(env.mic.isStopped(), false, 'Mic must stay active while retrying upstream_error');
+
+      // Exhaust remaining 2 retries (sockets #2, #3) and final attempt (#4)
+      for (let idx = 1; idx < 4; idx += 1) {
+        await waitFor(() => env.sockets.length > idx, 5_500);
+        env.sockets[idx]!.simulateOpen();
+        env.sockets[idx]!.simulateJsonMessage({
+          type: 'live.error',
+          code: 'upstream_error',
+          error: `Gemini upstream dropped #${idx + 1}`,
+        });
+        env.sockets[idx]!.simulateClose(1011, 'Upstream live transport closed abnormally');
+      }
+
+      assert.equal(env.sockets.length, 4, 'Must attempt initial + 3 bounded retries before exhaustion');
+      assert.equal(env.mic.isStopped(), true, 'Exhaustion must release microphone resources');
+    }
+
+    // 3. live.error (code: 'attach_failed') followed by WebSocket close 1011 -> schedules retry & recovers
+    {
+      const env = setupHarness();
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.error',
+        code: 'attach_failed',
+        error: 'Upstream handshake returned 503',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        0,
+        'Non-fatal attach_failed must not immediately close the socket from the client side',
+      );
+      assert.ok(
+        env.sockets[0]!.onclose,
+        'Non-fatal attach_failed must preserve nextWs.onclose for the Hub 1011 close frame',
+      );
+      env.sockets[0]!.simulateClose(1011, 'Upstream handshake returned 503');
+
+      await waitFor(() => env.sockets.length === 2, 2_500);
+      env.sockets[1]!.simulateOpen();
+      env.sockets[1]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      await startPromise;
+      assert.equal(env.mic.isStopped(), false, 'Recovered session must keep microphone live');
+
+      env.hook.stop();
+      assert.equal(env.mic.isStopped(), true);
+    }
+
+    // 4. live.closed (closeKind: 'clean') followed by WebSocket close 1000 -> immediate teardown, 0 retries
+    {
+      const env = setupHarness();
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+      env.sockets[0]!.simulateJsonMessage({ type: 'live.ready', transport: 'websocket' });
+      await startPromise;
+
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.closed',
+        closeKind: 'clean',
+        reason: 'Session closed',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        1,
+        'Clean live.closed must tear down immediately via releaseAllResources()',
+      );
+      assert.equal(env.sockets[0]!.closedWith[0]?.code, 1000);
+      assert.equal(env.sockets[0]!.onclose, null, 'Clean live.closed must detach nextWs.onclose');
+      assert.equal(env.mic.isStopped(), true, 'Clean live.closed must stop microphone immediately');
+
+      env.sockets[0]!.simulateClose(1000, 'Session closed');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(env.sockets.length, 1, 'Clean live.closed must schedule 0 retries');
+    }
+
+    // 5. live.error (code: 'gemini_api_key_required') followed by close 4400 -> immediate fatal teardown, 0 retries
+    {
+      const env = setupHarness({ configured: false });
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.error',
+        code: 'gemini_api_key_required',
+        error: 'Gemini API key is required for Live Voice.',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        1,
+        'Fatal gemini_api_key_required must tear down immediately via releaseAllResources()',
+      );
+      assert.equal(env.sockets[0]!.closedWith[0]?.code, 1000);
+      assert.equal(env.sockets[0]!.onclose, null, 'Fatal live.error must detach nextWs.onclose');
+      assert.equal(
+        env.getOpenSettingsCalls(),
+        1,
+        'Fatal gemini_api_key_required with configured=false must invoke onOpenAgentSettings',
+      );
+
+      env.sockets[0]!.simulateClose(4400, 'Gemini API key required');
+      await startPromise;
+      assert.equal(env.mic.isStopped(), true, 'Fatal live.error must stop microphone tracks');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(env.sockets.length, 1, 'Fatal live.error must schedule 0 retries');
+    }
+
+    // 6. Verify hook source passes stored lastLiveErrorRef code/reason into handleWebSocketDisconnect
+    //    and clears it on live.ready and releaseAllResources().
+    {
+      const { readFileSync } = await import('node:fs');
+      const { resolve } = await import('node:path');
+      const source = readFileSync(
+        resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+        'utf8',
+      );
+      assert.match(
+        source,
+        /lastLiveErrorRef\.current\s*=\s*\{\s*code,\s*message:\s*errText\s*\}/,
+        'Non-fatal live.error must store code and message in lastLiveErrorRef',
+      );
+      assert.match(
+        source,
+        /errorCode:\s*lastLiveError\.code/,
+        'nextWs.onclose must forward stored lastLiveError.code to supervisor.handleWebSocketDisconnect',
+      );
+      assert.match(
+        source,
+        /case 'live\.ready':[\s\S]{0,120}lastLiveErrorRef\.current\s*=\s*null;/,
+        'live.ready must clear lastLiveErrorRef',
+      );
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
+  }
+});

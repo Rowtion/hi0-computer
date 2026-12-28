@@ -3152,7 +3152,7 @@ export async function runLiveClientSession(
           code: 'attach_failed',
           error: safeErr,
         });
-        await teardownClient();
+        await teardownClient({ code: 1011, reason: safeErr });
       }
       return;
     }
