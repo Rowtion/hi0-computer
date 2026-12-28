@@ -31,7 +31,7 @@ const VIEWPORT_CALL_OPS = new Set([3, 4, 30]);
 // (includes wl_touch CALL 35-38 and browser-to-Wayland HTML DnD CALL 39-40)
 const ACTIVE_VIEWER_OPS = new Set([6, 8, 11, 12, 13, 15, 19, 20, 21, 23, 29, 32, 34, 35, 36, 37, 38, 39, 40]);
 
-export function streamV2FrameLen(buf: Buffer, off: number, total = buf.length): number {
+function streamV2FrameLen(buf: Buffer, off: number, total = buf.length): number {
   const room = total - off;
   if (room < 1) return -1;
   const u32 = (at: number) => (at + 4 <= total ? buf.readUInt32LE(at) : -1);

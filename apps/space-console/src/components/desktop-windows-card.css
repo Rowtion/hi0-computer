@@ -1,0 +1,279 @@
+/* Desktop Stacked Windows — Exact 1:1 Optical Miniature Replicas of Real Foreground Windows */
+
+.hi0-desktop-windows-card {
+  position: fixed;
+  top: calc(var(--space-4) + var(--hi0-win-caption-height, 0px));
+  right: var(--space-4);
+  z-index: 44;
+  width: min(244px, calc(100vw - 88px));
+  padding-left: 34px;
+  box-sizing: content-box;
+  background: transparent;
+  border: 0;
+  color: var(--hi0-ink);
+  font-family: var(--font-ui);
+  pointer-events: auto;
+  user-select: none;
+  animation: hi0-win-stack-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hi0-desktop-windows-card[data-receded='true'] {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-6px) scale(0.96);
+}
+
+@keyframes hi0-win-stack-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.hi0-desktop-windows-card__sr-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hi0-desktop-windows-card__list {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  transition: height 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Miniature Window Sheet (244 × 164 = 1040 × 698 at 0.234615x) */
+.hi0-desktop-windows-card__win {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 164px;
+  box-sizing: border-box;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 76%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+  overflow: hidden;
+  transform-origin: 50% 0%;
+  transform: translate3d(var(--hi0-stack-tx, 0px), var(--hi0-stack-ty, 0px), 0)
+    scale(var(--hi0-stack-scale, 1))
+    rotate(var(--hi0-stack-rot, 0deg));
+  transition:
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 260ms ease,
+    border-color 160ms ease;
+}
+
+.hi0-desktop-windows-card[data-fanned='false'] .hi0-desktop-windows-card__win[data-depth='1'] {
+  filter: brightness(0.84);
+}
+
+.hi0-desktop-windows-card[data-fanned='false'] .hi0-desktop-windows-card__win[data-depth='2'] {
+  filter: brightness(0.7);
+}
+
+.hi0-desktop-windows-card[data-fanned='false'] .hi0-desktop-windows-card__win[data-depth='3'] {
+  filter: brightness(0.58);
+}
+
+.hi0-desktop-windows-card__win:hover {
+  border-color: var(--md-sys-color-primary);
+  transform: translate3d(calc(var(--hi0-stack-tx, 0px) - 2px), calc(var(--hi0-stack-ty, 0px) - 2px), 0)
+    scale(calc(var(--hi0-stack-scale, 1) * 1.016))
+    rotate(var(--hi0-stack-rot, 0deg));
+}
+
+.hi0-desktop-windows-card__restore {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  display: block;
+  cursor: pointer;
+}
+
+/* 1040 × 698 Virtual Window Scaled 1:1 Down Into 244 × 164 */
+.hi0-desktop-windows-card__scale-clip {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--hi0-canvas);
+}
+
+.hi0-desktop-windows-card__virtual-win {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--hi0-canvas);
+  color: var(--hi0-ink);
+  pointer-events: none;
+}
+
+.hi0-desktop-windows-card__virtual-win .hi0-browser-nav-btn[data-disabled='true'] {
+  opacity: 0.34;
+}
+
+.hi0-desktop-windows-card__virtual-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  background: var(--hi0-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hi0-desktop-windows-card__snapshot {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: left top;
+  display: block;
+}
+
+.hi0-desktop-windows-card__newtab {
+  width: 100%;
+  height: 100%;
+}
+
+/* Scaled 1040 × 654 Terminal Fallback */
+.hi0-desktop-windows-card__term-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 22px 26px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 16px;
+  background: var(--hi0-canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-desktop-windows-card__term-fallback {
+    background: var(--hi0-chrome);
+  }
+}
+
+:root[data-theme='dark'] .hi0-desktop-windows-card__term-fallback {
+  background: var(--hi0-chrome);
+}
+
+.hi0-desktop-windows-card__term-tilde {
+  color: var(--hi0-accent-text);
+}
+
+.hi0-desktop-windows-card__term-chevron {
+  color: var(--md-sys-color-tertiary);
+}
+
+.hi0-desktop-windows-card__term-cursor {
+  display: inline-block;
+  width: 9px;
+  height: 19px;
+  margin-top: 2px;
+  border: 1.5px solid var(--hi0-accent-text);
+}
+
+.hi0-desktop-windows-card__emblem {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hi0-ink-tertiary);
+}
+
+/* Real Interactive Close Button Hover Target */
+.hi0-desktop-windows-card__close {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: 3;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 1px solid var(--hi0-border-strong);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--hi0-overlay);
+  color: var(--hi0-ink);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 130ms ease,
+    background-color 130ms ease;
+}
+
+.hi0-desktop-windows-card[data-fanned='false']
+  .hi0-desktop-windows-card__win[data-front='false']
+  .hi0-desktop-windows-card__close {
+  pointer-events: none;
+}
+
+.hi0-desktop-windows-card__win[data-front='true']:hover .hi0-desktop-windows-card__close,
+.hi0-desktop-windows-card[data-fanned='true']
+  .hi0-desktop-windows-card__win:hover
+  .hi0-desktop-windows-card__close,
+.hi0-desktop-windows-card__close:focus-visible {
+  opacity: 1;
+}
+
+.hi0-desktop-windows-card__close:hover {
+  background: var(--hi0-card);
+}
+
+.hi0-desktop-windows-card__restore:focus-visible,
+.hi0-desktop-windows-card__close:focus-visible {
+  outline: 2px solid var(--hi0-accent);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-desktop-windows-card,
+  .hi0-desktop-windows-card__list,
+  .hi0-desktop-windows-card__win,
+  .hi0-desktop-windows-card__close {
+    animation: none;
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .hi0-desktop-windows-card__win,
+  .hi0-desktop-windows-card__close {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+}

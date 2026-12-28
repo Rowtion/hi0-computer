@@ -1,4 +1,15 @@
-import { Check, ChevronDown, Code2, Copy, FileJson, Link2, LoaderCircle, PlugZap } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  FileJson,
+  Link2,
+  LoaderCircle,
+  PlugZap,
+  Terminal,
+} from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { useI18n } from '../i18n';
@@ -85,13 +96,14 @@ export function ExternalAgentAccessRow({
     }
   }, []);
 
+  const configuredCount = mcpStore.connectedCount + mcpStore.awaitingHandshakeCount;
   useEffect(() => {
     if (!active) {
       setError(null);
       return;
     }
     void loadStatus();
-  }, [active, loadStatus]);
+  }, [active, loadStatus, configuredCount]);
 
   const handleToggle = async (next: boolean) => {
     if (saving) return;
@@ -271,7 +283,6 @@ export function ExternalAgentAccessRow({
       align="end"
       sideOffset={6}
       collisionPadding={10}
-      style={{ zIndex: 5400 }}
     >
       <DropdownMenu.Item
         className="hi0-macset__copy-item"
@@ -367,21 +378,40 @@ export function ExternalAgentAccessRow({
       data-setting="external-agent-access"
       data-enabled={enabled}
     >
-      <div className="hi0-macset__row-text">
-        <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
-        <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
-        {error ? (
-          <div className="hi0-macset__row-error" role="alert">
-            <span>{error.message}</span>
-            <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
-          </div>
-        ) : null}
+      <div className="hi0-macset__row-left">
+        <span className="hi0-macset__row-icon" aria-hidden="true">
+          <Terminal size={17} strokeWidth={1.9} />
+        </span>
+        <div className="hi0-macset__row-text">
+          <span className="hi0-macset__row-title-line">
+            <span className="hi0-macset__row-title">{t('settings.externalAgent.title')}</span>
+            {enabled && mcpStore.loaded ? (
+              <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
+                {statusLabel}
+              </Badge>
+            ) : null}
+          </span>
+          <span className="hi0-macset__row-sub">{t('settings.externalAgent.desc')}</span>
+          {error ? (
+            <div className="hi0-macset__row-error" role="alert">
+              <span>{error.message}</span>
+              <TechnicalDetailsDisclosure compact details={error.technicalDetail} />
+            </div>
+          ) : null}
+        </div>
       </div>
       <div className="hi0-macset__row-right hi0-macset__row-right--tight">
-        {enabled && mcpStore.loaded ? (
-          <Badge size="sm" tone={statusTone} data-mcp-status={statusTone}>
-            {statusLabel}
-          </Badge>
+        {onOpenConnectApps ? (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-action="manage-external-ai-apps"
+            onClick={onOpenConnectApps}
+          >
+            <span>{t('settings.mcp.oneClickConnect')}</span>
+            <ChevronRight size={13} aria-hidden="true" />
+          </Button>
         ) : null}
         {enabled ? (
           <DropdownMenu.Root modal={false}>

@@ -1,12 +1,96 @@
+import { useSyncExternalStore } from 'react';
+
 export type LiveVoiceStatus = 'idle' | 'connecting' | 'listening' | 'speaking' | 'error';
 
-export type PreferredLiveVoiceModel = 'gemini-live-duplex-1' | 'gemini-live-1';
+export type PreferredLiveVoiceModel = 'gemini-live-1' | 'gemini-live-duplex-1';
 
 export type LiveVoiceTransportMode = 'webrtc' | 'websocket';
 
-const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-1';
-const LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v2';
+export type LiveVisionState = 'active' | 'standby' | 'paused_privacy';
+
+export interface LiveVoiceUsageSnapshot {
+  inputTokens?: number;
+  outputTokens?: number;
+  audioInputTokens?: number;
+  audioOutputTokens?: number;
+  totalTokens?: number;
+  partial?: boolean;
+  updatedAt: number;
+}
+
+/** Default real-time full-duplex Google Live Voice engine (`gemini-live-duplex-1`). */
+export const DEFAULT_LIVE_VOICE_MODEL: PreferredLiveVoiceModel = 'gemini-live-duplex-1';
+
 const LIVE_VOICE_VOLUME_STORAGE_KEY = 'hi0.liveVoice.volume.v1';
+const LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY = 'hi0.liveVoice.experimentalDuplex.v1';
+const LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY = 'hi0.liveVoice.model.v1';
+
+const experimentalDuplexListeners = new Set<() => void>();
+
+function notifyExperimentalDuplexListeners(): void {
+  for (const listener of experimentalDuplexListeners) {
+    listener();
+  }
+}
+
+/**
+ * Reads whether full-duplex `gemini-live-duplex-1` is enabled (defaults to `true` for sub-second
+ * real-time responsiveness; users can explicitly toggle it off to `'0'` to fall back to `gemini-live-1`).
+ */
+export function readPersistedExperimentalDuplexEnabled(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const explicit = localStorage.getItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY);
+      if (explicit === '0' || explicit === 'false') {
+        return false;
+      }
+      if (explicit === '1' || explicit === 'true') {
+        return true;
+      }
+      if (localStorage.getItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY) !== null) {
+        localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return true;
+}
+
+export function writePersistedExperimentalDuplexEnabled(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LIVE_VOICE_EXPERIMENTAL_DUPLEX_KEY, next ? '1' : '0');
+      localStorage.removeItem(LEGACY_LIVE_VOICE_MODEL_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  notifyExperimentalDuplexListeners();
+  return next;
+}
+
+export function resolvePreferredLiveVoiceModel(
+  experimentalDuplexEnabled = readPersistedExperimentalDuplexEnabled(),
+): PreferredLiveVoiceModel {
+  return experimentalDuplexEnabled ? 'gemini-live-duplex-1' : 'gemini-live-1';
+}
+
+function subscribeExperimentalDuplex(listener: () => void): () => void {
+  experimentalDuplexListeners.add(listener);
+  return () => {
+    experimentalDuplexListeners.delete(listener);
+  };
+}
+
+export function useExperimentalDuplexEnabled(): boolean {
+  return useSyncExternalStore(
+    subscribeExperimentalDuplex,
+    readPersistedExperimentalDuplexEnabled,
+    () => true,
+  );
+}
 
 export function readPersistedLiveVoiceVolume(): number {
   try {
@@ -30,30 +114,6 @@ export function writePersistedLiveVoiceVolume(volume: number): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LIVE_VOICE_VOLUME_STORAGE_KEY, String(clamped));
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-}
-
-export function readPersistedLiveVoiceModel(): PreferredLiveVoiceModel {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const stored = localStorage.getItem(LIVE_VOICE_MODEL_STORAGE_KEY)?.trim();
-      if (stored === 'gemini-live-1' || stored === 'gemini-live-duplex-1') {
-        return stored;
-      }
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-  return DEFAULT_LIVE_VOICE_MODEL;
-}
-
-export function writePersistedLiveVoiceModel(model: PreferredLiveVoiceModel): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LIVE_VOICE_MODEL_STORAGE_KEY, model);
     }
   } catch {
     // Ignore storage access errors

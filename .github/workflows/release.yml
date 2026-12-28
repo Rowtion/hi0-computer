@@ -114,9 +114,47 @@ jobs:
             echo "is_draft=$IS_DRAFT"
           } >> "$GITHUB_OUTPUT"
 
+  verify-workspace:
+    name: Verify Workspace (Build, Typecheck, Checks & Tests)
+    needs: [validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace
+        run: pnpm build
+
+      - name: Typecheck workspace
+        run: pnpm typecheck:only
+
+      - name: Verify design system tokens
+        run: pnpm design:check
+
+      - name: Check dead code, cycles & duplicates
+        run: pnpm deadcode:check
+
+      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Run unit tests
+        env:
+          HI0_WLAND_TEST_CONCURRENCY: '2'
+        run: pnpm -r test
+
   package-macos:
     name: Package macOS DMG (arm64)
-    needs: [validate]
+    needs: [validate, verify-workspace]
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -183,12 +221,22 @@ jobs:
         env:
           HI0_VERSION: ${{ needs.validate.outputs.version }}
           HI0_DMG_HEADLESS: '1'
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
         run: bash scripts/build-dmg.sh
 
-      - name: Typecheck workspace
+      - name: Verify pinned Ed25519 update public key in macOS bundle
+        if: needs.validate.outputs.should_publish == 'true'
         shell: bash
-        run: pnpm typecheck:only
-
+        run: |
+          set -euo pipefail
+          node --input-type=module -e '
+            import { DEFAULT_UPDATE_PUBLIC_KEYS } from "./dist/Hi0.app/Contents/Resources/runtime/packages/wland-hub/dist/update-checker.js";
+            if (!Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS) || DEFAULT_UPDATE_PUBLIC_KEYS.length === 0) {
+              console.error("Error: DEFAULT_UPDATE_PUBLIC_KEYS is empty in bundled macOS wland-hub.");
+              process.exit(1);
+            }
+            console.log("Verified macOS bundle pins " + DEFAULT_UPDATE_PUBLIC_KEYS.length + " Ed25519 update public key(s).");
+          '
       - name: Verify macOS app bundle & DMG freshness
         shell: bash
         run: node scripts/verify-release.mjs --require-dmg --offline
@@ -215,7 +263,7 @@ jobs:
 
   package-windows:
     name: Package Windows Installer (${{ matrix.arch }})
-    needs: [validate]
+    needs: [validate, verify-workspace]
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -389,7 +437,27 @@ jobs:
         env:
           HI0_VERSION: ${{ needs.validate.outputs.version }}
           TARGET_ARCH: ${{ matrix.arch }}
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
         run: pwsh -File scripts/build-win.ps1 -Arch $env:TARGET_ARCH
+
+      - name: Verify pinned Ed25519 update public key in Windows bundle
+        if: needs.validate.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $checkerPath = "./dist/Hi0-win-$($env:TARGET_ARCH)/runtime/packages/wland-hub/dist/update-checker.js"
+          node --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const mod = await import(pathToFileURL(process.argv[1]).href);
+            if (!Array.isArray(mod.DEFAULT_UPDATE_PUBLIC_KEYS) || mod.DEFAULT_UPDATE_PUBLIC_KEYS.length === 0) {
+              console.error("Error: DEFAULT_UPDATE_PUBLIC_KEYS is empty in bundled Windows wland-hub.");
+              process.exit(1);
+            }
+            console.log("Verified Windows bundle pins " + mod.DEFAULT_UPDATE_PUBLIC_KEYS.length + " Ed25519 update public key(s).");
+          ' "$checkerPath"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows staged bundle, checksums & embedded Hub
         shell: pwsh
@@ -498,6 +566,41 @@ jobs:
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           cat release-assets/latest.json
+
+      - name: Verify pinned DEFAULT_UPDATE_PUBLIC_KEYS parity with signed latest.json
+        if: needs.validate.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          HI0_UPDATE_PUBLIC_KEY: ${{ secrets.HI0_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @hi0/wland-hub... build
+          env -u HI0_UPDATE_PUBLIC_KEY node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { DEFAULT_UPDATE_PUBLIC_KEYS } from "./packages/wland-hub/dist/update-checker.js";
+            import { verifyReleaseManifestSignature } from "./packages/wland-hub/dist/update-signature.js";
+
+            if (!Array.isArray(DEFAULT_UPDATE_PUBLIC_KEYS) || DEFAULT_UPDATE_PUBLIC_KEYS.length === 0) {
+              console.error("Error: DEFAULT_UPDATE_PUBLIC_KEYS must be non-empty for published releases.");
+              process.exit(1);
+            }
+            const manifest = JSON.parse(readFileSync("release-assets/latest.json", "utf8"));
+            let matched = false;
+            let lastReason = "verification failed";
+            for (const key of DEFAULT_UPDATE_PUBLIC_KEYS) {
+              const res = verifyReleaseManifestSignature(manifest, key);
+              if (res.valid) {
+                matched = true;
+                break;
+              }
+              if (res.reason) lastReason = res.reason;
+            }
+            if (!matched) {
+              console.error("Error: release-assets/latest.json failed verification against DEFAULT_UPDATE_PUBLIC_KEYS: " + lastReason);
+              process.exit(1);
+            }
+            console.log("Verified release-assets/latest.json signature against " + DEFAULT_UPDATE_PUBLIC_KEYS.length + " pinned DEFAULT_UPDATE_PUBLIC_KEYS entry(s).");
+          '
 
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

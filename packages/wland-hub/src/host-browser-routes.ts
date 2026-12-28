@@ -6,6 +6,7 @@ import {
   validateHostBrowserCdpCommand,
   validateHostBrowserNavigationUrl,
   type HostBrowserActiveSurface,
+  type HostBrowserCdpCallOptions,
   type HostBrowserConsoleQuery,
   type HostBrowserConsoleResult,
   type HostBrowserContextInfo,
@@ -23,10 +24,14 @@ import {
   type HostBrowserNavigationUrlOptions,
   type HostBrowserNetworkQuery,
   type HostBrowserNetworkResult,
+  type HostBrowserPageSnapshot,
   type HostBrowserScreenshotResult,
+  type HostBrowserScriptOptions,
+  type HostBrowserScriptResult,
   type HostBrowserStateEvent,
   type HostBrowserStatus,
   type HostBrowserTabItem,
+  type HostBrowserTabOwnerOptions,
   type HostBrowserTabsResponse,
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
@@ -85,7 +90,7 @@ export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_WIDTH = 1024;
 export const MIN_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 640;
 export const MAX_UNATTENDED_HOST_BROWSER_RESIZE_HEIGHT = 1800;
 
-export type HostBrowserResizeDecision =
+type HostBrowserResizeDecision =
   | boolean
   | {
       allowed: boolean;
@@ -112,7 +117,12 @@ export interface HostBrowserLike {
   clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
-  newTab(url?: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse>;
+  newTab(
+    url?: string,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+  ): Promise<HostBrowserTabsResponse>;
+  setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
+  getViewerFocusOwner?(): string | null;
   activateTab(targetId: string): Promise<HostBrowserTabsResponse>;
   closeTab(targetId: string): Promise<HostBrowserTabsResponse>;
   navigate(targetId: string, url: string): Promise<HostBrowserNavigateResult>;
@@ -128,6 +138,26 @@ export interface HostBrowserLike {
     targetId: string,
     options?: { forceRefresh?: boolean; maxAgeMs?: number },
   ): Promise<{ buffer: Buffer; seq: number } | null>;
+  getLatestScreencastJpeg?(
+    targetId?: string,
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live?: boolean;
+    capturedAt?: number;
+    targetId?: string;
+    seq?: number;
+  } | null;
+  onScreencastFrame?(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void;
+  inspectActivePageSnapshot?(
+    targetId?: string,
+    timeoutMs?: number,
+  ): Promise<HostBrowserPageSnapshot>;
+  runBrowserScript?(
+    options: HostBrowserScriptOptions,
+  ): Promise<HostBrowserScriptResult>;
   subscribeFrames(
     cb: (frame: HostBrowserFrameEvent) => void,
     options?: HostBrowserFrameSubscribeOptions,
@@ -147,12 +177,12 @@ export interface HostBrowserLike {
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(
     commands: readonly CdpBatchCommand[],
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
@@ -162,16 +192,62 @@ export interface HostBrowserLike {
     url: string,
     options?: { timeoutMs?: number },
   ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(
+    url: string,
+    options?: {
+      timeoutMs?: number;
+      width?: number;
+      height?: number;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      actions?: ReadonlyArray<{
+        type: 'eval' | 'click' | 'type' | 'wait';
+        selector?: string;
+        expression?: string;
+        text?: string;
+        ms?: number;
+      }>;
+    },
+  ): Promise<OffscreenPageVerificationResult>;
 }
 
 export interface HostBrowserRuntimeBridge {
   isEnabled(): boolean;
   isRunning(): boolean;
+  getStatus?(): HostBrowserStatus;
+  getLatestScreencastJpeg?(
+    targetId?: string,
+  ): {
+    buffer: Buffer;
+    updatedAt: number;
+    live?: boolean;
+    capturedAt?: number;
+    targetId?: string;
+    seq?: number;
+  } | null;
+  onScreencastFrame?(
+    listener: (info: { targetId: string; seq: number }) => void,
+  ): () => void;
+  inspectActivePageSnapshot?(
+    targetId?: string,
+    timeoutMs?: number,
+  ): Promise<HostBrowserPageSnapshot>;
+  runBrowserScript?(
+    options: HostBrowserScriptOptions,
+  ): Promise<HostBrowserScriptResult>;
   getActiveSurface(): HostBrowserActiveSurface;
   getActiveTabId?(): string | null;
   listTabs?(): Promise<HostBrowserTabsResponse | null>;
-  launchApp(app: string, args?: string[]): Promise<LaunchAppResult | null>;
-  openTab?(url: string, options?: { background?: boolean }): Promise<HostBrowserTabsResponse | null>;
+  launchApp(
+    app: string,
+    args?: string[],
+    owner?: HostBrowserTabOwnerOptions,
+  ): Promise<LaunchAppResult | null>;
+  openTab?(
+    url: string,
+    options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+  ): Promise<HostBrowserTabsResponse | null>;
+  setViewerFocusOwner?(ownerKey: string | null): Promise<void> | void;
   activateTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   closeTab?(targetId: string): Promise<HostBrowserTabsResponse | null>;
   navigateTab?(targetId: string, url: string): Promise<HostBrowserNavigateResult | null>;
@@ -187,12 +263,12 @@ export interface HostBrowserRuntimeBridge {
     method: string,
     params?: Record<string, unknown>,
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpCommandResult<T>>;
   cdpBatch(
     commands: readonly CdpBatchCommand[],
     targetId?: string,
-    options?: CdpCallOptions,
+    options?: HostBrowserCdpCallOptions,
   ): Promise<CdpBatchResult>;
   getConsoleLogs?(options?: HostBrowserConsoleQuery): HostBrowserConsoleResult;
   getNetworkLogs?(options?: HostBrowserNetworkQuery): HostBrowserNetworkResult;
@@ -201,6 +277,23 @@ export interface HostBrowserRuntimeBridge {
   verifyOffscreenPageUrl?(
     url: string,
     options?: { timeoutMs?: number },
+  ): Promise<OffscreenPageVerificationResult>;
+  inspectOffscreenPageUrl?(
+    url: string,
+    options?: {
+      timeoutMs?: number;
+      width?: number;
+      height?: number;
+      theme?: 'light' | 'dark';
+      captureScreenshot?: boolean;
+      actions?: ReadonlyArray<{
+        type: 'eval' | 'click' | 'type' | 'wait';
+        selector?: string;
+        expression?: string;
+        text?: string;
+        ms?: number;
+      }>;
+    },
   ): Promise<OffscreenPageVerificationResult>;
 }
 
@@ -235,7 +328,7 @@ const DEFAULT_OMNIBAR_SEARCH_BASE = 'https://www.google.com/search?q=';
  * Parse a `localhost:<port>` or `127.0.0.1:<port>` (with or without `http://`) target
  * so container dev servers can be seamlessly routed into Host GPU Browser via `DevPortProxy`.
  */
-export function parseLocalDevServerUrl(raw: string): { port: number; suffix: string } | null {
+function parseLocalDevServerUrl(raw: string): { port: number; suffix: string } | null {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
   const candidate = /^https?:\/\//i.test(trimmed)
@@ -530,10 +623,24 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
       : undefined;
 
-  const wsClients = new Map<
-    WebSocket,
-    { clientId: string; stateOnly: boolean; framesInFlight: number; cleanup: () => void }
-  >();
+  interface WsClientMeta {
+    clientId: string;
+    stateOnly: boolean;
+    readOnly: boolean;
+    framesInFlight: number;
+    connectedAt: number;
+    lastInteractionAt: number;
+    lastResizeAt: number;
+    visible: boolean;
+    /** Explicit viewer focus state when reported (`true`/`false`), or `null` for legacy clients. */
+    focused: boolean | null;
+    /** Most recent validated viewport dimensions requested by this viewer (re-applied on leader handoff). */
+    lastRequestedViewport?: { width: number; height: number; dpr?: number };
+    cleanup: () => void;
+  }
+
+  const wsClients = new Map<WebSocket, WsClientMeta>();
+  let resizeLeaderWs: WebSocket | null = null;
   let unsubFrames: (() => void) | null = null;
   let unsubState: (() => void) | null = null;
   let lastFramePacket: Buffer | null = null;
@@ -553,6 +660,171 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     !meta.stateOnly &&
     meta.clientId !== deps.shadowClientId &&
     !isMcpSidebarClientId(meta.clientId);
+
+  const isEligibleResizeLeader = (ws: WebSocket, meta: WsClientMeta): boolean =>
+    !meta.stateOnly &&
+    !meta.readOnly &&
+    meta.visible &&
+    ws.readyState !== WebSocket.CLOSING &&
+    ws.readyState !== WebSocket.CLOSED;
+
+  const scoreViewportForResizeLeader = (
+    vp?: { width: number; height: number },
+  ): number => {
+    if (!vp || vp.width <= 0 || vp.height <= 0) return 0;
+    const area = vp.width * vp.height;
+    const aspect = vp.width / vp.height;
+    // Heavily penalize abnormally squashed/ultra-flat viewports (e.g. half-height split tabs
+    // like 1267x454) so a full desktop Hi0 window always wins resize leadership over them.
+    if (vp.height < 520 || aspect > 2.35) {
+      return area * 0.4;
+    }
+    return area;
+  };
+
+  const electFallbackResizeLeader = (): void => {
+    let bestWs: WebSocket | null = null;
+    let bestMeta: WsClientMeta | null = null;
+    for (const [candidate, meta] of wsClients.entries()) {
+      if (!isEligibleResizeLeader(candidate, meta)) continue;
+      if (!bestMeta) {
+        bestWs = candidate;
+        bestMeta = meta;
+        continue;
+      }
+      const candDesktop = isDesktopFrameClient(meta);
+      const bestDesktop = isDesktopFrameClient(bestMeta);
+      if (candDesktop !== bestDesktop) {
+        if (candDesktop) {
+          bestWs = candidate;
+          bestMeta = meta;
+        }
+        continue;
+      }
+      const candFocused = meta.focused === true ? 2 : meta.focused === null ? 1 : 0;
+      const bestFocused = bestMeta.focused === true ? 2 : bestMeta.focused === null ? 1 : 0;
+      if (candFocused !== bestFocused) {
+        if (candFocused > bestFocused) {
+          bestWs = candidate;
+          bestMeta = meta;
+        }
+        continue;
+      }
+      if (meta.lastInteractionAt !== bestMeta.lastInteractionAt) {
+        if (meta.lastInteractionAt > bestMeta.lastInteractionAt) {
+          bestWs = candidate;
+          bestMeta = meta;
+        }
+        continue;
+      }
+      const candScore = scoreViewportForResizeLeader(meta.lastRequestedViewport);
+      const bestScore = scoreViewportForResizeLeader(bestMeta.lastRequestedViewport);
+      if (candScore !== bestScore) {
+        if (candScore > bestScore) {
+          bestWs = candidate;
+          bestMeta = meta;
+        }
+        continue;
+      }
+      if (meta.connectedAt > bestMeta.connectedAt) {
+        bestWs = candidate;
+        bestMeta = meta;
+      }
+    }
+    resizeLeaderWs = bestWs;
+  };
+
+  const promoteResizeLeader = (
+    ws: WebSocket,
+    meta: WsClientMeta,
+    scheduleResize: (dims: { width: number; height: number; dpr?: number }) => void,
+  ): void => {
+    const prevLeader = resizeLeaderWs;
+    if (prevLeader && prevLeader !== ws) {
+      const prevMeta = wsClients.get(prevLeader);
+      if (prevMeta && prevMeta.focused === true) {
+        prevMeta.focused = false;
+      }
+    }
+    resizeLeaderWs = ws;
+    if (prevLeader !== ws && meta.lastRequestedViewport) {
+      meta.lastResizeAt = Date.now();
+      scheduleResize(meta.lastRequestedViewport);
+    }
+  };
+
+  const hasOtherVisibleClient = (excludeWs: WebSocket): boolean => {
+    for (const [other, meta] of wsClients.entries()) {
+      if (other === excludeWs) continue;
+      if (isEligibleResizeLeader(other, meta) && meta.focused !== false) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const canClientLeadResize = (
+    ws: WebSocket,
+    meta: WsClientMeta,
+    explicitFocused: boolean | undefined,
+  ): boolean => {
+    if (!meta.visible) return false;
+    // Unfocused secondary window never hijacks viewport while another visible viewer is open
+    if (explicitFocused === false && hasOtherVisibleClient(ws)) {
+      return false;
+    }
+    const leaderMeta = resizeLeaderWs ? wsClients.get(resizeLeaderWs) : undefined;
+    if (!resizeLeaderWs || !leaderMeta || !isEligibleResizeLeader(resizeLeaderWs, leaderMeta)) {
+      resizeLeaderWs = ws;
+      return true;
+    }
+    if (resizeLeaderWs === ws) {
+      return true;
+    }
+    const thisDesktop = isDesktopFrameClient(meta);
+    const leaderDesktop = isDesktopFrameClient(leaderMeta);
+
+    // Explicitly focused viewer claims leadership cleanly
+    if (explicitFocused === true && (thisDesktop || !leaderDesktop || leaderMeta.focused !== true)) {
+      if (leaderMeta.focused === true) {
+        leaderMeta.focused = false;
+      }
+      resizeLeaderWs = ws;
+      return true;
+    }
+    // Desktop viewer beats side-pane viewer unless side-pane is explicitly focused and desktop isn't
+    if (thisDesktop && !leaderDesktop && leaderMeta.focused !== true) {
+      resizeLeaderWs = ws;
+      return true;
+    }
+    // If leader has explicit focus or recent user interaction, non-focused secondary viewers stay out
+    if (leaderMeta.focused === true && meta.focused !== true) {
+      return false;
+    }
+    if (leaderMeta.lastInteractionAt > 0 && meta.lastInteractionAt < leaderMeta.lastInteractionAt) {
+      return false;
+    }
+    // Two concurrent desktop viewers without explicit focus (e.g. Preview app + background tab):
+    // strictly monotonic viewport-score upgrade lets a full desktop window (e.g. 1280x700)
+    // replace an abnormally squashed background tab (e.g. 1267x454) with zero ping-pong,
+    // while otherwise honoring the active leader until it closes, hides, or loses focus.
+    if (
+      thisDesktop &&
+      leaderDesktop &&
+      meta.focused !== true &&
+      meta.lastInteractionAt === 0 &&
+      leaderMeta.lastResizeAt > 0
+    ) {
+      const candScore = scoreViewportForResizeLeader(meta.lastRequestedViewport);
+      const leaderScore = scoreViewportForResizeLeader(leaderMeta.lastRequestedViewport);
+      if (candScore > 0 && leaderScore > 0 && candScore > leaderScore * 1.15) {
+        resizeLeaderWs = ws;
+        return true;
+      }
+      return false;
+    }
+    return true;
+  };
 
   const hasDesktopFrameClients = (): boolean => {
     for (const [client, meta] of wsClients.entries()) {
@@ -754,7 +1026,15 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       });
   };
 
-  const broadcastCursor = (cursor: { x: number; y: number; action?: string; ts?: number }): void => {
+  const broadcastCursor = (cursor: {
+    x: number;
+    y: number;
+    action?: string;
+    ts?: number;
+    sessionId?: string;
+    client?: string;
+    targetId?: string;
+  }): void => {
     if (!hasFrameClients()) return;
     if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
     const payload = JSON.stringify({
@@ -762,6 +1042,9 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       x: Math.round(cursor.x),
       y: Math.round(cursor.y),
       ...(cursor.action ? { action: cursor.action } : {}),
+      ...(cursor.sessionId ? { sessionId: cursor.sessionId } : {}),
+      ...(cursor.client ? { client: cursor.client } : {}),
+      ...(cursor.targetId ? { targetId: cursor.targetId } : {}),
       ts: typeof cursor.ts === 'number' && Number.isFinite(cursor.ts) ? cursor.ts : Date.now(),
     });
     for (const [client, meta] of wsClients.entries()) {
@@ -1098,6 +1381,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   };
 
   const handleClientWsMessage = async (
+    ws: WebSocket,
     clientId: string,
     raw: string,
     enqueueInput: (event: HostBrowserInputEvent) => void,
@@ -1113,8 +1397,66 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as Record<string, unknown>;
     const type = typeof msg.type === 'string' ? msg.type : '';
+    const clientMeta = wsClients.get(ws);
+
+    if (type === 'viewer.visibility') {
+      if (clientMeta) {
+        if (typeof msg.visible === 'boolean') {
+          clientMeta.visible = msg.visible;
+          if (!msg.visible) {
+            clientMeta.focused = false;
+          }
+        }
+        if (typeof msg.focused === 'boolean') {
+          clientMeta.focused = clientMeta.visible ? msg.focused : false;
+        }
+        if (clientMeta.visible && clientMeta.focused === true && isDesktopFrameClient(clientMeta)) {
+          promoteResizeLeader(ws, clientMeta, scheduleResize);
+        } else if ((!clientMeta.visible || clientMeta.focused === false) && resizeLeaderWs === ws) {
+          resizeLeaderWs = null;
+          electFallbackResizeLeader();
+        }
+      }
+      return;
+    }
+
+    if (type === 'viewer.focus') {
+      if (clientMeta && isDesktopFrameClient(clientMeta)) {
+        clientMeta.visible = true;
+        clientMeta.focused = true;
+        clientMeta.lastInteractionAt = Date.now();
+        promoteResizeLeader(ws, clientMeta, scheduleResize);
+      }
+      const ownerKey =
+        typeof msg.ownerKey === 'string' && msg.ownerKey.trim() ? msg.ownerKey.trim() : null;
+      await hostBrowser.setViewerFocusOwner?.(ownerKey);
+      return;
+    }
 
     if (type === 'resize') {
+      const explicitVisible =
+        typeof msg.visible === 'boolean'
+          ? msg.visible
+          : msg.hidden === true
+            ? false
+            : undefined;
+      const explicitFocused = typeof msg.focused === 'boolean' ? msg.focused : undefined;
+      if (clientMeta) {
+        if (explicitVisible !== undefined) {
+          clientMeta.visible = explicitVisible;
+          if (!explicitVisible) clientMeta.focused = false;
+        }
+        if (explicitFocused !== undefined) {
+          clientMeta.focused = clientMeta.visible ? explicitFocused : false;
+        }
+        if (!clientMeta.visible) {
+          if (resizeLeaderWs === ws) {
+            resizeLeaderWs = null;
+            electFallbackResizeLeader();
+          }
+          return;
+        }
+      }
       const rawWidth = Number(msg.width);
       const rawHeight = Number(msg.height);
       if (!Number.isFinite(rawWidth) || !Number.isFinite(rawHeight)) {
@@ -1165,11 +1507,23 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
       const dpr =
         typeof msg.dpr === 'number' && Number.isFinite(msg.dpr) ? msg.dpr : undefined;
-      scheduleResize({
+      const requestedDims = {
         width,
         height: targetHeight,
         ...(dpr !== undefined ? { dpr } : {}),
-      });
+      };
+      if (clientMeta) {
+        clientMeta.lastRequestedViewport = requestedDims;
+      }
+
+      if (clientMeta && !canClientLeadResize(ws, clientMeta, explicitFocused)) {
+        return;
+      }
+
+      if (clientMeta) {
+        clientMeta.lastResizeAt = Date.now();
+      }
+      scheduleResize(requestedDims);
       return;
     }
 
@@ -1180,6 +1534,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       const x = Number(msg.x);
       const y = Number(msg.y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (
+        clientMeta &&
+        (eventType === 'mousePressed' || eventType === 'mouseReleased')
+      ) {
+        clientMeta.visible = true;
+        clientMeta.focused = true;
+        clientMeta.lastInteractionAt = Date.now();
+        if (isDesktopFrameClient(clientMeta)) {
+          promoteResizeLeader(ws, clientMeta, scheduleResize);
+        }
+      }
       const rawButton = typeof msg.button === 'string' ? msg.button : undefined;
       const button: HostBrowserMouseButton | undefined =
         rawButton && VALID_MOUSE_BUTTONS.has(rawButton)
@@ -1213,6 +1578,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
         return;
       }
+      if (clientMeta) {
+        clientMeta.visible = true;
+        clientMeta.focused = true;
+        clientMeta.lastInteractionAt = Date.now();
+        if (isDesktopFrameClient(clientMeta)) {
+          promoteResizeLeader(ws, clientMeta, scheduleResize);
+        }
+      }
       enqueueInput({
         type: 'wheel',
         x,
@@ -1230,6 +1603,14 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!canForwardInput(clientId)) return;
       const eventType = typeof msg.eventType === 'string' ? msg.eventType : '';
       if (!VALID_KEY_EVENT_TYPES.has(eventType)) return;
+      if (clientMeta) {
+        clientMeta.visible = true;
+        clientMeta.focused = true;
+        clientMeta.lastInteractionAt = Date.now();
+        if (isDesktopFrameClient(clientMeta)) {
+          promoteResizeLeader(ws, clientMeta, scheduleResize);
+        }
+      }
       // Privacy invariant: never log human keystroke payloads
       enqueueInput({
         type: 'key',
@@ -1308,7 +1689,18 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       inputQueue.clear();
       resizeCoalescer.clear();
     };
-    wsClients.set(ws, { clientId, stateOnly, framesInFlight: 0, cleanup: cleanupClient });
+    wsClients.set(ws, {
+      clientId,
+      stateOnly,
+      readOnly,
+      framesInFlight: 0,
+      connectedAt: Date.now(),
+      lastInteractionAt: 0,
+      lastResizeAt: 0,
+      visible: true,
+      focused: null,
+      cleanup: cleanupClient,
+    });
     ensureSubscriptions();
     if (!stateOnly) {
       hostBrowser.notifyFrameSubscriberReady?.();
@@ -1327,6 +1719,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
           : Buffer.from(data as ArrayBuffer);
       if (buf.length > MAX_WS_INCOMING_BYTES) return;
       void handleClientWsMessage(
+        ws,
         clientId,
         buf.toString('utf8'),
         inputQueue.enqueue,
@@ -1338,6 +1731,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       cleanupClient();
       const removed = wsClients.get(ws);
       if (!removed || !wsClients.delete(ws)) return;
+      if (resizeLeaderWs === ws) {
+        resizeLeaderWs = null;
+        electFallbackResizeLeader();
+      }
       teardownSubscriptionsIfIdle();
       if (!removed.stateOnly) {
         hostBrowser.notifyFrameSubscriberReady?.();
@@ -1350,7 +1747,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     ws.on('error', detach);
   };
 
-  const tryLaunchApp = async (app: string, args?: string[]): Promise<LaunchAppResult | null> => {
+  const tryLaunchApp = async (
+    app: string,
+    args?: string[],
+    owner?: HostBrowserTabOwnerOptions,
+  ): Promise<LaunchAppResult | null> => {
     if (!isEnabled() || !hostBrowser) return null;
     const route = shouldRouteAppLaunchToHostBrowser(app, args, {
       resolveSpacePreviewUrl: deps.resolveSpacePreviewUrl,
@@ -1361,13 +1762,16 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
 
     let tabRes: HostBrowserTabsResponse;
     if (route.url) {
-      // Reuse an existing blank/new-tab page on first launch so we don't leave a dead blank tab,
+      // Reuse an existing blank/new-tab page on first launch (only if unassigned) so we don't leave a dead blank tab,
       // then open any subsequent URLs as new Niri columns to the right (background for 2nd+ args).
       const before = hostBrowser.isRunning() ? await hostBrowser.listTabs().catch(() => null) : null;
       const blankFirst =
-        before && before.tabs.length === 1
+        before && before.tabs.length === 1 && !owner?.ownerSessionId && !owner?.ownerClient
           ? before.tabs.find(
-              (t) => !t.url || t.url === 'about:blank' || /\/new-tab\/?$/.test(t.url),
+              (t) =>
+                (!t.url || t.url === 'about:blank' || /\/new-tab\/?$/.test(t.url)) &&
+                !t.ownerSessionId &&
+                !t.ownerClient,
             )
           : undefined;
       if (blankFirst) {
@@ -1382,7 +1786,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               error: navRes.error,
             };
       } else {
-        tabRes = await hostBrowser.newTab(route.url);
+        tabRes = await hostBrowser.newTab(route.url, owner);
       }
       if (tabRes.ok && Array.isArray(args) && args.length > 1) {
         const extraArgs = args
@@ -1396,7 +1800,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
             isAllowedLoopbackUrl: deps.isAllowedLoopbackUrl,
           });
           if (extraRoute.route && extraRoute.url) {
-            const bgRes = await hostBrowser.newTab(extraRoute.url, { background: true });
+            const bgRes = await hostBrowser.newTab(extraRoute.url, { background: true, ...owner });
             if (bgRes.ok) {
               tabRes = bgRes;
             }
@@ -1405,10 +1809,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
     } else {
       const status = hostBrowser.getStatus();
-      if (status.running && status.tabCount > 0 && status.activeTabId) {
+      if (status.running && status.tabCount > 0 && status.activeTabId && !owner?.ownerSessionId && !owner?.ownerClient) {
         tabRes = await hostBrowser.activateTab(status.activeTabId);
       } else {
-        tabRes = await hostBrowser.newTab();
+        tabRes = await hostBrowser.newTab(undefined, owner);
       }
     }
 
@@ -1561,6 +1965,17 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         promptText !== undefined ? { action, promptText } : { action },
       );
       sendJson(res, 200, { ok: true, policy });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/browser/viewer-focus') {
+      const body = await readJsonBody(req);
+      const ownerKey =
+        typeof body.ownerKey === 'string' && body.ownerKey.trim() ? body.ownerKey.trim() : null;
+      if (isEnabled() && hostBrowser?.setViewerFocusOwner) {
+        await hostBrowser.setViewerFocusOwner(ownerKey);
+      }
+      sendJson(res, 200, { ok: true, ownerKey });
       return true;
     }
 
@@ -1893,6 +2308,65 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
   const runtimeBridge: HostBrowserRuntimeBridge = {
     isEnabled,
     isRunning: () => isEnabled() && Boolean(hostBrowser?.isRunning()),
+    getStatus: () => {
+      if (isEnabled() && hostBrowser) {
+        return hostBrowser.getStatus();
+      }
+      return {
+        ok: true,
+        backend: 'host-cdp',
+        available: false,
+        unavailableReason: getUnavailableReason() ?? 'no_host_browser',
+        running: false,
+        screencastActive: false,
+        activeTabId: null,
+        tabCount: 0,
+        viewport: { width: 1280, height: 800, dpr: 2 },
+        binary: null,
+        pid: null,
+        debugPort: null,
+      };
+    },
+    getLatestScreencastJpeg: (targetId?: string) => {
+      if (!isEnabled() || !hostBrowser?.getLatestScreencastJpeg) return null;
+      return hostBrowser.getLatestScreencastJpeg(targetId);
+    },
+    onScreencastFrame: (listener: (info: { targetId: string; seq: number }) => void) => {
+      if (!hostBrowser?.onScreencastFrame) {
+        return () => undefined;
+      }
+      return hostBrowser.onScreencastFrame(listener);
+    },
+    inspectActivePageSnapshot: async (
+      targetId?: string,
+      timeoutMs?: number,
+    ): Promise<HostBrowserPageSnapshot> => {
+      if (!isEnabled() || !hostBrowser?.inspectActivePageSnapshot) {
+        return {
+          ok: false,
+          targetId: targetId ?? null,
+          error: 'Host GPU browser inspector is unavailable',
+        };
+      }
+      return hostBrowser.inspectActivePageSnapshot(targetId, timeoutMs);
+    },
+    runBrowserScript: async (options: HostBrowserScriptOptions): Promise<HostBrowserScriptResult> => {
+      if (!isEnabled() || !hostBrowser?.runBrowserScript) {
+        return {
+          ok: false,
+          targetId: options.targetId ?? null,
+          logs: [],
+          inputCount: 0,
+          elapsedMs: 0,
+          error: 'Host GPU browser script bridge is unavailable',
+        };
+      }
+      const res = await hostBrowser.runBrowserScript(options);
+      if (res.inputCount > 0) {
+        setActiveSurface('host-browser');
+      }
+      return res;
+    },
     getActiveSurface: () => lastActiveSurface,
     getActiveTabId: () => {
       if (!isEnabled() || !hostBrowser || !hostBrowser.isRunning()) return null;
@@ -1902,8 +2376,11 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       if (!isEnabled() || !hostBrowser) return null;
       return hostBrowser.listTabs();
     },
-    launchApp: (app, args) => tryLaunchApp(app, args),
-    openTab: async (rawUrl: string, options?: { background?: boolean }) => {
+    launchApp: (app, args, owner) => tryLaunchApp(app, args, owner),
+    openTab: async (
+      rawUrl: string,
+      options?: { background?: boolean } & HostBrowserTabOwnerOptions,
+    ) => {
       if (!isEnabled() || !hostBrowser) return null;
       const checked = normalizeHostBrowserUserUrl(rawUrl, userUrlOptions);
       if (!checked.ok) {
@@ -1925,6 +2402,10 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         });
       }
       return tabRes;
+    },
+    setViewerFocusOwner: async (ownerKey: string | null) => {
+      if (!isEnabled() || !hostBrowser?.setViewerFocusOwner) return;
+      await hostBrowser.setViewerFocusOwner(ownerKey);
     },
     activateTab: async (targetId: string) => {
       if (!isEnabled() || !hostBrowser) return null;
@@ -2012,7 +2493,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       method: string,
       params?: Record<string, unknown>,
       targetId?: string,
-      options?: CdpCallOptions,
+      options?: HostBrowserCdpCallOptions,
     ): Promise<CdpCommandResult<T>> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2023,7 +2504,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
       }
       const cursor = extractCdpMouseCursor(method, params);
       if (cursor) {
-        broadcastCursor(cursor);
+        broadcastCursor({
+          ...cursor,
+          ...(options?.ownerSessionId ? { sessionId: options.ownerSessionId } : {}),
+          ...(options?.ownerClient ? { client: options.ownerClient } : {}),
+          ...(targetId ? { targetId } : {}),
+        });
       }
       if (shouldCdpMethodClaimActiveSurface(method)) {
         setActiveSurface('host-browser');
@@ -2033,7 +2519,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
     cdpBatch: async (
       commands: readonly CdpBatchCommand[],
       targetId?: string,
-      options?: CdpCallOptions,
+      options?: HostBrowserCdpCallOptions,
     ): Promise<CdpBatchResult> => {
       if (!isEnabled() || !hostBrowser) {
         return { ok: false, error: 'Host GPU browser is unavailable' };
@@ -2056,7 +2542,12 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         }
       }
       if (bestCursor) {
-        broadcastCursor(bestCursor);
+        broadcastCursor({
+          ...bestCursor,
+          ...(options?.ownerSessionId ? { sessionId: options.ownerSessionId } : {}),
+          ...(options?.ownerClient ? { client: options.ownerClient } : {}),
+          ...(targetId ? { targetId } : {}),
+        });
       }
       if (shouldClaimSurface) {
         setActiveSurface('host-browser');

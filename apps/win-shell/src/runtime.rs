@@ -1329,6 +1329,25 @@ fn node_requires_experimental_wasm_jspi(node_path: &Path) -> bool {
     needs_flag
 }
 
+const WINDOWS_PORTABLE_MARKER_FILE: &str = "hi0-portable.marker";
+const WINDOWS_INNO_UNINSTALLER_FILE: &str = "unins000.exe";
+
+fn is_inno_setup_install_dir(install_dir: &Path) -> bool {
+    install_dir.join("runtime").is_dir()
+        && install_dir.join(WINDOWS_INNO_UNINSTALLER_FILE).is_file()
+        && !install_dir.join(WINDOWS_PORTABLE_MARKER_FILE).exists()
+}
+
+fn apply_hub_exe_env(cmd: &mut Command, exe_path: &Path) {
+    cmd.env("HI0_SECRET_VAULT_HELPER", exe_path)
+        .env("HI0_SECRET_VAULT_BACKEND", "windows-dpapi");
+    if let Some(install_dir) = exe_path.parent() {
+        if is_inno_setup_install_dir(install_dir) {
+            cmd.env("HI0_APP_BUNDLE_PATH", install_dir);
+        }
+    }
+}
+
 pub fn build_hub_process_command(
     runtime: &ResolvedRuntime,
     hub_port: u16,
@@ -1351,16 +1370,11 @@ pub fn build_hub_process_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
 
-    // Expose installed app directory (containing Hi0.exe + runtime/) to enable Windows in-app self-update
-    // and wire the current executable as the Windows DPAPI secret vault helper for wland-hub.
+    // Expose installed app directory (Inno Setup install containing runtime/ + unins000.exe
+    // without a portable marker) to enable Windows in-app self-update, and wire the current
+    // executable as the Windows DPAPI secret vault helper for wland-hub.
     if let Ok(exe_path) = env::current_exe() {
-        cmd.env("HI0_SECRET_VAULT_HELPER", &exe_path)
-            .env("HI0_SECRET_VAULT_BACKEND", "windows-dpapi");
-        if let Some(install_dir) = exe_path.parent() {
-            if install_dir.join("runtime").is_dir() {
-                cmd.env("HI0_APP_BUNDLE_PATH", install_dir);
-            }
-        }
+        apply_hub_exe_env(&mut cmd, &exe_path);
     }
 
     if let Some(ref static_dir) = runtime.static_dir {
@@ -1806,5 +1820,83 @@ mod tests {
         // Verify flush_shell_logs works cleanly even before or after global initialization.
         assert!(super::flush_shell_logs(Duration::from_secs(2)));
         let _ = dir;
+    }
+
+    #[test]
+    fn inno_setup_detection_requires_uninstaller_and_rejects_portable_marker() {
+        let root = unique_test_dir("win-portable-detect");
+        let inno_dir = root.join("inno-install");
+        let legacy_portable_dir = root.join("legacy-portable");
+        let marked_portable_dir = root.join("marked-portable");
+        let marked_with_unins_dir = root.join("marked-with-unins");
+        let no_runtime_dir = root.join("no-runtime");
+
+        // 1. Standard Inno Setup install: runtime/ + unins000.exe, no portable marker
+        fs::create_dir_all(inno_dir.join("runtime")).unwrap();
+        fs::write(inno_dir.join("unins000.exe"), b"MZ").unwrap();
+        assert!(super::is_inno_setup_install_dir(&inno_dir));
+
+        // 2. Legacy portable ZIP (earlier releases): runtime/ without unins000.exe
+        fs::create_dir_all(legacy_portable_dir.join("runtime")).unwrap();
+        assert!(!super::is_inno_setup_install_dir(&legacy_portable_dir));
+
+        // 3. New portable ZIP: runtime/ + hi0-portable.marker
+        fs::create_dir_all(marked_portable_dir.join("runtime")).unwrap();
+        fs::write(marked_portable_dir.join("hi0-portable.marker"), b"portable").unwrap();
+        assert!(!super::is_inno_setup_install_dir(&marked_portable_dir));
+
+        // 4. Portable marker overrides even if unins000.exe is also present
+        fs::create_dir_all(marked_with_unins_dir.join("runtime")).unwrap();
+        fs::write(marked_with_unins_dir.join("unins000.exe"), b"MZ").unwrap();
+        fs::write(
+            marked_with_unins_dir.join("hi0-portable.marker"),
+            b"portable",
+        )
+        .unwrap();
+        assert!(!super::is_inno_setup_install_dir(&marked_with_unins_dir));
+
+        // 5. Missing runtime/ directory is rejected even if unins000.exe exists
+        fs::create_dir_all(&no_runtime_dir).unwrap();
+        fs::write(no_runtime_dir.join("unins000.exe"), b"MZ").unwrap();
+        assert!(!super::is_inno_setup_install_dir(&no_runtime_dir));
+
+        // Verify apply_hub_exe_env exports HI0_APP_BUNDLE_PATH only for Inno Setup installs
+        let find_env = |cmd: &std::process::Command, key: &str| -> Option<String> {
+            cmd.get_envs().find_map(|(k, v)| {
+                if k == key {
+                    v.map(|val| val.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+        };
+
+        let mut inno_cmd = std::process::Command::new("node");
+        let inno_exe = inno_dir.join("Hi0.exe");
+        super::apply_hub_exe_env(&mut inno_cmd, &inno_exe);
+        assert_eq!(
+            find_env(&inno_cmd, "HI0_APP_BUNDLE_PATH").as_deref(),
+            Some(inno_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            find_env(&inno_cmd, "HI0_SECRET_VAULT_BACKEND").as_deref(),
+            Some("windows-dpapi")
+        );
+
+        let mut legacy_cmd = std::process::Command::new("node");
+        let legacy_exe = legacy_portable_dir.join("Hi0.exe");
+        super::apply_hub_exe_env(&mut legacy_cmd, &legacy_exe);
+        assert_eq!(find_env(&legacy_cmd, "HI0_APP_BUNDLE_PATH"), None);
+        assert_eq!(
+            find_env(&legacy_cmd, "HI0_SECRET_VAULT_HELPER").as_deref(),
+            Some(legacy_exe.to_string_lossy().as_ref())
+        );
+
+        let mut marked_cmd = std::process::Command::new("node");
+        let marked_exe = marked_with_unins_dir.join("Hi0.exe");
+        super::apply_hub_exe_env(&mut marked_cmd, &marked_exe);
+        assert_eq!(find_env(&marked_cmd, "HI0_APP_BUNDLE_PATH"), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

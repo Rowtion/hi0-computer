@@ -271,12 +271,12 @@ test('P0-1: Ed25519 manifest signing, CLI keygen/sign, and fail-closed verificat
       notes: 'Signed release',
       platforms: {
         'darwin-arm64': {
-          url: 'https://dl.hi0.app/Hi0-0.3.0.dmg',
+          url: 'https://dl.hi0.dev/Hi0-0.3.0.dmg',
           sha256: 'a'.repeat(64),
           sizeBytes: 45_000_000,
         },
         'win32-x64': {
-          url: 'https://dl.hi0.app/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
+          url: 'https://dl.hi0.dev/releases/v0.3.0/Hi0-0.3.0-win-x64-setup.exe',
           sha256: 'b'.repeat(64),
           sizeBytes: 45_000_000,
         },

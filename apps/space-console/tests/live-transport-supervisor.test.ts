@@ -680,3 +680,48 @@ test('LiveTransportSupervisor + WebSocketReadinessTracker early retry transition
 
   supervisor.dispose();
 });
+
+test('LiveTransportSupervisor treats WebSocket close code 4400 as fatal immediately without scheduling retries', () => {
+  const retries: number[] = [];
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 9,
+    maxRetries: 3,
+    retryBaseDelayMs: 20,
+    retryMaxDelayMs: 60,
+    retryJitterRatio: 0,
+    onScheduleRetry: ({ attempt }) => {
+      retries.push(attempt);
+    },
+  });
+
+  const outcome = supervisor.handleWebSocketDisconnect({
+    code: 4400,
+    reason: 'Gemini API key required',
+  });
+  assert.equal(outcome, 'fatal');
+  assert.deepEqual(retries, []);
+  supervisor.dispose();
+});
+
+test('LiveTransportSupervisor treats WebSocket close code 4409 (superseded tab) as normal close without auto-reconnecting', () => {
+  assert.equal(isNormalWebSocketCloseCode(4409), true);
+  const retries: number[] = [];
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 10,
+    maxRetries: 3,
+    retryBaseDelayMs: 20,
+    retryMaxDelayMs: 60,
+    retryJitterRatio: 0,
+    onScheduleRetry: ({ attempt }) => {
+      retries.push(attempt);
+    },
+  });
+
+  const outcome = supervisor.handleWebSocketDisconnect({
+    code: 4409,
+    reason: 'Superseded by a newer live voice connection for this session',
+  });
+  assert.equal(outcome, 'normal_close');
+  assert.deepEqual(retries, []);
+  supervisor.dispose();
+});

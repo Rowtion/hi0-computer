@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  promises as fsPromises,
   readdirSync,
   readFileSync,
   readSync,
@@ -65,11 +66,11 @@ export interface ResolvedHostPathMatch {
   hostPath: string;
 }
 
-export function defaultBaseDataDir(): string {
+function defaultBaseDataDir(): string {
   return getDefaultBaseDataDir();
 }
 
-export const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
+const SPACE_MARKER_REL = join('.hi0', 'space-marker.json');
 
 const IGNORED_EMPTY_DIR_FILES = new Set(['.ds_store', 'desktop.ini', 'thumbs.db']);
 
@@ -85,7 +86,7 @@ export function isDirectoryEmpty(dirPath: string): boolean {
   }
 }
 
-export function isExistingHi0SpaceDir(dirPath: string): boolean {
+function isExistingHi0SpaceDir(dirPath: string): boolean {
   const root = resolve(dirPath);
   if (!existsSync(root)) return false;
   // Never treat a git repository as an already-initialized Hi0
@@ -160,7 +161,7 @@ export function defaultVisibleSpaceDir(homeDir = homedir()): string {
   return join(home, `Hi0-Computer-${Date.now()}`);
 }
 
-export function expandUserPath(rawPath: string): string {
+function expandUserPath(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (trimmed === '~') return homedir();
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
@@ -197,7 +198,7 @@ export function ensureSpaceSubdirs(spaceDir: string): void {
   }
 }
 
-export function sanitizeMountName(rawName: string): string {
+function sanitizeMountName(rawName: string): string {
   const cleaned = rawName
     .trim()
     .replace(/[^\p{L}\p{N}._-]+/gu, '-')
@@ -393,7 +394,7 @@ function resolveSharedTargetPath(rootDir: string, targetPath: string): { rootRea
  * (including dangling symlinks!), writes to an exclusive random temp sibling (`O_EXCL | O_NOFOLLOW`),
  * and atomically renames over the target.
  */
-export function safeWriteSharedFile(
+function safeWriteSharedFile(
   rootDir: string,
   targetPath: string,
   data: string | Uint8Array,
@@ -1343,6 +1344,121 @@ export function resolveSafeSpacePath(
   linkedFolders: readonly LinkedHostFolder[] = [],
 ): string {
   return resolveSafeSpacePathWithRoot(spaceDir, relPath, linkedFolders).target;
+}
+
+async function resolveInsideRootAsync(
+  root: string,
+  rel: string,
+  originalRef: string,
+  canonicalRootCache?: Map<string, Promise<string | null>>,
+): Promise<string> {
+  const resolvedRoot = resolve(root);
+  const full = resolve(resolvedRoot, rel);
+  if (!isPathEqualOrInside(full, resolvedRoot)) {
+    throw new Error(`Path escapes Space directory: ${originalRef}`);
+  }
+  const realRoot = await getCanonicalRootAsync(resolvedRoot, canonicalRootCache);
+  if (realRoot) {
+    try {
+      const realFull = await realpathCanonicalAsync(full);
+      if (!isPathEqualOrInside(realFull, realRoot)) {
+        throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+      }
+      return realFull;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    // Reject dangling symlinks at the target itself
+    try {
+      const lst = await fsPromises.lstat(full);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    // Walk up to nearest existing ancestor via lstat (so dangling intermediate symlinks
+    // are caught) and ensure it stays inside realRoot.
+    let ancestor = dirname(full);
+    const tailSegments: string[] = [basename(full)];
+    let ancestorFound = false;
+    while (ancestor && ancestor !== dirname(ancestor)) {
+      let ancestorLst: Stats | null = null;
+      try {
+        ancestorLst = await fsPromises.lstat(ancestor);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+      if (ancestorLst) {
+        if (ancestorLst.isSymbolicLink()) {
+          let realLinkAncestor: string;
+          try {
+            realLinkAncestor = await realpathCanonicalAsync(ancestor);
+          } catch {
+            // Dangling intermediate symlink: fail closed!
+            throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+          }
+          if (!isPathEqualOrInside(realLinkAncestor, realRoot)) {
+            throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+          }
+        }
+        ancestorFound = true;
+        break;
+      }
+      tailSegments.unshift(basename(ancestor));
+      ancestor = dirname(ancestor);
+    }
+    if (ancestorFound) {
+      const realAncestor = await realpathCanonicalAsync(ancestor);
+      if (!isPathEqualOrInside(realAncestor, realRoot)) {
+        throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+      }
+      const reconstructed = resolve(realAncestor, ...tailSegments);
+      if (!isPathEqualOrInside(reconstructed, realRoot)) {
+        throw new Error(`Path escapes Space directory: ${originalRef}`);
+      }
+      return reconstructed;
+    }
+    try {
+      const realAncestor = await realpathCanonicalAsync(ancestor);
+      if (!isPathEqualOrInside(realAncestor, realRoot)) {
+        throw new Error(`Path symlink escapes Space directory: ${originalRef}`);
+      }
+      const reconstructed = resolve(realAncestor, ...tailSegments);
+      if (!isPathEqualOrInside(reconstructed, realRoot)) {
+        throw new Error(`Path escapes Space directory: ${originalRef}`);
+      }
+      return reconstructed;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+  return full;
+}
+
+/**
+ * Asynchronously resolve a path (existing or not-yet-existing) inside `spaceDir` or a
+ * linked host folder, rejecting traversal escapes and escaping/dangling symlinks.
+ */
+export async function resolveSafeSpacePathAsync(
+  spaceDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  canonicalRootCache?: Map<string, Promise<string | null>>,
+): Promise<string> {
+  const parsed = parseSpacePathTarget(spaceDir, relPath, linkedFolders);
+  if (parsed.missingMountName) {
+    throw new Error(`Host folder not found: ${parsed.missingMountName}`);
+  }
+  return resolveInsideRootAsync(parsed.root, parsed.rel, relPath, canonicalRootCache);
 }
 
 function getCanonicalRootSync(

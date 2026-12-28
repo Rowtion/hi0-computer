@@ -3,8 +3,8 @@ export type OnboardingGateState = 'checking' | 'open' | 'done';
 export interface OnboardingStatusProbe {
   ok?: boolean;
   spaceInitialized?: boolean;
-  agentConfigured?: boolean;
   onboardingCompleted?: boolean;
+  agentConfigured?: boolean;
   vm?: { waylandReady?: boolean; vmRunning?: boolean };
   bootstrap?: {
     phase?: string;
@@ -73,6 +73,9 @@ export function resolveOnboardingFromServer(probe: OnboardingServerProbe): Onboa
     phase === 'error'
   ) {
     return 'open';
+  }
+  if (status.onboardingCompleted === true || bs === undefined) {
+    return 'skip';
   }
   const runtimeReadyOrProvisioned = Boolean(
     vmReady ||

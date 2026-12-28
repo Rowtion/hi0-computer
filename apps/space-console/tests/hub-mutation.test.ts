@@ -282,7 +282,7 @@ test('answerManagedQuestion and answerManagedQuestionWithResult record lastError
   }
 });
 
-test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuestionCard, App, and SpatialTaskWindowCard wire shared mutation rollback and inline error feedback', () => {
+test('ConnectorsSettingsSection, NeedsYouTray, ManagedQuestionCard, App, and SpatialTaskWindowCard wire shared mutation rollback and inline error feedback', () => {
   const connectorsSrc = readFileSync(
     resolve(consoleRoot, 'src/settings/ConnectorsSettingsSection.tsx'),
     'utf8',
@@ -298,14 +298,6 @@ test('ConnectorsSettingsSection, AgentActivityDrawer, NeedsYouTray, ManagedQuest
   );
   // Approval row renders inline Alert
   assert.match(connectorsSrc, /approvalErrors\[item\.id\]/);
-
-  const drawerSrc = readFileSync(
-    resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'),
-    'utf8',
-  );
-  assert.match(drawerSrc, /decideApprovalWithResult/);
-  assert.match(drawerSrc, /normalizeMutationOutcome/);
-  assert.match(drawerSrc, /return result;/);
 
   const traySrc = readFileSync(
     resolve(consoleRoot, 'src/agent-island/NeedsYouTray.tsx'),

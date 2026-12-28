@@ -26,6 +26,11 @@ import {
   type OutputOwnerInfo,
 } from './activity.js';
 import type { InputArbiter } from './arbiter.js';
+import {
+  executeArtifactMcpTool,
+  type ArtifactMcpToolName,
+  type ArtifactService,
+} from './artifacts/index.js';
 import { isAllowedCodeModeRpcMethod, type CodeModeDispatcher } from './code-mode-bridge.js';
 import {
   CODE_MODE_DEFAULT_TIMEOUT_MS,
@@ -34,6 +39,11 @@ import {
 import { searchCodeModeRecipes } from './code-mode-recipes.js';
 import { getSdkQuickReference } from './code-mode-sdk.js';
 import { formatCompactWindows, type CompactWindowEntry } from './compact-snapshot.js';
+import {
+  ElapsedActionClock,
+  executeActionBatch,
+  type ActionBatchStep,
+} from './runtime/tier1-action-batch.js';
 import { computeExternalAgentIdleYieldMs } from './control-coordinator.js';
 import type { DeclaredOutputsStore } from './declared-outputs.js';
 import { validateHostBrowserNavigationUrl } from './host-browser-manager.js';
@@ -65,6 +75,12 @@ export interface McpToolCallMeta {
   client?: string;
   userId?: string;
   token?: string;
+  /** Pre-authenticated user context from trusted HTTP route dispatch (skips redundant token scan). */
+  authenticatedUser?: OsUser;
+  /** Pre-authenticated caller user ID propagated across nested hi0_execute RPCs (re-fetched live by ID). */
+  authenticatedUserId?: string;
+  /** True when the outer HTTP route already verified RBAC for this exact tool call. */
+  rbacChecked?: boolean;
   sessionId?: string;
   hostProfile?: McpAppHostProfile;
   turnId?: string;
@@ -89,6 +105,7 @@ export function createMcpActionRunner(deps: {
   activityLog: ActivityEntry[];
   activeCodeModeAborts: Set<AbortController>;
   getMcpRuntime: () => ReturnType<typeof createMcpRuntime>;
+  getArtifactService?: () => ArtifactService | null;
   getHostBrowser?: () => HostBrowserLike | null;
   getHostBrowserBridge?: () => HostBrowserRuntimeBridge | null;
   getDevPortProxy?: () => {
@@ -164,6 +181,9 @@ export function createMcpActionRunner(deps: {
     agentName?: string;
     agentColor?: string;
     label?: string;
+    sessionId?: string;
+    client?: string;
+    targetId?: string;
   }) => void;
   onAgentPhaseLabel?: (label: string, agentName?: string, agentColor?: string) => void;
   getLiveViewerCount?: () => number;
@@ -177,6 +197,7 @@ export function createMcpActionRunner(deps: {
   let actionSeq = 0;
   let pendingPostActionJobs = 0;
   let postActionEmitChain: Promise<void> = Promise.resolve();
+  const elapsedActionClock = new ElapsedActionClock();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
@@ -205,42 +226,62 @@ export function createMcpActionRunner(deps: {
     const startedAt = Date.now();
     const intentEpoch = deps.arbiter.getSnapshot().epoch;
 
-    const rawToken = meta?.token?.trim() || '';
-    const tokenUser = rawToken ? deps.osUsers.resolveByToken(rawToken) : null;
-    if (rawToken && !tokenUser) {
-      const snap = deps.arbiter.getSnapshot();
-      return {
-        ok: false,
-        error: {
-          code: 'ACTION_BLOCKED',
-          message: 'Invalid or revoked Hi0 user token.',
-        },
-        epoch: intentEpoch,
-        controlState: snap.state,
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
-    }
-    const rawIdentity = (meta?.userId || meta?.client || '').trim();
-    let resolvedOsUser: OsUser | null = tokenUser;
-    if (!resolvedOsUser) {
-      if (meta?.trustedInternalAdmin) {
-        resolvedOsUser = deps.osUsers.get('admin')!;
-      } else {
-        resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
+    let resolvedOsUser: OsUser | null = null;
+    if (meta?.nestedCodeMode && meta.authenticatedUserId) {
+      resolvedOsUser = deps.osUsers.get(meta.authenticatedUserId);
+      if (!resolvedOsUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: `Agent user "${meta.authenticatedUserId}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
       }
-    }
-    if (!resolvedOsUser) {
-      const snap = deps.arbiter.getSnapshot();
-      return {
-        ok: false,
-        error: {
-          code: 'ACTION_BLOCKED',
-          message: `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
-        },
-        epoch: intentEpoch,
-        controlState: snap.state,
-        disposition: { delivery: 'not_delivered', retry: 'safe' },
-      };
+    } else if (!meta?.nestedCodeMode && meta?.authenticatedUser) {
+      resolvedOsUser = meta.authenticatedUser;
+    } else {
+      const rawToken = meta?.token?.trim() || '';
+      const tokenUser = rawToken ? deps.osUsers.resolveByToken(rawToken) : null;
+      if (rawToken && !tokenUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: 'Invalid or revoked Hi0 user token.',
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
+      }
+      const rawIdentity = (meta?.userId || meta?.client || '').trim();
+      resolvedOsUser = tokenUser;
+      if (!resolvedOsUser) {
+        if (meta?.trustedInternalAdmin) {
+          resolvedOsUser = deps.osUsers.get('admin')!;
+        } else {
+          resolvedOsUser = deps.osUsers.resolveExisting(rawIdentity);
+        }
+      }
+      if (!resolvedOsUser) {
+        const snap = deps.arbiter.getSnapshot();
+        return {
+          ok: false,
+          error: {
+            code: 'ACTION_BLOCKED',
+            message: `Agent user "${rawIdentity}" is not registered in Hi0. Complete human-confirmed connection setup in Hi0 first.`,
+          },
+          epoch: intentEpoch,
+          controlState: snap.state,
+          disposition: { delivery: 'not_delivered', retry: 'safe' },
+        };
+      }
     }
     const osUser: OsUser = resolvedOsUser;
 
@@ -272,7 +313,10 @@ export function createMcpActionRunner(deps: {
       meta?.client === 'hi0-builtin' ? 'hi0-builtin' : meta?.client || osUser.id,
     );
 
-    const access = deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
+    const skipOuterRbac = Boolean(!meta?.nestedCodeMode && meta?.rbacChecked);
+    const access = skipOuterRbac
+      ? { allowed: true }
+      : deps.osUsers.checkToolAccess(osUser, tool, effectiveInput);
     if (!access.allowed) {
       const deniedResult: ToolResponse<unknown> = {
         ok: false,
@@ -310,7 +354,9 @@ export function createMcpActionRunner(deps: {
       return deniedResult;
     }
 
-    deps.osUsers.touch(osUser.id, true);
+    if (!meta?.nestedCodeMode) {
+      deps.osUsers.touch(osUser.id, true);
+    }
 
     // Apply any explicit work declaration (e.g. `declare: { action: "new_session" }`) BEFORE
     // peeking live metadata so `peekLiveMeta` never creates an orphan inferred session beforehand.
@@ -739,6 +785,64 @@ export function createMcpActionRunner(deps: {
 
       if (result) {
         // Already settled by workspacePath authorization preflight
+      } else if (
+        tool === 'hi0_artifact_publish' ||
+        tool === 'hi0_artifact_read' ||
+        tool === 'hi0_artifact_check' ||
+        tool === 'hi0_artifact_data'
+      ) {
+        const artifactSvc = deps.getArtifactService?.() ?? null;
+        const snap = deps.arbiter.getSnapshot();
+        if (!artifactSvc) {
+          result = {
+            ok: false,
+            epoch: snap.epoch,
+            controlState: snap.state,
+            error: {
+              code: 'INTERNAL_ERROR',
+              message: 'Hi0 Artifact service is not initialized in this Hub instance.',
+            },
+            disposition: { delivery: 'not_delivered', retry: 'safe' },
+          };
+        } else {
+          const outcome = await executeArtifactMcpTool(
+            artifactSvc,
+            tool as ArtifactMcpToolName,
+            effectiveInput,
+            {
+              agentName: osUser.displayName || client,
+              sessionId: meta?.sessionId,
+            },
+          );
+          const payloadData =
+            outcome.data && typeof outcome.data === 'object' && !Array.isArray(outcome.data)
+              ? {
+                  ...(outcome.data as Record<string, unknown>),
+                  ...(outcome.images && outcome.images.length > 0
+                    ? { screenshots: outcome.images }
+                    : {}),
+                }
+              : outcome.data;
+          result = outcome.ok
+            ? {
+                ok: true,
+                epoch: snap.epoch,
+                controlState: snap.state,
+                data: payloadData,
+                disposition: { delivery: 'confirmed', retry: 'safe' },
+              }
+            : {
+                ok: false,
+                epoch: snap.epoch,
+                controlState: snap.state,
+                ...(payloadData !== undefined ? { data: payloadData } : {}),
+                error: {
+                  code: 'ACTION_BLOCKED',
+                  message: outcome.error || `Artifact tool ${tool} failed.`,
+                },
+                disposition: { delivery: 'not_delivered', retry: 'safe' },
+              };
+        }
       } else if (tool === 'hi0_search') {
         const appListRes = await mcpRuntime.executeTool('app_list', {}, {
           userId: osUser.id,
@@ -1021,6 +1125,168 @@ export function createMcpActionRunner(deps: {
                     return { id: rpcReq.id, ok: true, data: { title: phaseTitle } };
                   }
 
+                  if (rpcReq.method === '__hi0_ui_batch__') {
+                    const batchBlocked = deps.arbiter.guardMcpTool('ui_act');
+                    if (batchBlocked) {
+                      return {
+                        id: rpcReq.id,
+                        ok: false,
+                        error: batchBlocked.error ?? {
+                          code: 'HUMAN_IN_CONTROL',
+                          message: 'Channel locked; human holds control.',
+                        },
+                      };
+                    }
+                    const rawSteps = Array.isArray(rpcReq.params?.steps) ? rpcReq.params.steps : [];
+                    const stopOnError = rpcReq.params?.stopOnError !== false;
+                    const normalizedSteps: ActionBatchStep[] = [];
+                    for (const raw of rawSteps.slice(0, 20)) {
+                      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+                      const rec = raw as Record<string, unknown>;
+                      const rawAction = typeof rec.action === 'string' ? rec.action.trim() : 'click';
+                      const rawParams =
+                        rec.params && typeof rec.params === 'object' && !Array.isArray(rec.params)
+                          ? ({ ...(rec.params as Record<string, unknown>) } as Record<string, unknown>)
+                          : {};
+                      const assertBeforeInput =
+                        rec.assertBefore && typeof rec.assertBefore === 'object' && !Array.isArray(rec.assertBefore)
+                          ? (rec.assertBefore as Record<string, unknown>)
+                          : undefined;
+                      const urlIncludes =
+                        typeof assertBeforeInput?.urlIncludes === 'string'
+                          ? assertBeforeInput.urlIncludes
+                          : typeof rec.assertUrlContains === 'string'
+                            ? rec.assertUrlContains
+                            : typeof rec.assert_url_contains === 'string'
+                              ? rec.assert_url_contains
+                              : undefined;
+                      const titleIncludes =
+                        typeof assertBeforeInput?.titleIncludes === 'string'
+                          ? assertBeforeInput.titleIncludes
+                          : typeof rec.assertTitleContains === 'string'
+                            ? rec.assertTitleContains
+                            : typeof rec.assert_title_contains === 'string'
+                              ? rec.assert_title_contains
+                              : undefined;
+                      const requireRefPresent =
+                        typeof assertBeforeInput?.requireRefPresent === 'string'
+                          ? assertBeforeInput.requireRefPresent
+                          : typeof rec.assertRef === 'string'
+                            ? rec.assertRef
+                            : typeof rec.assert_ref === 'string'
+                              ? rec.assert_ref
+                              : undefined;
+                      const requireNoActiveDialog =
+                        assertBeforeInput?.requireNoActiveDialog === true ||
+                        rec.requireNoActiveDialog === true;
+                      const settleMs =
+                        typeof rec.settleMs === 'number'
+                          ? rec.settleMs
+                          : typeof rec.settle_ms === 'number'
+                            ? rec.settle_ms
+                            : undefined;
+                      const reservedKeys = new Set([
+                        'id',
+                        'action',
+                        'params',
+                        'assertBefore',
+                        'assertUrlContains',
+                        'assert_url_contains',
+                        'assertTitleContains',
+                        'assert_title_contains',
+                        'assertRef',
+                        'assert_ref',
+                        'requireNoActiveDialog',
+                        'settleMs',
+                        'settle_ms',
+                      ]);
+                      for (const [k, v] of Object.entries(rec)) {
+                        if (!reservedKeys.has(k) && !(k in rawParams)) {
+                          rawParams[k] = v;
+                        }
+                      }
+                      const hasAssertion = Boolean(
+                        urlIncludes || titleIncludes || requireRefPresent || requireNoActiveDialog,
+                      );
+                      normalizedSteps.push({
+                        ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
+                        action: rawAction,
+                        params: rawParams,
+                        ...(hasAssertion
+                          ? {
+                              assertBefore: {
+                                ...(urlIncludes ? { urlIncludes } : {}),
+                                ...(titleIncludes ? { titleIncludes } : {}),
+                                ...(requireRefPresent ? { requireRefPresent } : {}),
+                                ...(requireNoActiveDialog ? { requireNoActiveDialog: true } : {}),
+                              },
+                            }
+                          : {}),
+                        ...(settleMs !== undefined ? { settleMs } : {}),
+                      });
+                    }
+                    const batchResult = await executeActionBatch({
+                      steps: normalizedSteps,
+                      stopOnError,
+                      sessionId: meta?.sessionId ?? 'default',
+                      clock: elapsedActionClock,
+                      probeUiState: async () => {
+                        const obs = await mcpRuntime.executeTool(
+                          'ui_observe',
+                          { maxNodes: 80 },
+                          { userId: osUser.id, sessionId: meta?.sessionId },
+                        );
+                        const d =
+                          obs.ok && obs.data && typeof obs.data === 'object'
+                            ? (obs.data as Record<string, unknown>)
+                            : null;
+                        const nodes = Array.isArray(d?.nodes)
+                          ? (d.nodes as Array<{ ref?: string }>)
+                          : [];
+                        const visibleRefs = new Set(
+                          nodes
+                            .map((n) => (typeof n.ref === 'string' ? n.ref : ''))
+                            .filter(Boolean),
+                        );
+                        return {
+                          ...(typeof d?.url === 'string' ? { url: d.url } : {}),
+                          ...(typeof d?.title === 'string' ? { title: d.title } : {}),
+                          ...(d?.modalBlocking === true
+                            ? {
+                                activeDialog:
+                                  typeof d?.modalTitle === 'string' && d.modalTitle
+                                    ? d.modalTitle
+                                    : 'modal',
+                              }
+                            : {}),
+                          visibleRefs,
+                        };
+                      },
+                      executeStep: async (step) => {
+                        const toolName =
+                          step.action === 'type'
+                            ? 'ui_type'
+                            : step.action === 'pointer'
+                              ? 'ui_pointer'
+                              : 'ui_act';
+                        const payload =
+                          toolName === 'ui_act'
+                            ? { action: step.action, ...(step.params ?? {}) }
+                            : { ...(step.params ?? {}) };
+                        const res = await mcpRuntime.executeTool(toolName, payload, {
+                          userId: osUser.id,
+                          sessionId: meta?.sessionId,
+                        });
+                        return {
+                          ok: res.ok,
+                          ...(res.data !== undefined ? { data: res.data } : {}),
+                          ...(res.error ? { error: res.error.message } : {}),
+                        };
+                      },
+                    });
+                    return { id: rpcReq.id, ok: true, data: batchResult };
+                  }
+
                   // Enforce Human-Takeover Privacy Fence (`HUMAN_IN_CONTROL`) on all custom `__hi0_*` RPCs
                   if (BROWSER_OBSERVE_RPC_METHODS.has(rpcReq.method)) {
                     const browserBlocked = deps.arbiter.guardMcpTool('ui_observe');
@@ -1063,7 +1329,7 @@ export function createMcpActionRunner(deps: {
                     const normalizedPath = rawPath.startsWith('/')
                       ? rawPath
                       : posix.join(execCwd || '/workspace', rawPath);
-                    const declared = deps.declaredOutputs.declareOutputs(
+                    const declared = await deps.declaredOutputs.declareOutputsAsync(
                       [{ path: normalizedPath, title: rawTitle }],
                       {
                         owner: {
@@ -1448,10 +1714,14 @@ export function createMcpActionRunner(deps: {
                           const prevIds = new Set(
                             latest.tabs.map((item) => item.targetId || item.id),
                           );
+                          const tabOwnerOpts = {
+                            ...(meta?.sessionId ? { ownerSessionId: meta.sessionId } : {}),
+                            ...(client && client !== 'hi0-builtin' ? { ownerClient: client } : {}),
+                          };
                           const created = bridge?.openTab
-                            ? await bridge.openTab(targetUrl, { background: i > 0 })
+                            ? await bridge.openTab(targetUrl, { background: i > 0, ...tabOwnerOpts })
                             : browser
-                              ? await browser.newTab(targetUrl, { background: i > 0 })
+                              ? await browser.newTab(targetUrl, { background: i > 0, ...tabOwnerOpts })
                               : null;
                           if (!created || !created.ok) {
                             return {
@@ -1723,10 +1993,14 @@ export function createMcpActionRunner(deps: {
                           const prevIds = new Set(
                             curState.tabs.map((item) => item.targetId || item.id),
                           );
+                          const bonusOwnerOpts = {
+                            ...(meta?.sessionId ? { ownerSessionId: meta.sessionId } : {}),
+                            ...(client && client !== 'hi0-builtin' ? { ownerClient: client } : {}),
+                          };
                           const created = bridge?.openTab
-                            ? await bridge.openTab(bonusUrl, { background: true })
+                            ? await bridge.openTab(bonusUrl, { background: true, ...bonusOwnerOpts })
                             : browser
-                              ? await browser.newTab(bonusUrl, { background: true })
+                              ? await browser.newTab(bonusUrl, { background: true, ...bonusOwnerOpts })
                               : null;
                           if (created?.ok) {
                             const added =
@@ -2208,7 +2482,7 @@ export function createMcpActionRunner(deps: {
                     {
                       client,
                       userId: osUser.id,
-                      token: meta?.token,
+                      authenticatedUserId: osUser.id,
                       sessionId: meta?.sessionId,
                       hostProfile: meta?.hostProfile,
                       turnId: meta?.turnId,
@@ -2451,7 +2725,12 @@ export function createMcpActionRunner(deps: {
           },
           onHighlight: (rect) => {
             const { label: rectLabel, ...rectGeom } = rect;
-            const hl = { ...rectGeom, space: 'viewport_logical' as const };
+            const hl = {
+              ...rectGeom,
+              space: 'viewport_logical' as const,
+              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+              ...(client ? { client } : {}),
+            };
             entry.highlight = hl;
             const rawCursorLabel = (entry.phaseTitle || rectLabel || summary || '').trim();
             const safeCursorLabel =
@@ -2470,6 +2749,8 @@ export function createMcpActionRunner(deps: {
               agentName: osUser.displayName || client,
               agentColor: osUser.color,
               label: safeCursorLabel,
+              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+              ...(client ? { client } : {}),
             });
             deps.broadcastControlEvent({
               type: 'action.intent',
@@ -2714,7 +2995,7 @@ export function createMcpActionRunner(deps: {
 
     const declaredDeliverables =
       workDeclaration?.outputs && workDeclaration.outputs.length > 0 && result!.ok
-        ? deps.declaredOutputs.declareOutputs(workDeclaration.outputs, {
+        ? await deps.declaredOutputs.declareOutputsAsync(workDeclaration.outputs, {
             owner: { userId: osUser.id, displayName: osUser.displayName, color: osUser.color },
             sessionId: recordedMeta?.traceId ?? entry.traceId,
             turnId: recordedMeta?.turnId ?? entry.turnId,
@@ -2750,6 +3031,15 @@ export function createMcpActionRunner(deps: {
       }
       if (sessionTracker && tool === 'app_list') {
         extras.recentSessions = sessionTracker.listRecentSessions(5);
+      }
+      const prevActionElapsedMs = elapsedActionClock.mark(meta?.sessionId ?? 'default');
+      if (
+        result?.data &&
+        typeof result.data === 'object' &&
+        !Array.isArray(result.data) &&
+        !('elapsed_ms' in (result.data as Record<string, unknown>))
+      ) {
+        extras.elapsed_ms = prevActionElapsedMs;
       }
       if (Object.keys(extras).length > 0) {
         result = {
@@ -2814,6 +3104,7 @@ export function createMcpActionRunner(deps: {
         });
     };
 
+    const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
     if (wsBeforePromise) {
       enqueuePostActionJob(async () => {
         let workspaceDiff: string[] = [];
@@ -2834,12 +3125,13 @@ export function createMcpActionRunner(deps: {
         }
         await emitActionResultAndDone(workspaceDiff);
       });
+    } else if (isNestedCodeMode && !hasSubscribers) {
+      void emitActionResultAndDone([]);
     } else if (pendingPostActionJobs > 0) {
       enqueuePostActionJob(() => emitActionResultAndDone([]));
     } else {
       const shouldBroadcastOutputs =
         declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
-      const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
       if (shouldBroadcastOutputs && hasSubscribers) {
         enqueuePostActionJob(() => emitActionResultAndDone([]));
       } else {

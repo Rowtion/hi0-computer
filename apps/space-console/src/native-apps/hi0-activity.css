@@ -451,6 +451,11 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scroll-padding-block-end: var(--hi0-sheet-scroll-pad-end, 0px);
+}
+
+.hi0-act-sheet__scroll:has(.hi0-msess__composer) {
+  scroll-padding-block-end: var(--hi0-sheet-scroll-pad-end, 132px);
 }
 
 .hi0-act-sheet__scroll::-webkit-scrollbar {

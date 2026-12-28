@@ -241,7 +241,7 @@ test('SqliteDurableWorld events, in-band writer fence, UTF-8 & binary streams, a
     assert.deepEqual(receivedAttempts, [1, 2]);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -256,7 +256,17 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
   let callNumber = 0;
   const mockFetch: FxFetch = async (url, init) => {
     assert.equal(url, 'https://mock-provider.hi0.invalid/v1/chat/completions');
-    const body = JSON.parse(String(init.body ?? '{}')) as {
+    const rawBody =
+      typeof init.body === 'string'
+        ? init.body
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+              'utf8',
+            )
+          : init.body instanceof ArrayBuffer
+            ? Buffer.from(init.body).toString('utf8')
+            : String(init.body ?? '{}');
+    const body = JSON.parse(rawBody || '{}') as {
       messages: Array<Record<string, unknown>>;
     };
     capturedRequests.push(body);
@@ -315,11 +325,15 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
   } as const;
 
   let sessionId = '';
+  let world1: SqliteDurableWorld | null = null;
+  let agent1: ReturnType<typeof createFxAgent> | null = null;
+  let world2: SqliteDurableWorld | null = null;
+  let agent2: ReturnType<typeof createFxAgent> | null = null;
 
   try {
     // Boot 1: Create session, execute tool call + assistant reply
-    const world1 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_1' });
-    const agent1 = createFxAgent({
+    world1 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_1' });
+    agent1 = createFxAgent({
       ...sharedAgentConfig,
       durability: createSqliteDurability(world1),
     });
@@ -345,11 +359,13 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
     assert.ok(turn1Events.includes('tool_end'));
 
     await agent1.close();
+    agent1 = null;
     await world1.close();
+    world1 = null;
 
     // Boot 2: Reopen on the SAME SQLite WAL file with a new bootId
-    const world2 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_2' });
-    const agent2 = createFxAgent({
+    world2 = new SqliteDurableWorld({ dbPath, bootId: 'boot_e2e_2' });
+    agent2 = createFxAgent({
       ...sharedAgentConfig,
       durability: createSqliteDurability(world2),
     });
@@ -391,9 +407,15 @@ test('Real createFxAgent + createSqliteDurability persists multi-turn tool conve
     assert.ok(thirdReqSerialized.includes('image/png'));
 
     await agent2.close();
+    agent2 = null;
     await world2.close();
+    world2 = null;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await agent2?.close().catch(() => undefined);
+    await world2?.close().catch(() => undefined);
+    await agent1?.close().catch(() => undefined);
+    await world1?.close().catch(() => undefined);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -496,7 +518,7 @@ test('Simulated process crash lease takeover (bootId change) immediately frees o
     await agent.close();
     await recoveredWorld.close();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -927,7 +949,7 @@ test('SqliteDurableWorld batches stream writes and flushes buffered chunks befor
     );
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1018,7 +1040,7 @@ test('SqliteDurableWorld delivers 100 live token chunks immediately from memory 
     assert.equal(prepareCount, 0, 'Expected getStreamInfo and getStreamChunks to use pre-compiled statements');
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1101,7 +1123,7 @@ test('SqliteDurableWorld reconciles getStream cursors (startIndex=0 and negative
     assert.deepEqual(tailChunks, ['c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1270,7 +1292,7 @@ test('SqliteDurableWorld flushes pending stream chunks synchronously on run comp
     assert.equal(savepointCount, 0, `Expected zero SAVEPOINT calls during listEvents, got ${savepointCount}`);
   } finally {
     await world.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -1328,7 +1350,320 @@ test('SqliteDurableWorld preserves cross-connection stream tailing via streamPol
   } finally {
     await readerWorld.close();
     await writerWorld.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test('SqliteDurableWorld retains pendingStreamBatches across transient flush errors and keeps live getStream cursors continuous', async () => {
+  await withProcessErrorGuard(async () => {
+    const world = new SqliteDurableWorld({
+      bootId: 'boot_stream_retry',
+      streamFlushWindowMs: 15,
+      streamFlushMaxBytes: 4096,
+    });
+    const warnings: unknown[][] = [];
+    const errors: unknown[][] = [];
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    console.error = (...args: unknown[]) => errors.push(args);
+
+    try {
+      const runId = world.newSessionId();
+      const origExec = world.db.exec.bind(world.db);
+      let busyFlushLeft = 1;
+      let ioerrFlushLeft = 1;
+      let permFlushLeft = 0;
+      let resolveBusyFlushFired!: () => void;
+      const busyFlushFired = new Promise<void>((res) => {
+        resolveBusyFlushFired = res;
+      });
+
+      world.db.exec = ((sql: string) => {
+        if (sql.startsWith('SAVEPOINT')) {
+          if (busyFlushLeft > 0) {
+            busyFlushLeft -= 1;
+            if (busyFlushLeft === 0) {
+              resolveBusyFlushFired();
+            }
+            throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
+          }
+          if (ioerrFlushLeft > 0) {
+            ioerrFlushLeft -= 1;
+            throw makeSqliteError('SQLITE_IOERR: disk I/O error', 10);
+          }
+          if (permFlushLeft > 0) {
+            permFlushLeft -= 1;
+            throw makeSqliteError('SQLITE_FULL: database or disk is full', 13);
+          }
+        }
+        return origExec(sql);
+      }) as typeof world.db.exec;
+
+      const reader = (
+        world.streams.get(runId, 'tokens', 0) as ReadableStream<Uint8Array>
+      ).getReader();
+      const liveChunks: string[] = [];
+      const readAll = (async () => {
+        while (true) {
+          const next = await reader.read();
+          if (next.done) break;
+          liveChunks.push(decoder.decode(next.value));
+        }
+      })();
+
+      await world.streams.write(runId, 'tokens', 'chunk-0');
+      await world.streams.write(runId, 'tokens', 'chunk-1');
+
+      // Wait deterministically for first timer flush to fail with SQLITE_BUSY
+      let busyFlushTimeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          busyFlushFired,
+          new Promise<never>((_, reject) => {
+            busyFlushTimeout = setTimeout(
+              () => reject(new Error('Timed out waiting for SQLITE_BUSY stream flush')),
+              2000,
+            );
+          }),
+        ]);
+      } finally {
+        if (busyFlushTimeout !== null) clearTimeout(busyFlushTimeout);
+      }
+      assert.equal(busyFlushLeft, 0);
+
+      const internal = world as unknown as {
+        pendingStreamBatches: Map<string, { startIndex: number; chunks: unknown[]; retryCount: number }>;
+      };
+      const retainedBatch = internal.pendingStreamBatches.get(`${runId}\0tokens`);
+      assert.ok(retainedBatch, 'Batch must remain in pendingStreamBatches after transient flush failure');
+      assert.equal(retainedBatch.startIndex, 0);
+      assert.equal(retainedBatch.chunks.length, 2);
+
+      // Write more chunks while retry backoff is active — must append to same batch with continuous indices
+      await world.streams.write(runId, 'tokens', 'chunk-2');
+      await world.streams.write(runId, 'tokens', 'chunk-3');
+      assert.equal(retainedBatch.startIndex, 0);
+      assert.equal(retainedBatch.chunks.length, 4);
+
+      // Wait for backoff retries (50ms + 100ms) to clear SQLITE_IOERR and commit
+      const deadline = Date.now() + 2000;
+      while (internal.pendingStreamBatches.has(`${runId}\0tokens`) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(ioerrFlushLeft, 0);
+      assert.equal(internal.pendingStreamBatches.has(`${runId}\0tokens`), false);
+      assert.ok(warnings.length >= 2, `Expected >= 2 transient flush warnings, got ${warnings.length}`);
+
+      // Write one more chunk post-recovery and close stream
+      await world.streams.write(runId, 'tokens', 'chunk-4');
+      await world.streams.closeStream(runId, 'tokens');
+
+      let readTimeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          readAll,
+          new Promise<never>((_, reject) => {
+            readTimeout = setTimeout(() => reject(new Error('Timed out reading live stream')), 3000);
+          }),
+        ]);
+      } finally {
+        if (readTimeout !== null) clearTimeout(readTimeout);
+      }
+
+      const expected = ['chunk-0', 'chunk-1', 'chunk-2', 'chunk-3', 'chunk-4'];
+      assert.deepEqual(liveChunks, expected);
+
+      const durablePage = (await world.streams.getChunks(runId, 'tokens', { limit: 100 })) as {
+        data: Array<{ index: number; data: Uint8Array }>;
+        done: boolean;
+      };
+      assert.deepEqual(
+        durablePage.data.map((entry: { index: number; data: Uint8Array }) => ({
+          index: entry.index,
+          text: decoder.decode(entry.data),
+        })),
+        expected.map((text, index) => ({ index, text })),
+      );
+      assert.equal(durablePage.done, true);
+
+      // Permanent error on deferred timer flush logs error and evicts batch without uncaught throw
+      permFlushLeft = 1;
+      await world.streams.write(runId, 'perm_fail', 'doomed');
+      const permDeadline = Date.now() + 2000;
+      while (
+        (permFlushLeft > 0 || internal.pendingStreamBatches.has(`${runId}\0perm_fail`)) &&
+        Date.now() < permDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(permFlushLeft, 0);
+      assert.equal(internal.pendingStreamBatches.has(`${runId}\0perm_fail`), false);
+      assert.ok(errors.length >= 1, 'Expected permanent stream flush error to be logged');
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+      await world.close();
+    }
+  });
+});
+
+test('SqliteDurableWorld recovers in-process wedged delivering queue rows after runQueueWriteWithRetry exhaustion without disturbing active deliveries', async () => {
+  await withProcessErrorGuard(async () => {
+    const world = new SqliteDurableWorld({ bootId: 'boot_inproc_recovery', maxQueueAttempts: 5 });
+    const warnings: unknown[][] = [];
+    const errors: unknown[][] = [];
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    console.error = (...args: unknown[]) => errors.push(args);
+
+    try {
+      const origPrepare = world.db.prepare.bind(world.db);
+      // 1 initial attempt + 5 transient retries = 6 consecutive failures to exhaust runQueueWriteWithRetry
+      let exhaustCompleteFailuresLeft = 6;
+      let exhaustRequeueFailuresLeft = 6;
+
+      world.db.prepare = ((sql: string) => {
+        if (sql.includes("SET status = 'completed'") && exhaustCompleteFailuresLeft > 0) {
+          exhaustCompleteFailuresLeft -= 1;
+          throw makeSqliteError('SQLITE_BUSY: database is locked', 5);
+        }
+        if (
+          sql.includes("SET status = 'pending', available_at = ?") &&
+          exhaustRequeueFailuresLeft > 0
+        ) {
+          exhaustRequeueFailuresLeft -= 1;
+          throw makeSqliteError('SQLITE_IOERR: disk I/O error', 10);
+        }
+        return origPrepare(sql);
+      }) as typeof world.db.prepare;
+
+      let completeAttempts = 0;
+      let requeueAttempts = 0;
+      let releaseSlowHandler!: () => void;
+      const slowHandlerGate = new Promise<void>((res) => {
+        releaseSlowHandler = res;
+      });
+      let slowHandlerStartedResolve!: () => void;
+      const slowHandlerStarted = new Promise<void>((res) => {
+        slowHandlerStartedResolve = res;
+      });
+
+      const handler = world.createQueueHandler('__rec_q_', async (msg) => {
+        const kind = (msg as { kind: string }).kind;
+        if (kind === 'exhaust_complete') {
+          completeAttempts += 1;
+          return { ok: true };
+        }
+        if (kind === 'exhaust_requeue') {
+          requeueAttempts += 1;
+          if (requeueAttempts === 1) {
+            throw new Error('force requeueOrFail path');
+          }
+          return { ok: true };
+        }
+        if (kind === 'active_in_flight') {
+          slowHandlerStartedResolve();
+          await slowHandlerGate;
+          return { ok: true };
+        }
+        return { ok: true };
+      });
+      world.registerHandler('__rec_q_', handler);
+
+      const mComplete = await world.queue('__rec_q_jobs', { kind: 'exhaust_complete' });
+      const mRequeue = await world.queue('__rec_q_jobs', { kind: 'exhaust_requeue' });
+      const mSlow = await world.queue('__rec_q_jobs', { kind: 'active_in_flight' });
+
+      await slowHandlerStarted;
+
+      // Wait until both exhausted rows recover to pending and eventually reach completed
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const r1 = origPrepare('SELECT status FROM fx_world_queue WHERE message_id = ?').get(
+          mComplete.messageId,
+        ) as { status: string };
+        const r2 = origPrepare('SELECT status FROM fx_world_queue WHERE message_id = ?').get(
+          mRequeue.messageId,
+        ) as { status: string };
+        if (r1.status === 'completed' && r2.status === 'completed') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const rowComplete = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        mComplete.messageId,
+      ) as { status: string; attempt: number };
+      const rowRequeue = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        mRequeue.messageId,
+      ) as { status: string; attempt: number };
+      const rowSlowWhileActive = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        mSlow.messageId,
+      ) as { status: string; attempt: number };
+
+      assert.equal(exhaustCompleteFailuresLeft, 0);
+      assert.equal(exhaustRequeueFailuresLeft, 0);
+      assert.equal(rowComplete.status, 'completed');
+      assert.ok(completeAttempts >= 2, `Expected recovered redelivery, got ${completeAttempts}`);
+      assert.equal(rowRequeue.status, 'completed');
+      assert.ok(requeueAttempts >= 2, `Expected recovered requeue delivery, got ${requeueAttempts}`);
+      // Active in-flight delivery must NOT have been prematurely reset to pending
+      assert.equal(rowSlowWhileActive.status, 'delivering');
+      assert.equal(rowSlowWhileActive.attempt, 1);
+
+      releaseSlowHandler();
+      await world.flush();
+
+      const rowSlowAfter = origPrepare('SELECT status, attempt FROM fx_world_queue WHERE message_id = ?').get(
+        mSlow.messageId,
+      ) as { status: string; attempt: number };
+      assert.equal(rowSlowAfter.status, 'completed');
+      assert.equal(rowSlowAfter.attempt, 1);
+      assert.ok(warnings.length >= 2);
+      assert.ok(errors.length >= 2);
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+      await world.close();
+    }
+  });
+});
+
+test('SqliteDurableWorld bounds closedStreams cache size and still rejects evicted closed streams with HTTP 409', async () => {
+  const world = new SqliteDurableWorld({ bootId: 'boot_closed_cache' });
+  try {
+    const runId = world.newSessionId();
+    const totalStreams = 1100;
+    for (let i = 0; i < totalStreams; i += 1) {
+      await world.streams.closeStream(runId, `stream_${i}`);
+    }
+
+    const internal = world as unknown as { closedStreams: Set<string> };
+    assert.equal(
+      internal.closedStreams.size,
+      1024,
+      `Expected closedStreams cache to stay bounded at 1024, got ${internal.closedStreams.size}`,
+    );
+    assert.equal(
+      internal.closedStreams.has(`${runId}\0stream_0`),
+      false,
+      'Expected oldest closed stream key to have been evicted from in-memory cache',
+    );
+
+    // Writing to evicted closed stream must fall back to stmtSelectStreamMeta and reject with 409
+    await assert.rejects(
+      async () => {
+        await world.streams.write(runId, 'stream_0', 'late-chunk');
+      },
+      (err: unknown) => err instanceof WorldHttpError && err.status === 409,
+    );
+    // Re-populating cache on fallback still respects the 1024 cap
+    assert.equal(internal.closedStreams.size, 1024);
+  } finally {
+    await world.close();
+  }
+});
+
 

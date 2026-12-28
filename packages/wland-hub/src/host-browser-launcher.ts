@@ -48,7 +48,7 @@ export interface HostBrowserLaunchArgsOptions {
   extraArgs?: readonly string[];
 }
 
-export const HOST_BROWSER_PID_FILENAME = 'hi0-host-browser.pid';
+const HOST_BROWSER_PID_FILENAME = 'hi0-host-browser.pid';
 
 export interface HostBrowserPidRecord {
   pid: number;
@@ -571,7 +571,7 @@ function signalPosixProcessGroup(child: ChildProcess, signal: NodeJS.Signals): v
   }
 }
 
-export async function terminateHostBrowserProcess(
+async function terminateHostBrowserProcess(
   child: ChildProcess,
   options?: { platform?: NodeJS.Platform; graceMs?: number },
 ): Promise<void> {
@@ -717,7 +717,7 @@ export function readHostBrowserPidFile(profileDir: string): HostBrowserPidRecord
   }
 }
 
-export function removeHostBrowserPidFile(profileDir: string, expectedPid?: number): void {
+function removeHostBrowserPidFile(profileDir: string, expectedPid?: number): void {
   const pidPath = getHostBrowserPidFilePath(profileDir);
   try {
     if (expectedPid !== undefined) {

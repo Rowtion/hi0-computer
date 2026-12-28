@@ -10,7 +10,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { maskApiKey, type ProviderSecretStore } from '@hi0/managed-agent';
+import {
+  extractModelInfosFromPayload,
+  maskApiKey,
+  type ProviderSecretStore,
+} from '@hi0/managed-agent';
+import { raceWithTimeout } from './async-timeout.js';
+import { proxyFetch } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 
 export type GeminiSecretStorageBackend =
@@ -19,7 +25,7 @@ export type GeminiSecretStorageBackend =
   | 'encrypted-vault'
   | 'memory';
 
-export type GeminiKeyValidationErrorCode =
+type GeminiKeyValidationErrorCode =
   | 'MISSING_KEY'
   | 'INVALID_KEY'
   | 'QUOTA_EXCEEDED'
@@ -38,6 +44,7 @@ export type GeminiKeyValidationResult =
       ok: true;
       latencyMs: number;
       modelsCount: number;
+      discoveredModels: string[];
     }
   | {
       ok: false;
@@ -113,6 +120,7 @@ const DEFAULT_GEMINI_API_BASE = 'https://generativelanguage.googleapis.com';
 const VALIDATION_TIMEOUT_MS = 12_000;
 const DEFAULT_NATIVE_HELPER_TIMEOUT_MS = 5_000;
 const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
+const DEFAULT_ENSURE_LOADED_TIMEOUT_MS = 3_000;
 const DEFAULT_FAILURE_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 
@@ -200,7 +208,7 @@ export async function validateGeminiApiKey(
     };
   }
 
-  const fetchFn = options.fetchImpl ?? fetch;
+  const fetchFn = options.fetchImpl ?? proxyFetch;
   const base = (options.baseUrl?.trim() || DEFAULT_GEMINI_API_BASE).replace(/\/+$/, '');
   const endpoint = base.endsWith('/v1beta') ? `${base}/models` : `${base}/v1beta/models`;
   const timeoutMs = Math.max(1000, options.timeoutMs ?? VALIDATION_TIMEOUT_MS);
@@ -224,10 +232,17 @@ export async function validateGeminiApiKey(
     if (res.ok) {
       const payload = (await res.json().catch(() => ({}))) as { models?: unknown[] };
       const modelsCount = Array.isArray(payload?.models) ? payload.models.length : 0;
+      const discoveredModels = extractModelInfosFromPayload(
+        payload,
+        'gemini',
+        undefined,
+        'live',
+      ).map((info) => info.id);
       return {
         ok: true,
         latencyMs,
         modelsCount,
+        discoveredModels,
       };
     }
 
@@ -700,6 +715,35 @@ export class GeminiKeyVault {
     return this.refreshAsync().catch(() => {});
   }
 
+  /**
+   * Awaits vault readiness up to a bounded timeout (default 3000ms, capped at `nativeHelperTimeoutMs`).
+   * Respects existing failure backoff so broken native helpers are not hammered on every request.
+   * Never rejects and never leaks timers.
+   */
+  async ensureLoadedAsync(timeoutMs?: number): Promise<boolean> {
+    if (this.loaded) {
+      return true;
+    }
+    if (!this.nativeHelperPath) {
+      this.ensureLoaded();
+      return this.isLoaded();
+    }
+    if (
+      !this.inFlightRefresh &&
+      this.consecutiveReadFailures > 0 &&
+      Date.now() < this.nextRetryAtMs
+    ) {
+      return false;
+    }
+    const requestedTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_ENSURE_LOADED_TIMEOUT_MS;
+    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, this.nativeHelperTimeoutMs);
+    await raceWithTimeout(this.refreshAsync(), effectiveTimeoutMs);
+    return this.isLoaded();
+  }
+
   private ensureLoaded(): void {
     if (this.loaded) return;
 
@@ -812,6 +856,8 @@ export class GeminiKeyVault {
    */
   toProviderSecretStore(): ProviderSecretStore {
     return {
+      isPersistent: this.storageBackend !== 'memory',
+      isReady: () => this.isLoaded(),
       handles: (providerId) => providerId === 'gemini',
       get: (providerId) => (providerId === 'gemini' ? this.getKey() : null),
       set: (providerId, secret) => {

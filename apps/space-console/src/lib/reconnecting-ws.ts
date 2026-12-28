@@ -11,10 +11,10 @@
  *   missed pong deadlines so offline detection and reconnection start immediately.
  */
 
-export const DEFAULT_WS_BASE_DELAY_MS = 1_000;
-export const DEFAULT_WS_MAX_DELAY_MS = 30_000;
-export const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
-export const DEFAULT_WS_PONG_TIMEOUT_MS = 4_000;
+const DEFAULT_WS_BASE_DELAY_MS = 1_000;
+const DEFAULT_WS_MAX_DELAY_MS = 30_000;
+const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_WS_PONG_TIMEOUT_MS = 4_000;
 
 const WS_OPEN = 1;
 const WS_CLOSING = 2;

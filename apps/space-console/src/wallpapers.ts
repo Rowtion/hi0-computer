@@ -2,28 +2,20 @@ import { useSyncExternalStore } from 'react';
 import { t, type LocaleId, type MessageKey } from './i18n';
 import { hubFetch } from './lib/hub-auth';
 
-export const PICSUM_ORIGIN = 'https://picsum.photos';
-export const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
-export const MAX_CACHED_PHOTOS = 8;
-export const PHOTO_MAX_DIMENSION = 3840;
-export const THUMB_W = 560;
-export const THUMB_H = 350;
-export const LIGHT_LUMA_THRESHOLD = 0.52;
+const PICSUM_ORIGIN = 'https://picsum.photos';
+const WALLPAPER_CACHE_NAME = 'hi0-wallpaper-v4';
+const MAX_CACHED_PHOTOS = 8;
+const PHOTO_MAX_DIMENSION = 3840;
+const THUMB_W = 560;
+const THUMB_H = 350;
+const LIGHT_LUMA_THRESHOLD = 0.52;
 
 const PREFS_KEY = 'hi0.wallpaper.v3';
 const LEGACY_V2_KEY = 'hi0.wallpaper.v2';
-export const HINT_KEY = 'hi0.wallpaper.hint.v2';
+const HINT_KEY = 'hi0.wallpaper.hint.v2';
 const CACHE_PREFIX = '/__hi0/wallpaper/photo/';
 
-export type BuiltinWallpaperId =
-  | 'abyss-sea'
-  | 'alpine-mist'
-  | 'amber-dusk'
-  | 'forest-veil'
-  | 'paper-morning'
-  | 'glacier-silk'
-  | 'solid-light'
-  | 'solid-dark';
+export type BuiltinWallpaperId = 'solid-light' | 'solid-dark';
 
 export interface WallpaperPreset {
   id: BuiltinWallpaperId;
@@ -67,7 +59,7 @@ interface SharedWallpaperState {
   updatedAt?: number;
 }
 
-export interface WallpaperHint {
+interface WallpaperHint {
   css: string;
   light: boolean;
   creditLight: boolean;
@@ -102,74 +94,8 @@ export interface WallpaperState {
   resolvedTheme: 'light' | 'dark';
 }
 
-/** Built-in zero-network studio presets (Apple-grade abstract & atmospheric art, dark & light first-class). */
+/** Minimal matte solid presets used strictly as zero-network first-paint / offline fallbacks. */
 export const WALLPAPER_PRESETS: WallpaperPreset[] = [
-  {
-    id: 'abyss-sea',
-    nameKey: 'wallpaper.preset.abyss-sea',
-    tone: 'dark',
-    image: '/wallpapers/abyss-sea.webp',
-    luma: 0.08,
-    bottomLuma: 0.12,
-    accentDark: '#3888f0',
-    accentLight: '#1868c4',
-    background: 'linear-gradient(180deg, #05080f 0%, #0d1a2a 55%, #070d16 100%)',
-  },
-  {
-    id: 'alpine-mist',
-    nameKey: 'wallpaper.preset.alpine-mist',
-    tone: 'dark',
-    image: '/wallpapers/alpine-mist.webp',
-    luma: 0.14,
-    bottomLuma: 0.44,
-    accentDark: '#5ea3d8',
-    accentLight: '#25689e',
-    background: 'linear-gradient(180deg, #08121f 0%, #2a4660 55%, #5b7892 100%)',
-  },
-  {
-    id: 'amber-dusk',
-    nameKey: 'wallpaper.preset.amber-dusk',
-    tone: 'dark',
-    image: '/wallpapers/amber-dusk.webp',
-    luma: 0.07,
-    bottomLuma: 0.14,
-    accentDark: '#e68a3e',
-    accentLight: '#b85d19',
-    background: 'linear-gradient(180deg, #08070c 0%, #1c1312 58%, #261812 100%)',
-  },
-  {
-    id: 'forest-veil',
-    nameKey: 'wallpaper.preset.forest-veil',
-    tone: 'dark',
-    image: '/wallpapers/forest-veil.webp',
-    luma: 0.08,
-    bottomLuma: 0.14,
-    accentDark: '#3fb98c',
-    accentLight: '#1e825c',
-    background: 'linear-gradient(180deg, #050d0b 0%, #0d241e 58%, #071411 100%)',
-  },
-  {
-    id: 'paper-morning',
-    nameKey: 'wallpaper.preset.paper-morning',
-    tone: 'light',
-    image: '/wallpapers/paper-morning.webp',
-    luma: 0.92,
-    bottomLuma: 0.85,
-    accentDark: '#d49b63',
-    accentLight: '#9c6b3b',
-    background: 'linear-gradient(180deg, #fbf9f5 0%, #f1ebe1 55%, #e4dccf 100%)',
-  },
-  {
-    id: 'glacier-silk',
-    nameKey: 'wallpaper.preset.glacier-silk',
-    tone: 'light',
-    image: '/wallpapers/glacier-silk.webp',
-    luma: 0.89,
-    bottomLuma: 0.84,
-    accentDark: '#58a6eb',
-    accentLight: '#2272b8',
-    background: 'linear-gradient(180deg, #f3f8fd 0%, #e1edf8 55%, #d6e6f5 100%)',
-  },
   {
     id: 'solid-light',
     nameKey: 'wallpaper.preset.solid-light',
@@ -281,7 +207,7 @@ export const CURATED_PHOTOS: WallpaperPhoto[] = [
   { id: '969', author: 'Lee Miller', w: 4360, h: 2900, src: '_rsGm7nob3w' },
 ];
 
-export const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
+const DEFAULT_WALLPAPER_PREFS: WallpaperPrefs = {
   selection: { kind: 'random' },
   lastPhotoId: null,
 };
@@ -292,11 +218,11 @@ const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.m
 const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length < 200;
 const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
-export function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
+function isBuiltinPresetId(id: unknown): id is BuiltinWallpaperId {
   return typeof id === 'string' && WALLPAPER_PRESETS.some((p) => p.id === id);
 }
 
-export function findWallpaperPreset(id: string): WallpaperPreset {
+function findWallpaperPreset(id: string): WallpaperPreset {
   return WALLPAPER_PRESETS.find((p) => p.id === id) ?? WALLPAPER_PRESETS[0];
 }
 
@@ -309,7 +235,7 @@ export function getLocalizedWallpaperName(
 }
 
 export function defaultOfflinePreset(theme: 'light' | 'dark'): WallpaperPreset {
-  return findWallpaperPreset(theme === 'light' ? 'paper-morning' : 'alpine-mist');
+  return findWallpaperPreset(theme === 'light' ? 'solid-light' : 'solid-dark');
 }
 
 export function parsePhoto(v: unknown): WallpaperPhoto | null {
@@ -573,7 +499,7 @@ export function getWallpaperState(): WallpaperState {
   return state;
 }
 
-export function subscribeWallpaper(listener: () => void): () => void {
+function subscribeWallpaper(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -586,19 +512,6 @@ export function useWallpaper<T>(selector: (s: WallpaperState) => T): T {
     () => selector(state),
     () => selector(state),
   );
-}
-
-/** Apply cached first-paint hint synchronously before React renders to prevent white/black flash. */
-export function applyFirstPaintWallpaperHint(): void {
-  if (typeof document === 'undefined') return;
-  const hint = readHint();
-  if (!hint) return;
-  const root = document.documentElement;
-  root.dataset.wallpaper = hint.light ? 'light' : 'dark';
-  root.dataset.wallpaperCreditTone = hint.creditLight ? 'light' : 'dark';
-  root.dataset.wallpaperKind = hint.kind;
-  root.style.setProperty('--wallpaper-luma', String(hint.luma));
-  root.style.setProperty('--hi0-wp-hint', hint.css);
 }
 
 function applyRootAttributes(writeHint = true): void {
@@ -1227,12 +1140,6 @@ export async function ensureScenicWallpaperLoaded(): Promise<void> {
   await rollRandom(true);
 }
 
-export function keepCurrentPhoto(): void {
-  const photo = state.shown?.photo;
-  if (!photo) return;
-  void selectWallpaper({ kind: 'photo', photo });
-}
-
 export async function loadMorePhotos(): Promise<void> {
   if (state.moreBusy) return;
   if (!isNavigatorOnline()) {
@@ -1301,14 +1208,11 @@ export function syncServerWallpaperState(
       showOfflineFallbackPreset();
       return;
     }
-    // Hub has no persisted wallpaper yet: publish our active wallpaper once ready so sibling windows match
-    if (state.shown) {
+    // Hub has no persisted wallpaper yet: publish our active wallpaper once ready so sibling windows match.
+    // Never poison the Hub with a temporary fallback placeholder (`solid-dark`) before a real photo loads.
+    if (state.shown && !state.shown.isFallback) {
       const shownFallbackId =
-        state.shown.kind === 'preset' && state.shown.key.startsWith('fallback:')
-          ? (state.shown.key.slice('fallback:'.length) as BuiltinWallpaperId)
-          : state.prefs.selection.kind === 'preset'
-            ? state.prefs.selection.id
-            : null;
+        state.prefs.selection.kind === 'preset' ? state.prefs.selection.id : null;
       publishWallpaperStateToHub(
         state.prefs.selection,
         state.shown.photo ?? null,
@@ -1365,6 +1269,7 @@ export function syncServerWallpaperState(
       selection: { kind: 'random' },
       ...(remote.activePhoto ? { lastPhotoId: remote.activePhoto.id } : {}),
     });
+    let shouldSelfHealRandomPhoto = false;
     if (remote.activePhoto) {
       const targetPhoto = remote.activePhoto;
       if (state.shown?.photo?.id === targetPhoto.id) return;
@@ -1382,9 +1287,20 @@ export function syncServerWallpaperState(
     } else if (remote.fallbackPresetId) {
       ++loadSeq;
       showPresetById(remote.fallbackPresetId, true);
+      shouldSelfHealRandomPhoto = isNavigatorOnline();
     } else {
       ++loadSeq;
       showOfflineFallbackPreset();
+      shouldSelfHealRandomPhoto = isNavigatorOnline();
+    }
+    if (shouldSelfHealRandomPhoto) {
+      // Self-heal random mode if an earlier offline/empty-cache boot persisted `activePhoto: null`
+      // so the desktop never stays permanently trapped on `solid-dark`.
+      window.setTimeout(() => {
+        if (state.prefs.selection.kind === 'random' && state.shown?.isFallback && isNavigatorOnline()) {
+          void rollRandom(true);
+        }
+      }, 0);
     }
   } finally {
     suppressHubPublish = false;
@@ -1489,12 +1405,16 @@ export function startWallpaperEngine(initialTheme: 'light' | 'dark' = 'dark'): v
       const seq = ++loadSeq;
       const ok = await rollFromCachedPool(seq, [state.prefs.lastPhotoId]);
       if (!ok && seq === loadSeq && !state.shown) {
-        const fbId = showOfflineFallbackPreset();
-        publishWallpaperStateToHub(state.prefs.selection, null, fbId);
+        showOfflineFallbackPreset();
+        if (isNavigatorOnline()) {
+          await rollRandom(true);
+        }
       }
     } else if (!state.shown) {
-      const fbId = showOfflineFallbackPreset();
-      publishWallpaperStateToHub(state.prefs.selection, null, fbId);
+      showOfflineFallbackPreset();
+      if (isNavigatorOnline()) {
+        await rollRandom(true);
+      }
     }
     if (isNavigatorOnline()) {
       void prefetchNextRandomPhoto([state.prefs.lastPhotoId, state.shown?.photo?.id]);

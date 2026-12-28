@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import zhHans from './locales/zh-Hans';
 import en from './locales/en';
+import type zhHansArtifacts from './locales/zh-Hans/artifacts.json';
 import type zhHansSettings from './locales/zh-Hans/settings.json';
 import {
   DEFAULT_LOCALE,
@@ -18,18 +19,15 @@ import { hubFetch } from '../lib/hub-auth';
 
 export {
   DEFAULT_LOCALE,
-  FALLBACK_LOCALE,
   SUPPORTED_LOCALES,
-  detectBrowserLocale,
   normalizeLocale,
   type LocaleId,
-  type LocaleOption,
   type MessageDict,
   type MessageVars,
 };
 
-export type MessageKey = keyof typeof zhHans | keyof typeof zhHansSettings;
-export type I18nNamespace = 'settings';
+export type MessageKey = keyof typeof zhHans | keyof typeof zhHansSettings | keyof typeof zhHansArtifacts;
+export type I18nNamespace = 'settings' | 'artifacts';
 
 const STORAGE_KEY = 'hi0.locale';
 
@@ -56,6 +54,10 @@ const NAMESPACE_LOADERS: Record<
   settings: {
     en: () => import('./locales/en/settings.json'),
     'zh-Hans': () => import('./locales/zh-Hans/settings.json'),
+  },
+  artifacts: {
+    en: () => import('./locales/en/artifacts.json'),
+    'zh-Hans': () => import('./locales/zh-Hans/artifacts.json'),
   },
 };
 
@@ -469,7 +471,7 @@ export function formatDuration(
   return `${formatUnit(min, 'minute', 0)} ${formatUnit(rem, 'second', 0)}`;
 }
 
-export function formatRelativeTime(
+function formatRelativeTime(
   value: number,
   unit: Intl.RelativeTimeFormatUnit,
   options?: Intl.RelativeTimeFormatOptions,

@@ -5,7 +5,7 @@
   "author": {
     "name": "Hi0"
   },
-  "homepage": "https://hi0.app",
+  "homepage": "https://hi0.dev",
   "repository": "https://github.com/Rowtion/hi0-computer",
   "license": "Apache-2.0",
   "keywords": [
@@ -29,7 +29,7 @@
       "Isolated Linux desktop",
       "Human takeover"
     ],
-    "websiteURL": "https://hi0.app",
+    "websiteURL": "https://hi0.dev",
     "defaultPrompt": [
       "Open GitHub Trending in Hi0 Computer and summarize today's top repositories.",
       "Analyze the data in this workspace and deliver a polished HTML report in Hi0 Computer.",

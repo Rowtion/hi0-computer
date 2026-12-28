@@ -1,13 +1,36 @@
+import type { Stats } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { redactSecretText } from './redaction.js';
 
+interface OffscreenPageActionResult {
+  action: string;
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+}
+
 export interface OffscreenPageVerificationResult {
   ok: boolean;
   exceptions: string[];
+  consoleErrors?: string[];
+  failedRequests?: Array<{ url: string; status?: number; errorText?: string }>;
+  brokenImages?: string[];
+  horizontalOverflow?: boolean;
+  zeroSizeVisuals?: number;
   visibleTextLength: number;
   visualElementCount: number;
   bodyHeight: number;
+  width?: number;
+  theme?: 'light' | 'dark';
+  canvasCount?: number;
+  nonBlankCanvasCount?: number;
+  webgpuAvailable?: boolean;
+  webglAvailable?: boolean;
+  measuredFps?: number;
+  screenshotBase64?: string;
+  extraScreenshotsBase64?: string[];
+  actionResults?: OffscreenPageActionResult[];
   reason?: string;
 }
 
@@ -42,13 +65,15 @@ export async function verifyDeliverableFileBeforePresent(
   absPath: string,
   options?: {
     relOrDisplayPath?: string;
+    fileStat?: Pick<Stats, 'isDirectory' | 'size'>;
+    statFn?: (absPath: string) => Promise<Pick<Stats, 'isDirectory' | 'size'>>;
     verifyHtmlOffscreen?: (absPath: string) => Promise<OffscreenPageVerificationResult | null>;
   },
 ): Promise<DeliverableVerificationResult> {
   const label = options?.relOrDisplayPath || absPath;
   let size = 0;
   try {
-    const st = await stat(absPath);
+    const st = options?.fileStat ?? (await (options?.statFn ?? stat)(absPath));
     if (st.isDirectory()) {
       return { ok: false, reason: `Deliverable path is a directory: ${label}` };
     }

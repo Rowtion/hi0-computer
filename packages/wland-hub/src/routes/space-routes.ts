@@ -47,8 +47,8 @@ const execFileAsync = promisify(execFile);
 const readAsync = promisify(read);
 const writeAsync = promisify(write);
 
-export const THUMB_CACHE_MAX_FILES = 200;
-export const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const THUMB_CACHE_MAX_FILES = 200;
+const THUMB_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_THUMB_SOURCE_BYTES = 64 * 1024 * 1024;
 const THUMB_STAGING_DIR_NAME = '.staging';
 const THUMB_COPY_CHUNK_BYTES = 64 * 1024;
@@ -199,7 +199,7 @@ export function pruneThumbCacheDir(
   return { removed, remainingFiles, remainingBytes: totalBytes };
 }
 
-export const SPACE_MIME_BY_EXT: Record<string, string> = {
+const SPACE_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -233,7 +233,7 @@ export const SPACE_MIME_BY_EXT: Record<string, string> = {
   '.m4a': 'audio/mp4',
 };
 
-export function lookupMimeType(filePath: string): string {
+function lookupMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase();
   return SPACE_MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
@@ -270,7 +270,7 @@ function parseSingleByteRange(
   return { ok: true, start, end: Math.min(parsedEnd, totalSize - 1) };
 }
 
-export function streamFileWithPipeline(
+function streamFileWithPipeline(
   req: IncomingMessage,
   res: ServerResponse,
   filePath: string,

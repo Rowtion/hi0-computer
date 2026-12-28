@@ -217,7 +217,11 @@ hdiutil convert "$RW_DMG" \
 if [[ -n "${HI0_CODESIGN_IDENTITY:-}" ]]; then
   codesign --force --timestamp --sign "$HI0_CODESIGN_IDENTITY" "$DMG_OUT"
   if [[ -n "${HI0_NOTARY_PROFILE:-}" ]]; then
-    xcrun notarytool submit "$DMG_OUT" --keychain-profile "$HI0_NOTARY_PROFILE" --wait
+    NOTARY_ARGS=(--keychain-profile "$HI0_NOTARY_PROFILE" --wait)
+    if [[ -n "${HI0_TEMP_KEYCHAIN:-}" ]]; then
+      NOTARY_ARGS+=(--keychain "$HI0_TEMP_KEYCHAIN")
+    fi
+    xcrun notarytool submit "$DMG_OUT" "${NOTARY_ARGS[@]}"
     xcrun stapler staple "$DMG_OUT"
   fi
 fi
