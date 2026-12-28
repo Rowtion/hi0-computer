@@ -25,13 +25,35 @@ const COMPLEX_PROMPT_PATTERNS: readonly RegExp[] = [
   /(?:Error:|Exception:|Traceback|at\s+\S+\s+\([^)]+:\d+:\d+\))/,
 ];
 
+// High-craft creative / 3D / interactive app builds deserve deep reasoning even when the user
+// describes them in a concise 10-20 character prompt (e.g. "做个精细写实的第一人称射击游戏").
+const HIGH_CRAFT_3D_OR_SIM_PATTERNS: readonly RegExp[] = [
+  /\b(?:3d|webgl|webgpu|three\.?js|shader|glsl|wgsl|pbr|ray\s*trac|first[-\s]*person|fps|realistic|photorealistic|physics\s*(?:engine|sim))/i,
+  /(?:3D|三维|第一人称|射击游戏|精细|写实|逼真|物理引擎|粒子系统|着色器|光影|仿真|模拟引擎)/i,
+];
+
+const INTERACTIVE_BUILD_PATTERNS: readonly RegExp[] = [
+  /\b(?:build|create|make|design|develop|code|write)\b[\s\S]{0,40}\b(?:game|app|dashboard|workbench|editor|visualizer|simulation|simulator|artifact|interactive|tracker|calculator|timer|kanban|studio)\b/i,
+  /(?:做|写|开发|构建|生成|打造|设计)(?:一个|个|一款|套)?[^\n]{0,20}(?:游戏|应用|看板|仪表盘|编辑器|工具|模拟器|可视化|交互|小程序|网站|番茄钟|计时器)/,
+];
+
 export function isComplexEngineeringPrompt(promptText: string): boolean {
   const trimmed = promptText.trim();
   if (!trimmed) return false;
   if (trimmed.length >= 600 && trimmed.split(/\r?\n/).length >= 6) {
     return true;
   }
-  return COMPLEX_PROMPT_PATTERNS.some((re) => re.test(trimmed));
+  return (
+    COMPLEX_PROMPT_PATTERNS.some((re) => re.test(trimmed)) ||
+    HIGH_CRAFT_3D_OR_SIM_PATTERNS.some((re) => re.test(trimmed)) ||
+    INTERACTIVE_BUILD_PATTERNS.some((re) => re.test(trimmed))
+  );
+}
+
+function isHighCraftCreativePrompt(promptText: string): boolean {
+  const trimmed = promptText.trim();
+  if (!trimmed) return false;
+  return HIGH_CRAFT_3D_OR_SIM_PATTERNS.some((re) => re.test(trimmed));
 }
 
 function isSimpleGeminiPrompt(promptText: string, imageCount = 0): boolean {
@@ -113,12 +135,20 @@ export class AdaptiveEffortPolicy {
     } else if (sessionState.escalated || sessionState.consecutiveToolErrors >= 2) {
       desiredEffort = input.providerId === 'gemini' ? 'medium' : 'high';
     } else if (input.providerId === 'gemini') {
-      // On Google `/v1beta/interactions`, `thinking_level: "high"` (or `'default'`) causes 25-33s
-      // silent stalls before tool-call JSON finishes streaming. Use `'low'` for brief, simple
-      // non-image foreground prompts and `'medium'` for complex, image, or escalated prompts (never `'high'` in foreground `auto_fast`).
-      desiredEffort = isSimpleGeminiPrompt(input.promptText, input.imageCount ?? 0)
-        ? 'low'
-        : 'medium';
+      // On Google `/v1beta/interactions`:
+      // - Keep brief, trivial non-image prompts snappy at `'low'`
+      // - Escalate high-craft 3D / realistic / shader / FPS builds to `'high'` so the model
+      //   spends real reasoning tokens on geometry, PBR lighting, and visual iteration instead of boxy cubes
+      // - Use `'medium'` for complex engineering, image inspection, or interactive builds
+      if (isHighCraftCreativePrompt(input.promptText)) {
+        desiredEffort = 'high';
+      } else {
+        desiredEffort = isSimpleGeminiPrompt(input.promptText, input.imageCount ?? 0)
+          ? 'low'
+          : 'medium';
+      }
+    } else if (isHighCraftCreativePrompt(input.promptText)) {
+      desiredEffort = 'high';
     } else if (isComplexEngineeringPrompt(input.promptText)) {
       desiredEffort = 'medium';
     } else {

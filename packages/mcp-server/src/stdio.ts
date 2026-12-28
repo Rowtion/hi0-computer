@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { DEFAULT_HI0_HUB_URL } from '@hi0/protocol';
+import { DEFAULT_HI0_HUB_URL, parseStrictControlJson } from '@hi0/protocol';
 import {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
   buildMcpAppResourceDescriptors,
   buildMcpServerInstructions,
   buildToolListForClient,
   CODE_MODE_MAX_TIMEOUT_MS,
-  CODE_MODE_MCP_TOOL_DEFINITIONS,
   detectMcpAppHostProfile,
   formatToolCallJsonRpcResult,
   getUnifiedMcpPrompt,
+  isConcurrentDispatchMcpRequest,
   isConcurrentReadOnlyMcpRequest,
   isLiveViewerEntrypointCall,
   listUnifiedMcpPrompts,
@@ -30,21 +31,11 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-let stdoutClosed = false;
-
-function sendMessage(payload: Record<string, unknown>): void {
-  if (stdoutClosed || process.stdout.destroyed || !process.stdout.writable) {
-    return;
-  }
+function logStderr(message: string): void {
   try {
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
-      stdoutClosed = true;
-      return;
-    }
-    throw err;
+    process.stderr.write(`${message}\n`);
+  } catch {
+    // Ignore stderr write failures during shutdown
   }
 }
 
@@ -78,12 +69,17 @@ export function isPreConnectionFetchError(err: unknown): boolean {
   return inspect(err);
 }
 
-function sendResult(id: string | number | null, result: unknown): void {
-  sendMessage({ jsonrpc: '2.0', id, result });
-}
-
-function sendError(id: string | number | null, code: number, message: string): void {
-  sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
+function isOfflineOrTimeoutFetchError(err: unknown): boolean {
+  if (isPreConnectionFetchError(err)) {
+    return true;
+  }
+  if (err && typeof err === 'object') {
+    const name = (err as { name?: unknown }).name;
+    if (name === 'AbortError' || name === 'TimeoutError') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildStdioAuthHeaders(base: Record<string, string> = {}): Record<string, string> {
@@ -285,7 +281,10 @@ async function handleToolCall(
 }
 
 function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
-  const method = msg.method ?? '';
+  const method = typeof msg.method === 'string' ? msg.method : '';
+  if (!method) {
+    return false;
+  }
   if (
     method === 'ping' ||
     method === 'tools/list' ||
@@ -317,7 +316,7 @@ function isOutOfBandStdioRequest(msg: JsonRpcRequest): boolean {
 }
 
 export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_HI0_HUB_URL): void {
-  stdoutClosed = false;
+  let stdoutClosed = false;
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let writeChain = Promise.resolve();
   const explicitUser = (process.env.HI0_USER ?? '').trim().slice(0, 64);
@@ -341,31 +340,101 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
     inFlightRequests.clear();
     if (closeReadline) {
       rl.close();
+      process.stdin.pause();
+      process.stdin.unref?.();
     }
   };
 
+  const sendMessage = (payload: Record<string, unknown>): void => {
+    if (stdoutClosed || process.stdout.destroyed || !process.stdout.writable) {
+      return;
+    }
+    try {
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
+    } catch (err) {
+      const errno = err as NodeJS.ErrnoException | undefined;
+      const code = errno?.code;
+      if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
+        shutdownTransport(`MCP stdio stdout closed (${code})`, true);
+        return;
+      }
+      logStderr(
+        `[hi0-mcp] Unexpected stdout write error: ${errno?.stack ?? errno?.message ?? String(err)}`,
+      );
+      shutdownTransport(`MCP stdio stdout write error (${code ?? 'UNKNOWN'})`, true);
+    }
+  };
+
+  const sendResult = (id: string | number | null, result: unknown): void => {
+    sendMessage({ jsonrpc: '2.0', id, result });
+  };
+
+  const sendError = (id: string | number | null, code: number, message: string): void => {
+    sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
+  };
+
+  const handleHubListHttpError = (
+    methodName: string,
+    id: string | number | null,
+    hasId: boolean,
+    status: number,
+  ): void => {
+    logStderr(`[hi0-mcp] ${methodName} failed: Hub returned HTTP ${status}`);
+    if (!hasId) {
+      return;
+    }
+    if (status === 401 || status === 403) {
+      sendError(
+        id,
+        -32001,
+        `Hi0 Hub rejected MCP credentials (HTTP ${status}). Reconnect or update config in Hi0 Settings -> AI Apps.`,
+      );
+      return;
+    }
+    sendError(id, -32603, `Hi0 Hub returned HTTP ${status} for ${methodName}.`);
+  };
+
   const onStdoutError = (err: NodeJS.ErrnoException): void => {
+    if (transportShutDown) {
+      return;
+    }
     const code = err?.code;
     if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
       shutdownTransport(`MCP stdio stdout closed (${code})`, true);
       return;
     }
-    try {
-      process.stderr.write(
-        `[hi0-mcp] Unexpected stdout error: ${err?.stack ?? err?.message ?? String(err)}\n`,
-      );
-    } catch {
-      // Ignore stderr write failures during shutdown
-    }
+    logStderr(
+      `[hi0-mcp] Unexpected stdout error: ${err?.stack ?? err?.message ?? String(err)}`,
+    );
     shutdownTransport(`MCP stdio stdout error (${code ?? 'UNKNOWN'})`, true);
   };
 
+  const onStdinError = (err: NodeJS.ErrnoException): void => {
+    if (transportShutDown) {
+      return;
+    }
+    const code = err?.code;
+    if (code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED') {
+      shutdownTransport(`MCP stdio stdin closed (${code})`, true);
+      return;
+    }
+    logStderr(
+      `[hi0-mcp] Unexpected stdin error: ${err?.stack ?? err?.message ?? String(err)}`,
+    );
+    shutdownTransport(`MCP stdio stdin error (${code ?? 'UNKNOWN'})`, true);
+  };
+
+  rl.on('error', onStdinError);
+  process.stdin.on('error', onStdinError);
   process.stdout.on('error', onStdoutError);
 
-  const dispatchMessage = async (msg: JsonRpcRequest): Promise<void> => {
-    const id = msg.id !== undefined ? msg.id : null;
+  const dispatchMessage = async (
+    msg: JsonRpcRequest,
+    preallocatedCancelController?: AbortController,
+  ): Promise<void> => {
+    const id = typeof msg.id === 'string' || typeof msg.id === 'number' ? msg.id : null;
     const hasId = msg.id !== undefined;
-    const method = msg.method ?? '';
+    const method = typeof msg.method === 'string' ? msg.method : '';
 
     if (method === 'notifications/cancelled') {
       const reqId = msg.params?.requestId;
@@ -418,7 +487,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
 
     if (method === 'tools/list') {
       sendResult(id, {
-        tools: buildToolListForClient(CODE_MODE_MCP_TOOL_DEFINITIONS, mcpAppHostProfile),
+        tools: buildToolListForClient(ALL_EXTERNAL_MCP_TOOL_DEFINITIONS, mcpAppHostProfile),
       });
       return;
     }
@@ -430,14 +499,26 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
           signal: AbortSignal.timeout(10_000),
         });
         if (!res.ok) {
-          throw new Error(`Hub returned HTTP ${res.status}`);
+          handleHubListHttpError('resources/list', id, hasId, res.status);
+          return;
         }
         const data = (await res.json()) as { resources?: unknown[] };
         if (hasId) sendResult(id, { resources: Array.isArray(data.resources) ? data.resources : [] });
-      } catch {
-        // Hub is offline or restarting: still expose the bundled Live Desktop MCP App UI
-        // so the sidebar renders its clean "Hi0 Computer is not running" screen + auto-retry.
-        if (hasId) sendResult(id, { resources: buildMcpAppResourceDescriptors(hubUrl) });
+      } catch (err) {
+        if (isOfflineOrTimeoutFetchError(err)) {
+          // Hub is offline or restarting: still expose the bundled Live Desktop MCP App UI
+          // so the sidebar renders its clean "Hi0 Computer is not running" screen + auto-retry.
+          if (hasId) sendResult(id, { resources: buildMcpAppResourceDescriptors(hubUrl) });
+          return;
+        }
+        logStderr(`[hi0-mcp] resources/list failed: ${(err as Error)?.message ?? String(err)}`);
+        if (hasId) {
+          sendError(
+            id,
+            -32603,
+            `Failed to query Hi0 Hub for resources/list: ${(err as Error)?.message ?? String(err)}`,
+          );
+        }
       }
       return;
     }
@@ -449,7 +530,8 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
           signal: AbortSignal.timeout(10_000),
         });
         if (!res.ok) {
-          throw new Error(`Hub returned HTTP ${res.status}`);
+          handleHubListHttpError('resources/templates/list', id, hasId, res.status);
+          return;
         }
         const data = (await res.json()) as { resourceTemplates?: unknown[] };
         if (hasId) {
@@ -457,9 +539,22 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
             resourceTemplates: Array.isArray(data.resourceTemplates) ? data.resourceTemplates : [],
           });
         }
-      } catch {
+      } catch (err) {
+        if (isOfflineOrTimeoutFetchError(err)) {
+          if (hasId) {
+            sendResult(id, { resourceTemplates: [] });
+          }
+          return;
+        }
+        logStderr(
+          `[hi0-mcp] resources/templates/list failed: ${(err as Error)?.message ?? String(err)}`,
+        );
         if (hasId) {
-          sendResult(id, { resourceTemplates: [] });
+          sendError(
+            id,
+            -32603,
+            `Failed to query Hi0 Hub for resources/templates/list: ${(err as Error)?.message ?? String(err)}`,
+          );
         }
       }
       return;
@@ -505,76 +600,44 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
     }
 
     if (method === 'prompts/list') {
-      try {
-        const res = await fetch(`${hubUrl}/api/mcp/prompts`, {
-          headers: buildStdioAuthHeaders(),
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) {
-          throw new Error(`Hub returned HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as { prompts?: unknown[] };
-        if (hasId) sendResult(id, { prompts: Array.isArray(data.prompts) ? data.prompts : [] });
-      } catch {
-        if (hasId) sendResult(id, { prompts: listUnifiedMcpPrompts() });
+      if (hasId) {
+        sendResult(id, { prompts: listUnifiedMcpPrompts() });
       }
       return;
     }
 
     if (method === 'prompts/get') {
-      const name = typeof msg.params?.name === 'string' ? msg.params.name : '';
+      const name = typeof msg.params?.name === 'string' ? msg.params.name.trim() : '';
       const promptArgs =
         msg.params?.arguments &&
         typeof msg.params.arguments === 'object' &&
         !Array.isArray(msg.params.arguments)
           ? (msg.params.arguments as Record<string, unknown>)
           : {};
-      try {
-        const res = await fetch(`${hubUrl}/api/mcp/prompts/get`, {
-          method: 'POST',
-          headers: buildStdioAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ name, arguments: promptArgs }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          description?: string;
-          messages?: unknown[];
-          error?: string;
-        };
-        if (!res.ok || !data.ok || !Array.isArray(data.messages)) {
-          if (hasId) sendError(id, -32602, data.error ?? `Prompt not found: ${name}`);
-          return;
-        }
+      const prompt = getUnifiedMcpPrompt(name, promptArgs);
+      if (prompt) {
         if (hasId) {
           sendResult(id, {
-            description: data.description ?? '',
-            messages: data.messages,
+            description: prompt.description ?? '',
+            messages: prompt.messages,
           });
         }
-      } catch {
-        const fallback = getUnifiedMcpPrompt(name, promptArgs);
-        if (fallback) {
-          if (hasId) {
-            sendResult(id, {
-              description: fallback.description ?? '',
-              messages: fallback.messages,
-            });
-          }
-          return;
-        }
-        if (hasId) sendError(id, -32602, `Prompt not found: ${name}`);
+        return;
       }
+      if (hasId) sendError(id, -32602, `Prompt not found: ${name}`);
       return;
     }
 
     if (method === 'tools/call') {
       const reqKey = hasId && id !== null ? String(id) : null;
-      const cancelController = new AbortController();
-      if (reqKey) {
+      const cancelController = preallocatedCancelController ?? new AbortController();
+      if (reqKey !== null && !preallocatedCancelController) {
         inFlightRequests.set(reqKey, cancelController);
       }
       try {
+        if (cancelController.signal.aborted) {
+          return;
+        }
         const result = await handleToolCall(
           hubUrl,
           msg.params,
@@ -588,7 +651,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
           sendResult(id, result);
         }
       } finally {
-        if (reqKey && inFlightRequests.get(reqKey) === cancelController) {
+        if (reqKey !== null && inFlightRequests.get(reqKey) === cancelController) {
           inFlightRequests.delete(reqKey);
         }
       }
@@ -601,29 +664,70 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
   };
 
   rl.on('line', (line) => {
+    if (transportShutDown) return;
     const trimmed = line.trim();
     if (!trimmed) return;
 
-    let msg: JsonRpcRequest;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = parseStrictControlJson(trimmed);
     } catch {
       sendError(null, -32700, 'Parse error');
       return;
     }
 
-    if (!msg.method) {
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      sendError(null, -32600, 'Invalid Request');
       return;
     }
 
+    const record = parsed as Record<string, unknown>;
+    const responseId =
+      typeof record.id === 'string' || typeof record.id === 'number' ? record.id : null;
+
+    if (record.method === undefined && ('result' in record || 'error' in record)) {
+      return;
+    }
+
+    if (typeof record.method !== 'string' || !record.method) {
+      sendError(responseId, -32600, 'Invalid Request');
+      return;
+    }
+
+    const msg = record as JsonRpcRequest;
+
+    let cancelController: AbortController | undefined;
+    if (msg.method === 'tools/call') {
+      cancelController = new AbortController();
+      const reqKey = responseId !== null ? String(responseId) : null;
+      if (reqKey !== null) {
+        inFlightRequests.set(reqKey, cancelController);
+      }
+    }
+
     const safeDispatch = () =>
-      dispatchMessage(msg).catch((err) => {
+      dispatchMessage(msg, cancelController).catch((err) => {
         if (msg.id !== undefined) {
-          sendError(msg.id, -32603, `Internal error: ${(err as Error)?.message ?? String(err)}`);
+          try {
+            sendError(
+              responseId,
+              -32603,
+              `Internal error: ${(err as Error)?.message ?? String(err)}`,
+            );
+          } catch (sendErr) {
+            const errno = sendErr as NodeJS.ErrnoException | undefined;
+            logStderr(
+              `[hi0-mcp] Failed to write error response: ${errno?.stack ?? errno?.message ?? String(sendErr)}`,
+            );
+            shutdownTransport(
+              `MCP stdio error response write failed (${errno?.code ?? 'UNKNOWN'})`,
+              true,
+            );
+          }
         }
       });
 
-    if (isOutOfBandStdioRequest(msg) || isConcurrentReadOnlyMcpRequest(msg)) {
+    if (isOutOfBandStdioRequest(msg) || isConcurrentDispatchMcpRequest(msg)) {
       void safeDispatch();
     } else {
       writeChain = writeChain.then(safeDispatch).catch(() => {});
@@ -631,6 +735,7 @@ export function startMcpStdioServer(hubUrl = process.env.HI0_HUB_URL ?? DEFAULT_
   });
 
   rl.on('close', () => {
+    process.stdin.off('error', onStdinError);
     process.stdout.off('error', onStdoutError);
     shutdownTransport('MCP stdio transport closed', false);
   });

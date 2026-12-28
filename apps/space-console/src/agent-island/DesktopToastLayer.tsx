@@ -1,19 +1,23 @@
+import { useEffect, useRef } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
+import { useActionFeedback } from '../lib/action-feedback';
 import { Button } from '../ui';
 import './dynamic-island-morph.css';
 
-export interface DesktopToastItem {
+interface DesktopToastItem {
   id: string;
   title: string;
   body?: string;
   tone: 'info' | 'success' | 'warning';
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export type DesktopToastOffset = 'none' | 'island' | 'handoff' | 'quicklook';
 
-export interface DesktopToastOffsetInput {
+interface DesktopToastOffsetInput {
   settingsOpen: boolean;
   launcherOpen: boolean;
   quickLookOpen: boolean;
@@ -84,18 +88,61 @@ export function DesktopToastLayer({
   topBarOffset = 'none',
 }: DesktopToastLayerProps) {
   const { t } = useI18n();
+  const { setTrayPaused } = useActionFeedback();
   const reducedMotion = Boolean(useReducedMotion());
+  const trayRef = useRef<HTMLDivElement>(null);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
+
+  const syncPaused = () => {
+    setTrayPaused(hoveredRef.current || focusedRef.current);
+  };
+
+  useEffect(() => {
+    if (toasts.length === 0 && (hoveredRef.current || focusedRef.current)) {
+      hoveredRef.current = false;
+      focusedRef.current = false;
+      setTrayPaused(false);
+    }
+  }, [setTrayPaused, toasts.length]);
+
+  useEffect(() => {
+    return () => {
+      setTrayPaused(false);
+    };
+  }, [setTrayPaused]);
 
   return (
     <div
+      ref={trayRef}
       className="hi0-di-toast-tray arc-ui"
       role="region"
+      data-hi0-scope="dark-obsidian"
+      data-hi0-theme="dark"
       data-offset={topBarOffset}
       aria-live="polite"
       aria-label={t('desktop.notifications.aria')}
+      onMouseEnter={() => {
+        hoveredRef.current = true;
+        syncPaused();
+      }}
+      onMouseLeave={() => {
+        hoveredRef.current = false;
+        syncPaused();
+      }}
+      onFocusCapture={() => {
+        focusedRef.current = true;
+        syncPaused();
+      }}
+      onBlurCapture={(ev) => {
+        const nextTarget = ev.relatedTarget as Node | null;
+        if (nextTarget && ev.currentTarget.contains(nextTarget)) return;
+        focusedRef.current = false;
+        syncPaused();
+      }}
     >
       <AnimatePresence initial={false}>
-        {toasts.map((toast) => (
+        {toasts.map((toast, idx) => (
           <m.div
             key={toast.id}
             layout={reducedMotion ? false : 'position'}
@@ -115,6 +162,19 @@ export function DesktopToastLayer({
               <strong className="hi0-di-toast__title">{toast.title}</strong>
               {toast.body ? <span className="hi0-di-toast__body">{toast.body}</span> : null}
             </div>
+            {toast.actionLabel && toast.onAction ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="hi0-di-toast__action"
+                onClick={() => {
+                  toast.onAction?.();
+                  onDismissToast?.(toast.id);
+                }}
+              >
+                {toast.actionLabel}
+              </Button>
+            ) : null}
             {onDismissToast ? (
               <Button
                 variant="ghost"
@@ -122,9 +182,21 @@ export function DesktopToastLayer({
                 iconOnly
                 className="hi0-di-micro-btn"
                 aria-label={t('notifications.closeAria')}
-                onClick={() => onDismissToast(toast.id)}
+                onClick={(ev) => {
+                  const wasKeyboardFocused = document.activeElement === ev.currentTarget;
+                  onDismissToast(toast.id);
+                  if (wasKeyboardFocused && trayRef.current) {
+                    const buttons = Array.from(
+                      trayRef.current.querySelectorAll<HTMLButtonElement>('button.hi0-di-micro-btn'),
+                    );
+                    const nextBtn = buttons[idx + 1] ?? buttons[idx - 1] ?? null;
+                    if (nextBtn) {
+                      requestAnimationFrame(() => nextBtn.focus());
+                    }
+                  }
+                }}
               >
-                <X size={12} aria-hidden="true" />
+                <X size={13} aria-hidden="true" />
               </Button>
             ) : null}
           </m.div>

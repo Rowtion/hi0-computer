@@ -1,0 +1,280 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ALLOWED_ASSET_MIME_TYPES: Readonly<Record<string, number>> = {
+  'image/png': 20 * 1024 * 1024,
+  'image/jpeg': 20 * 1024 * 1024,
+  'image/webp': 20 * 1024 * 1024,
+  'image/gif': 20 * 1024 * 1024,
+  'image/svg+xml': 2 * 1024 * 1024,
+  'application/pdf': 20 * 1024 * 1024,
+  'video/mp4': 20 * 1024 * 1024,
+  'video/webm': 20 * 1024 * 1024,
+  'audio/mpeg': 20 * 1024 * 1024,
+  'audio/wav': 20 * 1024 * 1024,
+  'audio/ogg': 20 * 1024 * 1024,
+  'audio/webm': 20 * 1024 * 1024,
+  'text/plain': 16 * 1024 * 1024,
+  'text/csv': 16 * 1024 * 1024,
+  'text/markdown': 16 * 1024 * 1024,
+  'application/json': 16 * 1024 * 1024,
+  'font/woff2': 10 * 1024 * 1024,
+  'application/octet-stream': 20 * 1024 * 1024,
+};
+
+const MAX_ASSETS_PER_ARTIFACT = 500;
+const MAX_TOTAL_ASSET_BYTES = 512 * 1024 * 1024;
+const VALID_ASSET_ID_RE = /^[a-f0-9]{40}$/;
+
+export interface ArtifactAssetMeta {
+  id: string;
+  contentType: string;
+  sizeBytes: number;
+  uploadedAt: number;
+  url: string;
+}
+
+interface PersistedAssetsIndex {
+  assets: ArtifactAssetMeta[];
+}
+
+export class ArtifactAssetError extends Error {
+  readonly code:
+    | 'invalid_request'
+    | 'unsupported_type'
+    | 'too_large'
+    | 'quota_or_state'
+    | 'not_found';
+
+  constructor(code: ArtifactAssetError['code'], message: string) {
+    super(message);
+    this.name = 'ArtifactAssetError';
+    this.code = code;
+  }
+}
+
+export function isValidAssetId(id: string): boolean {
+  return VALID_ASSET_ID_RE.test(id);
+}
+
+/**
+ * Sanitizes an uploaded SVG document: strips `<script>`, `<style>`, `<foreignObject>`,
+ * `<animate*>` / `<set>`, inline `on*` event attributes, dangerous `javascript:`/`vbscript:`/`data:`
+ * URLs, and external `<use>` hrefs (only fragment `#id` allowed).
+ */
+export function sanitizeUploadedSvg(rawSvg: string): string {
+  const trimmed = rawSvg.trim();
+  if (!/<svg\b/i.test(trimmed)) {
+    throw new ArtifactAssetError('invalid_request', 'SVG asset must contain an <svg> root element.');
+  }
+  return trimmed
+    .replace(/<script\b[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[\s\S]*?<\/style\s*>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject\s*>/gi, '')
+    .replace(/<(?:iframe|object|embed|applet|animate|animateTransform|animateMotion|set)\b[\s\S]*?(?:<\/(?:iframe|object|embed|applet|animate|animateTransform|animateMotion|set)\s*>|\/?>)/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /\s+(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+      (full, dq: string | undefined, sq: string | undefined) => {
+        const val = (dq ?? sq ?? '').trim();
+        if (val.startsWith('#')) return full;
+        return '';
+      },
+    )
+    .replace(/(?:javascript|vbscript|data)\s*:/gi, '');
+}
+
+function startsWithHtmlMarkup(buf: Buffer): boolean {
+  const head = buf.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
+  return (
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html') ||
+    head.startsWith('<script') ||
+    head.startsWith('<body') ||
+    head.startsWith('<head')
+  );
+}
+
+export class ArtifactAssetManager {
+  private readonly getArtifactDir: (id: string) => string | null;
+  private readonly listArtifactIds: () => string[];
+  private readonly blobOwnerCache = new Map<string, string>();
+
+  constructor(options: {
+    getArtifactDir: (id: string) => string | null;
+    listArtifactIds: () => string[];
+  }) {
+    this.getArtifactDir = options.getArtifactDir;
+    this.listArtifactIds = options.listArtifactIds;
+  }
+
+  private readIndex(artifactId: string): ArtifactAssetMeta[] {
+    const dir = this.getArtifactDir(artifactId);
+    if (!dir) return [];
+    const idxPath = join(dir, 'blobs.json');
+    if (!existsSync(idxPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(idxPath, 'utf8')) as Partial<PersistedAssetsIndex>;
+      return Array.isArray(parsed.assets) ? parsed.assets : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeIndex(artifactId: string, assets: ArtifactAssetMeta[]): void {
+    const dir = this.getArtifactDir(artifactId);
+    if (!dir) {
+      throw new ArtifactAssetError('quota_or_state', 'Artifact directory unavailable.');
+    }
+    mkdirSync(dir, { recursive: true });
+    const idxPath = join(dir, 'blobs.json');
+    const tmp = `${idxPath}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ assets }, null, 2)}\n`, { flag: 'wx' });
+    renameSync(tmp, idxPath);
+  }
+
+  list(artifactId: string): {
+    assets: ArtifactAssetMeta[];
+    usage: { files: number; bytes: number; maxFiles: number; maxBytes: number };
+  } {
+    const assets = this.readIndex(artifactId);
+    const bytes = assets.reduce((sum, a) => sum + a.sizeBytes, 0);
+    return {
+      assets,
+      usage: {
+        files: assets.length,
+        bytes,
+        maxFiles: MAX_ASSETS_PER_ARTIFACT,
+        maxBytes: MAX_TOTAL_ASSET_BYTES,
+      },
+    };
+  }
+
+  upload(artifactId: string, rawBytes: Buffer, rawContentType: string): ArtifactAssetMeta {
+    const dir = this.getArtifactDir(artifactId);
+    if (!dir || !existsSync(dir)) {
+      throw new ArtifactAssetError('quota_or_state', `Artifact "${artifactId}" not found.`);
+    }
+    const contentType = rawContentType.split(';', 1)[0]!.trim().toLowerCase();
+    const maxForType = ALLOWED_ASSET_MIME_TYPES[contentType];
+    if (!maxForType) {
+      throw new ArtifactAssetError(
+        'unsupported_type',
+        `Unsupported asset content type: "${contentType}".`,
+      );
+    }
+
+    let finalBytes = rawBytes;
+    if (contentType === 'image/svg+xml') {
+      finalBytes = Buffer.from(sanitizeUploadedSvg(rawBytes.toString('utf8')), 'utf8');
+    } else if (
+      contentType.startsWith('image/') ||
+      contentType.startsWith('video/') ||
+      contentType.startsWith('audio/') ||
+      contentType === 'application/pdf'
+    ) {
+      if (startsWithHtmlMarkup(rawBytes)) {
+        throw new ArtifactAssetError(
+          'invalid_request',
+          'Binary asset payload must not begin with HTML markup.',
+        );
+      }
+    }
+
+    if (finalBytes.byteLength === 0) {
+      throw new ArtifactAssetError('invalid_request', 'Uploaded asset must not be empty.');
+    }
+    if (finalBytes.byteLength > maxForType) {
+      throw new ArtifactAssetError(
+        'too_large',
+        `Asset (${finalBytes.byteLength} B) exceeds limit for ${contentType}.`,
+      );
+    }
+
+    const current = this.readIndex(artifactId);
+    const totalBytes = current.reduce((s, a) => s + a.sizeBytes, 0);
+    if (current.length >= MAX_ASSETS_PER_ARTIFACT) {
+      throw new ArtifactAssetError('quota_or_state', 'Artifact asset count limit reached.');
+    }
+    if (totalBytes + finalBytes.byteLength > MAX_TOTAL_ASSET_BYTES) {
+      throw new ArtifactAssetError('quota_or_state', 'Artifact asset storage budget exceeded.');
+    }
+
+    const assetId = randomBytes(20).toString('hex');
+    const blobsDir = join(dir, 'blobs');
+    mkdirSync(blobsDir, { recursive: true });
+    writeFileSync(join(blobsDir, assetId), finalBytes);
+
+    const meta: ArtifactAssetMeta = {
+      id: assetId,
+      contentType,
+      sizeBytes: finalBytes.byteLength,
+      uploadedAt: Date.now(),
+      url: `/_blob/${assetId}`,
+    };
+    this.writeIndex(artifactId, [...current, meta]);
+    this.blobOwnerCache.set(assetId, artifactId);
+    return meta;
+  }
+
+  delete(artifactId: string, rawIdOrUrl: string): { deleted: boolean } {
+    const assetId = rawIdOrUrl.trim().replace(/^\/_blob\//, '');
+    if (!isValidAssetId(assetId)) return { deleted: false };
+    const current = this.readIndex(artifactId);
+    const next = current.filter((a) => a.id !== assetId);
+    if (next.length === current.length) return { deleted: false };
+    const dir = this.getArtifactDir(artifactId);
+    if (dir) {
+      rmSync(join(dir, 'blobs', assetId), { force: true });
+    }
+    this.writeIndex(artifactId, next);
+    this.blobOwnerCache.delete(assetId);
+    return { deleted: true };
+  }
+
+  clearArtifact(artifactId: string): void {
+    const current = this.readIndex(artifactId);
+    for (const a of current) {
+      this.blobOwnerCache.delete(a.id);
+    }
+    const dir = this.getArtifactDir(artifactId);
+    if (!dir) return;
+    rmSync(join(dir, 'blobs'), { recursive: true, force: true });
+    rmSync(join(dir, 'blobs.json'), { force: true });
+  }
+
+  resolveBlob(
+    assetId: string,
+    restrictToArtifactId?: string,
+  ): { artifactId: string; meta: ArtifactAssetMeta; absPath: string } | null {
+    if (!isValidAssetId(assetId)) return null;
+    const tryArtifact = (artId: string) => {
+      const dir = this.getArtifactDir(artId);
+      if (!dir) return null;
+      const meta = this.readIndex(artId).find((a) => a.id === assetId);
+      if (!meta) return null;
+      const absPath = join(dir, 'blobs', assetId);
+      if (!existsSync(absPath)) return null;
+      this.blobOwnerCache.set(assetId, artId);
+      return { artifactId: artId, meta, absPath };
+    };
+
+    if (restrictToArtifactId) {
+      return tryArtifact(restrictToArtifactId);
+    }
+
+    const cached = this.blobOwnerCache.get(assetId);
+    if (cached) {
+      const hit = tryArtifact(cached);
+      if (hit) return hit;
+      this.blobOwnerCache.delete(assetId);
+    }
+
+    for (const artId of this.listArtifactIds()) {
+      const hit = tryArtifact(artId);
+      if (hit) return hit;
+    }
+    return null;
+  }
+}

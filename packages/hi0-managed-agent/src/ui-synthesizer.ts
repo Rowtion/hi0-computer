@@ -87,7 +87,7 @@ export function inferIntelligentUiSynthesisMode(
 }
 
 export const INTERACTIVE_HTML_APP_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+  "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self';";
 
 /**
  * Injects Hi0's Apple Editorial CSS custom properties into every sandboxed HTML app so
@@ -159,19 +159,18 @@ function buildHi0EditorialHtmlTokenStyle(theme: 'dark' | 'light' = 'dark'): stri
 export function composeInteractiveHtmlAppInstructions(theme: 'dark' | 'light' = 'dark'): string {
   const paletteHint =
     theme === 'light'
-      ? 'Default base palette is crisp Apple Editorial light (warm gallery paper #f8f6f2 or #f5f7fa, surface #ffffff, ink #14171f, muted #5a6475, hairline border rgba(17,19,24,0.09)); adapt tones gracefully to the subject (e.g. warm wood/parchment for board games, editorial cream/espresso & display serif accents for brand/concept pages).'
-      : 'Default base palette is crisp Apple Editorial dark (matte obsidian #11151d, elevated surface #181e28, ink #eef2f7, muted #8d9ab0, hairline border rgba(255,255,255,0.09)); adapt tones gracefully to the subject (e.g. warm sandalwood/lacquer board & tactile ivory/crimson pieces for Xiangqi/Chess, editorial warm paper & display serif contrast for brand/concept landing pages).';
+      ? 'Default base palette is crisp Apple Editorial light (warm gallery paper #f8f6f2 or #f5f7fa, surface #ffffff, ink #14171f, muted #5a6475, hairline border rgba(17,19,24,0.09)); adapt tones gracefully to the subject (e.g. tactile natural materials for interactive games/canvases, editorial cream/espresso & display serif accents for brand/concept pages).'
+      : 'Default base palette is crisp Apple Editorial dark (matte obsidian #11151d, elevated surface #181e28, ink #eef2f7, muted #8d9ab0, hairline border rgba(255,255,255,0.09)); adapt tones gracefully to the subject (e.g. tactile natural materials and crisp contrast for interactive games/canvases, editorial warm paper & display serif contrast for brand/concept landing pages).';
 
   return [
     'Output ONLY a single complete, self-contained HTML5 document (`<!DOCTYPE html><html>...</html>`) with zero markdown prose before or after.',
-    '- ZERO external dependencies: NO `<script src>`, NO external stylesheets/fonts/CDNs, NO `fetch`/`XMLHttpRequest`, NO external image URLs. Everything runs 100% offline with inline `<style>` and inline `<script>`.',
+    '- 100% OFFLINE & ZERO external dependencies: NEVER load scripts, stylesheets, fonts, or images from external internet URLs (`http://`, `https://`, `//`). Instead, you may use Hi0’s built-in zero-latency offline libraries served from `/__hi0_libs/` whenever they make the app sharper and richer: `/__hi0_libs/react.js`, `/__hi0_libs/react-dom.js`, `/__hi0_libs/jsx.js` (Sucrase TSX/JSX auto-runner for `<script type="text/tsx">` + `LucideReact`), `/__hi0_libs/tailwind.js` (Twind Tailwind v3), `/__hi0_libs/lucide.js`, `/__hi0_libs/recharts.js`, `/__hi0_libs/chart.js`, `/__hi0_libs/d3.js`, `/__hi0_libs/three.js` (r188), `/__hi0_libs/mermaid.js`, `/__hi0_libs/pele.js`, `/__hi0_libs/katex.js` + `/__hi0_libs/katex.css`, `/__hi0_libs/marked.js`, `/__hi0_libs/papaparse.js`, `/__hi0_libs/lodash.js`, `/__hi0_libs/grid.js` + `/__hi0_libs/grid.css`, `/__hi0_libs/fonts.css` (Inter / DM Sans / Space Grotesk), plus `/__hi0_libs/importmap.json`.',
     '- Match the language of `<ui_synthesis_goal>` / `<recent_user_speech>` for all UI labels, status text, and buttons.',
-    `- ${paletteHint} Pre-injected Hi0 CSS tokens (\`--hi0-font-display\`, \`--hi0-font-ui\`, \`--hi0-canvas\`, \`--hi0-card\`, \`--hi0-sunken\`, \`--hi0-ink-strong\`, \`--hi0-ink\`, \`--hi0-ink-secondary\`, \`--hi0-border\`, \`--hi0-accent\`, \`--hi0-success\`, \`--hi0-warning\`, \`--hi0-danger\`, \`--hi0-radius-md\`, \`--hi0-radius-lg\`, \`--hi0-shadow-card\`) are available in \`:root\`—use them for seamless Apple Editorial harmony or adapt surfaces thoughtfully to the subject. Clean spatial craft, bespoke inline SVG or Canvas visuals, zero neon glow spam.`,
-    '- Layout: fill `100vw × 100vh` (`margin:0; overflow:hidden` or tidy responsive scroll for editorial landing pages) so the primary visual canvas/board/hero is immediately centered, crisp, and directly interactive with mouse/click/keyboard — NEVER fake a visual game or tool as a form/slider/dropdown dashboard.',
+    `- ${paletteHint} Pre-injected Hi0 CSS tokens (\`--hi0-font-display\`, \`--hi0-font-ui\`, \`--hi0-canvas\`, \`--hi0-card\`, \`--hi0-sunken\`, \`--hi0-ink-strong\`, \`--hi0-ink\`, \`--hi0-ink-secondary\`, \`--hi0-border\`, \`--hi0-accent\`, \`--hi0-success\`, \`--hi0-warning\`, \`--hi0-danger\`, \`--hi0-radius-md\`, \`--hi0-radius-lg\`, \`--hi0-shadow-card\`) are available in \`:root\`—use them for seamless Apple Editorial harmony or adapt surfaces thoughtfully to the subject. Clean spatial craft, bespoke Canvas/SVG/Three.js/Chart visuals, zero neon glow spam.`,
+    '- Layout: fill `100vw × 100vh` (`margin:0; overflow:hidden` for interactive studios/games/3D, or tidy responsive scroll for editorial/analytical reports) so the primary visual canvas/board/hero is immediately centered, crisp, and directly interactive with mouse/click/keyboard — NEVER fake a visual game or tool as a form/slider/dropdown dashboard.',
     '- For playable board/strategy/puzzle games: render the REAL full visual board and crisp tactile SVG/Canvas pieces, support direct click-to-select & click-to-move with legal move highlights, enforce real rules (captures, check/win detection, turn indicator), and include a responsive built-in JS opponent labeled "Hi0" that replies with natural human-like pacing (~700–1000ms with a thinking indicator, never jarring instant snapping) plus New Game / Undo / Flip controls.',
     '- Live voice co-presence: whenever a meaningful state change happens (e.g. a completed player/Hi0 exchange, check/win/game-over, or new round), notify the host silently via `try { window.parent.postMessage({ type: "hi0-app-event", app: document.title, summary: "<1 concise sentence of latest move/state>", important: <true ONLY on check/win/game-over> }, "*"); } catch {}`.',
-    '- Keep code clean and fast to generate (~240–460 lines total, concise CSS and lean JS without verbose comments) so the app appears on screen quickly.',
-    '- Write clean, bug-free vanilla ES6 JavaScript inside one `<script>` block; always initialize all state variables and data structures BEFORE registering ResizeObserver/event listeners or calling the initial `resize()`/`render()`/`draw()`, so the app boots with zero uncaught errors on first load.',
+    '- Write clean, bug-free ES6 JavaScript (or `<script type="text/tsx">` when using `/__hi0_libs/react.js` + `/__hi0_libs/jsx.js`); always initialize all state variables and data structures BEFORE registering ResizeObserver/event listeners or calling initial `resize()`/`render()`/`draw()`, so the app boots with zero uncaught errors on first load.',
   ].join('\n');
 }
 
@@ -242,10 +241,26 @@ export function extractInteractiveHtmlFromStream(rawStream: string): {
   return { html: clean, complete };
 }
 
+function isAllowedLocalAssetUrl(rawAttrValue: string): boolean {
+  const val = rawAttrValue.trim();
+  if (!val) return false;
+  if (val.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(val)) {
+    return false;
+  }
+  if (val.startsWith('/__hi0_libs/') || val.startsWith('/a/_libs/')) {
+    return !val.includes('..') && !val.includes('\\');
+  }
+  if (val.startsWith('./')) {
+    return !val.includes('..') && !val.includes('\\');
+  }
+  return false;
+}
+
 /**
  * Hardens a synthesized interactive HTML5 app for strict offline sandboxed iframe execution:
- * strips external `<script src>`, external `<link>`, nested `<iframe>/<object>/<embed>/<base>`,
- * and injects a strict offline CSP (`connect-src 'none'`, inline `<script>`/`<style>` only).
+ * strips external `<script src>` and `<link href>` (while preserving Hi0's local offline
+ * `/__hi0_libs/*`, `/a/_libs/*`, and relative `./*` assets), removes nested
+ * `<iframe>/<object>/<embed>/<base>`, and injects an offline-only CSP + Hi0 editorial tokens.
  */
 export function sanitizeInteractiveHtmlApp(
   rawHtml: string,
@@ -255,9 +270,21 @@ export function sanitizeInteractiveHtmlApp(
   if (!extracted) return '';
 
   let safe = extracted
-    .slice(0, 180_000)
-    .replace(/<script\b[^>]*\bsrc\s*=\s*[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<link\b[^>]*\bhref\s*=\s*[^>]*\/?>/gi, '')
+    .slice(0, 512_000)
+    .replace(
+      /<script\b([^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*)>[\s\S]*?<\/script>/gi,
+      (full, _attrs, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+        const src = dq ?? sq ?? uq ?? '';
+        return isAllowedLocalAssetUrl(src) ? full : '';
+      },
+    )
+    .replace(
+      /<link\b([^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*)\/?>/gi,
+      (full, _attrs, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+        const href = dq ?? sq ?? uq ?? '';
+        return isAllowedLocalAssetUrl(href) ? full : '';
+      },
+    )
     .replace(/<iframe\b[\s\S]*?<\/iframe>/gi, '')
     .replace(/<iframe\b[^>]*\/?>/gi, '')
     .replace(/<(?:object|embed|applet|base)\b[\s\S]*?(?:<\/(?:object|embed|applet)>|\/?>)/gi, '')

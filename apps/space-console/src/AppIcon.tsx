@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactElement } from 'react';
-import { AppWindow, Terminal } from 'lucide-react';
+import { AppWindow, Layers, Terminal } from 'lucide-react';
 import {
   siAudacity,
   siBlender,
@@ -488,9 +488,14 @@ export function AppIcon({ app, size = 64 }: AppIconProps) {
     return knownVector;
   }
 
-  const canHaveRealIcon = Boolean(app.installed && app.kind !== 'cli');
+  const isPinnedArtifact = app.id.startsWith('__hi0_artifact__:');
+  const canHaveRealIcon = Boolean(
+    isPinnedArtifact ? app.url : app.installed && app.kind !== 'cli',
+  );
   const iconUrl = canHaveRealIcon
-    ? `/api/apps/${encodeURIComponent(app.id)}/icon?v=8&i=1`
+    ? isPinnedArtifact
+      ? (app.url ?? null)
+      : `/api/apps/${encodeURIComponent(app.id)}/icon?v=8&i=1`
     : null;
 
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -516,7 +521,11 @@ export function AppIcon({ app, size = 64 }: AppIconProps) {
       <span
         className="hi0-real-icon"
         data-loaded={imgLoaded}
-        style={{ width: `${size}px`, height: `${size}px` }}
+        style={{
+          width: `${size}px`,
+          height: `${size}px`,
+          ...(isPinnedArtifact ? { borderRadius: `${radius}px`, overflow: 'hidden' } : {}),
+        }}
       >
         <img
           key={iconUrl}
@@ -524,6 +533,7 @@ export function AppIcon({ app, size = 64 }: AppIconProps) {
           src={iconUrl}
           alt=""
           className="hi0-real-icon__img"
+          style={isPinnedArtifact ? { objectFit: 'cover', width: '100%', height: '100%' } : undefined}
           loading="lazy"
           decoding="async"
           draggable={false}
@@ -545,7 +555,9 @@ export function AppIcon({ app, size = 64 }: AppIconProps) {
       }}
       aria-hidden="true"
     >
-      {app.kind === 'cli' ? (
+      {isPinnedArtifact ? (
+        <Layers size={Math.round(size * 0.44)} strokeWidth={1.75} />
+      ) : app.kind === 'cli' ? (
         <Terminal size={Math.round(size * 0.44)} strokeWidth={1.8} />
       ) : app.kind === 'desktop' ? (
         <AppWindow size={Math.round(size * 0.44)} strokeWidth={1.75} />

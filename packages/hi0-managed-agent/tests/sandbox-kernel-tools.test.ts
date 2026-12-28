@@ -620,6 +620,132 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.ok(activeBackendOpts !== null);
   });
 
+  it('shell suppresses losing race rejections after abort/timeout, drops late chunks, and propagates pre-abort rejections', async () => {
+    const ws = makeTempDir('shell-race');
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    try {
+      const chunkEvents: Array<{ stream?: string; chunk?: string }> = [];
+      const deferredRejects: Array<(err: Error) => void> = [];
+      let capturedOnChunk: SandboxShellExecOptions['onChunk'];
+
+      const tools = getToolMap(
+        createSandboxKernelTools({
+          checkControlGate: () => 'AGENT_CONTROL',
+          getWorkspaceRoot: () => ws,
+          isContainerAvailable: () => true,
+          onActivity: (event) => {
+            if (event.phase === 'chunk') {
+              chunkEvents.push({ stream: event.stream, chunk: event.chunk });
+            }
+          },
+          execInContainer: async (cmd, opts): Promise<SandboxShellExecResult> => {
+            capturedOnChunk = opts.onChunk;
+            if (cmd === 'fail-before-abort') {
+              throw new Error('backend boom before abort');
+            }
+            if (cmd === 'normal-with-late-chunk') {
+              opts.onChunk?.('stdout', 'before-resolve\n');
+              return { exitCode: 0, stdout: 'before-resolve\n', stderr: '' };
+            }
+            return await new Promise<SandboxShellExecResult>((_resolve, reject) => {
+              deferredRejects.push(reject);
+              opts.onChunk?.('stdout', 'before-abort\n');
+              opts.signal?.addEventListener(
+                'abort',
+                () => {
+                  // Simulate synchronous flush from ShellDispatcher.abortRun during abort
+                  opts.onChunk?.('stdout', 'sync-late-stdout\n');
+                  opts.onChunk?.('stderr', 'sync-late-stderr\n');
+                },
+                { once: true },
+              );
+            });
+          },
+        }),
+      );
+
+      // 1. Caller abort: delayed backend rejection must not trigger unhandledRejection,
+      //    and synchronous + async late chunks must be dropped.
+      const abortCtrl = new AbortController();
+      const abortPromise = tools.shell!.execute(
+        { command: 'hang-abort', timeout_ms: 30_000 },
+        makeToolContext(abortCtrl.signal),
+      );
+      setTimeout(() => abortCtrl.abort(), 15);
+      const abortRes = await abortPromise;
+      assert.equal(isErrorResult(abortRes), true);
+      assert.match(asText(abortRes), /exit_code: 130/);
+      assert.match(asText(abortRes), /cancelled: true/);
+      assert.match(asText(abortRes), /before-abort/);
+      assert.doesNotMatch(asText(abortRes), /sync-late-stdout/);
+      assert.doesNotMatch(asText(abortRes), /sync-late-stderr/);
+
+      // Trigger async late chunk and delayed rejection after abortWait has already settled
+      capturedOnChunk?.('stdout', 'async-late-stdout\n');
+      capturedOnChunk?.('stderr', 'async-late-stderr\n');
+      const abortReject = deferredRejects.pop();
+      assert.ok(abortReject, 'expected backend promise reject handle');
+      abortReject(new Error('late rejection after abort'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(unhandledRejections.length, 0);
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-abort\n' }]);
+
+      // 2. Timeout: delayed backend rejection must not trigger unhandledRejection,
+      //    and late chunks must be dropped.
+      chunkEvents.length = 0;
+      const keepAlive = setTimeout(() => undefined, 2_000);
+      let timeoutRes: unknown;
+      try {
+        timeoutRes = await tools.shell!.execute(
+          { command: 'hang-timeout', timeout_ms: 100 },
+          makeToolContext(),
+        );
+      } finally {
+        clearTimeout(keepAlive);
+      }
+      assert.equal(isErrorResult(timeoutRes), true);
+      assert.match(asText(timeoutRes), /exit_code: 124/);
+      assert.match(asText(timeoutRes), /timed_out: true/);
+      assert.doesNotMatch(asText(timeoutRes), /sync-late-stdout/);
+
+      capturedOnChunk?.('stderr', 'async-late-after-timeout\n');
+      const timeoutReject = deferredRejects.pop();
+      assert.ok(timeoutReject, 'expected backend promise reject handle on timeout');
+      timeoutReject(new Error('late rejection after timeout'));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      assert.equal(unhandledRejections.length, 0);
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-abort\n' }]);
+
+      // 3. Normal completion: late chunks after settlement must be dropped.
+      chunkEvents.length = 0;
+      const normalRes = await tools.shell!.execute(
+        { command: 'normal-with-late-chunk' },
+        makeToolContext(),
+      );
+      assert.equal(isErrorResult(normalRes), false);
+      capturedOnChunk?.('stdout', 'late-after-normal-resolve\n');
+      assert.deepEqual(chunkEvents, [{ stream: 'stdout', chunk: 'before-resolve\n' }]);
+
+      // 4. Pre-abort backend rejection must still propagate through Promise.race to wrapTool.
+      const failRes = await tools.shell!.execute(
+        { command: 'fail-before-abort' },
+        makeToolContext(),
+      );
+      assert.equal(isErrorResult(failRes), true);
+      assert.match(asText(failRes), /backend boom before abort/);
+      assert.equal(unhandledRejections.length, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+  });
+
   it('integrates end-to-end inside real libfx@0.0.20 createFxAgent (including SHA-256 image store on read_file)', async () => {
     const ws = makeTempDir('libfx-e2e');
     writeFileSync(join(ws, 'logo.png'), TINY_PNG_BYTES);
@@ -633,7 +759,17 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     let callStep = 0;
     const mockFetch = async (_url: string, init: RequestInit): Promise<Response> => {
       callStep += 1;
-      const bodyObj = JSON.parse(String(init.body ?? '{}')) as {
+      const rawBody =
+        typeof init.body === 'string'
+          ? init.body
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body.buffer, init.body.byteOffset, init.body.byteLength).toString(
+                'utf8',
+              )
+            : init.body instanceof ArrayBuffer
+              ? Buffer.from(init.body).toString('utf8')
+              : String(init.body ?? '{}');
+      const bodyObj = JSON.parse(rawBody || '{}') as {
         messages?: Array<Record<string, unknown>>;
       };
 
@@ -971,5 +1107,268 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     const escapeRes = await tools.read_file!.execute({ path: 'outside_link.txt' }, ctx);
     assert.equal(isErrorResult(escapeRes), true);
     assert.match(asText(escapeRes), /SANDBOX_SYMLINK_ESCAPED/);
+  });
+
+  it('shell exposes optional description for timeline readability, prefers it in onActivity, and guides Code Mode synergy', async () => {
+    const ws = makeTempDir('shell-desc');
+    const events: Array<{ phase: string; toolName: string; summary?: string }> = [];
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        isContainerAvailable: () => true,
+        execInContainer: async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' }),
+        onActivity: (ev) => {
+          events.push({ phase: ev.phase, toolName: ev.toolName, summary: ev.summary });
+        },
+      }),
+    );
+
+    const shellTool = tools.shell!;
+    assert.match(shellTool.description, /hi0_execute/);
+    assert.match(shellTool.description, /write_file/);
+    const schema = shellTool.inputSchema as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    assert.ok(schema.properties?.description, 'shell inputSchema must include optional description');
+    assert.equal(schema.required?.includes('description'), false, 'description must remain optional');
+
+    const ctx = makeToolContext();
+    await shellTool.execute(
+      { command: 'uv pip install pandas scipy', description: '安装 Python 数据分析依赖' },
+      ctx,
+    );
+    await shellTool.execute({ command: 'python3 --version' }, ctx);
+
+    assert.equal(events.length, 4);
+    assert.deepEqual(events[0], {
+      phase: 'start',
+      toolName: 'shell',
+      summary: '安装 Python 数据分析依赖',
+    });
+    assert.deepEqual(events[1], {
+      phase: 'done',
+      toolName: 'shell',
+      summary: '安装 Python 数据分析依赖',
+    });
+    assert.deepEqual(events[2], {
+      phase: 'start',
+      toolName: 'shell',
+      summary: 'shell python3 --version',
+    });
+    assert.deepEqual(events[3], {
+      phase: 'done',
+      toolName: 'shell',
+      summary: 'shell python3 --version',
+    });
+  });
+
+  it('grep_files early-exits with deterministic relPosixPath ordering and explicit truncation footers', async () => {
+    const ws = makeTempDir('grep-early-exit');
+    // Create 32 files (more than GREP_FILE_CONCURRENCY=8) with varying sizes so workers finish out of order
+    for (let i = 0; i < 32; i += 1) {
+      const name = `f_${String(i).padStart(2, '0')}.txt`;
+      const pad = i % 2 === 0 ? 'x'.repeat(32_768) + '\n' : '';
+      writeFileSync(
+        join(ws, name),
+        `${pad}header ${i}\nNEEDLE_TOKEN hit_one_${i} and NEEDLE_TOKEN hit_two_${i}\nfooter ${i}\n`,
+        'utf8',
+      );
+    }
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+
+    // 1. files_with_matches early exit under concurrent invocations must stay deterministic
+    const fwmRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.grep_files!.execute(
+          { pattern: 'NEEDLE_TOKEN', mode: 'files_with_matches', offset: 2, head_limit: 4 },
+          makeToolContext(),
+        ),
+      ),
+    );
+    const expectedFiles = [
+      '/workspace/f_02.txt',
+      '/workspace/f_03.txt',
+      '/workspace/f_04.txt',
+      '/workspace/f_05.txt',
+    ];
+    for (const res of fwmRuns) {
+      const text = asText(res);
+      const listed = text.split('\n').filter((l) => l.startsWith('/workspace/'));
+      assert.deepEqual(listed, expectedFiles);
+      assert.match(text, /\[Showing 4 of 7\+ matching files \(truncated;/);
+    }
+
+    // 2. matches mode early exit with deterministic ordering and truncated footer
+    const matchRuns = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        tools.grep_files!.execute(
+          { pattern: 'NEEDLE_TOKEN', mode: 'matches', offset: 1, head_limit: 3 },
+          makeToolContext(),
+        ),
+      ),
+    );
+    for (const res of matchRuns) {
+      const text = asText(res);
+      const lines = text.split('\n').filter((l) => l.startsWith('/workspace/'));
+      assert.equal(lines.length, 3);
+      assert.match(lines[0]!, /^\/workspace\/f_01\.txt:2: NEEDLE_TOKEN hit_one_1/);
+      assert.match(lines[1]!, /^\/workspace\/f_02\.txt:3: NEEDLE_TOKEN hit_one_2/);
+      assert.match(lines[2]!, /^\/workspace\/f_03\.txt:2: NEEDLE_TOKEN hit_one_3/);
+      assert.match(text, /\[Showing 3 of 5\+ matching lines \(truncated;/);
+    }
+
+    // 3. Full scan (head_limit >= total) emits exact non-truncated footers
+    const fullFilesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'files_with_matches', head_limit: 50 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(fullFilesRes, /\[Showing 32 of 32 matching files\]$/);
+    assert.doesNotMatch(fullFilesRes, /truncated/);
+
+    const fullMatchesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'matches', head_limit: 50 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(
+      fullMatchesRes,
+      /\[Showing 32 of 32 matching lines \(64 occurrences across 32 files\)\]$/,
+    );
+    assert.doesNotMatch(fullMatchesRes, /truncated/);
+
+    // 4. count mode always scans all files and reports exact occurrence totals
+    const countRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'NEEDLE_TOKEN', mode: 'count', head_limit: 3, offset: 0 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(countRes, /\/workspace\/f_00\.txt: 2/);
+    assert.match(countRes, /\[Total: 64 matches across 32 files\]$/);
+
+    // 5. Per-file block cap in matches mode on a single file with many matching lines
+    writeFileSync(
+      join(ws, 'many.log'),
+      Array.from({ length: 25 }, (_, i) => `row ${i + 1} MANY_LINE_HIT`).join('\n') + '\n',
+      'utf8',
+    );
+    const cappedSingleRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MANY_LINE_HIT', path: 'many.log', offset: 1, head_limit: 3 },
+        makeToolContext(),
+      ),
+    );
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:2: row 2 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:3: row 3 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\/workspace\/many\.log:4: row 4 MANY_LINE_HIT/);
+    assert.match(cappedSingleRes, /\[Showing 3 of 5\+ matching lines \(truncated;/);
+  });
+
+  it('grep_files handles CRLF/LF line numbers, context lines, line clamping, ASCII/non-ASCII case-insensitive search, and newline patterns', async () => {
+    const ws = makeTempDir('grep-edge-cases');
+    // CRLF file with leading empty line, adjacent hits, and trailing CRLF
+    writeFileSync(
+      join(ws, 'crlf.txt'),
+      '\r\nalpha hit_here\r\nbeta hit_here\r\ngamma\r\n',
+      'utf8',
+    );
+    // LF file with long line (> 500 chars) and mixed ASCII/non-ASCII case variants
+    const longLine = `prefix_${'A'.repeat(520)}_LONG_MARKER_tail`;
+    writeFileSync(
+      join(ws, 'unicode.txt'),
+      [
+        'line 1: Café au lait',
+        'line 2: Привет мир',
+        'line 3: İstanbul then UPPER_ASCII_TOKEN',
+        longLine,
+      ].join('\n'),
+      'utf8',
+    );
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // 1. CRLF line numbers and context_lines (including leading empty line 1 and adjacent ':' markers)
+    const crlfRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'hit_here', path: 'crlf.txt', context_lines: 1 },
+        ctx,
+      ),
+    );
+    assert.doesNotMatch(crlfRes, /\r/);
+    assert.ok(crlfRes.includes('/workspace/crlf.txt-1- \n/workspace/crlf.txt:2: alpha hit_here\n/workspace/crlf.txt:3: beta hit_here'));
+    assert.ok(crlfRes.includes('\n--\n'));
+    assert.ok(crlfRes.includes('/workspace/crlf.txt:2: alpha hit_here\n/workspace/crlf.txt:3: beta hit_here\n/workspace/crlf.txt-4- gamma'));
+    assert.match(crlfRes, /\[Showing 2 of 2 matching lines \(2 occurrences across 1 files\)\]/);
+
+    // 2. 500-character line clamping on long LF line
+    const longRes = asText(
+      await tools.grep_files!.execute({ pattern: 'LONG_MARKER', path: 'unicode.txt' }, ctx),
+    );
+    const longMatchLine = longRes.split('\n')[0]!;
+    assert.match(longMatchLine, /^\/workspace\/unicode\.txt:4: prefix_A+/);
+    const textPart = longMatchLine.slice('/workspace/unicode.txt:4: '.length);
+    assert.equal(textPart.length, 500);
+
+    // 3. Case-insensitive ASCII (including line containing length-changing 'İ' before the ASCII match)
+    const asciiCiRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'upper_ascii_token', path: 'unicode.txt', case_insensitive: true },
+        ctx,
+      ),
+    );
+    assert.match(asciiCiRes, /\/workspace\/unicode\.txt:3: line 3: İstanbul then UPPER_ASCII_TOKEN/);
+
+    const asciiCiFilesRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'upper_ascii_token', case_insensitive: true, mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    assert.match(asciiCiFilesRes, /\/workspace\/unicode\.txt/);
+
+    // 4. Case-insensitive non-ASCII (Latin accented + Cyrillic)
+    const cafeRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'CAFÉ', case_insensitive: true },
+        ctx,
+      ),
+    );
+    assert.match(cafeRes, /\/workspace\/unicode\.txt:1: line 1: Café au lait/);
+
+    const cyrillicRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'привет', case_insensitive: true, mode: 'count' },
+        ctx,
+      ),
+    );
+    assert.match(cyrillicRes, /\/workspace\/unicode\.txt: 1/);
+    assert.match(cyrillicRes, /\[Total: 1 matches across 1 files\]/);
+
+    // 5. Patterns containing \n or \r must return zero matches in all modes
+    for (const badPattern of ['alpha hit_here\nbeta', 'alpha hit_here\r\nbeta', 'gamma\r']) {
+      for (const mode of ['matches', 'files_with_matches', 'count'] as const) {
+        const res = asText(
+          await tools.grep_files!.execute({ pattern: badPattern, mode }, ctx),
+        );
+        assert.match(res, /^No matches found for /);
+      }
+    }
   });
 });

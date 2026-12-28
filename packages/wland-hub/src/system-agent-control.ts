@@ -1,3 +1,4 @@
+import { DEFAULT_LIVE_VOICE_MODEL, type Hi0ShellStyleSpec, type LiveVoiceModel } from '@hi0/protocol';
 import {
   applySubtitleStylePatch,
   buildHi0SystemSettingsParametersSchema,
@@ -21,7 +22,7 @@ import type { SharedWallpaperState, SystemPreferences } from './routes/system-ro
 
 export interface PersistedLiveVoicePreferences {
   voice: Hi0LiveVoiceId;
-  model: 'gemini-live-duplex-1' | 'gemini-live-1';
+  model: LiveVoiceModel;
   orbDefaultInteraction: 'voice' | 'text';
   subtitles: LiveSubtitleStyle;
 }
@@ -60,14 +61,18 @@ export function normalizePersistedLiveVoicePreferences(
   raw: unknown,
   fallback?: {
     voice?: string;
-    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model?: LiveVoiceModel;
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: Partial<LiveSubtitleStyle>;
   } | null,
 ): PersistedLiveVoicePreferences {
   const baseVoice = normalizeExactHi0VoiceId(fallback?.voice) ?? DEFAULT_HI0_LIVE_VOICE;
-  const baseModel: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    fallback?.model === 'gemini-live-duplex-1' ? 'gemini-live-duplex-1' : 'gemini-live-1';
+  const baseModel: LiveVoiceModel =
+    fallback?.model === 'gemini-live-1'
+      ? 'gemini-live-1'
+      : fallback?.model === 'gemini-live-duplex-1'
+        ? 'gemini-live-duplex-1'
+        : DEFAULT_LIVE_VOICE_MODEL;
   const baseInteraction: 'voice' | 'text' =
     fallback?.orbDefaultInteraction === 'text' ? 'text' : 'voice';
   const baseSubtitles: LiveSubtitleStyle = fallback?.subtitles
@@ -87,11 +92,11 @@ export function normalizePersistedLiveVoicePreferences(
   }
   const obj = raw as Record<string, unknown>;
   const voice = normalizeExactHi0VoiceId(obj.voice) ?? baseVoice;
-  const model: 'gemini-live-duplex-1' | 'gemini-live-1' =
-    obj.model === 'gemini-live-1'
-      ? 'gemini-live-1'
-      : obj.model === 'gemini-live-duplex-1'
-        ? 'gemini-live-duplex-1'
+  const model: LiveVoiceModel =
+    obj.model === 'gemini-live-duplex-1'
+      ? 'gemini-live-duplex-1'
+      : obj.model === 'gemini-live-1'
+        ? 'gemini-live-1'
         : baseModel;
   const orbDefaultInteraction: 'voice' | 'text' =
     obj.orbDefaultInteraction === 'text'
@@ -123,7 +128,7 @@ export interface Hi0SystemControlDeps {
   applyLocale?: (locale: 'zh-Hans' | 'en', source: string) => void;
   applyLiveVoiceBroadcast?: (payload: {
     voice: Hi0LiveVoiceId;
-    model: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model: LiveVoiceModel;
     orbDefaultInteraction: 'voice' | 'text';
     subtitles: LiveSubtitleStyle;
     source: string;
@@ -133,6 +138,10 @@ export interface Hi0SystemControlDeps {
     preset?: AgentOrbPreset;
     eyeStyle?: AgentOrbEyeStyle;
   }) => AgentOrbStyle | null;
+  getShellStyle?: () => Hi0ShellStyleSpec | null;
+  updateShellStyle?: (
+    patch: Partial<Hi0ShellStyleSpec> & { reset?: boolean },
+  ) => Hi0ShellStyleSpec | null;
   openSettingsRoute?: (route: Hi0SettingsRouteTarget, source: string) => void;
   getSystemTelemetry?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
   applyWallpaperFromWorkspacePath?: (rawPath: string) => Promise<{
@@ -173,6 +182,11 @@ export async function executeHi0SystemControl(
     !patch.orbEyeColor &&
     !patch.orbSilhouette &&
     !patch.orbEyeStyle &&
+    !patch.shellForm &&
+    !patch.shellEdge &&
+    !patch.shellLayout &&
+    !patch.shellMarkers &&
+    !patch.shellReset &&
     !patch.openSettings
   ) {
     const liveTelemetry = deps.getSystemTelemetry ? await deps.getSystemTelemetry() : {};
@@ -198,6 +212,7 @@ export async function executeHi0SystemControl(
         allowedDomains: initialPrefs.network.allowedDomains,
       },
       ...(deps.getOrbStyle ? { orbStyle: deps.getOrbStyle() } : {}),
+      ...(deps.getShellStyle ? { shellStyle: deps.getShellStyle() } : {}),
       ...liveTelemetry,
     };
   }
@@ -208,7 +223,7 @@ export async function executeHi0SystemControl(
 
   // 1. Voice, Default Orb Interaction & Subtitles
   let nextVoice: Hi0LiveVoiceId = prevLive.voice;
-  let nextModel: 'gemini-live-duplex-1' | 'gemini-live-1' = prevLive.model;
+  let nextModel: LiveVoiceModel = prevLive.model;
   let nextOrbDefaultInteraction: 'voice' | 'text' = prevLive.orbDefaultInteraction;
   let nextSubtitles: LiveSubtitleStyle = prevLive.subtitles;
   let liveVoiceDirty = false;
@@ -426,6 +441,28 @@ export async function executeHi0SystemControl(
     }
   }
 
+  // 5b. Material Design 3 Shell Navigation Rail style
+  if (
+    (patch.shellReset ||
+      patch.shellForm ||
+      patch.shellEdge ||
+      patch.shellLayout ||
+      patch.shellMarkers) &&
+    deps.updateShellStyle
+  ) {
+    const nextShell = deps.updateShellStyle({
+      ...(patch.shellReset ? { reset: true } : {}),
+      ...(patch.shellForm ? { form: patch.shellForm } : {}),
+      ...(patch.shellEdge ? { edge: patch.shellEdge } : {}),
+      ...(patch.shellLayout ? { layout: patch.shellLayout } : {}),
+      ...(patch.shellMarkers ? { markers: patch.shellMarkers } : {}),
+    });
+    changed.push('shellStyle');
+    if (nextShell) {
+      applied.shellStyle = nextShell;
+    }
+  }
+
   // 6. Optional Settings modal navigation
   if (patch.openSettings && deps.openSettingsRoute) {
     deps.openSettingsRoute(patch.openSettings, source);
@@ -443,7 +480,7 @@ export function createHi0SystemSettingsTool(
   return {
     name: 'hi0_system_settings',
     description:
-      'Inspect or directly update Hi0 Computer system settings (spoken voice persona, live on-screen subtitles size/color/placement/visibility, light/dark theme, desktop wallpaper, UI language, Spirit Orb preset, or opening a Settings tab). Always use this instead of telling the user to open System Settings manually.',
+      'Inspect or directly update Hi0 Computer system settings (spoken voice persona, live on-screen subtitles size/color/placement/visibility, light/dark theme, desktop wallpaper, UI language, Spirit Orb preset, Material Design 3 navigation rail form/edge/layout/markers, or opening a Settings tab). Always use this instead of telling the user to open System Settings manually.',
     inputSchema: buildHi0SystemSettingsParametersSchema({ additionalProperties: true }),
     idempotent: false,
     writes: true,

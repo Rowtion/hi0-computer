@@ -275,81 +275,48 @@ function buildQuickLookFixtureHtml(): string {
 </html>`;
 }
 
-test('shouldShowAmbientDynamicIsland suppresses non-urgent ambient capsules during Quick Look and preserves open & urgent states', async () => {
-  const { AgentActivityDrawer, shouldShowAmbientDynamicIsland } = await import(
-    '../src/agent-island/AgentActivityDrawer'
+test('App publishes Quick Look urgent overlay clearance for floating NeedsYouTray and cleans it up', async () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /const quickLookUrgentOverlayVisible = Boolean\(quickLookPath\) && floatingNeedsYouVisible;/,
+    'App.tsx must gate Quick Look urgent island clearance on quickLookPath and floatingNeedsYouVisible',
+  );
+  assert.match(
+    appSrc,
+    /root\.dataset\.hi0QlIsland = 'visible';/,
+    'App.tsx must publish data-hi0-ql-island="visible" when urgent NeedsYou overlay is visible during Quick Look',
+  );
+  assert.match(
+    appSrc,
+    /root\.style\.setProperty\('--hi0-ql-island-measured-inset'/,
+    'App.tsx must publish --hi0-ql-island-measured-inset for variable-height floating NeedsYouTray overlays',
+  );
+  assert.match(
+    appSrc,
+    /delete root\.dataset\.hi0QlIsland;/,
+    'App.tsx must clean up data-hi0-ql-island when inactive or unmounted',
+  );
+  assert.match(
+    appSrc,
+    /ref=\{floatingNeedsYouRef\}[\s\S]*?data-needs-you-overlay="true"/,
+    'App.tsx must attach floatingNeedsYouRef to the floating NeedsYou overlay anchor',
   );
 
-  const base = {
-    ambientHidden: false,
-    quickLookActive: true,
-    open: false,
-    needsYouCount: 0,
-    hasBlockedDomain: false,
-    isBlocked: false,
-    isPaused: false,
-    isLockedMode: false,
-    toastCount: 0,
-  };
-
-  // Ambient / embedMode / external MCP / toasts are suppressed during Quick Look
-  assert.equal(shouldShowAmbientDynamicIsland(base), false);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, toastCount: 2 }), false);
-
-  // Expanded drawer and all urgent states remain visible during Quick Look
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, open: true }), true);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, needsYouCount: 1 }), true);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, hasBlockedDomain: true }), true);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, isBlocked: true }), true);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, isPaused: true }), true);
-  assert.equal(shouldShowAmbientDynamicIsland({ ...base, isLockedMode: true }), true);
-
-  // Component SSR: ambient embedMode capsule does not render during Quick Look
-  const suppressedHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      embedMode: true,
-      ambientHidden: false,
-      fullscreenOverlayActive: true,
-      quickLookActive: true,
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'AGENT_CONTROL',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 1,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.equal(suppressedHtml, '');
-
-  // Component SSR: urgent paused state stays visible during Quick Look
+  const { NeedsYouTray } = await import('../src/agent-island/NeedsYouTray');
   const urgentHtml = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      embedMode: false,
-      ambientHidden: true,
-      fullscreenOverlayActive: true,
-      quickLookActive: true,
-      open: false,
-      onOpenChange: () => undefined,
-      controlState: 'PAUSED',
-      entries: [],
-      recentOutputs: [],
-      recentClientCount: 0,
+    React.createElement(NeedsYouTray, {
+      pendingQuestion: null,
+      pendingApprovals: [],
+      paused: true,
+      onResumeAgent: () => undefined,
       blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onPauseAgent: () => undefined,
-      onOpenOutput: () => undefined,
+      controlLocked: false,
+      blockedEgressDomain: null,
+      allowingDomain: false,
     }),
   );
-  assert.match(urgentHtml, /class="hi0-di-anchor arc-ui"/);
-  assert.match(urgentHtml, /data-fullscreen-overlay="true"/);
+  assert.match(urgentHtml, /hi0-di-decision-card|hi0-di-needs-you/);
 });
 
 test('resolveDesktopToastOffset returns quicklook during Quick Look (including over Activity) and yields to higher modals', async () => {

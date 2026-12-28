@@ -144,7 +144,7 @@ test('formatHi0UiNumber, cleanStateKey, isValidHi0UiActionUrl, and normalizeHi0U
   assert.equal(cleanStateKey('constructor'), undefined);
   assert.equal(cleanStateKey('1invalid'), undefined);
 
-  assert.equal(isValidHi0UiActionUrl('https://hi0.app/docs'), true);
+  assert.equal(isValidHi0UiActionUrl('https://hi0.dev/docs'), true);
   assert.equal(isValidHi0UiActionUrl('javascript:alert(1)'), false);
   assert.equal(isValidHi0UiActionUrl('data:text/html,<script>alert(1)</script>'), false);
 
@@ -161,7 +161,7 @@ test('formatHi0UiNumber, cleanStateKey, isValidHi0UiActionUrl, and normalizeHi0U
     type: 'action-button',
     label: 'Docs',
     intent: 'open_url',
-    url: 'https://hi0.app/docs',
+    url: 'https://hi0.dev/docs',
   });
   assert.equal(validBtn?.type, 'action-button');
 

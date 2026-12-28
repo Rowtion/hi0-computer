@@ -389,7 +389,7 @@ test('ManagedMarkdown and CodeFenceBlock are wrapped in React.memo and preserve 
     'export const answer: number = 42; // ok',
     '```',
     '',
-    'See [Hi0](https://hi0.app) and [bad](javascript:alert(1)).',
+    'See [Hi0](https://hi0.dev) and [bad](javascript:alert(1)).',
   ].join('\n');
 
   const blocks = renderManagedMarkdownBlocks(md);
@@ -411,7 +411,7 @@ test('ManagedMarkdown and CodeFenceBlock are wrapped in React.memo and preserve 
   assert.ok(html.includes('class="hi0-tok-kw">export</span>'));
   assert.ok(html.includes('class="hi0-tok-num">42</span>'));
   assert.ok(html.includes('class="hi0-tok-cmt">// ok</span>'));
-  assert.ok(html.includes('href="https://hi0.app"'));
+  assert.ok(html.includes('href="https://hi0.dev"'));
   assert.ok(!html.includes('javascript:alert(1)'));
 });
 
@@ -422,7 +422,7 @@ test('renderManagedMarkdownBlocks incremental cache matches full renderToStaticM
   const fixture = [
     '# Streaming Heading',
     '',
-    'Paragraph with **bold**, *italic*, `inline()`, and [Hi0](https://hi0.app).',
+    'Paragraph with **bold**, *italic*, `inline()`, and [Hi0](https://hi0.dev).',
     '',
     '| Col A | Col B |',
     '| --- | ---: |',

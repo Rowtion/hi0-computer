@@ -5,6 +5,7 @@ import {
   type RegisteredHi0UiCompiler,
 } from './hi0-ui-compiler-registry';
 import type { Hi0UiDocument, StreamingHi0UiCompiler } from './intelligent-ui-compiler';
+import { extractArtifactIdFromPreviewUrl } from '../artifacts/artifact-url-helpers';
 import type { LiveVoiceStageSource } from './live-voice-preferences';
 
 const SPATIAL_DELIVERABLE_CARD_ID = '__hi0_deliverable__';
@@ -33,6 +34,8 @@ export interface SpatialDeliverableItem {
   document: Hi0UiDocument | null;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   naturalWidth?: number;
   naturalHeight?: number;
   synthesizing: boolean;
@@ -314,7 +317,7 @@ function emitStashChange(): void {
   }
 }
 
-export function getLiveCanvasActivity(): LiveCanvasActivityState {
+function getLiveCanvasActivity(): LiveCanvasActivityState {
   return liveCanvasActivity;
 }
 
@@ -343,7 +346,7 @@ export function setLiveCanvasActivity(next: {
   emitActivityChange();
 }
 
-export function subscribeLiveCanvasActivity(listener: () => void): () => void {
+function subscribeLiveCanvasActivity(listener: () => void): () => void {
   activityListeners.add(listener);
   return () => {
     activityListeners.delete(listener);
@@ -379,21 +382,6 @@ function updateStashedSnapshot(nextItem: SpatialDeliverableItem | null, bumpPuls
 
 export function getStashedDeliverableSnapshot(): StashedDeliverableSnapshot {
   return stashedSnapshot;
-}
-
-export function subscribeStashedDeliverable(listener: () => void): () => void {
-  stashListeners.add(listener);
-  return () => {
-    stashListeners.delete(listener);
-  };
-}
-
-export function useStashedDeliverable(): StashedDeliverableSnapshot {
-  return useSyncExternalStore(
-    subscribeStashedDeliverable,
-    getStashedDeliverableSnapshot,
-    getStashedDeliverableSnapshot,
-  );
 }
 
 export function restoreStashedDeliverable(): SpatialDeliverableItem | null {
@@ -482,6 +470,8 @@ export interface UpsertLiveDeliverableInput {
   delta?: string;
   html?: string;
   previewUrl?: string;
+  artifactId?: string;
+  artifactVersion?: number;
   status?: string;
   phase?: SpatialSynthesisPhase;
   milestone?: SpatialSynthesisMilestone;
@@ -560,6 +550,11 @@ function buildUpdatedDeliverable(
     const resolvedTitle = input.title?.trim() || prevForId?.title;
     const resolvedSavedPath =
       input.savedOutputPath?.trim() || (htmlChanged ? undefined : prevForId?.savedOutputPath);
+    const parsedFromUrl = extractArtifactIdFromPreviewUrl(resolvedPreviewUrl);
+    const resolvedArtifactId =
+      input.artifactId?.trim() || parsedFromUrl?.artifactId || prevForId?.artifactId;
+    const resolvedArtifactVersion =
+      input.artifactVersion ?? parsedFromUrl?.version ?? prevForId?.artifactVersion;
     const isFreshStart = input.status === 'synthesizing';
     const nextPhase = input.final
       ? undefined
@@ -597,6 +592,8 @@ function buildUpdatedDeliverable(
       document: null,
       ...(resolvedHtml ? { html: resolvedHtml } : {}),
       ...(resolvedPreviewUrl ? { previewUrl: resolvedPreviewUrl } : {}),
+      ...(resolvedArtifactId ? { artifactId: resolvedArtifactId } : {}),
+      ...(resolvedArtifactVersion ? { artifactVersion: resolvedArtifactVersion } : {}),
       synthesizing: Boolean(!hasReadyHtml && !input.final),
       streaming: !input.final,
       final: input.final,
@@ -871,6 +868,26 @@ export function abortUnfinishedSpatialDeliverable(outputId?: string): boolean {
     setLiveCanvasActivity({ phase: 'idle' });
   }
   return changed;
+}
+
+export function dismissSpatialDeliverableByTitle(rawTitle: string): boolean {
+  const query = rawTitle.trim().toLowerCase();
+  if (!query || activeDeliverables.length === 0) return false;
+  const tokens = query
+    .split(/[\s\-_/:：·,，。()（）]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  const matching = activeDeliverables.filter((item) => {
+    const title = `${item.title ?? ''} ${item.document?.title ?? ''}`.trim().toLowerCase();
+    if (!title) return false;
+    if (title.includes(query) || query.includes(title)) return true;
+    return tokens.length > 0 && tokens.some((tok) => title.includes(tok));
+  });
+  if (matching.length === 0) return false;
+  for (const item of matching) {
+    dismissSpatialDeliverable(item.outputId);
+  }
+  return true;
 }
 
 export function dismissSpatialDeliverable(outputId?: string): void {

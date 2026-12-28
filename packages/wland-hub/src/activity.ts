@@ -24,13 +24,11 @@ import type { ShellRunRecord } from './shell-stream.js';
 
 export type {
   ActivityEntry,
-  ActivityHighlight,
   ActivityLiveHierarchy,
   PendingHostFolderLinkRequest,
   WorkspaceOutputItem,
 };
 
-export type ActivityToolName = McpToolName;
 export interface OutputOwnerInfo {
   userId: string;
   displayName: string;
@@ -212,6 +210,33 @@ export function describeMcpToolCall(
     return {
       summary: `Screenshot (${scope})`,
       summaryI18n: { key: 'activity.tool.screenshot', params: { scope } },
+    };
+  }
+  if (tool === 'hi0_artifact_publish') {
+    const title = typeof input.title === 'string' && input.title.trim() ? truncateInline(input.title, 72) : '';
+    const label = typeof input.label === 'string' && input.label.trim() ? truncateInline(input.label, 56) : '';
+    return {
+      summary: title
+        ? `Published ${title}`
+        : label
+          ? `Updated artifact · ${label}`
+          : 'Updated artifact',
+    };
+  }
+  if (tool === 'hi0_artifact_read') {
+    return {
+      summary: input.guide ? 'Prepared artifact runtime' : 'Inspected artifact',
+    };
+  }
+  if (tool === 'hi0_artifact_check') {
+    return {
+      summary: 'Verified artifact visuals',
+    };
+  }
+  if (tool === 'hi0_artifact_data') {
+    const op = typeof input.op === 'string' ? input.op : 'query';
+    return {
+      summary: `Updated artifact data (${op})`,
     };
   }
   if (tool === 'shell_exec') {
@@ -978,7 +1003,10 @@ export class ActivitySessionTracker {
   }): InternalSessionState {
     const bucketKey = this.resolveBucketKey(ctx);
     const activeId = this.bucketToTraceId.get(bucketKey);
-    const existing = activeId ? this.sessions.get(activeId) : undefined;
+    const trimmedSessionId = ctx.sessionId?.trim();
+    const existing =
+      (activeId ? this.sessions.get(activeId) : undefined) ??
+      (trimmedSessionId ? this.sessions.get(trimmedSessionId) : undefined);
     if (existing) {
       if (ctx.userId) existing.userId = ctx.userId;
       if (ctx.userDisplayName) existing.userDisplayName = ctx.userDisplayName;
@@ -1344,7 +1372,7 @@ export class ActivitySessionTracker {
     };
     if (sessionId) {
       const id = this.bucketToTraceId.get(sessionId);
-      const sess = id ? this.sessions.get(id) : undefined;
+      const sess = (id ? this.sessions.get(id) : undefined) ?? this.sessions.get(sessionId);
       if (sess) settleSession(sess);
       return;
     }
@@ -1357,23 +1385,24 @@ export class ActivitySessionTracker {
     const clean = sessionId.trim();
     if (!clean) return;
     const id = this.bucketToTraceId.get(clean);
-    if (id) {
-      const sess = this.sessions.get(id);
-      if (sess) {
-        const now = Date.now();
-        if (sess.currentTurn.status === 'running') {
-          sess.currentTurn.status = 'ok';
-          sess.currentTurn.finishedAt = now;
-        }
-        for (const ph of sess.currentTurn.phases) {
-          if (ph.status === 'running') {
-            ph.status = 'ok';
-            ph.finishedAt = now;
-            ph.elapsedMs = Math.max(0, now - ph.startedAt);
-          }
+    const sess = (id ? this.sessions.get(id) : undefined) ?? this.sessions.get(clean);
+    if (sess) {
+      const now = Date.now();
+      if (sess.currentTurn.status === 'running') {
+        sess.currentTurn.status = 'ok';
+        sess.currentTurn.finishedAt = now;
+      }
+      for (const ph of sess.currentTurn.phases) {
+        if (ph.status === 'running') {
+          ph.status = 'ok';
+          ph.finishedAt = now;
+          ph.elapsedMs = Math.max(0, now - ph.startedAt);
         }
       }
       this.bucketToTraceId.delete(clean);
+      if (this.bucketToTraceId.get(sess.bucketKey) === sess.traceId) {
+        this.bucketToTraceId.delete(sess.bucketKey);
+      }
     }
   }
 

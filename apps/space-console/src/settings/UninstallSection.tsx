@@ -281,9 +281,14 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
   return (
     <>
       <div className="hi0-macset__row">
-        <div className="hi0-macset__row-text">
-          <span className="hi0-macset__row-title">{t('settings.general.uninstallTitle')}</span>
-          <span className="hi0-macset__row-sub">{t('settings.general.uninstallDesc')}</span>
+        <div className="hi0-macset__row-left">
+          <span className="hi0-macset__row-icon" aria-hidden="true">
+            <Trash2 size={17} strokeWidth={1.9} />
+          </span>
+          <div className="hi0-macset__row-text">
+            <span className="hi0-macset__row-title">{t('settings.general.uninstallTitle')}</span>
+            <span className="hi0-macset__row-sub">{t('settings.general.uninstallDesc')}</span>
+          </div>
         </div>
         <div className="hi0-macset__row-right">
           <Button

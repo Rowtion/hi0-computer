@@ -80,6 +80,7 @@ __pycache__/
 !/scripts/e2e-win-smoke.ps1
 !/scripts/export-runtime-image.sh
 !/scripts/generate-release-manifest.mjs
+!/scripts/security-release-checks.mjs
 !/scripts/verify-release.mjs
 !/scripts/verify-win-bundle.mjs
 !/scripts/verify-fx.mjs

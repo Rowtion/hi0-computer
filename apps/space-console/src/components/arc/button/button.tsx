@@ -7,8 +7,8 @@ import type { TargetAndTransition, Variants } from "motion/react";
 import { motionTokens } from "../motion-tokens";
 import styles from "./button.module.css";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "chip";
-export type ButtonSize = "sm" | "md" | "lg" | "icon";
+type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "chip";
+type ButtonSize = "sm" | "md" | "lg" | "icon";
 
 type AccessibleNameProps =
   | { "aria-label": string; "aria-labelledby"?: string }

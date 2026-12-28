@@ -199,6 +199,18 @@ _STATE_DIRS = (
     "/var/lib/hi0-state/local-share",
 )
 
+_EXT4_CACHE_DIRS = (
+    "/var/cache/hi0-ext4",
+    "/var/cache/hi0-ext4/npm",
+    "/var/cache/hi0-ext4/pnpm-store",
+    "/var/cache/hi0-ext4/uv",
+    "/var/cache/hi0-ext4/pip",
+    "/var/cache/hi0-ext4/cargo",
+    "/var/cache/hi0-ext4/tmp",
+    "/home/agent",
+    "/home/agent/work",
+)
+
 _STATE_SEED_LINKS = (
     ("/var/lib/hi0-state/browser-profile", "/var/lib/hi0-browser-profile"),
     ("/var/lib/hi0-state/config/chromium", "/home/guiuser/.config/chromium"),
@@ -821,6 +833,11 @@ def setup_filesystem() -> None:
     # Persistent user-owned developer toolchains, CLI caches, dotfiles & agent configs
     _unlink_if_symlink("/opt/hi0-apps/user")
     safe_mkdir(*_USER_MKDIR_DIRS)
+
+    # Native ext4 package/build caches & fast local scratch workspace (avoids WSL2 drvfs 8.4x slowdown)
+    safe_mkdir(*_EXT4_CACHE_DIRS)
+    safe_chown(GUI_UID, GUI_GID, *_EXT4_CACHE_DIRS)
+    safe_chmod(0o755, *_EXT4_CACHE_DIRS)
 
     _migrate_legacy_gui_dotfiles()
     safe_ensure_user_file(0o600, *_USER_DOTFILES)

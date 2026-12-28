@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  GEMINI_PUBLIC_FALLBACK_MODEL,
+  hasModernGoogleStackModels,
+  resolveBestGeminiModelFromDiscovered,
+} from '@hi0/managed-agent';
+import {
   type GeminiKeyPublicStatus,
   type GeminiKeyVault,
   GeminiVaultError,
@@ -44,6 +49,7 @@ export function createGeminiKeyRouteController(
 
     // GET /api/gemini/key — check status (masked key + storage backend, never raw secret)
     if (method === 'GET') {
+      await vault.ensureLoadedAsync();
       const status = vault.getStatus();
       sendJson(res, 200, {
         ok: true,
@@ -67,6 +73,7 @@ export function createGeminiKeyRouteController(
       }
 
       const rawKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const explicitModel = typeof body.model === 'string' ? body.model.trim() : '';
       const shouldValidate = body.validate !== false;
       const setActive = typeof body.setActive === 'boolean' ? body.setActive : false;
 
@@ -81,6 +88,7 @@ export function createGeminiKeyRouteController(
 
       let latencyMs: number | undefined;
       let modelsCount: number | undefined;
+      let discoveredModels: string[] | undefined;
       let verified = false;
 
       if (shouldValidate) {
@@ -97,6 +105,24 @@ export function createGeminiKeyRouteController(
         verified = true;
         latencyMs = validation.latencyMs;
         modelsCount = validation.modelsCount;
+        discoveredModels = validation.discoveredModels;
+      }
+
+      // Inspect any previously saved Gemini model before writing to the vault,
+      // because writing to the shared secretStore causes getProviders() to
+      // synthesize a default Gemini entry with preset.defaultModel when no
+      // persisted provider row exists yet.
+      let existingGeminiModel: string | undefined;
+      try {
+        const existingCfg = host.getProviders().config;
+        const savedGemini = existingCfg.configuredProviders?.gemini;
+        if (savedGemini?.model?.trim()) {
+          existingGeminiModel = savedGemini.model.trim();
+        } else if (existingCfg.activeProvider === 'gemini' && existingCfg.model?.trim()) {
+          existingGeminiModel = existingCfg.model.trim();
+        }
+      } catch {
+        // Ignore if host cannot inspect existing provider config
       }
 
       const verifiedAt = verified ? Date.now() : undefined;
@@ -125,10 +151,28 @@ export function createGeminiKeyRouteController(
       // Synchronize managed agent provider metadata (GeminiKeyVault.setKey deduplicates
       // identical writes so passing apiKey here performs zero extra native helper calls
       // while keeping in-memory test/hook hosts configured).
+      let resolvedModel: string;
+      if (explicitModel) {
+        resolvedModel = explicitModel;
+      } else if (discoveredModels && discoveredModels.length > 0) {
+        const existingCompatible =
+          Boolean(existingGeminiModel) &&
+          (hasModernGoogleStackModels(discoveredModels) ||
+            discoveredModels.some(
+              (id) => id.toLowerCase() === existingGeminiModel!.toLowerCase(),
+            ));
+        resolvedModel = existingCompatible
+          ? existingGeminiModel!
+          : resolveBestGeminiModelFromDiscovered(discoveredModels);
+      } else {
+        resolvedModel = existingGeminiModel || GEMINI_PUBLIC_FALLBACK_MODEL;
+      }
+
       try {
         await host.updateProviderConfig({
           provider: 'gemini',
           apiKey: rawKey,
+          model: resolvedModel,
           setActive,
         });
       } catch {

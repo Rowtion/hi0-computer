@@ -4,6 +4,7 @@ import { CODE_MODE_TOOL_NAMES } from '@hi0/protocol';
 import {
   formatToolCallJsonRpcResult,
   InputArbiter,
+  isConcurrentDispatchMcpRequest,
   isConcurrentReadOnlyMcpRequest,
 } from '@hi0/wland-hub';
 import { buildMcpServerInstructions, CODE_MODE_MCP_TOOL_DEFINITIONS } from '../src/index.ts';
@@ -53,6 +54,27 @@ test('McpProtocolCore formats tool replies without leaking _meta and classifies 
     isConcurrentReadOnlyMcpRequest({
       method: 'tools/call',
       params: { name: 'hi0_execute', arguments: { code: 'hi0.result(1)' } },
+    }),
+    false,
+  );
+  assert.equal(
+    isConcurrentDispatchMcpRequest({
+      method: 'tools/call',
+      params: { name: 'hi0_execute', arguments: { code: 'hi0.result(1)' } },
+    }),
+    true,
+  );
+  assert.equal(
+    isConcurrentDispatchMcpRequest({
+      method: 'tools/call',
+      params: { name: 'ui_act', arguments: { action: 'click', x: 10, y: 10 } },
+    }),
+    false,
+  );
+  assert.equal(
+    isConcurrentDispatchMcpRequest({
+      method: 'tools/call',
+      params: { name: 'workspace_files', arguments: { action: 'write', path: '/workspace/a.txt' } },
     }),
     false,
   );

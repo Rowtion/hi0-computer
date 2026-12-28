@@ -306,14 +306,14 @@ test('memoized boundaries, closed overlay shells, and live leaf output views wor
   resetActivityStore();
   const [
     { WlandStage },
-    { AgentActivityDrawer },
+    { Hi0ShellRail },
     { NativeAppManager },
     { StageLiveStreamStrip },
     { SpaceQuickLookOverlay },
     { ActivityTimeline },
   ] = await Promise.all([
     import('../src/WlandStage'),
-    import('../src/agent-island/AgentActivityDrawer'),
+    import('../src/managed-agent/Hi0ShellRail'),
     import('../src/native-apps/NativeAppManager'),
     import('../src/components/StageLiveStreamStrip'),
     import('../src/components/SpaceQuickLookOverlay'),
@@ -322,7 +322,7 @@ test('memoized boundaries, closed overlay shells, and live leaf output views wor
 
   // Verify React.memo wrappers on heavy boundaries and overlay shells
   assert.equal((WlandStage as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
-  assert.equal((AgentActivityDrawer as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
+  assert.equal((Hi0ShellRail as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
   assert.equal((NativeAppManager as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
   assert.equal((StageLiveStreamStrip as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);
   assert.equal((SpaceQuickLookOverlay as unknown as { $$typeof?: symbol }).$$typeof, REACT_MEMO_TYPE);

@@ -5,47 +5,16 @@ import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { world, type Durability, type World, type WorldLease, type WorldOptions } from 'libfx/durable-world';
+import {
+  FLUSH_MAX_TRANSIENT_RETRIES,
+  QUEUE_WRITE_MAX_TRANSIENT_RETRIES,
+  computeTransientBackoffMs,
+  isTransientSqliteError,
+} from './sqlite-retry.js';
 
 const encoder = new TextEncoder();
-
-const SQLITE_BUSY_PRIMARY_CODE = 5;
-const SQLITE_IOERR_PRIMARY_CODE = 10;
-const QUEUE_TRANSIENT_BACKOFF_BASE_MS = 50;
-const QUEUE_TRANSIENT_BACKOFF_MAX_MS = 5000;
-const QUEUE_WRITE_MAX_TRANSIENT_RETRIES = 5;
-
-function isTransientSqliteError(err: unknown): boolean {
-  if (typeof err === 'string') {
-    return /SQLITE_BUSY|SQLITE_IOERR|database(?: table)? is locked|disk I\/O error/i.test(err);
-  }
-  if (!err || typeof err !== 'object') return false;
-  const record = err as {
-    errcode?: unknown;
-    code?: unknown;
-    errstr?: unknown;
-    message?: unknown;
-  };
-  if (typeof record.errcode === 'number') {
-    const primary = record.errcode & 0xff;
-    if (primary === SQLITE_BUSY_PRIMARY_CODE || primary === SQLITE_IOERR_PRIMARY_CODE) {
-      return true;
-    }
-  }
-  for (const field of [record.code, record.errstr, record.message]) {
-    if (
-      typeof field === 'string' &&
-      /SQLITE_BUSY|SQLITE_IOERR|database(?: table)? is locked|disk I\/O error/i.test(field)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function computeTransientBackoffMs(attempt: number): number {
-  const exponent = Math.max(0, Math.min(attempt, 7));
-  return Math.min(QUEUE_TRANSIENT_BACKOFF_MAX_MS, QUEUE_TRANSIENT_BACKOFF_BASE_MS * 2 ** exponent);
-}
+const MAX_CLOSED_STREAMS_CACHE_SIZE = 1024;
+const QUEUE_IN_PROCESS_RECOVERY_INTERVAL_MS = 5000;
 
 export interface OpenSqliteOptions {
   /** Absolute or relative path to SQLite DB file, or `':memory:'` for ephemeral tests. */
@@ -198,6 +167,7 @@ interface PendingStreamBatch {
   chunks: PendingStreamChunk[];
   bytes: number;
   timer: ReturnType<typeof setTimeout> | null;
+  retryCount: number;
 }
 
 interface EventRow {
@@ -293,11 +263,13 @@ export class SqliteDurableWorld implements World {
   private readonly handlers = new Map<string, (request: Request) => Promise<Response>>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly inFlight = new Set<Promise<void>>();
+  private readonly inFlightQueueSeqs = new Set<number>();
   private readonly pendingStreamBatches = new Map<string, PendingStreamBatch>();
   private readonly closedStreams = new Set<string>();
   private readonly streamPollMs: number;
   private readonly streamFlushWindowMs: number;
   private readonly streamFlushMaxBytes: number;
+  private readonly maxPendingStreamBytes: number;
   private readonly maxQueueAttempts: number;
   private readonly stmtSelectStreamMeta: StatementSync;
   private readonly stmtInsertStreamChunk: StatementSync;
@@ -311,6 +283,9 @@ export class SqliteDurableWorld implements World {
   private closed = false;
   private txCounter = 0;
   private drainErrorStreak = 0;
+  private queueRecoveryErrorStreak = 0;
+  private queueRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private periodicQueueRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 
   readonly events: World['events'];
   readonly streams: World['streams'] & {
@@ -349,6 +324,7 @@ export class SqliteDurableWorld implements World {
       1,
       options.streamFlushMaxBytes ?? DEFAULT_STREAM_FLUSH_MAX_BYTES,
     );
+    this.maxPendingStreamBytes = Math.max(this.streamFlushMaxBytes * 64, 512 * 1024);
     this.maxQueueAttempts = options.maxQueueAttempts ?? 16;
 
     this.initSchema();
@@ -545,6 +521,89 @@ export class SqliteDurableWorld implements World {
          WHERE status = 'delivering' AND (boot_id IS NULL OR boot_id != ?)`,
       )
       .run(now, now, this.bootId);
+  }
+
+  private scheduleQueueRecovery(delayMs: number): void {
+    if (this.closed || this.queueRecoveryTimer !== null) return;
+    this.queueRecoveryTimer = setTimeout(() => {
+      this.queueRecoveryTimer = null;
+      if (!this.closed) {
+        this.recoverStaleInProcessQueueDeliveries();
+      }
+    }, Math.max(1, delayMs));
+    this.queueRecoveryTimer.unref?.();
+  }
+
+  private ensurePeriodicQueueRecovery(): void {
+    if (this.closed || this.periodicQueueRecoveryTimer !== null) return;
+    this.periodicQueueRecoveryTimer = setInterval(() => {
+      if (!this.closed) {
+        this.recoverStaleInProcessQueueDeliveries();
+      }
+    }, QUEUE_IN_PROCESS_RECOVERY_INTERVAL_MS);
+    this.periodicQueueRecoveryTimer.unref?.();
+  }
+
+  private recoverStaleInProcessQueueDeliveries(): void {
+    if (this.closed) return;
+    try {
+      const deliveringRows = this.db
+        .prepare(
+          `SELECT seq
+           FROM fx_world_queue
+           WHERE status = 'delivering' AND boot_id = ?`,
+        )
+        .all(this.bootId) as unknown as Array<{ seq: number }>;
+
+      const orphanedSeqs = deliveringRows
+        .map((row) => row.seq)
+        .filter((seq) => !this.inFlightQueueSeqs.has(seq));
+
+      if (orphanedSeqs.length === 0) {
+        this.queueRecoveryErrorStreak = 0;
+        return;
+      }
+
+      const recovered = this.runInSavepoint(() => {
+        const now = Date.now();
+        const resetStmt = this.db.prepare(
+          `UPDATE fx_world_queue
+           SET status = 'pending', available_at = ?, boot_id = NULL, updated_at = ?
+           WHERE seq = ? AND status = 'delivering' AND boot_id = ?`,
+        );
+        let count = 0;
+        for (const seq of orphanedSeqs) {
+          if (this.inFlightQueueSeqs.has(seq)) continue;
+          const res = resetStmt.run(now, now, seq, this.bootId);
+          if (Number(res.changes) > 0) {
+            count += 1;
+          }
+        }
+        return count;
+      });
+
+      this.queueRecoveryErrorStreak = 0;
+      if (recovered > 0 && !this.closed) {
+        console.warn(
+          `[hi0-sqlite-world] recovered ${recovered} wedged in-process queue delivery row(s) back to pending`,
+        );
+        this.scheduleDrain(0);
+      }
+    } catch (err) {
+      if (this.closed) return;
+      if (isTransientSqliteError(err)) {
+        const delayMs = computeTransientBackoffMs(this.queueRecoveryErrorStreak);
+        this.queueRecoveryErrorStreak += 1;
+        console.warn(
+          `[hi0-sqlite-world] transient SQLite error during in-process queue recovery; retrying in ${delayMs}ms:`,
+          err,
+        );
+        this.scheduleQueueRecovery(delayMs);
+        return;
+      }
+      this.queueRecoveryErrorStreak = 0;
+      console.error('[hi0-sqlite-world] in-process queue recovery failed:', err);
+    }
   }
 
   /**
@@ -894,38 +953,124 @@ export class SqliteDurableWorld implements World {
     return `${runId}\0${name}`;
   }
 
+  private markStreamClosed(key: string): void {
+    if (this.closedStreams.has(key)) {
+      this.closedStreams.delete(key);
+      this.closedStreams.add(key);
+      return;
+    }
+    this.closedStreams.add(key);
+    while (this.closedStreams.size > MAX_CLOSED_STREAMS_CACHE_SIZE) {
+      const oldest = this.closedStreams.values().next().value;
+      if (oldest === undefined) break;
+      this.closedStreams.delete(oldest);
+    }
+  }
+
   private flushStreamChunksSync(runId: string, name: string): void {
     const key = this.streamBatchKey(runId, name);
     const batch = this.pendingStreamBatches.get(key);
     if (!batch || batch.chunks.length === 0) return;
 
-    if (batch.timer !== null) {
-      clearTimeout(batch.timer);
-      batch.timer = null;
+    const committedCount = batch.chunks.length;
+    const committedBytes = batch.bytes;
+    const chunksToCommit = batch.chunks.slice(0, committedCount);
+
+    try {
+      this.runInSavepoint(() => {
+        const now = Date.now();
+        const meta = this.stmtSelectStreamMeta.get(runId, name) as
+          | { next_index: number; closed: number }
+          | undefined;
+
+        if (meta?.closed === 1) {
+          this.markStreamClosed(key);
+          throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+        }
+
+        let nextIndex = meta?.next_index ?? 0;
+        for (const chunk of chunksToCommit) {
+          this.stmtInsertStreamChunk.run(runId, name, nextIndex, chunk.isText, chunk.data, now);
+          nextIndex += 1;
+        }
+
+        this.stmtUpsertStreamMeta.run(runId, name, nextIndex, now);
+      });
+    } catch (err) {
+      if (err instanceof WorldHttpError && err.status === 409) {
+        if (this.pendingStreamBatches.get(key) === batch) {
+          if (batch.timer !== null) {
+            clearTimeout(batch.timer);
+            batch.timer = null;
+          }
+          this.pendingStreamBatches.delete(key);
+        }
+      }
+      throw err;
     }
-    this.pendingStreamBatches.delete(key);
 
-    this.runInSavepoint(() => {
-      const now = Date.now();
-      const meta = this.stmtSelectStreamMeta.get(runId, name) as
-        | { next_index: number; closed: number }
-        | undefined;
-
-      if (meta?.closed === 1) {
-        this.closedStreams.add(key);
-        throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
+    // Commit succeeded: remove only the committed snapshot from pendingStreamBatches.
+    if (this.pendingStreamBatches.get(key) === batch) {
+      if (batch.chunks.length <= committedCount) {
+        if (batch.timer !== null) {
+          clearTimeout(batch.timer);
+          batch.timer = null;
+        }
+        this.pendingStreamBatches.delete(key);
+      } else {
+        batch.chunks.splice(0, committedCount);
+        batch.bytes = Math.max(0, batch.bytes - committedBytes);
+        batch.startIndex += committedCount;
+        batch.retryCount = 0;
       }
-
-      let nextIndex = meta?.next_index ?? 0;
-      for (const chunk of batch.chunks) {
-        this.stmtInsertStreamChunk.run(runId, name, nextIndex, chunk.isText, chunk.data, now);
-        nextIndex += 1;
-      }
-
-      this.stmtUpsertStreamMeta.run(runId, name, nextIndex, now);
-    });
+    }
 
     this.streamBus.emit(this.streamChannel(runId, name));
+  }
+
+  private scheduleStreamFlush(
+    runId: string,
+    name: string,
+    batch: PendingStreamBatch,
+    delayMs: number,
+  ): void {
+    if (this.closed || batch.timer !== null) return;
+    const key = this.streamBatchKey(runId, name);
+    batch.timer = setTimeout(() => {
+      batch.timer = null;
+      if (this.closed) return;
+      try {
+        this.flushStreamChunksSync(runId, name);
+      } catch (err) {
+        if (this.closed) return;
+        if (err instanceof WorldHttpError && err.status === 409) {
+          // Confirmed stream closure; batch already evicted by flushStreamChunksSync.
+          return;
+        }
+        const current = this.pendingStreamBatches.get(key);
+        if (!current || current.chunks.length === 0) return;
+        if (isTransientSqliteError(err) && current.retryCount < FLUSH_MAX_TRANSIENT_RETRIES) {
+          const retryDelayMs = computeTransientBackoffMs(current.retryCount);
+          current.retryCount += 1;
+          console.warn(
+            `[hi0-sqlite-world] transient SQLite error flushing stream "${name}" on run "${runId}" (retry ${current.retryCount}/${FLUSH_MAX_TRANSIENT_RETRIES}); retrying in ${retryDelayMs}ms:`,
+            err,
+          );
+          this.scheduleStreamFlush(runId, name, current, retryDelayMs);
+          return;
+        }
+        console.error(
+          `[hi0-sqlite-world] failed to flush stream "${name}" on run "${runId}"; dropping ${current.chunks.length} buffered chunk(s) (${current.bytes} bytes):`,
+          err,
+        );
+        if (current.timer !== null) {
+          clearTimeout(current.timer);
+          current.timer = null;
+        }
+        this.pendingStreamBatches.delete(key);
+      }
+    }, delayMs);
+    batch.timer.unref?.();
   }
 
   private flushPendingStreamChunksForRun(runId: string): void {
@@ -963,7 +1108,7 @@ export class SqliteDurableWorld implements World {
         | { next_index: number; closed: number }
         | undefined;
       if (meta?.closed === 1) {
-        this.closedStreams.add(key);
+        this.markStreamClosed(key);
         throw new WorldHttpError(`Stream "${name}" on run "${runId}" is already closed`, 409);
       }
       batch = {
@@ -973,6 +1118,7 @@ export class SqliteDurableWorld implements World {
         chunks: [],
         bytes: 0,
         timer: null,
+        retryCount: 0,
       };
       this.pendingStreamBatches.set(key, batch);
     }
@@ -985,22 +1131,16 @@ export class SqliteDurableWorld implements World {
       batch.bytes += data.byteLength;
     }
 
-    if (this.streamFlushWindowMs <= 0 || batch.bytes >= this.streamFlushMaxBytes) {
+    if (
+      this.streamFlushWindowMs <= 0 ||
+      batch.bytes >= this.maxPendingStreamBytes ||
+      (batch.bytes >= this.streamFlushMaxBytes && batch.retryCount === 0)
+    ) {
       this.flushStreamChunksSync(runId, name);
       return;
     }
 
-    if (batch.timer === null) {
-      batch.timer = setTimeout(() => {
-        if (this.closed) return;
-        try {
-          this.flushStreamChunksSync(runId, name);
-        } catch {
-          // Stream may have been closed concurrently
-        }
-      }, this.streamFlushWindowMs);
-      batch.timer.unref?.();
-    }
+    this.scheduleStreamFlush(runId, name, batch, this.streamFlushWindowMs);
 
     this.streamBus.emit(this.streamChannel(runId, name));
   }
@@ -1009,7 +1149,7 @@ export class SqliteDurableWorld implements World {
     this.flushStreamChunksSync(runId, name);
     const now = Date.now();
     this.stmtCloseStream.run(runId, name, now);
-    this.closedStreams.add(this.streamBatchKey(runId, name));
+    this.markStreamClosed(this.streamBatchKey(runId, name));
     this.streamBus.emit(this.streamChannel(runId, name));
   }
 
@@ -1327,6 +1467,7 @@ export class SqliteDurableWorld implements World {
   registerHandler(prefix: string, handler: (request: Request) => Promise<Response>): void {
     this.handlers.set(prefix, handler);
     if (!this.closed) {
+      this.ensurePeriodicQueueRecovery();
       this.scheduleDrain(0);
     }
   }
@@ -1394,26 +1535,30 @@ export class SqliteDurableWorld implements World {
     console.error(`[hi0-sqlite-world] queue drain failed (${stage}):`, err);
   }
 
-  private async runQueueWriteWithRetry(label: string, fn: () => void): Promise<boolean> {
+  private async runQueueWriteWithRetry(
+    label: string,
+    fn: () => void,
+  ): Promise<'ok' | 'transient_exhausted' | 'failed'> {
     for (let retry = 0; ; retry += 1) {
-      if (this.closed) return false;
+      if (this.closed) return 'failed';
       try {
         fn();
-        return true;
+        return 'ok';
       } catch (err) {
-        if (this.closed) return false;
-        if (isTransientSqliteError(err) && retry < QUEUE_WRITE_MAX_TRANSIENT_RETRIES) {
+        if (this.closed) return 'failed';
+        const transient = isTransientSqliteError(err);
+        if (transient && retry < QUEUE_WRITE_MAX_TRANSIENT_RETRIES) {
           const delayMs = computeTransientBackoffMs(retry);
           console.warn(
             `[hi0-sqlite-world] transient SQLite error during ${label} (retry ${retry + 1}/${QUEUE_WRITE_MAX_TRANSIENT_RETRIES}); retrying in ${delayMs}ms:`,
             err,
           );
           const shouldContinue = await this.sleepWithShutdown(delayMs);
-          if (!shouldContinue) return false;
+          if (!shouldContinue) return 'failed';
           continue;
         }
         console.error(`[hi0-sqlite-world] failed SQLite write during ${label}:`, err);
-        return false;
+        return transient ? 'transient_exhausted' : 'failed';
       }
     }
   }
@@ -1469,6 +1614,7 @@ export class SqliteDurableWorld implements World {
     }
 
     for (const item of claimed) {
+      this.inFlightQueueSeqs.add(item.row.seq);
       const task = this.deliverQueueItem(item.row, item.handler, item.attempt)
         .catch((err) => {
           if (!this.closed) {
@@ -1479,6 +1625,7 @@ export class SqliteDurableWorld implements World {
           }
         })
         .finally(() => {
+          this.inFlightQueueSeqs.delete(item.row.seq);
           this.inFlight.delete(task);
         });
       this.inFlight.add(task);
@@ -1553,7 +1700,7 @@ export class SqliteDurableWorld implements World {
       const now = Date.now();
       if (timeoutSeconds !== null) {
         const delayMs = Math.round(timeoutSeconds * 1000);
-        const updated = await this.runQueueWriteWithRetry(`queue requeue (seq=${row.seq})`, () => {
+        const writeStatus = await this.runQueueWriteWithRetry(`queue requeue (seq=${row.seq})`, () => {
           this.db
             .prepare(
               `UPDATE fx_world_queue
@@ -1562,13 +1709,15 @@ export class SqliteDurableWorld implements World {
             )
             .run(now + delayMs, now, row.seq);
         });
-        if (updated && !this.closed) {
+        if (writeStatus === 'ok' && !this.closed) {
           this.scheduleDrain(delayMs);
+        } else if (writeStatus === 'transient_exhausted' && !this.closed) {
+          this.scheduleQueueRecovery(computeTransientBackoffMs(0));
         }
         return;
       }
 
-      await this.runQueueWriteWithRetry(`queue complete (seq=${row.seq})`, () => {
+      const completeStatus = await this.runQueueWriteWithRetry(`queue complete (seq=${row.seq})`, () => {
         this.db
           .prepare(
             `UPDATE fx_world_queue
@@ -1577,6 +1726,9 @@ export class SqliteDurableWorld implements World {
           )
           .run(now, row.seq);
       });
+      if (completeStatus === 'transient_exhausted' && !this.closed) {
+        this.scheduleQueueRecovery(computeTransientBackoffMs(0));
+      }
       return;
     }
 
@@ -1587,7 +1739,7 @@ export class SqliteDurableWorld implements World {
     if (this.closed) return;
     const now = Date.now();
     if (attempt >= this.maxQueueAttempts) {
-      await this.runQueueWriteWithRetry(`queue fail (seq=${seq})`, () => {
+      const failStatus = await this.runQueueWriteWithRetry(`queue fail (seq=${seq})`, () => {
         this.db
           .prepare(
             `UPDATE fx_world_queue
@@ -1596,10 +1748,13 @@ export class SqliteDurableWorld implements World {
           )
           .run(now, seq);
       });
+      if (failStatus === 'transient_exhausted' && !this.closed) {
+        this.scheduleQueueRecovery(computeTransientBackoffMs(0));
+      }
       return;
     }
     const backoffMs = Math.min(2000, 25 * 2 ** Math.min(attempt, 6));
-    const updated = await this.runQueueWriteWithRetry(`queue retry backoff (seq=${seq})`, () => {
+    const retryStatus = await this.runQueueWriteWithRetry(`queue retry backoff (seq=${seq})`, () => {
       this.db
         .prepare(
           `UPDATE fx_world_queue
@@ -1608,8 +1763,10 @@ export class SqliteDurableWorld implements World {
         )
         .run(now + backoffMs, now, seq);
     });
-    if (updated && !this.closed) {
+    if (retryStatus === 'ok' && !this.closed) {
       this.scheduleDrain(backoffMs);
+    } else if (retryStatus === 'transient_exhausted' && !this.closed) {
+      this.scheduleQueueRecovery(computeTransientBackoffMs(0));
     }
   }
 
@@ -1634,7 +1791,16 @@ export class SqliteDurableWorld implements World {
       }
     }
     this.pendingStreamBatches.clear();
+    this.closedStreams.clear();
     this.closed = true;
+    if (this.queueRecoveryTimer !== null) {
+      clearTimeout(this.queueRecoveryTimer);
+      this.queueRecoveryTimer = null;
+    }
+    if (this.periodicQueueRecoveryTimer !== null) {
+      clearInterval(this.periodicQueueRecoveryTimer);
+      this.periodicQueueRecoveryTimer = null;
+    }
     for (const timer of this.timers) {
       clearTimeout(timer);
     }

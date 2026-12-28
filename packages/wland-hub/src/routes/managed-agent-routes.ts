@@ -63,6 +63,15 @@ export interface ManagedAgentRouteDeps {
   readJsonBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
   sseHeartbeatMs?: number;
+  ensureVaultReady?: () => Promise<boolean>;
+  prewarmLiveSession?: (options?: {
+    sessionId?: string;
+    model?: string;
+    voice?: string;
+    bootstrap?: boolean;
+    locale?: 'zh-Hans' | 'en';
+    createTicket?: boolean;
+  }) => Promise<{ ok: boolean; warmed: boolean; interactionPrecreated: boolean }>;
 }
 
 export interface ManagedAgentRouteController {
@@ -175,7 +184,7 @@ function createSharedSseFrameGetter(ev: ManagedSessionEvent): SharedSseFrameGett
 export function createManagedAgentRouteController(
   deps: ManagedAgentRouteDeps,
 ): ManagedAgentRouteController {
-  const { host, readJsonBody, sendJson } = deps;
+  const { host, readJsonBody, sendJson, ensureVaultReady } = deps;
   const heartbeatMs = Math.max(100, deps.sseHeartbeatMs ?? DEFAULT_MANAGED_SSE_HEARTBEAT_MS);
   const activeSseCleanups = new Set<() => void>();
   const sseSubscribers = new Set<
@@ -220,7 +229,43 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/status
     if (method === 'GET' && pathname === '/api/managed/status') {
+      await ensureVaultReady?.().catch(() => false);
       sendJson(res, 200, host.getStatus());
+      return true;
+    }
+
+    // POST /api/managed/live/prewarm (Act 0/1 TLS preconnect + single-use WebRTC interaction ticket)
+    if (method === 'POST' && pathname === '/api/managed/live/prewarm') {
+      try {
+        const body = await readJsonBody(req);
+        if (!deps.prewarmLiveSession) {
+          sendJson(res, 200, { ok: true, warmed: false, interactionPrecreated: false });
+          return true;
+        }
+        const result = await deps.prewarmLiveSession({
+          ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? { sessionId: body.sessionId.trim() }
+            : {}),
+          ...(typeof body.model === 'string' && body.model.trim()
+            ? { model: body.model.trim() }
+            : {}),
+          ...(typeof body.voice === 'string' && body.voice.trim()
+            ? { voice: body.voice.trim() }
+            : {}),
+          ...(body.bootstrap === true ? { bootstrap: true } : {}),
+          ...(typeof body.locale === 'string' && body.locale.trim()
+            ? {
+                locale: body.locale.trim().toLowerCase().startsWith('zh')
+                  ? ('zh-Hans' as const)
+                  : ('en' as const),
+              }
+            : {}),
+          ...(typeof body.createTicket === 'boolean' ? { createTicket: body.createTicket } : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
       return true;
     }
 
@@ -242,7 +287,7 @@ export function createManagedAgentRouteController(
       return true;
     }
 
-    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widget blooms)
+    // GET /api/managed/desktop/events (SSE live stream for Spirit Orb & wallpaper widgets)
     if (method === 'GET' && pathname === '/api/managed/desktop/events') {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -305,6 +350,7 @@ export function createManagedAgentRouteController(
 
     // GET /api/managed/providers
     if (method === 'GET' && pathname === '/api/managed/providers') {
+      await ensureVaultReady?.().catch(() => false);
       sendJson(res, 200, host.getProviders());
       return true;
     }
@@ -457,6 +503,7 @@ export function createManagedAgentRouteController(
     // GET / POST / PUT /api/managed/providers/profiles (CC Switch Multi-Relay Profiles)
     if (pathname === '/api/managed/providers/profiles') {
       if (method === 'GET') {
+        await ensureVaultReady?.().catch(() => false);
         const snap = host.getProviders();
         sendJson(res, 200, {
           ok: true,
@@ -696,6 +743,61 @@ export function createManagedAgentRouteController(
       return true;
     }
 
+    // GET /api/managed/desktops (Single persistent main session + open task desktops + external MCP desktops)
+    if (method === 'GET' && pathname === '/api/managed/desktops') {
+      sendJson(res, 200, host.getDesktopsSnapshot());
+      return true;
+    }
+
+    // POST /api/managed/interact (Unified Hi0 interaction endpoint shared by Spirit Orb and Right Companion Drawer)
+    if (method === 'POST' && pathname === '/api/managed/interact') {
+      try {
+        const body = await readJsonBody(req);
+        const text = typeof body.text === 'string' ? body.text : '';
+        const images = parseImagesInput(body.images);
+        if (!text.trim() && !images) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'EMPTY_PROMPT',
+            error: 'text or images is required.',
+          });
+          return true;
+        }
+        const rawMode = body.mode;
+        if (
+          rawMode !== undefined &&
+          (typeof rawMode !== 'string' || !VALID_INPUT_MODES.has(rawMode as ManagedInputMode))
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_INPUT_MODE',
+            error: 'mode must be one of "auto", "prompt", "steer", "followup", or "ask".',
+          });
+          return true;
+        }
+        const channel = body.channel === 'drawer' ? 'drawer' : 'orb';
+        const activeSessionId =
+          typeof body.activeSessionId === 'string' && body.activeSessionId.trim()
+            ? body.activeSessionId.trim()
+            : null;
+        const result = await host.interact({
+          text,
+          activeSessionId,
+          channel,
+          ...(images ? { images } : {}),
+          ...(rawMode ? { mode: rawMode as ManagedInputMode } : {}),
+          ...(parsePriorityInput(body.priority)
+            ? { priority: parsePriorityInput(body.priority) }
+            : {}),
+          ...(body.forceNewDesktop === true ? { forceNewDesktop: true } : {}),
+        });
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        sendErrorFromException(sendJson, res, err);
+      }
+      return true;
+    }
+
     // GET /api/managed/sessions
     if (method === 'GET' && pathname === '/api/managed/sessions') {
       const rawLimit = Number(url.searchParams.get('limit'));
@@ -896,6 +998,12 @@ export function createManagedAgentRouteController(
           ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
           ...(isValidManagedProviderId(body.provider) ? { provider: body.provider } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(body.sessionKind === 'main' || body.sessionKind === 'task'
+            ? { sessionKind: body.sessionKind }
+            : {}),
+          ...(typeof body.parentSessionId === 'string'
+            ? { parentSessionId: body.parentSessionId }
+            : {}),
           ...(initialBudget ? { budget: initialBudget } : {}),
         });
 
@@ -1452,7 +1560,7 @@ export function createManagedAgentRouteController(
 
     // Session item & sub-resource routes: /api/managed/sessions/:id(/...)
     const sessionMatch = pathname.match(
-      /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer))?$/,
+      /^\/api\/managed\/sessions\/([^/]+)(?:\/(prompt|steer|ask|cancel|answer|desktop))?$/,
     );
     if (sessionMatch) {
       let sessionId: string;
@@ -1598,6 +1706,37 @@ export function createManagedAgentRouteController(
           sendJson(res, 200, { ok: true, deleted: true, id: sessionId });
           return true;
         }
+      }
+
+      if (subAction === 'desktop' && method === 'POST') {
+        try {
+          const body = await readJsonBody(req);
+          const action = body.action === 'reopen' ? 'reopen' : body.action === 'close' ? 'close' : null;
+          if (!action) {
+            sendJson(res, 400, {
+              ok: false,
+              code: 'INVALID_DESKTOP_ACTION',
+              error: 'action must be "close" or "reopen".',
+            });
+            return true;
+          }
+          const updated =
+            action === 'close'
+              ? host.closeDesktopSession(sessionId)
+              : host.reopenDesktopSession(sessionId);
+          if (!updated) {
+            sendJson(res, 404, {
+              ok: false,
+              code: 'NOT_FOUND',
+              error: `Managed session not found: ${sessionId}`,
+            });
+            return true;
+          }
+          sendJson(res, 200, { ok: true, action, session: updated });
+        } catch (err) {
+          sendErrorFromException(sendJson, res, err);
+        }
+        return true;
       }
 
       if (subAction === 'ask' && method === 'POST') {
