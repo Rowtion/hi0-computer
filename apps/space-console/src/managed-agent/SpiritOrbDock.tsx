@@ -43,6 +43,7 @@ import {
   hasCompletedBootstrapFirstTurn,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  shouldDismissDockedMissions,
   shouldTriggerDawnReveal,
   type VoiceBootstrapPhase,
 } from '../onboarding/voice-bootstrap-state';
@@ -144,7 +145,7 @@ type QueuedVoiceCommand =
     }
   | { type: 'toggle' }
   | { type: 'launchBootstrapMission'; instruction: string; label?: string }
-  | { type: 'completeBootstrap' }
+  | { type: 'completeBootstrap'; opts?: { userTranscript?: string } }
   | { type: 'sendBootstrapProgress'; ready: boolean }
   | {
       type: 'sendBootstrapStageCue';
@@ -1002,7 +1003,7 @@ export function SpiritOrbDock({
           controller.launchBootstrapMission(cmd.instruction, cmd.label);
           break;
         case 'completeBootstrap':
-          controller.completeBootstrap();
+          controller.completeBootstrap(cmd.opts);
           break;
         case 'sendBootstrapProgress':
           controller.sendBootstrapProgress(cmd.ready);
@@ -1108,16 +1109,19 @@ export function SpiritOrbDock({
     return true;
   }, []);
 
-  const liveCompleteBootstrap = useCallback(() => {
-    const controller = voiceControllerRef.current;
-    if (controller) {
-      controller.completeBootstrap();
-      return;
-    }
-    if (voiceRuntimeMounted) {
-      pendingVoiceCommandsRef.current.push({ type: 'completeBootstrap' });
-    }
-  }, [voiceRuntimeMounted]);
+  const liveCompleteBootstrap = useCallback(
+    (opts?: { userTranscript?: string }) => {
+      const controller = voiceControllerRef.current;
+      if (controller) {
+        controller.completeBootstrap(opts);
+        return;
+      }
+      if (voiceRuntimeMounted) {
+        pendingVoiceCommandsRef.current.push({ type: 'completeBootstrap', opts });
+      }
+    },
+    [voiceRuntimeMounted],
+  );
 
   const liveSendBootstrapProgress = useCallback((ready: boolean) => {
     const controller = voiceControllerRef.current;
@@ -1397,6 +1401,43 @@ export function SpiritOrbDock({
     }, DOCKED_QUIET_PAUSE_MS);
     return () => window.clearTimeout(timer);
   }, [bootstrapPhase, liveSendBootstrapStageCue, liveVoice.active, liveVoice.status]);
+
+  // In `docked_missions`, dismiss the optional try-me mission pills and exit Live Voice bootstrap
+  // mode as soon as the user speaks a finalized turn or opens a desktop window (`backdropOccluded`).
+  const dockedMissionsEnteredRef = useRef(false);
+  const dockedMissionsUserCaptionBaselineRef = useRef<LiveVoiceCaption | null>(null);
+  const dockedMissionsBackdropBaselineRef = useRef(false);
+  useEffect(() => {
+    if (bootstrapPhase !== 'docked_missions') {
+      dockedMissionsEnteredRef.current = false;
+      dockedMissionsUserCaptionBaselineRef.current = null;
+      dockedMissionsBackdropBaselineRef.current = false;
+      return;
+    }
+    if (!dockedMissionsEnteredRef.current) {
+      dockedMissionsEnteredRef.current = true;
+      dockedMissionsUserCaptionBaselineRef.current = liveVoice.userCaption;
+      dockedMissionsBackdropBaselineRef.current = backdropOccluded;
+      return;
+    }
+    if (!backdropOccluded && dockedMissionsBackdropBaselineRef.current) {
+      dockedMissionsBackdropBaselineRef.current = false;
+    }
+    const dismissReason = shouldDismissDockedMissions({
+      bootstrapPhase,
+      userCaption: liveVoice.userCaption,
+      userCaptionBaseline: dockedMissionsUserCaptionBaselineRef.current,
+      backdropOccluded,
+      backdropOccludedBaseline: dockedMissionsBackdropBaselineRef.current,
+    });
+    if (dismissReason === 'user_speech') {
+      liveVoice.completeBootstrap({ userTranscript: liveVoice.userCaption?.text });
+      onCompleteVoiceBootstrap?.();
+    } else if (dismissReason === 'backdrop_occluded') {
+      liveVoice.completeBootstrap();
+      onCompleteVoiceBootstrap?.();
+    }
+  }, [backdropOccluded, bootstrapPhase, liveVoice, onCompleteVoiceBootstrap]);
 
   // Escape key returns to Hi0Onboarding if pressed during `abyss` before runtime readiness,
   // or exits bootstrap cleanly while keeping live voice online once ready.
@@ -2458,10 +2499,12 @@ export function SpiritOrbDock({
         ...(imgs.length > 0 ? { images: imgs } : {}),
       });
       if (
-        bootstrapPhase === 'abyss' &&
-        resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: liveVoice.active }) ===
-          'prompt_and_exit_abyss'
+        bootstrapPhase === 'docked_missions' ||
+        (bootstrapPhase === 'abyss' &&
+          resolveBootstrapCapsuleSubmitAction({ liveVoiceActive: liveVoice.active }) ===
+            'prompt_and_exit_abyss')
       ) {
+        liveVoice.completeBootstrap();
         onCompleteVoiceBootstrap?.();
       }
     },

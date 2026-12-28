@@ -47,7 +47,7 @@ export interface LiveVoiceRuntimeController {
   resumeBlockedAudio: () => Promise<boolean>;
   sendTextTurn: (text: string, opts?: { muteReplyAudio?: boolean }) => boolean;
   launchBootstrapMission: (instruction: string, label?: string) => boolean;
-  completeBootstrap: () => void;
+  completeBootstrap: (opts?: { userTranscript?: string }) => void;
   sendBootstrapProgress: (ready: boolean) => boolean;
   sendBootstrapStageCue: (
     cue: 'ready' | 'quiet_pause' | 'mission_running',

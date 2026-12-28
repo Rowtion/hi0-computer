@@ -195,6 +195,55 @@ export function resolveBootstrapEscapeAction(input: {
   return 'complete';
 }
 
+/**
+ * Returns true when transitioning from Act 2 (`revealing`) to Act 3 (`docked_missions`)
+ * with a ready runtime and onboarding completion has not yet been persisted for this run.
+ */
+export function shouldPersistOnboardingOnPhaseChange(input: {
+  prevPhase: VoiceBootstrapPhase;
+  nextPhase: VoiceBootstrapPhase;
+  runtimeReady: boolean;
+  alreadyPersisted: boolean;
+}): boolean {
+  if (input.alreadyPersisted || !input.runtimeReady) return false;
+  return input.prevPhase === 'revealing' && input.nextPhase === 'docked_missions';
+}
+
+interface DockedMissionUserCaptionLike {
+  text: string;
+  final: boolean;
+  updatedAt: number;
+}
+
+/**
+ * Determines whether the optional try-me mission pills in `docked_missions` should dismiss
+ * due to a newly finalized user voice turn or desktop occlusion (`backdropOccluded` becoming true).
+ */
+export function shouldDismissDockedMissions(input: {
+  bootstrapPhase: VoiceBootstrapPhase;
+  userCaption: DockedMissionUserCaptionLike | null;
+  userCaptionBaseline: DockedMissionUserCaptionLike | null;
+  backdropOccluded: boolean;
+  backdropOccludedBaseline: boolean;
+}): 'user_speech' | 'backdrop_occluded' | null {
+  if (input.bootstrapPhase !== 'docked_missions') return null;
+  const caption = input.userCaption;
+  const isNewUserCaption =
+    caption !== null &&
+    (input.userCaptionBaseline === null ||
+      caption !== input.userCaptionBaseline &&
+        (caption.updatedAt !== input.userCaptionBaseline.updatedAt ||
+          caption.text !== input.userCaptionBaseline.text ||
+          caption.final !== input.userCaptionBaseline.final));
+  if (isNewUserCaption && caption.final && caption.text.trim().length > 0) {
+    return 'user_speech';
+  }
+  if (!input.backdropOccludedBaseline && input.backdropOccluded) {
+    return 'backdrop_occluded';
+  }
+  return null;
+}
+
 interface BootstrapMissionSpec {
   readonly id: 'earnings' | 'hn' | 'briefing';
   readonly labelKey: MessageKey;

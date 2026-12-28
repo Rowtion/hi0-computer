@@ -1840,14 +1840,7 @@ export function createManagedLiveWebSocketController(
             const freshTitle =
               (title ? redactSecretText(title).trim() : redactSecretText(goal).trim()).slice(0, 48) ||
               'Live Voice';
-            const created = deps.host.createSession({ title: freshTitle });
-            activeSessionId = created.id;
-            transport.setSessionId(activeSessionId);
-            void bindBridgeToSession(clientBridge, activeSessionId);
-            sendClientJson({
-              type: 'session.switched',
-              sessionId: activeSessionId,
-            });
+            ensurePersistedLiveSession(freshTitle);
           }
           clearOutputStreamTimer();
           const synthesisSessionId = activeSessionId;
@@ -2645,16 +2638,8 @@ export function createManagedLiveWebSocketController(
       const cleanInstruction = instruction.trim();
       let currentSession = deps.host.getSession(activeSessionId);
       if (!currentSession) {
-        currentSession = deps.host.createSession({
-          title: cleanInstruction.slice(0, 48) || 'Live Voice',
-        });
-        activeSessionId = currentSession.id;
-        transport.setSessionId(activeSessionId);
-        void bindBridgeToSession(clientBridge, activeSessionId);
-        sendClientJson({
-          type: 'session.switched',
-          sessionId: activeSessionId,
-        });
+        ensurePersistedLiveSession(cleanInstruction);
+        currentSession = deps.host.getSession(activeSessionId)!;
       }
       const sessionBusy = isSessionBusyStatus(currentSession.status);
       // Only steer when a turn is genuinely running/waiting; if the session is `idle`,
@@ -2788,6 +2773,23 @@ export function createManagedLiveWebSocketController(
       bootstrapSpeechWatchdog.unref?.();
     };
 
+    function ensurePersistedLiveSession(titleHint?: string): string {
+      if (deps.host.getSession(activeSessionId)) {
+        return activeSessionId;
+      }
+      const cleanTitle =
+        (titleHint ? redactSecretText(titleHint).trim() : '').slice(0, 48) || 'Live Voice';
+      const created = deps.host.createSession({ title: cleanTitle });
+      activeSessionId = created.id;
+      transport.setSessionId(activeSessionId);
+      void bindBridgeToSession(clientBridge, activeSessionId);
+      sendClientJson({
+        type: 'session.switched',
+        sessionId: activeSessionId,
+      });
+      return activeSessionId;
+    }
+
     const flushPendingAssistantTranscripts = (): void => {
       if (rollingOutputByQuery.size === 0) return;
       for (const [, state] of Array.from(rollingOutputByQuery.entries())) {
@@ -2804,6 +2806,7 @@ export function createManagedLiveWebSocketController(
         ) {
           lastPersistedAssistantTranscript = finalSpoken;
           try {
+            ensurePersistedLiveSession();
             deps.host.appendLiveMessage?.(activeSessionId, {
               role: 'assistant',
               text: finalSpoken,
@@ -3133,9 +3136,10 @@ export function createManagedLiveWebSocketController(
             if (ev.final && trimmedTranscript !== lastPersistedUserTranscript) {
               flushPendingAssistantTranscripts();
               muteNextReplyAudio = false;
-              lastPersistedUserTranscript = trimmedTranscript;
               if (canPersistLiveTranscript()) {
+                lastPersistedUserTranscript = trimmedTranscript;
                 try {
+                  ensurePersistedLiveSession(trimmedTranscript);
                   deps.host.appendLiveMessage?.(activeSessionId, {
                     role: 'user',
                     text: trimmedTranscript,
@@ -3205,6 +3209,7 @@ export function createManagedLiveWebSocketController(
             ) {
               lastPersistedAssistantTranscript = cleanFull;
               try {
+                ensurePersistedLiveSession();
                 deps.host.appendLiveMessage?.(activeSessionId, {
                   role: 'assistant',
                   text: cleanFull,
@@ -3465,6 +3470,7 @@ export function createManagedLiveWebSocketController(
         if (trimmed !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
           lastPersistedUserTranscript = trimmed;
           try {
+            ensurePersistedLiveSession(trimmed);
             deps.host.appendLiveMessage?.(activeSessionId, {
               role: 'user',
               text: trimmed,
@@ -3493,9 +3499,10 @@ export function createManagedLiveWebSocketController(
       preRollDelivered = true;
       pendingFallbackPreRollPromise = null;
       latestUserSpeechTranscript = trimmed;
-      if (trimmed !== lastPersistedUserTranscript) {
+      if (trimmed !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
         lastPersistedUserTranscript = trimmed;
         try {
+          ensurePersistedLiveSession(trimmed);
           deps.host.appendLiveMessage?.(activeSessionId, {
             role: 'user',
             text: trimmed,
@@ -3927,6 +3934,7 @@ export function createManagedLiveWebSocketController(
         if (cleanText !== lastPersistedUserTranscript && canPersistLiveTranscript()) {
           lastPersistedUserTranscript = cleanText;
           try {
+            ensurePersistedLiveSession(cleanText);
             deps.host.appendLiveMessage?.(activeSessionId, {
               role: 'user',
               text: cleanText,
@@ -4013,6 +4021,26 @@ export function createManagedLiveWebSocketController(
           clearTimeout(bootstrapSpeechWatchdog);
           bootstrapSpeechWatchdog = null;
         }
+        if (typeof parsed.userTranscript === 'string') {
+          const cleanUserTranscript = sanitizeLiveTranscriptText(
+            redactSecretText(parsed.userTranscript),
+            { trim: true },
+          );
+          if (cleanUserTranscript && cleanUserTranscript !== lastPersistedUserTranscript) {
+            lastPersistedUserTranscript = cleanUserTranscript;
+            try {
+              ensurePersistedLiveSession(cleanUserTranscript);
+              deps.host.appendLiveMessage?.(activeSessionId, {
+                role: 'user',
+                text: cleanUserTranscript,
+                titleHint: cleanUserTranscript.slice(0, 48),
+              });
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
+        void pushLiveStageVisionFrame(true);
       } else if (msgType === 'bootstrap.stage_cue' && bootstrapMode) {
         const cue = typeof parsed.cue === 'string' ? parsed.cue.trim() : '';
         const missionLabel =
