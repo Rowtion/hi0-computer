@@ -20,10 +20,72 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect-changes:
+    name: Detect Windows CI Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_windows_tests: ${{ steps.filter.outputs.run_windows_tests }}
+      run_windows_installer: ${{ steps.filter.outputs.run_windows_installer }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant Windows paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "Event '${EVENT_NAME}' runs full Windows CI."
+            {
+              echo "run_windows_tests=true"
+              echo "run_windows_installer=true"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ -z "${BASE_SHA}" ]]; then
+            echo "Missing pull_request base SHA." >&2
+            exit 1
+          fi
+
+          changed_files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}...HEAD")"
+          run_windows_tests="false"
+          run_windows_installer="false"
+
+          if [[ -n "${changed_files}" ]]; then
+            while IFS= read -r file; do
+              case "${file}" in
+                packages/*|apps/space-console/*|apps/win-shell/*|apps/win-installer/*|scripts/build-win.ps1|scripts/e2e-win-smoke.ps1|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|.node-version|.github/workflows/build-windows.yml)
+                  run_windows_tests="true"
+                  run_windows_installer="true"
+                  echo "Matched Windows CI path: ${file}"
+                  ;;
+              esac
+            done <<< "${changed_files}"
+          fi
+
+          echo "run_windows_tests=${run_windows_tests}"
+          echo "run_windows_installer=${run_windows_installer}"
+          {
+            echo "run_windows_tests=${run_windows_tests}"
+            echo "run_windows_installer=${run_windows_installer}"
+          } >> "${GITHUB_OUTPUT}"
+
   test-windows:
     name: Typecheck & Unit Tests (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 20
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.run_windows_tests == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -58,6 +120,9 @@ jobs:
       - name: Build workspace
         run: pnpm build
 
+      - name: Typecheck workspace
+        run: pnpm typecheck:only
+
       - name: Run unit tests on Windows
         shell: pwsh
         env:
@@ -69,6 +134,8 @@ jobs:
     name: Build Hi0 Windows x64 Installer
     runs-on: windows-latest
     timeout-minutes: 30
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.run_windows_installer == 'true'
     permissions:
       contents: read
       id-token: write
@@ -197,11 +264,47 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  windows-ci-gate:
+    name: Windows CI Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [detect-changes, test-windows, package-windows-x64]
+    if: always()
+    steps:
+      - name: Verify Windows CI gate status
+        shell: bash
+        env:
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          TEST_RESULT: ${{ needs.test-windows.result }}
+          PACKAGE_RESULT: ${{ needs.package-windows-x64.result }}
+        run: |
+          set -euo pipefail
+          echo "detect-changes: ${DETECT_RESULT}"
+          echo "test-windows: ${TEST_RESULT}"
+          echo "package-windows-x64: ${PACKAGE_RESULT}"
+
+          if [[ "${DETECT_RESULT}" != "success" ]]; then
+            echo "Windows CI gate failed: detect-changes result is '${DETECT_RESULT}'." >&2
+            exit 1
+          fi
+
+          if [[ "${TEST_RESULT}" != "success" && "${TEST_RESULT}" != "skipped" ]]; then
+            echo "Windows CI gate failed: test-windows result is '${TEST_RESULT}'." >&2
+            exit 1
+          fi
+
+          if [[ "${PACKAGE_RESULT}" != "success" && "${PACKAGE_RESULT}" != "skipped" ]]; then
+            echo "Windows CI gate failed: package-windows-x64 result is '${PACKAGE_RESULT}'." >&2
+            exit 1
+          fi
+
+          echo "Windows CI gate passed."
+
   test-container:
     name: Container Python Lint, Typecheck & Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
+    if: (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image) || (github.event_name == 'push' && github.ref != 'refs/heads/main')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -231,7 +334,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [test-container]
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)
+    if: ${{ !cancelled() && (needs.test-container.result == 'success' || needs.test-container.result == 'skipped') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_runtime_image)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
