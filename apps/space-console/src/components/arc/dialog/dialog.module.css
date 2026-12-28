@@ -1,30 +1,30 @@
-/* Hi0 HIG 2.0 Dialog — 16px modal radius, Cloud & Abyss solid surface, 28px close button */
-.overlay { position: fixed; inset: 0; z-index: var(--dialog-z-overlay, var(--z-dialog, 5000)); background: rgb(5 7 10 / 0.48); }
-.content { position: fixed; z-index: var(--dialog-z-content, calc(var(--z-dialog, 5000) + 1)); inset: 0; width: min(calc(100vw - var(--space-8)), 440px); height: fit-content; max-height: calc(100vh - var(--space-8)); max-height: calc(100dvh - var(--space-8)); margin: auto; overflow: auto; border: 1px solid var(--hi0-border-strong, var(--border)); border-radius: var(--radius-surface, 16px); background: var(--hi0-overlay, var(--surface-raised)); color: var(--hi0-ink, var(--foreground)); box-shadow: var(--hi0-shadow-float, var(--shadow-floating)); }
+/* Hi0 Material Design 3 Dialog — 28px Extra-Large Surface Container High, Circular Close Button */
+.overlay { position: fixed; inset: 0; z-index: var(--dialog-z-overlay, var(--z-dialog, 5000)); background: rgb(0 0 0 / 0.46); }
+.content { position: fixed; z-index: var(--dialog-z-content, calc(var(--z-dialog, 5000) + 1)); inset: 0; width: min(calc(100vw - var(--space-8)), 448px); height: fit-content; max-height: calc(100vh - var(--space-8)); max-height: calc(100dvh - var(--space-8)); margin: auto; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle)); border-radius: var(--md-sys-shape-corner-xl-increased, var(--radius-surface, 28px)); background: var(--md-sys-color-surface-container-high, var(--hi0-overlay)); color: var(--md-sys-color-on-surface, var(--hi0-ink)); box-shadow: var(--md-sys-elevation-3, var(--hi0-shadow-float)); }
 .sheet { width: min(calc(100vw - 28px), 588px); max-height: min(740px, calc(100vh - 64px)); max-height: min(740px, calc(100dvh - 64px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .fullscreen { inset: 0; width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.keyframes.overlay[data-state="open"] { animation: overlay-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-.keyframes.overlay[data-state="closed"] { animation: overlay-out 130ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-.keyframes.content[data-state="open"] { animation: content-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both, content-rise-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both; }
-.keyframes.content[data-state="closed"] { animation: content-out 130ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.keyframes.overlay[data-state="open"] { animation: overlay-in 180ms cubic-bezier(0.2, 0, 0, 1) both; }
+.keyframes.overlay[data-state="closed"] { animation: overlay-out 130ms cubic-bezier(0.2, 0, 0, 1) both; }
+.keyframes.content[data-state="open"] { animation: content-fade-in 180ms cubic-bezier(0.2, 0, 0, 1) both, content-rise-in 240ms cubic-bezier(0.05, 0.7, 0.1, 1) both; }
+.keyframes.content[data-state="closed"] { animation: content-out 130ms cubic-bezier(0.3, 0, 0.8, 0.15) both; }
 .content:focus:not(:focus-visible) { outline: none; }
 .content:focus-visible { outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--focus-ring)); outline-offset: var(--hi0-focus-ring-offset, 2px); }
 .overlay[data-state="closed"], .content[data-state="closed"] { pointer-events: none !important; }
-.header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-4); padding: 18px 20px; border-bottom: 1px solid var(--hi0-border, var(--border)); }
-.title { margin: 0; font-family: var(--font-body); color: var(--hi0-ink-strong, var(--foreground)); font-size: var(--text-lg, 16px); font-weight: 600; letter-spacing: var(--tracking-body); line-height: var(--leading-body); }
-.description { margin: 4px 0 0; color: var(--hi0-ink-secondary, var(--text-secondary)); font-size: var(--text-control, 13px); line-height: var(--leading-body); }
+.header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-4); padding: 20px 24px 16px; border-bottom: 1px solid var(--md-sys-color-outline-variant, var(--hi0-border-subtle)); }
+.title { margin: 0; font-family: var(--font-display, var(--font-body)); color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); font-size: 18px; font-weight: 500; letter-spacing: 0; line-height: 1.35; }
+.description { margin: 4px 0 0; color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary)); font-size: var(--text-control, 13px); line-height: var(--leading-body); }
 .title, .description { position: relative; overflow-wrap: anywhere; }
 .swap { display: block; }
 .title .swap { line-height: var(--leading-body); }
-.close { flex: 0 0 auto; margin-block: -2px; display: grid; place-items: center; width: var(--control-height-sm, 28px); height: var(--control-height-sm, 28px); border: 1px solid var(--hi0-border, var(--border)); border-radius: var(--radius-control, 8px); background: var(--hi0-control, var(--surface)); color: var(--hi0-ink-secondary, var(--text-secondary)); cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
-@media (hover: hover) and (pointer: fine) { .close:hover { background: var(--hi0-control-hover, var(--surface-muted)); border-color: var(--hi0-border-strong, var(--border-strong)); color: var(--hi0-ink-strong, var(--foreground)); } }
-.close:active { background: var(--hi0-control-active, var(--surface-muted)); }
-.body { padding: 18px 20px; font-size: var(--text-control, 13px); line-height: var(--leading-body); }
+.close { flex: 0 0 auto; margin-block: -2px; display: grid; place-items: center; width: var(--control-height-md, 32px); height: var(--control-height-md, 32px); border: 1px solid transparent; border-radius: var(--md-sys-shape-corner-full, var(--radius-pill, 9999px)); background: transparent; color: var(--md-sys-color-on-surface-variant, var(--hi0-ink-secondary)); cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) { .close:hover { background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 8%, transparent); color: var(--md-sys-color-on-surface, var(--hi0-ink-strong)); } }
+.close:active { background: color-mix(in oklab, var(--md-sys-color-on-surface, var(--hi0-ink)) 12%, transparent); }
+.body { padding: 18px 24px 22px; font-size: var(--text-control, 13px); line-height: var(--leading-body); }
 @keyframes overlay-in { from { opacity: 0; } }
 @keyframes overlay-out { to { opacity: 0; } }
 @keyframes content-fade-in { from { opacity: 0; } }
-@keyframes content-rise-in { from { transform: translateY(8px) scale(.96); } }
+@keyframes content-rise-in { from { transform: translateY(10px) scale(.97); } }
 @keyframes content-out { to { opacity: 0; transform: translateY(4px) scale(.98); } }
 @keyframes content-fade-out { to { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {

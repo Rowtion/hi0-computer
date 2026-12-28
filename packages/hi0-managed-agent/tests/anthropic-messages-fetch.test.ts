@@ -835,15 +835,15 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
         Array.isArray(tr.content) &&
         tr.content.some((part) => (part as { type?: string }).type === 'image'),
     );
-    // Default retention keeps the 2 newest tool-result image groups (steps 9 and 10).
-    assert.equal(toolResultsWithImages.length, 2);
+    // Default epoch retention (max 5 screenshots, 6 MiB) packs steps 1..5 in epoch 1 and retains epoch 2 (steps 6..10).
+    assert.equal(toolResultsWithImages.length, 5);
     assert.deepEqual(
       toolResultsWithImages.map((tr) => tr.tool_use_id),
-      ['toolu_step_9', 'toolu_step_10'],
+      ['toolu_step_6', 'toolu_step_7', 'toolu_step_8', 'toolu_step_9', 'toolu_step_10'],
     );
 
-    // Steps 1..8 preserve tool_use_id, non-empty content, and carry an omitted placeholder.
-    for (let step = 1; step <= 8; step += 1) {
+    // Steps 1..5 (compacted epoch 1) preserve tool_use_id, non-empty content, and carry an omitted placeholder.
+    for (let step = 1; step <= 5; step += 1) {
       const tr = toolResults[step - 1];
       assert.equal(tr.tool_use_id, `toolu_step_${step}`);
       assert.ok(Array.isArray(tr.content) && tr.content.length > 0);
@@ -865,6 +865,163 @@ describe('anthropic-messages-fetch fidelity bridge with real libfx@0.0.20', () =
     }>;
     const latestImg = latestParts.find((p) => p.type === 'image');
     assert.equal(latestImg?.source?.data, stepImageData(10));
+  });
+
+  it('maintains byte-identical Anthropic prompt prefixes within each epoch across a 10-step 1.2 MiB screenshot workflow', () => {
+    const MIB = 1024 * 1024;
+    const screenshotBytes = Math.floor(1.2 * MIB);
+    const makeScreenshot = (step: number) => {
+      const prefix = `STEP_${step}_`;
+      return prefix + 'A'.repeat(screenshotBytes - prefix.length);
+    };
+
+    const stripCacheControl = (msg: { role: string; content: Array<Record<string, unknown>> }) => ({
+      role: msg.role,
+      content: msg.content.map(({ cache_control: _cc, ...rest }) => rest),
+    });
+
+    const runScenario = (
+      policy: {
+        maxInlineToolScreenshots?: number;
+        maxInlineToolScreenshotBase64Bytes?: number;
+        retentionMode?: 'epoch' | 'sliding';
+      } | undefined,
+      byteCeiling: number,
+    ) => {
+      const openAiMessages: Array<Record<string, unknown>> = [
+        { role: 'system', content: 'You are a desktop agent.' },
+        { role: 'user', content: 'Execute 10 visual desktop steps.' },
+      ];
+      let prevMessages: Array<{ role: string; content: Array<Record<string, unknown>> }> | null =
+        null;
+      let cacheHits = 0;
+      const divergedSteps: number[] = [];
+
+      for (let step = 1; step <= 10; step += 1) {
+        openAiMessages.push({
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            {
+              id: `toolu_bench_${step}`,
+              type: 'function',
+              function: { name: 'hi0_screenshot', arguments: JSON.stringify({ step }) },
+            },
+          ],
+        });
+        openAiMessages.push({
+          role: 'tool',
+          tool_call_id: `toolu_bench_${step}`,
+          content: [
+            { type: 'text', text: `captured step ${step}` },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/png;base64,${makeScreenshot(step)}` },
+            },
+          ],
+        });
+
+        const translated = translateOpenAIChatToAnthropicMessages(
+          {
+            model: 'claude-sonnet-5-5',
+            messages: openAiMessages,
+            tools: [
+              {
+                type: 'function',
+                function: {
+                  name: 'hi0_screenshot',
+                  description: 'Capture screenshot',
+                  parameters: { type: 'object', properties: {} },
+                },
+              },
+            ],
+          },
+          policy ? { screenshotRetention: policy } : {},
+        );
+
+        const curMessages = translated.body.messages as Array<{
+          role: string;
+          content: Array<Record<string, unknown>>;
+        }>;
+
+        // Verify Anthropic cache_control breakpoints never exceed the 4-breakpoint limit.
+        const sysBlocks = (translated.body.system as Array<Record<string, unknown>>) ?? [];
+        const toolBlocks = (translated.body.tools as Array<Record<string, unknown>>) ?? [];
+        const breakpointCount =
+          sysBlocks.filter((b) => b.cache_control).length +
+          toolBlocks.filter((b) => b.cache_control).length +
+          curMessages.flatMap((m) => m.content).filter((b) => b.cache_control).length;
+        assert.ok(breakpointCount <= 4, `Expected <= 4 cache breakpoints, got ${breakpointCount}`);
+
+        // Verify retained inline screenshot bytes stay within ceiling when >1 screenshot is retained.
+        const retainedImages = curMessages
+          .flatMap((m) => m.content)
+          .filter((b) => b.type === 'tool_result')
+          .flatMap((tr) => (Array.isArray(tr.content) ? tr.content : []))
+          .filter((p) => (p as { type?: string }).type === 'image') as Array<{
+          source?: { data?: string };
+        }>;
+        if (retainedImages.length > 1) {
+          const totalBytes = retainedImages.reduce(
+            (sum, img) => sum + (img.source?.data?.length ?? 0),
+            0,
+          );
+          assert.ok(
+            totalBytes <= byteCeiling,
+            `Step ${step}: retained ${totalBytes} bytes > ceiling ${byteCeiling}`,
+          );
+        }
+
+        if (prevMessages !== null) {
+          // Messages before prevMessages's final message must be strictly byte-identical.
+          // The final message of prevMessages moves its ephemeral cache_control marker forward,
+          // so its content must be byte-identical after stripping cache_control.
+          const prevLen = prevMessages.length;
+          let prefixMatches = true;
+          for (let i = 0; i < prevLen - 1; i += 1) {
+            if (JSON.stringify(curMessages[i]) !== JSON.stringify(prevMessages[i])) {
+              prefixMatches = false;
+              break;
+            }
+          }
+          if (
+            prefixMatches &&
+            JSON.stringify(stripCacheControl(curMessages[prevLen - 1]!)) !==
+              JSON.stringify(stripCacheControl(prevMessages[prevLen - 1]!))
+          ) {
+            prefixMatches = false;
+          }
+
+          if (prefixMatches) {
+            cacheHits += 1;
+          } else {
+            divergedSteps.push(step);
+          }
+        }
+
+        prevMessages = curMessages;
+      }
+
+      return { cacheHits, divergedSteps };
+    };
+
+    // 4 MiB budget: epochs [1,2,3], [4,5,6], [7,8,9], [10] -> 6/9 hits, divergence ONLY at steps 4, 7, 10.
+    const at4MiB = runScenario({ maxInlineToolScreenshotBase64Bytes: 4 * MIB }, 4 * MIB);
+    assert.equal(at4MiB.cacheHits, 6);
+    assert.deepEqual(at4MiB.divergedSteps, [4, 7, 10]);
+
+    // Default 6 MiB budget: epochs [1..5], [6..10] -> 8/9 hits, divergence ONLY at step 6.
+    const at6MiB = runScenario(undefined, 6 * MIB);
+    assert.equal(at6MiB.cacheHits, 8);
+    assert.deepEqual(at6MiB.divergedSteps, [6]);
+
+    // Legacy sliding mode with maxInlineToolScreenshots=2 still evicts on every step after step 2 (1/9 hits).
+    const legacySliding = runScenario(
+      { maxInlineToolScreenshots: 2, maxInlineToolScreenshotBase64Bytes: 4 * MIB, retentionMode: 'sliding' },
+      4 * MIB,
+    );
+    assert.equal(legacySliding.cacheHits, 1);
+    assert.deepEqual(legacySliding.divergedSteps, [3, 4, 5, 6, 7, 8, 9, 10]);
   });
 
   it('enforces the total inline base64 byte budget while never dropping the newest tool-result screenshot', () => {

@@ -407,7 +407,7 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
   const quickLookSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
-  const drawerSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'), 'utf8');
+  const companionSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/RightCompanionDrawer.tsx'), 'utf8');
   const ctxMenuSrc = readFileSync(resolve(consoleRoot, 'src/SystemContextMenu.tsx'), 'utf8');
 
   // All six surfaces register with useEscapeLayer + matching priority
@@ -417,7 +417,7 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   assert.match(settingsSrc, /useEscapeLayer\(\s*open && resetConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_CONFIRM/);
   assert.match(settingsSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.SETTINGS_MODAL/);
   assert.match(quickLookSrc, /useEscapeLayer\(Boolean\(activeMeta\) && !deleteConfirmOpen,\s*ESCAPE_LAYER_PRIORITY\.QUICK_LOOK/);
-  assert.match(drawerSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.AGENT_ACTIVITY_DRAWER/);
+  assert.match(companionSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.AGENT_ACTIVITY_DRAWER/);
   assert.match(ctxMenuSrc, /useEscapeLayer\(Boolean\(menu\),\s*ESCAPE_LAYER_PRIORITY\.SYSTEM_CONTEXT_MENU/);
 
   // No independent Escape keydown checks remain in the six migrated components
@@ -426,7 +426,7 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
     ['NativeAppManager.tsx', nativeMgrSrc],
     ['SettingsModal.tsx', settingsSrc],
     ['SpaceQuickLookOverlay.tsx', quickLookSrc],
-    ['AgentActivityDrawer.tsx', drawerSrc],
+    ['RightCompanionDrawer.tsx', companionSrc],
     ['SystemContextMenu.tsx', ctxMenuSrc],
   ] as const) {
     assert.doesNotMatch(

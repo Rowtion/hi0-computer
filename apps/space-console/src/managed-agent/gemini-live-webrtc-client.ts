@@ -17,15 +17,15 @@
 import type { WebRtcAudioPlaybackSink } from './live-audio-output';
 
 export const GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL = 'events';
-export const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
+const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
 /** Phase 1 timeout: Hub `POST /v1beta/interactions` + `POST :webrtc` SDP exchange. */
-export const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
+const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
 /** Phase 2 timeout: ICE + DTLS + `"events"` SCTP DataChannel open AFTER `setRemoteDescription`. */
-export const GEMINI_LIVE_WEBRTC_CONNECT_TIMEOUT_MS = 4_500;
+const GEMINI_LIVE_WEBRTC_CONNECT_TIMEOUT_MS = 4_500;
 /** Grace window for transient ICE `disconnected` before triggering failure recovery. */
-export const GEMINI_LIVE_WEBRTC_ICE_DISCONNECTED_GRACE_MS = 2_500;
+const GEMINI_LIVE_WEBRTC_ICE_DISCONNECTED_GRACE_MS = 2_500;
 
-export const DEFAULT_GEMINI_WEBRTC_ICE_SERVERS: readonly RTCIceServer[] = [
+const DEFAULT_GEMINI_WEBRTC_ICE_SERVERS: readonly RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
@@ -35,8 +35,6 @@ export interface GeminiLiveWebRtcClientOptions {
   initialOutboundStream?: MediaStream;
   audioSink: WebRtcAudioPlaybackSink;
   sendSignaling: (payload: Record<string, unknown>) => boolean;
-  /** When true (default for `gemini-live-1`), immediately silence residual NetEQ burst audio on server barge-in / user speech start. */
-  turnBasedBargeIn?: boolean;
   onDataChannelOpen?: (info: { interactionId: string; renegotiated: boolean }) => void;
   /** Fires once Google emits `interaction.connected` (or 1.6s after `dc.onopen` fallback) so pre-roll speech can commit cleanly. */
   onReadyToListen?: (info: {
@@ -118,8 +116,6 @@ export class GeminiLiveWebRtcClient {
   private fallbackSignalled = false;
   private closed = false;
   private generation = 0;
-  private modelAudioActive = false;
-  private lastModelAudioEventAt = 0;
   private lastImmediateBargeInAt = 0;
 
   constructor(options: GeminiLiveWebRtcClientOptions) {
@@ -350,8 +346,6 @@ export class GeminiLiveWebRtcClient {
     this.dc = null;
     this.audioSender = null;
     this.currentAttemptOpened = false;
-    this.modelAudioActive = false;
-    this.lastModelAudioEventAt = 0;
     this.lastImmediateBargeInAt = 0;
     this.opts.audioSink.resumeForModelAudio();
     for (const ch of Array.from(this.channels)) {
@@ -384,8 +378,6 @@ export class GeminiLiveWebRtcClient {
   }
 
   private triggerImmediateBargeIn(reason: string): void {
-    this.modelAudioActive = false;
-    this.lastModelAudioEventAt = 0;
     this.opts.audioSink.suppressForBargeIn();
     const now = Date.now();
     if (now - this.lastImmediateBargeInAt < 250) return;
@@ -397,14 +389,11 @@ export class GeminiLiveWebRtcClient {
    * Reacts directly on the WebRTC `"events"` DataChannel (0 ms local latency, before Hub relay):
    * - Never forces `jitterBufferTarget = 0` / `playoutDelayHint = 0`, keeping Chromium's native
    *   NetEQ adaptive jitter buffer healthy (zero trans-Pacific dropouts or PLC robotic artifacts).
-   * - Only suppresses playback on authoritative `output.interrupted` OR when the user genuinely
-   *   speaks over STILL-AUDIBLE post-`output.audio.stop` NetEQ audio (never on normal silent turns,
-   *   preventing muted opening syllables on the next reply).
+   * - Handles `output.interrupted` with immediate 15ms smooth fade-out + buffer/caption flush.
    */
   private handleLocalAudioLifecycleEvent(event: Record<string, unknown>): void {
     const eventType = typeof event.event_type === 'string' ? event.event_type : '';
     if (!eventType) return;
-    const now = Date.now();
 
     if (eventType === 'interaction.connected') {
       this.notifyReadyToListen('interaction_connected');
@@ -412,15 +401,11 @@ export class GeminiLiveWebRtcClient {
     }
 
     if (eventType === 'output.audio.start') {
-      this.modelAudioActive = true;
-      this.lastModelAudioEventAt = now;
       this.opts.audioSink.resumeForModelAudio();
       return;
     }
 
     if (eventType === 'output.audio.stop') {
-      this.modelAudioActive = false;
-      this.lastModelAudioEventAt = now;
       return;
     }
 
@@ -436,17 +421,7 @@ export class GeminiLiveWebRtcClient {
           : typeof event.role === 'string'
             ? event.role
             : 'model';
-      if (rawSource === 'user') {
-        if (
-          this.opts.turnBasedBargeIn !== false &&
-          !this.modelAudioActive &&
-          now - this.lastModelAudioEventAt <= 3_000 &&
-          this.opts.audioSink.isAudiblyPlaying()
-        ) {
-          this.triggerImmediateBargeIn('user_speech_over_tail');
-        }
-      } else {
-        this.lastModelAudioEventAt = now;
+      if (rawSource !== 'user') {
         this.opts.audioSink.resumeForModelAudio();
       }
       return;
@@ -460,7 +435,6 @@ export class GeminiLiveWebRtcClient {
             ? event.role
             : '';
       if (rawSource === 'model') {
-        this.lastModelAudioEventAt = now;
         this.opts.audioSink.resumeForModelAudio();
       }
     }

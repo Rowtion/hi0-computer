@@ -1,48 +1,94 @@
 name: Close External Pull Requests
 
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Log matching external pull requests without commenting or closing'
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: close-external-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: close-external-prs
+  cancel-in-progress: false
 
 jobs:
   close-external-pr:
-    if: >-
-      github.event.pull_request.head.repo.full_name != github.repository &&
-      github.event.pull_request.author_association != 'OWNER' &&
-      github.event.pull_request.author_association != 'COLLABORATOR' &&
-      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: none
       pull-requests: write
     steps:
-      - name: Comment and close external PR
+      - name: Sweep and close external PRs
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pull_number = context.payload.pull_request.number;
-            await github.rest.issues.createComment({
+            const repository = `${owner}/${repo}`.toLowerCase();
+            const dryRun = process.env.DRY_RUN === 'true';
+            const commentBody = [
+              'Thanks for your interest in **Hi0 Computer**!',
+              '',
+              'While Hi0 Computer is in rapid early alpha, we are **not accepting external Pull Requests** and keep code changes maintainer-only.',
+              'Please feel free to report bugs or request features in **[Issues](https://github.com/Rowtion/hi0-computer/issues)**, or share ideas in **[Discussions](https://github.com/Rowtion/hi0-computer/discussions)**.',
+            ].join('\n');
+
+            const openPulls = await github.paginate(github.rest.pulls.list, {
               owner,
               repo,
-              issue_number: pull_number,
-              body: [
-                'Thanks for your interest in **Hi0 Computer**!',
-                '',
-                'While Hi0 Computer is in rapid early alpha, we are **not accepting external Pull Requests** and keep code changes maintainer-only.',
-                'Please feel free to report bugs or request features in **[Issues](https://github.com/Rowtion/hi0-computer/issues)**, or share ideas in **[Discussions](https://github.com/Rowtion/hi0-computer/discussions)**.',
-              ].join('\n'),
+              state: 'open',
+              per_page: 100,
             });
-            await github.rest.pulls.update({
-              owner,
-              repo,
-              pull_number,
-              state: 'closed',
+
+            const externalPulls = openPulls.filter((pr) => {
+              const headRepo = pr.head?.repo?.full_name?.toLowerCase();
+              const isExternalRepo = headRepo !== repository;
+              const association = pr.author_association;
+              const isMaintainer = association === 'OWNER' || association === 'COLLABORATOR';
+              const isDependabot = pr.user?.login === 'dependabot[bot]';
+              return isExternalRepo && !isMaintainer && !isDependabot;
             });
+
+            core.info(`Inspected ${openPulls.length} open PR(s); matched ${externalPulls.length} external PR(s).`);
+
+            const failed = [];
+            for (const pr of externalPulls) {
+              if (dryRun) {
+                core.info(
+                  `[dry_run] Would comment on and close external PR #${pr.number} (author: ${pr.user?.login ?? 'unknown'}, association: ${pr.author_association ?? 'unknown'}, head: ${pr.head?.repo?.full_name ?? 'deleted fork'}).`,
+                );
+                continue;
+              }
+
+              try {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  body: commentBody,
+                });
+                await github.rest.pulls.update({
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                  state: 'closed',
+                });
+                core.info(`Commented on and closed external PR #${pr.number}.`);
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                failed.push(`#${pr.number}: ${message}`);
+                core.error(`Failed to close external PR #${pr.number}: ${message}`);
+              }
+            }
+
+            if (failed.length > 0) {
+              core.setFailed(`Failed to close ${failed.length} external PR(s): ${failed.join('; ')}`);
+            }

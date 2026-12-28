@@ -450,7 +450,12 @@ test('Audit P1-2: Human-Takeover Privacy Fence blocks 1 FPS Live stage frames, s
         ({
           screenshotEncoded: async () => {
             shadowScreenshotCalls += 1;
-            return { data: fakeJpeg, mimeType: 'image/jpeg', width: 640, height: 400 };
+            const frame = Buffer.alloc(64, shadowScreenshotCalls & 0xff);
+            frame[0] = fakeJpeg[0]!;
+            frame[1] = fakeJpeg[1]!;
+            frame[frame.length - 2] = fakeJpeg[2]!;
+            frame[frame.length - 1] = fakeJpeg[3]!;
+            return { data: frame, mimeType: 'image/jpeg', width: 640, height: 400 };
           },
           windows: () => [
             { appId: 'chromium', title: 'Secret 2FA Window', hidden: false, minimized: false },

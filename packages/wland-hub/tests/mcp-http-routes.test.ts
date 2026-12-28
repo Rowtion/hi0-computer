@@ -4,9 +4,21 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { ToolResponse } from '@hi0/protocol';
+import type { HubServerEvent, ToolResponse } from '@hi0/protocol';
+import type { ActivityEntry, ActivityStreamEvent } from '../src/activity.js';
+import { InputArbiter } from '../src/arbiter.js';
+import type {
+  CodeModeDispatcher,
+  CodeModeExecutionOptions,
+  CodeModeRpcRequest,
+  CodeModeRpcResponse,
+} from '../src/code-mode-bridge.js';
+import { DeclaredOutputsStore } from '../src/declared-outputs.js';
+import { createMcpActionRunner } from '../src/mcp-action-runner.js';
+import type { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createMcpHttpRouteHandler, type McpHttpRouteDeps } from '../src/routes/mcp-http-routes.js';
-import type { OsUser } from '../src/users.js';
+import { ShellRunRegistry } from '../src/shell-stream.js';
+import { OsUserManager, type OsUser } from '../src/users.js';
 import { AppleContainerVmDriver, type VmStatus } from '../src/vm-driver.js';
 
 function createHarness(overrides: Partial<McpHttpRouteDeps> = {}) {
@@ -1318,5 +1330,371 @@ test('BaseHttpGuestVmDriver.getCachedStatus caches snapshots with TTL, coalesces
     launcher.closeAllConnections?.();
     await new Promise<void>((resolve) => launcher.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP /mcp and /api/mcp/call propagate auth context (1 resolveByToken, 1 touch), enforce live nested RBAC/revocation, and skip headless postActionEmitChain', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-auth-prop-'));
+  const osUsers = new OsUserManager();
+  const collabUser = osUsers.create({ id: 'collab-agent', displayName: 'Collab Agent' });
+  const restrictedUser = osUsers.create({
+    id: 'no-desktop-agent',
+    displayName: 'Shell Only Agent',
+    permissions: { desktopControl: false, shellExec: true },
+  });
+
+  let resolveByTokenCalls = 0;
+  let touchCalls = 0;
+  let checkToolAccessCalls = 0;
+  const origResolveByToken = osUsers.resolveByToken.bind(osUsers);
+  const origTouch = osUsers.touch.bind(osUsers);
+  const origCheckToolAccess = osUsers.checkToolAccess.bind(osUsers);
+
+  osUsers.resolveByToken = (tok: string) => {
+    resolveByTokenCalls += 1;
+    return origResolveByToken(tok);
+  };
+  osUsers.touch = (userId: string, inc?: boolean) => {
+    touchCalls += 1;
+    return origTouch(userId, inc);
+  };
+  osUsers.checkToolAccess = (user: OsUser, tool: string, input?: Record<string, unknown>) => {
+    checkToolAccessCalls += 1;
+    return origCheckToolAccess(user, tool, input);
+  };
+
+  let hasSubscribers = false;
+  type SnapMap = Map<string, { mtimeMs: number; size: number }>;
+  const deferredSnaps: Array<{ resolve: (v: SnapMap) => void }> = [];
+  const activityLog: ActivityEntry[] = [];
+  const activityEvents: ActivityStreamEvent[] = [];
+  const controlEvents: HubServerEvent[] = [];
+
+  let nextRpcScript:
+    | ((onRpc: (req: CodeModeRpcRequest) => Promise<CodeModeRpcResponse>) => Promise<unknown>)
+    | null = null;
+
+  const fakeDispatcher: CodeModeDispatcher = {
+    execute: async (req: CodeModeExecutionOptions) => {
+      const value = nextRpcScript ? await nextRpcScript(req.onRpcCall) : { ok: true };
+      return {
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        aborted: false,
+        result: value,
+        stdoutTail: '',
+        stderrTail: '',
+        elapsedMs: 2,
+        rpcCount: 0,
+      };
+    },
+    dispose: () => {},
+  } as unknown as CodeModeDispatcher;
+
+  const fakeMcpRuntime = {
+    executeTool: async (tool: string, input: Record<string, unknown>) => ({
+      ok: true,
+      data: { tool, input },
+      epoch: 1,
+      controlState: 'AGENT_CONTROL' as const,
+      disposition: { delivery: 'confirmed' as const, retry: 'safe' as const },
+    }),
+  };
+
+  const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+  const { runMcpTool } = createMcpActionRunner({
+    autoYieldOnAgentTask: false,
+    workspaceDir: wsDir,
+    arbiter,
+    osUsers,
+    shellRuns: new ShellRunRegistry(),
+    declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => wsDir }),
+    outputOwners: new Map(),
+    activityLog,
+    activeCodeModeAborts: new Set(),
+    getMcpRuntime: () => fakeMcpRuntime as unknown as ReturnType<typeof createMcpRuntime>,
+    getShadow: () => undefined,
+    getSessionTracker: () => null,
+    getCurrentSpaceState: () => ({
+      initialized: true,
+      spaceDir: wsDir,
+      defaultSpaceDir: wsDir,
+      linkedFolders: [],
+    }),
+    getEffectiveSpaceRoots: () => [],
+    getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    getOrCreateCodeModeDispatcher: () => fakeDispatcher,
+    recordMcpClient: (c) => c ?? 'test',
+    listOutputsWithOwners: async () => [],
+    findLinkedFolderForHostPath: () => ({ approved: false }),
+    requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+    isFolderApprovalTakeoverActive: () => false,
+    setFolderApprovalTakeoverActive: () => {},
+    hasPendingFolderLinkRequests: () => false,
+    cancelAllPendingFolderLinkRequests: () => {},
+    getLastHumanClientId: () => 'human',
+    setLastHumanClientId: () => {},
+    clearExternalAgentIdleTimer: () => {},
+    incrementActiveExternalAgentTools: () => {},
+    decrementActiveExternalAgentTools: () => 0,
+    scheduleExternalAgentIdleYield: () => {},
+    nextSeq: () => controlEvents.length + 1,
+    makeStateEvent: () => ({
+      type: 'session.state',
+      seq: 1,
+      state: 'AGENT_CONTROL',
+      epoch: 1,
+      controllerClientId: null,
+      locked: false,
+    }),
+    broadcastControlEvent: (ev) => {
+      controlEvents.push(ev);
+    },
+    broadcastActivityEvent: (ev) => {
+      activityEvents.push(ev);
+    },
+    hasActivitySubscribers: () => hasSubscribers,
+    snapshotWorkspaceTree: () =>
+      new Promise<SnapMap>((resolve) => {
+        deferredSnaps.push({ resolve });
+      }),
+  });
+
+  const handler = createMcpHttpRouteHandler({
+    getActivePort: () => 1108,
+    osUsers,
+    sessionTracker: { endSessionBucket: () => {} },
+    arbiter,
+    workspaceDir: wsDir,
+    getCurrentSpaceState: () => ({ spaceDir: wsDir, linkedFolders: [] }),
+    activeMcpToolDefinitions: [
+      { name: 'hi0_search', description: 'Search', inputSchema: { type: 'object', properties: {} } },
+      { name: 'hi0_execute', description: 'Execute', inputSchema: { type: 'object', properties: {} } },
+    ],
+    readJsonBody: async (req) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+    },
+    sendJson: (res, status, payload) => {
+      const raw = JSON.stringify(payload);
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(raw),
+      });
+      res.end(raw);
+    },
+    extractBearerToken: (req) => {
+      const auth = req.headers.authorization;
+      if (typeof auth === 'string' && auth.startsWith('Bearer ')) return auth.slice(7).trim();
+      return undefined;
+    },
+    recordMcpClient: () => {},
+    touchExternalAgentIdleTimer: () => {},
+    runMcpTool,
+  });
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const handled = await handler.handleRequest(req, res, url);
+    if (!handled) {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Streamable HTTP POST /mcp with 5 nested hi0_execute RPCs:
+    //    resolveByToken() runs ONCE, touch() runs ONCE, checkToolAccess() runs 1 (outer) + 5 (nested) = 6
+    resolveByTokenCalls = 0;
+    touchCalls = 0;
+    checkToolAccessCalls = 0;
+    activityEvents.length = 0;
+    nextRpcScript = async (onRpc) => {
+      const results = [];
+      for (let i = 0; i < 5; i += 1) {
+        results.push(
+          await onRpc({
+            id: `step-${i}`,
+            method: 'workspace_files',
+            params: { action: 'list', path: '/workspace' },
+          }),
+        );
+      }
+      return results;
+    };
+
+    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${collabUser.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'hi0_execute', arguments: { code: 'multi_step()' } },
+      }),
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpJson = (await mcpRes.json()) as { result?: { isError?: boolean } };
+    assert.equal(mcpJson.result?.isError, false);
+    assert.equal(resolveByTokenCalls, 1, 'POST /mcp must call resolveByToken() exactly once');
+    assert.equal(touchCalls, 1, 'POST /mcp must call touch() exactly once across outer + nested RPCs');
+    assert.equal(checkToolAccessCalls, 6, 'checkToolAccess() must run once for outer + once per nested RPC');
+
+    // Verify nested RPCs emitted activity.done immediately even while outer wsBeforePromise is still pending
+    const nestedDoneCount = activityEvents.filter(
+      (e) => e.type === 'activity.done' && e.entry.tool === 'workspace_files',
+    ).length;
+    assert.equal(
+      nestedDoneCount,
+      5,
+      'Headless nested RPCs must emit without blocking behind postActionEmitChain',
+    );
+    while (deferredSnaps.length > 0) deferredSnaps.shift()!.resolve(new Map());
+
+    // 2. REST POST /api/mcp/call with 3 nested RPCs:
+    //    resolveByToken() runs ONCE, touch() runs ONCE
+    resolveByTokenCalls = 0;
+    touchCalls = 0;
+    checkToolAccessCalls = 0;
+    nextRpcScript = async (onRpc) => {
+      const results = [];
+      for (let i = 0; i < 3; i += 1) {
+        results.push(
+          await onRpc({
+            id: `rest-step-${i}`,
+            method: 'shell_exec',
+            params: { command: `echo ${i}` },
+          }),
+        );
+      }
+      return results;
+    };
+
+    const restRes = await fetch(`${baseUrl}/api/mcp/call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${collabUser.token}`,
+      },
+      body: JSON.stringify({
+        tool: 'hi0_execute',
+        input: { code: 'rest_multi_step()' },
+      }),
+    });
+    assert.equal(restRes.status, 200);
+    const restJson = (await restRes.json()) as { ok?: boolean };
+    assert.equal(restJson.ok, true);
+    assert.equal(resolveByTokenCalls, 1, 'POST /api/mcp/call must call resolveByToken() exactly once');
+    assert.equal(touchCalls, 1, 'POST /api/mcp/call must call touch() exactly once across outer + nested RPCs');
+    assert.equal(checkToolAccessCalls, 4, 'checkToolAccess() must run once for outer + once per nested RPC');
+    while (deferredSnaps.length > 0) deferredSnaps.shift()!.resolve(new Map());
+
+    // 3. Security: restricted user (desktopControl=false, shellExec=true) is allowed hi0_execute and shell_exec,
+    //    but BLOCKED on nested ui_act, and immediately blocked if switched to readonly or disabled mid-script
+    let nestedUiActRes: CodeModeRpcResponse | null = null;
+    let nestedShellAfterReadonly: CodeModeRpcResponse | null = null;
+    let nestedWriteAfterReadonly: CodeModeRpcResponse | null = null;
+    let nestedAfterDisable: CodeModeRpcResponse | null = null;
+    nextRpcScript = async (onRpc) => {
+      // Allowed nested shell_exec
+      const okShell = await onRpc({
+        id: 'sec-1',
+        method: 'shell_exec',
+        params: { command: 'echo allowed' },
+      });
+      assert.equal(okShell.ok, true);
+
+      // Disallowed nested ui_act (desktopControl === false)
+      nestedUiActRes = await onRpc({
+        id: 'sec-2',
+        method: 'ui_act',
+        params: { action: 'click', x: 10, y: 10 },
+      });
+
+      // Mid-script permission downgrade to readonly
+      osUsers.update(restrictedUser.id, { readonly: true });
+      nestedShellAfterReadonly = await onRpc({
+        id: 'sec-3',
+        method: 'shell_exec',
+        params: { command: 'echo blocked' },
+      });
+      nestedWriteAfterReadonly = await onRpc({
+        id: 'sec-4',
+        method: 'workspace_files',
+        params: { action: 'write', path: '/workspace/out/blocked.txt', content: 'nope' },
+      });
+
+      // Mid-script disablement
+      osUsers.update(restrictedUser.id, { enabled: false });
+      nestedAfterDisable = await onRpc({
+        id: 'sec-5',
+        method: 'workspace_files',
+        params: { action: 'list', path: '/workspace' },
+      });
+      return { done: true };
+    };
+
+    const secRes = await fetch(`${baseUrl}/api/mcp/call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${restrictedUser.token}`,
+      },
+      body: JSON.stringify({
+        tool: 'hi0_execute',
+        input: { code: 'security_check()' },
+      }),
+    });
+    assert.equal(secRes.status, 200);
+    assert.equal((nestedUiActRes as CodeModeRpcResponse | null)?.ok, false);
+    assert.equal((nestedUiActRes as CodeModeRpcResponse | null)?.error?.code, 'ACTION_BLOCKED');
+    assert.equal((nestedShellAfterReadonly as CodeModeRpcResponse | null)?.ok, false);
+    assert.equal((nestedShellAfterReadonly as CodeModeRpcResponse | null)?.error?.code, 'ACTION_BLOCKED');
+    assert.equal((nestedWriteAfterReadonly as CodeModeRpcResponse | null)?.ok, false);
+    assert.equal((nestedWriteAfterReadonly as CodeModeRpcResponse | null)?.error?.code, 'ACTION_BLOCKED');
+    assert.equal((nestedAfterDisable as CodeModeRpcResponse | null)?.ok, false);
+    assert.equal((nestedAfterDisable as CodeModeRpcResponse | null)?.error?.code, 'ACTION_BLOCKED');
+    while (deferredSnaps.length > 0) deferredSnaps.shift()!.resolve(new Map());
+
+    // 4. Security: user removed mid-script is immediately blocked on next nested RPC
+    const ephemeralUser = osUsers.create({ id: 'ephemeral-agent', displayName: 'Ephemeral' });
+    let nestedAfterRemove: CodeModeRpcResponse | null = null;
+    nextRpcScript = async (onRpc) => {
+      osUsers.remove(ephemeralUser.id);
+      nestedAfterRemove = await onRpc({
+        id: 'rem-1',
+        method: 'workspace_files',
+        params: { action: 'list', path: '/workspace' },
+      });
+      return { done: true };
+    };
+    const remRes = await fetch(`${baseUrl}/api/mcp/call`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ephemeralUser.token}`,
+      },
+      body: JSON.stringify({
+        tool: 'hi0_execute',
+        input: { code: 'remove_mid_script()' },
+      }),
+    });
+    assert.equal(remRes.status, 200);
+    assert.equal((nestedAfterRemove as CodeModeRpcResponse | null)?.ok, false);
+    assert.equal((nestedAfterRemove as CodeModeRpcResponse | null)?.error?.code, 'ACTION_BLOCKED');
+    while (deferredSnaps.length > 0) deferredSnaps.shift()!.resolve(new Map());
+  } finally {
+    osUsers.close();
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });

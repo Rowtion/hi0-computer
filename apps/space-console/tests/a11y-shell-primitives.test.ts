@@ -195,59 +195,14 @@ test('renderMarkdownDocument exposes task completion state to assistive technolo
   assert.match(html, /class="hi0-sr-only">.*(?:Incomplete task|未完成任务)<\/span>/);
 });
 
-test('DesktopToastLayer assigns role="region" to toast tray and AgentActivityDrawer assigns aria-pressed to user filter chips', async () => {
-  const { AgentActivityDrawer, DesktopToastLayer } = await import('../src/agent-island');
+test('DesktopToastLayer assigns role="region" to toast tray', async () => {
+  const { DesktopToastLayer } = await import('../src/agent-island');
   const toastHtml = renderToStaticMarkup(
     React.createElement(DesktopToastLayer, {
       toasts: [],
     }),
   );
   assert.match(toastHtml, /class="[^"]*\bhi0-di-toast-tray\b[^"]*"[^>]*role="region"/);
-
-  const now = Date.now();
-  const html = renderToStaticMarkup(
-    React.createElement(AgentActivityDrawer, {
-      open: true,
-      onOpenChange: () => undefined,
-      controlState: 'HUMAN_TAKEOVER',
-      entries: [
-        {
-          actionId: '1',
-          userId: 'claude-code',
-          client: 'claude-code',
-          tier: 'T1',
-          tool: 'hi0_execute',
-          summary: 'Step 1',
-          status: 'ok',
-          startedAt: now - 2000,
-          outputTail: '',
-        },
-        {
-          actionId: '2',
-          userId: 'codex',
-          client: 'codex',
-          tier: 'T1',
-          tool: 'hi0_execute',
-          summary: 'Step 2',
-          status: 'ok',
-          startedAt: now - 1000,
-          outputTail: '',
-        },
-      ],
-      recentOutputs: [],
-      recentClientCount: 2,
-      mcpClientsLoaded: true,
-      connectedAgentCount: 2,
-      blockedNotice: null,
-      onDismissBlocked: () => undefined,
-      onHandback: () => undefined,
-      onLockHuman: () => undefined,
-      onOpenOutput: () => undefined,
-    }),
-  );
-  assert.doesNotMatch(html, /hi0-di-toast-tray/);
-  assert.match(html, /aria-pressed="true"[^>]*class="hi0-runcard__chip"/);
-  assert.match(html, /aria-pressed="false"[^>]*class="hi0-runcard__chip hi0-runcard__chip--user"/);
 });
 
 test('Shell and feature modules adopt semantic landmarks, roles, and shared primitives', () => {
@@ -431,7 +386,7 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
   };
 
   const auditedFiles = [
-    'src/managed-agent/DesktopEntryLayer.tsx',
+    'src/managed-agent/Hi0ShellRail.tsx',
     'src/onboarding/OnboardingByokBrainForm.tsx',
     'src/managed-agent/ManagedSessionDetailView.tsx',
     'src/settings/AgentModelsSettingsSection.tsx',
@@ -450,15 +405,6 @@ test('Audited components enforce accessible names, label-in-name, disclosures, t
       `Expected 0 accessible-name violations in ${rel}, got: ${JSON.stringify(violations)}`,
     );
   }
-
-  const desktopEntrySrc = readFileSync(
-    resolve(consoleRoot, 'src/managed-agent/DesktopEntryLayer.tsx'),
-    'utf8',
-  );
-  assert.match(
-    desktopEntrySrc,
-    /data-action="open-launchpad"[\s\S]{0,160}managed\.desktopCard\.openAppsAria/,
-  );
 
   const byokSrc = readFileSync(
     resolve(consoleRoot, 'src/onboarding/OnboardingByokBrainForm.tsx'),

@@ -52,11 +52,18 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     ) {
       return 'space-stage';
     }
-    if (normalized.includes('/src/managed-agent/useManagedAgent.ts')) {
+    if (
+      /\/src\/managed-agent\/(useManagedAgent|managed-agent-reducer|managed-agent-sse|thread-state-ledger)\.ts$/.test(
+        normalized,
+      )
+    ) {
       return 'managed-agent-store';
     }
+    if (/\/src\/(ui|components\/arc)\//.test(normalized)) {
+      return 'vendor-ui';
+    }
     if (
-      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
+      /\/src\/managed-agent\/(SpiritOrbDock|ZeroSpiritOrb|spirit-orb-geometry|orb-style|live-subtitle-style)\.(ts|tsx)$/.test(
         normalized,
       )
     ) {

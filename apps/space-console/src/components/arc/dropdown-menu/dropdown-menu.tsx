@@ -33,12 +33,28 @@ function DropdownMenuRadioItem(props: ComponentProps<typeof DropdownMenuPrimitiv
 }
 DropdownMenuRadioItem.displayName = "DropdownMenu.RadioItem";
 
+function DropdownMenuCheckboxItem(
+  props: ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem>,
+) {
+  return <DropdownMenuPrimitive.CheckboxItem {...props} />;
+}
+DropdownMenuCheckboxItem.displayName = "DropdownMenu.CheckboxItem";
+
+function DropdownMenuItemIndicator(
+  props: ComponentProps<typeof DropdownMenuPrimitive.ItemIndicator>,
+) {
+  return <DropdownMenuPrimitive.ItemIndicator {...props} />;
+}
+DropdownMenuItemIndicator.displayName = "DropdownMenu.ItemIndicator";
+
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
   Trigger: DropdownMenuTrigger,
   Portal: DropdownMenuPrimitive.Portal,
   Content: DropdownMenuContent,
   Item: DropdownMenuItem,
+  CheckboxItem: DropdownMenuCheckboxItem,
+  ItemIndicator: DropdownMenuItemIndicator,
   RadioGroup: DropdownMenuRadioGroup,
   RadioItem: DropdownMenuRadioItem,
   Separator: DropdownMenuSeparator,

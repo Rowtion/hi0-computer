@@ -16,7 +16,7 @@ export interface TeardownStep {
   run: () => void | Promise<void>;
 }
 
-export interface TeardownFailure {
+interface TeardownFailure {
   subsystem: string;
   error: Error;
 }
@@ -106,7 +106,7 @@ export async function runIsolatedTeardown(
   }
 }
 
-export function formatTeardownErrorSummary(err: unknown): string {
+function formatTeardownErrorSummary(err: unknown): string {
   if (err instanceof AggregateError) {
     const details = err.errors
       .map((item) => (item instanceof Error ? item.message : String(item)))

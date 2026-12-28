@@ -776,3 +776,103 @@ test('HostEgressProxy.evaluateDestination 1000-call burst with 64 allowlist doma
     resetNetworkInterfaceSnapshotCacheForTest();
   }
 });
+
+test('HostEgressProxy fails closed with 403 when policy callback throws or returns malformed policy', async () => {
+  const throwingProxy = new HostEgressProxy({
+    getPolicy: () => {
+      throw new Error('corrupt policy store');
+    },
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  const started = await throwingProxy.start();
+  try {
+    const rawResp = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: started.port }, () => {
+        sock.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+      });
+      let out = '';
+      sock.on('data', (chunk) => {
+        out += chunk.toString('utf8');
+      });
+      sock.on('end', () => resolve(out));
+      sock.on('error', reject);
+    });
+    assert.match(rawResp, /^HTTP\/1\.1 403 Forbidden/);
+    assert.equal(throwingProxy.getViolations().at(-1)?.reason, 'policy_error');
+  } finally {
+    await throwingProxy.stop();
+  }
+
+  const malformedProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'invalid-mode' as unknown as 'all', allowedDomains: [] }),
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  const malformedStarted = await malformedProxy.start();
+  try {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: malformedStarted.port,
+          method: 'GET',
+          path: 'http://example.com/',
+          headers: { Host: 'example.com' },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 403);
+    assert.equal(malformedProxy.getViolations().at(-1)?.reason, 'policy_error');
+  } finally {
+    await malformedProxy.stop();
+  }
+});
+
+test('HostEgressProxy rejects duplicate Host headers and CONNECT/HTTP Host mismatches', async () => {
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  const started = await proxy.start();
+  try {
+    const sendRaw = (payload: string) =>
+      new Promise<string>((resolve, reject) => {
+        const sock = netConnect({ host: '127.0.0.1', port: started.port }, () => {
+          sock.write(payload);
+        });
+        let out = '';
+        sock.on('data', (chunk) => {
+          out += chunk.toString('utf8');
+        });
+        sock.on('end', () => resolve(out));
+        sock.on('error', reject);
+      });
+
+    // 1. Duplicate Host headers on CONNECT
+    const dupConnect = await sendRaw(
+      'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nHost: evil.com:443\r\n\r\n',
+    );
+    assert.match(dupConnect, /^HTTP\/1\.1 400 Bad Request/);
+
+    // 2. Mismatched CONNECT authority vs Host header
+    const mismatchConnect = await sendRaw(
+      'CONNECT example.com:443 HTTP/1.1\r\nHost: evil.com:443\r\n\r\n',
+    );
+    assert.match(mismatchConnect, /^HTTP\/1\.1 400 Bad Request/);
+
+    // 3. Mismatched absolute HTTP URI vs Host header
+    const mismatchHttp = await sendRaw(
+      'GET http://example.com/ HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n',
+    );
+    assert.match(mismatchHttp, /^HTTP\/1\.1 400 Bad Request/);
+
+    assert.ok(proxy.getViolations().some((v) => v.reason === 'malformed_request'));
+  } finally {
+    await proxy.stop();
+  }
+});

@@ -57,7 +57,7 @@ function normalizeComparableProviderUrl(raw: string | null | undefined): string 
   }
 }
 
-export function resolveProbeCredentialsForBaseUrl(input: {
+function resolveProbeCredentialsForBaseUrl(input: {
   requestedBaseUrl?: string;
   savedBaseUrl: string;
   requestedApiKey?: string;
@@ -123,7 +123,7 @@ export interface HookOAuthFlowRecord {
   mode: 'pkce' | 'device';
 }
 
-export interface ProviderProbeState {
+interface ProviderProbeState {
   preset: ManagedProviderPreset;
   protocol?: ManagedRelayProtocol;
   model: string;

@@ -14,6 +14,10 @@ import {
   type ProviderSecretStore,
 } from '../src/index.ts';
 
+function getLatestEventSeq(store: ManagedSessionStore, sessionId?: string): number {
+  return store.listEventsAfter(0, sessionId, 5000).at(-1)?.seq ?? 0;
+}
+
 test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leaks raw secrets in public config, messages, or events', () => {
   const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-sec-'));
   const vaultSubdir = join(rootDir, 'secure-db');
@@ -83,10 +87,8 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
 
     // Public projections NEVER leak any raw secret string
     const publicCfgJson = JSON.stringify(store.getPublicConfig());
-    const statusJson = JSON.stringify(store.getStatusResponse());
     for (const secret of [rawAnthropicKey, rawShortSecret, rawOAuthAccess, rawOAuthRefresh]) {
       assert.equal(publicCfgJson.includes(secret), false, `Public config leaked ${secret}`);
-      assert.equal(statusJson.includes(secret), false, `Status response leaked ${secret}`);
     }
     assert.equal(store.getPublicConfig().configuredProviders.codex?.oauthConnected, true);
     assert.equal(
@@ -115,7 +117,7 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     assert.equal(msg.text.includes(rawOAuthAccess), false);
     assert.ok(msg.text.includes('[REDACTED]'));
 
-    const asstWithToolSecrets = store.appendMessage({
+    store.appendMessage({
       sessionId: session.id,
       role: 'assistant',
       text: 'Checked credentials.',
@@ -128,19 +130,6 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
           endedAt: 120,
           inputPreview: `curl -H "x-api-key: ${rawAnthropicKey}"`,
           outputPreview: `refresh=${rawOAuthRefresh}`,
-        },
-      ],
-    });
-    store.updateMessage(asstWithToolSecrets.id, {
-      toolTraces: [
-        {
-          callId: 'tc_sec_1',
-          toolName: 'shell',
-          status: 'completed',
-          startedAt: 100,
-          endedAt: 130,
-          inputPreview: `key=${rawShortSecret}`,
-          outputPreview: `token=${rawOAuthAccess} / ${rawOAuthRefresh}`,
         },
       ],
     });
@@ -167,7 +156,6 @@ test('ManagedSessionStore enforces 0o700/0o600 SQLite permissions and never leak
     unsubscribe();
 
     const allEventsJson = JSON.stringify({
-      status: store.getStatusResponse(),
       sessions: store.listSessions(),
       failedEvent,
       observedEvents,
@@ -267,11 +255,12 @@ test('ManagedSessionStore shares single WAL DB with SqliteDurableWorld, supports
     });
     assert.equal(store.getSession(s1.id)?.title, 'Build an interactive SVG chart in /workspace');
 
-    const assistantMsg = store.appendMessage({
+    store.appendMessage({
       sessionId: s1.id,
       role: 'assistant',
-      text: 'Working on it...',
+      text: 'Created chart.svg in /workspace!',
       thought: 'Checking files first',
+      stopReason: 'end_turn',
       toolTraces: [
         {
           callId: 'tc_1',
@@ -283,12 +272,8 @@ test('ManagedSessionStore shares single WAL DB with SqliteDurableWorld, supports
         },
       ],
     });
-    store.updateMessage(assistantMsg.id, {
-      text: 'Created chart.svg in /workspace!',
-      stopReason: 'end_turn',
-    });
 
-    const seqBeforeDeltas = store.getLatestEventSeq();
+    const seqBeforeDeltas = getLatestEventSeq(store);
     const e1 = store.appendEvent({
       type: 'text.delta',
       sessionId: s1.id,
@@ -497,7 +482,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
   try {
     store.updateProviderConfig({ provider: 'anthropic', apiKey: rawSecret, setActive: true });
     const session = store.createSession({ title: 'Causal Coalescing' });
-    const seqStart = store.getLatestEventSeq(session.id);
+    const seqStart = getLatestEventSeq(store, session.id);
 
     const observed: ManagedSessionEvent[] = [];
     const unsub = store.subscribe((ev) => observed.push(ev), { sessionId: session.id });
@@ -604,7 +589,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
     assert.deepEqual(replayed, observed);
 
     // 2,000-token turn generates < 150 rows and replays completely within default LIMIT 500
-    const seqBefore2k = store.getLatestEventSeq(session.id);
+    const seqBefore2k = getLatestEventSeq(store, session.id);
     let expected2k = '';
     store.appendEvent({ type: 'turn.started', sessionId: session.id, turnId: 'turn_2k' });
     for (let i = 0; i < 2000; i += 1) {
@@ -628,7 +613,7 @@ test('ManagedSessionStore coalesces deltas in exact causal order, scrubs split s
     assert.equal(joined2k, expected2k);
 
     // Unflushed delta before close() must be persisted durably on shutdown
-    const seqBeforeClose = store.getLatestEventSeq(session.id);
+    const seqBeforeClose = getLatestEventSeq(store, session.id);
     store.enqueueDeltaEvent({
       type: 'sidecar.delta',
       sessionId: session.id,
@@ -934,7 +919,7 @@ test('ManagedSessionStore flushes idle first deltas immediately, defers split-se
 
     // 4. Fresh idle session with a live subscriber stays well under 150 SQLite rows for a 2,000-token burst
     const burstSession = store.createSession({ title: '2k Burst Leading Edge' });
-    const burstSeqStart = store.getLatestEventSeq(burstSession.id);
+    const burstSeqStart = getLatestEventSeq(store, burstSession.id);
     const burstObserved: ManagedSessionEvent[] = [];
     const unsubBurst = store.subscribe((ev) => burstObserved.push(ev), {
       sessionId: burstSession.id,
@@ -2114,7 +2099,7 @@ test('ManagedSessionStore.promoteSchedule atomically commits task + schedule met
   }
 });
 
-test('ManagedSessionStore binds FTS5 rowid to message seq across append, update, delete, and search', () => {
+test('ManagedSessionStore binds FTS5 rowid to message seq across append, delete, and search', () => {
   const store = new ManagedSessionStore();
   try {
     const hasFts = Boolean(
@@ -2167,43 +2152,9 @@ test('ManagedSessionStore binds FTS5 rowid to message seq across append, update,
     ]);
     assert.ok(ftsRows.every((r) => r.rowid !== sidecarSeq));
 
-    // Update message text: old FTS entry deleted by rowid and reinserted with same rowid = seq
-    store.updateMessage(m1.id, { text: 'omega finalized 架构设计' });
-    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
-    const omegaHits = store.searchMessageHistory({ query: 'omega', limit: 5 });
-    assert.equal(omegaHits.length, 1);
-    assert.equal(omegaHits[0]!.messageId, m1.id);
-    const cjkHits = store.searchMessageHistory({ query: '架构设计', limit: 5 });
-    assert.equal(cjkHits.length, 1);
-    assert.equal(cjkHits[0]!.messageId, m1.id);
-
-    const rowAfterUpdate = store.db
-      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
-      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
-    assert.deepEqual(
-      rowAfterUpdate ? { rowid: rowAfterUpdate.rowid, message_seq: rowAfterUpdate.message_seq } : undefined,
-      { rowid: m1Seq, message_seq: m1Seq },
-    );
-
-    // Updating to punctuation-only removes the FTS row; updating again reinserts with rowid = seq
-    store.updateMessage(m1.id, { text: '...' });
-    assert.equal(
-      store.db.prepare('SELECT rowid FROM managed_messages_fts WHERE rowid = ?').get(m1Seq),
-      undefined,
-    );
-    store.updateMessage(m1.id, { text: 'restored searchable payload' });
-    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 1);
-    const rowAfterRestore = store.db
-      .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq FROM managed_messages_fts WHERE rowid = ?')
-      .get(m1Seq) as { rowid: number; message_seq: number } | undefined;
-    assert.deepEqual(
-      rowAfterRestore ? { rowid: rowAfterRestore.rowid, message_seq: rowAfterRestore.message_seq } : undefined,
-      { rowid: m1Seq, message_seq: m1Seq },
-    );
-
     // Delete s1: purges s1 FTS rows by rowid while leaving s2 intact
     assert.equal(store.deleteSession(s1.id), true);
-    assert.equal(store.searchMessageHistory({ query: 'restored', limit: 5 }).length, 0);
+    assert.equal(store.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
     const remainingFts = (
       store.db
         .prepare('SELECT rowid, CAST(message_seq AS INTEGER) AS message_seq, session_id FROM managed_messages_fts')
@@ -2223,7 +2174,6 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
     const seedStore = new ManagedSessionStore({ dbPath });
     let s1Id: string;
     let s2Id: string;
-    let m1Id: string;
     let m1Seq: number;
     let m2Seq: number;
     try {
@@ -2255,7 +2205,6 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
         role: 'assistant',
         text: 'legacy searchable beta',
       });
-      m1Id = m1.id;
       m1Seq = (
         seedStore.db.prepare('SELECT seq FROM managed_messages WHERE id = ?').get(m1.id) as {
           seq: number;
@@ -2306,11 +2255,8 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
         { rowid: m2Seq, message_seq: m2Seq },
       ]);
 
-      // Search, update, and delete all work on migrated rows
+      // Search and delete work on migrated rows
       assert.equal(migratedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 1);
-      migratedStore.updateMessage(m1Id, { text: 'updated after migration gamma' });
-      assert.equal(migratedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 1);
-      assert.equal(migratedStore.searchMessageHistory({ query: 'alpha', limit: 5 }).length, 0);
 
       // Insert an unindexed tail row directly into managed_messages to test incremental MAX(rowid) backfill
       migratedStore.db
@@ -2337,7 +2283,7 @@ test('ManagedSessionStore migrates unaligned legacy FTS5 rows once on startup an
       assert.equal(deltaHits[0]!.messageId, 'mmsg_tail_delta');
 
       assert.equal(reopenedStore.deleteSession(s1Id), true);
-      assert.equal(reopenedStore.searchMessageHistory({ query: 'gamma', limit: 5 }).length, 0);
+      assert.equal(reopenedStore.searchMessageHistory({ query: '东京酒店', limit: 5 }).length, 0);
       assert.equal(reopenedStore.searchMessageHistory({ query: 'beta', limit: 5 }).length, 1);
     } finally {
       reopenedStore.close();
@@ -2415,6 +2361,440 @@ test('ManagedSessionStore FTS5 queries use indexed rowid lookups instead of unin
       searchPlan.some((d) => d.includes('SEARCH m USING INTEGER PRIMARY KEY')),
       `Expected INTEGER PRIMARY KEY lookup on managed_messages, got: ${JSON.stringify(searchPlan)}`,
     );
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore.migrateLegacyPlaintextSecrets migrates and scrubs once secretStore transitions to ready and is idempotent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-session-deferred-migrate-'));
+  const dbPath = join(dir, 'legacy-deferred.sqlite');
+  const legacyApiKey = 'sk-deferred-plaintext-openai-1234';
+  const legacyOAuthAccess = 'deferred_plaintext_oauth_access_5678';
+  const legacyOAuthRefresh = 'deferred_plaintext_oauth_refresh_9012';
+
+  try {
+    // 1. Seed legacy plaintext rows without a secret store
+    const unvaulted = new ManagedSessionStore({ dbPath });
+    try {
+      unvaulted.updateProviderConfig({ provider: 'openai', apiKey: legacyApiKey, setActive: true });
+      unvaulted.setOAuthCredentials('codex', {
+        accessToken: legacyOAuthAccess,
+        refreshToken: legacyOAuthRefresh,
+        accountLabel: 'deferred@example.com',
+        setActive: false,
+      });
+    } finally {
+      unvaulted.close();
+    }
+
+    // 2. Open store while secretStore.isReady() is false (simulating in-flight async DPAPI warmup)
+    let ready = false;
+    const vaultedApiKeys = new Map<string, string>();
+    const vaultedOAuth = new Map<string, { accessToken: string; refreshToken?: string }>();
+    const deferredSecretStore = {
+      isPersistent: true,
+      isReady: () => ready,
+      handles: () => true,
+      get: (providerId: string) => vaultedApiKeys.get(providerId) ?? null,
+      set: (providerId: string, secret: string) => {
+        vaultedApiKeys.set(providerId, secret);
+      },
+      delete: (providerId: string) => {
+        vaultedApiKeys.delete(providerId);
+      },
+      getOAuth: (providerId: string) => vaultedOAuth.get(providerId) ?? null,
+      setOAuth: (providerId: string, tokens: { accessToken: string; refreshToken?: string }) => {
+        vaultedOAuth.set(providerId, { ...tokens });
+      },
+      deleteOAuth: (providerId: string) => {
+        vaultedOAuth.delete(providerId);
+      },
+      listSecrets: () => [
+        ...vaultedApiKeys.values(),
+        ...[...vaultedOAuth.values()].flatMap((p) =>
+          [p.accessToken, p.refreshToken].filter((v): v is string => Boolean(v)),
+        ),
+      ],
+    };
+
+    const store = new ManagedSessionStore({
+      dbPath,
+      secretStore: deferredSecretStore,
+    });
+    try {
+      // Constructor skipped migration because secretStore was not ready yet
+      assert.equal(vaultedApiKeys.size, 0);
+      assert.equal(vaultedOAuth.size, 0);
+      assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+
+      const preRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      assert.equal(
+        preRows.find((r) => r.provider_id === 'openai')?.api_key,
+        legacyApiKey,
+        'legacy plaintext key should remain intact while vault is not ready',
+      );
+
+      // 3. Vault warmup completes -> trigger public migrateLegacyPlaintextSecrets()
+      ready = true;
+      assert.equal(store.migrateLegacyPlaintextSecrets(), true);
+      assert.equal(vaultedApiKeys.get('openai'), legacyApiKey);
+      assert.equal(vaultedOAuth.get('codex')?.accessToken, legacyOAuthAccess);
+      assert.equal(vaultedOAuth.get('codex')?.refreshToken, legacyOAuthRefresh);
+
+      const postRows = store.db
+        .prepare(
+          'SELECT provider_id, api_key, oauth_access_token, oauth_refresh_token FROM provider_credentials',
+        )
+        .all() as Array<{
+        provider_id: string;
+        api_key: string | null;
+        oauth_access_token: string | null;
+        oauth_refresh_token: string | null;
+      }>;
+      for (const row of postRows) {
+        assert.equal(row.api_key, null);
+        assert.equal(row.oauth_access_token, null);
+        assert.equal(row.oauth_refresh_token, null);
+      }
+
+      // 4. Subsequent calls are idempotent no-ops
+      assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+    } finally {
+      store.close();
+    }
+
+    // 5. Calling after close() is a safe no-op
+    assert.equal(store.migrateLegacyPlaintextSecrets(), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore retains pending deltas across transient SQLITE_BUSY/SQLITE_IOERR timer flushes and discards on permanent errors', async () => {
+  const uncaught: unknown[] = [];
+  const unhandled: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  const warnings: unknown[][] = [];
+  const errors: unknown[][] = [];
+  const origWarn = console.warn;
+  const origError = console.error;
+  console.warn = (...args: unknown[]) => warnings.push(args);
+  console.error = (...args: unknown[]) => errors.push(args);
+
+  const store = new ManagedSessionStore({
+    deltaCoalesceWindowMs: 40,
+    liveDeltaCoalesceWindowMs: 40,
+  });
+
+  try {
+    const session = store.createSession({ title: 'Delta Retry Session' });
+    const received: Array<{ seq: number; type: string; delta?: string }> = [];
+    store.subscribe((ev) => {
+      received.push({
+        seq: ev.seq,
+        type: ev.type,
+        delta: 'delta' in ev ? (ev.delta as string) : undefined,
+      });
+    }, { sessionId: session.id });
+
+    // Leading-edge flush consumes cooldown so subsequent deltas buffer into pendingDeltasBySession
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'lead-',
+    });
+    assert.equal(received.length, 1);
+    assert.equal(received[0]!.delta, 'lead-');
+
+    const internal = store as unknown as {
+      stmtInsertEvent: { run: (...args: unknown[]) => unknown };
+      pendingDeltasBySession: Map<string, { entries: unknown[]; bytes: number }>;
+    };
+    const origRun = internal.stmtInsertEvent.run.bind(internal.stmtInsertEvent);
+    let busyFailuresLeft = 1;
+    let ioerrFailuresLeft = 1;
+    let permFailureLeft = 0;
+    let resolveBusyFired!: () => void;
+    const busyFired = new Promise<void>((res) => {
+      resolveBusyFired = res;
+    });
+
+    internal.stmtInsertEvent.run = (...args: unknown[]) => {
+      if (busyFailuresLeft > 0) {
+        busyFailuresLeft -= 1;
+        if (busyFailuresLeft === 0) {
+          resolveBusyFired();
+        }
+        const err = new Error('SQLITE_BUSY: database is locked') as Error & { errcode: number };
+        err.errcode = 5;
+        throw err;
+      }
+      if (ioerrFailuresLeft > 0) {
+        ioerrFailuresLeft -= 1;
+        const err = new Error('SQLITE_IOERR: disk I/O error') as Error & { errcode: number };
+        err.errcode = 10;
+        throw err;
+      }
+      if (permFailureLeft > 0) {
+        permFailureLeft -= 1;
+        const err = new Error('SQLITE_FULL: database or disk is full') as Error & { errcode: number };
+        err.errcode = 13;
+        throw err;
+      }
+      return origRun(...args);
+    };
+
+    // Enqueue two distinct delta types so flushPendingDeltas uses runInSavepoint
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'part1-',
+    });
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'think1',
+    });
+
+    // Wait deterministically for first timer fire (fails with SQLITE_BUSY), then append another delta while retained
+    let busyTimeout: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        busyFired,
+        new Promise<never>((_, reject) => {
+          busyTimeout = setTimeout(() => reject(new Error('Timed out waiting for SQLITE_BUSY flush')), 2000);
+        }),
+      ]);
+    } finally {
+      if (busyTimeout !== null) clearTimeout(busyTimeout);
+    }
+    assert.equal(busyFailuresLeft, 0);
+    assert.ok(
+      internal.pendingDeltasBySession.has(session.id),
+      'Pending deltas must remain buffered after transient flush error',
+    );
+    store.enqueueDeltaEvent({
+      type: 'thought.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: '-think2',
+    });
+
+    // Wait for backoff retries (50ms + 100ms) to clear SQLITE_IOERR and commit
+    const deadline = Date.now() + 2000;
+    while (internal.pendingDeltasBySession.has(session.id) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.equal(ioerrFailuresLeft, 0);
+    assert.equal(internal.pendingDeltasBySession.has(session.id), false);
+    assert.ok(warnings.length >= 2, `Expected >= 2 transient warnings, got ${warnings.length}`);
+
+    const replayed = store.listEventsAfter(0, session.id);
+    const replayedDeltas = replayed.filter(
+      (ev) => ev.type === 'text.delta' || ev.type === 'thought.delta',
+    );
+    assert.deepEqual(
+      replayedDeltas.map((ev) => ({
+        type: ev.type,
+        delta: 'delta' in ev ? ev.delta : undefined,
+      })),
+      [
+        { type: 'text.delta', delta: 'lead-' },
+        { type: 'text.delta', delta: 'part1-' },
+        { type: 'thought.delta', delta: 'think1-think2' },
+      ],
+    );
+    // Monotonic seq preserved
+    for (let i = 1; i < replayed.length; i += 1) {
+      assert.ok(replayed[i]!.seq > replayed[i - 1]!.seq);
+    }
+    assert.equal(received.length, 3);
+
+    // Non-transient error (SQLITE_FULL) logs error and drops unflushable buffer without crashing.
+    // First consume the leading-edge cooldown so the next delta is guaranteed to buffer for the timer flush.
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't2',
+      delta: 'perm-lead-',
+    });
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't2',
+      delta: 'drop-me',
+    });
+    assert.equal(
+      internal.pendingDeltasBySession.has(session.id),
+      true,
+      'Expected second delta within coalesce window to buffer for timer flush',
+    );
+    permFailureLeft = 1;
+    const permDeadline = Date.now() + 2000;
+    while (
+      (permFailureLeft > 0 || internal.pendingDeltasBySession.has(session.id)) &&
+      Date.now() < permDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(permFailureLeft, 0);
+    assert.equal(internal.pendingDeltasBySession.has(session.id), false);
+    assert.ok(errors.length >= 1, 'Expected permanent flush failure to be logged');
+  } finally {
+    store.close();
+    console.warn = origWarn;
+    console.error = origError;
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
+  assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
+});
+
+test('ManagedSessionStore isolates throwing event subscribers on global and session channels during flush timers', async () => {
+  const uncaught: unknown[] = [];
+  const unhandled: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaught.push(err);
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  const errors: unknown[][] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => errors.push(args);
+
+  const store = new ManagedSessionStore({
+    deltaCoalesceWindowMs: 40,
+    liveDeltaCoalesceWindowMs: 40,
+  });
+
+  try {
+    const session = store.createSession({ title: 'Subscriber Isolation' });
+    const globalReceived: string[] = [];
+    const sessionReceived: string[] = [];
+
+    // Register throwing listeners BEFORE healthy listeners on both channels
+    store.subscribe(() => {
+      throw new Error('global subscriber boom');
+    });
+    store.subscribe((ev) => {
+      if ('delta' in ev && typeof ev.delta === 'string') {
+        globalReceived.push(ev.delta);
+      }
+    });
+    store.subscribe(() => {
+      throw new Error('session subscriber boom');
+    }, { sessionId: session.id });
+    store.subscribe((ev) => {
+      if ('delta' in ev && typeof ev.delta === 'string') {
+        sessionReceived.push(ev.delta);
+      }
+    }, { sessionId: session.id });
+
+    // Leading-edge synchronous emit
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'first',
+    });
+    // Coalesced timer-driven emit
+    store.enqueueDeltaEvent({
+      type: 'text.delta',
+      sessionId: session.id,
+      turnId: 't1',
+      delta: 'second',
+    });
+
+    const deadline = Date.now() + 2000;
+    while (
+      (globalReceived.length < 2 || sessionReceived.length < 2) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.deepEqual(globalReceived, ['first', 'second']);
+    assert.deepEqual(sessionReceived, ['first', 'second']);
+    assert.ok(errors.length >= 4, `Expected subscriber errors to be logged, got ${errors.length}`);
+  } finally {
+    store.close();
+    console.error = origError;
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.deepEqual(uncaught, [], 'Expected no uncaughtException events');
+  assert.deepEqual(unhandled, [], 'Expected no unhandledRejection events');
+});
+
+test('ManagedSessionStore supports main vs task virtual desktops, slot allocation, close/reopen, and excludeSessionIds claiming', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const main1 = store.getOrCreateMainSession();
+    const main2 = store.getOrCreateMainSession();
+    assert.equal(main1.id, main2.id);
+    assert.equal(main1.sessionKind, 'main');
+    assert.equal(main1.desktopSlot, 0);
+
+    const d1 = store.createSession({ title: 'Task 1', sessionKind: 'task', parentSessionId: main1.id });
+    const d2 = store.createSession({ title: 'Task 2', sessionKind: 'task', parentSessionId: main1.id });
+    assert.equal(d1.sessionKind, 'task');
+    assert.equal(d1.desktopSlot, 1);
+    assert.equal(d1.parentSessionId, main1.id);
+    assert.equal(d2.desktopSlot, 2);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => [s.id, s.desktopSlot]),
+      [
+        [d1.id, 1],
+        [d2.id, 2],
+      ],
+    );
+
+    // Closing Desktop 1 removes it from open task desktops while preserving history
+    const closed1 = store.closeDesktopSession(d1.id);
+    assert.ok(closed1?.desktopClosedAt);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => s.id),
+      [d2.id],
+    );
+    assert.ok(store.getSession(d1.id));
+
+    // Reopening Desktop 1 restores it with a fresh slot
+    const reopened1 = store.reopenDesktopSession(d1.id);
+    assert.equal(reopened1?.desktopClosedAt ?? null, null);
+    assert.equal(reopened1?.desktopSlot, 1);
+    assert.deepEqual(
+      store.listOpenTaskDesktops().map((s) => s.id),
+      [d1.id, d2.id],
+    );
+
+    // claimNextReadyTask skips busy sessions when excludeSessionIds is provided
+    const tUrgentD1 = store.enqueueTask({ sessionId: d1.id, prompt: 'Urgent on D1', priority: 'URGENT' });
+    const tMedD2 = store.enqueueTask({ sessionId: d2.id, prompt: 'Medium on D2', priority: 'MEDIUM' });
+    const claimedWhileD1Busy = store.claimNextReadyTask(Date.now(), { excludeSessionIds: [d1.id] });
+    assert.equal(claimedWhileD1Busy?.id, tMedD2.id);
+    const claimedOnceD1Free = store.claimNextReadyTask(Date.now());
+    assert.equal(claimedOnceD1Free?.id, tUrgentD1.id);
   } finally {
     store.close();
   }

@@ -4,7 +4,6 @@ import {
   redactSecretText,
   redactStructuredValue,
   type RedactSecretTextOptions,
-  type RedactStructuredValueOptions,
 } from '@hi0/managed-agent';
 import {
   cropRgbaImage,
@@ -19,7 +18,6 @@ export {
   redactSecretText,
   redactStructuredValue,
   type RedactSecretTextOptions,
-  type RedactStructuredValueOptions,
 };
 
 export interface SensitiveFieldMeta {

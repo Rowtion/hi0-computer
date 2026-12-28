@@ -7,6 +7,7 @@ import {
   Globe,
   Image as ImageIcon,
   LayoutGrid,
+  Maximize2,
   RotateCcw,
   Settings,
   Terminal,
@@ -14,11 +15,17 @@ import {
 } from 'lucide-react';
 import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { sanitizeCustomWidgetHtml } from '@hi0/protocol';
+import {
+  ARTIFACT_IFRAME_ALLOW,
+  getArtifactIframeSandbox,
+  isDedicatedArtifactSubdomainUrl,
+} from '../artifacts/artifact-url-helpers';
+import { useArtifactsList } from '../artifacts/artifacts-list-store';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
-import { DropdownMenu, InertLayer } from '../ui';
+import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
 import type { Hi0UiHostActionHandlers } from './intelligent-ui-actions';
 import {
@@ -50,6 +57,7 @@ export interface DesktopWidgetLayerProps {
   onOpenAllApps: () => void;
   onLaunchAppById: (appId: string) => void;
   onOpenUrl: (url: string) => void;
+  onOpenArtifact?: (artifactId: string, title?: string, previewUrl?: string | null) => void;
 }
 
 const SLOTS: readonly DesktopWidgetSlot[] = [
@@ -129,11 +137,42 @@ export function DesktopWidgetLayer({
   onOpenAllApps,
   onLaunchAppById,
   onOpenUrl,
+  onOpenArtifact,
 }: DesktopWidgetLayerProps) {
   const { t, locale } = useI18n();
   const [now, setNow] = useState(() => new Date());
   const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
   const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
+  const artifactsList = useArtifactsList();
+  const [artifactPreviewById, setArtifactPreviewById] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const missingIds = widgets
+      .filter((w) => w.kind === 'artifact-card' && w.artifactId)
+      .map((w) => w.artifactId!)
+      .filter(
+        (id) =>
+          !artifactPreviewById[id] &&
+          !artifactsList.some((a) => a.id === id && Boolean(a.previewUrl)),
+      );
+    if (missingIds.length === 0) return;
+    let cancelled = false;
+    void import('../artifacts/artifact-api').then(({ getArtifactDetail }) => {
+      if (cancelled) return;
+      for (const id of missingIds) {
+        void getArtifactDetail(id).then((detail) => {
+          if (!cancelled && detail?.previewUrl) {
+            setArtifactPreviewById((prev) =>
+              prev[id] === detail.previewUrl ? prev : { ...prev, [id]: detail.previewUrl! },
+            );
+          }
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [artifactPreviewById, artifactsList, widgets]);
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
@@ -446,6 +485,33 @@ export function DesktopWidgetLayer({
           </div>
         );
       }
+
+      case 'artifact-card': {
+        const artId = w.artifactId;
+        const listed = artId ? artifactsList.find((a) => a.id === artId) : null;
+        const previewUrl = (artId ? artifactPreviewById[artId] : null) ?? listed?.previewUrl ?? null;
+        if (!artId || !previewUrl) {
+          return (
+            <div className="hi0-dwidget__artifact-empty">
+              <span>{w.title || artId || 'Artifact'}</span>
+            </div>
+          );
+        }
+        return (
+          <iframe
+            title={w.title || listed?.title || artId}
+            src={previewUrl}
+            sandbox={getArtifactIframeSandbox(previewUrl)}
+            allow={
+              isDedicatedArtifactSubdomainUrl(previewUrl)
+                ? ARTIFACT_IFRAME_ALLOW
+                : undefined
+            }
+            className="hi0-dwidget__artifact-iframe"
+            style={{ height: w.height ?? 480 }}
+          />
+        );
+      }
     }
   };
 
@@ -483,6 +549,23 @@ export function DesktopWidgetLayer({
                   }}
                 >
                   <div className="hi0-dwidget__actions">
+                    {w.kind === 'artifact-card' && w.artifactId && onOpenArtifact ? (
+                      <ChromeButton
+                        type="button"
+                        className="hi0-dwidget__slot-btn hi0-icon-hit-24"
+                        data-action="open-artifact-workbench"
+                        aria-label={w.title || w.artifactId}
+                        title={w.title || w.artifactId}
+                        onClick={() => {
+                          const listed = artifactsList.find((a) => a.id === w.artifactId);
+                          const url =
+                            artifactPreviewById[w.artifactId!] ?? listed?.previewUrl ?? null;
+                          onOpenArtifact(w.artifactId!, w.title || listed?.title, url);
+                        }}
+                      >
+                        <Maximize2 size={11.5} aria-hidden="true" />
+                      </ChromeButton>
+                    ) : null}
                     <DropdownMenu.Root
                       open={slotPickerOpen}
                       onOpenChange={(nextOpen) => setSlotPickerWidgetId(nextOpen ? w.id : null)}
@@ -509,7 +592,6 @@ export function DesktopWidgetLayer({
                             align="end"
                             sideOffset={6}
                             collisionPadding={10}
-                            style={{ zIndex: 4300 }}
                           >
                             <DropdownMenu.RadioGroup
                               className="hi0-dwidget__slot-picker-grid"

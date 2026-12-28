@@ -1,6 +1,15 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  promises as fsPromises,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cpus as osCpus, homedir as osHomedir, tmpdir as osTmpdir, totalmem as osTotalmem } from 'node:os';
 import { dirname, extname, join, normalize, relative, resolve } from 'node:path';
@@ -10,6 +19,7 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_HI0_HUB_PORT,
   HubClientCommandSchema,
+  parseStrictControlJson,
   type ControlState,
   type HubClientCommand,
   type HubServerEvent,
@@ -35,7 +45,14 @@ import {
 } from './arbiter.js';
 import { AudioMux } from './audio-mux.js';
 import { CodeModeDispatcher } from './code-mode-bridge.js';
-import { CODE_MODE_MCP_TOOL_DEFINITIONS } from './code-mode-mcp.js';
+import {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
+} from './code-mode-mcp.js';
+import {
+  ArtifactService,
+  createArtifactAgentTools,
+  createArtifactHubRouteHandler,
+} from './artifacts/index.js';
 import type { CftInstallerLike } from './cft-installer.js';
 import {
   computeExternalAgentIdleYieldMs,
@@ -57,8 +74,10 @@ import {
 } from './egress-proxy.js';
 import {
   attachServerErrorGuard,
+  broadcastWebSocketSafely,
   guardProxySocket,
   listenServerSafely,
+  sendWebSocketSafely,
   spawnDetachedSafely,
 } from './emitter-lifecycle.js';
 import {
@@ -97,13 +116,13 @@ import {
   sanitizeDegradedMessage,
   type DegradedSubsystemEntry,
 } from './lifecycle.js';
-import { shutdownPngWorker } from './redaction.js';
+import { redactSecretText, shutdownPngWorker } from './redaction.js';
 import { createMcpActionRunner } from './mcp-action-runner.js';
 import {
   buildMcpAppResourceDescriptors,
   createMcpAppLiveController,
   McpViewerGrantStore,
-  readHi0McpAppResourceByUri,
+  readHi0McpAppResourceByUriAsync,
   type McpAppHostProfile,
   type McpViewerGrant,
 } from './mcp-app.js';
@@ -136,7 +155,13 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
-import { createManagedAgentHost, type DefaultManagedBackendHooks, type ManagedAgentBackend, type ManagedAgentBackendFactoryContext } from './managed-agent-host.js';
+import {
+  convertMcpToolResponseToFxResult,
+  createManagedAgentHost,
+  type DefaultManagedBackendHooks,
+  type ManagedAgentBackend,
+  type ManagedAgentBackendFactoryContext,
+} from './managed-agent-host.js';
 import {
   createConnectorSubsystem,
   type CreateConnectorSubsystemOptions,
@@ -145,11 +170,16 @@ import { createConnectorRouteController } from './routes/connector-routes.js';
 import { createManagedAgentRouteController } from './routes/managed-agent-routes.js';
 import { GeminiKeyVault, type GeminiKeyVaultOptions } from './gemini-key-vault.js';
 import { ProviderSecretVault } from './provider-secret-vault.js';
+import { proxyFetch } from './proxy-fetch.js';
 import { createGeminiKeyRouteController } from './routes/gemini-key-routes.js';
 import {
   createManagedLiveWebSocketController,
   type ManagedLiveWebSocketController,
 } from './managed-live-ws.js';
+import {
+  createLiveReflexActuators,
+  type ReflexPointerActionEvent,
+} from './managed-live-reflex.js';
 import {
   createHi0SystemSettingsTool,
   executeHi0SystemControl,
@@ -294,6 +324,9 @@ export function isAllowedViewerApiRoute(
   if (pathname === '/api/outputs' || pathname.startsWith('/api/outputs/')) {
     return isRead || (m === 'POST' && pathname === '/api/outputs' && canControl);
   }
+  if (pathname === '/api/artifacts' || pathname.startsWith('/api/artifacts/')) {
+    return isRead || canControl;
+  }
   if (m === 'POST' && pathname === '/api/workspace/input') {
     return canControl;
   }
@@ -384,6 +417,7 @@ export type VmController = McpVmController & {
   memory?: string;
   vmName?: string;
   launcherPort?: number;
+  audioPort?: number;
   getLauncherAuthHeaders?: () => Record<string, string>;
   runtime?: VmRuntimeKind;
   guestArch?: GuestArch;
@@ -458,6 +492,13 @@ export interface HubServerOptions {
   allowLoopbackEgressForTest?: boolean;
   /** Test-only DNS lookup override on HostEgressProxy. */
   egressProxyLookupImpl?: DnsLookupFn;
+  /** Test-only hook exposing Hub control/activity WebSocket servers and client sets for fault injection. */
+  onHubWebSocketsForTest?: (ws: {
+    controlWss: WebSocketServer;
+    activityWss: WebSocketServer;
+    controlClients: Set<WebSocket>;
+    activityClients: Set<WebSocket>;
+  }) => void;
   /** Optional sink for native desktop shell control commands (`__HI0_SHELL_CMD__ ...`). */
   onShellCommand?: (line: string) => void;
   openInFinder?: (args: string[]) => Promise<void>;
@@ -640,13 +681,10 @@ async function readJsonBody(
   }
   const text = Buffer.concat(chunks).toString('utf8').trim();
   if (!text) return {};
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const err = new Error('JSON body must be an object') as Error & { statusCode?: number };
-    err.statusCode = 400;
-    throw err;
-  }
-  return parsed as Record<string, unknown>;
+  return parseStrictControlJson<Record<string, unknown>>(text, {
+    maxBytes,
+    requireObject: true,
+  });
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -656,6 +694,39 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+export function extractBootstrapReadiness(
+  snap: RuntimeBootstrapSnapshot,
+): RuntimeBootstrapReadiness {
+  return {
+    phase: snap.phase,
+    ready: Boolean(snap.ready),
+    percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
+    needsReboot: Boolean(snap.needsReboot),
+    error: snap.error ?? null,
+    errorCode: snap.errorCode ?? null,
+    runtimeEngine: snap.runtimeEngine,
+    containerDownloadUrl: snap.containerDownloadUrl,
+  };
+}
+
+export function sameBootstrapReadiness(
+  a: RuntimeBootstrapReadiness | null,
+  b: RuntimeBootstrapReadiness | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.phase === b.phase &&
+    a.ready === b.ready &&
+    a.percent === b.percent &&
+    a.needsReboot === b.needsReboot &&
+    a.error === b.error &&
+    a.errorCode === b.errorCode &&
+    a.runtimeEngine === b.runtimeEngine &&
+    a.containerDownloadUrl === b.containerDownloadUrl
+  );
 }
 
 export async function createHubServer(options: HubServerOptions = {}) {
@@ -797,7 +868,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
 
   const arbiter = new InputArbiter();
-  const activeMcpToolDefinitions = CODE_MODE_MCP_TOOL_DEFINITIONS;
+  const activeMcpToolDefinitions = ALL_EXTERNAL_MCP_TOOL_DEFINITIONS;
   const activeCodeModeAborts = new Set<AbortController>();
   const resolveCodeModeSpawnSpec = () =>
     options.codeModeSpawnSpec ??
@@ -832,11 +903,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   function broadcastControlEvent(event: HubServerEvent): void {
     const payload = JSON.stringify(event);
-    for (const client of controlClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
+    broadcastWebSocketSafely(controlClients, payload, {
+      subsystem: 'hub-server',
+      operation: 'ws.control.broadcast',
+      detail: `event=${event.type}`,
+    });
     if (event.type === 'session.state' && !isExplicitPrivacyTakeoverActive(arbiter)) {
       managedAgentHostRef?.nudgeScheduler();
     }
@@ -844,11 +915,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
   function broadcastActivityEvent(event: ActivityStreamEvent): void {
     const payload = JSON.stringify(event);
-    for (const client of activityClients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
-    }
+    broadcastWebSocketSafely(activityClients, payload, {
+      subsystem: 'hub-server',
+      operation: 'ws.activity.broadcast',
+      detail: `event=${event.type}`,
+    });
   }
 
   let getExternalTakeoverDeadlineAtRef: (() => number | null) | null = null;
@@ -889,17 +960,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return { vmRunning, waylandReady, lifecycleState };
   }
 
-  function extractBootstrapReadiness(snap: RuntimeBootstrapSnapshot): RuntimeBootstrapReadiness {
-    return {
-      phase: snap.phase,
-      ready: Boolean(snap.ready),
-      percent: typeof snap.percent === 'number' && Number.isFinite(snap.percent) ? snap.percent : 0,
-      needsReboot: Boolean(snap.needsReboot),
-      error: snap.error ?? null,
-      errorCode: snap.errorCode ?? null,
-    };
-  }
-
   function sameVmReadiness(a: RuntimeVmReadiness | null, b: RuntimeVmReadiness | null): boolean {
     if (a === b) return true;
     if (!a || !b) return false;
@@ -907,22 +967,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
       a.vmRunning === b.vmRunning &&
       a.waylandReady === b.waylandReady &&
       a.lifecycleState === b.lifecycleState
-    );
-  }
-
-  function sameBootstrapReadiness(
-    a: RuntimeBootstrapReadiness | null,
-    b: RuntimeBootstrapReadiness | null,
-  ): boolean {
-    if (a === b) return true;
-    if (!a || !b) return false;
-    return (
-      a.phase === b.phase &&
-      a.ready === b.ready &&
-      a.percent === b.percent &&
-      a.needsReboot === b.needsReboot &&
-      a.error === b.error &&
-      a.errorCode === b.errorCode
     );
   }
 
@@ -1284,10 +1328,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
   }
 
+  let artifactServiceRef: ArtifactService | null = null;
   const workspacePreview = createWorkspacePreviewController({
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir || null,
     getTheme: () => currentTheme ?? 'dark',
     getLocale: () => (systemPreferences.language === 'zh-Hans' ? 'zh-Hans' : 'en'),
+    handleArtifactHttp: (req, res, url) =>
+      artifactServiceRef ? artifactServiceRef.handlePreviewHttp(req, res, url) : false,
+    isAllowedArtifactPathname: (rawPathname) =>
+      artifactServiceRef ? artifactServiceRef.isAllowedPreviewPathname(rawPathname) : false,
   });
 
   let devPortProxyRef: DevPortProxyManager | null = null;
@@ -1491,18 +1540,30 @@ export async function createHubServer(options: HubServerOptions = {}) {
     return null;
   }
 
-  function collectExternalAgentAccessSnapshot(extra?: {
+  async function collectExternalAgentAccessSnapshot(extra?: {
     removedClients?: string[];
     removedSkills?: string[];
-  }): ExternalAgentAccessStatus {
+  }): Promise<ExternalAgentAccessStatus> {
     const enabled = systemPreferences.externalAgentAccess !== false;
     const hubBase = `http://${host}:${actualPort ?? port}`;
     const homeDir = options.hostHomeDir ?? osHomedir();
-    const clients = getHostMcpRegistry().listClients();
+    const skillTargets = resolveSkillInstallTargets(homeDir);
+    const [clients, skillChecks] = await Promise.all([
+      getHostMcpRegistry().listClientsAsync(),
+      Promise.all(
+        skillTargets.map(async (dir) => {
+          try {
+            await fsPromises.access(join(dir, 'SKILL.md'));
+            return dir;
+          } catch {
+            return null;
+          }
+        }),
+      ),
+    ]);
     const detectedClients = clients.filter((c) => c.detected).map((c) => c.id);
     const provisionedClients = clients.filter((c) => c.configured).map((c) => c.id);
-    const skillTargets = resolveSkillInstallTargets(homeDir);
-    const installedSkills = skillTargets.filter((dir) => existsSync(join(dir, 'SKILL.md')));
+    const installedSkills = skillChecks.filter((dir): dir is string => dir !== null);
     return {
       enabled,
       endpoint: `${hubBase}/mcp`,
@@ -1516,7 +1577,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     };
   }
 
-  function syncExternalAgentAccess(enabledOverride?: boolean): ExternalAgentAccessStatus {
+  async function syncExternalAgentAccess(enabledOverride?: boolean): Promise<ExternalAgentAccessStatus> {
     const nextEnabled =
       typeof enabledOverride === 'boolean'
         ? enabledOverride
@@ -2212,6 +2273,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     activityLog,
     activeCodeModeAborts,
     getMcpRuntime: () => mcpRuntime,
+    getArtifactService: () => artifactServiceRef,
     getHostBrowser: () => hostBrowserInstance,
     getHostBrowserBridge: () => hostBrowserRoutes.getRuntimeBridge(),
     getDevPortProxy: () => devPortProxyRef,
@@ -2268,6 +2330,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
           x: cx,
           y: cy,
           action: cursor.kind,
+          ...(cursor.sessionId ? { sessionId: cursor.sessionId } : {}),
+          ...(cursor.client ? { client: cursor.client } : {}),
+          ...(cursor.targetId ? { targetId: cursor.targetId } : {}),
         });
       }
     },
@@ -2286,12 +2351,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
           ? options.vm.launcherPort
           : null,
       getLauncherAuthHeaders: () => options.vm?.getLauncherAuthHeaders?.() ?? {},
+      getReservedPorts: () =>
+        typeof options.vm?.audioPort === 'number' && options.vm.audioPort > 0
+          ? [options.vm.audioPort]
+          : [],
       getHubPort: () => actualPort ?? port,
       configFilePath: options.baseDataDir
         ? resolveDevPortsConfigPath(options.baseDataDir)
         : undefined,
     });
   devPortProxyRef = devPortProxy;
+  let audioMuxRef: AudioMux | null = null;
 
   const healGuestRelaysAfterVmRestart = () => {
     shellRuns.cancelAllRunning();
@@ -2301,6 +2371,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     void getOrCreateCodeModeDispatcher()?.warmup();
     options.vm?.invalidateStatusCache?.();
     void options.vm?.warmupShellDispatcher?.();
+    audioMuxRef?.refreshUpstream();
     void applyAndRecordEgressPolicy({
       mode: systemPreferences.network.mode,
       allowedDomains: systemPreferences.network.allowedDomains,
@@ -2362,7 +2433,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       buildResourceDescriptors: () =>
         buildMcpAppResourceDescriptors(getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
       readAppResource: (uri) =>
-        readHi0McpAppResourceByUri(uri, getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
+        readHi0McpAppResourceByUriAsync(uri, getMcpAppHttpOrigin(), getMcpAppExtraFrameOrigins()),
       handleEntrypointLaunch: mcpAppLive.handleEntrypointLaunch,
       revokeSession: (sid) => {
         mcpViewerGrants.revokeSession(sid);
@@ -2623,6 +2694,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getOrbStyle: () => desktopBridgeRef?.getDesktopCustomization().orbStyle ?? null,
     updateOrbStyle: (patch) =>
       desktopBridgeRef?.updateDesktopCustomization({ orbStyle: patch }).orbStyle ?? null,
+    getShellStyle: () => desktopBridgeRef?.getDesktopCustomization().shellStyle ?? null,
+    updateShellStyle: ({ reset, ...shellPatch }) =>
+      desktopBridgeRef?.updateDesktopCustomization({
+        ...(reset ? { resetShellStyle: true } : {}),
+        ...(Object.keys(shellPatch).length > 0 ? { shellStyle: shellPatch } : {}),
+      }).shellStyle ?? null,
     openSettingsRoute: (route, source) => {
       seq += 1;
       broadcastControlEvent({
@@ -2762,6 +2839,43 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ...(previewUrl ? { previewUrl } : {}),
     };
   };
+  const emitBuiltinAgentCursor = (ev: ReflexPointerActionEvent): void => {
+    const cleanSummary = redactSecretText(ev.summary).replace(/\s+/g, ' ').trim().slice(0, 56);
+    if (!cleanSummary) return;
+    broadcastActivityEvent({
+      type: 'activity.highlight',
+      actionId: `builtin_cursor_${Date.now()}_${randomUUID().slice(0, 6)}`,
+      userId: 'hi0-builtin',
+      userDisplayName: 'Hi0',
+      userColor: '#3888f0',
+      tier: 'T1',
+      tool: ev.tool ?? 'ui_pointer',
+      summary: cleanSummary,
+      highlight: {
+        x: ev.x,
+        y: ev.y,
+        width: ev.width ?? 0,
+        height: ev.height ?? 0,
+        ...(ev.from ? { from: ev.from } : {}),
+        ...(ev.to ? { to: ev.to } : {}),
+        space: 'viewport_logical',
+        kind: ev.kind,
+        windowKey: ev.windowKey,
+        durationMs: ev.durationMs ?? 2400,
+        ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
+        ...(ev.client ? { client: ev.client } : {}),
+        ...(ev.targetId ? { targetId: ev.targetId } : {}),
+      },
+    });
+  };
+  const hubReflexActuators = createLiveReflexActuators({
+    arbiter,
+    vm: options.vm,
+    hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
+    getShadow: () => shadow,
+    getUiLanguage: () => systemPreferences.language,
+    onPointerAction: emitBuiltinAgentCursor,
+  });
   const hubSharedCapabilities = createHubSharedCapabilities({
     dataDir: options.baseDataDir,
     getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
@@ -2769,6 +2883,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
       managedAgentHostRef?.resolveLiveVoiceCredentials(sid) ?? null,
     getHostBrowser: () => hostBrowserRoutes.getRuntimeBridge(),
     getShadow: () => shadow,
+    reflexActuators: hubReflexActuators,
+    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+      if (!artifactServiceRef) return null;
+      const pub = await artifactServiceRef.publish({
+        ...(artifactId ? { id: artifactId } : {}),
+        title: title || 'Interactive App',
+        html,
+        agent: 'hi0-builtin',
+        openOnStage: true,
+        sessionId,
+      });
+      return {
+        artifactId: pub.artifact.id,
+        version: pub.version.n,
+        ...(pub.previewUrl ? { previewUrl: pub.previewUrl } : {}),
+        title: pub.artifact.title,
+      };
+    },
     getPlaybackVolume: () => livePlaybackVolume,
     setPlaybackVolume: (volume) => {
       livePlaybackVolume = volume;
@@ -2790,11 +2922,21 @@ export async function createHubServer(options: HubServerOptions = {}) {
       });
     },
     broadcastStageControl: (payload) => {
+      if (payload.action === 'clear_deliverables') {
+        managedLiveWsRef?.abortSyntheses();
+      } else if (payload.action === 'dismiss_deliverable') {
+        managedLiveWsRef?.abortSyntheses({
+          ...(payload.outputId ? { outputId: payload.outputId } : {}),
+          ...(payload.title ? { title: payload.title } : {}),
+        });
+      }
       seq += 1;
       broadcastControlEvent({
         type: 'ui.stage_control',
         seq,
         action: payload.action,
+        ...(payload.outputId ? { outputId: payload.outputId } : {}),
+        ...(payload.title ? { title: payload.title } : {}),
         ...(payload.volume !== undefined ? { volume: payload.volume } : {}),
         ...(payload.muted !== undefined ? { muted: payload.muted } : {}),
         ...(payload.source ? { source: payload.source } : {}),
@@ -2816,6 +2958,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
         `[Timer Fired] The timer/reminder "${timer.label}" just went off! Briefly announce it to the user right now.`,
       );
     },
+    scheduledTasks: (input) =>
+      managedAgentHostRef?.executeScheduledTasksTool(input) ?? {
+        ok: false,
+        error: 'managed_agent_host_unavailable',
+      },
     recallHistory: (input) => managedAgentHostRef?.searchHistory?.(input) ?? [],
     rememberPreference: (input) =>
       managedAgentHostRef?.updateUserProfile?.(input) ?? {
@@ -2833,8 +2980,145 @@ export async function createHubServer(options: HubServerOptions = {}) {
     geminiKeyVault,
     ...options.geminiKeyVaultOptions,
   });
-  void geminiKeyVault.warmupAsync();
-  void providerSecretVault.warmupAsync();
+  const geminiWarmupPromise = geminiKeyVault.warmupAsync();
+  const providerWarmupPromise = providerSecretVault.warmupAsync();
+
+  const artifactService = new ArtifactService({
+    getSpaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+    resolveAllowedSourceFile: (rawPath) => {
+      const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
+      if (!wsRoot) return null;
+      const normalized = rawPath.replace(/^\/workspace\/?/, '').trim();
+      if (!normalized) return null;
+      return resolveSafeSpacePath(wsRoot, normalized, getEffectiveSpaceRoots());
+    },
+    getPreviewOrigin: () => workspacePreview.getOrigin(),
+    getTheme: () => currentTheme ?? 'dark',
+    inspectOffscreenPageUrl: async (url, inspectOpts) => {
+      if (
+        !hostBrowserRoutes.isEnabled() ||
+        !hostBrowserInstance ||
+        typeof hostBrowserInstance.inspectOffscreenPageUrl !== 'function' ||
+        !hostBrowserInstance.isAvailable()
+      ) {
+        return null;
+      }
+      return hostBrowserInstance.inspectOffscreenPageUrl(url, inspectOpts);
+    },
+    runSample: async (sampleReq) => {
+      if (!managedAgentHostRef) {
+        throw new Error('Managed Agent host is unavailable for Artifact AI sampling.');
+      }
+      return managedAgentHostRef.sampleArtifactText({
+        input: sampleReq.input,
+        system: sampleReq.system,
+        modelTier: sampleReq.modelTier,
+        json: sampleReq.json,
+        onDelta: (delta) => sampleReq.onDelta(delta),
+        signal: sampleReq.signal,
+      });
+    },
+    execInContainer: options.vm?.execShell
+      ? async (command, execOpts) => {
+          const r = await options.vm!.execShell!(command, {
+            cwd: '/workspace',
+            timeoutMs: execOpts?.timeoutMs ?? 15_000,
+          });
+          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+        }
+      : undefined,
+    openGuestTunnel: (guestPort) => devPortProxy.openTunnel(guestPort),
+    isContainerOnline: () => Boolean(options.vm && options.vm.getCachedVmRunning?.() !== false),
+    onBroadcastSpatialArtifact: (payload) => {
+      const isZhUi = systemPreferences.language !== 'en';
+      emitBuiltinAgentCursor({
+        summary: isZhUi
+          ? `生成「${payload.title.slice(0, 22)}」`
+          : `Opening "${payload.title.slice(0, 22)}"`,
+        tool: 'ui_pointer',
+        windowKey: 'stage',
+        kind: 'move',
+        x: 680,
+        y: 220,
+        durationMs: 2200,
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+      });
+      seq += 1;
+      broadcastControlEvent({
+        type: 'ui.spatial_deliverable',
+        seq,
+        ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+        outputId: `art_${payload.artifactId}`,
+        kind: 'html',
+        title: payload.title,
+        status: 'completed',
+        previewUrl: payload.previewUrl,
+        artifactId: payload.artifactId,
+        artifactVersion: payload.version,
+        final: true,
+        timestamp: Date.now(),
+        source: 'artifact',
+      });
+    },
+  });
+  artifactServiceRef = artifactService;
+
+  const artifactAgentTools = createArtifactAgentTools({
+    runMcpTool,
+    convertResult: convertMcpToolResponseToFxResult,
+    getWorkspaceDir: () => currentSpaceState.spaceDir || options.workspaceDir,
+  });
+
+  const handleArtifactRoutes = createArtifactHubRouteHandler({
+    service: artifactService,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    dispatchRefinementToManagedAgent: async ({ artifactId, version, instruction, anchor }) => {
+      if (!managedAgentHostRef) {
+        return { ok: false, error: 'Managed Agent host is not available.' };
+      }
+      if (!managedAgentHostRef.getStatus().configured) {
+        return { ok: false, error: 'Please configure an AI model provider in Hi0 Settings first.' };
+      }
+      const artifactMeta = artifactService.store.get(artifactId);
+      const linkedSession = artifactMeta?.sessionId
+        ? managedAgentHostRef.getSession(artifactMeta.sessionId)
+        : null;
+      if (linkedSession && linkedSession.desktopClosedAt) {
+        managedAgentHostRef.reopenDesktopSession(linkedSession.id);
+      }
+      const mainSession = managedAgentHostRef.getOrCreateMainSession();
+      const session =
+        linkedSession ??
+        managedAgentHostRef.createSession({
+          title: artifactMeta?.title || `Refine Artifact ${artifactId}`,
+          sessionKind: 'task',
+          parentSessionId: mainSession.id,
+        });
+      const anchorLines = anchor
+        ? [
+            anchor.selector ? `- CSS selector: \`${anchor.selector}\`` : '',
+            anchor.label ? `- Element label: \`${anchor.label}\`` : '',
+            anchor.quote ? `- Selected text: "${anchor.quote}"` : '',
+            anchor.x !== undefined && anchor.y !== undefined
+              ? `- Region: x=${anchor.x}, y=${anchor.y}, w=${anchor.w ?? 0}, h=${anchor.h ?? 0}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+      const prompt = [
+        `The user requested a targeted refinement to Hi0 Artifact \`${artifactId}\` (currently v${version}).`,
+        anchorLines ? `Pinned UI target:\n${anchorLines}` : '',
+        `User request: ${instruction}`,
+        `Steps: 1) Call \`hi0_artifact_read({ id: "${artifactId}", includeSource: true, includeComments: true })\`. 2) Apply focused changes via \`hi0_artifact_publish({ id: "${artifactId}", baseVersion: ${version}, edits: [...] })\` (or full updated HTML/TSX if structural). 3) Verify visually with \`hi0_artifact_check({ id: "${artifactId}", captureScreenshot: true })\`.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      await managedAgentHostRef.submitInput(session.id, prompt);
+      return { ok: true, sessionId: session.id, message: 'Refinement dispatched to Hi0 Agent.' };
+    },
+  });
 
   const managedAgentHost = createManagedAgentHost({
     baseDataDir: options.baseDataDir, workspaceDir: options.workspaceDir, autoYieldOnAgentTask,
@@ -2871,23 +3155,77 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...payload,
       });
     },
+    listArtifacts: () =>
+      artifactService.list().map((a) => ({
+        id: a.id,
+        title: a.title,
+        sessionId: a.sessionId,
+        latestVersion: artifactService.store.getLatestVersion(a)?.n ?? 1,
+        publicUrl: artifactService.publicShare.getState(a.id)?.url ?? null,
+        updatedAt: a.updatedAt,
+      })),
+    listRecentMcpClients: () => {
+      const usersById = new Map(osUsers.list().map((u) => [u.id, u]));
+      return listRecentClients().map((c) => {
+        const u = usersById.get(c.name);
+        return {
+          client: c.name,
+          userId: u?.id,
+          displayName: u?.displayName ?? c.name,
+          color: u?.color,
+          lastSeenAt: c.lastSeenAt,
+        };
+      });
+    },
+    onTaskDesktopCompleted: (info) => {
+      const slotLabel = info.desktopSlot ? `桌面 ${info.desktopSlot}` : '后台桌面';
+      const artifactNote = info.artifactTitle
+        ? `，已交付作品「${info.artifactTitle}」`
+        : '';
+      managedLiveWsRef?.notifyActiveSessions(
+        `[Task Desktop Completed] ${slotLabel}「${info.title}」已完成${artifactNote}。请用极简的一句话主动向用户汇报完成情况，不要长篇大论，不要切换用户当前正在看的桌面。`,
+      );
+    },
     backend: options.managedAgentBackend, defaultBackendHooks: options.managedAgentHooks,
+    fetchImpl: proxyFetch,
     secretStore: providerSecretVault.toProviderSecretStore(),
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
     sharedCapabilities: hubSharedCapabilities.registry,
-    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool],
+    extraTools: [...connectorSubsystem.agentTools, hi0SystemSettingsTool, ...artifactAgentTools],
   });
+  let closePromise: Promise<void> | null = null;
   managedAgentHostRef = managedAgentHost;
   desktopBridgeRef = managedAgentHost;
   connectorSubsystem.bindManagedAgentHost(managedAgentHost);
+  void Promise.all([geminiWarmupPromise, providerWarmupPromise])
+    .then(() => {
+      if (closePromise) return;
+      if (!providerSecretVault.isLoaded()) return;
+      managedAgentHost.migrateLegacyPlaintextSecrets();
+    })
+    .catch((err) => {
+      console.warn(
+        '[wland-hub] Post-warmup legacy secret migration failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
   const managedAgentRoutes = createManagedAgentRouteController({
-    host: managedAgentHost, readJsonBody: (req) => readJsonBody(req), sendJson, sseHeartbeatMs: options.managedSseHeartbeatMs,
+    host: managedAgentHost,
+    readJsonBody: (req) => readJsonBody(req),
+    sendJson,
+    sseHeartbeatMs: options.managedSseHeartbeatMs,
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
+    prewarmLiveSession: async (prewarmOpts) =>
+      managedLiveWsRef
+        ? managedLiveWsRef.prewarmLiveSession(prewarmOpts)
+        : { ok: true, warmed: false, interactionPrecreated: false },
   });
   const geminiKeyRoutes = createGeminiKeyRouteController({
     vault: geminiKeyVault,
     host: managedAgentHost,
     readJsonBody: (req) => readJsonBody(req),
     sendJson,
-    fetchImpl: options.geminiFetchImpl,
+    fetchImpl: options.geminiFetchImpl ?? proxyFetch,
   });
   const connectorRoutes = createConnectorRouteController({
     connectors: connectorSubsystem,
@@ -3060,20 +3398,23 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const hostPlatform = getHostPlatform();
       const defaultRuntime: VmRuntimeKind =
         hostPlatform === 'win32' ? 'wsl2' : hostPlatform === 'darwin' ? 'apple-container' : 'docker';
-      const vm = options.vm
-        ? await options.vm.status()
-        : {
-            runtime: defaultRuntime,
-            vmName: 'hi0-computer',
-            image: 'hi0-runtime:v1',
-            guestArch: getDefaultGuestArch(),
-            vmRunning: false,
-            waylandReady: false,
-            firewallActive: false,
-            blockedCidrs: [],
-            workspaceDir: '',
-            apps: [],
-          };
+      const [vm] = await Promise.all([
+        options.vm
+          ? options.vm.status()
+          : Promise.resolve({
+              runtime: defaultRuntime,
+              vmName: 'hi0-computer',
+              image: 'hi0-runtime:v1',
+              guestArch: getDefaultGuestArch(),
+              vmRunning: false,
+              waylandReady: false,
+              firewallActive: false,
+              blockedCidrs: [],
+              workspaceDir: '',
+              apps: [],
+            }),
+        providerSecretVault.ensureLoadedAsync(),
+      ]);
       if (options.bootstrap && options.vm) {
         options.bootstrap.reconcileVmStatus?.(vm);
       }
@@ -3135,8 +3476,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
         authRequired: true,
         appVersion: process.env.HI0_APP_VERSION || '0.4.0',
         spaceInitialized: Boolean(currentSpaceState.initialized),
-        agentConfigured,
         onboardingCompleted: Boolean(currentSpaceState.voiceBootstrapCompletedAt),
+        agentConfigured,
         hostPlatform,
         hostArch: process.arch,
         previewOrigin: workspacePreview.getOrigin(),
@@ -3362,7 +3703,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         const mHost = parsedManifest.hostname.toLowerCase();
         const isOfficialManifest =
           parsedManifest.protocol === 'https:' &&
-          (mHost === 'dl.hi0.app' ||
+          (mHost === 'dl.hi0.dev' ||
             (mHost === 'github.com' &&
               /^\/rowtion\/hi0(?:-computer)?\/releases\//i.test(parsedManifest.pathname)));
         if (!isOfficialManifest) {
@@ -3771,7 +4112,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
       if (isMcpAppUiResourceUri(uri)) {
-        const appRes = readHi0McpAppResourceByUri(
+        const appRes = await readHi0McpAppResourceByUriAsync(
           uri,
           getMcpAppHttpOrigin(),
           getMcpAppExtraFrameOrigins(),
@@ -3922,6 +4263,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
         return;
       }
       try {
+        if (systemPreferences.externalAgentAccess === false) {
+          saveSystemPreferences({
+            ...systemPreferences,
+            externalAgentAccess: true,
+          });
+        }
         const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
         const registry = getHostMcpRegistry();
         const installed = registry.install(clientId as HostMcpClientId, { token: user.token });
@@ -3945,6 +4292,33 @@ export async function createHubServer(options: HubServerOptions = {}) {
           client: installed.client,
           user: toPublicOsUser(user),
           skillsInstalled,
+          clients: await registry.listClientsAsync(),
+          users: osUsers.list(),
+        });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: (err as Error).message });
+      }
+      return;
+    }
+
+    const mcpClientManualConfigMatch = url.pathname.match(/^\/api\/mcp\/clients\/([^/]+)\/manual-config$/);
+    if (req.method === 'POST' && mcpClientManualConfigMatch) {
+      const clientId = decodeURIComponent(mcpClientManualConfigMatch[1]);
+      if (!isHostMcpClientId(clientId)) {
+        sendJson(res, 400, { ok: false, error: `Unsupported host MCP client: ${clientId}` });
+        return;
+      }
+      try {
+        const user = osUsers.resolveOrCreate(clientId, 'mcp-host');
+        const registry = getHostMcpRegistry();
+        const client = registry.getClient(clientId as HostMcpClientId);
+        sendJson(res, 200, {
+          ok: true,
+          client,
+          user: toPublicOsUser(user),
+          manualCommand: client?.manualCommand ?? '',
+          endpoint: client?.endpoint ?? '',
+          configPath: client?.configPath ?? '',
           clients: await registry.listClientsAsync(),
           users: osUsers.list(),
         });
@@ -4091,10 +4465,12 @@ export async function createHubServer(options: HubServerOptions = {}) {
         mcpReachable = false;
       }
 
-      const ok = userReady && configWritten && mcpReachable;
+      const externalAccessEnabled = systemPreferences.externalAgentAccess !== false;
+      const ok = externalAccessEnabled && userReady && configWritten && mcpReachable;
       const liveHandshake = Boolean(user?.lastSeenAt);
       sendJson(res, 200, {
         ok,
+        externalAccessEnabled,
         userReady,
         configWritten,
         mcpReachable,
@@ -4108,11 +4484,13 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...(ok
           ? {}
           : {
-              error: !userReady
-                ? 'Agent user is not created or has been disabled'
-                : !configWritten
-                  ? 'Client MCP configuration has not been written yet'
-                  : 'Local MCP server is unreachable',
+              error: !externalAccessEnabled
+                ? 'External Agent Access is disabled in Hi0 Computer Settings'
+                : !userReady
+                  ? 'Agent user is not created or has been disabled'
+                  : !configWritten
+                    ? 'Client MCP configuration has not been written yet'
+                    : 'Local MCP server is unreachable',
             }),
       });
       return;
@@ -4559,7 +4937,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         sendJson(res, 400, { ok: false, error: 'Missing path parameter' });
         return;
       }
-      const removed = declaredOutputs.remove(targetPath);
+      const removed = await declaredOutputs.removeAsync(targetPath);
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       const updatedOutputs = await listOutputsWithOwners(wsRoot);
       if (removed) {
@@ -4613,6 +4991,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     }
 
     if (await handleSpaceRoutes(req, res, url)) {
+      return;
+    }
+
+    if (await handleArtifactRoutes(req, res, url, hubAuth?.canControl ?? false)) {
       return;
     }
 
@@ -4831,7 +5213,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const activityWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const hostBrowserWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 
-  const audioMux = new AudioMux({ upstreamWsUrl: upstreamAudioWsUrl });
+  const audioMux = new AudioMux({
+    upstreamWsUrl: upstreamAudioWsUrl,
+    getAuthHeaders: () => {
+      const headers = options.vm?.getLauncherAuthHeaders?.() ?? {};
+      const token = (headers['X-Hi0-Launcher-Token'] ?? '').trim();
+      return token && !headers.Authorization
+        ? { ...headers, Authorization: `Bearer ${token}` }
+        : headers;
+    },
+  });
+  audioMuxRef = audioMux;
 
   attachServerErrorGuard(controlWss, { subsystem: 'hub-server', operation: 'wss.control' });
   attachServerErrorGuard(displayWss, { subsystem: 'hub-server', operation: 'wss.display' });
@@ -4848,18 +5240,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
     });
     ws.on('message', (raw) => {
       try {
-        const parsed = JSON.parse(raw.toString('utf8')) as { type?: unknown; ts?: unknown };
+        const parsed = parseStrictControlJson<{ type?: unknown; ts?: unknown }>(
+          raw.toString('utf8'),
+          { maxBytes: 16 * 1024, maxDepth: 8, requireObject: true },
+        );
         if (parsed && typeof parsed === 'object' && parsed.type === 'ping') {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'pong',
-                ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
-                  ? { ts: parsed.ts }
-                  : {}),
-              }),
-            );
-          }
+          sendWebSocketSafely(
+            ws,
+            JSON.stringify({
+              type: 'pong',
+              ...(typeof parsed.ts === 'number' && Number.isFinite(parsed.ts)
+                ? { ts: parsed.ts }
+                : {}),
+            }),
+            { subsystem: 'hub-server', operation: 'ws.activity.reply.pong' },
+            { clients: activityClients },
+          );
         }
       } catch {
         // Ignore malformed frames on activity stream
@@ -4869,8 +5265,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
     void listOutputsWithOwners(wsRoot)
       .then((recentOutputs) => {
-        if (ws.readyState !== WebSocket.OPEN) return;
-        ws.send(
+        sendWebSocketSafely(
+          ws,
           JSON.stringify({
             type: 'activity.snapshot',
             entries: activityLog,
@@ -4880,6 +5276,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
             liveHierarchies: sessionTracker.getLiveHierarchies(),
             shellRuns: shellRuns.listRuns(),
           } satisfies ActivityStreamEvent),
+          { subsystem: 'hub-server', operation: 'ws.activity.handshake.snapshot' },
+          { clients: activityClients },
         );
       })
       .catch(() => {
@@ -4905,70 +5303,101 @@ export async function createHubServer(options: HubServerOptions = {}) {
     ws.on('error', () => {
       controlClients.delete(ws);
     });
+    ws.on('close', () => {
+      controlClients.delete(ws);
+    });
     controlClients.add(ws);
+    if (ws.readyState !== WebSocket.OPEN) {
+      sendWebSocketSafely(
+        ws,
+        '',
+        { subsystem: 'hub-server', operation: 'ws.control.handshake.state' },
+        { clients: controlClients, logWhenNotOpen: true },
+      );
+      return;
+    }
     const initialControlState = consoleBuildId
       ? { ...makeStateEvent(), consoleBuildId }
       : makeStateEvent();
-    ws.send(JSON.stringify(initialControlState));
-    const initialReadiness = makeReadinessEvent();
-    if (initialReadiness && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(initialReadiness));
+    const sentInitialState = sendWebSocketSafely(
+      ws,
+      JSON.stringify(initialControlState),
+      { subsystem: 'hub-server', operation: 'ws.control.handshake.state' },
+      { clients: controlClients, logWhenNotOpen: true },
+    );
+    if (sentInitialState) {
+      const initialReadiness = makeReadinessEvent();
+      if (initialReadiness) {
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify(initialReadiness),
+          { subsystem: 'hub-server', operation: 'ws.control.handshake.readiness' },
+          { clients: controlClients, logWhenNotOpen: true },
+        );
+      }
     }
 
     ws.on('message', async (raw) => {
       let rawObj: unknown;
       try {
-        rawObj = JSON.parse(raw.toString('utf8'));
+        rawObj = parseStrictControlJson<Record<string, unknown>>(raw.toString('utf8'), {
+          maxBytes: 256 * 1024,
+          requireObject: true,
+        });
       } catch (err) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: (err as Error).message,
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: (err as Error).message,
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.parse-error' },
+          { clients: controlClients },
+        );
         return;
       }
       if (rawObj && typeof rawObj === 'object' && (rawObj as { type?: unknown }).type === 'ping') {
-        if (ws.readyState === WebSocket.OPEN) {
-          const ts = (rawObj as { ts?: unknown }).ts;
-          ws.send(
-            JSON.stringify({
-              type: 'pong',
-              ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
-            }),
-          );
-        }
+        const ts = (rawObj as { ts?: unknown }).ts;
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'pong',
+            ...(typeof ts === 'number' && Number.isFinite(ts) ? { ts } : {}),
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.pong' },
+          { clients: controlClients },
+        );
         return;
       }
       const socketAuth = controlSocketAuth.get(ws);
       if (socketAuth?.kind === 'viewer' && !socketAuth.canControl) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: 'Read-only viewer cannot send desktop control commands.',
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: 'Read-only viewer cannot send desktop control commands.',
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.readonly-error' },
+          { clients: controlClients },
+        );
         return;
       }
       try {
         const parsed = HubClientCommandSchema.parse(rawObj);
         if (socketAuth?.kind !== 'session' && !VIEWER_ALLOWED_CONTROL_COMMANDS.has(parsed.type)) {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(
-              JSON.stringify({
-                type: 'error',
-                code: 'SESSION_AUTH_REQUIRED',
-                message:
-                  parsed.type === 'session.reset'
-                    ? 'Full Hub session authentication is required to reset the session.'
-                    : 'Full Hub session authentication is required for this control command.',
-              }),
-            );
-          }
+          sendWebSocketSafely(
+            ws,
+            JSON.stringify({
+              type: 'error',
+              code: 'SESSION_AUTH_REQUIRED',
+              message:
+                parsed.type === 'session.reset'
+                  ? 'Full Hub session authentication is required to reset the session.'
+                  : 'Full Hub session authentication is required for this control command.',
+            }),
+            { subsystem: 'hub-server', operation: 'ws.control.reply.auth-error' },
+            { clients: controlClients },
+          );
           return;
         }
         if (parsed.type === 'control.takeover') {
@@ -4995,20 +5424,24 @@ export async function createHubServer(options: HubServerOptions = {}) {
           broadcastControlEvent(makeStateEvent());
         }
       } catch (err) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: 'error',
-              message: (err as Error).message,
-            }),
-          );
-        }
+        sendWebSocketSafely(
+          ws,
+          JSON.stringify({
+            type: 'error',
+            message: (err as Error).message,
+          }),
+          { subsystem: 'hub-server', operation: 'ws.control.reply.command-error' },
+          { clients: controlClients },
+        );
       }
     });
+  });
 
-    ws.on('close', () => {
-      controlClients.delete(ws);
-    });
+  options.onHubWebSocketsForTest?.({
+    controlWss,
+    activityWss,
+    controlClients,
+    activityClients,
   });
 
   displayWss.on('connection', (clientWs, req) => {
@@ -5041,7 +5474,11 @@ export async function createHubServer(options: HubServerOptions = {}) {
     getServerPort: () => actualPort ?? port,
     extraAllowedOrigins,
     authenticateRequest: (req, url) => authenticateHubRequest(req, url),
+    ensureVaultReady: () => providerSecretVault.ensureLoadedAsync(),
+    fetchImpl: proxyFetch,
     arbiter,
+    broadcastActivityEvent,
+    getMcpRuntime: () => mcpRuntime,
     getShadow: () => shadow,
     vm: options.vm,
     hostBrowser: hostBrowserRoutes.getRuntimeBridge(),
@@ -5070,6 +5507,22 @@ export async function createHubServer(options: HubServerOptions = {}) {
       ? { outputStreamIntervalMs: options.outputStreamIntervalMs }
       : {}),
     saveLiveOutput: saveCanvasOutput,
+    publishLiveHtmlArtifact: async ({ artifactId, title, html, sessionId }) => {
+      const pub = await artifactService.publish({
+        ...(artifactId ? { id: artifactId } : {}),
+        title: title || 'Interactive App',
+        html,
+        agent: 'hi0-voice',
+        openOnStage: true,
+        sessionId,
+      });
+      return {
+        artifactId: pub.artifact.id,
+        version: pub.version.n,
+        ...(pub.previewUrl ? { previewUrl: pub.previewUrl } : {}),
+        title: pub.artifact.title,
+      };
+    },
     saveLiveAudioClip: async ({ pcmBytes, sampleRateHz, label }) => {
       const wsRoot = currentSpaceState.spaceDir || options.workspaceDir;
       return saveLiveAudioClipToWorkspaceInput({
@@ -5403,8 +5856,6 @@ export async function createHubServer(options: HubServerOptions = {}) {
     void options.vm?.warmupShellDispatcher?.();
   }
 
-  let closePromise: Promise<void> | null = null;
-
   return {
     host,
     port: actualPort,
@@ -5432,6 +5883,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'osUsers.close', run: () => osUsers.close() },
             { name: 'hostBrowserRoutes.close', run: () => hostBrowserRoutes.close() },
             { name: 'workspacePreview.close', run: () => workspacePreview.close() },
+            { name: 'artifactService.close', run: () => artifactService.close() },
             { name: 'egressProxy.stop', run: () => egressProxy.stop() },
             {
               name: 'bootstrapWarmup.unsubscribe',

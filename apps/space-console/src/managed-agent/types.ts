@@ -9,14 +9,11 @@ import {
   type ManagedAuthKind,
   type ManagedBuiltinProviderId,
   type ManagedConfiguredProviderSummary,
-  type ManagedCustomProfileId,
   type ManagedCustomRelayProfile,
   type ManagedEffortMode,
   type ManagedInputMode,
   type ManagedMessage,
   type ManagedModelInfo,
-  type ManagedModelSource,
-  type ManagedProviderCategory,
   type ManagedProviderId,
   type ManagedProviderModelsResponse,
   type ManagedProviderPreset,
@@ -26,14 +23,12 @@ import {
   type ManagedQueuedTaskStatus,
   type ManagedQueueSnapshot,
   type ManagedQuestionItem,
-  type ManagedQuestionOption,
   type ManagedQuestionRequest,
   type ManagedRelayProtocol,
   type ManagedScheduleMisfirePolicy,
   type ManagedSessionBudget,
   type ManagedSessionDetail,
   type ManagedSessionEvent,
-  type ManagedSessionEventBase,
   type ManagedSessionStatus,
   type ManagedSessionSummary,
   type ManagedTaskPriority,
@@ -57,32 +52,25 @@ export type {
   ManagedAgentStatusResponse,
   ManagedAuthKind,
   ManagedBuiltinProviderId,
-  ManagedConfiguredProviderSummary,
-  ManagedCustomProfileId,
   ManagedCustomRelayProfile,
   ManagedEffortMode,
   ManagedInputMode,
   ManagedMessage,
   ManagedModelInfo,
-  ManagedModelSource,
-  ManagedProviderCategory,
   ManagedProviderId,
   ManagedProviderModelsResponse,
   ManagedProviderPreset,
   ManagedProviderPublicConfig,
-  ManagedProviderTestStage,
   ManagedQueuedTask,
   ManagedQueuedTaskStatus,
   ManagedQueueSnapshot,
   ManagedQuestionItem,
-  ManagedQuestionOption,
   ManagedQuestionRequest,
   ManagedRelayProtocol,
   ManagedScheduleMisfirePolicy,
   ManagedSessionBudget,
   ManagedSessionDetail,
   ManagedSessionEvent,
-  ManagedSessionEventBase,
   ManagedSessionStatus,
   ManagedSessionSummary,
   ManagedTaskPriority,
@@ -91,7 +79,6 @@ export type {
   ManagedTaskScheduleType,
   ManagedToolScreenshot,
   ManagedToolTrace,
-  ManagedTurnHeartbeatPhase,
   ManagedTurnUsage,
 };
 
@@ -161,7 +148,7 @@ export interface ManagedStreamingTurnState {
   lastError?: string | null;
 }
 
-export const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
+const PROVIDER_MONOGRAMS: Readonly<Record<string, string>> = {
   anthropic: 'AN',
   openai: 'OA',
   gemini: 'GM',
@@ -267,6 +254,20 @@ function frontendModelRank(modelId: string, presetOrder: readonly string[]): num
   return 100;
 }
 
+function isSyntheticGoogleAutoId(modelId: string): boolean {
+  const low = modelId.trim().toLowerCase();
+  return low === 'auto' || low === 'hi0-auto' || low === 'hi0-google-auto' || low === 'gemini-auto';
+}
+
+function hasModernGoogleStackLiveId(ids: Iterable<string>): boolean {
+  for (const id of ids) {
+    if (/^(?:gemini-helium|gemini-4-[a-z0-9-]+)\b/i.test(id.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function mergeProviderModelInfos(sources: {
   liveInfos?: readonly ManagedModelInfo[];
   liveIds?: readonly string[];
@@ -302,18 +303,35 @@ export function mergeProviderModelInfos(sources: {
     byId.set(id, merged);
   };
 
-  for (const item of sources.presetInfos ?? []) {
-    upsert(item, item.source ?? 'catalog');
-  }
-  for (const id of sources.presetIds ?? []) {
-    upsert({ id }, 'preset');
-  }
   for (const item of sources.liveInfos ?? []) {
     upsert(item, 'live');
   }
   for (const id of sources.liveIds ?? []) {
     upsert({ id, source: 'live' }, 'live');
   }
+  const hasLiveDiscovery = byId.size > 0;
+  const liveHasModernGoogleStack = hasLiveDiscovery && hasModernGoogleStackLiveId(byId.keys());
+
+  if (!hasLiveDiscovery) {
+    for (const item of sources.presetInfos ?? []) {
+      upsert(item, item.source ?? 'catalog');
+    }
+    for (const id of sources.presetIds ?? []) {
+      upsert({ id }, 'preset');
+    }
+  } else if (liveHasModernGoogleStack) {
+    for (const item of sources.presetInfos ?? []) {
+      if (isSyntheticGoogleAutoId(item.id)) {
+        upsert(item, item.source ?? 'catalog');
+      }
+    }
+    for (const id of sources.presetIds ?? []) {
+      if (isSyntheticGoogleAutoId(id)) {
+        upsert({ id }, 'preset');
+      }
+    }
+  }
+
   for (const item of sources.entryInfos ?? []) {
     upsert(item, item.source ?? 'live');
   }

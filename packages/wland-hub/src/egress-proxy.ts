@@ -39,7 +39,9 @@ export type EgressViolationReason =
   | 'domain_not_allowlisted'
   | 'invalid_host'
   | 'dns_lookup_failed'
-  | 'resolved_address_denied';
+  | 'resolved_address_denied'
+  | 'policy_error'
+  | 'malformed_request';
 
 export type EgressViolationSource = 'container' | 'browser';
 
@@ -61,7 +63,7 @@ export interface EgressViolationEvent {
  * with noisy alerts. Never includes user-navigable sites such as www.google.com or
  * accounts.google.com.
  */
-export const CHROME_HOUSEKEEPING_HOSTS: ReadonlySet<string> = new Set([
+const CHROME_HOUSEKEEPING_HOSTS: ReadonlySet<string> = new Set([
   'clients2.google.com',
   'clients2.googleusercontent.com',
   'update.googleapis.com',
@@ -95,7 +97,7 @@ export function isChromeHousekeepingHost(rawHost: string): boolean {
 /**
  * Bounded sanitized ring buffer of blocked egress attempts (inspired by anthropics/sandbox-runtime).
  */
-export class EgressViolationStore {
+class EgressViolationStore {
   private readonly maxSize: number;
   private events: EgressViolationEvent[] = [];
   private nextId = 1;
@@ -190,7 +192,7 @@ const FAKE_IP_TUN_SUBNET = (() => {
   return bl;
 })();
 
-export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
+const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
   '.localhost',
   '.local',
   '.lan',
@@ -200,7 +202,7 @@ export const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
   '.intranet',
 ] as const;
 
-export const BLOCKED_REBIND_DOMAINS = [
+const BLOCKED_REBIND_DOMAINS = [
   'nip.io',
   'sslip.io',
   'xip.io',
@@ -286,7 +288,7 @@ function collectLocalInterfaceIps(): ReadonlySet<string> {
   return getNetworkInterfaceSnapshot().localIps;
 }
 
-export function canonicalizeHostname(raw: string): string | null {
+function canonicalizeHostname(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0] ?? '';
   const noDot = trimmed.replace(/\.+$/, '');
   if (!noDot || noDot.length > 253) return null;
@@ -533,6 +535,52 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+function countRawHeaderOccurrences(
+  rawHeaders: readonly string[] | undefined,
+  headerNameLower: string,
+): number {
+  if (!rawHeaders || rawHeaders.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if ((rawHeaders[i] ?? '').toLowerCase() === headerNameLower) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseAuthorityWithOptionalPort(
+  authority: string,
+  defaultPort: number,
+): { host: string; port: number; hasExplicitPort: boolean } | null {
+  const trimmed = authority.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end < 0) return null;
+    const host = trimmed.slice(1, end);
+    const rest = trimmed.slice(end + 1);
+    if (!rest) {
+      return { host, port: defaultPort, hasExplicitPort: false };
+    }
+    if (!rest.startsWith(':')) return null;
+    const port = Number.parseInt(rest.slice(1), 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { host, port, hasExplicitPort: true };
+  }
+  const firstColon = trimmed.indexOf(':');
+  if (firstColon < 0) {
+    return { host: trimmed, port: defaultPort, hasExplicitPort: false };
+  }
+  if (trimmed.indexOf(':', firstColon + 1) >= 0) {
+    return null;
+  }
+  const host = trimmed.slice(0, firstColon);
+  const port = Number.parseInt(trimmed.slice(firstColon + 1), 10);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port, hasExplicitPort: true };
+}
+
 function parseConnectAuthority(authority: string): { host: string; port: number } | null {
   const trimmed = authority.trim();
   if (!trimmed) return null;
@@ -560,7 +608,7 @@ export type BrowserLoopbackAllowFn = (req: {
   port: number;
 }) => boolean;
 
-export interface BrowserLoopbackRewriteResult {
+interface BrowserLoopbackRewriteResult {
   /** Always loopback IP hosting Hi0's controlled DevPortProxy endpoint (never direct host target). */
   dialHost: '127.0.0.1';
   /** Controlled host port to dial (e.g. Hi0 Hub port serving DevPortProxy). */
@@ -1015,10 +1063,69 @@ export class HostEgressProxy {
     | { ok: true; canonicalHost: string; resolvedIp: string; family: 4 | 6 }
     | { ok: false; status: number; message: string }
   > {
-    const policy = this.getPolicy();
+    let policy: NetworkEgressPolicy;
+    try {
+      policy = this.getPolicy();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.recordViolation({
+        method,
+        host: rawHost || 'unknown',
+        port,
+        reason: 'policy_error',
+        detail: `Failed to read egress policy (fail-closed): ${detail}`,
+        source,
+      });
+      return {
+        ok: false,
+        status: 403,
+        message: 'Connection blocked: egress policy read failed (fail-closed)',
+      };
+    }
+
+    if (
+      !policy ||
+      typeof policy !== 'object' ||
+      (policy.mode !== 'all' && policy.mode !== 'allowlist' && policy.mode !== 'none') ||
+      (policy.mode === 'allowlist' && !Array.isArray(policy.allowedDomains))
+    ) {
+      this.recordViolation({
+        method,
+        host: rawHost || 'unknown',
+        port,
+        reason: 'policy_error',
+        detail: 'Malformed egress policy object (fail-closed)',
+        source,
+      });
+      return {
+        ok: false,
+        status: 403,
+        message: 'Connection blocked: malformed egress policy (fail-closed)',
+      };
+    }
+
     const canonical = canonicalizeHostname(rawHost);
-    const compiledAllowlist =
-      policy.mode === 'allowlist' && canonical ? this.getCompiledAllowlist(policy.allowedDomains) : null;
+    let compiledAllowlist: CompiledAllowlist | null = null;
+    if (policy.mode === 'allowlist' && canonical) {
+      try {
+        compiledAllowlist = this.getCompiledAllowlist(policy.allowedDomains);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.recordViolation({
+          method,
+          host: canonical,
+          port,
+          reason: 'policy_error',
+          detail: `Allowlist compilation failed (fail-closed): ${detail}`,
+          source,
+        });
+        return {
+          ok: false,
+          status: 403,
+          message: 'Connection blocked: allowlist evaluation failed (fail-closed)',
+        };
+      }
+    }
 
     // Silently reject (403, zero noisy alerts) pure Chromium-family background
     // telemetry/component-updater probes arriving from the host browser unless
@@ -1122,6 +1229,58 @@ export class HostEgressProxy {
       }
       clientSocket.destroy();
       return;
+    }
+
+    // Fail-closed on duplicate Host headers or CONNECT authority / Host header mismatch
+    if (countRawHeaderOccurrences(req.rawHeaders, 'host') > 1) {
+      this.recordViolation({
+        method: 'CONNECT',
+        host: parsed.host,
+        port: parsed.port,
+        reason: 'malformed_request',
+        detail: 'Rejected CONNECT with duplicate Host headers',
+        source,
+      });
+      if (!clientSocket.destroyed) {
+        try {
+          clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        } catch {
+          // Ignore write failure on closing socket
+        }
+      }
+      clientSocket.destroy();
+      return;
+    }
+    const rawHostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    if (rawHostHeader) {
+      const parsedHostHeader = parseAuthorityWithOptionalPort(rawHostHeader, parsed.port);
+      const canonicalAuthority = canonicalizeHostname(parsed.host);
+      const canonicalHeader = parsedHostHeader ? canonicalizeHostname(parsedHostHeader.host) : null;
+      if (
+        !parsedHostHeader ||
+        !canonicalAuthority ||
+        !canonicalHeader ||
+        canonicalHeader !== canonicalAuthority ||
+        (parsedHostHeader.hasExplicitPort && parsedHostHeader.port !== parsed.port)
+      ) {
+        this.recordViolation({
+          method: 'CONNECT',
+          host: parsed.host,
+          port: parsed.port,
+          reason: 'malformed_request',
+          detail: `CONNECT authority (${parsed.host}:${parsed.port}) does not match Host header (${rawHostHeader})`,
+          source,
+        });
+        if (!clientSocket.destroyed) {
+          try {
+            clientSocket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          } catch {
+            // Ignore write failure on closing socket
+          }
+        }
+        clientSocket.destroy();
+        return;
+      }
     }
 
     const hostLower = parsed.host.trim().toLowerCase().replace(/\.+$/, '');
@@ -1237,6 +1396,19 @@ export class HostEgressProxy {
     };
 
     if (source !== 'browser' || !this.browserLoopbackAllow) {
+      reject403();
+      return;
+    }
+
+    if (countRawHeaderOccurrences(req.rawHeaders, 'host') > 1) {
+      this.recordViolation({
+        method: 'HTTP',
+        host: String(req.headers.host ?? 'unknown'),
+        port: 80,
+        reason: 'malformed_request',
+        detail: 'Rejected WebSocket upgrade with duplicate Host headers',
+        source,
+      });
       reject403();
       return;
     }
@@ -1365,10 +1537,25 @@ export class HostEgressProxy {
     res: ServerResponse,
     source: EgressViolationSource = 'container',
   ): Promise<void> {
+    if (countRawHeaderOccurrences(req.rawHeaders, 'host') > 1) {
+      this.recordViolation({
+        method: 'HTTP',
+        host: String(req.headers.host ?? 'unknown'),
+        port: 80,
+        reason: 'malformed_request',
+        detail: 'Rejected HTTP proxy request with duplicate Host headers',
+        source,
+      });
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Malformed request: duplicate Host headers');
+      return;
+    }
+
     let targetUrl: URL;
+    const rawUrl = req.url ?? '';
+    const isAbsoluteUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
     try {
-      const rawUrl = req.url ?? '';
-      targetUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+      targetUrl = isAbsoluteUrl
         ? new URL(rawUrl)
         : new URL(rawUrl, `http://${req.headers.host ?? ''}`);
     } catch {
@@ -1384,11 +1571,38 @@ export class HostEgressProxy {
     }
 
     const port = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 80;
+    const rawHostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    if (isAbsoluteUrl && rawHostHeader) {
+      const parsedHostHeader = parseAuthorityWithOptionalPort(rawHostHeader, port);
+      const canonicalTarget = canonicalizeHostname(targetUrl.hostname);
+      const canonicalHeader = parsedHostHeader ? canonicalizeHostname(parsedHostHeader.host) : null;
+      if (
+        !parsedHostHeader ||
+        !canonicalTarget ||
+        !canonicalHeader ||
+        canonicalHeader !== canonicalTarget ||
+        (parsedHostHeader.hasExplicitPort && parsedHostHeader.port !== port)
+      ) {
+        this.recordViolation({
+          method: 'HTTP',
+          host: targetUrl.hostname,
+          port,
+          reason: 'malformed_request',
+          detail: `HTTP request target (${targetUrl.host}) does not match Host header (${rawHostHeader})`,
+          source,
+        });
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Malformed request: Host header mismatch');
+        return;
+      }
+    }
     const method = (req.method ?? 'GET').toUpperCase();
     const rawReqUrl = req.url ?? '';
     const hostLower = targetUrl.hostname.toLowerCase();
+    const isArtifactSubdomainHost = /^[a-z2-7]{26}\.a\.localhost$/i.test(hostLower);
     const isPreviewLoopbackCandidate =
-      (method === 'GET' || method === 'HEAD') && hostLower === '127.0.0.1';
+      (method === 'GET' || method === 'HEAD') &&
+      (hostLower === '127.0.0.1' || isArtifactSubdomainHost);
     const isDevPortHostCandidate = DEV_PORT_HOST_RE.test(hostLower);
     const isAllowedBrowserLoopback =
       source === 'browser' &&
@@ -1466,7 +1680,7 @@ export class HostEgressProxy {
     outHeaders.host = browserRewrite
       ? browserRewrite.forwardHostHeader
       : isAllowedBrowserLoopback
-        ? isPreviewLoopbackCandidate
+        ? isPreviewLoopbackCandidate && !isArtifactSubdomainHost
           ? `127.0.0.1:${port}`
           : `${hostLower}:${port}`
         : targetUrl.host;

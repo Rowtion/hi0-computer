@@ -239,12 +239,17 @@ export interface ManagedToolTrace {
   screenshots?: ManagedToolScreenshot[];
 }
 
+export type LiveVoiceModel = 'gemini-live-1' | 'gemini-live-duplex-1';
+export const DEFAULT_LIVE_VOICE_MODEL: LiveVoiceModel = 'gemini-live-duplex-1';
+
 export interface ManagedTurnUsage {
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   reasoningTokens?: number;
+  /** True when the turn or live session terminated abnormally before terminal usage arrived. */
+  partial?: boolean;
 }
 
 export interface ManagedSessionBudget {
@@ -261,6 +266,10 @@ export interface ManagedMessage {
   mode?: 'prompt' | 'steer' | 'followup' | 'ask';
   sidecar?: boolean;
   queryId?: string;
+  /** Points to an isolated `sessionKind: 'task'` virtual desktop delegated from / reported back into the persistent `main` conversation. */
+  linkedSessionId?: string;
+  /** Origin modality of the turn (`'voice'` face-to-face orb vs `'text'` IM drawer). */
+  channel?: 'voice' | 'text';
   toolTraces?: ManagedToolTrace[];
   usage?: ManagedTurnUsage;
   estimatedCostUsd?: number | null;
@@ -269,6 +278,27 @@ export interface ManagedMessage {
 }
 
 
+export type ManagedSessionKind = 'main' | 'task';
+
+export const MAX_CONCURRENT_TASK_DESKTOPS = 3;
+
+export interface ManagedDesktopDigestItem {
+  desktopKind: 'hi0_task' | 'external_agent';
+  sessionId: string;
+  desktopSlot: number | null;
+  title: string;
+  status: ManagedSessionStatus | 'queued' | 'delivered';
+  phase?: string;
+  summary?: string;
+  artifactId?: string | null;
+  artifactTitle?: string | null;
+  publicUrl?: string | null;
+  client?: string | null;
+  displayName?: string | null;
+  color?: string | null;
+  updatedAt: number;
+}
+
 export interface ManagedSessionSummary {
   id: string;
   agentId: string;
@@ -276,6 +306,10 @@ export interface ManagedSessionSummary {
   status: ManagedSessionStatus;
   provider: ManagedProviderId;
   model: string;
+  sessionKind?: ManagedSessionKind;
+  desktopSlot?: number | null;
+  parentSessionId?: string | null;
+  desktopClosedAt?: number | null;
   lastMessagePreview?: string;
   pendingQuestion?: ManagedQuestionRequest | null;
   usage?: ManagedTurnUsage;
@@ -302,6 +336,8 @@ export type ManagedSessionEvent =
   | (ManagedSessionEventBase & {
       type: 'session.updated';
       session: ManagedSessionSummary;
+      /** Present when a live/mirrored message was appended directly to this session (enables instant SSE sync). */
+      appendedMessage?: ManagedMessage;
     })
   | (ManagedSessionEventBase & {
       type: 'turn.started';

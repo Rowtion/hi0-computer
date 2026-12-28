@@ -5,6 +5,7 @@
     "reg.exe",
     "say",
     "espeak-ng",
+    "ffmpeg",
     "uv",
     "uvx"
   ],
@@ -19,6 +20,13 @@
     },
     "packages/hi0-managed-agent": {
       "entry": [
+        "tests/*.test.ts"
+      ]
+    },
+    "packages/share-worker": {
+      "entry": [
+        "src/index.ts",
+        "scripts/*.mjs",
         "tests/*.test.ts"
       ]
     },

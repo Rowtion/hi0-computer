@@ -237,6 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var unifiedToolbar: NSToolbar?
     private var webView: FullBleedWebView!
     private var hubProcess: Process?
+    private var stoppingHubProcess: Process?
+    private var hubStopCoordinator = HubStopCoordinator()
     private var hubStdinPipe: Pipe?
     private var hubStdoutSource: DispatchSourceRead?
     private var hubStdoutCancelGroup: DispatchGroup?
@@ -291,10 +293,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var readinessPollGeneration: UInt64 = 0
     private var hubRestartAttempts = 0
     private var webViewCrashTracker = WebViewCrashTracker()
+    private var webViewRevealGuard = WebViewRevealGuard()
+    private var webViewRevealFailsafeWorkItem: DispatchWorkItem?
     private var hubLivenessTimer: DispatchSourceTimer?
     private var hubLivenessTracker = HubLivenessTracker()
     private var hubLivenessProbeInFlight = false
     private var isTerminating = false
+    private var terminationSignalSources: [DispatchSourceSignal] = []
     private var userHidWindow = false
     private var hideUnloadWorkItem: DispatchWorkItem?
     private let hideUnloadGraceSeconds: TimeInterval = 60.0
@@ -469,9 +474,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     let showWindowOnLaunch: Bool = AppDelegate.resolveShowWindowOnLaunch()
+    /// Prevents macOS App Nap and idle system sleep from suspending running Agent tasks while the screen is locked.
+    private var backgroundWorkActivity: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         logShell("applicationDidFinishLaunching")
+        backgroundWorkActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+            reason: "Keep Hi0 Computer background agent and isolated Linux desktop active while screen is locked"
+        )
         activateObserver = DistributedNotificationCenter.default().addObserver(
             forName: SingleInstanceLock.activateNotificationName,
             object: singleInstanceLock.lockPath,
@@ -625,6 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         webView.autoresizingMask = [.width, .height]
         webView.wantsLayer = true
         webView.underPageBackgroundColor = AppDelegate.dynamicShellBgColor
+        webView.isHidden = webViewRevealGuard.isWebViewHidden
 
         containerView = FullBleedContainerView(frame: initialRect)
         containerView.wantsLayer = true
@@ -813,19 +825,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationWillTerminate(_ notification: Notification) {
         logShell("applicationWillTerminate")
         isTerminating = true
+        cancelTerminationSignalHandlers()
         stopHubLivenessMonitor()
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
         cancelPendingHubWait()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         if let observer = activateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             activateObserver = nil
         }
         revokeMintedExternalMcpSessionSync()
         stopManagedHubProcess(reason: "application terminating", synchronous: true)
+        if let activity = backgroundWorkActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundWorkActivity = nil
+        }
         singleInstanceLock.release()
         logger.flush()
+    }
+
+    private static func waitAndForceKillHubProcess(
+        _ proc: Process,
+        gracefulTimeout: TimeInterval,
+        onForceKill: (Int32) -> Void
+    ) {
+        let pid = proc.processIdentifier
+        let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
+        while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            onForceKill(pid)
+            kill(pid, SIGKILL)
+            let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+            while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
     }
 
     private func stopManagedHubProcess(
@@ -849,50 +887,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         shellOwnsHub = false
         proc?.terminationHandler = nil
 
-        guard owned, let proc, proc.isRunning else {
-            cleanupHubStdoutBridge()
+        let hasRunningManagedProcess = owned && (proc?.isRunning == true)
+
+        if !hasRunningManagedProcess {
+            if hubStopCoordinator.isStopInFlight {
+                if synchronous {
+                    let inFlightProc = stoppingHubProcess
+                    stoppingHubProcess = nil
+                    let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously()
+                    if let inFlightProc, inFlightProc.isRunning {
+                        logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
+                        AppDelegate.waitAndForceKillHubProcess(
+                            inFlightProc,
+                            gracefulTimeout: gracefulTimeout
+                        ) { pid in
+                            self.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
+                        }
+                    }
+                    if let takenOver {
+                        cleanupHubStdoutBridge(expectedGeneration: takenOver.bridgeGeneration)
+                        for queuedCompletion in takenOver.completions {
+                            queuedCompletion()
+                        }
+                    }
+                    completion?()
+                    return
+                }
+                hubStopCoordinator.enqueueCompletionIfStopping(completion)
+                return
+            }
+            cleanupHubStdoutBridge(expectedGeneration: hubStopCoordinator.bridgeGeneration)
             completion?()
             return
         }
 
+        guard let proc else {
+            cleanupHubStdoutBridge(expectedGeneration: hubStopCoordinator.bridgeGeneration)
+            completion?()
+            return
+        }
+
+        let bridgeGeneration = hubStopCoordinator.bridgeGeneration
         let pid = proc.processIdentifier
         logShell("stopping managed hi0-hub pid=\(pid) (\(reason))")
         proc.terminate()
 
         if synchronous {
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
+            var queuedCompletions: [() -> Void] = []
+            if hubStopCoordinator.isStopInFlight {
+                let inFlightProc = stoppingHubProcess
+                stoppingHubProcess = nil
+                if let takenOver = hubStopCoordinator.takeOverInFlightStopSynchronously() {
+                    queuedCompletions = takenOver.completions
+                }
+                if let inFlightProc, inFlightProc !== proc, inFlightProc.isRunning {
+                    logShell("waiting for in-flight hi0-hub stop pid=\(inFlightProc.processIdentifier) (\(reason))")
+                    AppDelegate.waitAndForceKillHubProcess(
+                        inFlightProc,
+                        gracefulTimeout: gracefulTimeout
+                    ) { inFlightPid in
+                        self.logShell("force-killing hi0-hub pid=\(inFlightPid) (\(reason))")
+                    }
                 }
             }
-            cleanupHubStdoutBridge()
+            AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
+                self.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
+            }
+            cleanupHubStdoutBridge(expectedGeneration: bridgeGeneration)
+            for queuedCompletion in queuedCompletions {
+                queuedCompletion()
+            }
             completion?()
             return
         }
 
+        let stopID = hubStopCoordinator.beginAsyncStop(
+            bridgeGeneration: bridgeGeneration,
+            completion: completion
+        )
+        stoppingHubProcess = proc
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let deadline = ProcessInfo.processInfo.systemUptime + gracefulTimeout
-            while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if proc.isRunning {
-                self?.logShell("force-killing hi0-hub pid=\(pid) (\(reason))")
-                kill(pid, SIGKILL)
-                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.5
-                while proc.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
+            AppDelegate.waitAndForceKillHubProcess(proc, gracefulTimeout: gracefulTimeout) { forceKillPid in
+                self?.logShell("force-killing hi0-hub pid=\(forceKillPid) (\(reason))")
             }
             DispatchQueue.main.async {
-                self?.cleanupHubStdoutBridge()
-                completion?()
+                guard let self else { return }
+                guard let finished = self.hubStopCoordinator.finishStop(id: stopID) else {
+                    return
+                }
+                if self.stoppingHubProcess === proc {
+                    self.stoppingHubProcess = nil
+                }
+                self.cleanupHubStdoutBridge(expectedGeneration: finished.bridgeGeneration)
+                for queuedCompletion in finished.completions {
+                    queuedCompletion()
+                }
             }
         }
     }
@@ -1006,6 +1096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.isTerminating else { return }
                 self.readinessPollGeneration &+= 1
+                let retryGeneration = self.readinessPollGeneration
                 self.cancelPendingHideUnload()
                 self.cancelPendingWebViewRetry(resetAttempts: true)
                 self.stopHubLivenessMonitor()
@@ -1021,7 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     return
                 }
                 self.stopManagedHubProcess(reason: "user retry") { [weak self] in
-                    guard let self, !self.isTerminating else { return }
+                    guard let self, !self.isTerminating, self.readinessPollGeneration == retryGeneration else { return }
                     if !self.isLocalPortAvailable(self.hubPort),
                        let freePort = self.pickNonReservedFreeLocalPort() {
                         self.logShell("port \(self.hubPort) occupied during retry; switching to \(freePort)")
@@ -1258,6 +1349,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func cancelWebViewRevealFailsafe() {
+        webViewRevealFailsafeWorkItem?.cancel()
+        webViewRevealFailsafeWorkItem = nil
+    }
+
+    private func armWebViewRevealFailsafeIfNeeded() {
+        guard !isTerminating, webView != nil, webViewRevealGuard.shouldArmFailsafe else { return }
+        guard webViewRevealFailsafeWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.webViewRevealFailsafeWorkItem = nil
+            guard !self.isTerminating, self.webView != nil else { return }
+            if self.webViewRevealGuard.markFailsafeTriggered() || self.webView.isHidden {
+                self.webView.isHidden = false
+                self.logShell("revealed webView via failsafe timeout")
+            }
+        }
+        webViewRevealFailsafeWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + WebViewRevealGuard.failsafeTimeoutSeconds,
+            execute: work
+        )
+    }
+
+    private func hideWebViewUntilNextCommit() {
+        cancelWebViewRevealFailsafe()
+        webViewRevealGuard.markRendererTerminated()
+        webView?.isHidden = true
+    }
+
+    private func revealWebViewIfNeeded(trigger: String, didFinish: Bool = false) {
+        cancelWebViewRevealFailsafe()
+        let transitioned = didFinish
+            ? webViewRevealGuard.markNavigationFinished()
+            : webViewRevealGuard.markNavigationCommitted()
+        if transitioned || webView?.isHidden == true {
+            webView?.isHidden = false
+            logShell("revealed webView on \(trigger)")
+        }
+    }
+
     private func handleWebViewNavigationFailure(stage: String, error: Error) {
         let nsError = error as NSError
         if AppDelegate.isBenignNavigationCancellation(error) {
@@ -1276,6 +1408,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         guard hubReady else {
             webViewLoadRetryAttempts = 0
+            if webView.isHidden {
+                armWebViewRevealFailsafeIfNeeded()
+            }
             return
         }
 
@@ -1284,6 +1419,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let attempt = webViewLoadRetryAttempts
             let delay = Double(attempt) * 0.6
             logShell("scheduling webView reload retry attempt=\(attempt)/\(maxWebViewLoadRetryAttempts) in \(delay)s")
+            if webView.isHidden {
+                armWebViewRevealFailsafeIfNeeded()
+            }
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
                       !self.isTerminating,
@@ -1312,6 +1450,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         showStartupErrorPage(title: title, detail: detail)
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        revealWebViewIfNeeded(trigger: "didCommit")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         logShell("didFinish url=\(redactedURLForLog(webView.url))")
         if isTrustedHubURL(webView.url) {
@@ -1319,6 +1461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             webViewLoadInFlight = false
             webViewLoadedHub = true
         }
+        revealWebViewIfNeeded(trigger: "didFinish", didFinish: true)
         syncFullScreenStateToDOM(window.isTransitioningOrInFullScreen || window.styleMask.contains(.fullScreen))
     }
 
@@ -1335,6 +1478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         cancelPendingWebViewRetry(resetAttempts: true)
         webViewLoadInFlight = false
         webViewLoadedHub = false
+        hideWebViewUntilNextCommit()
         guard !isTerminating else { return }
         guard window.isVisible else {
             logShell("webContentProcessDidTerminate while hidden — deferring reload until window shown")
@@ -1351,6 +1495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             showStartupErrorPage(title: title, detail: detail)
             return
         }
+        armWebViewRevealFailsafeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self, !self.isTerminating else { return }
             guard self.window.isVisible else {
@@ -1667,6 +1812,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.regular)
         }
         loadHubIntoWindowIfNeeded()
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -1719,6 +1867,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.setActivationPolicy(.regular)
         }
         loadHubIntoWindowIfNeeded()
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
@@ -1726,7 +1877,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshStatusMenuTitles()
     }
 
-    private func cleanupHubStdoutBridge() {
+    private func cleanupHubStdoutBridge(expectedGeneration: UInt64? = nil) {
+        guard hubStopCoordinator.shouldCleanupBridge(expectedGeneration: expectedGeneration) else {
+            return
+        }
         let sourceToCancel = hubStdoutSource
         let groupToWait = hubStdoutCancelGroup
         hubStdoutSource = nil
@@ -1975,6 +2129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         dismissedWakeSessionKey = lastWakeSessionKey
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         window.orderOut(nil)
         // D13: Keep hidden WebView warm for a 60s grace window so quick menu-bar toggles never flash
         // or drop UI state, then unload to about:blank to release idle RAM/GPU once hidden past 60s.
@@ -2027,11 +2182,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    func installTerminationSignalHandlers() {
+        guard terminationSignalSources.isEmpty else { return }
+        let signals: [(Int32, String)] = [
+            (SIGTERM, "SIGTERM"),
+            (SIGINT, "SIGINT"),
+        ]
+        for (sig, name) in signals {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.handleTerminationSignal(name: name)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
+    private func cancelTerminationSignalHandlers() {
+        for source in terminationSignalSources {
+            source.cancel()
+        }
+        terminationSignalSources.removeAll()
+    }
+
+    private func handleTerminationSignal(name: String) {
+        logShell("received \(name) signal")
+        guard !isTerminating else { return }
+        if NSApp.modalWindow != nil {
+            isTerminating = true
+            DispatchQueue.main.async { [weak self] in
+                self?.quitApplication()
+            }
+            NSApp.abortModal()
+            return
+        }
+        quitApplication()
+    }
+
     @objc private func quitApplication() {
         isTerminating = true
         readinessPollGeneration &+= 1
         cancelPendingHideUnload()
         cancelPendingWebViewRetry(resetAttempts: true)
+        cancelWebViewRevealFailsafe()
         NSApp.terminate(nil)
     }
 
@@ -2237,13 +2431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         pendingStartupError = nil
-        if NSApp.activationPolicy() != .regular {
-            NSApp.setActivationPolicy(.regular)
-        }
-        if !window.isVisible {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
-        }
         let safeTitle = escapeHTML(title)
         let safeDetail = escapeHTML(detail)
         let retryLabel = currentLocale.hasPrefix("en") ? "Retry" : "重试启动"
@@ -2313,8 +2500,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         </body>
         </html>
         """
-        DispatchQueue.main.async { [weak self] in
-            self?.webView.loadHTMLString(html, baseURL: nil)
+        webView.loadHTMLString(html, baseURL: nil)
+        if webView.isHidden {
+            armWebViewRevealFailsafeIfNeeded()
+        }
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        if !window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
         }
     }
 
@@ -3036,6 +3231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         hubStdinPipe = stdinPipe
 
         cleanupHubStdoutBridge()
+        let bridgeGeneration = hubStopCoordinator.nextBridgeGeneration()
         let logDir = resolveHi0LogDir()
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         let logFile = logDir.appendingPathComponent("hi0-hub.log")
@@ -3155,7 +3351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return true
         } catch {
             try? stdoutPipe.fileHandleForReading.close()
-            cleanupHubStdoutBridge()
+            cleanupHubStdoutBridge(expectedGeneration: bridgeGeneration)
             logShell("failed to start hi0-hub: \(error.localizedDescription)")
             showStartupErrorPage(
                 title: currentLocale.hasPrefix("en") ? "Failed to Launch \(appDisplayName)" : "无法启动 \(appDisplayName) 服务",
@@ -3470,8 +3666,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 }
 
 private enum MacKeychainVault {
-    private static let service = "app.hi0.space.secrets"
-
     private static func isValidAccount(_ account: String) -> Bool {
         guard !account.isEmpty, account.count <= 128, !account.hasPrefix("."), !account.contains("..") else { return false }
         return account.unicodeScalars.allSatisfy { scalar in
@@ -3485,7 +3679,7 @@ private enum MacKeychainVault {
         case error(OSStatus)
     }
 
-    static func get(account: String) -> GetResult {
+    static func get(account: String, service: String) -> GetResult {
         guard isValidAccount(account) else { return .error(errSecParam) }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3505,7 +3699,7 @@ private enum MacKeychainVault {
         return .found(secret)
     }
 
-    static func set(account: String, secret: String) -> Bool {
+    static func set(account: String, secret: String, service: String) -> Bool {
         guard isValidAccount(account), let data = secret.data(using: .utf8) else { return false }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3529,7 +3723,7 @@ private enum MacKeychainVault {
         return false
     }
 
-    static func delete(account: String) -> Bool {
+    static func delete(account: String, service: String) -> Bool {
         guard isValidAccount(account) else { return false }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -3540,20 +3734,29 @@ private enum MacKeychainVault {
         return status == errSecSuccess || status == errSecItemNotFound
     }
 
-    /// Handles `--hi0-vault get|set|delete <account>` invoked by the local wland-hub process.
+    /// Handles `--hi0-vault get|set|delete <account> [--data-dir <dir>]` invoked by the local wland-hub process.
     /// Secrets are read strictly from stdin for `set` so they never appear in argv or process lists.
     static func handleCliIfRequested(_ args: [String]) -> Int32? {
-        guard args.count >= 4, args[1] == "--hi0-vault" else {
+        let request: Hi0VaultCliRequest
+        switch parseHi0VaultCliArgs(args) {
+        case .notRequested:
             return nil
+        case .invalid:
+            return 1
+        case .valid(let parsed):
+            request = parsed
         }
-        let action = args[2]
-        let account = args[3]
-        switch action {
+        let service = resolveHi0KeychainService(dataDirOverride: request.dataDirOverride)
+        switch request.action {
         case "get":
-            switch get(account: account) {
+            switch get(account: request.account, service: service) {
             case .found(let secret):
                 if let out = secret.data(using: .utf8) {
-                    FileHandle.standardOutput.write(out)
+                    do {
+                        try FileHandle.standardOutput.write(contentsOf: out)
+                    } catch {
+                        return 1
+                    }
                 }
                 return 0
             case .notFound:
@@ -3562,15 +3765,20 @@ private enum MacKeychainVault {
                 return 1
             }
         case "set":
-            let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+            let stdinData: Data
+            do {
+                stdinData = try FileHandle.standardInput.readToEnd() ?? Data()
+            } catch {
+                return 1
+            }
             let secret = (String(data: stdinData, encoding: .utf8) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !secret.isEmpty else {
                 return 1
             }
-            return set(account: account, secret: secret) ? 0 : 1
+            return set(account: request.account, secret: secret, service: service) ? 0 : 1
         case "delete":
-            return delete(account: account) ? 0 : 1
+            return delete(account: request.account, service: service) ? 0 : 1
         default:
             return 1
         }
@@ -3589,4 +3797,5 @@ let app = NSApplication.shared
 let delegate = AppDelegate(singleInstanceLock: singleInstanceLock)
 app.setActivationPolicy((!isLSUIElementBundle() || delegate.showWindowOnLaunch) ? .regular : .accessory)
 app.delegate = delegate
+delegate.installTerminationSignalHandlers()
 app.run()

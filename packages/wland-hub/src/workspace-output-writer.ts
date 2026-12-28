@@ -70,8 +70,8 @@ export function saveTextDeliverableToOutputs(
   if (!cleanContent) {
     return { ok: false, error: 'Output content must not be empty.' };
   }
-  if (Buffer.byteLength(cleanContent, 'utf8') > 512 * 1024) {
-    return { ok: false, error: 'Output content exceeds 512 KiB limit.' };
+  if (Buffer.byteLength(cleanContent, 'utf8') > 2 * 1024 * 1024) {
+    return { ok: false, error: 'Output content exceeds 2 MiB limit.' };
   }
 
   const fileName = sanitizeDeliverableFilename(input.filename, cleanTitle || undefined, input.now);

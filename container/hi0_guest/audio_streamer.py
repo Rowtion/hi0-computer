@@ -49,12 +49,13 @@ DEFAULT_CLIENT_SEND_QUEUE_SIZE = 16
 DEFAULT_CLIENT_MAX_CONSECUTIVE_DROPS = 25
 DEFAULT_WS_FRAME_TIMEOUT_S = 5.0
 DEFAULT_CAPTURE_READ_TIMEOUT_S = 2.0
+DEFAULT_CAPTURE_RETRY_BACKOFF_INITIAL_S = 0.5
+DEFAULT_CAPTURE_RETRY_BACKOFF_MAX_S = 5.0
+_CAPTURE_SELECT_SLICE_S = 0.05
 
 FRAME_MAGIC = b"HI0A"
 FRAME_VERSION = 1
 CHANNEL_DESKTOP = 0x01
-CHANNEL_PER_APP = 0x02
-CHANNEL_UPLINK = 0x03
 CODEC_OPUS = 0x01
 FLAG_SILENCE = 0x01
 
@@ -299,6 +300,7 @@ class PipeWireCaptureStream:
         read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
     ) -> None:
         self._read_timeout = max(0.05, read_timeout)
+        self._stop_event = threading.Event()
         cmd = [
             pw_cat_bin,
             "--record",
@@ -325,7 +327,17 @@ class PipeWireCaptureStream:
             bufsize=0,
         )
 
+    def interrupt(self) -> None:
+        """Signal any active read() to exit promptly without closing proc.stdout."""
+        self._stop_event.set()
+        proc = self._proc
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+
     def read(self, size: int) -> bytes:
+        if self._stop_event.is_set():
+            return b""
         stdout = self._proc.stdout
         if stdout is None:
             return b""
@@ -339,16 +351,18 @@ class PipeWireCaptureStream:
         try:
             sel.register(fd, selectors.EVENT_READ)
             while len(buf) < size:
+                if self._stop_event.is_set():
+                    return b""
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
                         f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
                     )
-                events = sel.select(timeout=remaining)
+                events = sel.select(timeout=min(remaining, _CAPTURE_SELECT_SLICE_S))
+                if self._stop_event.is_set():
+                    return b""
                 if not events:
-                    raise TimeoutError(
-                        f"PipeWire capture read timed out after {self._read_timeout:.2f}s"
-                    )
+                    continue
                 chunk = os.read(fd, size - len(buf))
                 if not chunk:
                     break
@@ -360,6 +374,7 @@ class PipeWireCaptureStream:
         return bytes(buf)
 
     def close(self) -> None:
+        self._stop_event.set()
         proc = self._proc
         if proc.poll() is None:
             with contextlib.suppress(OSError):
@@ -527,6 +542,8 @@ class DesktopAudioStreamer:
         capture_read_timeout: float = DEFAULT_CAPTURE_READ_TIMEOUT_S,
         sink_setup_max_wait_sec: float = 10.0,
         sink_setup_retry_sec: float = 0.25,
+        capture_retry_backoff_initial_sec: float = DEFAULT_CAPTURE_RETRY_BACKOFF_INITIAL_S,
+        capture_retry_backoff_max_sec: float = DEFAULT_CAPTURE_RETRY_BACKOFF_MAX_S,
     ) -> None:
         self.host = host
         self.port = port
@@ -548,6 +565,12 @@ class DesktopAudioStreamer:
         self._capture_read_timeout_s = max(0.05, capture_read_timeout)
         self._sink_setup_max_wait_sec = sink_setup_max_wait_sec
         self._sink_setup_retry_sec = sink_setup_retry_sec
+        self._capture_retry_backoff_initial_s = max(
+            0.0, capture_retry_backoff_initial_sec
+        )
+        self._capture_retry_backoff_max_s = max(
+            self._capture_retry_backoff_initial_s, capture_retry_backoff_max_sec
+        )
         self._encoder_factory = encoder_factory or (
             lambda: LibOpusEncoder(sample_rate=sample_rate, channels=channels)
         )
@@ -593,18 +616,16 @@ class DesktopAudioStreamer:
     def request_shutdown(self) -> None:
         self._stop_event.set()
         self._has_clients_event.set()
-        self._close_active_capture()
-        if self._server_sock is not None:
-            with contextlib.suppress(OSError):
-                self._server_sock.close()
+        self._interrupt_active_capture()
 
-    def _close_active_capture(self) -> None:
+    def _interrupt_active_capture(self) -> None:
         with self._active_capture_lock:
             cap = self._active_capture
-            self._active_capture = None
         if cap is not None:
-            with contextlib.suppress(Exception):
-                cap.close()
+            interrupt = getattr(cap, "interrupt", None)
+            if callable(interrupt):
+                with contextlib.suppress(Exception):
+                    interrupt()
 
     def _config_message(self) -> bytes:
         payload = json.dumps(
@@ -637,7 +658,7 @@ class DesktopAudioStreamer:
                     should_stop_capture = True
         client.close()
         if should_stop_capture:
-            self._close_active_capture()
+            self._interrupt_active_capture()
 
     def _broadcast_binary(self, payload: bytes) -> None:
         frame = build_ws_frame(payload, opcode=0x02)
@@ -814,10 +835,15 @@ class DesktopAudioStreamer:
 
     def _capture_loop(self) -> None:
         start_monotonic = time.monotonic()
+        consecutive_failures = 0
         while not self._stop_event.is_set():
             if not self._has_clients_event.wait(timeout=0.25):
+                if self.client_count == 0:
+                    consecutive_failures = 0
                 continue
             if self._stop_event.is_set() or self.client_count == 0:
+                if self.client_count == 0:
+                    consecutive_failures = 0
                 continue
 
             if not self._default_sink_ensured.is_set():
@@ -838,7 +864,13 @@ class DesktopAudioStreamer:
                 while not self._stop_event.is_set() and self.client_count > 0:
                     pcm = capture.read(self.frame_bytes)
                     if not pcm:
+                        if not self._stop_event.is_set() and self.client_count > 0:
+                            _log("capture stream ended unexpectedly (EOF); retrying")
+                            should_retry_backoff = True
+                            with self._sink_lock:
+                                self._default_sink_ensured.clear()
                         break
+                    consecutive_failures = 0
                     if len(pcm) < self.frame_bytes:
                         pcm = pcm + b"\x00" * (self.frame_bytes - len(pcm))
                     if is_pcm_silence(pcm):
@@ -891,9 +923,16 @@ class DesktopAudioStreamer:
                 if not self._stop_event.is_set() and self.client_count > 0:
                     _log(f"capture/encode error: {exc}; retrying")
                     should_retry_backoff = True
+                    with self._sink_lock:
+                        self._default_sink_ensured.clear()
             finally:
                 self._capture_active.clear()
-                self._close_active_capture()
+                with self._active_capture_lock:
+                    if self._active_capture is capture:
+                        self._active_capture = None
+                if capture is not None:
+                    with contextlib.suppress(Exception):
+                        capture.close()
                 if encoder is not None:
                     with contextlib.suppress(Exception):
                         encoder.close()
@@ -902,7 +941,19 @@ class DesktopAudioStreamer:
                 and not self._stop_event.is_set()
                 and self.client_count > 0
             ):
-                self._stop_event.wait(0.5)
+                consecutive_failures += 1
+                delay = min(
+                    self._capture_retry_backoff_max_s,
+                    self._capture_retry_backoff_initial_s
+                    * (2 ** (consecutive_failures - 1)),
+                )
+                if delay > 0:
+                    backoff_deadline = time.monotonic() + delay
+                    while not self._stop_event.is_set() and self.client_count > 0:
+                        remaining = backoff_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._stop_event.wait(min(_CAPTURE_SELECT_SLICE_S, remaining))
 
     def start_background(self) -> threading.Thread:
         """Bind socket and start server + capture threads in background (useful for tests)."""
@@ -958,6 +1009,7 @@ class DesktopAudioStreamer:
             sel.close()
             with contextlib.suppress(OSError):
                 srv.close()
+            self._server_sock = None
             with self._clients_lock:
                 remaining = list(self._clients)
                 self._clients.clear()
@@ -965,7 +1017,7 @@ class DesktopAudioStreamer:
                 self._has_clients_event.clear()
             for client in remaining:
                 client.close()
-            self._close_active_capture()
+            self._interrupt_active_capture()
 
     def run(self) -> int:
         accept_thread = self.start_background()
@@ -1087,7 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
     streamer = DesktopAudioStreamer(host=args.host, port=args.port, sink_name=args.sink)
 
     def _handle_signal(_signum: int, _frame: object) -> None:
-        streamer.request_shutdown()
+        if not streamer._stop_event.is_set():
+            streamer._stop_event.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, _handle_signal)

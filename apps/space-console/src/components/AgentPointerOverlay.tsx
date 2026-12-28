@@ -565,6 +565,7 @@ export function AgentPointerOverlay({ highlight, win }: AgentPointerOverlayProps
         ref={cursorRef}
         className="hi0-agent-cursor"
         data-animated={isAnimatedGesture}
+        data-ambient={highlight.windowKey === 'stage' ? 'true' : undefined}
         data-dragging={kind === 'drag' && initialProgress < 0.99}
         style={{
           transform: formatCursorTransform(cursorXPct, cursorYPct),
