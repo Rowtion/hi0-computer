@@ -339,7 +339,7 @@ export type HubServerEvent =
       type: 'live_voice.changed';
       seq: number;
       voice?: string;
-      model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+      model?: string;
       orbDefaultInteraction?: 'voice' | 'text';
       subtitles?: {
         visible: boolean;

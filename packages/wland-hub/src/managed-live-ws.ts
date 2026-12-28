@@ -198,7 +198,9 @@ export interface ManagedLiveWebSocketDeps {
   /** Optional custom HTTP fetch implementation (used for Gemini Live WebRTC signaling & tests). */
   fetchImpl?: typeof fetch;
   getDefaultVoice?: () => string | undefined;
-  getDefaultVoiceModel?: () => 'gemini-live-duplex-1' | 'gemini-live-1' | undefined;
+  getDefaultVoiceModel?: () => string | undefined;
+  /** Optional configured fallback BidiGenerateContent models forwarded to GeminiLiveDuplexTransport. */
+  fallbackBidiModels?: readonly string[];
   getCurrentTheme?: () => 'light' | 'dark' | undefined;
   getUiLanguage?: () => string | null | undefined;
   executeSystemControl?: (
@@ -841,6 +843,19 @@ export function createManagedLiveWebSocketController(
       url.searchParams.get('model')?.trim() ||
       deps.getDefaultVoiceModel?.()?.trim() ||
       undefined;
+    const rawFallbackBidiParam =
+      url.searchParams.get('fallbackBidiModels')?.trim() ||
+      process.env.HI0_GEMINI_LIVE_FALLBACK_BIDI_MODELS?.trim() ||
+      '';
+    const configuredFallbackBidiModels = (
+      deps.fallbackBidiModels && deps.fallbackBidiModels.length > 0
+        ? deps.fallbackBidiModels
+        : rawFallbackBidiParam
+          ? rawFallbackBidiParam.split(',')
+          : []
+    )
+      .map((entry) => entry.trim())
+      .filter((entry) => /^(?:models\/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(entry));
     const preferredModeParam = url.searchParams.get('mode')?.trim();
     const preferredMode =
       preferredModeParam === 'interactions_live' || preferredModeParam === 'bidi'
@@ -1525,6 +1540,9 @@ export function createManagedLiveWebSocketController(
 
     const transport: GeminiLiveDuplexTransport = new GeminiLiveDuplexTransport({
       ...(requestedModel ? { model: requestedModel } : {}),
+      ...(configuredFallbackBidiModels.length > 0
+        ? { fallbackBidiModels: configuredFallbackBidiModels }
+        : {}),
       preferredMode,
       ...(bootstrapMode ? { bootstrapMode: true, bootstrapLocale } : {}),
       ...(deps.sharedCapabilities ? { sharedCapabilities: deps.sharedCapabilities } : {}),

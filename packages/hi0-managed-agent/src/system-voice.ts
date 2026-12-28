@@ -201,7 +201,7 @@ export type Hi0OrbDefaultInteraction = 'voice' | 'text';
 export interface Hi0SystemControlPatch {
   inspect?: boolean;
   voice?: Hi0LiveVoiceId;
-  voiceModel?: 'gemini-live-duplex-1' | 'gemini-live-1';
+  voiceModel?: string;
   orbDefaultInteraction?: Hi0OrbDefaultInteraction;
   subtitles?: LiveSubtitleStylePatch;
   theme?: 'light' | 'dark' | 'system';
@@ -420,12 +420,16 @@ export function normalizeHi0SystemControlPatch(
     hasField = true;
   }
 
-  const rawModel = typeof args.voiceModel === 'string' ? args.voiceModel.trim().toLowerCase() : '';
+  const rawModelTrimmed = typeof args.voiceModel === 'string' ? args.voiceModel.trim() : '';
+  const rawModel = rawModelTrimmed.toLowerCase();
   if (rawModel === 'gemini-live-duplex-1' || rawModel === 'duplex') {
     patch.voiceModel = 'gemini-live-duplex-1';
     hasField = true;
   } else if (rawModel === 'gemini-live-1' || rawModel === 'standard') {
     patch.voiceModel = 'gemini-live-1';
+    hasField = true;
+  } else if (/^(?:models\/)?[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(rawModelTrimmed)) {
+    patch.voiceModel = rawModelTrimmed;
     hasField = true;
   }
 

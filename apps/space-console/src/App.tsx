@@ -59,6 +59,7 @@ import {
   setPreferredLiveVoice,
 } from './managed-agent/live-subtitle-style';
 import {
+  normalizeLiveVoiceModel,
   writePersistedLiveVoiceModel,
   writePersistedLiveVoiceVolume,
 } from './managed-agent/live-voice-preferences';
@@ -1042,8 +1043,9 @@ export function App() {
         if (typeof lv.voice === 'string' && lv.voice.trim()) {
           setPreferredLiveVoice(lv.voice.trim());
         }
-        if (lv.model === 'gemini-live-duplex-1' || lv.model === 'gemini-live-1') {
-          writePersistedLiveVoiceModel(lv.model);
+        const normalizedLiveModel = normalizeLiveVoiceModel(lv.model);
+        if (normalizedLiveModel) {
+          writePersistedLiveVoiceModel(normalizedLiveModel);
         }
         if (lv.orbDefaultInteraction === 'voice' || lv.orbDefaultInteraction === 'text') {
           setOrbDefaultInteraction(lv.orbDefaultInteraction);
@@ -1269,8 +1271,9 @@ export function App() {
               if (typeof ext.voice === 'string' && ext.voice.trim()) {
                 setPreferredLiveVoice(ext.voice.trim());
               }
-              if (ext.model === 'gemini-live-duplex-1' || ext.model === 'gemini-live-1') {
-                writePersistedLiveVoiceModel(ext.model);
+              const normalizedLiveModel = normalizeLiveVoiceModel(ext.model);
+              if (normalizedLiveModel) {
+                writePersistedLiveVoiceModel(normalizedLiveModel);
               }
               if (ext.orbDefaultInteraction === 'voice' || ext.orbDefaultInteraction === 'text') {
                 setOrbDefaultInteraction(ext.orbDefaultInteraction);

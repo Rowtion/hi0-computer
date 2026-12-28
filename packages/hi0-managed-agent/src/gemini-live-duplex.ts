@@ -41,6 +41,11 @@ export const GEMINI_BIDI_FALLBACK_MODELS = [
   'models/gemini-4-live',
   'models/gemini-live-1',
 ] as const;
+export const GEMINI_PUBLIC_BIDI_FALLBACK_MODELS = [
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+  'models/gemini-2.5-flash-native-audio-preview-09-2025',
+  'models/gemini-2.0-flash-live-001',
+] as const;
 
 export const GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ = 16_000;
 export const GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ = 24_000;
@@ -110,6 +115,90 @@ interface VerifiedLiveCandidateEntry {
 }
 
 const verifiedCandidateCache = new Map<string, VerifiedLiveCandidateEntry>();
+
+interface DiscoveredBidiModelsCacheEntry {
+  models: readonly string[];
+  source: 'discovered' | 'empty';
+  discoveredAt: number;
+}
+
+const discoveredBidiModelsCache = new Map<string, DiscoveredBidiModelsCacheEntry>();
+const MAX_DISCOVERED_BIDI_MODELS = 6;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 4_000;
+
+function buildDiscoveryCacheKey(baseUrl: string | undefined, apiKey: string): string {
+  const normBase = (baseUrl || DEFAULT_GEMINI_BASE_URL).trim().replace(/\/+$/, '');
+  const keyDigest = createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 16);
+  return `${normBase}|${keyDigest}`;
+}
+
+function scorePublicBidiModelPriority(modelName: string): number {
+  const lower = modelName.toLowerCase();
+  const isNativeAudio = lower.includes('native-audio');
+  const isFlash = lower.includes('flash');
+  const isLive = lower.includes('live');
+  let tier = 4;
+  if (isNativeAudio && isFlash) tier = 0;
+  else if (isNativeAudio) tier = 1;
+  else if (isFlash && isLive) tier = 2;
+  else if (isLive) tier = 3;
+
+  // Prefer higher Gemini major.minor version (e.g. 2.5 over 2.0) within the same tier.
+  const versionMatch = /gemini-(\d+(?:\.\d+)?)/i.exec(lower);
+  const versionScore = versionMatch ? Math.min(99, Math.round(Number(versionMatch[1]) * 10)) : 0;
+  // Prefer newer MM-YYYY preview date suffix when present.
+  const dateMatch = /(\d{2})-(\d{4})/.exec(lower);
+  const dateScore = dateMatch ? Number(dateMatch[2]) * 100 + Number(dateMatch[1]) : 0;
+
+  return tier * 1_000_000 - versionScore * 1_000 - (dateScore % 1_000_000) / 1_000_000;
+}
+
+function extractPublicBidiModelsFromPayload(
+  payload: unknown,
+): { models: string[]; source: 'discovered' | 'static_fallback' | 'empty' } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+  }
+  const rawModels = (payload as { models?: unknown }).models;
+  if (!Array.isArray(rawModels)) {
+    return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+  }
+  if (rawModels.length === 0) {
+    return { models: [], source: 'empty' };
+  }
+
+  let sawSupportedMethodsField = false;
+  const matched = new Set<string>();
+  for (const entry of rawModels) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as { name?: unknown; supportedGenerationMethods?: unknown };
+    if (Array.isArray(obj.supportedGenerationMethods)) {
+      sawSupportedMethodsField = true;
+      const supportsBidi = obj.supportedGenerationMethods.some(
+        (m) => typeof m === 'string' && m.trim().toLowerCase() === 'bidigeneratecontent',
+      );
+      if (supportsBidi && typeof obj.name === 'string' && obj.name.trim()) {
+        matched.add(normalizeBidiModelName(obj.name));
+      }
+    }
+  }
+
+  if (!sawSupportedMethodsField) {
+    return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+  }
+  if (matched.size === 0) {
+    return { models: [], source: 'empty' };
+  }
+
+  const prioritized = [...matched]
+    .sort((a, b) => {
+      const diff = scorePublicBidiModelPriority(a) - scorePublicBidiModelPriority(b);
+      return diff !== 0 ? diff : b.localeCompare(a);
+    })
+    .slice(0, MAX_DISCOVERED_BIDI_MODELS);
+
+  return { models: prioritized, source: 'discovered' };
+}
 
 function buildCandidateCacheKey(
   baseUrl: string | undefined,
@@ -1296,10 +1385,10 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
 
   private resolveWebRtcModel(requestedModel: string): string {
     const clean = requestedModel.trim();
-    if (clean && /gemini-live/i.test(clean)) {
-      return stripInteractionsModelPrefix(clean);
+    if (!clean) {
+      return GEMINI_LIVE_MULTILINGUAL_MODEL;
     }
-    return GEMINI_LIVE_MULTILINGUAL_MODEL;
+    return stripInteractionsModelPrefix(clean);
   }
 
   private buildVoiceSwitchConfirmPrompt(voiceName: string, userTranscript?: string): string {
@@ -1724,6 +1813,61 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
     }
   }
 
+  private async discoverPublicBidiModels(
+    creds: GeminiLiveDuplexCredentials,
+    signal?: AbortSignal,
+  ): Promise<{ models: string[]; source: 'discovered' | 'static_fallback' | 'empty' }> {
+    const cacheKey = buildDiscoveryCacheKey(creds.baseUrl, creds.apiKey);
+    const cached = discoveredBidiModelsCache.get(cacheKey);
+    if (cached && Date.now() - cached.discoveredAt <= VERIFIED_CANDIDATE_CACHE_TTL_MS) {
+      return { models: [...cached.models], source: cached.source };
+    }
+    if (cached) {
+      discoveredBidiModelsCache.delete(cacheKey);
+    }
+
+    const fetchFn = this.options.fetchImpl ?? globalThis.fetch;
+    if (typeof fetchFn !== 'function') {
+      return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+    }
+
+    const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
+    const endpoint = `${restBase}/models`;
+    const timeoutMs = Math.min(
+      DEFAULT_DISCOVERY_TIMEOUT_MS,
+      Math.max(1_000, this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS),
+    );
+    const linkedAbort = createLinkedTimeoutAbort(timeoutMs, signal);
+
+    try {
+      const res = await fetchFn(endpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-goog-api-key': creds.apiKey.trim(),
+        },
+        signal: linkedAbort.signal,
+      });
+      if (!res.ok) {
+        return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+      }
+      const payload = await res.json().catch(() => null);
+      const result = extractPublicBidiModelsFromPayload(payload);
+      if (result.source === 'discovered' || result.source === 'empty') {
+        discoveredBidiModelsCache.set(cacheKey, {
+          models: result.models,
+          source: result.source,
+          discoveredAt: Date.now(),
+        });
+      }
+      return result;
+    } catch {
+      return { models: [...GEMINI_PUBLIC_BIDI_FALLBACK_MODELS], source: 'static_fallback' };
+    } finally {
+      linkedAbort.cleanup();
+    }
+  }
+
   private buildConnectionCandidates(
     creds: GeminiLiveDuplexCredentials,
   ): {
@@ -1765,11 +1909,27 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
           candidates.push({ mode: 'bidi', model: normalized });
         }
       }
+
+      const discoveryKey = buildDiscoveryCacheKey(creds.baseUrl, creds.apiKey);
+      const cachedDiscovery = discoveredBidiModelsCache.get(discoveryKey);
+      if (
+        cachedDiscovery &&
+        Date.now() - cachedDiscovery.discoveredAt <= VERIFIED_CANDIDATE_CACHE_TTL_MS
+      ) {
+        for (const discovered of cachedDiscovery.models) {
+          const normalized = normalizeBidiModelName(discovered);
+          if (!candidates.some((c) => c.mode === 'bidi' && c.model === normalized)) {
+            candidates.push({ mode: 'bidi', model: normalized });
+          }
+        }
+      } else if (cachedDiscovery) {
+        discoveredBidiModelsCache.delete(discoveryKey);
+      }
     }
 
     const cacheKey = buildCandidateCacheKey(creds.baseUrl, creds.apiKey, requestedModel);
     let cacheHit = false;
-    if (preferredMode === 'auto' && candidates.length > 1) {
+    if (preferredMode === 'auto' && candidates.length > 0) {
       const cached = verifiedCandidateCache.get(cacheKey);
       if (cached && Date.now() - cached.verifiedAt <= VERIFIED_CANDIDATE_CACHE_TTL_MS) {
         const matchIdx = candidates.findIndex(
@@ -1783,6 +1943,12 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
               candidates.unshift(promoted);
             }
           }
+        } else if (
+          cached.mode === 'bidi' &&
+          this.options.allowBidiFallback !== false
+        ) {
+          cacheHit = true;
+          candidates.unshift({ mode: cached.mode, model: cached.model });
         }
       } else if (cached) {
         verifiedCandidateCache.delete(cacheKey);
@@ -1917,6 +2083,59 @@ export class GeminiLiveDuplexTransport implements ManagedDuplexAudioTransport {
         }
         errors.push(
           scrubSecretText(err instanceof Error ? err.message : String(err), apiKey),
+        );
+      }
+    }
+
+    if (
+      !winner &&
+      !this.isTearingDown() &&
+      !options.signal?.aborted &&
+      this.options.allowBidiFallback !== false &&
+      preferredMode !== 'interactions_live' &&
+      !(errors.length > 0 && errors.every((e) => isNonRetryableErrorMessage(e)))
+    ) {
+      const discovery = await this.discoverPublicBidiModels(this.activeCreds, options.signal);
+      if (this.isTearingDown() || options.signal?.aborted) {
+        this.clearPreConnectAudioQueue();
+        throw new Error('Live Duplex Voice attach cancelled.');
+      }
+      const discoveredCandidates: LiveCandidateSpec[] = [];
+      for (const modelName of discovery.models) {
+        const normalized = normalizeBidiModelName(modelName);
+        if (
+          !candidates.some((c) => c.mode === 'bidi' && c.model === normalized) &&
+          !discoveredCandidates.some((c) => c.mode === 'bidi' && c.model === normalized)
+        ) {
+          discoveredCandidates.push({ mode: 'bidi', model: normalized });
+        }
+      }
+      if (discoveredCandidates.length > 0) {
+        try {
+          winner = await this.connectCandidates(
+            discoveredCandidates,
+            this.activeCreds,
+            metadataPromise,
+            {
+              stagger: discoveredCandidates.length > 1,
+              signal: options.signal,
+            },
+          );
+        } catch (discoveryErr) {
+          if (this.isTearingDown() || options.signal?.aborted) {
+            this.clearPreConnectAudioQueue();
+            throw new Error('Live Duplex Voice attach cancelled.');
+          }
+          errors.push(
+            scrubSecretText(
+              discoveryErr instanceof Error ? discoveryErr.message : String(discoveryErr),
+              apiKey,
+            ),
+          );
+        }
+      } else if (discovery.source === 'empty') {
+        errors.unshift(
+          'No Gemini Live (bidiGenerateContent) models are available for this API key.',
         );
       }
     }

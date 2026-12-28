@@ -392,7 +392,7 @@ export interface SystemPreferences {
   themePreference?: 'light' | 'dark' | 'system';
   liveVoice?: {
     voice?: string;
-    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model?: string;
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;
@@ -515,7 +515,7 @@ export function createSystemRouteHandler(deps: {
   ) => NonNullable<SystemPreferences['liveVoice']>;
   onLiveVoiceChanged?: (payload: {
     voice?: string;
-    model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+    model?: string;
     orbDefaultInteraction?: 'voice' | 'text';
     subtitles?: {
       visible: boolean;

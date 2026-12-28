@@ -7605,4 +7605,137 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.match(String(metaFrame.previewUrl), /^http:\/\/127\.0\.0\.1:59011\/preview\/earlytok\/out\/.*\.html$/);
     assert.equal('html' in metaFrame, false, 'Lightweight metadata update must omit duplicate html');
   });
+
+  it('preserves public bidi model IDs in normalizePersistedLiveVoicePreferences while defaulting invalid/empty values to gemini-live-1', () => {
+    const publicModel = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
+    const normalizedPublic = normalizePersistedLiveVoicePreferences({
+      voice: 'Aoede',
+      model: `  ${publicModel}  `,
+    });
+    assert.equal(normalizedPublic.model, publicModel);
+    assert.equal(normalizedPublic.voice, 'Aoede');
+
+    const normalizedFallback = normalizePersistedLiveVoicePreferences(
+      { model: '   ' },
+      { model: 'gemini-2.0-flash-live-001' },
+    );
+    assert.equal(normalizedFallback.model, 'gemini-2.0-flash-live-001');
+
+    const normalizedInvalid = normalizePersistedLiveVoicePreferences({
+      model: 'invalid model with spaces',
+    });
+    assert.equal(normalizedInvalid.model, 'gemini-live-1');
+
+    const normalizedDefault = normalizePersistedLiveVoicePreferences(null);
+    assert.equal(normalizedDefault.model, 'gemini-live-1');
+  });
+
+  it('forwards configured fallbackBidiModels and widened public model contracts to GeminiLiveDuplexTransport', async () => {
+    const publicFallbackModel = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
+    const seenSetupModels: string[] = [];
+
+    const upstreamWss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => upstreamWss.once('listening', resolve));
+    const upstreamPort = (upstreamWss.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const client of upstreamWss.clients) {
+            client.terminate();
+          }
+          upstreamWss.close(() => resolve());
+        }),
+    );
+
+    upstreamWss.on('connection', (sock, req) => {
+      const reqUrl = req.url ?? '';
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (reqUrl.includes('/interactions/live')) {
+          sock.send(
+            JSON.stringify({
+              event_type: 'error',
+              error: { message: 'Internal interactions_live model not enabled' },
+            }),
+          );
+          sock.close(1007, 'Unsupported internal model');
+          return;
+        }
+        if ('setup' in msg) {
+          const model = String((msg.setup as { model?: string }).model ?? '');
+          seenSetupModels.push(model);
+          if (model === publicFallbackModel) {
+            sock.send(JSON.stringify({ setupComplete: {} }));
+            return;
+          }
+          sock.close(1007, `Unsupported model ${model}`);
+        }
+      });
+    });
+
+    const baseDir = makeTempDir('public-bidi-fallback-base');
+    const workspaceDir = makeTempDir('public-bidi-fallback-ws');
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyHubPublicFallbackKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const session = hub.managedAgentHost.createSession({ title: 'Public Bidi Fallback' });
+
+    const httpServer = createServer();
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const hubPort = (httpServer.address() as AddressInfo).port;
+    const controller = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => hubPort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+      getDefaultVoiceModel: () => 'gemini-live-1',
+      fallbackBidiModels: [publicFallbackModel],
+    });
+    httpServer.on('upgrade', (req, socket, head) => {
+      const u = new URL(req.url ?? '/', `http://127.0.0.1:${hubPort}`);
+      controller.handleUpgrade(req, socket, head, u);
+    });
+    closers.push(async () => {
+      await controller.close();
+      httpServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    });
+
+    const browserMsgs: Array<Record<string, unknown>> = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hubPort}/api/managed/live?sessionId=${encodeURIComponent(session.id)}`,
+      { headers: { Origin: `http://127.0.0.1:${hubPort}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close();
+      }
+    });
+    clientWs.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      browserMsgs.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready'),
+      4_000,
+      'live.ready emitted via forwarded public fallbackBidiModels',
+    );
+
+    assert.ok(
+      seenSetupModels.includes(publicFallbackModel),
+      `Expected upstream bidi setup for ${publicFallbackModel}, got ${JSON.stringify(seenSetupModels)}`,
+    );
+  });
 });

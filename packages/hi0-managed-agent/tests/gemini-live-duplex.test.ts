@@ -22,6 +22,7 @@ import {
   extractInteractiveHtmlFromStream,
   extractRawHi0UiJsonFromStream,
   GEMINI_BIDI_FALLBACK_MODELS,
+  GEMINI_PUBLIC_BIDI_FALLBACK_MODELS,
   GEMINI_LIVE_DUPLEX_DEFAULT_MODEL,
   GEMINI_LIVE_MAX_PRECONNECT_AUDIO_BYTES,
   GEMINI_LIVE_MAX_VIDEO_FRAME_BYTES,
@@ -5101,5 +5102,249 @@ describe('GeminiLiveDuplexTransport (gemini-live-duplex-1 Interactions Live + Bi
     } finally {
       process.off('uncaughtException', onUncaught);
     }
+  });
+
+  it('discovers public bidiGenerateContent models from /v1beta/models, prioritizes native-audio flash, falls back from failing internal probes, and promotes verified public model in cache', async () => {
+    let modelsFetchCount = 0;
+    const probedModels: string[] = [];
+    const apiKey = 'AIzaSyPublicDiscoveryAndCacheKey_01';
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (peer.url.includes('/interactions/live')) {
+          probedModels.push(`interactions:${String(msg.model ?? '')}`);
+          peer.sendJson({
+            event_type: 'error',
+            error: { message: 'Model gemini-live-1 not enabled for public key' },
+          });
+          peer.close(1007, 'Unsupported internal model');
+          return;
+        }
+        if ('setup' in msg) {
+          const setup = msg.setup as { model?: string };
+          const model = String(setup.model ?? '');
+          probedModels.push(`bidi:${model}`);
+          if (model === 'models/gemini-2.5-flash-native-audio-preview-12-2025') {
+            peer.sendJson({ setupComplete: {} });
+            return;
+          }
+          peer.close(1007, `Model ${model} not found`);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1beta/models')) {
+        modelsFetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-flash',
+                supportedGenerationMethods: ['generateContent', 'countTokens'],
+              },
+              {
+                name: 'models/gemini-2.0-flash-live-001',
+                supportedGenerationMethods: ['bidiGenerateContent'],
+              },
+              {
+                name: 'models/gemini-2.5-flash-native-audio-preview-09-2025',
+                supportedGenerationMethods: ['bidiGenerateContent'],
+              },
+              {
+                name: 'models/gemini-2.5-flash-native-audio-preview-12-2025',
+                supportedGenerationMethods: ['generateContent', 'bidiGenerateContent'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const transport1 = new GeminiLiveDuplexTransport({
+      fetchImpl,
+      probeStaggerMs: 25,
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport1.detach());
+
+    await transport1.attach({ sessionId: 'msess_public_disc_1' }, () => ({
+      sessionId: 'msess_public_disc_1',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport1.connected, true);
+    assert.equal(transport1.protocolMode, 'bidi');
+    assert.equal(
+      transport1.modelId,
+      'models/gemini-2.5-flash-native-audio-preview-12-2025',
+      'Must prioritize newest native-audio flash model from /v1beta/models',
+    );
+    assert.equal(modelsFetchCount, 1);
+    await transport1.detach();
+
+    // Second attach with same baseUrl + apiKey must hit verifiedCandidateCache immediately
+    // without re-probing internal models or re-fetching /v1beta/models
+    probedModels.length = 0;
+    const transport2 = new GeminiLiveDuplexTransport({
+      fetchImpl,
+      probeStaggerMs: 25,
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport2.detach());
+
+    await transport2.attach({ sessionId: 'msess_public_disc_2' }, () => ({
+      sessionId: 'msess_public_disc_2',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport2.connected, true);
+    assert.equal(transport2.protocolMode, 'bidi');
+    assert.equal(transport2.modelId, 'models/gemini-2.5-flash-native-audio-preview-12-2025');
+    assert.equal(modelsFetchCount, 1, 'Cached discovery + verified candidate must not refetch /v1beta/models');
+    assert.deepEqual(probedModels, ['bidi:models/gemini-2.5-flash-native-audio-preview-12-2025']);
+    await transport2.detach();
+  });
+
+  it('falls back to bounded static public bidi models when /v1beta/models fails or omits supportedGenerationMethods', async () => {
+    const apiKey = 'AIzaSyStaticFallbackKey_02';
+    const staticWinner = GEMINI_PUBLIC_BIDI_FALLBACK_MODELS[0];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (peer.url.includes('/interactions/live')) {
+          peer.close(1007, 'Unsupported internal model');
+          return;
+        }
+        if ('setup' in msg) {
+          const model = String((msg.setup as { model?: string }).model ?? '');
+          if (model === staticWinner) {
+            peer.sendJson({ setupComplete: {} });
+            return;
+          }
+          peer.close(1007, `Model ${model} unavailable`);
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveDuplexTransport({
+      probeStaggerMs: 25,
+      fetchImpl: async () => new Response('upstream unavailable', { status: 503 }),
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.attach({ sessionId: 'msess_static_fb_1' }, () => ({
+      sessionId: 'msess_static_fb_1',
+      isRunning: false,
+      recentMessages: [],
+    }));
+
+    assert.equal(transport.connected, true);
+    assert.equal(transport.protocolMode, 'bidi');
+    assert.equal(transport.modelId, staticWinner);
+    await transport.detach();
+  });
+
+  it('emits a clear secret-scrubbed error when /v1beta/models returns zero bidiGenerateContent models', async () => {
+    const secretKey = 'AIzaSyZeroBidiModelsSecret_03';
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson(() => {
+        peer.close(1007, `Internal model rejected for ${secretKey}`);
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    const transport = new GeminiLiveDuplexTransport({
+      probeStaggerMs: 20,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-flash',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      resolveCredentials: () => ({
+        apiKey: secretKey,
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+    transport.subscribe((e) => events.push(e));
+
+    await assert.rejects(
+      () =>
+        transport.attach({ sessionId: 'msess_empty_disc_1' }, () => ({
+          sessionId: 'msess_empty_disc_1',
+          isRunning: false,
+          recentMessages: [],
+        })),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /No Gemini Live \(bidiGenerateContent\) models are available/i);
+        assert.equal(msg.includes(secretKey), false, 'Error must never leak API key');
+        return true;
+      },
+    );
+    assert.ok(events.some((e) => e.type === 'audio.error'));
+    for (const ev of events) {
+      assert.equal(JSON.stringify(ev).includes(secretKey), false);
+    }
+  });
+
+  it('preserves explicit public bidi models in prepareWebRtcInteraction instead of silently rewriting to gemini-live-1', async () => {
+    let postedModel: string | undefined;
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'models/gemini-2.5-flash-native-audio-preview-12-2025',
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        postedModel = body.model;
+        return new Response(
+          JSON.stringify({ error: { message: 'Model not supported for WebRTC interactions' } }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyExplicitPublicWebRtcKey_04',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    await assert.rejects(
+      () =>
+        transport.prepareWebRtcInteraction(
+          { sessionId: 'msess_public_rtc_1' },
+          () => ({ sessionId: 'msess_public_rtc_1', isRunning: false, recentMessages: [] }),
+        ),
+      /not supported|400/i,
+    );
+    assert.equal(
+      postedModel,
+      'gemini-2.5-flash-native-audio-preview-12-2025',
+      'resolveWebRtcModel must not silently rewrite explicit public bidi models to gemini-live-1',
+    );
   });
 });
