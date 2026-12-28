@@ -1,7 +1,12 @@
-import { existsSync } from 'node:fs';
-import { execHostCommand, getDefaultGuestArch } from './platform.js';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createReadStream, existsSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
+import { execHostCommand, getDefaultGuestArch, killProcessTree } from './platform.js';
 import {
   BaseOciContainerVmDriver,
+  createZstdDecompressorStream,
+  detectArchiveCompression,
   extractContainerCliErrorText,
   isContainerNotFoundError,
   VmLifecycleError,
@@ -32,13 +37,21 @@ function isPauseUnsupportedError(err: unknown): boolean {
   );
 }
 
-export type DockerExecFn = (args: string[], timeoutMs?: number) => Promise<string>;
+export type DockerExecFn = (
+  args: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+) => Promise<string>;
 
 export interface DockerVmDriverOptions extends VmDriverOptions {
   /** CLI binary name: 'docker' (default) or 'podman'. */
   cliBin?: 'docker' | 'podman';
   /** Optional runner override for unit testing. */
   execCli?: DockerExecFn;
+  /** Optional spawn override for unit testing streaming image loads. */
+  spawnCli?: (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
+  /** Optional timeout override (in ms) for streaming image loads. */
+  imageLoadTimeoutMs?: number;
 }
 
 /**
@@ -50,9 +63,12 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime: 'docker' | 'podman';
   readonly cliBin: 'docker' | 'podman';
   readonly supportsGzipArchive = true as const;
+  readonly supportsZstdArchive = true as const;
   protected readonly stopCommandArgs = ['stop', '-t', '5'] as const;
   protected readonly removeCommandArgs = ['rm', '-f'] as const;
   private readonly execCliFn: DockerExecFn;
+  private readonly spawnCliFn: (args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
+  private readonly imageLoadTimeoutMs: number;
   private nativePauseUnsupported = false;
 
   constructor(options: DockerVmDriverOptions = {}) {
@@ -62,17 +78,30 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     });
     this.cliBin = options.cliBin ?? 'docker';
     this.runtime = this.cliBin;
+    this.imageLoadTimeoutMs =
+      typeof options.imageLoadTimeoutMs === 'number' && options.imageLoadTimeoutMs > 0
+        ? options.imageLoadTimeoutMs
+        : 300_000;
     this.execCliFn =
       options.execCli ??
-      (async (args, timeoutMs = 60_000) => {
+      (async (args, timeoutMs = 60_000, signal) => {
         const { stdout } = await execHostCommand(this.cliBin, args, {
           env: this.env(),
           timeout: timeoutMs,
           maxBuffer: 4 * 1024 * 1024,
           windowsHide: true,
+          signal,
         });
         return stdout;
       });
+    this.spawnCliFn =
+      options.spawnCli ??
+      ((args, env) =>
+        spawn(this.cliBin, args, {
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        }));
   }
 
   protected getContainerCliBin(): string {
@@ -331,9 +360,105 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     }
   }
 
-  async loadImageArchive(tarPath: string): Promise<void> {
+  async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    await this.execCliFn(['load', '-i', tarPath], 300_000);
+    const toAbortError = (reason: unknown): Error =>
+      reason instanceof Error
+        ? reason
+        : Object.assign(new Error('The operation was aborted'), {
+            name: 'AbortError',
+            code: 'ABORT_ERR',
+          });
+    if (signal?.aborted) {
+      throw toAbortError(signal.reason);
+    }
+
+    const timeoutMs = this.imageLoadTimeoutMs;
+    const compression = detectArchiveCompression(tarPath);
+    if (compression === 'none') {
+      await this.execCliFn(['load', '-i', tarPath], timeoutMs, signal);
+      return;
+    }
+
+    // Stream decompressed OCI tar bytes directly into `docker load` / `podman load` stdin
+    // so compressed `.tar.zst` and `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
+    const child = this.spawnCliFn(['load'], this.env());
+    if (!child.stdin) {
+      child.kill('SIGKILL');
+      throw new Error(`${this.cliBin} load process missing writable stdin`);
+    }
+
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (stderr.length < 16_384) {
+        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      }
+    });
+    // Drain stdout so the child process never blocks on a full pipe buffer
+    child.stdout?.resume();
+
+    let timedOut = false;
+    let aborted = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    }, timeoutMs);
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child, process.platform, { graceMs: 200 });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit);
+        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
+      },
+    );
+    exitPromise.catch(() => {});
+
+    let pipeError: Error | null = null;
+    try {
+      await pipeline(
+        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
+        compression === 'zstd'
+          ? createZstdDecompressorStream()
+          : createGunzip({ chunkSize: 1024 * 1024 }),
+        child.stdin,
+        ...(signal ? [{ signal }] : []),
+      );
+    } catch (err) {
+      pipeError = err instanceof Error ? err : new Error(String(err));
+      if (child.exitCode === null && !child.killed) {
+        killProcessTree(child, process.platform, { graceMs: 200 });
+      }
+    }
+
+    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
+    try {
+      exitResult = await exitPromise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (aborted || signal?.aborted) {
+      throw toAbortError(signal?.reason);
+    }
+    if (timedOut) {
+      throw new Error(`${this.cliBin} load timed out after ${timeoutMs}ms`);
+    }
+    if (exitResult.code !== 0) {
+      const detail =
+        stderr.trim() ||
+        pipeError?.message ||
+        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
+      throw new Error(`${this.cliBin} load failed: ${detail}`);
+    }
+    if (pipeError) {
+      throw pipeError;
+    }
   }
 
   protected override async pauseGuestUnlocked(): Promise<void> {
