@@ -11,7 +11,11 @@ test('DEFAULT_BOOTSTRAP_AGENT_NAME defaults to Zero and bootstrap instructions f
 
   const zh = buildBootstrapSystemInstruction('zh-Hans');
   assert.ok(zh.includes('Zero'), 'zh bootstrap prompt must reference Zero as fallback name');
-  assert.ok(zh.includes('我正在准备我自己的独立电脑'), 'zh prompt must include natural computer-prep cue');
+  assert.ok(zh.includes('桌面马上就好'), 'zh prompt must include natural spoken computer-prep cue');
+  assert.ok(
+    !zh.includes('我正在准备我自己的独立电脑'),
+    'zh prompt must avoid stiff literal translation',
+  );
   assert.ok(zh.includes('complete_bootstrap_identity'), 'zh prompt must reference identity tool');
   assert.ok(zh.includes('独立电脑已就绪'), 'zh prompt must handle quiet pause cue');
   assert.ok(zh.includes('后台开跑'), 'zh prompt must handle mission running cue');

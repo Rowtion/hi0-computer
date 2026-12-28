@@ -152,7 +152,7 @@ test('tokenizeCodeLine allocates zero RegExp instances per line across all langu
       ['c', 'int main(void) { return 0; }'],
       ['json', '{"ok": true, "n": 42}'],
       ['yaml', 'name: "hi0" # comment'],
-      ['html', '<a href="https://hi0.app">hi</a>'],
+      ['html', '<a href="https://hi0.dev">hi</a>'],
       ['css', 'padding: 8px; color: #fff;'],
     ];
 

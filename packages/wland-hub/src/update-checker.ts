@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
@@ -8,20 +9,33 @@ const pkg = require('../package.json') as { version?: string };
 export const CURRENT_HI0_VERSION =
   (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
 export const DEFAULT_UPDATE_MANIFEST_URL =
-  'https://dl.hi0.app/releases/latest.json';
+  'https://dl.hi0.dev/releases/latest.json';
 export const DEFAULT_RELEASES_API_URL =
   'https://api.github.com/repos/Rowtion/hi0-computer/releases?per_page=8';
 export const DEFAULT_RELEASES_PAGE_URL =
   'https://github.com/Rowtion/hi0-computer/releases/latest';
 
 /**
- * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Statically pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
  * Supports multiple keys so clients can verify manifests across signing key rotations.
- * Populate with the production public key matching `secrets.HI0_UPDATE_PUBLIC_KEY`.
- * When populated (or when `HI0_UPDATE_PUBLIC_KEY` / `publicKey` is configured),
- * update checks and `forAutoApply` downloads strictly fail closed on missing or invalid signatures.
  */
-export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+const STATIC_DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = [];
+
+function loadBuildPinnedUpdatePublicKeys(): string[] {
+  try {
+    const raw = readFileSync(new URL('./pinned-update-keys.json', import.meta.url), 'utf8');
+    const parsed = JSON.parse(raw) as { keys?: unknown } | unknown;
+    const list =
+      parsed && typeof parsed === 'object' && Array.isArray((parsed as { keys?: unknown }).keys)
+        ? ((parsed as { keys: unknown[] }).keys.filter((k): k is string => typeof k === 'string'))
+        : Array.isArray(parsed)
+          ? parsed.filter((k): k is string => typeof k === 'string')
+          : [];
+    return normalizePublicKeyList(list);
+  } catch {
+    return [];
+  }
+}
 
 function normalizePublicKeyList(
   input: string | readonly string[] | null | undefined,
@@ -33,21 +47,38 @@ function normalizePublicKeyList(
     if (typeof entry !== 'string') continue;
     const trimmed = entry.trim();
     if (!trimmed) continue;
+    const normalized =
+      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
+        ? trimmed.replace(/\\n/g, '\n')
+        : trimmed;
     const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
     let matchedPem = false;
     let m: RegExpExecArray | null;
-    while ((m = pemRe.exec(trimmed)) !== null) {
+    while ((m = pemRe.exec(normalized)) !== null) {
       matchedPem = true;
       out.push(m[0].trim());
     }
-    const remainder = matchedPem ? trimmed.replace(pemRe, '') : trimmed;
+    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
     for (const part of remainder.split(',')) {
       const key = part.trim();
       if (key) out.push(key);
     }
   }
-  return out;
+  return Array.from(new Set(out));
 }
+
+/**
+ * Pinned production Ed25519 release manifest public key(s) (base64 raw/SPKI or PEM).
+ * Combines statically pinned keys with keys injected at release build time via
+ * `HI0_UPDATE_PUBLIC_KEY` into `dist/pinned-update-keys.json`.
+ * Supports multiple keys so clients can verify manifests across signing key rotations.
+ */
+export const DEFAULT_UPDATE_PUBLIC_KEYS: readonly string[] = Object.freeze(
+  normalizePublicKeyList([
+    ...STATIC_DEFAULT_UPDATE_PUBLIC_KEYS,
+    ...loadBuildPinnedUpdatePublicKeys(),
+  ]),
+);
 
 export function hasConfiguredUpdatePublicKeys(
   explicitKeys?: string | readonly string[] | null,
@@ -66,9 +97,10 @@ const ALLOWED_EXTERNAL_EXACT_HOSTS = new Set([
   'chatgpt.com',
   'accounts.x.ai',
   'x.ai',
+  'hi0.dev',
+  'www.hi0.dev',
+  'dl.hi0.dev',
   'hi0.app',
-  'www.hi0.app',
-  'dl.hi0.app',
 ]);
 
 /**
@@ -84,7 +116,7 @@ export function parseAllowedExternalHostUrl(rawUrl: string): URL | null {
   }
   if (parsed.protocol !== 'https:') return null;
   const host = parsed.hostname.toLowerCase();
-  if (ALLOWED_EXTERNAL_EXACT_HOSTS.has(host)) {
+  if (ALLOWED_EXTERNAL_EXACT_HOSTS.has(host) || host.endsWith('.hi0.app')) {
     return parsed;
   }
   if (host === 'github.com' && /^\/rowtion\/hi0(?:-computer)?(\/|$)/i.test(parsed.pathname)) {
@@ -93,14 +125,14 @@ export function parseAllowedExternalHostUrl(rawUrl: string): URL | null {
   return null;
 }
 
-export interface ParsedSemver {
+interface ParsedSemver {
   major: number;
   minor: number;
   patch: number;
   prerelease: Array<string | number>;
 }
 
-export function parseSemver(raw: string): ParsedSemver | null {
+function parseSemver(raw: string): ParsedSemver | null {
   const cleaned = raw.trim().replace(/^v/i, '');
   const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
   if (!match) return null;
@@ -164,13 +196,13 @@ export interface UpdateCheckResult {
   error?: string;
 }
 
-export interface Hi0ReleasePlatformArtifact {
+interface Hi0ReleasePlatformArtifact {
   url?: string;
   sha256?: string;
   sizeBytes?: number;
 }
 
-export interface Hi0ReleaseManifest {
+interface Hi0ReleaseManifest {
   version?: string;
   releaseName?: string;
   prerelease?: boolean;
@@ -275,6 +307,7 @@ function parseManifestUpdateResult(
   platform: NodeJS.Platform,
   arch: string,
   linuxPackageFormat?: 'appimage' | 'tarball',
+  windowsPackageFormat?: 'installer' | 'portable',
 ): UpdateCheckResult | null {
   if (!manifest || typeof manifest.version !== 'string' || !parseSemver(manifest.version)) {
     return null;
@@ -285,6 +318,7 @@ function parseManifestUpdateResult(
     typeof manifest.releaseUrl === 'string' && manifest.releaseUrl.trim()
       ? manifest.releaseUrl.trim()
       : DEFAULT_RELEASES_PAGE_URL;
+  const isPortableWindows = platform === 'win32' && windowsPackageFormat === 'portable';
   const platformKey = `${platform}-${arch}`;
   const formatSpecificArtifact =
     platform === 'linux' && linuxPackageFormat
@@ -293,10 +327,11 @@ function parseManifestUpdateResult(
           ? manifest.platforms?.[`${platformKey}-tar`]
           : undefined))
       : undefined;
-  const artifact =
-    formatSpecificArtifact ??
-    manifest.platforms?.[platformKey] ??
-    (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined);
+  const artifact = isPortableWindows
+    ? undefined
+    : (formatSpecificArtifact ??
+      manifest.platforms?.[platformKey] ??
+      (platform === 'darwin' ? manifest.platforms?.['darwin-arm64'] : undefined));
   const downloadUrl =
     typeof artifact?.url === 'string' && artifact.url.startsWith('https://')
       ? artifact.url.trim()
@@ -324,7 +359,7 @@ function parseManifestUpdateResult(
     currentVersion,
     latestVersion,
     updateAvailable,
-    ...(isUnsignedWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
+    ...(isUnsignedWindows || isPortableWindows || isMismatchedLinuxFormat ? { canSelfUpdate: false } : {}),
     prerelease: Boolean(manifest.prerelease),
     releaseName:
       typeof manifest.releaseName === 'string' && manifest.releaseName.trim()
@@ -350,6 +385,8 @@ export async function checkForHi0Update(options: {
   arch?: string;
   /** Target Linux installation format (`appimage` or `tarball`) when resolving in-app update assets. */
   linuxPackageFormat?: 'appimage' | 'tarball';
+  /** Target Windows installation format (`installer` or `portable`); portable builds fall back to `releaseUrl`. */
+  windowsPackageFormat?: 'installer' | 'portable';
   /**
    * Optional Ed25519 public key or list of pinned keys (base64 raw/SPKI or PEM).
    * Falls back to `HI0_UPDATE_PUBLIC_KEY` env override when set, otherwise `DEFAULT_UPDATE_PUBLIC_KEYS`.
@@ -381,8 +418,9 @@ export async function checkForHi0Update(options: {
           return envKeys.length > 0 ? envKeys : normalizePublicKeyList(DEFAULT_UPDATE_PUBLIC_KEYS);
         })();
   const forAutoApply = Boolean(options.forAutoApply);
-  const requireSignature =
-    options.requireSignature !== undefined
+  const requireSignature = forAutoApply
+    ? true
+    : options.requireSignature !== undefined
       ? Boolean(options.requireSignature)
       : configuredPublicKeys.length > 0;
   const allowUnsignedFallback = forAutoApply
@@ -397,6 +435,7 @@ export async function checkForHi0Update(options: {
     !options.apiUrl &&
     !options.fetchImpl &&
     !options.linuxPackageFormat &&
+    options.windowsPackageFormat !== 'portable' &&
     options.publicKey === undefined &&
     !options.requireSignature &&
     !forAutoApply &&
@@ -539,7 +578,7 @@ export async function checkForHi0Update(options: {
               error: 'Release manifest signature rejected: no pinned Ed25519 update public key is configured',
             };
           }
-          if (forAutoApply && configuredPublicKeys.length > 0 && !signatureVerified) {
+          if (forAutoApply && !signatureVerified) {
             return {
               ok: false,
               currentVersion,
@@ -565,6 +604,7 @@ export async function checkForHi0Update(options: {
             platform,
             arch,
             options.linuxPackageFormat,
+            options.windowsPackageFormat,
           );
           if (parsed) {
             parsed.signatureVerified = signatureVerified;
@@ -574,6 +614,7 @@ export async function checkForHi0Update(options: {
               !options.apiUrl &&
               !options.fetchImpl &&
               !options.linuxPackageFormat &&
+              options.windowsPackageFormat !== 'portable' &&
               options.publicKey === undefined &&
               !forAutoApply
             ) {
@@ -699,12 +740,15 @@ export async function checkForHi0Update(options: {
       typeof latest.html_url === 'string' && latest.html_url.trim()
         ? latest.html_url.trim()
         : DEFAULT_RELEASES_PAGE_URL;
-    const matchedAsset = selectReleaseDownloadAsset(
-      latest.assets,
-      platform,
-      arch,
-      options.linuxPackageFormat,
-    );
+    const isPortableWindows = platform === 'win32' && options.windowsPackageFormat === 'portable';
+    const matchedAsset = isPortableWindows
+      ? undefined
+      : selectReleaseDownloadAsset(
+          latest.assets,
+          platform,
+          arch,
+          options.linuxPackageFormat,
+        );
     const downloadUrl = matchedAsset?.browser_download_url ?? releaseUrl;
     const isMismatchedLinuxAsset =
       platform === 'linux' && Boolean(options.linuxPackageFormat) && !matchedAsset;
@@ -720,7 +764,7 @@ export async function checkForHi0Update(options: {
       currentVersion,
       latestVersion,
       updateAvailable,
-      ...(isUnsignedWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
+      ...(isUnsignedWindows || isPortableWindows || isMismatchedLinuxAsset ? { canSelfUpdate: false } : {}),
       prerelease: Boolean(latest.prerelease),
       releaseName: typeof latest.name === 'string' && latest.name.trim() ? latest.name.trim() : `v${latestVersion}`,
       releaseUrl,
@@ -733,7 +777,9 @@ export async function checkForHi0Update(options: {
       notes,
       checkedAt: now,
     };
-    if (!options.manifestUrl && !options.apiUrl && !options.fetchImpl) cachedResult = result;
+    if (!options.manifestUrl && !options.apiUrl && !options.fetchImpl && options.windowsPackageFormat !== 'portable') {
+      cachedResult = result;
+    }
     return result;
   } catch (err) {
     return {

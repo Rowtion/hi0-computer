@@ -12,6 +12,8 @@ import {
   downloadParallelRanges,
   downloadSingleStream,
   downloadVerifiedFile,
+  removeFileWithRetry,
+  renameFileWithRetry,
   type DownloadProgressMetrics,
 } from '../src/download-manager.js';
 
@@ -289,7 +291,7 @@ test('downloadSingleStream returns inline sha256 on fresh downloads and omits it
     // 1. Fresh single-stream download returns inline sha256
     const freshPath = join(dir, 'fresh.tar.gz.part');
     const freshRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/fresh.tar.gz',
+      url: 'https://dl.hi0.dev/fresh.tar.gz',
       destPath: freshPath,
       expectedSizeBytes: payload.byteLength,
       resume: true,
@@ -304,7 +306,7 @@ test('downloadSingleStream returns inline sha256 on fresh downloads and omits it
     const splitAt = 1024;
     writeFileSync(resumedPath, payload.subarray(0, splitAt));
     const resumedRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/resumed.tar.gz',
+      url: 'https://dl.hi0.dev/resumed.tar.gz',
       destPath: resumedPath,
       expectedSizeBytes: payload.byteLength,
       resume: true,
@@ -366,7 +368,7 @@ test('downloadParallelRanges persists throttled async chunk metadata on failure 
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/runtime.tar.gz',
+          url: 'https://dl.hi0.dev/runtime.tar.gz',
           destPath,
           fetchFn: fakeFetch,
           expectedSizeBytes: payload.length,
@@ -390,7 +392,7 @@ test('downloadParallelRanges persists throttled async chunk metadata on failure 
     // Resume with chunk 3 healthy -> finishes and marks completed: true (omits inline sha256 on resume)
     failChunk3 = false;
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/runtime.tar.gz',
+      url: 'https://dl.hi0.dev/runtime.tar.gz',
       destPath,
       fetchFn: fakeFetch,
       expectedSizeBytes: payload.length,
@@ -585,7 +587,7 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/rootfs.tar.gz',
+          url: 'https://dl.hi0.dev/rootfs.tar.gz',
           destPath,
           signal: abortController.signal,
           fetchFn: makeRangeFetch(fetchedRangesFirstRun, true),
@@ -609,7 +611,7 @@ test('downloadParallelRanges rejects on external abort between chunks without ma
 
     // Retry should fetch only missing chunks and produce exact target payload (omits inline sha256 on resume)
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/rootfs.tar.gz',
+      url: 'https://dl.hi0.dev/rootfs.tar.gz',
       destPath,
       fetchFn: makeRangeFetch(fetchedRangesRetry, false),
       expectedSizeBytes: payload.length,
@@ -654,7 +656,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
     writeFileSync(
       `${parallelDest}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/parallel.bin',
+        url: 'https://dl.hi0.dev/parallel.bin',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0],
@@ -664,7 +666,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
 
     const parallelFetchedRanges: string[] = [];
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/parallel.bin',
+      url: 'https://dl.hi0.dev/parallel.bin',
       destPath: parallelDest,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -711,7 +713,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
     writeFileSync(
       `${singleDest}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/single.bin',
+        url: 'https://dl.hi0.dev/single.bin',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0, 1],
@@ -721,7 +723,7 @@ test('corrupt .chunks.json with completed: true and incomplete done list does no
 
     let singleFetchCount = 0;
     const singleRes = await downloadSingleStream({
-      url: 'https://dl.hi0.app/single.bin',
+      url: 'https://dl.hi0.dev/single.bin',
       destPath: singleDest,
       expectedSizeBytes: payload.length,
       resume: true,
@@ -817,7 +819,7 @@ test('download manager default redirect policy blocks http, loopback, private, l
   const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-redirect-policy-'));
   try {
     const disallowedTargets = [
-      'http://dl.hi0.app/insecure.bin',
+      'http://dl.hi0.dev/insecure.bin',
       'https://127.0.0.1/loopback',
       'https://10.0.0.5/private',
       'https://172.16.0.1/private',
@@ -834,13 +836,13 @@ test('download manager default redirect policy blocks http, loopback, private, l
       await assert.rejects(
         () =>
           downloadSingleStream({
-            url: 'https://dl.hi0.app/start.bin',
+            url: 'https://dl.hi0.dev/start.bin',
             destPath: join(dir, 'blocked.bin'),
             fetchFn: async (input, init) => {
               assert.equal(init?.redirect, 'manual');
               const url = String(input);
               requested.push(url);
-              if (url === 'https://dl.hi0.app/start.bin') {
+              if (url === 'https://dl.hi0.dev/start.bin') {
                 return new Response(null, { status: 302, headers: { location: target } });
               }
               throw new Error(`Should never fetch disallowed redirect target ${url}`);
@@ -849,7 +851,7 @@ test('download manager default redirect policy blocks http, loopback, private, l
         /disallowed host/i,
         `Expected default policy to reject redirect target ${target}`,
       );
-      assert.deepEqual(requested, ['https://dl.hi0.app/start.bin']);
+      assert.deepEqual(requested, ['https://dl.hi0.dev/start.bin']);
     }
 
     // Legitimate HTTPS redirect in parallel mode (HEAD + Range GET chunks)
@@ -909,14 +911,14 @@ test('download manager default redirect policy blocks http, loopback, private, l
     await assert.rejects(
       () =>
         downloadParallelRanges({
-          url: 'https://dl.hi0.app/chunk-redirect.tar',
+          url: 'https://dl.hi0.dev/chunk-redirect.tar',
           destPath: join(dir, 'chunk-failfast.tar'),
           expectedSizeBytes: payload.length,
           minParallelBytes: 32,
           chunkSizeBytes: 64,
           concurrency: 1,
           maxChunkRetries: 4,
-          validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'dl.hi0.app',
+          validateRedirectUrl: (nextUrl) => new URL(nextUrl).hostname === 'dl.hi0.dev',
           fetchFn: async (_input, init) => {
             const method = (init?.method ?? 'GET').toUpperCase();
             if (method === 'HEAD') {
@@ -955,7 +957,7 @@ test('downloadParallelRanges computes inline SHA-256 across out-of-order chunks,
     const completionOrder: number[] = [];
 
     const res = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/archive.tar.gz',
+      url: 'https://dl.hi0.dev/archive.tar.gz',
       destPath,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -1028,14 +1030,14 @@ test('downloadParallelRanges computes inline SHA-256 across out-of-order chunks,
     writeFileSync(
       `${resumedPath}.chunks.json`,
       JSON.stringify({
-        url: 'https://dl.hi0.app/archive.tar.gz',
+        url: 'https://dl.hi0.dev/archive.tar.gz',
         totalBytes: payload.length,
         chunkSize: 1024,
         done: [0],
       }),
     );
     const resumedRes = await downloadParallelRanges({
-      url: 'https://dl.hi0.app/archive.tar.gz',
+      url: 'https://dl.hi0.dev/archive.tar.gz',
       destPath: resumedPath,
       expectedSizeBytes: payload.length,
       minParallelBytes: 1024,
@@ -1113,7 +1115,7 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
 
     const destPath = join(dir, 'verified.pkg');
     const result = await downloadVerifiedFile({
-      urls: ['https://dl.hi0.app/verified.pkg'],
+      urls: ['https://dl.hi0.dev/verified.pkg'],
       destPath,
       expectedSha256: expectedSha,
       expectedSizeBytes: payload.length,
@@ -1137,7 +1139,7 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     await assert.rejects(
       () =>
         downloadVerifiedFile({
-          urls: ['https://dl.hi0.app/tampered.pkg'],
+          urls: ['https://dl.hi0.dev/tampered.pkg'],
           destPath: tamperedDest,
           expectedSha256: expectedSha,
           expectedSizeBytes: tampered.length,
@@ -1154,6 +1156,212 @@ test('downloadVerifiedFile skips computeFileSha256 on fresh parallel downloads a
     assert.equal(diskSha, expectedSha);
     assert.equal(readStreamCalls.length, 1);
     assert.equal(readStreamCalls[0]?.highWaterMark, 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('renameFileWithRetry retries EBUSY, EPERM, and EACCES and succeeds when lock clears', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rename-retry-'));
+  try {
+    const srcPath = join(dir, 'installer.msi.part');
+    const destPath = join(dir, 'installer.msi');
+    const payload = Buffer.from('verified-installer-payload');
+    writeFileSync(srcPath, payload);
+
+    const realRename = fsPromises.rename.bind(fsPromises);
+    const transientCodes = ['EBUSY', 'EPERM', 'EACCES'] as const;
+    let attempts = 0;
+    t.mock.method(fsPromises, 'rename', async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+      attempts += 1;
+      const errCode = transientCodes[attempts - 1];
+      if (errCode) {
+        const err = new Error(`simulated ${errCode}`) as NodeJS.ErrnoException;
+        err.code = errCode;
+        throw err;
+      }
+      return realRename(oldPath, newPath);
+    });
+
+    await renameFileWithRetry(srcPath, destPath, [5, 10, 20, 40]);
+
+    assert.equal(attempts, 4);
+    assert.equal(existsSync(srcPath), false);
+    assert.deepEqual(readFileSync(destPath), payload);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('renameFileWithRetry exhausts bounded retries on persistent lock error and rethrows non-retryable errors immediately', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rename-exhaust-'));
+  try {
+    const srcPath = join(dir, 'locked.part');
+    const destPath = join(dir, 'locked.bin');
+    writeFileSync(srcPath, 'locked-bytes');
+
+    // 1. Default retry schedule exhausts after 1 initial attempt + 6 backoff retries = 7 attempts
+    let ebusyAttempts = 0;
+    const ebusyMock = t.mock.method(fsPromises, 'rename', async () => {
+      ebusyAttempts += 1;
+      const err = new Error('simulated persistent EBUSY') as NodeJS.ErrnoException;
+      err.code = 'EBUSY';
+      throw err;
+    });
+
+    await assert.rejects(
+      () => renameFileWithRetry(srcPath, destPath),
+      (err: NodeJS.ErrnoException) => err.code === 'EBUSY',
+    );
+    assert.equal(ebusyAttempts, 7);
+    assert.equal(existsSync(srcPath), true);
+    ebusyMock.mock.restore();
+
+    // 2. Non-retryable errors (ENOENT, EXDEV) must rethrow immediately on attempt 1
+    for (const nonRetryableCode of ['ENOENT', 'EXDEV'] as const) {
+      let attempts = 0;
+      const mock = t.mock.method(fsPromises, 'rename', async () => {
+        attempts += 1;
+        const err = new Error(`simulated ${nonRetryableCode}`) as NodeJS.ErrnoException;
+        err.code = nonRetryableCode;
+        throw err;
+      });
+
+      await assert.rejects(
+        () => renameFileWithRetry(srcPath, destPath),
+        (err: NodeJS.ErrnoException) => err.code === nonRetryableCode,
+      );
+      assert.equal(attempts, 1, `${nonRetryableCode} must not retry`);
+      mock.mock.restore();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('removeFileWithRetry retries EACCES alongside EBUSY and EPERM', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-rm-retry-'));
+  try {
+    const targetPath = join(dir, 'chunks.json');
+    writeFileSync(targetPath, '{}');
+
+    const realRm = fsPromises.rm.bind(fsPromises);
+    const transientCodes = ['EACCES', 'EBUSY', 'EPERM'] as const;
+    let attempts = 0;
+    t.mock.method(fsPromises, 'rm', async (p: fs.PathLike, opts?: fs.RmOptions) => {
+      attempts += 1;
+      const errCode = transientCodes[attempts - 1];
+      if (errCode) {
+        const err = new Error(`simulated ${errCode}`) as NodeJS.ErrnoException;
+        err.code = errCode;
+        throw err;
+      }
+      return realRm(p, opts);
+    });
+
+    await removeFileWithRetry(targetPath);
+
+    assert.equal(attempts, 4);
+    assert.equal(existsSync(targetPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('downloadVerifiedFile retries transient lock errors on rename and preserves verified .part on exhaustion', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-dm-part-preserve-'));
+  try {
+    const payload = Buffer.from('verified-250mb-simulator-payload');
+    const expectedSha = sha256Hex(payload);
+    const realRename = fsPromises.rename.bind(fsPromises);
+
+    // 1. Transient EBUSY + EACCES on rename succeeds automatically
+    const transientDest = join(dir, 'transient.msi');
+    let transientRenameAttempts = 0;
+    const transientMock = t.mock.method(
+      fsPromises,
+      'rename',
+      async (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        transientRenameAttempts += 1;
+        if (transientRenameAttempts === 1) {
+          const err = new Error('transient EBUSY') as NodeJS.ErrnoException;
+          err.code = 'EBUSY';
+          throw err;
+        }
+        if (transientRenameAttempts === 2) {
+          const err = new Error('transient EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return realRename(oldPath, newPath);
+      },
+    );
+
+    const okResult = await downloadVerifiedFile({
+      urls: ['https://mirror1.example/transient.msi'],
+      destPath: transientDest,
+      expectedSha256: expectedSha,
+      expectedSizeBytes: payload.byteLength,
+      fetchFn: async () => makeByteResponse(payload),
+    });
+    transientMock.mock.restore();
+
+    assert.equal(okResult.filePath, transientDest);
+    assert.equal(transientRenameAttempts, 3);
+    assert.deepEqual(readFileSync(transientDest), payload);
+    assert.equal(existsSync(`${transientDest}.part`), false);
+
+    // 2. Persistent EPERM after checksum verification preserves verified .part and stops candidate failover
+    const lockedDest = join(dir, 'locked.msi');
+    const lockedPart = `${lockedDest}.part`;
+    const fetchedUrls: string[] = [];
+    const persistentMock = t.mock.method(fsPromises, 'rename', async () => {
+      const err = new Error('persistent EPERM') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/locked.msi', 'https://mirror2.example/locked.msi'],
+          destPath: lockedDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: payload.byteLength,
+          fetchFn: async (input) => {
+            fetchedUrls.push(String(input));
+            return makeByteResponse(payload);
+          },
+        }),
+      (err: NodeJS.ErrnoException) => err.code === 'EPERM',
+    );
+    persistentMock.mock.restore();
+
+    assert.deepEqual(
+      fetchedUrls,
+      ['https://mirror1.example/locked.msi'],
+      'Must not fail over to another mirror and re-download when verified .part hits a local lock',
+    );
+    assert.equal(existsSync(lockedDest), false);
+    assert.equal(existsSync(lockedPart), true, 'Verified .part file must be preserved on lock error');
+    assert.deepEqual(readFileSync(lockedPart), payload);
+
+    // 3. Checksum mismatch still deletes the unverified .part file
+    const corruptDest = join(dir, 'corrupt.msi');
+    const corruptPayload = Buffer.from('corrupt-bytes');
+    await assert.rejects(
+      () =>
+        downloadVerifiedFile({
+          urls: ['https://mirror1.example/corrupt.msi'],
+          destPath: corruptDest,
+          expectedSha256: expectedSha,
+          expectedSizeBytes: corruptPayload.byteLength,
+          fetchFn: async () => makeByteResponse(corruptPayload),
+        }),
+      /checksum mismatch/i,
+    );
+    assert.equal(existsSync(corruptDest), false);
+    assert.equal(existsSync(`${corruptDest}.part`), false, 'Unverified .part file must be deleted on checksum mismatch');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

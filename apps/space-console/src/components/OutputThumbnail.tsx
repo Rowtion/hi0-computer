@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { OutputFileIcon } from './OutputFileIcon';
 import './output-thumbnail.css';
 
@@ -10,6 +10,7 @@ export interface OutputThumbnailProps {
   alt?: string;
   isDirectory?: boolean;
   iconSize?: number;
+  fallbackIcon?: ReactNode;
   className?: string;
   imgClassName?: string;
   loading?: 'lazy' | 'eager';
@@ -25,6 +26,7 @@ export function OutputThumbnail({
   alt = '',
   isDirectory = false,
   iconSize = 16,
+  fallbackIcon,
   className,
   imgClassName,
   loading = 'lazy',
@@ -63,7 +65,9 @@ export function OutputThumbnail({
     <span className={wrapperClass} data-state={status}>
       {status === 'error' ? (
         <span className="hi0-output-thumb__fallback" aria-hidden="true">
-          <OutputFileIcon name={name} isDirectory={isDirectory} size={iconSize} />
+          {fallbackIcon ?? (
+            <OutputFileIcon name={name} isDirectory={isDirectory} size={iconSize} />
+          )}
         </span>
       ) : (
         <>

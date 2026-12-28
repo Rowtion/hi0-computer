@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setLocale } from '../src/i18n';
-import { formatActivitySummary, type LocalizableActivitySummary } from '../src/lib/activity-summary';
+import {
+  formatActivitySummary,
+  formatMcpToolName,
+  type LocalizableActivitySummary,
+} from '../src/lib/activity-summary';
 
 test('formatActivitySummary localizes structured MCP tool summaries across EN and zh-Hans', async () => {
   const entries: Array<LocalizableActivitySummary & { en: string; zh: string }> = [
@@ -94,4 +98,9 @@ test('formatActivitySummary localizes structured MCP tool summaries across EN an
 
   // Raw command summaries without summaryI18n pass through untouched
   assert.equal(formatActivitySummary({ summary: 'ls -la /workspace' }, 'en'), 'ls -la /workspace');
+
+  // Managed-agent tool aliases (write_file, read_file, shell, execute_code) localize cleanly in L4 pills
+  assert.equal(formatMcpToolName('write_file', 'zh-Hans'), '读写文件');
+  assert.equal(formatMcpToolName('read_file', 'zh-Hans'), '读写文件');
+  assert.equal(formatMcpToolName('execute_code', 'zh-Hans'), '代码执行');
 });

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
-import type {
-  DesktopWidgetFeedEntry,
-  DesktopWidgetItem as ProtocolDesktopWidgetItem,
-  DesktopWidgetKind,
-  DesktopWidgetSlot,
-  DesktopWidgetTone,
+import {
+  DEFAULT_SHELL_STYLE,
+  type DesktopWidgetItem as ProtocolDesktopWidgetItem,
+  type DesktopWidgetSlot,
+  type Hi0ShellStyleInput,
+  type Hi0ShellStyleSpec,
 } from '@hi0/protocol';
 import {
   appendViewerTokenToUrl,
@@ -18,19 +18,15 @@ import {
 } from './orb-style';
 import type { Hi0UiDocument } from './intelligent-ui-compiler';
 
-export type {
-  DesktopWidgetFeedEntry,
-  DesktopWidgetKind,
-  DesktopWidgetSlot,
-  DesktopWidgetTone,
-};
+export type { DesktopWidgetSlot };
 
 export type DesktopWidgetItem = ProtocolDesktopWidgetItem<Hi0UiDocument>;
 
-export interface DesktopCustomizationSnapshot {
+interface DesktopCustomizationSnapshot {
   loaded: boolean;
   updatedAt: number;
   orbStyle: AgentOrbStyle;
+  shellStyle: Hi0ShellStyleSpec;
   widgets: readonly DesktopWidgetItem[];
 }
 
@@ -38,6 +34,7 @@ const INITIAL_DESKTOP_SNAPSHOT: DesktopCustomizationSnapshot = {
   loaded: false,
   updatedAt: 0,
   orbStyle: DEFAULT_ORB_STYLE,
+  shellStyle: DEFAULT_SHELL_STYLE,
   widgets: [],
 };
 
@@ -69,17 +66,21 @@ function applyServerState(raw: unknown): void {
   const obj = raw as {
     updatedAt?: number;
     orbStyle?: Partial<AgentOrbStyle>;
+    shellStyle?: Partial<Hi0ShellStyleSpec>;
     widgets?: DesktopWidgetItem[];
   };
   setDesktopSnap({
     loaded: true,
     updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : Date.now(),
     orbStyle: normalizeClientOrbStyle(obj.orbStyle ?? desktopSnap.orbStyle),
+    shellStyle: obj.shellStyle
+      ? { ...DEFAULT_SHELL_STYLE, ...desktopSnap.shellStyle, ...obj.shellStyle }
+      : desktopSnap.shellStyle,
     widgets: Array.isArray(obj.widgets) ? obj.widgets : desktopSnap.widgets,
   });
 }
 
-export async function refreshDesktopCustomization(): Promise<void> {
+async function refreshDesktopCustomization(): Promise<void> {
   try {
     const res = await hubFetch('/api/managed/desktop', { cache: 'no-store' });
     if (!res.ok) return;
@@ -94,6 +95,8 @@ export async function refreshDesktopCustomization(): Promise<void> {
 
 export async function patchDesktopCustomization(patch: {
   orbStyle?: Partial<AgentOrbStyle>;
+  shellStyle?: Hi0ShellStyleInput;
+  resetShellStyle?: boolean;
   upsertWidget?: Partial<DesktopWidgetItem>;
   removeWidgetId?: string;
   clearWidgets?: boolean;
@@ -158,7 +161,11 @@ function startDesktopSse(): void {
               const jsonText = line.slice(5).trim();
               if (!jsonText) continue;
               try {
-                const parsed = JSON.parse(jsonText) as { type?: string; state?: unknown };
+                const parsed = JSON.parse(jsonText) as {
+                  type?: string;
+                  state?: unknown;
+                  tasks?: unknown;
+                };
                 if (parsed.type === 'desktop.updated' && parsed.state) {
                   applyServerState(parsed.state);
                 }
@@ -221,6 +228,16 @@ export function useDesktopCustomization(enabled = true) {
     [],
   );
 
+  const updateShellStyle = useCallback(
+    (patch: Partial<Hi0ShellStyleSpec>) => patchDesktopCustomization({ shellStyle: patch }),
+    [],
+  );
+
+  const resetShellStyle = useCallback(
+    () => patchDesktopCustomization({ resetShellStyle: true }),
+    [],
+  );
+
   const removeWidget = useCallback(
     (id: string) => patchDesktopCustomization({ removeWidgetId: id }),
     [],
@@ -246,6 +263,8 @@ export function useDesktopCustomization(enabled = true) {
   return {
     ...snap,
     updateOrbStyle,
+    updateShellStyle,
+    resetShellStyle,
     removeWidget,
     clearWidgets,
     updateWidget,

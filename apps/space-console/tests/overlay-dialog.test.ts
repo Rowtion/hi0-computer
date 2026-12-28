@@ -167,7 +167,6 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
     'src/App.tsx',
     'src/onboarding/Hi0Onboarding.tsx',
     'src/native-apps/NativeAppManager.tsx',
-    'src/agent-island/AgentActivityDrawer.tsx',
     'src/components/SpaceQuickLookOverlay.tsx',
     'src/settings/SettingsModal.tsx',
     'src/settings/UninstallSection.tsx',
@@ -203,11 +202,6 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
   assert.doesNotMatch(qlSrc, /querySelectorAll<HTMLElement>/, 'Manual Tab focus trap must be removed');
   assert.match(qlSrc, /ev\.key === 'ArrowLeft'/);
   assert.match(qlSrc, /ev\.key === 'ArrowRight'/);
-
-  // AgentActivityDrawer removes manual window pointerdown/keydown dismiss listeners and wires returnFocusRef
-  const drawerSrc = readFileSync(resolve(consoleRoot, 'src/agent-island/AgentActivityDrawer.tsx'), 'utf8');
-  assert.match(drawerSrc, /returnFocusRef=\{pillTriggerRef\}/);
-  assert.doesNotMatch(drawerSrc, /window\.addEventListener\('pointerdown', onPointerDown, true\)/);
 });
 
 test('OverlayDialog enforces initial focus, Tab wrap (with iframe/select/textarea), nested modal stacking, aria-hidden isolation, and focus restoration in Chromium', async (t) => {

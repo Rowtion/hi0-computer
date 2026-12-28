@@ -125,7 +125,16 @@ test('hub /api/mcp/tools and /api/mcp/call enforce HUMAN_IN_CONTROL, STALE_EPOCH
     assert.equal(toolsBody.mode, 'code');
     assert.deepEqual(
       toolsBody.tools.map((t) => t.name),
-      ['hi0_search', 'hi0_execute', 'hi0_screenshot', 'human_takeover'],
+      [
+        'hi0_search',
+        'hi0_execute',
+        'hi0_screenshot',
+        'human_takeover',
+        'hi0_artifact_publish',
+        'hi0_artifact_read',
+        'hi0_artifact_check',
+        'hi0_artifact_data',
+      ],
     );
 
     // External /api/mcp/call strictly enforces Code Mode (blocks V1 primitives like workspace_files)
@@ -260,7 +269,7 @@ test('hub /mcp Streamable HTTP, /api/mcp/connect-info, and /ws/activity stream c
     assert.equal(infoBody.ok, true);
     assert.equal(infoBody.httpUrl, `${hub.url}/mcp`);
     assert.equal(infoBody.mcpToolMode, 'code');
-    assert.equal(infoBody.toolCount, 4);
+    assert.equal(infoBody.toolCount, 8);
 
     // Tokenless external MCP agent must be rejected with 401 (D6)
     const unregRes = await fetch(`${hub.url}/mcp`, {

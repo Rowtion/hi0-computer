@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hi0.app">
+  <a href="https://hi0.dev">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/hi0-mark-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="assets/hi0-mark-light.svg" />
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://hi0.app">官网</a> ·
+  <a href="https://hi0.dev">官网</a> ·
   <a href="https://github.com/Rowtion/hi0-computer/releases/latest">版本下载</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
@@ -35,7 +35,7 @@
 
 - **灵球与实时全双工语音（Gemini Live）。** 点击灵球即可开启实时语音，支持流式双语字幕、随时插话打断、回声门控、8 种精选音色与 `<5ms` 本地系统反射（动嘴即可放大字幕、切换音色、切换明暗主题）。不方便说话时按 `⌘K` 唤出极简输入框，单轮回复清爽呈现、不堆砌冗长聊天记录。
 - **现场生成交互应用与视觉卡片。** 不再只吐一大段纯文字——Hi0 会带着真实网页信源流式渲染画报级视觉卡片，并在后台现场合成可玩的 HTML5 交互小应用（如棋盘、计算器、看板等）；生成期间你可以继续说话或切去浏览网页，完成后直接交互或收入产物画廊。
-- **无栏空间桌面与 Niri 式横向平铺。** 遵循克制哑光质感（*Cloud & Abyss*）：顶部居中刘海（Notch）一键展开居中 Bento 工作台，闲置壁纸可轻柔停靠可自隐退的桌面卡片（时钟、系统状态、快捷启动、自定义卡片），真实网页与 Linux 桌面窗口沿横向平铺带丝滑排布。
+- **Material Design 3 极简空间桌面与堆叠窗口卡。** 统一遵循 Google Material Design 3 规范（`packages/design-system/DESIGN.md`）：左上角悬浮「活动记录」卡片流（支持原地展开执行轨迹与定时任务）、灵球旁按需唤出的双行悬浮对话面板、右下角 `⋯` 快捷菜单（Chromium、终端、换一张壁纸、设置），以及支持「单窗口独占 → 平铺画布 → 桌面 1:1 堆叠缩略窗口卡」自然切换的真实应用舞台。
 - **纯 Wayland 按窗口直出（最高 120 FPS）。** 窗口由无头 Wayland 合成器（`wland`，STREAM v2）按独立 Surface 实时流式呈现，告别整屏 VNC 糊画质。
 - **同时兼容任意外部 MCP Agent。** 通过 Streamable HTTP（`http://127.0.0.1:1108/mcp`）或 stdio（`@hi0/mcp-server`）暴露精简的 4 工具 Code Mode 接口（`hi0_search`、`hi0_execute`、`hi0_screenshot`、`human_takeover`），一键接入 Claude Code、Codex、Antigravity、Grok Build 等客户端。
 - **本地纵深安全隔离。** 长期记忆与个性化配置存放于宿主机私有目录（与容器可写 `/workspace` 彻底隔离），禁止 Agent 读取宿主机剪贴板，生成的 HTML 应用在零权限 `node --permission` 子进程中预检，密码自动去敏并由基于 `epoch` 的 `InputArbiter` 自动触发人类接管，容器内物理分离 `guiuser`/`shelluser`，默认启用 RFC1918 出站防火墙，挂载宿主机目录（`/host/<name>`）与 GitHub 推送均需人类显式审批。
@@ -53,8 +53,8 @@
 桌面运行环境就绪后，首启界面直接引导完成一步轻量配置：
 
 1. **填入 Gemini API Key（推荐）：** 从 [Google AI Studio](https://aistudio.google.com/apikey) 获取一个 Key，即可同时解锁 **实时全双工语音 + 桌面 Agent + 现场生成交互应用**。
-2. **使用其他模型：** 也支持直接填入 **OpenAI、Anthropic、OpenRouter、DeepSeek、Qwen、Moonshot、Ollama、LM Studio 或自定义中转站**（可在首启或 **设置 → Agent 与模型** 中随时切换，并可随时补充 Gemini Key 开启实时语音）。
-3. **可选 — 接入外部 AI 应用：** 点击首启卡片底部的「接入外部 AI 应用」（或进入 **设置 → AI 用户与 MCP**），一键接入本机已安装的 Claude Code、Codex、Antigravity、Grok Build 等客户端。
+2. **使用其他模型：** 也支持直接填入 **OpenAI、Anthropic、OpenRouter、DeepSeek、Qwen、Moonshot、Ollama、LM Studio 或自定义中转站**（可在首启或 **设置 → 模型与服务** 中原地添加与切换）。
+3. **可选 — 接入外部 AI 应用：** 在 **设置 → 偏好与连接 → 外部 Agent 接入** 一键开启并复制接入地址（或在首启底部点击「接入外部 AI 应用」），连接本机的 Claude Code、Codex、Antigravity、Grok Build 等客户端。
 
 ### 3. 上手先试这 3 件事
 

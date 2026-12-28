@@ -1,7 +1,7 @@
 import type { WindowEntry } from 'wland/client';
 import { t, type LocaleId, type MessageKey } from './i18n';
 
-export type GuestAppKind =
+type GuestAppKind =
   | 'builtin'
   | 'desktop'
   | 'cli'
@@ -39,7 +39,7 @@ export const CORE_APP_CATEGORIES: ReadonlyArray<{
   { id: 'utility', labelKey: 'catalog.category.utility' },
 ];
 
-export const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, MessageKey> = {
+const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, MessageKey> = {
   create: 'catalog.category.create',
   work: 'catalog.category.work',
   game: 'catalog.category.game',

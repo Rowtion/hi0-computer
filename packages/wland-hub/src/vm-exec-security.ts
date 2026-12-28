@@ -1,12 +1,12 @@
 import { existsSync } from 'node:fs';
 
-export const GUEST_USER_UID = 1000;
-export const GUEST_USER_GID = 1000;
+const GUEST_USER_UID = 1000;
+const GUEST_USER_GID = 1000;
 export const GUEST_USER_NAME = 'guiuser';
 export const GUEST_USER_HOME = '/home/guiuser';
-export const GUEST_USER_DROPPED_CAPS = '-net_admin,-net_raw,-sys_admin';
+const GUEST_USER_DROPPED_CAPS = '-net_admin,-net_raw,-sys_admin';
 export const DEFAULT_WSL_CGROUP_PATH = '/hi0-computer';
-export const GUEST_SHELL_PGID_DIR = '/run/hi0-gui/shell-pgids';
+const GUEST_SHELL_PGID_DIR = '/run/hi0-gui/shell-pgids';
 
 const SHELL_EXEC_TOKEN_RE = /^[a-f0-9]{8,64}$/;
 
@@ -136,7 +136,7 @@ export const GUEST_SETPRIV_ARGS: readonly string[] = [
 /**
  * Validate and normalize a cgroupv2 relative path (e.g. `/hi0-computer`).
  */
-export function normalizeWslCgroupPath(raw?: string | null): string {
+function normalizeWslCgroupPath(raw?: string | null): string {
   const cleaned = (raw ?? '').trim().replace(/\/+$/, '');
   if (
     cleaned.startsWith('/') &&

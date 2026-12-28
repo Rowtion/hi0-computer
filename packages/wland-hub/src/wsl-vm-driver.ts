@@ -12,18 +12,24 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { release, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, win32 } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import {
   decodeWslOutput,
-  execHostCommand,
   getDefaultGuestArch,
-  type HostCommandError,
   killProcessTree,
   normalizeWindowsDrivePath,
 } from './platform.js';
+import {
+  defaultExecWsl,
+  detectWindowsWslRuntime,
+  evaluateWslWorkspacePerformanceAdvisory,
+  type WindowsWslRuntimePrecheck,
+  type WslRuntimePrecheckFn,
+  type WslWorkspacePerformanceAdvisory,
+} from './wsl-runtime-probe.js';
 import {
   BaseHttpGuestVmDriver,
   createZstdDecompressorStream,
@@ -50,10 +56,30 @@ export type WslExecFn = (
   signal?: AbortSignal,
 ) => Promise<{ stdout: string; stderr: string }>;
 
-export interface WindowsWslRuntimePrecheck {
-  hasModernWsl: boolean;
-  hasLegacyWin10Kernel: boolean;
-  modernWslExePath?: string;
+export {
+  defaultExecWsl,
+  detectWindowsWslRuntime,
+  evaluateWslWorkspacePerformanceAdvisory,
+  type WindowsWslRuntimePrecheck,
+  type WslWorkspacePerformanceAdvisory,
+};
+
+/**
+ * Heavy package/build cache directories kept on native WSL2 ext4 inside the distro
+ * VHDX so builds in `/workspace` (drvfs) avoid ~8.4x 9P I/O stalls.
+ */
+export const WSL_EXT4_CACHE_ENV: Readonly<Record<string, string>> = Object.freeze({
+  NPM_CONFIG_CACHE: '/var/cache/hi0-ext4/npm',
+  PNPM_STORE_DIR: '/var/cache/hi0-ext4/pnpm-store',
+  UV_CACHE_DIR: '/var/cache/hi0-ext4/uv',
+  PIP_CACHE_DIR: '/var/cache/hi0-ext4/pip',
+  CARGO_HOME: '/var/cache/hi0-ext4/cargo',
+  TMPDIR: '/var/cache/hi0-ext4/tmp',
+  HI0_FAST_WORK_DIR: '/home/agent/work',
+});
+
+export function buildWslExt4CacheEnvEntries(): string[] {
+  return Object.entries(WSL_EXT4_CACHE_ENV).map(([key, value]) => `${key}=${value}`);
 }
 
 export interface WslVmDriverOptions extends VmDriverOptions {
@@ -66,7 +92,7 @@ export interface WslVmDriverOptions extends VmDriverOptions {
   /** Optional runner override for unit testing. */
   execWsl?: WslExecFn;
   /** Optional zero-popup Windows WSL runtime pre-check override for unit testing. */
-  precheckWslRuntime?: () => Promise<WindowsWslRuntimePrecheck>;
+  precheckWslRuntime?: WslRuntimePrecheckFn;
   /** Optional spawn override for launching the background guest entrypoint. */
   spawnWsl?: (command: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
 }
@@ -100,145 +126,119 @@ function isVhdxRawArchivePath(filePath: string): boolean {
   return /\.vhdx(?:\.part)?$/i.test(filePath);
 }
 
-export async function defaultExecWsl(
-  wslBin: string,
-  args: string[],
-  timeoutMs = 60_000,
-  signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string }> {
-  try {
-    const { stdout, stderr } = await execHostCommand(wslBin, args, {
-      env: { ...process.env, WSL_UTF8: '1' },
-      timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-      encoding: 'buffer',
-      windowsHide: true,
-      signal,
-    });
-    return {
-      stdout: decodeWslOutput(stdout),
-      stderr: decodeWslOutput(stderr),
-    };
-  } catch (err) {
-    if (signal?.aborted || isAbortError(err)) {
-      throw err;
-    }
-    const hostErr = err as HostCommandError | undefined;
-    if (hostErr?.timedOut) {
-      const wrapped = new Error(
-        `wsl.exe timed out after ${timeoutMs}ms (${args.join(' ')})`,
-      ) as HostCommandError;
-      wrapped.code = hostErr.code ?? 'ETIMEDOUT';
-      wrapped.killed = hostErr.killed ?? true;
-      wrapped.timedOut = true;
-      wrapped.stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
-      wrapped.stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
-      throw wrapped;
-    }
-    if (hostErr && (hostErr.stdout !== undefined || hostErr.stderr !== undefined)) {
-      const stdout = hostErr.stdout !== undefined ? decodeWslOutput(hostErr.stdout) : '';
-      const stderr = hostErr.stderr !== undefined ? decodeWslOutput(hostErr.stderr) : '';
-      const wrapped = new Error(
-        stderr.trim() ||
-          stdout.trim() ||
-          `wsl.exe exited with code ${hostErr.code ?? 1} (${args.join(' ')})`,
-      ) as Error & {
-        stdout?: string;
-        stderr?: string;
-        code?: number | string | null;
-        signal?: NodeJS.Signals | null;
-      };
-      wrapped.stdout = stdout;
-      wrapped.stderr = stderr;
-      wrapped.code = hostErr.code ?? 1;
-      if (hostErr.signal !== undefined) {
-        wrapped.signal = hostErr.signal;
-      }
-      throw wrapped;
-    }
-    throw err;
-  }
+export function resolveWindowsSystem32Path(
+  subpaths: string | readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const sysRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  const parts = Array.isArray(subpaths) ? subpaths : [subpaths];
+  return win32.join(sysRoot, 'System32', ...parts);
 }
 
-function queryWindowsRegistryKeyExists(keyPath: string, timeoutMs = 4_000): Promise<boolean> {
-  return new Promise((resolvePromise) => {
-    const child = spawn('reg.exe', ['query', keyPath], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-      windowsHide: true,
-    });
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      killProcessTree(child);
-      resolvePromise(false);
-    }, timeoutMs);
-    child.on('error', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(false);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolvePromise(code === 0);
-    });
-  });
+export function buildWslElevationLauncherCommand(
+  psExePath: string,
+  encodedBootstrap: string,
+): string {
+  const psBin = escapePsSingleQuote(psExePath);
+  return `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); $nativeCode = $_.Exception.NativeErrorCode; if ($null -eq $nativeCode -and $null -ne $_.Exception.InnerException) { $nativeCode = $_.Exception.InnerException.NativeErrorCode }; if ($nativeCode -eq 1223) { exit 1223 }; exit 1 }`;
 }
 
-/**
- * Inspect whether modern WSL2 (`WslService` MSI/MSIX) or legacy Windows 10 WSL2 kernel
- * is installed WITHOUT spawning `wsl.exe`.
- *
- * Why: on Windows 11 24H2/25H2, calling `C:\Windows\System32\wsl.exe --status` when DISM
- * enabled the inbox WSL feature but modern WSL 2 MSI/MSIX is not yet installed causes
- * `wsl.exe` itself to pop up a visible elevated Windows Terminal window saying
- * "Press any key to install Windows Subsystem for Linux" (bypassing `windowsHide: true`).
- */
-export async function detectWindowsWslRuntime(): Promise<WindowsWslRuntimePrecheck> {
-  if (process.platform !== 'win32') {
-    return { hasModernWsl: true, hasLegacyWin10Kernel: false };
-  }
-  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
-  const modernDir = join(programFiles, 'WSL');
-  const modernSvc = join(modernDir, 'wslservice.exe');
-  const modernExe = join(modernDir, 'wsl.exe');
-  if (existsSync(modernSvc)) {
+export function classifyWslElevationLaunchFailure(launchOutcome: {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}): { ok: false; needsReboot: false; output: string } {
+  const rawLaunchErr = launchOutcome.stderr || launchOutcome.stdout;
+  if (
+    launchOutcome.exitCode === 1223 ||
+    /canceled by the user|cancelled by the user|被用户取消|1223/i.test(rawLaunchErr)
+  ) {
     return {
-      hasModernWsl: true,
-      hasLegacyWin10Kernel: false,
-      modernWslExePath: existsSync(modernExe) ? modernExe : undefined,
+      ok: false,
+      needsReboot: false,
+      output: '已取消管理员授权，请在弹出的系统授权框中点击「是」以完成配置。',
     };
   }
-  const hasWslServiceReg = await queryWindowsRegistryKeyExists(
-    'HKLM\\SYSTEM\\CurrentControlSet\\Services\\WslService',
-  );
-  if (hasWslServiceReg) {
-    return {
-      hasModernWsl: true,
-      hasLegacyWin10Kernel: false,
-      modernWslExePath: existsSync(modernExe) ? modernExe : undefined,
-    };
-  }
-  // Legacy Windows 10 (< build 22000) inbox WSL2 kernel (`wsl_update_x64.msi`)
-  const buildMatch = release().match(/^\d+\.\d+\.(\d+)/);
-  const osBuild = buildMatch ? Number(buildMatch[1]) : 0;
-  const winDir = process.env.WINDIR || 'C:\\Windows';
-  const legacyKernel = join(winDir, 'System32', 'lxss', 'tools', 'kernel');
-  const hasLegacyWin10Kernel = osBuild > 0 && osBuild < 22000 && existsSync(legacyKernel);
   return {
-    hasModernWsl: false,
-    hasLegacyWin10Kernel,
+    ok: false,
+    needsReboot: false,
+    output: '未能获取管理员授权，请重新运行 Hi0 安装程序完成一键配置。',
   };
 }
-
 function parseWslDistroList(raw: string): string[] {
   return raw
     .split(/\r?\n/)
     .map((line) => line.replace(/^\*\s*/, '').trim())
     .filter((line) => line.length > 0);
+}
+
+/** Minimum WSL2 release that supports `wsl.exe --import-in-place` for VHDX images. */
+const MIN_WSL_VHDX_VERSION: readonly [number, number, number] = [0, 67, 6];
+
+const WSL_VERSION_LABEL_RE = /(?:^|[^A-Za-z0-9_])WSL(?![A-Za-z0-9_])/i;
+const WSL_COLON_VERSION_RE = /[:：]\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\b|$)/i;
+const WSL_STRICT_LINE_VERSION_RE = /[:：]\s*v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?\s*$/i;
+const NON_WSL_VERSION_COMPONENT_RE = /\b(?:WSLg|Kernel|MSRDC|Direct3D|DXCore|Windows)\b/i;
+const WSL_VERSION_ERROR_LINE_RE =
+  /\b(?:error|invalid|unknown|usage|failed|unrecognized|not recognized)\b|0x[0-9a-f]+/i;
+
+interface WslVersionTuple {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+function parseWslVersionOutput(raw: string): WslVersionTuple | null {
+  const lines = raw
+    .replace(/[\uFEFF\0]/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) return null;
+
+  // Pass 1: match any line carrying the standalone "WSL" token (not "WSLg") across Windows locales
+  // (e.g. "WSL version: 2.3.26.0", "WSL 版本： 0.67.6.0", "WSL-Version: 0.67.6.0", "Version WSL : 2.1.5.0").
+  for (const line of lines) {
+    if (!WSL_VERSION_LABEL_RE.test(line)) continue;
+    const match = line.match(WSL_COLON_VERSION_RE);
+    if (!match) continue;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const patch = match[3] !== undefined ? Number(match[3]) : 0;
+    if (Number.isInteger(major) && Number.isInteger(minor) && Number.isInteger(patch)) {
+      return { major, minor, patch };
+    }
+  }
+
+  // Pass 2: fallback for any hypothetical locale that translates "WSL" on the first line,
+  // while rejecting other component lines (Windows/Kernel/WSLg/etc.) and error messages.
+  const firstLine = lines[0]!;
+  if (
+    !NON_WSL_VERSION_COMPONENT_RE.test(firstLine) &&
+    !WSL_VERSION_ERROR_LINE_RE.test(firstLine)
+  ) {
+    const match = firstLine.match(WSL_STRICT_LINE_VERSION_RE);
+    if (match) {
+      const major = Number(match[1]);
+      const minor = Number(match[2]);
+      const patch = Number(match[3]);
+      if (Number.isInteger(major) && Number.isInteger(minor) && Number.isInteger(patch)) {
+        return { major, minor, patch };
+      }
+    }
+  }
+
+  return null;
+}
+
+function isWslVersionAtLeast(
+  version: WslVersionTuple,
+  min: readonly [number, number, number],
+): boolean {
+  if (version.major !== min[0]) return version.major > min[0];
+  if (version.minor !== min[1]) return version.minor > min[1];
+  return version.patch >= min[2];
 }
 
 /**
@@ -254,7 +254,7 @@ function parseWslDistroList(raw: string): string[] {
  */
 /** Official Microsoft-signed WSL 2.7.14 x64 MSI (full modern WSL2 + kernel + WSLg + WslService). */
 export const WSL2_MODERN_MSI_MIRROR_URL =
-  'https://dl.hi0.app/runtime/v1/wsl-2.7.14.0-x64.msi';
+  'https://dl.hi0.dev/runtime/v1/wsl-2.7.14.0-x64.msi';
 export const WSL2_MODERN_MSI_GITHUB_URL =
   'https://github.com/microsoft/WSL/releases/download/2.7.14/wsl.2.7.14.0.x64.msi';
 export const WSL2_MODERN_MSI_SHA256 =
@@ -287,7 +287,7 @@ function escapePsSingleQuote(value: string): string {
  * 1. Always enables built-in Windows WSL + VirtualMachinePlatform offline via `dism.exe`
  *    (0 network required; exit code 3010 = success + reboot required).
  * 2. Downloads & SHA-256-verifies the official Microsoft-signed WSL 2.7.14 x64 MSI
- *    (primary mirror on `dl.hi0.app` CDN for fast global + Mainland China downloads;
+ *    (primary mirror on `dl.hi0.dev` CDN for fast global + Mainland China downloads;
  *    automatic fallback to official Microsoft GitHub Releases), and installs it 100%
  *    silently via `msiexec.exe /i ... /qn /norestart` (works even BEFORE reboot on
  *    Windows 10 21H2+ and Windows 11 22H2–25H2!).
@@ -407,10 +407,13 @@ export function buildWslInstallPowerShellScript(options: {
     '  return "wsl.exe"',
     '}',
     '',
+    '$system32 = Join-Path $env:SystemRoot "System32"',
+    '$dismBin = Join-Path $system32 "dism.exe"',
+    '',
     'function Download-FileFast([string]$url, [string]$dest) {',
-    '  $curlExe = Get-Command "curl.exe" -ErrorAction SilentlyContinue',
-    '  if ($null -ne $curlExe) {',
-    '    $c = Invoke-Step ("curl.exe " + $url) "curl.exe" @("-fsSL", "-C", "-", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "10240", "--speed-time", "30", "-o", $dest, $url)',
+    '  $curlBin = Join-Path $system32 "curl.exe"',
+    '  if (Test-Path -LiteralPath $curlBin) {',
+    '    $c = Invoke-Step ("curl.exe " + $url) $curlBin @("-fsSL", "-C", "-", "--retry", "3", "--connect-timeout", "20", "--speed-limit", "10240", "--speed-time", "30", "-o", $dest, $url)',
     '    if ($c.code -eq 0 -and (Test-Path $dest)) { return $true }',
     '  }',
     '  try {',
@@ -425,7 +428,7 @@ export function buildWslInstallPowerShellScript(options: {
     '',
     'try {',
     '  if (-not $kernelOnly) {',
-    '    $pre = Invoke-Step "DISM check features" "dism.exe" @("/online", "/english", "/get-features", "/format:table")',
+    '    $pre = Invoke-Step "DISM check features" $dismBin @("/online", "/english", "/get-features", "/format:table")',
     '    $wslReady = $false',
     '    $vmpReady = $false',
     '    if ($pre.code -eq 0 -and $pre.text) {',
@@ -443,13 +446,13 @@ export function buildWslInstallPowerShellScript(options: {
     '    }',
     '    $wslOk = $wslReady',
     '    if (-not $wslOk) {',
-    '      $r1 = Invoke-Step "DISM enable Microsoft-Windows-Subsystem-Linux" "dism.exe" @("/online", "/enable-feature", "/featurename:Microsoft-Windows-Subsystem-Linux", "/all", "/norestart")',
+    '      $r1 = Invoke-Step "DISM enable Microsoft-Windows-Subsystem-Linux" $dismBin @("/online", "/enable-feature", "/featurename:Microsoft-Windows-Subsystem-Linux", "/all", "/norestart")',
     '      if ($r1.code -eq 0 -or $r1.code -eq 3010) { $wslOk = $true }',
     '      if ($r1.code -eq 3010 -or (Test-RebootText $r1.text)) { $needsReboot = $true }',
     '    }',
     '    $vmpOk = $vmpReady',
     '    if (-not $vmpOk) {',
-    '      $r2 = Invoke-Step "DISM enable VirtualMachinePlatform" "dism.exe" @("/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart")',
+    '      $r2 = Invoke-Step "DISM enable VirtualMachinePlatform" $dismBin @("/online", "/enable-feature", "/featurename:VirtualMachinePlatform", "/all", "/norestart")',
     '      if ($r2.code -eq 0 -or $r2.code -eq 3010) { $vmpOk = $true }',
     '      if ($r2.code -eq 3010 -or (Test-RebootText $r2.text)) { $needsReboot = $true }',
     '    }',
@@ -746,6 +749,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   private _activeDistroName: string;
   private _activeInstallDir: string;
   private legacyWin10KernelOnly = false;
+  private vhdxVersionSupported = true;
+  private vhdxDisabledForSession = false;
 
   private readonly execWslFn: WslExecFn;
   private readonly usesCustomExecWsl: boolean;
@@ -802,11 +807,19 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
   }
 
   override get imageFormat(): 'wsl-vhdx' | 'wsl-rootfs' {
-    return this.legacyWin10KernelOnly ? 'wsl-rootfs' : 'wsl-vhdx';
+    return this.supportsVhdxImport() ? 'wsl-vhdx' : 'wsl-rootfs';
   }
 
   supportsVhdxImport(): boolean {
-    return !this.legacyWin10KernelOnly;
+    return (
+      !this.legacyWin10KernelOnly &&
+      this.vhdxVersionSupported &&
+      !this.vhdxDisabledForSession
+    );
+  }
+
+  disableVhdxImportForSession(): void {
+    this.vhdxDisabledForSession = true;
   }
 
   get distroName(): string {
@@ -983,9 +996,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     if (this.localMode) return { available: true };
 
     // Zero-popup pre-check on real Windows (or when a precheck mock is injected):
-    // NEVER invoke `wsl.exe --status` on Windows 11 24H2/25H2 before modern WslService
-    // is installed, because the inbox `C:\Windows\System32\wsl.exe` stub pops up an
-    // elevated Windows Terminal window asking "Press any key to install Windows Subsystem for Linux".
+    // NEVER invoke `wsl.exe --status` or `wsl.exe --version` on Windows 11 24H2/25H2 before
+    // modern WslService is installed, because the inbox `C:\Windows\System32\wsl.exe` stub pops
+    // up an elevated Windows Terminal window asking "Press any key to install Windows Subsystem
+    // for Linux".
+    let hasModernWsl = true;
     if (this.precheckWslRuntimeFn || (process.platform === 'win32' && !this.usesCustomExecWsl)) {
       const precheck = await (this.precheckWslRuntimeFn
         ? this.precheckWslRuntimeFn()
@@ -993,7 +1008,11 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       if (precheck.modernWslExePath && this.wslBin === 'wsl.exe') {
         this.resolvedRuntimeWslBin = precheck.modernWslExePath;
       }
+      hasModernWsl = precheck.hasModernWsl;
       this.legacyWin10KernelOnly = !precheck.hasModernWsl && precheck.hasLegacyWin10Kernel;
+      if (!precheck.hasModernWsl) {
+        this.vhdxVersionSupported = false;
+      }
       if (!precheck.hasModernWsl && !precheck.hasLegacyWin10Kernel) {
         return {
           available: false,
@@ -1042,21 +1061,46 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       return null;
     };
 
+    const updateVhdxSupportFromVersionOutput = (output: string): void => {
+      const parsed = parseWslVersionOutput(output);
+      this.vhdxVersionSupported =
+        parsed !== null && isWslVersionAtLeast(parsed, MIN_WSL_VHDX_VERSION);
+    };
+
     try {
       const { stdout, stderr } = await this.execWslFn(['--status'], 10_000);
       const combined = `${stdout}\n${stderr}`;
       const issue = classify(combined);
       if (issue) return issue;
+      if (hasModernWsl) {
+        try {
+          const ver = await this.execWslFn(['--version'], 8_000);
+          updateVhdxSupportFromVersionOutput(`${ver.stdout}\n${ver.stderr}`);
+        } catch {
+          this.vhdxVersionSupported = false;
+        }
+      } else {
+        this.vhdxVersionSupported = false;
+      }
       return { available: true };
     } catch (err) {
       const msg = (err as Error)?.message ?? '';
       const issue = classify(msg);
       if (issue) return issue;
+      if (!hasModernWsl) {
+        this.vhdxVersionSupported = false;
+        return {
+          available: false,
+          message: msg || '未检测到 WSL2，请先启用 Windows 子系统 Linux (WSL2)。',
+        };
+      }
       // Fallback: check `--version` in case `--status` returns non-zero when no default distro exists yet
       try {
         const ver = await this.execWslFn(['--version'], 8_000);
-        const verIssue = classify(`${ver.stdout}\n${ver.stderr}`);
+        const verCombined = `${ver.stdout}\n${ver.stderr}`;
+        const verIssue = classify(verCombined);
         if (verIssue) return verIssue;
+        updateVhdxSupportFromVersionOutput(verCombined);
         return { available: true };
       } catch (verErr) {
         const verMsg = (verErr as Error)?.message || msg;
@@ -1148,16 +1192,13 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           '}',
         ].join('; ');
         const encodedBootstrap = Buffer.from(elevatedPs, 'utf16le').toString('base64');
-        const psBin = escapePsSingleQuote(
-          join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        );
-        const launcherCmd =
-          `try { $p = Start-Process -FilePath '${psBin}' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-EncodedCommand','${encodedBootstrap}' -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }`;
+        const psExePath = resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe']);
+        const launcherCmd = buildWslElevationLauncherCommand(psExePath, encodedBootstrap);
 
         const launchOutcome = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
           (resolvePromise) => {
             execFile(
-              'powershell.exe',
+              psExePath,
               ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', launcherCmd],
               {
                 encoding: 'utf8',
@@ -1174,7 +1215,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
                 resolvePromise({
                   exitCode: code,
                   stdout: (out ?? '').trim(),
-                  stderr: (errOut ?? '').trim(),
+                  stderr: (errOut ?? '').trim() || (err ? err.message : ''),
                 });
               },
             );
@@ -1200,21 +1241,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         if (rawLaunchErr) {
           console.error(`[hi0-wsl] elevation launcher error (code=${launchOutcome.exitCode}): ${rawLaunchErr}`);
         }
-        if (
-          launchOutcome.exitCode === 1223 ||
-          /canceled by the user|cancelled by the user|被用户取消|1223/i.test(rawLaunchErr)
-        ) {
-          return {
-            ok: false,
-            needsReboot: false,
-            output: '已取消管理员授权，请在弹出的系统授权框中点击「是」以完成配置。',
-          };
-        }
-        return {
-          ok: false,
-          needsReboot: false,
-          output: '未能获取管理员授权，请重新运行 Hi0 安装程序完成一键配置。',
-        };
+        return classifyWslElevationLaunchFailure(launchOutcome);
       } catch (err) {
         const msg = (err as Error)?.message ?? String(err);
         return {
@@ -1794,6 +1821,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
           ]
         : []),
       ...this.buildEgressProxyEnvEntries(),
+      ...buildWslExt4CacheEnvEntries(),
       `HI0_MOUNT_WORKSPACE_WIN=${workspaceWin}`,
       `HI0_MOUNT_WORKSPACE_B64=${workspaceB64}`,
       `HI0_MOUNT_PROJECTS_B64=${projectsB64}`,
@@ -2154,6 +2182,15 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       command: this.activeWslBin(),
       args,
       env: this.wslEnv(),
+    };
+  }
+
+  override async getEnvironment(): Promise<Record<string, unknown>> {
+    const base = await super.getEnvironment();
+    return {
+      ...base,
+      workspacePerformanceAdvisory: evaluateWslWorkspacePerformanceAdvisory(this.workspaceDir),
+      ext4CacheEnv: { ...WSL_EXT4_CACHE_ENV },
     };
   }
 

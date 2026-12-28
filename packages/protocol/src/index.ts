@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { LiveVoiceModel } from './managed-agent.js';
 import type { SettingsOpenTarget } from './settings-routes.js';
 
 export const DEFAULT_HI0_HUB_PORT = 1108;
@@ -77,6 +78,9 @@ export interface ActivityHighlight {
   height: number;
   space: 'viewport_logical';
   windowKey?: string;
+  sessionId?: string;
+  targetId?: string;
+  client?: string;
   kind?: ActivityHighlightKind;
   from?: ActivityHighlightPoint;
   to?: ActivityHighlightPoint;
@@ -251,6 +255,8 @@ export interface RuntimeBootstrapReadiness {
   needsReboot: boolean;
   error: string | null;
   errorCode: string | null;
+  runtimeEngine?: 'apple-container' | 'wsl2' | 'docker' | 'podman';
+  containerDownloadUrl?: string;
 }
 
 export type HubServerEvent =
@@ -339,7 +345,7 @@ export type HubServerEvent =
       type: 'live_voice.changed';
       seq: number;
       voice?: string;
-      model?: 'gemini-live-duplex-1' | 'gemini-live-1';
+      model?: LiveVoiceModel;
       orbDefaultInteraction?: 'voice' | 'text';
       subtitles?: {
         visible: boolean;
@@ -359,6 +365,8 @@ export type HubServerEvent =
       type: 'ui.stage_control';
       seq: number;
       action: 'dismiss_deliverable' | 'clear_deliverables' | 'set_volume' | 'end_voice';
+      outputId?: string;
+      title?: string;
       volume?: number;
       muted?: boolean;
       source?: string;
@@ -388,6 +396,8 @@ export type HubServerEvent =
       html?: string;
       previewUrl?: string;
       savedOutputPath?: string;
+      artifactId?: string;
+      artifactVersion?: number;
       sources?: Array<{ label: string; url: string; domain: string }>;
       final: boolean;
       timestamp: number;
@@ -451,12 +461,23 @@ export const CODE_MODE_TOOL_NAMES = [
 
 export type CodeModeToolName = (typeof CODE_MODE_TOOL_NAMES)[number];
 
-/** Complete set of internal + Code Mode tool names supported inside Hi0 Hub. */
+/** Unified Artifact Platform MCP tools (shared by external MCP clients & built-in Managed Agent). */
+export const ARTIFACT_TOOL_NAMES = [
+  'hi0_artifact_publish',
+  'hi0_artifact_read',
+  'hi0_artifact_check',
+  'hi0_artifact_data',
+] as const;
+
+export type ArtifactToolName = (typeof ARTIFACT_TOOL_NAMES)[number];
+
+/** Complete set of internal + Code Mode + Artifact tool names supported inside Hi0 Hub. */
 export const ALL_MCP_TOOL_NAMES = [
   ...MCP_TOOL_NAMES,
   'hi0_search',
   'hi0_execute',
   'hi0_screenshot',
+  ...ARTIFACT_TOOL_NAMES,
 ] as const;
 
 export type McpToolName = (typeof ALL_MCP_TOOL_NAMES)[number];
@@ -525,3 +546,4 @@ export * from './managed-agent-presets.js';
 export * from './desktop-customization.js';
 export * from './settings-routes.js';
 export * from './subtitle-style.js';
+export * from './strict-json.js';

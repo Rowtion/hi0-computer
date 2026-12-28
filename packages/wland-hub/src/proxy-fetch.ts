@@ -1,8 +1,9 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { Readable } from 'node:stream';
+import { Readable, type Duplex } from 'node:stream';
 import tls from 'node:tls';
+import WebSocket, { type ClientOptions } from 'ws';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_FOLLOW_REDIRECTS = 20;
@@ -88,6 +89,7 @@ function firstNonEmptyEnv(...values: Array<string | undefined>): string {
 /**
  * Resolves the effective proxy URL for `targetUrl` from `HTTP_PROXY`, `HTTPS_PROXY`,
  * `ALL_PROXY`, and `NO_PROXY` (supporting both uppercase and lowercase variants).
+ * Supports `http:`, `https:`, `ws:`, and `wss:` target URLs.
  * Returns `null` when no proxy is configured or when the target host is excluded by `NO_PROXY`.
  */
 export function resolveProxyUrlForTarget(
@@ -100,20 +102,25 @@ export function resolveProxyUrlForTarget(
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  if (
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'ws:' &&
+    parsed.protocol !== 'wss:'
+  ) {
     return null;
   }
 
-  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+  const effectivePort = parsed.port || (isSecure ? '443' : '80');
   const noProxyRaw = env.NO_PROXY ?? env.no_proxy ?? '';
   if (isNoProxyMatch(parsed.hostname, effectivePort, noProxyRaw)) {
     return null;
   }
 
-  const trimmedProxy =
-    parsed.protocol === 'https:'
-      ? firstNonEmptyEnv(env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy)
-      : firstNonEmptyEnv(env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy);
+  const trimmedProxy = isSecure
+    ? firstNonEmptyEnv(env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy)
+    : firstNonEmptyEnv(env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy);
   if (!trimmedProxy) return null;
 
   let proxyParsed: URL;
@@ -256,6 +263,134 @@ function createAbortError(signal?: AbortSignal | null): Error {
   return err;
 }
 
+function stripHostBrackets(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+}
+
+async function openProxyConnectTunnel(params: {
+  targetUrl: URL;
+  proxyUrl: URL;
+  signal?: AbortSignal | null;
+  tlsOptions?: tls.ConnectionOptions;
+}): Promise<net.Socket> {
+  const { targetUrl, proxyUrl, signal, tlsOptions } = params;
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+
+  const cleanProxyHost = stripHostBrackets(proxyUrl.hostname);
+  const proxyAuth = buildProxyAuthHeader(proxyUrl);
+  const proxyPort = proxyUrl.port
+    ? Number(proxyUrl.port)
+    : proxyUrl.protocol === 'https:'
+      ? 443
+      : 80;
+  const isSecureTarget = targetUrl.protocol === 'https:' || targetUrl.protocol === 'wss:';
+  const targetPort = targetUrl.port ? Number(targetUrl.port) : isSecureTarget ? 443 : 80;
+  const connectAuthority = `${targetUrl.hostname}:${targetPort}`;
+  const proxyEnvLabel = isSecureTarget ? 'HTTPS_PROXY' : 'HTTP_PROXY';
+  const tunnelState: { error: Error | null } = { error: null };
+  const onTunnelSocketError = (err: Error) => {
+    if (!tunnelState.error) {
+      tunnelState.error = err;
+    }
+  };
+
+  const tunneledSocket = await new Promise<net.Socket>((resolveSocket, rejectSocket) => {
+    const connectHeaders: Record<string, string> = {
+      Host: connectAuthority,
+    };
+    if (proxyAuth) {
+      connectHeaders['Proxy-Authorization'] = proxyAuth;
+    }
+
+    const transport = proxyUrl.protocol === 'https:' ? https : http;
+    let connectSettled = false;
+    const connectReq = transport.request({
+      agent: false,
+      host: cleanProxyHost,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: connectAuthority,
+      headers: connectHeaders,
+      ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
+    });
+
+    const onAbort = () => {
+      if (connectSettled) return;
+      connectSettled = true;
+      const err = createAbortError(signal);
+      connectReq.destroy(err);
+      cleanup();
+      rejectSocket(err);
+    };
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    connectReq.on('connect', (connectRes, socket, head) => {
+      if (connectSettled) {
+        socket.on('error', () => {});
+        socket.destroy();
+        return;
+      }
+      connectSettled = true;
+      cleanup();
+      if (connectRes.statusCode !== 200) {
+        socket.on('error', () => {});
+        socket.destroy();
+        const hint =
+          connectRes.statusCode === 407
+            ? `Proxy authentication required — check ${proxyEnvLabel} credentials.`
+            : `Check ${proxyEnvLabel} and NO_PROXY settings.`;
+        rejectSocket(
+          new Error(
+            `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
+          ),
+        );
+        return;
+      }
+      socket.on('error', onTunnelSocketError);
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
+      resolveSocket(socket);
+    });
+
+    connectReq.on('error', (err) => {
+      if (connectSettled) return;
+      connectSettled = true;
+      cleanup();
+      rejectSocket(
+        new Error(
+          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+        ),
+      );
+    });
+
+    connectReq.end();
+  });
+
+  if (signal?.aborted) {
+    tunneledSocket.destroy();
+    throw createAbortError(signal);
+  }
+  if (tunnelState.error) {
+    tunneledSocket.destroy();
+    throw new Error(
+      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed: ${tunnelState.error.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+    );
+  }
+  if (tunneledSocket.destroyed) {
+    throw new Error(
+      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} closed before handshake. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+    );
+  }
+
+  return tunneledSocket;
+}
+
 async function sendSingleProxiedRequest(params: {
   targetUrl: URL;
   proxyUrl: URL;
@@ -270,10 +405,8 @@ async function sendSingleProxiedRequest(params: {
     throw createAbortError(signal);
   }
 
-  const stripBrackets = (h: string): string =>
-    h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
-  const cleanProxyHost = stripBrackets(proxyUrl.hostname);
-  const cleanTargetHost = stripBrackets(targetUrl.hostname);
+  const cleanProxyHost = stripHostBrackets(proxyUrl.hostname);
+  const cleanTargetHost = stripHostBrackets(targetUrl.hostname);
   const proxyAuth = buildProxyAuthHeader(proxyUrl);
   const proxyPort = proxyUrl.port
     ? Number(proxyUrl.port)
@@ -355,105 +488,12 @@ async function sendSingleProxiedRequest(params: {
 
   // HTTPS target: establish HTTP CONNECT tunnel through proxy, then TLS handshake
   const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
-  const connectAuthority = `${targetUrl.hostname}:${targetPort}`;
-  const tunnelState: { error: Error | null } = { error: null };
-  const onTunnelSocketError = (err: Error) => {
-    if (!tunnelState.error) {
-      tunnelState.error = err;
-    }
-  };
-
-  const tunneledSocket = await new Promise<import('node:net').Socket>((resolveSocket, rejectSocket) => {
-    const connectHeaders: Record<string, string> = {
-      Host: connectAuthority,
-    };
-    if (proxyAuth) {
-      connectHeaders['Proxy-Authorization'] = proxyAuth;
-    }
-
-    const transport = proxyUrl.protocol === 'https:' ? https : http;
-    let connectSettled = false;
-    const connectReq = transport.request({
-      agent: false,
-      host: cleanProxyHost,
-      port: proxyPort,
-      method: 'CONNECT',
-      path: connectAuthority,
-      headers: connectHeaders,
-      ...(proxyUrl.protocol === 'https:' ? tlsOptions : undefined),
-    });
-
-    const onAbort = () => {
-      if (connectSettled) return;
-      connectSettled = true;
-      const err = createAbortError(signal);
-      connectReq.destroy(err);
-      cleanup();
-      rejectSocket(err);
-    };
-    const cleanup = () => {
-      signal?.removeEventListener('abort', onAbort);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    connectReq.on('connect', (connectRes, socket, head) => {
-      if (connectSettled) {
-        socket.on('error', () => {});
-        socket.destroy();
-        return;
-      }
-      connectSettled = true;
-      cleanup();
-      if (connectRes.statusCode !== 200) {
-        socket.on('error', () => {});
-        socket.destroy();
-        const hint =
-          connectRes.statusCode === 407
-            ? 'Proxy authentication required — check HTTPS_PROXY credentials.'
-            : 'Check HTTPS_PROXY and NO_PROXY settings.';
-        rejectSocket(
-          new Error(
-            `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
-          ),
-        );
-        return;
-      }
-      socket.on('error', onTunnelSocketError);
-      if (head && head.length > 0) {
-        socket.unshift(head);
-      }
-      resolveSocket(socket);
-    });
-
-    connectReq.on('error', (err) => {
-      if (connectSettled) return;
-      connectSettled = true;
-      cleanup();
-      rejectSocket(
-        new Error(
-          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check HTTPS_PROXY / NO_PROXY settings.`,
-        ),
-      );
-    });
-
-    connectReq.end();
+  const tunneledSocket = await openProxyConnectTunnel({
+    targetUrl,
+    proxyUrl,
+    signal,
+    tlsOptions,
   });
-
-  if (signal?.aborted) {
-    tunneledSocket.destroy();
-    throw createAbortError(signal);
-  }
-  if (tunnelState.error) {
-    tunneledSocket.destroy();
-    throw new Error(
-      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed: ${tunnelState.error.message}. Check HTTPS_PROXY / NO_PROXY settings.`,
-    );
-  }
-  if (tunneledSocket.destroyed) {
-    throw new Error(
-      `Proxy CONNECT tunnel to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} closed before TLS handshake. Check HTTPS_PROXY / NO_PROXY settings.`,
-    );
-  }
 
   return await new Promise<Response>((resolvePromise, rejectPromise) => {
     const reqHeaders: Record<string, string> = {
@@ -649,3 +689,151 @@ export function createProxyAwareFetch(
 
 /** Default proxy-aware fetch reading `process.env` dynamically on each request. */
 export const proxyFetch: typeof fetch = createProxyAwareFetch();
+
+interface CreateProxyWebSocketOptions {
+  env?: NodeJS.ProcessEnv;
+  /** Optional TLS options (e.g. custom CA) used when tunneling `wss:` connections through a proxy. */
+  tlsOptions?: tls.ConnectionOptions;
+  /** Optional `ws` client options forwarded to `new WebSocket(url, options)`. */
+  wsOptions?: ClientOptions;
+}
+
+/**
+ * Constructs an `http.Agent` that establishes an HTTP `CONNECT` tunnel (with `Proxy-Authorization`
+ * when configured) for `ws:` and `wss:` WebSocket connections.
+ * Returns `undefined` when no proxy is configured or when `NO_PROXY` matches the target host,
+ * allowing `ws` to dial directly.
+ */
+export function createProxyWebSocketAgent(
+  targetUrl: string | URL,
+  options: Omit<CreateProxyWebSocketOptions, 'wsOptions'> = {},
+): http.Agent | undefined {
+  const env = options.env ?? process.env;
+  const proxyStr = resolveProxyUrlForTarget(targetUrl, env);
+  if (!proxyStr) {
+    return undefined;
+  }
+
+  let parsedTarget: URL;
+  let parsedProxy: URL;
+  try {
+    parsedTarget = targetUrl instanceof URL ? targetUrl : new URL(targetUrl);
+    parsedProxy = new URL(proxyStr);
+  } catch {
+    return undefined;
+  }
+
+  const cleanTargetHost = stripHostBrackets(parsedTarget.hostname);
+  const isSecureTarget = parsedTarget.protocol === 'wss:' || parsedTarget.protocol === 'https:';
+  const activeAbortControllers = new Set<AbortController>();
+  const activeSockets = new Set<Duplex>();
+  let destroyed = false;
+
+  const agent: http.Agent = isSecureTarget
+    ? new https.Agent({ keepAlive: false })
+    : new http.Agent({ keepAlive: false });
+  const baseDestroy = agent.destroy.bind(agent);
+
+  agent.destroy = () => {
+    destroyed = true;
+    for (const ctrl of activeAbortControllers) {
+      ctrl.abort();
+    }
+    activeAbortControllers.clear();
+    for (const sock of activeSockets) {
+      sock.destroy();
+    }
+    activeSockets.clear();
+    baseDestroy();
+  };
+
+  type AgentCreateConnectionCallback = (err: Error | null, socket?: Duplex) => void;
+  (
+    agent as unknown as {
+      createConnection: (
+        _opts: http.ClientRequestArgs,
+        callback: AgentCreateConnectionCallback,
+      ) => void;
+    }
+  ).createConnection = (_opts, callback) => {
+    if (destroyed) {
+      callback(createAbortError(null));
+      return;
+    }
+
+    const connectAbort = new AbortController();
+    activeAbortControllers.add(connectAbort);
+
+    void openProxyConnectTunnel({
+      targetUrl: parsedTarget,
+      proxyUrl: parsedProxy,
+      signal: connectAbort.signal,
+      tlsOptions: options.tlsOptions,
+    }).then(
+      (tunneledSocket) => {
+        activeAbortControllers.delete(connectAbort);
+        if (destroyed || connectAbort.signal.aborted) {
+          tunneledSocket.destroy();
+          callback(createAbortError(connectAbort.signal));
+          return;
+        }
+
+        activeSockets.add(tunneledSocket);
+        tunneledSocket.once('close', () => {
+          activeSockets.delete(tunneledSocket);
+        });
+
+        if (isSecureTarget) {
+          const tlsSocket = tls.connect({
+            socket: tunneledSocket,
+            host: cleanTargetHost,
+            ...(net.isIP(cleanTargetHost) === 0 ? { servername: cleanTargetHost } : undefined),
+            ...options.tlsOptions,
+          });
+          activeSockets.add(tlsSocket);
+          tlsSocket.once('close', () => {
+            activeSockets.delete(tlsSocket);
+            if (!tunneledSocket.destroyed) {
+              tunneledSocket.destroy();
+            }
+          });
+          callback(null, tlsSocket);
+          return;
+        }
+
+        callback(null, tunneledSocket);
+      },
+      (err) => {
+        activeAbortControllers.delete(connectAbort);
+        callback(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  };
+
+  return agent;
+}
+
+/**
+ * Creates a `ws` `WebSocket` that automatically tunnels through `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`
+ * via HTTP `CONNECT` when configured and not excluded by `NO_PROXY`, dialing directly otherwise.
+ */
+export function createProxyAwareWebSocket(
+  targetUrl: string | URL,
+  options: CreateProxyWebSocketOptions = {},
+): WebSocket {
+  const agent = createProxyWebSocketAgent(targetUrl, {
+    env: options.env,
+    tlsOptions: options.tlsOptions,
+  });
+  if (!agent) {
+    return options.wsOptions ? new WebSocket(targetUrl, options.wsOptions) : new WebSocket(targetUrl);
+  }
+  const ws = new WebSocket(targetUrl, {
+    ...options.wsOptions,
+    agent,
+  });
+  ws.once('close', () => {
+    agent.destroy();
+  });
+  return ws;
+}
