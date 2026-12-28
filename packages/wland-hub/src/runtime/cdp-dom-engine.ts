@@ -1027,62 +1027,227 @@ export function validateWaitSelector(raw: string): { ok: true } | { ok: false; r
 export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains, maxMs) => new Promise((resolve) => {
   const budget = Math.max(40, Math.min(4000, Number(maxMs) || 1000));
   const THROTTLE_MS = 25;
+  const FALLBACK_POLL_MS = 500;
+  const MAX_DEPTH = 8;
+  const OBSERVER_OPTS = { childList: true, subtree: true, characterData: true, attributes: true };
+  const needleHasWs = Boolean(needleText) && /\\s/.test(needleText);
+  const needleTokens = needleHasWs ? needleText.trim().split(/\\s+/).filter(Boolean) : null;
+
   let done = false;
-  let observer = null;
+  let observing = false;
+  let rootsInitialized = false;
   let pollTimer = null;
+  let fallbackPollTimer = null;
   let deadlineTimer = null;
   let throttleTimer = null;
   let rafId = null;
   let listenersAttached = false;
   let selectorValidated = !selector;
   let dirty = false;
-  let rootsDirty = true;
-  let hasNestedContainers = false;
-  let nestedRoots = [];
   let lastCheckAt = 0;
   let lastUrl = '';
 
-  const collectNestedRoots = () => {
-    const roots = [];
-    const seen = new Set();
-    let foundContainer = false;
-    const walk = (root, depth) => {
-      if (!root || depth > 8 || seen.has(root)) return;
-      seen.add(root);
-      if (depth > 0) roots.push(root);
-      if (depth >= 8) return;
-      let nodes;
-      try {
-        nodes = root.querySelectorAll('*');
-      } catch {
-        return;
-      }
-      for (const el of nodes) {
-        if (el.shadowRoot) {
-          foundContainer = true;
-          walk(el.shadowRoot, depth + 1);
-        }
-        const t = el.tagName ? el.tagName.toUpperCase() : '';
-        if (t === 'IFRAME' || t === 'FRAME') {
-          foundContainer = true;
-          try {
-            if (el.contentDocument) walk(el.contentDocument, depth + 1);
-          } catch {}
-        }
-      }
-    };
-    walk(document, 0);
-    nestedRoots = roots;
-    hasNestedContainers = foundContainer;
-    rootsDirty = false;
-    return nestedRoots;
+  const rootRegistry = new Map();
+  const knownFrames = new Map();
+
+  const tryGetContentDoc = (frameEl) => {
+    try {
+      return frameEl && frameEl.contentDocument ? frameEl.contentDocument : null;
+    } catch {
+      return null;
+    }
   };
 
-  const getNestedRoots = () => (rootsDirty ? collectNestedRoots() : nestedRoots);
+  const attachRootObserver = (root, entry) => {
+    if (!observing || done || entry.observer || typeof MutationObserver !== 'function') return;
+    try {
+      const target = root === document
+        ? (document.documentElement || document.body || document)
+        : (root.documentElement || root.body || root);
+      if (!target) return;
+      const mo = new MutationObserver((records) => onMutations(records, root));
+      mo.observe(target, OBSERVER_OPTS);
+      entry.observer = mo;
+    } catch {}
+  };
+
+  const registerRoot = (root, depth, ownerEl, isFrameDoc, isShadow) => {
+    if (!root || depth > MAX_DEPTH) return false;
+    let entry = rootRegistry.get(root);
+    let isNew = false;
+    if (!entry) {
+      entry = {
+        depth,
+        observer: null,
+        ownerEl: ownerEl || null,
+        isFrameDoc: Boolean(isFrameDoc),
+        isShadow: Boolean(isShadow),
+      };
+      rootRegistry.set(root, entry);
+      isNew = true;
+    } else if (depth < entry.depth) {
+      entry.depth = depth;
+    }
+    if (observing && !entry.observer) {
+      attachRootObserver(root, entry);
+    }
+    return isNew;
+  };
+
+  const attachFrameListener = (frameEl, frameEntry) => {
+    if (!observing || done || frameEntry.listener) return;
+    const onLoad = () => {
+      if (done) return;
+      const doc = tryGetContentDoc(frameEl);
+      for (const [root, entry] of rootRegistry) {
+        if (entry.isFrameDoc && entry.ownerEl === frameEl && root !== doc) {
+          if (entry.observer) {
+            try { entry.observer.disconnect(); } catch {}
+            entry.observer = null;
+          }
+          rootRegistry.delete(root);
+        }
+      }
+      if (doc && frameEntry.depth < MAX_DEPTH) {
+        scanRoot(doc, frameEntry.depth + 1, frameEl, true, false, false);
+      }
+      runCheck();
+    };
+    try {
+      frameEl.addEventListener('load', onLoad);
+      frameEntry.listener = onLoad;
+    } catch {}
+  };
+
+  const registerFrame = (frameEl, depth, forceRescan) => {
+    if (!frameEl || depth >= MAX_DEPTH) return;
+    let frameEntry = knownFrames.get(frameEl);
+    if (!frameEntry) {
+      frameEntry = { depth, listener: null };
+      knownFrames.set(frameEl, frameEntry);
+    } else if (depth < frameEntry.depth) {
+      frameEntry.depth = depth;
+    }
+    if (observing && !frameEntry.listener) {
+      attachFrameListener(frameEl, frameEntry);
+    }
+    const doc = tryGetContentDoc(frameEl);
+    if (doc) {
+      scanRoot(doc, depth + 1, frameEl, true, false, forceRescan);
+    }
+  };
+
+  const inspectElement = (el, depth, forceRescan) => {
+    if (!el || depth >= MAX_DEPTH) return;
+    if (el.shadowRoot) {
+      scanRoot(el.shadowRoot, depth + 1, el, false, true, forceRescan);
+    }
+    const t = el.tagName ? el.tagName.toUpperCase() : '';
+    if (t === 'IFRAME' || t === 'FRAME') {
+      registerFrame(el, depth, forceRescan);
+    }
+  };
+
+  const scanRoot = (root, depth, ownerEl, isFrameDoc, isShadow, forceRescan) => {
+    if (!root || depth > MAX_DEPTH) return;
+    const isNew = registerRoot(root, depth, ownerEl, isFrameDoc, isShadow);
+    if ((!isNew && !forceRescan) || depth >= MAX_DEPTH) return;
+    let nodes;
+    try {
+      nodes = root.querySelectorAll('*');
+    } catch {
+      return;
+    }
+    for (let i = 0; i < nodes.length; i += 1) {
+      inspectElement(nodes[i], depth, forceRescan);
+    }
+  };
+
+  const scanElementSubtree = (rootEl, depth) => {
+    if (!rootEl || rootEl.nodeType !== 1 || depth >= MAX_DEPTH) return;
+    const stack = [rootEl];
+    while (stack.length > 0) {
+      const el = stack.pop();
+      inspectElement(el, depth, false);
+      const kids = el.children;
+      if (kids && kids.length > 0) {
+        for (let i = kids.length - 1; i >= 0; i -= 1) {
+          stack.push(kids[i]);
+        }
+      }
+    }
+  };
+
+  const pruneDetached = () => {
+    if (rootRegistry.size <= 1 && knownFrames.size === 0) return;
+    let changed = true;
+    let guard = 0;
+    while (changed && guard <= MAX_DEPTH + 1) {
+      changed = false;
+      guard += 1;
+      for (const [frameEl, frameEntry] of knownFrames) {
+        let connected = false;
+        try {
+          if (frameEl.isConnected) {
+            const ownerDoc = frameEl.ownerDocument;
+            connected = ownerDoc === document || rootRegistry.has(ownerDoc);
+          }
+        } catch {}
+        if (!connected) {
+          if (frameEntry.listener) {
+            try { frameEl.removeEventListener('load', frameEntry.listener); } catch {}
+            frameEntry.listener = null;
+          }
+          knownFrames.delete(frameEl);
+          changed = true;
+        }
+      }
+      for (const [root, entry] of rootRegistry) {
+        if (root === document) continue;
+        let connected = false;
+        try {
+          if (entry.isFrameDoc) {
+            connected = Boolean(
+              entry.ownerEl &&
+              entry.ownerEl.isConnected &&
+              knownFrames.has(entry.ownerEl) &&
+              tryGetContentDoc(entry.ownerEl) === root
+            );
+          } else if (entry.isShadow) {
+            if (entry.ownerEl && entry.ownerEl.isConnected) {
+              const hostRoot = typeof entry.ownerEl.getRootNode === 'function'
+                ? entry.ownerEl.getRootNode()
+                : entry.ownerEl.ownerDocument;
+              connected = hostRoot === document || rootRegistry.has(hostRoot);
+            }
+          }
+        } catch {}
+        if (!connected) {
+          if (entry.observer) {
+            try { entry.observer.disconnect(); } catch {}
+            entry.observer = null;
+          }
+          rootRegistry.delete(root);
+          changed = true;
+        }
+      }
+    }
+  };
+
+  const collectNestedRoots = (forceRescan) => {
+    scanRoot(document, 0, null, false, false, forceRescan);
+    rootsInitialized = true;
+  };
+
+  const ensureRootsInitialized = () => {
+    if (!rootsInitialized) collectNestedRoots(true);
+  };
 
   const deepHasSelector = (sel) => {
     if (document.querySelector(sel)) return true;
-    for (const root of getNestedRoots()) {
+    ensureRootsInitialized();
+    for (const root of rootRegistry.keys()) {
+      if (root === document) continue;
       try {
         if (root.querySelector(sel)) return true;
       } catch {}
@@ -1090,18 +1255,39 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     return false;
   };
 
-  const readRootText = (root) => {
+  const textContentCanMatch = (rawText, needle) => {
+    if (!rawText) return false;
+    if (rawText.includes(needle)) return true;
+    if (!needleHasWs) return false;
+    if (!needleTokens || needleTokens.length === 0) return true;
+    let pos = 0;
+    for (let i = 0; i < needleTokens.length; i += 1) {
+      const idx = rawText.indexOf(needleTokens[i], pos);
+      if (idx === -1) return false;
+      pos = idx + needleTokens[i].length;
+    }
+    return true;
+  };
+
+  const rootHasText = (root, needle) => {
     try {
-      return (root.body ? root.body.innerText : root.textContent) || '';
+      if (root.body) {
+        const rawText = root.body.textContent;
+        if (typeof rawText === 'string' && !textContentCanMatch(rawText, needle)) return false;
+        return (root.body.innerText || '').includes(needle);
+      }
+      return (root.textContent || '').includes(needle);
     } catch {
-      return '';
+      return false;
     }
   };
 
   const deepHasText = (needle) => {
-    if (readRootText(document).includes(needle)) return true;
-    for (const root of getNestedRoots()) {
-      if (readRootText(root).includes(needle)) return true;
+    if (rootHasText(document, needle)) return true;
+    ensureRootsInitialized();
+    for (const root of rootRegistry.keys()) {
+      if (root === document) continue;
+      if (rootHasText(root, needle)) return true;
     }
     return false;
   };
@@ -1154,14 +1340,29 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
   const finish = (hit) => {
     if (done) return;
     done = true;
+    observing = false;
     clearScheduled();
-    if (observer) {
-      try { observer.disconnect(); } catch {}
-      observer = null;
+    for (const entry of rootRegistry.values()) {
+      if (entry.observer) {
+        try { entry.observer.disconnect(); } catch {}
+        entry.observer = null;
+      }
     }
+    rootRegistry.clear();
+    for (const [frameEl, frameEntry] of knownFrames) {
+      if (frameEntry.listener) {
+        try { frameEl.removeEventListener('load', frameEntry.listener); } catch {}
+        frameEntry.listener = null;
+      }
+    }
+    knownFrames.clear();
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (fallbackPollTimer !== null) {
+      clearInterval(fallbackPollTimer);
+      fallbackPollTimer = null;
     }
     if (deadlineTimer !== null) {
       clearTimeout(deadlineTimer);
@@ -1195,18 +1396,30 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     }
   };
 
-  const onMutations = (records) => {
+  const onMutations = (records, sourceRoot) => {
+    if (done) return;
     dirty = true;
+    const sourceEntry = rootRegistry.get(sourceRoot);
+    const parentDepth = sourceEntry ? sourceEntry.depth : 0;
+    let sawRemoved = false;
     if (Array.isArray(records)) {
       for (let i = 0; i < records.length; i += 1) {
-        if (records[i] && records[i].type === 'childList') {
-          rootsDirty = true;
-          break;
+        const rec = records[i];
+        if (!rec || rec.type !== 'childList') continue;
+        if (rec.removedNodes && rec.removedNodes.length > 0) {
+          sawRemoved = true;
+        }
+        if (parentDepth < MAX_DEPTH && rec.addedNodes && rec.addedNodes.length > 0) {
+          for (let j = 0; j < rec.addedNodes.length; j += 1) {
+            const added = rec.addedNodes[j];
+            if (added && added.nodeType === 1) {
+              scanElementSubtree(added, parentDepth);
+            }
+          }
         }
       }
-    } else {
-      rootsDirty = true;
     }
+    if (sawRemoved) pruneDetached();
     scheduleCheck();
   };
 
@@ -1216,8 +1429,10 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
 
   const onPoll = () => {
     if (done) return;
-    if (hasNestedContainers || !observer) {
-      rootsDirty = true;
+    const docEntry = rootRegistry.get(document);
+    if (!docEntry || !docEntry.observer) {
+      pruneDetached();
+      collectNestedRoots(true);
       runCheck();
       return;
     }
@@ -1233,30 +1448,41 @@ export const CDP_WAIT_CONDITION_EXPRESSION = `(needleText, selector, urlContains
     }
   };
 
+  const onFallbackPoll = () => {
+    if (done) return;
+    pruneDetached();
+    collectNestedRoots(true);
+    runCheck();
+  };
+
   const immediate = check();
   if (immediate) {
     finish(immediate);
     return;
   }
 
+  observing = true;
   window.addEventListener('popstate', onUrlChange);
   window.addEventListener('hashchange', onUrlChange);
   listenersAttached = true;
-  try {
-    const root = document.documentElement || document.body;
-    if (root && typeof MutationObserver === 'function') {
-      observer = new MutationObserver(onMutations);
-      observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true });
-    }
-  } catch {}
-  // Poll lightly so mutations inside open Shadow DOM, same-origin iframes, or pushState URLs wake promptly.
-  if (urlContains || selector || needleText) {
-    pollTimer = setInterval(onPoll, 60);
+  registerRoot(document, 0, null, false, false);
+  for (const [root, entry] of rootRegistry) {
+    attachRootObserver(root, entry);
   }
+  for (const [frameEl, frameEntry] of knownFrames) {
+    attachFrameListener(frameEl, frameEntry);
+  }
+
+  const hasDocObserver = Boolean(rootRegistry.get(document) && rootRegistry.get(document).observer);
   deadlineTimer = setTimeout(() => {
-    if (hasNestedContainers) rootsDirty = true;
     finish(check());
   }, budget);
+  if (urlContains || !hasDocObserver) {
+    pollTimer = setInterval(onPoll, 60);
+  }
+  if (hasDocObserver && (selector || needleText) && budget > FALLBACK_POLL_MS) {
+    fallbackPollTimer = setInterval(onFallbackPoll, FALLBACK_POLL_MS);
+  }
 })`;
 
 export const CDP_WAIT_CONDITION_HELPER_KEY = buildCdpHelperKey(
