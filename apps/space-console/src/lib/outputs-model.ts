@@ -1,5 +1,6 @@
 import type { LiveWorkspaceOutput } from '../types/activity';
 import type { MessageKey } from '../i18n';
+import { getArtifactExportUrl } from '../artifacts/artifact-api';
 import { appendViewerTokenToUrl, hubFetch } from './hub-auth';
 import {
   classifyWorkspaceFile,
@@ -81,6 +82,12 @@ export function buildOutputThumbUrl(
 
 export function buildOutputDownloadUrl(rawPath: string, mtimeMs?: number): string {
   const rel = normalizeWorkspaceRel(rawPath);
+  if (rel.startsWith('artifact:')) {
+    const artId = rel.slice('artifact:'.length).trim();
+    if (artId) {
+      return getArtifactExportUrl(artId, 'html');
+    }
+  }
   const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
   return appendViewerTokenToUrl(`/api/space/file?path=${encodeURIComponent(rel)}${qs}&download=1`);
 }
