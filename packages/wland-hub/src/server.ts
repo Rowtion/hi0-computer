@@ -1451,6 +1451,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     isAllowedHostBrowserDevPortUrl(u) ||
     isAllowedHostBrowserOAuthCallbackUrl(u);
 
+  const preferredEgressProxyPort = port > 0 && port + 8 <= 65535 ? port + 8 : undefined;
+
   const egressProxy =
     options.egressProxy ??
     new HostEgressProxy({
@@ -1458,6 +1460,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
         mode: systemPreferences.network.mode,
         allowedDomains: systemPreferences.network.allowedDomains,
       }),
+      preferredPort: preferredEgressProxyPort,
       allowLoopbackForTest: options.allowLoopbackEgressForTest,
       lookupImpl: options.egressProxyLookupImpl,
       browserLoopbackAllow: (req) =>
@@ -1488,9 +1491,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
     if (!gatewayIp) {
       return egressProxy.getContainerGatewayEndpoint();
     }
-    const preferredPort = port > 0 ? port + 8 : undefined;
     return await egressProxy
-      .ensureContainerGatewayListener(gatewayIp, { preferredPort })
+      .ensureContainerGatewayListener(gatewayIp, { preferredPort: preferredEgressProxyPort })
       .catch(() => egressProxy.getContainerGatewayEndpoint());
   };
   options.vm?.setEgressProxyEndpointResolver?.(resolveContainerEgressEndpoint);
