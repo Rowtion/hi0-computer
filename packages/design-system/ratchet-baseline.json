@@ -28,8 +28,7 @@
       "pixelRadii": 19
     },
     "apps/space-console/src/agent-island/dynamic-island-morph.css": {
-      "hardcodedColors": 246,
-      "pixelRadii": 5
+      "hardcodedColors": 38
     },
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
@@ -85,8 +84,8 @@
       "pixelRadii": 2
     },
     "apps/space-console/src/console.css": {
-      "hardcodedColors": 175,
-      "pixelRadii": 39
+      "hardcodedColors": 130,
+      "pixelRadii": 32
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
       "rawButtons": 5,
@@ -136,7 +135,7 @@
       "tsxColors": 1
     },
     "apps/space-console/src/native-apps/hi0-activity.css": {
-      "hardcodedColors": 118,
+      "hardcodedColors": 100,
       "pixelRadii": 16
     },
     "apps/space-console/src/native-apps/outputs-gallery.css": {
@@ -154,8 +153,8 @@
       "rawButtons": 4
     },
     "apps/space-console/src/onboarding/onboarding.css": {
-      "hardcodedColors": 144,
-      "pixelRadii": 47
+      "hardcodedColors": 126,
+      "pixelRadii": 40
     },
     "apps/space-console/src/settings/ConnectorsSettingsSection.tsx": {
       "rawButtons": 3

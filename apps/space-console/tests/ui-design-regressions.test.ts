@@ -445,20 +445,7 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
   // Strictly matte (glassBlur: 0px)
   assert.doesNotMatch(diCss, /backdrop-filter\s*:\s*[^;]*blur\s*\(/i);
 
-  // Light-mode shell defines --hi0-accent-text: #1868c4 (>= 4.5:1 on white shell & #f5f6f8 card)
-  const lightShellBlock = diCss.match(/:root\[data-theme='light'\]\s+\.hi0-di-shell\s*\{([^}]*)\}/);
-  assert.ok(lightShellBlock, 'Cloud Dynamic Island must define :root[data-theme="light"] .hi0-di-shell');
-  assert.match(lightShellBlock[1], /--hi0-accent-text:\s*#1868c4\s*;/i);
-  assert.ok(contrastRatio('#1868c4', '#ffffff') >= 4.5);
-  assert.ok(contrastRatio('#1868c4', '#f5f6f8') >= 4.5);
-
-  // Light-mode alert selector matches both [data-state='alert'] and [data-state='blocked']
-  assert.match(
-    diCss,
-    /:root\[data-theme='light'\]\s+\.hi0-di-shell\[data-state='alert'\],\s*:root\[data-theme='light'\]\s+\.hi0-di-shell\[data-state='blocked'\]\s*\{/,
-  );
-
-  // Light-mode pill CTAs (base, --stop, --handback, plus hover) exist and satisfy WCAG AA >= 4.5:1
+  // Light-mode pill CTAs (base, --handback, plus hover) exist and satisfy WCAG AA >= 4.5:1
   const extractPair = (selectorPattern: RegExp) => {
     const m = diCss.match(selectorPattern);
     assert.ok(m, `Missing Cloud Dynamic Island rule for ${selectorPattern}`);
@@ -471,8 +458,6 @@ test('Cloud light-mode Dynamic Island defines WCAG AA CTA/accent tokens and matc
   for (const [label, re] of [
     ['pill-cta', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta\s*\{([^}]*)\}/],
     ['pill-cta:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta:hover\s*\{([^}]*)\}/],
-    ['pill-cta--stop', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop\s*\{([^}]*)\}/],
-    ['pill-cta--stop:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--stop:hover\s*\{([^}]*)\}/],
     ['pill-cta--handback', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback\s*\{([^}]*)\}/],
     ['pill-cta--handback:hover', /:root\[data-theme='light'\]\s+\.hi0-di-pill-cta--handback:hover\s*\{([^}]*)\}/],
   ] as const) {
@@ -762,7 +747,7 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
   assert.doesNotMatch(uninstallSrc, /appleContainerUninstallCommand|uninstallEngineHint/);
   assert.match(wpSrc, /CURATED_PHOTOS/);
 
-  assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-thumb::before|\.hi0-macset__theme-preview::before/);
+  assert.doesNotMatch(settingsCss, /\.hi0-macset__theme-preview::before/);
   assert.doesNotMatch(settingsCss, /\.hi0-macset__search\b/);
   assert.match(settingsCss, /\.hi0-macset__theme-half--light[\s\S]*clip-path:\s*inset\(0 50% 0 0\)/);
   assert.match(settingsCss, /\.hi0-macset__theme-half--dark[\s\S]*clip-path:\s*inset\(0 0 0 50%\)/);
@@ -779,7 +764,6 @@ test('Unified Task History panel, Quick Look metadata card, XLSX preview, and La
   // Unified full-screen Historical Tasks panel replaces the old Outputs Moodboard and links task outputs to Quick Look
   const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
   assert.match(nativeMgrSrc, /hi0-act-fullscreen__brand/);
-  assert.doesNotMatch(nativeMgrSrc, /hi0-act-fullscreen__switcher/);
   const detailSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
   assert.match(detailSrc, /hi0-msess__deliverables/);
   assert.match(detailSrc, /parseManagedToolTrace/);
@@ -1959,10 +1943,6 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
     /\.hi0-macset__wp-more-tile:focus-visible:not\(:disabled\)\s*\{[^}]*outline:\s*none/s,
   );
   assert.doesNotMatch(settingsCss, /\.hi0-macset__wp-credit-link:focus-visible\s*\{[^}]*outline:\s*none/s);
-  assert.match(
-    settingsCss,
-    /\.hi0-macset__wp-card:focus-visible\s+\.hi0-macset__wp-thumb\s*\{[^}]*--hi0-focus-ring/s,
-  );
 
   const managedStageCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-stage.css'), 'utf8');
   assert.match(
@@ -2057,15 +2037,7 @@ test('prefers-reduced-motion caps CSS animation iterations, stops infinite spinn
     'console.css must disable .hi0-spin animation under prefers-reduced-motion: reduce',
   );
 
-  // 3. dynamic-island-morph.css gates .hi0-di-spin-icon behind prefers-reduced-motion: no-preference
-  const diCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
-  const diNoPrefBlocks = diCss.match(/@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{[\s\S]*?\n\}/g) ?? [];
-  assert.ok(
-    diNoPrefBlocks.some((block) => /\.hi0-di-spin-icon\s*\{[^}]*animation:\s*hi0-di-spin/s.test(block)),
-    'dynamic-island-morph.css must wrap .hi0-di-spin-icon in @media (prefers-reduced-motion: no-preference)',
-  );
-
-  // 4. main.tsx imports MotionConfig from motion/react and wraps <App /> with reducedMotion="user"
+  // 3. main.tsx imports MotionConfig from motion/react and wraps <App /> with reducedMotion="user"
   const mainSrc = readFileSync(resolve(consoleRoot, 'src/main.tsx'), 'utf8');
   assert.match(mainSrc, /import\s*\{[^}]*\bMotionConfig\b[^}]*\}\s*from\s*['"]motion\/react['"]/);
   assert.match(mainSrc, /<MotionConfig\s+reducedMotion="user">[\s\S]*?<App\s*\/>[\s\S]*?<\/MotionConfig>/);

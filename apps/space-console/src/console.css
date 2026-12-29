@@ -416,7 +416,7 @@
   transition: box-shadow 180ms ease;
 }
 
-:root[data-theme='light'] .hi0-window:not(.hi0-window--native) {
+:root[data-theme='light'] .hi0-window {
   --hi0-win-rim: rgb(26 48 69 / 0.12);
   box-shadow:
     0 20px 52px -12px rgb(26 48 69 / 0.18),
@@ -428,11 +428,11 @@
 }
 
 /* Clip Wayland toplevel surface canvas corners cleanly while keeping .hi0-win-bar & popups unclipped */
-.hi0-window:not(.hi0-window--native)[data-decorated='true']:not([data-fullscreen='true']) > div:first-child > canvas:first-of-type {
+.hi0-window[data-decorated='true']:not([data-fullscreen='true']) > div:first-child > canvas:first-of-type {
   border-radius: 0 0 12px 12px;
 }
 
-.hi0-window:not(.hi0-window--native)[data-decorated='false']:not([data-fullscreen='true']) > div:first-child > canvas:first-of-type {
+.hi0-window[data-decorated='false']:not([data-fullscreen='true']) > div:first-child > canvas:first-of-type {
   border-radius: 12px;
 }
 
@@ -443,7 +443,7 @@
     0 0 0 1px var(--hi0-win-rim);
 }
 
-:root[data-theme='light'] .hi0-window:not(.hi0-window--native)[data-focused='true'] {
+:root[data-theme='light'] .hi0-window[data-focused='true'] {
   --hi0-win-rim: rgb(26 48 69 / 0.18);
   box-shadow:
     0 24px 60px -12px rgb(26 48 69 / 0.24),
@@ -489,11 +489,11 @@
     0 0 24px color-mix(in srgb, var(--hi0-warning) 20%, transparent);
 }
 
-.hi0-window:not(.hi0-window--native)[data-maximized='true'] {
+.hi0-window[data-maximized='true'] {
   border-radius: 0 0 12px 12px;
 }
 
-.hi0-window:not(.hi0-window--native)[data-decorated='true'][data-maximized='true']:not([data-fullscreen='true']) {
+.hi0-window[data-decorated='true'][data-maximized='true']:not([data-fullscreen='true']) {
   top: 94px !important;
   left: 12px !important;
 }
@@ -597,7 +597,7 @@
   cursor: grabbing;
 }
 
-.hi0-window:not(.hi0-window--native)[data-maximized='true'] > .hi0-win-bar {
+.hi0-window[data-maximized='true'] > .hi0-win-bar {
   top: -34px;
   left: 0;
   right: 0;
@@ -1808,12 +1808,6 @@
   transition: opacity 120ms ease;
 }
 
-.hi0-win-app-icon--visible {
-  position: static;
-  opacity: 1;
-  flex-shrink: 0;
-}
-
 .hi0-win-app-icon-wrap[data-loaded='true'] > .hi0-win-app-icon {
   opacity: 1;
 }
@@ -2013,93 +2007,9 @@
   }
 }
 
-/* Flowing Switch 2 iridescent rim: ONLY visible when Agent is actively working */
-.hi0-island__rim {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1.6px;
-  background: conic-gradient(
-    from var(--hi0-island-angle),
-    #42b9ff,
-    #7f9cff,
-    #d78bf9,
-    #f89ec4,
-    #66d2ff,
-    #42b9ff
-  );
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  opacity: 0;
-  transition: opacity 240ms ease;
-  pointer-events: none;
-  z-index: 2;
-}
-
 .hi0-pill-dot--warn {
   background: var(--hi0-warning);
   box-shadow: 0 0 10px color-mix(in srgb, var(--hi0-warning) 55%, transparent);
-}
-
-.hi0-island__stream-only {
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.hi0-island__stream-only[hidden],
-.hi0-island__outputs-wrap[hidden] {
-  display: none !important;
-}
-
-.hi0-island__timeline-scroll {
-  max-height: min(60vh, 440px);
-  overscroll-behavior: contain;
-  --hi0-scroll-padding-end: 56px;
-}
-
-.hi0-island__user-filters {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding-bottom: 2px;
-}
-
-.hi0-island__user-filters::-webkit-scrollbar {
-  display: none;
-}
-
-.hi0-island__user-filters > * {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.hi0-island__expand-more {
-  width: 100%;
-  margin-top: 8px;
-  padding: 8px 12px;
-  border-radius: 9px;
-  border: 1px solid rgb(255 255 255 / 0.08);
-  background: rgb(255 255 255 / 0.04);
-  color: rgb(226 232 240 / 0.88);
-  font-size: 13px;
-  font-weight: 520;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.hi0-island__expand-more:hover {
-  background: rgb(255 255 255 / 0.09);
-  border-color: rgb(255 255 255 / 0.16);
-  color: #ffffff;
 }
 
 .hi0-island__agent-icon {
@@ -2114,77 +2024,6 @@
 
 :root[data-theme='light'] .hi0-island__agent-icon[data-invert='true'] {
   filter: none;
-}
-
-:root[data-theme='light'] .hi0-island__expand-more {
-  border-color: rgb(24 27 34 / 0.09);
-  background: rgb(24 27 34 / 0.035);
-  color: #3f4654;
-}
-
-:root[data-theme='light'] .hi0-island__expand-more:hover {
-  background: rgb(24 27 34 / 0.07);
-  border-color: rgb(24 27 34 / 0.16);
-  color: #16171d;
-}
-
-.hi0-user-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px 2px 6px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.35;
-  background: rgb(255 255 255 / 0.09);
-  border: 1px solid rgb(255 255 255 / 0.09);
-  color: inherit;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-:root[data-theme='light'] .hi0-user-pill {
-  background: rgb(24 27 34 / 0.06);
-  border-color: rgb(24 27 34 / 0.09);
-}
-
-.hi0-user-pill--micro {
-  padding: 1px 6px 1px 5px;
-  font-size: 11px;
-  opacity: 0.85;
-}
-
-.hi0-user-pill__dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.hi0-runcard__chip--user {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.hi0-outputs-scroll {
-  max-height: 340px;
-  overscroll-behavior: contain;
-}
-
-.hi0-outputs-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 0;
-  padding-bottom: 2px;
-}
-
-.hi0-activity-outputs.hi0-island__outputs-list {
-  max-height: none;
-  overflow: visible;
-  flex-shrink: 0;
 }
 
 /* Native macOS OverlayScrollbars theme (auto-hidden when idle, slim pill fade-in on scroll) */
@@ -2221,87 +2060,8 @@
   --os-handle-bg-active: rgb(24 27 34 / 0.64);
 }
 
-.hi0-island__outputs-wrap {
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.hi0-runcard__bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.hi0-runcard__stats {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.72;
-}
-
-.hi0-runcard__sep {
-  opacity: 0.45;
-}
-
-.hi0-runcard__chip[data-empty='true'] {
-  opacity: 0.42;
-}
-
-.hi0-runcard__chip {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid rgb(255 255 255 / 0.10);
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
-  opacity: 0.72;
-  cursor: pointer;
-  transition: background-color 120ms ease, opacity 120ms ease, border-color 120ms ease;
-}
-
-.hi0-runcard__chip:hover {
-  opacity: 0.95;
-  background: rgb(255 255 255 / 0.08);
-}
-
-.hi0-runcard__chip[data-active='true'] {
-  opacity: 1;
-  background: rgb(56 136 240 / 0.22);
-  border-color: rgb(56 136 240 / 0.45);
-}
-
-:root[data-theme='light'] .hi0-runcard__chip {
-  border-color: rgb(24 27 34 / 0.12);
-}
-
-:root[data-theme='light'] .hi0-runcard__chip:hover {
-  background: rgb(24 27 34 / 0.06);
-}
-
-:root[data-theme='light'] .hi0-runcard__chip[data-active='true'] {
-  background: rgb(24 104 196 / 0.14);
-  border-color: rgb(24 104 196 / 0.35);
-}
-
-.hi0-island__empty {
-  padding: 20px 12px;
-  text-align: center;
-  font-size: 12px;
-  opacity: 0.6;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .hi0-island__rim {
-    transition: none;
-    animation: none;
-  }
+  
   .hi0-spin {
     animation: none;
   }
@@ -2309,141 +2069,9 @@
 
 /* Right-Side Live Agent Activity & Terminal Output Drawer (Solid Abyss / Cloud) */
 
-.hi0-activity-outputs {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-  max-height: 146px;
-}
-
-.hi0-activity-output {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border-radius: 8px;
-  background: rgb(255 255 255 / 0.05);
-  border: 1px solid transparent;
-}
-
-.hi0-activity-output[data-fresh='true'] {
-  border-color: color-mix(in srgb, var(--hi0-success) 38%, transparent);
-  background: var(--hi0-success-soft);
-}
-
-:root[data-theme='light'] .hi0-activity-output {
-  background: rgb(0 0 0 / 0.04);
-}
-
-.hi0-activity-output__open {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 8px;
-  color: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.hi0-activity-output__name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hi0-activity-output__size {
-  flex: none;
-  font-size: 12px;
-  opacity: 0.62;
-  font-variant-numeric: tabular-nums;
-}
-
-.hi0-activity-output__ext {
-  flex: none;
-  opacity: 0.55;
-}
-
-.hi0-activity-output__finder {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  color: inherit;
-  opacity: 0.68;
-  cursor: pointer;
-}
-
-.hi0-activity-output__finder:hover {
-  opacity: 1;
-  background: rgb(255 255 255 / 0.1);
-}
-
 /* External MCP Connect Card in Settings */
 
 /* Host MCP 1-Click Connect & OS Multi-User Controls */
-
-.hi0-os-perm-chip {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid rgb(255 255 255 / 0.1);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.hi0-os-perm-chip[data-on='true'] {
-  background: rgb(92 136 246 / 0.18);
-  border-color: rgb(92 136 246 / 0.42);
-  color: #a8c4ff;
-}
-
-.hi0-os-perm-chip:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
-:root[data-theme='light'] .hi0-os-perm-chip {
-  border-color: rgb(0 0 0 / 0.12);
-}
-
-:root[data-theme='light'] .hi0-os-perm-chip[data-on='true'] {
-  background: rgb(59 118 246 / 0.14);
-  border-color: rgb(59 118 246 / 0.36);
-  color: #2563eb;
-}
-
-.hi0-os-user-sec__token {
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
-  font-size: 12px;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: rgb(255 255 255 / 0.05);
-  color: var(--text-secondary);
-}
-
-:root[data-theme='light'] .hi0-os-user-sec__token {
-  background: rgb(24 27 34 / 0.05);
-}
-
-.hi0-os-perm-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
 
 /* ============================================================================
    Unified Floating Top Capsules (Transparent Native Titlebar + Dynamic Island)

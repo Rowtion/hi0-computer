@@ -11,6 +11,7 @@
  *   5. Material Design 3 Matte MUST rules: zero `backdrop-filter: blur(...)` (`glassBlur: 0px`), zero `Sparkles` / literal `✨`.
  *   6. Bilingual i18n MUST rules: strictly `zh-Hans` & `en` locale directories with 1:1 namespace key parity.
  *   7. Dark-capable CSS foreground declarations (`color`, `--badge-foreground`, `--badge-color`) use `--hi0-accent-text` (or `--hi0-accent-on`), never fill-only `--hi0-accent`.
+ *   8. Orphaned CSS selector gate: every `.hi0-*` class selector in `apps/space-console/src` CSS files (outside generated/vendor files and documented dynamic prefixes) is referenced in console sources or `index.html`.
  */
 
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -533,6 +534,234 @@ export function findAccessibleNameViolations(src) {
   return violations;
 }
 
+/**
+ * Generated and vendor stylesheet paths exempt from orphaned `.hi0-*` selector checks.
+ */
+export const ORPHANED_SELECTOR_EXEMPT_PATHS = [
+  'apps/space-console/src/styles/generated-tokens.css',
+  'apps/space-console/src/vendor/arc/',
+];
+
+/**
+ * Documented allowlist of `.hi0-*` class prefixes constructed dynamically via template literals
+ * or runtime expressions in `apps/space-console/src/` (e.g. `` `hi0-win-resize--${edge}` ``).
+ */
+export const ORPHANED_SELECTOR_DYNAMIC_PREFIXES = [
+  'hi0-dwidget-slot--',
+  'hi0-iui--',
+  'hi0-iui__text--',
+  'hi0-macset__theme-preview--',
+  'hi0-run-ring__seg--',
+  'hi0-spatial-deliverable--',
+  'hi0-spirit-shell--',
+  'hi0-suspense-fallback--',
+  'hi0-win-ghost--',
+  'hi0-win-resize--',
+];
+
+/**
+ * Shared design-system utility classes defined in `global.css` for opt-in styling and regression tests.
+ */
+const ORPHANED_SELECTOR_UTILITY_CLASSES = new Set([
+  'hi0-focus-ring',
+  'hi0-focus-ring-within',
+  'hi0-icon-hit-24--pseudo',
+]);
+
+/**
+ * Pre-existing unreferenced `.hi0-*` classes in non-target stylesheets outside the five cleaned files.
+ * Do not add new entries; remove entries as those stylesheets are cleaned up.
+ */
+const ORPHANED_SELECTOR_LEGACY_ALLOWLIST = {
+  'apps/space-console/src/agent-island/activity-hierarchy.css': new Set([
+    'hi0-hier__switcher',
+    'hi0-hier__session-pill',
+    'hi0-hier__dot',
+    'hi0-hier__hero-icon',
+    'hi0-hier__phase-status',
+    'hi0-hier__phase-alert-dot',
+  ]),
+  'apps/space-console/src/artifacts/artifact-shell.css': new Set([
+    'hi0-art-gallery-section',
+    'hi0-art-gallery-head',
+    'hi0-art-gallery-title',
+    'hi0-art-cap-chips',
+    'hi0-art-cap-chip',
+    'hi0-art-code',
+  ]),
+  'apps/space-console/src/components/hi0-browser.css': new Set([
+    'hi0-browser-spatial-card__zoom',
+    'hi0-browser-tab',
+    'hi0-browser-tab-close',
+    'hi0-browser-layout-btn',
+    'hi0-browser-canvas-hud__btn',
+    'hi0-browser-canvas-hud__fit',
+  ]),
+  'apps/space-console/src/managed-agent/hi0-im-panel.css': new Set([
+    'hi0-im__attachments-grid',
+    'hi0-im__img-badge',
+  ]),
+  'apps/space-console/src/managed-agent/hi0-shell-rail.css': new Set([
+    'hi0-m3-rail__subdivider',
+    'hi0-m3-rail__slot',
+    'hi0-m3-rail__marker',
+    'hi0-m3-rail__marker-dot',
+    'hi0-m3-rail__status-dot',
+    'hi0-m3-rail__close',
+  ]),
+  'apps/space-console/src/managed-agent/intelligent-ui.css': new Set([
+    'hi0-iui__icon',
+  ]),
+  'apps/space-console/src/managed-agent/live-voice-overlays.css': new Set([
+    'hi0-spirit-voice-btn',
+    'hi0-spirit-live-caption',
+    'hi0-spirit-live-caption--dual',
+    'hi0-spirit-live-caption__tracks',
+    'hi0-spirit-live-caption__track',
+    'hi0-spirit-live-caption__text',
+    'hi0-spirit-live-caption__controls',
+    'hi0-spirit-live-caption--orb',
+    'hi0-spirit-live-caption--capsule',
+    'hi0-spirit-live-caption--panel',
+    'hi0-spirit-live-caption__dot',
+    'hi0-spirit-live-caption__badge',
+    'hi0-spirit-live-caption__model',
+    'hi0-live-subtitles__stack',
+    'hi0-live-subtitles__line--secondary',
+    'hi0-spirit-orb-settings-trigger',
+    'hi0-spirit-orb-position-trigger',
+  ]),
+  'apps/space-console/src/managed-agent/managed-stage.css': new Set([
+    'hi0-mqcard__opt-desc',
+    'hi0-spirit-dock__hover-stop',
+    'hi0-spirit-orb-position-trigger',
+    'hi0-spirit-orb-settings-trigger',
+    'hi0-spirit-capsule__imgs',
+    'hi0-spirit-duplex-switch',
+    'hi0-spirit-duplex-switch--panel',
+    'hi0-spirit-duplex-switch__btn',
+    'hi0-spirit-panel__duplex-bar',
+    'hi0-spirit-panel__duplex-hint',
+    'hi0-spirit-sidecar',
+    'hi0-spirit-sidecar--inline',
+    'hi0-spirit-sidecar__head',
+    'hi0-spirit-sidecar__badge',
+    'hi0-spirit-sidecar__q',
+    'hi0-spirit-sidecar__close',
+    'hi0-spirit-sidecar__body',
+    'hi0-spirit-sidecar__pending',
+    'hi0-spirit-sidecar__err',
+  ]),
+};
+
+function isOrphanedSelectorExemptPath(relPath) {
+  return ORPHANED_SELECTOR_EXEMPT_PATHS.some((exempt) =>
+    exempt.endsWith('/') ? relPath.startsWith(exempt) : relPath === exempt,
+  );
+}
+
+/**
+ * Extracts `.hi0-*` class selectors (with 1-indexed first line number) from CSS selector headers,
+ * ignoring comments, `@keyframes` blocks, and property declarations.
+ */
+export function extractCssHi0Classes(css) {
+  const cleaned = stripCssCommentsPreserveLines(css);
+  const seen = new Map();
+  const stack = [];
+  let tokenStart = 0;
+  let parenDepth = 0;
+  let quote = null;
+  let inKeyframes = 0;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < cleaned.length) {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === '{' && parenDepth === 0) {
+      const header = cleaned.slice(tokenStart, i);
+      const trimmed = header.trim();
+      const isKf = /^@(?:-[a-z]+-)?keyframes\b/i.test(trimmed);
+      if (isKf) inKeyframes++;
+      stack.push({ isKf });
+      if (!trimmed.startsWith('@') && inKeyframes === 0) {
+        for (const m of header.matchAll(/(?<![a-zA-Z0-9_-])\.(hi0-[a-zA-Z0-9_-]+)/g)) {
+          const className = m[1];
+          if (!seen.has(className)) {
+            const line = cleaned.slice(0, tokenStart + m.index).split('\n').length;
+            seen.set(className, line);
+          }
+        }
+      }
+      tokenStart = i + 1;
+    } else if (ch === '}' && parenDepth === 0) {
+      const popped = stack.pop();
+      if (popped?.isKf) inKeyframes = Math.max(0, inKeyframes - 1);
+      tokenStart = i + 1;
+    } else if (ch === ';' && parenDepth === 0) {
+      tokenStart = i + 1;
+    }
+  }
+
+  return [...seen.entries()].map(([className, line]) => ({ className, line }));
+}
+
+export function findOrphanedCssSelectors(repoRoot = defaultRepoRoot, opts = {}) {
+  const consoleSrcRoot = resolve(repoRoot, 'apps/space-console/src');
+  if (!existsSync(consoleSrcRoot)) return [];
+
+  const dynamicPrefixes = opts.dynamicPrefixes ?? ORPHANED_SELECTOR_DYNAMIC_PREFIXES;
+  const legacyAllowlist = opts.legacyAllowlist ?? ORPHANED_SELECTOR_LEGACY_ALLOWLIST;
+
+  const sourceFiles = walkFiles(consoleSrcRoot, ['.ts', '.tsx', '.js', '.jsx']);
+  const indexHtmlPath = resolve(repoRoot, 'apps/space-console/index.html');
+  if (existsSync(indexHtmlPath)) {
+    sourceFiles.push(indexHtmlPath);
+  }
+
+  const referencedTokens = new Set();
+  const tokenRe = /(?<![a-zA-Z0-9_-])hi0-[a-zA-Z0-9_-]+(?![a-zA-Z0-9_-])/g;
+  for (const full of sourceFiles) {
+    const src = readFileSync(full, 'utf8');
+    for (const m of src.matchAll(tokenRe)) {
+      referencedTokens.add(m[0]);
+    }
+  }
+
+  const violations = [];
+  for (const full of walkFiles(consoleSrcRoot, ['.css']).sort()) {
+    const relPath = relative(repoRoot, full).replace(/\\/g, '/');
+    if (isOrphanedSelectorExemptPath(relPath)) continue;
+    const css = readFileSync(full, 'utf8');
+    const fileLegacy = legacyAllowlist[relPath];
+    for (const { className, line } of extractCssHi0Classes(css)) {
+      if (referencedTokens.has(className)) continue;
+      if (dynamicPrefixes.some((prefix) => className.startsWith(prefix))) continue;
+      if (
+        relPath === 'apps/space-console/src/styles/global.css' &&
+        ORPHANED_SELECTOR_UTILITY_CLASSES.has(className)
+      ) {
+        continue;
+      }
+      if (fileLegacy?.has(className)) continue;
+      violations.push({ file: relPath, line, className });
+    }
+  }
+
+  return violations;
+}
+
 export function runDesignSystemChecks(opts = {}) {
   const pkgRoot = opts.pkgRoot ?? defaultPkgRoot;
   const repoRoot = opts.repoRoot ?? defaultRepoRoot;
@@ -913,6 +1142,16 @@ export function runDesignSystemChecks(opts = {}) {
         `[ACCENT CONTRAST] ${relPath}:${v.line} (${v.selector}) uses fill-only --hi0-accent on "${v.property}: ${v.value}". Use var(--hi0-accent-text) for dark-capable foreground text/icons.`,
       );
     }
+  }
+
+  // 7c. Enforce zero orphaned `.hi0-*` CSS class selectors across `apps/space-console/src/**/*.css`
+  for (const v of findOrphanedCssSelectors(repoRoot, {
+    dynamicPrefixes: opts.orphanedSelectorDynamicPrefixes,
+    legacyAllowlist: opts.orphanedSelectorLegacyAllowlist,
+  })) {
+    failures.push(
+      `[ORPHANED CSS] ${v.file}:${v.line} .${v.className} is not referenced in apps/space-console/src or index.html. Remove dead CSS or add an interpolated prefix to ORPHANED_SELECTOR_DYNAMIC_PREFIXES.`,
+    );
   }
 
   // 8. Enforce Bilingual i18n (`zh-Hans` & `en` only) & 1:1 Namespace Key Parity
