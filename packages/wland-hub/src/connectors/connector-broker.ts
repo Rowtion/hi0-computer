@@ -583,6 +583,20 @@ export class ConnectorBroker {
     this.bm25Cache = null;
   }
 
+  unregisterToolsForConnector(connector: ConnectorId): number {
+    let removed = 0;
+    for (const [name, tool] of this.tools.entries()) {
+      if (tool.connector === connector) {
+        this.tools.delete(name);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.bm25Cache = null;
+    }
+    return removed;
+  }
+
   listRegisteredTools(): ConnectorToolDefinition[] {
     return Array.from(this.tools.values());
   }
@@ -632,7 +646,13 @@ export class ConnectorBroker {
     const snap = this.vault.getPublicSnapshot();
     if (connector === 'github') return snap.github.connected;
     if (connector === 'telegram') return snap.telegram.connected;
-    return snap.slack.connected;
+    if (connector === 'slack') return snap.slack.connected;
+    if (connector.startsWith('mcp:')) {
+      const serverId = connector.slice(4);
+      const server = snap.mcpServers.find((s) => s.id === serverId);
+      return Boolean(server?.connected);
+    }
+    return false;
   }
 
   doesToolRequireApproval(
@@ -738,7 +758,12 @@ export class ConnectorBroker {
     const tgState = snap.telegram.connected
       ? `connected as ${snap.telegram.identityLabel}${snap.telegram.pollingActive ? ' [Long-Polling live]' : ''} (${snap.telegram.allowedChatIds.length} allowlisted chats)`
       : 'not connected';
-    return `GitHub [bot] (${ghState}); Slack @Hi0 (${slackState}); Telegram (${tgState}). Use connector_search_tools(query) to load exact schemas on demand.`;
+    const connectedMcp = snap.mcpServers.filter((s) => s.connected);
+    const mcpPart =
+      connectedMcp.length > 0
+        ? `; External MCP (${connectedMcp.map((s) => `${s.name}:${s.toolCount}`).join(', ').slice(0, 140)})`
+        : '';
+    return `GitHub [bot] (${ghState}); Slack @Hi0 (${slackState}); Telegram (${tgState})${mcpPart}. Use connector_search_tools(query) to load exact schemas on demand.`;
   }
 
   async callTool(input: {
@@ -868,7 +893,7 @@ export function createConnectorAgentTools(broker: ConnectorBroker): FxAgentHostT
   const searchTool: FxAgentHostTool<Record<string, unknown>> = {
     name: 'connector_search_tools',
     description:
-      'Search local Agent-Identity Connectors (GitHub <slug>[bot], Slack @Hi0, Telegram Bot) using zero-cost local BM25 lexical ranking to load exact tool schemas before calling connector_call.',
+      'Search local Agent-Identity Connectors (GitHub <slug>[bot], Slack @Hi0, Telegram Bot) and connected external MCP servers using zero-cost local BM25 lexical ranking to load exact tool schemas before calling connector_call.',
     inputSchema: {
       type: 'object',
       properties: {

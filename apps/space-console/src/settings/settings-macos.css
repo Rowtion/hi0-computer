@@ -1793,3 +1793,156 @@
   line-height: 1.45;
   color: var(--md-sys-color-tertiary);
 }
+
+.hi0-macset__mcp-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-tertiary-container);
+  background: var(--md-sys-color-tertiary-container);
+  padding: 6px 10px;
+  border-radius: var(--md-sys-shape-corner-sm);
+}
+
+.hi0-macset__mcp-seg-full {
+  width: 100%;
+}
+
+.hi0-macset__mcp-seg-full .arc-ui > [role='radiogroup'] {
+  width: 100%;
+  display: flex;
+}
+
+.hi0-macset__mcp-seg-full .arc-ui > [role='radiogroup'] > div {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.hi0-macset__mcp-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hi0-macset__mcp-form {
+  gap: 14px !important;
+  padding: 16px 18px;
+}
+
+.hi0-macset__mcp-form-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-macset__mcp-form-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-macset__mcp-json-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container-low);
+}
+
+.hi0-macset__mcp-cmd-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 10px;
+}
+
+.hi0-macset__mcp-kv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hi0-macset__mcp-kv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hi0-macset__mcp-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-macset__mcp-kv-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+
+.hi0-macset__mcp-protocol-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hi0-macset__mcp-approval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.hi0-macset__mcp-tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.hi0-macset__mcp-server-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hi0-macset__mcp-server-endpoint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-macset__mcp-server-tools {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.hi0-macset__mcp-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+@media (max-width: 640px) {
+  .hi0-macset__mcp-cmd-grid,
+  .hi0-macset__mcp-kv-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

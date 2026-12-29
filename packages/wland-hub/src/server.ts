@@ -164,6 +164,7 @@ import {
 } from './managed-agent-host.js';
 import {
   createConnectorSubsystem,
+  handleExternalMcpRoutes,
   type CreateConnectorSubsystemOptions,
 } from './connectors/index.js';
 import { createConnectorRouteController } from './routes/connector-routes.js';
@@ -2636,6 +2637,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     autoConnectSlackOnBoot: Boolean(options.baseDataDir),
     autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
+    autoConnectMcpOnBoot: Boolean(options.baseDataDir),
     ...options.connectorOptions,
   });
 
@@ -4255,6 +4257,17 @@ export async function createHubServer(options: HubServerOptions = {}) {
         controlState: arbiter.getSnapshot().state,
         recentClients: listRecentClients(),
       });
+      return;
+    }
+
+    if (
+      url.pathname.startsWith('/api/mcp/servers') &&
+      (await handleExternalMcpRoutes(req, res, url, {
+        connectors: connectorSubsystem,
+        readJsonBody: (r) => readJsonBody(r),
+        sendJson,
+      }))
+    ) {
       return;
     }
 

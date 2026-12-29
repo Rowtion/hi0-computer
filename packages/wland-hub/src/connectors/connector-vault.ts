@@ -11,7 +11,66 @@ import {
 import { join, resolve } from 'node:path';
 import { redactSecretText } from '../redaction.js';
 
-export type ConnectorId = 'github' | 'slack' | 'telegram';
+export type BuiltinConnectorId = 'github' | 'slack' | 'telegram';
+export type ExternalMcpConnectorId = `mcp:${string}`;
+export type ConnectorId = BuiltinConnectorId | ExternalMcpConnectorId;
+
+export type ExternalMcpTransport = 'stdio' | 'streamable-http' | 'sse';
+export type ExternalMcpConnectionState = 'connected' | 'connecting' | 'disconnected' | 'error';
+
+export interface ExternalMcpServerSecrets {
+  env?: Record<string, string>;
+  bearerToken?: string;
+  headers?: Record<string, string>;
+}
+
+export interface ExternalMcpServerRuntimeState {
+  state: ExternalMcpConnectionState;
+  connected: boolean;
+  toolCount: number;
+  lastError: string | null;
+  lastConnectedAt: number | null;
+  latencyMs: number | null;
+  warnings: string[];
+}
+
+export interface PersistedExternalMcpServerConfig {
+  id: string;
+  slug: string;
+  name: string;
+  transport: ExternalMcpTransport;
+  enabled: boolean;
+  requireApprovalForWrites: boolean;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  envKeys: string[];
+  hasBearerToken: boolean;
+  headerKeys: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExternalMcpServerPublicStatus
+  extends PersistedExternalMcpServerConfig,
+    ExternalMcpServerRuntimeState {}
+
+export interface UpsertExternalMcpServerInput {
+  id?: string;
+  name: string;
+  slug?: string;
+  transport: ExternalMcpTransport;
+  enabled?: boolean;
+  requireApprovalForWrites?: boolean;
+  command?: string;
+  args?: readonly string[];
+  cwd?: string;
+  url?: string;
+  secrets?: ExternalMcpServerSecrets;
+  /** When true on update, replaces existing secrets instead of merging/preserving omitted ones. */
+  replaceSecrets?: boolean;
+}
 
 export type ConnectorActorType = 'agent';
 
@@ -87,6 +146,7 @@ export interface ConnectorPublicSnapshot {
   slack: SlackConnectorPublicStatus;
   telegram: TelegramConnectorPublicStatus;
   policy: ConnectorApprovalPolicy;
+  mcpServers: ExternalMcpServerPublicStatus[];
 }
 
 export interface GitHubConnectorSecrets {
@@ -134,6 +194,8 @@ interface PersistedVaultEnvelope {
   metadata: PersistedConnectorSnapshot;
   sealed: AesGcmSealedBox;
   sealedTelegram?: AesGcmSealedBox | null;
+  mcpServers?: PersistedExternalMcpServerConfig[];
+  sealedMcp?: AesGcmSealedBox | null;
 }
 
 export interface HostConnectorVaultOptions {
@@ -145,7 +207,106 @@ export interface HostConnectorVaultOptions {
 
 const VAULT_AAD_PREFIX = 'hi0-connector-vault:v1:';
 export const TELEGRAM_SECRET_AAD = 'connector:telegram';
+export const MCP_SECRET_AAD = 'connector:mcp';
 const MAX_PROCESSED_MENTION_IDS = 128;
+
+function createDefaultMcpRuntimeState(): ExternalMcpServerRuntimeState {
+  return {
+    state: 'disconnected',
+    connected: false,
+    toolCount: 0,
+    lastError: null,
+    lastConnectedAt: null,
+    latencyMs: null,
+    warnings: [],
+  };
+}
+
+export function normalizeExternalMcpSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'mcp_server';
+}
+
+function sanitizeStringRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key || typeof v !== 'string') continue;
+    out[key] = v;
+  }
+  return out;
+}
+
+function sanitizeExternalMcpSecrets(raw: unknown): ExternalMcpServerSecrets | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const env = sanitizeStringRecord(obj.env);
+  const headers = sanitizeStringRecord(obj.headers);
+  const bearerToken =
+    typeof obj.bearerToken === 'string' && obj.bearerToken.trim().length > 0
+      ? obj.bearerToken.trim()
+      : undefined;
+  if (
+    Object.keys(env).length === 0 &&
+    Object.keys(headers).length === 0 &&
+    bearerToken === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+    ...(bearerToken !== undefined ? { bearerToken } : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+  };
+}
+
+function normalizePersistedExternalMcpServer(
+  raw: unknown,
+  secrets: ExternalMcpServerSecrets | null,
+): PersistedExternalMcpServerConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  const transport =
+    obj.transport === 'stdio' || obj.transport === 'streamable-http' || obj.transport === 'sse'
+      ? obj.transport
+      : null;
+  if (!id || !name || !transport) return null;
+  const slug = normalizeExternalMcpSlug(
+    typeof obj.slug === 'string' && obj.slug.trim() ? obj.slug : name,
+  );
+  const args = Array.isArray(obj.args)
+    ? obj.args.filter((item): item is string => typeof item === 'string')
+    : undefined;
+  const command = typeof obj.command === 'string' && obj.command.trim() ? obj.command.trim() : undefined;
+  const cwd = typeof obj.cwd === 'string' && obj.cwd.trim() ? obj.cwd.trim() : undefined;
+  const url = typeof obj.url === 'string' && obj.url.trim() ? obj.url.trim() : undefined;
+  const now = Date.now();
+  return {
+    id,
+    slug,
+    name,
+    transport,
+    enabled: obj.enabled !== false,
+    requireApprovalForWrites: obj.requireApprovalForWrites !== false,
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(url !== undefined ? { url } : {}),
+    envKeys: secrets?.env ? Object.keys(secrets.env).sort() : [],
+    hasBearerToken: Boolean(secrets?.bearerToken),
+    headerKeys: secrets?.headers ? Object.keys(secrets.headers).sort() : [],
+    createdAt: typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) ? obj.createdAt : now,
+    updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : now,
+  };
+}
 
 function createDefaultRuntimeHealth(): ConnectorRuntimeHealth {
   return {
@@ -446,15 +607,19 @@ export class HostConnectorVault {
   };
 
   private telegramSecrets: TelegramConnectorSecrets | null = null;
+  private mcpServers = new Map<string, PersistedExternalMcpServerConfig>();
+  private mcpSecrets = new Map<string, ExternalMcpServerSecrets>();
+  private mcpRuntimeStates = new Map<string, ExternalMcpServerRuntimeState>();
 
   private runtimeSlackSocketConnected = false;
   private runtimeTelegramPollingActive = false;
   private runtimeTelegramPairingExpiresAt: number | null = null;
-  private runtimeHealth: Record<ConnectorId, ConnectorRuntimeHealth> = {
+  private runtimeHealth: Record<BuiltinConnectorId, ConnectorRuntimeHealth> = {
     github: createDefaultRuntimeHealth(),
     slack: createDefaultRuntimeHealth(),
     telegram: createDefaultRuntimeHealth(),
   };
+  private mcpRuntimeHealth = new Map<string, ConnectorRuntimeHealth>();
 
   constructor(options: HostConnectorVaultOptions = {}) {
     if (options.dataDir && options.dataDir.trim()) {
@@ -588,6 +753,34 @@ export class HostConnectorVault {
     return null;
   }
 
+  private sealMcpSecretBox(): AesGcmSealedBox | null {
+    if (this.mcpSecrets.size === 0) return null;
+    const payload: Record<string, ExternalMcpServerSecrets> = {};
+    for (const [id, secret] of this.mcpSecrets.entries()) {
+      payload[id] = secret;
+    }
+    return this.sealBox(JSON.stringify(payload), Buffer.from(MCP_SECRET_AAD, 'utf8'));
+  }
+
+  private unsealMcpSecretBox(
+    sealed: AesGcmSealedBox | null | undefined,
+  ): Map<string, ExternalMcpServerSecrets> {
+    const out = new Map<string, ExternalMcpServerSecrets>();
+    if (!sealed) return out;
+    const raw = this.unsealBox(sealed, Buffer.from(MCP_SECRET_AAD, 'utf8'));
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+    for (const [id, rawSecret] of Object.entries(parsed)) {
+      const cleanId = id.trim();
+      if (!cleanId) continue;
+      const sanitized = sanitizeExternalMcpSecrets(rawSecret);
+      if (sanitized) {
+        out.set(cleanId, sanitized);
+      }
+    }
+    return out;
+  }
+
   private loadFromDisk(): void {
     if (!this.vaultFilePath || !existsSync(this.vaultFilePath)) {
       return;
@@ -644,6 +837,7 @@ export class HostConnectorVault {
     const aad = hasPhase2Metadata ? stableMetadataAad(meta) : legacyPhase1MetadataAad(rawMeta);
     const unsealed = this.unsealSecrets(envelope.sealed, aad);
     const unsealedTelegram = this.unsealTelegramSecretBox(envelope.sealedTelegram);
+    const unsealedMcpSecrets = this.unsealMcpSecretBox(envelope.sealedMcp);
 
     // Reconcile `connected` truth strictly with sealed secret presence
     meta.github.connected = Boolean(
@@ -655,6 +849,25 @@ export class HostConnectorVault {
     this.metadata = meta;
     this.secrets = unsealed;
     this.telegramSecrets = unsealedTelegram;
+    this.mcpServers.clear();
+    this.mcpSecrets.clear();
+    this.mcpRuntimeStates.clear();
+    if (Array.isArray(envelope.mcpServers)) {
+      for (const rawServer of envelope.mcpServers) {
+        const rawId =
+          rawServer && typeof rawServer === 'object' && typeof rawServer.id === 'string'
+            ? rawServer.id.trim()
+            : '';
+        const serverSecrets = rawId ? unsealedMcpSecrets.get(rawId) ?? null : null;
+        const normalized = normalizePersistedExternalMcpServer(rawServer, serverSecrets);
+        if (!normalized) continue;
+        this.mcpServers.set(normalized.id, normalized);
+        if (serverSecrets) {
+          this.mcpSecrets.set(normalized.id, serverSecrets);
+        }
+        this.mcpRuntimeStates.set(normalized.id, createDefaultMcpRuntimeState());
+      }
+    }
   }
 
   private persistToDisk(): void {
@@ -680,12 +893,20 @@ export class HostConnectorVault {
       policy: { ...this.metadata.policy },
     };
     const aad = stableMetadataAad(persistedMetadata);
+    const mcpServersList = Array.from(this.mcpServers.values()).map((srv) => ({
+      ...srv,
+      ...(srv.args ? { args: [...srv.args] } : {}),
+      envKeys: [...srv.envKeys],
+      headerKeys: [...srv.headerKeys],
+    }));
     const envelope: PersistedVaultEnvelope = {
       version: 1,
       updatedAt: Date.now(),
       metadata: persistedMetadata,
       sealed: this.sealSecrets(this.secrets, aad),
       sealedTelegram: this.sealTelegramSecretBox(this.telegramSecrets),
+      ...(mcpServersList.length > 0 ? { mcpServers: mcpServersList } : {}),
+      ...(this.mcpSecrets.size > 0 ? { sealedMcp: this.sealMcpSecretBox() } : {}),
     };
     writeAtomic0600(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
   }
@@ -702,7 +923,10 @@ export class HostConnectorVault {
       timestamp?: number;
     },
   ): ConnectorRuntimeHealth {
-    const cur = this.runtimeHealth[connector];
+    const isBuiltin = connector === 'github' || connector === 'slack' || connector === 'telegram';
+    const cur = isBuiltin
+      ? this.runtimeHealth[connector]
+      : (this.mcpRuntimeHealth.get(connector) ?? createDefaultRuntimeHealth());
     const safeMessage = redactSecretText(input.message.trim() || 'Unknown connector error');
     const safeCode = input.code.trim() || 'CONNECTOR_ERROR';
     const next: ConnectorRuntimeHealth = {
@@ -715,7 +939,11 @@ export class HostConnectorVault {
       consecutiveErrors: cur.consecutiveErrors + 1,
       dispatchErrorCount: cur.dispatchErrorCount + (input.isDispatch ? 1 : 0),
     };
-    this.runtimeHealth[connector] = next;
+    if (isBuiltin) {
+      this.runtimeHealth[connector] = next;
+    } else {
+      this.mcpRuntimeHealth.set(connector, next);
+    }
     return { ...next };
   }
 
@@ -723,7 +951,14 @@ export class HostConnectorVault {
    * Resets `consecutiveErrors` after a healthy runtime operation without erasing historical error metadata.
    */
   clearRuntimeConsecutiveErrors(connector: ConnectorId): void {
-    this.runtimeHealth[connector].consecutiveErrors = 0;
+    if (connector === 'github' || connector === 'slack' || connector === 'telegram') {
+      this.runtimeHealth[connector].consecutiveErrors = 0;
+      return;
+    }
+    const cur = this.mcpRuntimeHealth.get(connector);
+    if (cur) {
+      cur.consecutiveErrors = 0;
+    }
   }
 
   /**
@@ -754,6 +989,7 @@ export class HostConnectorVault {
       policy: {
         ...this.metadata.policy,
       },
+      mcpServers: this.listExternalMcpServers(),
     };
   }
 
@@ -1121,5 +1357,196 @@ export class HostConnectorVault {
     };
     this.persistToDisk();
     return this.getApprovalPolicy();
+  }
+
+  private buildExternalMcpPublicStatus(
+    config: PersistedExternalMcpServerConfig,
+  ): ExternalMcpServerPublicStatus {
+    const runtime = this.mcpRuntimeStates.get(config.id) ?? createDefaultMcpRuntimeState();
+    return {
+      ...config,
+      ...(config.args ? { args: [...config.args] } : {}),
+      envKeys: [...config.envKeys],
+      headerKeys: [...config.headerKeys],
+      ...runtime,
+      warnings: [...runtime.warnings],
+    };
+  }
+
+  listExternalMcpServers(): ExternalMcpServerPublicStatus[] {
+    return Array.from(this.mcpServers.values())
+      .map((srv) => this.buildExternalMcpPublicStatus(srv))
+      .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
+  }
+
+  getExternalMcpServer(id: string): ExternalMcpServerPublicStatus | null {
+    const found = this.mcpServers.get(id.trim());
+    return found ? this.buildExternalMcpPublicStatus(found) : null;
+  }
+
+  getExternalMcpServerSecrets(id: string): ExternalMcpServerSecrets | null {
+    const found = this.mcpSecrets.get(id.trim());
+    if (!found) return null;
+    return {
+      ...(found.env ? { env: { ...found.env } } : {}),
+      ...(found.bearerToken !== undefined ? { bearerToken: found.bearerToken } : {}),
+      ...(found.headers ? { headers: { ...found.headers } } : {}),
+    };
+  }
+
+  upsertExternalMcpServer(input: UpsertExternalMcpServerInput): ExternalMcpServerPublicStatus {
+    const name = input.name.trim();
+    if (!name) {
+      throw new Error('MCP server name is required.');
+    }
+    const transport = input.transport;
+    if (transport !== 'stdio' && transport !== 'streamable-http' && transport !== 'sse') {
+      throw new Error(`Unsupported MCP transport: ${String(transport)}`);
+    }
+
+    const command = input.command?.trim() || undefined;
+    const args = input.args ? input.args.map((a) => String(a)) : undefined;
+    const cwd = input.cwd?.trim() || undefined;
+    const url = input.url?.trim() || undefined;
+
+    if (transport === 'stdio' && !command) {
+      throw new Error('Command is required for stdio MCP servers.');
+    }
+    if ((transport === 'streamable-http' || transport === 'sse') && !url) {
+      throw new Error('Server URL is required for remote HTTP/SSE MCP servers.');
+    }
+    if (url) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        throw new Error('Server URL must be a valid http:// or https:// URL.');
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error('Server URL must use http:// or https:// protocol.');
+      }
+    }
+
+    const existingId = input.id?.trim() || '';
+    const existing = existingId ? this.mcpServers.get(existingId) ?? null : null;
+    const id = existing ? existing.id : existingId || `mcp_${randomBytes(6).toString('hex')}`;
+    const baseSlug = normalizeExternalMcpSlug(input.slug?.trim() || name);
+    let slug = baseSlug;
+    let suffix = 2;
+    while (
+      Array.from(this.mcpServers.values()).some((srv) => srv.id !== id && srv.slug === slug)
+    ) {
+      slug = `${baseSlug}_${suffix}`;
+      suffix += 1;
+    }
+
+    const existingSecrets = this.mcpSecrets.get(id) ?? null;
+    let nextSecrets: ExternalMcpServerSecrets | null;
+    if (input.secrets === undefined) {
+      nextSecrets = existingSecrets;
+    } else if (input.replaceSecrets || !existingSecrets) {
+      nextSecrets = sanitizeExternalMcpSecrets(input.secrets);
+    } else {
+      const mergedEnv =
+        input.secrets.env !== undefined
+          ? sanitizeStringRecord(input.secrets.env)
+          : existingSecrets.env
+            ? { ...existingSecrets.env }
+            : {};
+      const mergedHeaders =
+        input.secrets.headers !== undefined
+          ? sanitizeStringRecord(input.secrets.headers)
+          : existingSecrets.headers
+            ? { ...existingSecrets.headers }
+            : {};
+      const mergedBearer =
+        input.secrets.bearerToken !== undefined
+          ? input.secrets.bearerToken.trim() || undefined
+          : existingSecrets.bearerToken;
+      nextSecrets = sanitizeExternalMcpSecrets({
+        env: mergedEnv,
+        headers: mergedHeaders,
+        bearerToken: mergedBearer,
+      });
+    }
+
+    if (nextSecrets) {
+      this.mcpSecrets.set(id, nextSecrets);
+    } else {
+      this.mcpSecrets.delete(id);
+    }
+
+    const now = Date.now();
+    const record: PersistedExternalMcpServerConfig = {
+      id,
+      slug,
+      name,
+      transport,
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : (existing?.enabled ?? true),
+      requireApprovalForWrites:
+        input.requireApprovalForWrites !== undefined
+          ? Boolean(input.requireApprovalForWrites)
+          : (existing?.requireApprovalForWrites ?? true),
+      ...(transport === 'stdio'
+        ? {
+            command,
+            args: args ?? [],
+            ...(cwd !== undefined ? { cwd } : {}),
+          }
+        : {
+            url,
+          }),
+      envKeys: nextSecrets?.env ? Object.keys(nextSecrets.env).sort() : [],
+      hasBearerToken: Boolean(nextSecrets?.bearerToken),
+      headerKeys: nextSecrets?.headers ? Object.keys(nextSecrets.headers).sort() : [],
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    this.mcpServers.set(id, record);
+    if (!this.mcpRuntimeStates.has(id)) {
+      this.mcpRuntimeStates.set(id, createDefaultMcpRuntimeState());
+    }
+    this.persistToDisk();
+    return this.buildExternalMcpPublicStatus(record);
+  }
+
+  removeExternalMcpServer(id: string): boolean {
+    const cleanId = id.trim();
+    const existed = this.mcpServers.delete(cleanId);
+    this.mcpSecrets.delete(cleanId);
+    this.mcpRuntimeStates.delete(cleanId);
+    this.mcpRuntimeHealth.delete(`mcp:${cleanId}`);
+    if (existed) {
+      this.persistToDisk();
+    }
+    return existed;
+  }
+
+  setExternalMcpServerRuntimeState(
+    id: string,
+    patch: Partial<ExternalMcpServerRuntimeState>,
+  ): ExternalMcpServerPublicStatus | null {
+    const cleanId = id.trim();
+    const config = this.mcpServers.get(cleanId);
+    if (!config) return null;
+    const cur = this.mcpRuntimeStates.get(cleanId) ?? createDefaultMcpRuntimeState();
+    const next: ExternalMcpServerRuntimeState = {
+      state: patch.state ?? cur.state,
+      connected: patch.connected ?? cur.connected,
+      toolCount: patch.toolCount ?? cur.toolCount,
+      lastError:
+        patch.lastError !== undefined
+          ? patch.lastError
+            ? redactSecretText(patch.lastError)
+            : null
+          : cur.lastError,
+      lastConnectedAt:
+        patch.lastConnectedAt !== undefined ? patch.lastConnectedAt : cur.lastConnectedAt,
+      latencyMs: patch.latencyMs !== undefined ? patch.latencyMs : cur.latencyMs,
+      warnings: patch.warnings !== undefined ? [...patch.warnings] : [...cur.warnings],
+    };
+    this.mcpRuntimeStates.set(cleanId, next);
+    return this.buildExternalMcpPublicStatus(config);
   }
 }

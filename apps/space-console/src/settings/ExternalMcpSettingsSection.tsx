@@ -31,8 +31,9 @@ import {
   type CustomAgentSummary,
   type McpOsUser,
 } from '../stores/mcp-clients-store';
-import { Badge, Button, useLiveAnnouncer } from '../ui';
+import { Badge, Button, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
+import { ExternalMcpServersPanel } from './ExternalMcpServersPanel';
 
 interface ExternalMcpSettingsSectionProps {
   active: boolean;
@@ -58,8 +59,9 @@ export function ExternalMcpSettingsSection({
 }: ExternalMcpSettingsSectionProps) {
   const { t, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
-  // Fast-poll live handshake status while the user is actively viewing/connecting MCP clients
-  const store = useMcpClientsLease(active, true);
+  const [scopeTab, setScopeTab] = useState<'tools' | 'apps'>('tools');
+  // Fast-poll live handshake status while the user is actively viewing/connecting inbound MCP clients
+  const store = useMcpClientsLease(active && scopeTab === 'apps', true);
   const { copiedKeys, copyKey } = useKeyedCopyFeedback(1800);
 
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -514,108 +516,126 @@ export function ExternalMcpSettingsSection({
 
   return (
     <>
-      <section className="hi0-macset__section">
-        <div className="hi0-macset__group">
-          <ExternalAgentAccessRow active={active} onChanged={onChanged} />
-        </div>
-      </section>
+      <div className="hi0-macset__mcp-seg-full" data-section="mcp-scope-switcher">
+        <SegmentedControl
+          label={t('settings.mcp.scopeLabel')}
+          value={scopeTab}
+          onValueChange={(next) => setScopeTab(next === 'apps' ? 'apps' : 'tools')}
+          options={[
+            { value: 'tools', label: t('settings.mcp.tabToolsForHi0') },
+            { value: 'apps', label: t('settings.mcp.tabAppsUsingHi0') },
+          ]}
+        />
+      </div>
 
-      <section className="hi0-macset__section" data-section="mcp-clients-detected">
-        <div className="hi0-macset__section-head">
-          <h3 className="hi0-macset__section-label">{t('settings.mcp.detectedSection')}</h3>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={refreshing}
-            onClick={() => void handleRefresh()}
-          >
-            <RefreshCw size={13} className={refreshing ? 'hi0-spin' : undefined} aria-hidden="true" />
-            <span>{t('common.refresh')}</span>
-          </Button>
-        </div>
-        <div className="hi0-macset__group">
-          {!store.loaded && detectedOrConfigured.length === 0 ? (
-            <div className="hi0-macset__row">
-              <div className="hi0-macset__row-left">
-                <LoaderCircle size={15} className="hi0-spin" aria-hidden="true" />
-                <span className="hi0-macset__row-sub">{t('settings.mcp.testing')}</span>
-              </div>
+      {scopeTab === 'tools' ? (
+        <ExternalMcpServersPanel active={active} onChanged={onChanged} />
+      ) : (
+        <>
+          <section className="hi0-macset__section">
+            <div className="hi0-macset__group">
+              <ExternalAgentAccessRow active={active} onChanged={onChanged} />
             </div>
-          ) : detectedOrConfigured.length > 0 ? (
-            detectedOrConfigured.map(renderClientRow)
-          ) : (
-            <div className="hi0-macset__row">
-              <div className="hi0-macset__row-text">
-                <span className="hi0-macset__row-title">{t('settings.mcp.noneDetectedRow')}</span>
-                <span className="hi0-macset__row-sub">{t('settings.mcp.emptyHint')}</span>
-              </div>
-            </div>
-          )}
-        </div>
-      </section>
+          </section>
 
-      {store.customUsers.length > 0 ? (
-        <section className="hi0-macset__section" data-section="mcp-clients-custom">
-          <h3 className="hi0-macset__section-label">{t('settings.mcp.registeredSection')}</h3>
-          <div className="hi0-macset__group">
-            {store.customUsers.map((user) => {
-              const isRemoving = removingCustomId === user.id;
-              const rowFeedback = feedback?.clientId === user.id ? feedback : null;
-              return (
-                <div
-                  key={user.id}
-                  className="hi0-macset__row hi0-macset__row--col"
-                  data-mcp-custom-row={user.id}
-                >
-                  <div className="hi0-macset__mcp-row-main">
-                    <div className="hi0-macset__row-left">
-                      <span className="hi0-macset__mcp-brand-icon" aria-hidden="true">
-                        <Bot size={16} strokeWidth={1.9} />
-                      </span>
-                      <div className="hi0-macset__row-text">
-                        <span className="hi0-macset__row-title-line">
-                          <span className="hi0-macset__row-title">{user.displayName}</span>
-                          <Badge size="sm" tone={user.connected ? 'success' : 'warning'}>
-                            {user.connected
-                              ? t('settings.mcp.status.connected')
-                              : t('settings.mcp.status.awaitingHandshake')}
-                          </Badge>
-                        </span>
-                        <span className="hi0-macset__row-sub hi0-macset__mono">{user.id}</span>
-                      </div>
-                    </div>
-                    <div className="hi0-macset__row-right">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        loading={isRemoving}
-                        disabled={Boolean(removingCustomId)}
-                        data-action="remove-custom-mcp-user"
-                        onClick={() => void handleRemoveCustomAgent(user)}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                        <span>{t('settings.mcp.deleteUserButton')}</span>
-                      </Button>
-                    </div>
+          <section className="hi0-macset__section" data-section="mcp-clients-detected">
+            <div className="hi0-macset__section-head">
+              <h3 className="hi0-macset__section-label">{t('settings.mcp.detectedSection')}</h3>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={refreshing}
+                onClick={() => void handleRefresh()}
+              >
+                <RefreshCw size={13} className={refreshing ? 'hi0-spin' : undefined} aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
+              </Button>
+            </div>
+            <div className="hi0-macset__group">
+              {!store.loaded && detectedOrConfigured.length === 0 ? (
+                <div className="hi0-macset__row">
+                  <div className="hi0-macset__row-left">
+                    <LoaderCircle size={15} className="hi0-spin" aria-hidden="true" />
+                    <span className="hi0-macset__row-sub">{t('settings.mcp.testing')}</span>
                   </div>
-                  {rowFeedback ? (
-                    <div className="hi0-macset__row-error" role="alert">
-                      {rowFeedback.text}
-                    </div>
-                  ) : null}
                 </div>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
+              ) : detectedOrConfigured.length > 0 ? (
+                detectedOrConfigured.map(renderClientRow)
+              ) : (
+                <div className="hi0-macset__row">
+                  <div className="hi0-macset__row-text">
+                    <span className="hi0-macset__row-title">{t('settings.mcp.noneDetectedRow')}</span>
+                    <span className="hi0-macset__row-sub">{t('settings.mcp.emptyHint')}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
 
-      {otherClients.length > 0 ? (
-        <section className="hi0-macset__section" data-section="mcp-clients-other">
-          <h3 className="hi0-macset__section-label">{t('settings.mcp.customAddLabel')}</h3>
-          <div className="hi0-macset__group">{otherClients.map(renderClientRow)}</div>
-        </section>
-      ) : null}
+          {store.customUsers.length > 0 ? (
+            <section className="hi0-macset__section" data-section="mcp-clients-custom">
+              <h3 className="hi0-macset__section-label">{t('settings.mcp.registeredSection')}</h3>
+              <div className="hi0-macset__group">
+                {store.customUsers.map((user) => {
+                  const isRemoving = removingCustomId === user.id;
+                  const rowFeedback = feedback?.clientId === user.id ? feedback : null;
+                  return (
+                    <div
+                      key={user.id}
+                      className="hi0-macset__row hi0-macset__row--col"
+                      data-mcp-custom-row={user.id}
+                    >
+                      <div className="hi0-macset__mcp-row-main">
+                        <div className="hi0-macset__row-left">
+                          <span className="hi0-macset__mcp-brand-icon" aria-hidden="true">
+                            <Bot size={16} strokeWidth={1.9} />
+                          </span>
+                          <div className="hi0-macset__row-text">
+                            <span className="hi0-macset__row-title-line">
+                              <span className="hi0-macset__row-title">{user.displayName}</span>
+                              <Badge size="sm" tone={user.connected ? 'success' : 'warning'}>
+                                {user.connected
+                                  ? t('settings.mcp.status.connected')
+                                  : t('settings.mcp.status.awaitingHandshake')}
+                              </Badge>
+                            </span>
+                            <span className="hi0-macset__row-sub hi0-macset__mono">{user.id}</span>
+                          </div>
+                        </div>
+                        <div className="hi0-macset__row-right">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={isRemoving}
+                            disabled={Boolean(removingCustomId)}
+                            data-action="remove-custom-mcp-user"
+                            onClick={() => void handleRemoveCustomAgent(user)}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                            <span>{t('settings.mcp.deleteUserButton')}</span>
+                          </Button>
+                        </div>
+                      </div>
+                      {rowFeedback ? (
+                        <div className="hi0-macset__row-error" role="alert">
+                          {rowFeedback.text}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+
+          {otherClients.length > 0 ? (
+            <section className="hi0-macset__section" data-section="mcp-clients-other">
+              <h3 className="hi0-macset__section-label">{t('settings.mcp.customAddLabel')}</h3>
+              <div className="hi0-macset__group">{otherClients.map(renderClientRow)}</div>
+            </section>
+          ) : null}
+        </>
+      )}
     </>
   );
 }

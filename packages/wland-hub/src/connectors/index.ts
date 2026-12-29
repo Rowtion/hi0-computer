@@ -25,6 +25,19 @@ import {
   type Phase2ConnectorHttpRouteDeps,
 } from './connector-http-routes.js';
 import {
+  handleExternalMcpRoutes,
+  type ExternalMcpHttpRouteDeps,
+} from './external-mcp-http-routes.js';
+import {
+  ExternalMcpManager,
+  validateStdioCommandAndWarnings,
+  type DiscoveredExternalMcpTool,
+  type ExternalMcpDraftConfig,
+  type ExternalMcpManagerOptions,
+  type ExternalMcpTestResult,
+  type ExternalMcpToolAnnotations,
+} from './external-mcp-manager.js';
+import {
   reportConnectorError,
   type ConnectorErrorEvent,
   type ConnectorErrorReporter,
@@ -32,24 +45,35 @@ import {
 import {
   buildBotGitAuthor,
   HostConnectorVault,
+  MCP_SECRET_AAD,
   normalizeAllowlistChannels,
   normalizeAllowlistChatIds,
   normalizeAllowlistRepos,
+  normalizeExternalMcpSlug,
   normalizeProcessedMentionIds,
   TELEGRAM_SECRET_AAD,
   type BotGitAuthor,
+  type BuiltinConnectorId,
   type ConnectorActorType,
   type ConnectorApprovalPolicy,
   type ConnectorId,
   type ConnectorPublicSnapshot,
   type ConnectorRuntimeHealth,
+  type ExternalMcpConnectionState,
+  type ExternalMcpConnectorId,
+  type ExternalMcpServerPublicStatus,
+  type ExternalMcpServerRuntimeState,
+  type ExternalMcpServerSecrets,
+  type ExternalMcpTransport,
   type GitHubConnectorPublicStatus,
   type GitHubConnectorSecrets,
   type HostConnectorVaultOptions,
+  type PersistedExternalMcpServerConfig,
   type SlackConnectorPublicStatus,
   type SlackConnectorSecrets,
   type TelegramConnectorPublicStatus,
   type TelegramConnectorSecrets,
+  type UpsertExternalMcpServerInput,
 } from './connector-vault.js';
 import {
   buildGitHubAppManifest,
@@ -122,16 +146,20 @@ export {
   containsGitHubBotMention,
   createConnectorAgentTools,
   extractIssueNumberFromGitHubUrl,
+  ExternalMcpManager,
   fetchWithConnectorTimeout,
   GitHubAppConnector,
   GitHubAutonomyWorkflow,
+  handleExternalMcpRoutes,
   handlePhase2ConnectorRoutes,
   HostConnectorVault,
   isChatIdInAllowlist,
   isRepoInAllowlist,
+  MCP_SECRET_AAD,
   normalizeAllowlistChannels,
   normalizeAllowlistChatIds,
   normalizeAllowlistRepos,
+  normalizeExternalMcpSlug,
   normalizeProcessedMentionIds,
   renderGitHubManifestLaunchHtml,
   sanitizeGitHubAppName,
@@ -141,10 +169,12 @@ export {
   TELEGRAM_SECRET_AAD,
   TelegramPollingConnector,
   tokenizeForBm25,
+  validateStdioCommandAndWarnings,
   verifyPairingCodeConstantTime,
   type BotGitAuthor,
   type BuildGitHubAppManifestInput,
   type BuildSlackManifestOptions,
+  type BuiltinConnectorId,
   type ConnectorActorType,
   type ConnectorApprovalItem,
   type ConnectorApprovalPolicy,
@@ -159,6 +189,20 @@ export {
   type ConnectorToolExecutionContext,
   type ConnectorToolSchema,
   type ConnectorToolSearchHit,
+  type DiscoveredExternalMcpTool,
+  type ExternalMcpConnectionState,
+  type ExternalMcpConnectorId,
+  type ExternalMcpDraftConfig,
+  type ExternalMcpHttpRouteDeps,
+  type ExternalMcpManagerOptions,
+  type ExternalMcpServerPublicStatus,
+  type ExternalMcpServerRuntimeState,
+  type ExternalMcpServerSecrets,
+  type ExternalMcpTestResult,
+  type ExternalMcpToolAnnotations,
+  type ExternalMcpTransport,
+  type PersistedExternalMcpServerConfig,
+  type UpsertExternalMcpServerInput,
   type GitHubAppConnectorOptions,
   type GitHubAppManifest,
   type GitHubAutonomyBatchResult,
@@ -217,6 +261,9 @@ export interface CreateConnectorSubsystemOptions {
   onError?: ConnectorErrorReporter;
   autoConnectSlackOnBoot?: boolean;
   autoConnectTelegramOnBoot?: boolean;
+  autoConnectMcpOnBoot?: boolean;
+  mcpConnectTimeoutMs?: number;
+  mcpRequestTimeoutMs?: number;
 }
 
 export interface ConnectorSubsystem {
@@ -225,6 +272,7 @@ export interface ConnectorSubsystem {
   githubAutonomy: GitHubAutonomyWorkflow;
   slack: SlackSocketConnector;
   telegram: TelegramPollingConnector;
+  externalMcp: ExternalMcpManager;
   broker: ConnectorBroker;
   agentTools: FxAgentHostTool[];
   bindManagedAgentHost: (host: ManagedAgentHost) => void;
@@ -323,6 +371,15 @@ export function createConnectorSubsystem(
   broker.registerTools(slack.buildToolDefinitions());
   broker.registerTools(telegram.buildToolDefinitions());
 
+  const externalMcp = new ExternalMcpManager({
+    vault,
+    broker,
+    fetchImpl: options.fetchImpl,
+    getWorkspaceDir: options.getWorkspaceDir,
+    connectTimeoutMs: options.mcpConnectTimeoutMs,
+    requestTimeoutMs: options.mcpRequestTimeoutMs,
+  });
+
   const agentTools = createConnectorAgentTools(broker);
   let unbindHostEvents: (() => void) | null = null;
 
@@ -350,6 +407,10 @@ export function createConnectorSubsystem(
 
   if (options.autoConnectTelegramOnBoot && initialSnap.telegram.connected) {
     telegram.startPolling();
+  }
+
+  if (options.autoConnectMcpOnBoot && initialSnap.mcpServers.some((s) => s.enabled)) {
+    void externalMcp.connectEnabledServersOnBoot().catch(() => undefined);
   }
 
   function bindManagedAgentHost(host: ManagedAgentHost): void {
@@ -576,6 +637,7 @@ export function createConnectorSubsystem(
     github.close();
     await slack.close();
     await telegram.close();
+    await externalMcp.close();
     broker.close();
   }
 
@@ -585,6 +647,7 @@ export function createConnectorSubsystem(
     githubAutonomy,
     slack,
     telegram,
+    externalMcp,
     broker,
     agentTools,
     bindManagedAgentHost,
