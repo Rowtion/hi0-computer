@@ -1531,8 +1531,9 @@ class _ZygoteProc:
             self.returncode = exit_code
         self._done.set()
 
-    def wait(self):
-        self._done.wait()
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout=timeout):
+            raise subprocess.TimeoutExpired(cmd="zygote-child", timeout=timeout)
         return self.returncode if self.returncode is not None else -1
 
 
@@ -1659,20 +1660,24 @@ class _ZygoteManager:
             )
             conn, _ = srv.accept()
             conn.settimeout(None)
+            should_cleanup = False
             with self._state_lock:
                 if global_shutdown.is_set():
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    _kill_proc(proc)
-                    return
-                self._proc = proc
-                self._conn = conn
+                    should_cleanup = True
+                else:
+                    self._proc = proc
+                    self._conn = conn
+            if should_cleanup:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _cleanup_proc(proc)
+                return
             threading.Thread(target=self._reader_loop, args=(conn,), daemon=True).start()
         except Exception:
             if proc is not None:
-                _kill_proc(proc)
+                _cleanup_proc(proc)
         finally:
             if srv is not None:
                 try:
@@ -1710,7 +1715,7 @@ class _ZygoteManager:
             except Exception:
                 pass
         if proc is not None:
-            _kill_proc(proc)
+            _cleanup_proc(proc)
         if not global_shutdown.is_set():
             self._schedule_respawn()
 
@@ -1807,7 +1812,7 @@ class _ZygoteManager:
             except Exception:
                 pass
         if proc is not None:
-            _kill_proc(proc)
+            _cleanup_proc(proc)
 
 
 _NODE_STANDBY_READY_SENTINEL = "__HI0_STANDBY_READY__"
@@ -1918,25 +1923,7 @@ class _NodeStandbyManager:
                 self._cond.wait(timeout=remaining)
 
     def _cleanup_proc(self, proc, close_output=True):
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except Exception:
-            pass
-        _kill_proc(proc)
-        if close_output:
-            try:
-                proc.wait(timeout=0.5)
-            except Exception:
-                pass
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except Exception:
-                    pass
+        _cleanup_proc(proc, close_output=close_output, wait_timeout=0.5 if close_output else None)
 
     def _ensure_decay_timer_locked(self, delay_sec=None):
         if self._closed or global_shutdown.is_set() or self._target_size <= self._base_size:
@@ -2364,6 +2351,31 @@ def _kill_proc(proc):
             pass
 
 
+def _cleanup_proc(proc, close_output=True, wait_timeout=0.5):
+    if proc is None:
+        return
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        try:
+            stdin.close()
+        except Exception:
+            pass
+    _kill_proc(proc)
+    if wait_timeout is not None:
+        try:
+            proc.wait(timeout=wait_timeout)
+        except Exception:
+            pass
+    if close_output:
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
 def _build_base_env(tpl_dir):
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -2788,6 +2800,10 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
 
     exit_code = -1
     took_node_standby = False
+    t_out = None
+    t_err = None
+    has_result_payload = False
+    result_payload = None
     try:
         env = base_env.copy()
         proxy_env = _load_proxy_env()
@@ -2824,21 +2840,21 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
                     node_mgr._cleanup_proc(standby)
                 return
             if standby is not None:
-                wrapper = (
-                    "const hi0 = globalThis.hi0;\n"
-                    + body + "\n"
-                    "if (__res !== undefined) { await hi0.result(__res); }\n"
-                )
-                with open(entry_path, "w", encoding="utf-8") as f:
-                    f.write(wrapper)
                 try:
+                    wrapper = (
+                        "const hi0 = globalThis.hi0;\n"
+                        + body + "\n"
+                        "if (__res !== undefined) { await hi0.result(__res); }\n"
+                    )
+                    with open(entry_path, "w", encoding="utf-8") as f:
+                        f.write(wrapper)
                     desc = (json.dumps({"entryPath": entry_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
                     standby.stdin.write(desc)
                     standby.stdin.flush()
                     standby.stdin.close()
                     proc = standby
                 except Exception:
-                    _kill_proc(standby)
+                    node_mgr._cleanup_proc(standby)
                     proc = None
 
             if proc is None:
@@ -2950,8 +2966,22 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
             node_mgr.release_active()
         run_shutdown.set()
         proc = state.get("proc")
-        if proc is not None and proc.poll() is None:
-            _kill_proc(proc)
+        if proc is not None:
+            if proc.poll() is None:
+                _cleanup_proc(proc, close_output=False)
+            for t in (t_out, t_err):
+                if t is not None and t.is_alive():
+                    try:
+                        t.join(timeout=2.0)
+                    except Exception:
+                        pass
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         with pending_lock:
             conns_to_close = list(state["conns"])
             state["conns"].clear()
