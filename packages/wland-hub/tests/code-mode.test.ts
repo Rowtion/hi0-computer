@@ -13,7 +13,7 @@ import {
   isAllowedCodeModeRpcMethod,
 } from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
-import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
+import { CODE_MODE_EXIT_PREFIX, HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
 import { convertMcpToolResponseToFxResult } from '../src/managed-agent-host.js';
 import { createMcpActionRunner } from '../src/mcp-action-runner.js';
@@ -4576,6 +4576,269 @@ return { fallback: 'javascript' };
       stdinMessages.filter((m) => m.type === 'rpc_reply').length >= 2,
       'Expected fallback runs with HI0_RESULT_PATH unset to use __hi0_result__ RPC',
     );
+  } finally {
+    dispatcher.close();
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher _run_job early-abort paths emit EXIT_PREFIX, clean up temp files, release node standby, and keep concurrent runs healthy', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-early-abort-'));
+  const releaseActiveLog = join(wsDir, 'release-active.log');
+
+  // Instrument runnerPyCode so each of the 3 early-abort checkpoints in _run_job deterministically
+  // pauses until the test sends an abort frame, without modifying production behavior.
+  const instrumentedSpawnSpec = (runnerPyCode: string, cwd: string) => {
+    const beforeTakeTarget = `            if state["aborted"]:\n                return`;
+    const beforeTakeHook = [
+      `            if "HOOK:node_before_take:" in code:`,
+      `                _hook_file = code.split("HOOK:node_before_take:", 1)[1].splitlines()[0].strip()`,
+      `                with open(_hook_file, "w", encoding="utf-8") as _hf:`,
+      `                    _hf.write(json.dumps({"path": "node_before_take", "scriptPath": script_path}))`,
+      `                _dl = time.monotonic() + 5.0`,
+      `                while not state["aborted"] and time.monotonic() < _dl:`,
+      `                    time.sleep(0.01)`,
+      beforeTakeTarget,
+    ].join('\n');
+    assert.ok(runnerPyCode.includes(beforeTakeTarget), 'Expected node_before_take early-abort check in dispatcher');
+
+    const afterTakeTarget = [
+      `            took_node_standby = standby is not None`,
+      `            if state["aborted"]:`,
+      `                if standby is not None:`,
+      `                    node_mgr._cleanup_proc(standby)`,
+      `                return`,
+    ].join('\n');
+    const afterTakeHook = [
+      `            took_node_standby = standby is not None`,
+      `            if "HOOK:node_after_take:" in code:`,
+      `                _hook_file = code.split("HOOK:node_after_take:", 1)[1].splitlines()[0].strip()`,
+      `                with open(_hook_file, "w", encoding="utf-8") as _hf:`,
+      `                    _hf.write(json.dumps({"path": "node_after_take", "tookStandby": took_node_standby, "scriptPath": script_path}))`,
+      `                _dl = time.monotonic() + 5.0`,
+      `                while not state["aborted"] and time.monotonic() < _dl:`,
+      `                    time.sleep(0.01)`,
+      `            if state["aborted"]:`,
+      `                if standby is not None:`,
+      `                    node_mgr._cleanup_proc(standby)`,
+      `                return`,
+    ].join('\n');
+    assert.ok(runnerPyCode.includes(afterTakeTarget), 'Expected node_after_take early-abort check in dispatcher');
+
+    const pyAfterWriteTarget = [
+      `            with open(user_path, "w", encoding="utf-8") as f:`,
+      `                f.write(code)`,
+      ``,
+      `            if state["aborted"]:`,
+      `                return`,
+    ].join('\n');
+    const pyAfterWriteHook = [
+      `            with open(user_path, "w", encoding="utf-8") as f:`,
+      `                f.write(code)`,
+      `            if "HOOK:py_after_write:" in code:`,
+      `                _hook_file = code.split("HOOK:py_after_write:", 1)[1].splitlines()[0].strip()`,
+      `                with open(_hook_file, "w", encoding="utf-8") as _hf:`,
+      `                    _hf.write(json.dumps({"path": "py_after_write", "scriptPath": script_path}))`,
+      `                _dl = time.monotonic() + 5.0`,
+      `                while not state["aborted"] and time.monotonic() < _dl:`,
+      `                    time.sleep(0.01)`,
+      ``,
+      `            if state["aborted"]:`,
+      `                return`,
+    ].join('\n');
+    assert.ok(runnerPyCode.includes(pyAfterWriteTarget), 'Expected py_after_write early-abort check in dispatcher');
+
+    const releaseActiveTarget = `        if took_node_standby and node_mgr is not None:\n            node_mgr.release_active()`;
+    const releaseActiveHook = [
+      `        if took_node_standby and node_mgr is not None:`,
+      `            node_mgr.release_active()`,
+      `            with open(${JSON.stringify(releaseActiveLog)}, "a", encoding="utf-8") as _rf:`,
+      `                _rf.write(f"{run_id}:{node_mgr._active_runs}\\n")`,
+    ].join('\n');
+    assert.ok(runnerPyCode.includes(releaseActiveTarget), 'Expected release_active call in finally block');
+
+    const patched = runnerPyCode
+      .replace(beforeTakeTarget, beforeTakeHook)
+      .replace(afterTakeTarget, afterTakeHook)
+      .replace(pyAfterWriteTarget, pyAfterWriteHook)
+      .replace(releaseActiveTarget, releaseActiveHook);
+    return localPythonSpawnSpec(patched, cwd);
+  };
+
+  const dispatcher = new CodeModeDispatcher(instrumentedSpawnSpec, { idleTimeoutMs: 60_000 });
+  const exitFrames: Array<{ runId: string; exitCode: number | null }> = [];
+  const origHandleFramedLine = (dispatcher as unknown as {
+    handleFramedLine: (line: string) => void;
+  }).handleFramedLine.bind(dispatcher);
+  (dispatcher as unknown as {
+    handleFramedLine: (line: string) => void;
+  }).handleFramedLine = (line: string) => {
+    if (line.startsWith(CODE_MODE_EXIT_PREFIX)) {
+      try {
+        const parsed = JSON.parse(line.slice(CODE_MODE_EXIT_PREFIX.length)) as {
+          runId?: string;
+          exitCode?: number;
+        };
+        if (parsed.runId) {
+          exitFrames.push({
+            runId: parsed.runId,
+            exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    origHandleFramedLine(line);
+  };
+
+  const waitForFile = async (filePath: string, timeoutMs = 5_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!existsSync(filePath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(existsSync(filePath), true, `Timed out waiting for ${filePath}`);
+  };
+
+  try {
+    await dispatcher.warmup();
+
+    // Start a concurrent long-running run that stays alive across all three early aborts
+    const concurrentReady = join(wsDir, 'concurrent-ready.flag');
+    const concurrentRelease = join(wsDir, 'concurrent-release.flag');
+    const concurrentPromise = dispatcher.execute({
+      language: 'python',
+      cwd: wsDir,
+      timeoutMs: 20_000,
+      code: `
+import os, time
+with open(${JSON.stringify(concurrentReady)}, "w", encoding="utf-8") as f:
+    f.write("ready")
+deadline = time.time() + 15.0
+while time.time() < deadline and not os.path.exists(${JSON.stringify(concurrentRelease)}):
+    time.sleep(0.02)
+hi0.result({"concurrent": "healthy"})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    await waitForFile(concurrentReady);
+
+    // 1. Node early abort BEFORE node_mgr.take()
+    {
+      const hookFile = join(wsDir, 'hook-node-before-take.json');
+      const ac = new AbortController();
+      const prevExitCount = exitFrames.length;
+      const runPromise = dispatcher.execute({
+        language: 'javascript',
+        cwd: wsDir,
+        timeoutMs: 15_000,
+        signal: ac.signal,
+        code: `// HOOK:node_before_take:${hookFile}\nreturn { shouldNotRun: true };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      await waitForFile(hookFile);
+      ac.abort();
+      const res = await runPromise;
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.equal(res.exitCode, -1, 'Expected EXIT_PREFIX exitCode=-1 rather than 900ms fallback null');
+      assert.equal(res.error?.code, 'HUMAN_IN_CONTROL');
+      assert.equal(res.result, undefined);
+      assert.equal(exitFrames.length, prevExitCount + 1, 'Expected EXIT_PREFIX frame for node_before_take abort');
+      assert.equal(exitFrames.at(-1)?.exitCode, -1);
+      assert.equal(dispatcher.stats().spawns, 1, 'Shared dispatcher must not be torn down');
+    }
+
+    // 2. Node early abort AFTER node_mgr.take() — must call node_mgr.release_active() and emit EXIT_PREFIX
+    {
+      const hookFile = join(wsDir, 'hook-node-after-take.json');
+      const ac = new AbortController();
+      const prevExitCount = exitFrames.length;
+      const runPromise = dispatcher.execute({
+        language: 'javascript',
+        cwd: wsDir,
+        timeoutMs: 15_000,
+        signal: ac.signal,
+        code: `// HOOK:node_after_take:${hookFile}\nreturn { shouldNotRun: true };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      await waitForFile(hookFile);
+      const hookInfo = JSON.parse(readFileSync(hookFile, 'utf8')) as {
+        path: string;
+        tookStandby: boolean;
+        scriptPath: string;
+      };
+      assert.equal(hookInfo.tookStandby, true, 'Expected warmed node standby to be taken');
+      ac.abort();
+      const res = await runPromise;
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.equal(res.exitCode, -1, 'Expected EXIT_PREFIX exitCode=-1 rather than 900ms fallback null');
+      assert.equal(res.error?.code, 'HUMAN_IN_CONTROL');
+      assert.equal(res.result, undefined);
+      assert.equal(exitFrames.length, prevExitCount + 1, 'Expected EXIT_PREFIX frame for node_after_take abort');
+      assert.equal(exitFrames.at(-1)?.exitCode, -1);
+      assert.equal(dispatcher.stats().spawns, 1, 'Shared dispatcher must not be torn down');
+      await waitForFile(releaseActiveLog);
+      const releaseEntries = readFileSync(releaseActiveLog, 'utf8').trim().split('\n');
+      assert.ok(releaseEntries.length >= 1, 'Expected node_mgr.release_active() to run in finally');
+      assert.ok(releaseEntries.at(-1)?.endsWith(':0'), `Expected active_runs to return to 0, got ${releaseEntries.at(-1)}`);
+    }
+
+    // 3. Python early abort AFTER writing user_path — must unlink temp script file and emit EXIT_PREFIX
+    {
+      const hookFile = join(wsDir, 'hook-py-after-write.json');
+      const ac = new AbortController();
+      const prevExitCount = exitFrames.length;
+      const runPromise = dispatcher.execute({
+        language: 'python',
+        cwd: wsDir,
+        timeoutMs: 15_000,
+        signal: ac.signal,
+        code: `# HOOK:py_after_write:${hookFile}\nhi0.result({"shouldNotRun": True})\n`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      await waitForFile(hookFile);
+      const hookInfo = JSON.parse(readFileSync(hookFile, 'utf8')) as {
+        path: string;
+        scriptPath: string;
+      };
+      assert.equal(existsSync(hookInfo.scriptPath), true, 'Expected Python temp script file to exist before abort');
+      ac.abort();
+      const res = await runPromise;
+      assert.equal(res.ok, false);
+      assert.equal(res.aborted, true);
+      assert.equal(res.exitCode, -1, 'Expected EXIT_PREFIX exitCode=-1 rather than 900ms fallback null');
+      assert.equal(res.error?.code, 'HUMAN_IN_CONTROL');
+      assert.equal(res.result, undefined);
+      assert.equal(exitFrames.length, prevExitCount + 1, 'Expected EXIT_PREFIX frame for py_after_write abort');
+      assert.equal(exitFrames.at(-1)?.exitCode, -1);
+      assert.equal(dispatcher.stats().spawns, 1, 'Shared dispatcher must not be torn down');
+
+      const unlinkDeadline = Date.now() + 1_500;
+      while (existsSync(hookInfo.scriptPath) && Date.now() < unlinkDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(existsSync(hookInfo.scriptPath), false, 'Expected aborted Python temp script file to be unlinked');
+    }
+
+    // Release the concurrent run and verify it completed cleanly without EXEC_FAILED
+    writeFileSync(concurrentRelease, 'go', 'utf8');
+    const concurrentRes = await concurrentPromise;
+    assert.equal(concurrentRes.ok, true, `Concurrent run should stay healthy, got: ${concurrentRes.error?.message || concurrentRes.stderrTail}`);
+    assert.deepEqual(concurrentRes.result, { concurrent: 'healthy' });
+
+    // Verify a follow-up Node run still succeeds on the same warm dispatcher
+    const followUpJs = await dispatcher.execute({
+      language: 'javascript',
+      cwd: wsDir,
+      timeoutMs: 15_000,
+      code: `return { followUp: 'ok' };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(followUpJs.ok, true, followUpJs.stderrTail);
+    assert.deepEqual(followUpJs.result, { followUp: 'ok' });
+    assert.equal(dispatcher.stats().spawns, 1);
   } finally {
     dispatcher.close();
     rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

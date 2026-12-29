@@ -2788,6 +2788,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
 
     exit_code = -1
     took_node_standby = False
+    has_result_payload = False
+    result_payload = None
     try:
         env = base_env.copy()
         proxy_env = _load_proxy_env()
