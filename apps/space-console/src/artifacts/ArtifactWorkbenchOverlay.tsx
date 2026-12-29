@@ -69,7 +69,15 @@ export function ArtifactWorkbenchOverlay(props: ArtifactWorkbenchOverlayProps) {
         }
       }}
       onEscapeKeyDown={(ev) => {
-        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
+        if (
+          hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH) ||
+          (typeof document !== 'undefined' &&
+            Boolean(
+              document.querySelector(
+                '[role="dialog"]:not(.hi0-art-workbench-backdrop), [role="alertdialog"], [data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]',
+              ),
+            ))
+        ) {
           ev.preventDefault();
         }
       }}

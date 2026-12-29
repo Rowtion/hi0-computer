@@ -771,13 +771,23 @@ createRoot(document.getElementById('root')).render(<Harness />);
       const shareItem = items.find((el) => /share/i.test(el.textContent || ''));
       shareItem?.click();
     })()`);
-    await waitFor(
+    const shareOpened = await waitFor(
       () =>
         cdp!.eval<boolean>(
-          `Boolean(document.querySelector('[role="dialog"]:not([data-artifact-workbench="true"])'))`,
+          `(() => {
+            const dialog = document.querySelector('[role="dialog"]:not([data-artifact-workbench="true"])');
+            return Boolean(
+              dialog &&
+                dialog.contains(document.activeElement) &&
+                document.body.style.pointerEvents === 'none',
+            );
+          })()`,
         ),
       Boolean,
     );
+    assert.equal(shareOpened, true, 'ArtifactLanShareDialog must open and receive focus');
+    // Allow Radix DismissableLayer's CONTEXT_UPDATE re-render + keydown listener effect to commit.
+    await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
 
     await cdp.pressKey('Escape');
     const afterShareEscape = await waitFor(
