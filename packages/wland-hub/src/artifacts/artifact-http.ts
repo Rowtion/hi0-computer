@@ -7,7 +7,7 @@ import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
-import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
+import { isTranspilableArtifactScript, transformArtifactScriptAsync } from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
@@ -561,7 +561,7 @@ export class ArtifactHttpController {
         this.transpiledScriptCache.set(cacheKey, payloadBuf);
       } else {
         const sourceText = await readFile(resolved.absPath, 'utf8');
-        const compiled = transformArtifactScript(relPath, sourceText);
+        const compiled = await transformArtifactScriptAsync(relPath, sourceText);
         if (!compiled.ok) {
           sendJsonResponse(res, 422, { ok: false, error: compiled.error });
           return;

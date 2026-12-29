@@ -174,6 +174,15 @@ export class ArtifactService {
     return this.store.list(options);
   }
 
+  listAsync(options?: {
+    query?: string;
+    scope?: 'all' | 'pinned' | 'archived';
+    folder?: string;
+    limit?: number;
+  }): Promise<ArtifactMeta[]> {
+    return this.store.listAsync(options);
+  }
+
   async publish(input: ServicePublishInput): Promise<ServicePublishResult> {
     const result = await this.store.publishAsync(input);
     // Recycle any running VM backend if version changed
@@ -295,6 +304,58 @@ export class ArtifactService {
     const rawRef = refRead.ok ? refRead.data.toString('utf8') : null;
     // Skip touching SQLite completely when an authored `agent.md` exists; otherwise fetch only
     // the 20 preview records + O(1) count instead of dumping up to 10,000 JSON rows!
+    let dbSnapshot: Record<string, Record<string, unknown>> | undefined;
+    let dbTotalCount: number | undefined;
+    if (!rawRef || !rawRef.trim()) {
+      const previewDocs = this.db.listAll(id, 20);
+      if (previewDocs.length > 0) {
+        dbSnapshot = {};
+        for (const doc of previewDocs) {
+          dbSnapshot[doc.path] = doc.data;
+        }
+        dbTotalCount =
+          previewDocs.length < 20 ? previewDocs.length : this.db.stats(id).docs;
+      }
+    }
+    const formatted = formatAgentReferenceDocument({
+      artifact: meta,
+      version: ver,
+      rawReference: rawRef,
+      html: pageRead.data.toString('utf8'),
+      ...(dbSnapshot ? { dbSnapshot, dbTotalCount } : {}),
+    });
+    if (this.agentReferenceCache.size >= 64) {
+      const oldestKey = this.agentReferenceCache.keys().next().value;
+      if (oldestKey !== undefined) this.agentReferenceCache.delete(oldestKey);
+    }
+    this.agentReferenceCache.set(cacheKey, formatted);
+    return formatted;
+  }
+
+  async getAgentReferenceAsync(
+    id: string,
+    versionNum?: number,
+    knownMeta?: ArtifactMeta,
+  ): Promise<ResolvedAgentReference | null> {
+    const meta = knownMeta ?? (await this.store.getAsync(id));
+    if (!meta) return null;
+    const ver = this.store.getVersion(meta, versionNum);
+    if (!ver) return null;
+    const dbRev = this.db.getRevision(id);
+    const cacheKey = `${id}@${ver.n}:${dbRev}:${meta.updatedAt}:${meta.title}`;
+    const cached = this.agentReferenceCache.get(cacheKey);
+    if (cached) {
+      this.agentReferenceCache.delete(cacheKey);
+      this.agentReferenceCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const [pageRead, refRead] = await Promise.all([
+      this.store.readVersionFileAsync(id, ver.n, ARTIFACT_PAGE_FILE, meta),
+      this.store.readVersionFileAsync(id, ver.n, ARTIFACT_REFERENCE_FILE, meta),
+    ]);
+    if (!pageRead.ok) return null;
+    const rawRef = refRead.ok ? refRead.data.toString('utf8') : null;
     let dbSnapshot: Record<string, Record<string, unknown>> | undefined;
     let dbTotalCount: number | undefined;
     if (!rawRef || !rawRef.trim()) {

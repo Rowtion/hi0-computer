@@ -53,6 +53,7 @@ import {
   ArtifactService,
   createArtifactAgentTools,
   createArtifactHubRouteHandler,
+  shutdownArtifactJsxWorker,
 } from './artifacts/index.js';
 import type { CftInstallerLike } from './cft-installer.js';
 import {
@@ -6349,6 +6350,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
             { name: 'shadow.disconnect', run: () => shadow?.disconnect() },
             { name: 'shutdownJpegWorker', run: () => shutdownJpegWorker() },
             { name: 'shutdownPngWorker', run: () => shutdownPngWorker() },
+            { name: 'shutdownArtifactJsxWorker', run: () => shutdownArtifactJsxWorker() },
             { name: 'displayMux.close', run: () => displayMux.close() },
             {
               name: 'controlClients.close',

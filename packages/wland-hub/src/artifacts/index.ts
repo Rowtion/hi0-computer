@@ -14,8 +14,11 @@ export {
 } from './artifact-libs.js';
 export {
   isTranspilableArtifactScript,
+  shutdownArtifactJsxWorker,
   transformArtifactScript,
+  transformArtifactScriptAsync,
   wrapStandaloneReactArtifact,
+  wrapStandaloneReactArtifactAsync,
 } from './artifact-jsx.js';
 export { renderUrlQrSvg } from './artifact-lan-share.js';
 export { buildZipArchive } from './artifact-exporter.js';

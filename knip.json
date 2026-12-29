@@ -33,6 +33,7 @@
     "packages/wland-hub": {
       "entry": [
         "src/hi0-cli.ts",
+        "src/artifact-jsx-worker.ts",
         "src/jpeg-worker.ts",
         "src/png-worker.ts",
         "src/shadow-compositor-worker.ts",
