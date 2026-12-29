@@ -306,6 +306,7 @@ export function SpatialDeliverableCard({
   const [menuOpen, setMenuOpen] = useState(false);
   const appFrameRef = useRef<HTMLIFrameElement | null>(null);
   const activateCoverRef = useRef<HTMLButtonElement | null>(null);
+  const inspectorTriggerRef = useRef<HTMLElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pinTimerRef = useRef<number | null>(null);
 
@@ -916,6 +917,7 @@ export function SpatialDeliverableCard({
             onSelectViewport={artifactSession.setViewport}
             inspectorOpen={artifactSession.inspectorOpen}
             onToggleInspector={() => artifactSession.setInspectorOpen((v) => !v)}
+            inspectorTriggerRef={inspectorTriggerRef}
             onOpenInspectorTab={(tab) => {
               artifactSession.setInspectorTab(tab);
               artifactSession.setInspectorOpen(true);
@@ -939,8 +941,8 @@ export function SpatialDeliverableCard({
               });
             }}
             onDelete={() => {
-              void deleteArtifactById(resolvedArtifactId).then((ok) => {
-                if (ok) {
+              void deleteArtifactById(resolvedArtifactId).then((res) => {
+                if (res.ok) {
                   removeArtifactLocally(resolvedArtifactId);
                   notifyArtifactsChanged();
                   onDismiss();
@@ -1090,6 +1092,7 @@ export function SpatialDeliverableCard({
                 onSelectViewport={artifactSession.setViewport}
                 inspectorOpen={artifactSession.inspectorOpen}
                 onToggleInspector={() => artifactSession.setInspectorOpen((v) => !v)}
+                inspectorTriggerRef={inspectorTriggerRef}
                 onOpenInspectorTab={(tab) => {
                   artifactSession.setInspectorTab(tab);
                   artifactSession.setInspectorOpen(true);
@@ -1113,8 +1116,8 @@ export function SpatialDeliverableCard({
                   });
                 }}
                 onDelete={() => {
-                  void deleteArtifactById(resolvedArtifactId).then((ok) => {
-                    if (ok) {
+                  void deleteArtifactById(resolvedArtifactId).then((res) => {
+                    if (res.ok) {
                       removeArtifactLocally(resolvedArtifactId);
                       notifyArtifactsChanged();
                       onDismiss();
@@ -1310,12 +1313,14 @@ export function SpatialDeliverableCard({
               {resolvedArtifactId && artifactSession.inspectorOpen ? (
                 <Suspense fallback={null}>
                   <LazyArtifactInspectorDrawer
+                    open={artifactSession.inspectorOpen}
                     artifactId={resolvedArtifactId}
                     activeVersion={artifactSession.activeVersion}
                     versions={artifactSession.versions}
                     initialTab={artifactSession.inspectorTab}
                     pendingAnchor={artifactSession.pendingAnchor}
                     onClearPendingAnchor={() => artifactSession.setPendingAnchor(null)}
+                    returnFocusRef={inspectorTriggerRef}
                     onClose={() => artifactSession.setInspectorOpen(false)}
                   />
                 </Suspense>

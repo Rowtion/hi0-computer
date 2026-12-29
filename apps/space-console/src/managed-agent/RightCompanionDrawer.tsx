@@ -1,4 +1,4 @@
-import { memo, useRef } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -16,6 +16,9 @@ import {
 } from './useManagedAgent';
 import './right-companion-drawer.css';
 
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export interface RightCompanionDrawerProps {
   visible: boolean;
   open: boolean;
@@ -30,6 +33,7 @@ export interface RightCompanionDrawerProps {
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   sending?: boolean;
   lastError?: string | null;
+  onDismissError?: () => void;
   onOpenChange: (open: boolean) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -70,6 +74,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   artifactsBySessionId,
   sending,
   lastError,
+  onDismissError,
   onOpenChange,
   onOpenLinkedArtifact,
   onSendPrompt,
@@ -79,6 +84,21 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
 }: RightCompanionDrawerProps) {
   const { t } = useI18n();
   const handleRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(open);
+
+  useIsomorphicLayoutEffect(() => {
+    if (open && !wasOpenRef.current && typeof document !== 'undefined') {
+      const active = document.activeElement;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
   const liveStreaming = useManagedSessionStreaming(
     open && streaming === undefined ? (session?.id ?? null) : null,
   );
@@ -111,7 +131,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
       <InertLayer
         as="aside"
         active={!open}
-        fallbackFocusRef={hideHandle ? undefined : handleRef}
+        fallbackFocusRef={hideHandle ? previousFocusRef : handleRef}
         className="hi0-companion-sheet"
         data-companion-drawer="true"
         data-open={open ? 'true' : 'false'}
@@ -126,23 +146,22 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
           <X size={15} strokeWidth={2} aria-hidden="true" />
         </ChromeButton>
 
-        {open ? (
-          <Hi0ImPanel
-            configured={configured}
-            session={session}
-            streaming={effectiveStreaming}
-            artifactsBySessionId={artifactsBySessionId}
-            focusInputSeq={focusInputSeq}
-            prefillDraft={prefillDraft}
-            sending={sending}
-            lastError={lastError}
-            onOpenArtifact={onOpenLinkedArtifact}
-            onSendPrompt={onSendPrompt}
-            onCancel={onCancel}
-            onAnswerQuestion={onAnswerQuestion}
-            onOpenAgentSettings={onOpenAgentSettings}
-          />
-        ) : null}
+        <Hi0ImPanel
+          configured={configured}
+          session={session}
+          streaming={open ? effectiveStreaming : null}
+          artifactsBySessionId={artifactsBySessionId}
+          focusInputSeq={focusInputSeq}
+          prefillDraft={prefillDraft}
+          sending={sending}
+          lastError={lastError}
+          onDismissError={onDismissError}
+          onOpenArtifact={onOpenLinkedArtifact}
+          onSendPrompt={onSendPrompt}
+          onCancel={onCancel}
+          onAnswerQuestion={onAnswerQuestion}
+          onOpenAgentSettings={onOpenAgentSettings}
+        />
       </InertLayer>
     </>
   );

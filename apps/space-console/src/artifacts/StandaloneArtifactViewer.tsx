@@ -1,13 +1,14 @@
-import { Crosshair, Home, Share2 } from 'lucide-react';
+import { AlertCircle, Crosshair, FileX2, Home, Loader2, RefreshCw, Share2 } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { appendViewerTokenToUrl } from '../lib/hub-auth';
-import { Button, ChromeButton, ToggleButton } from '../ui';
+import { Button, ChromeButton, EmptyState, ToggleButton } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   getArtifactIframeSandbox,
   isDedicatedArtifactSubdomainUrl,
 } from './artifact-api';
+import { ArtifactHistoryBanner } from './ArtifactHistoryBanner';
 import { ArtifactInspectorDrawer, type ArtifactInspectorTab } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
 import { ArtifactToolbarExtras } from './ArtifactToolbarExtras';
@@ -27,6 +28,7 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const inspectorTriggerRef = useRef<HTMLElement | null>(null);
   const session = useArtifactHostSession({
     artifactId,
     iframeRef,
@@ -70,10 +72,13 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
             versions={session.versions}
             selectedVersion={session.selectedVersion}
             onSelectVersion={session.setSelectedVersion}
+            onRestoreVersion={session.restoreVersion}
+            restoringVersion={session.restoringVersion}
             viewport={session.viewport}
             onSelectViewport={session.setViewport}
             inspectorOpen={session.inspectorOpen}
             onToggleInspector={() => session.setInspectorOpen((v) => !v)}
+            inspectorTriggerRef={inspectorTriggerRef}
             onOpenInspectorTab={handleOpenInspectorTab}
             annotateMode={session.annotateMode}
             onToggleAnnotate={() => session.setAnnotateMode((v) => !v)}
@@ -109,10 +114,64 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
         </div>
       </header>
 
+      {session.isViewingHistoricalVersion && session.selectedVersion !== null ? (
+        <ArtifactHistoryBanner
+          viewingVersion={session.selectedVersion}
+          latestVersion={session.latestVersion}
+          restoring={session.restoringVersion}
+          error={session.restoreError}
+          onCompare={() => handleOpenInspectorTab('diff')}
+          onBackToLatest={() => session.setSelectedVersion(null)}
+          onRestore={() => void session.restoreVersion(session.selectedVersion ?? undefined)}
+        />
+      ) : null}
+
       <main className="hi0-art-viewer__main">
-        {effectiveUrl ? (
-          <div className="hi0-art-stage-split">
-            <div className="hi0-art-viewport-canvas">
+        <div className="hi0-art-stage-split">
+          <div className="hi0-art-viewport-canvas">
+            {session.detailStatus === 'not_found' ? (
+              <div className="hi0-art-viewer__empty" data-artifact-state="not-found">
+                <EmptyState
+                  icon={<FileX2 size={22} strokeWidth={1.75} aria-hidden="true" />}
+                  title={t('artifact.notFoundTitle')}
+                  description={t('artifact.notFoundDesc')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <Button asChild size="sm" variant="primary">
+                        <a href={homeHref} className="hi0-art-empty-link">
+                          {t('artifact.home')}
+                        </a>
+                      </Button>
+                    </div>
+                  }
+                />
+              </div>
+            ) : session.detailStatus === 'error' ? (
+              <div className="hi0-art-viewer__empty" data-artifact-state="error">
+                <EmptyState
+                  icon={<AlertCircle size={22} strokeWidth={1.75} aria-hidden="true" />}
+                  title={t('artifact.loadErrorTitle')}
+                  description={session.detailError || t('artifact.loadErrorDesc')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void session.refreshDetail()}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                        <span>{t('artifact.retry')}</span>
+                      </Button>
+                      <Button asChild size="sm" variant="secondary">
+                        <a href={homeHref} className="hi0-art-empty-link">
+                          {t('artifact.home')}
+                        </a>
+                      </Button>
+                    </div>
+                  }
+                />
+              </div>
+            ) : effectiveUrl ? (
               <div
                 className="hi0-art-viewport-frame-wrap"
                 data-constrained={session.viewport !== 'full' ? 'true' : 'false'}
@@ -137,37 +196,49 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                   referrerPolicy="no-referrer"
                 />
               </div>
-            </div>
+            ) : (
+              <div
+                className="hi0-art-viewer__empty"
+                data-artifact-state="loading"
+                role="status"
+                aria-live="polite"
+              >
+                <EmptyState
+                  icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-art-spin" aria-hidden="true" />}
+                  title={t('artifact.loading')}
+                  action={
+                    <div className="hi0-art-empty-actions">
+                      <Button asChild size="sm" variant="secondary">
+                        <a href={homeHref} className="hi0-art-empty-link">
+                          {t('artifact.home')}
+                        </a>
+                      </Button>
+                    </div>
+                  }
+                />
+              </div>
+            )}
+          </div>
 
-            {session.inspectorOpen ? (
-              <ArtifactInspectorDrawer
-                artifactId={artifactId}
-                activeVersion={session.activeVersion}
-                versions={session.versions}
-                initialTab={session.inspectorTab}
-                pendingAnchor={session.pendingAnchor}
-                onClearPendingAnchor={() => session.setPendingAnchor(null)}
-                onVersionPublished={() => {
-                  session.setSelectedVersion(null);
-                  session.reloadPreview();
-                  void session.refreshDetail();
-                }}
-                onClose={() => session.setInspectorOpen(false)}
-              />
-            ) : null}
-          </div>
-        ) : (
-          <div className="hi0-art-viewer__empty">
-            <span role="status" aria-live="polite">
-              {session.detail === null ? t('artifact.loading') : t('artifact.notFound')}
-            </span>
-            <a href={homeHref} style={{ textDecoration: 'none' }}>
-              <Button size="sm" variant="secondary">
-                {t('artifact.home')}
-              </Button>
-            </a>
-          </div>
-        )}
+          <ArtifactInspectorDrawer
+            open={session.inspectorOpen}
+            artifactId={artifactId}
+            activeVersion={session.activeVersion}
+            versions={session.versions}
+            initialTab={session.inspectorTab}
+            pendingAnchor={session.pendingAnchor}
+            onClearPendingAnchor={() => session.setPendingAnchor(null)}
+            onVersionPublished={() => {
+              session.setSelectedVersion(null);
+              session.reloadPreview();
+              void session.refreshDetail(null);
+            }}
+            onRestoreVersion={session.restoreVersion}
+            restoringVersion={session.restoringVersion}
+            returnFocusRef={inspectorTriggerRef}
+            onClose={() => session.setInspectorOpen(false)}
+          />
+        </div>
       </main>
 
       <ArtifactLanShareDialog

@@ -166,11 +166,24 @@ export function formatFullTimestamp(ts?: number, localeOverride?: LocaleId): str
   );
 }
 
-export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
+export interface ParsedDelimitedRows {
+  rows: string[][];
+  totalRows: number;
+  truncatedRows: boolean;
+}
+
+export function parseDelimitedRowsBounded(
+  text: string,
+  delimiter: ',' | '\t',
+  maxRows = 200,
+): ParsedDelimitedRows {
   const rows: string[][] = [];
+  let totalRows = 0;
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
     if (!rawLine.trim()) continue;
+    totalRows += 1;
+    if (rows.length >= maxRows) continue;
     if (delimiter === '\t') {
       rows.push(rawLine.split('\t'));
     } else {
@@ -196,7 +209,14 @@ export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows 
       cells.push(cur);
       rows.push(cells);
     }
-    if (rows.length >= maxRows) break;
   }
-  return rows;
+  return {
+    rows,
+    totalRows,
+    truncatedRows: totalRows > rows.length,
+  };
+}
+
+export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
+  return parseDelimitedRowsBounded(text, delimiter, maxRows).rows;
 }

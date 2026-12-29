@@ -692,3 +692,69 @@ test('Programmatic stack.dispatch() enforces data-keyboard-captured and Radix po
     }
   }
 });
+
+test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds after Settings, Companion, QuickLook, and SpiritOrbDock', () => {
+  const artLibSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
+    'utf8',
+  );
+  const artLibCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
+    'utf8',
+  );
+
+  // Priority matches .hi0-artlib-backdrop visual z-index (4235)
+  const zMatch = artLibCss.match(/\.hi0-artlib-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)\s*;/);
+  assert.ok(zMatch, 'artifacts-library-window.css must define .hi0-artlib-backdrop z-index');
+  assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, 4235);
+  assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, Number(zMatch[1]));
+
+  // Ranks strictly below SettingsModal, RightCompanionDrawer (AGENT_ACTIVITY_DRAWER), QuickLook, and SpiritOrbDock
+  assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.QUICK_LOOK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+  assert.ok(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);
+
+  // Component registers ARTIFACTS_LIBRARY (not LAUNCHER)
+  assert.match(artLibSrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.ARTIFACTS_LIBRARY/);
+  assert.doesNotMatch(artLibSrc, /ESCAPE_LAYER_PRIORITY\.LAUNCHER/);
+
+  // Escape stack dismisses all higher overlays before ArtifactsLibraryWindow
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const unsubArtLib = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+    dismissed.push('artifacts-library');
+    unsubArtLib();
+  });
+  const unsubSpirit = stack.register(ESCAPE_LAYER_PRIORITY.SPIRIT_ORB_DOCK, () => {
+    dismissed.push('spirit-orb-dock');
+    unsubSpirit();
+  });
+  const unsubQuickLook = stack.register(ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
+    dismissed.push('quick-look');
+    unsubQuickLook();
+  });
+  const unsubCompanion = stack.register(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
+    dismissed.push('right-companion');
+    unsubCompanion();
+  });
+  const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    dismissed.push('settings-modal');
+    unsubSettings();
+  });
+
+  for (let i = 0; i < 5; i += 1) {
+    const res = dispatchKey(target, 'Escape');
+    assert.equal(res.defaultPrevented, true);
+  }
+
+  assert.deepEqual(dismissed, [
+    'settings-modal',
+    'right-companion',
+    'quick-look',
+    'spirit-orb-dock',
+    'artifacts-library',
+  ]);
+});
