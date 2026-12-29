@@ -1610,10 +1610,6 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
   SENSITIVE_RECTS_PROBE_EXPRESSION,
 );
 
-export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
-  return `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(${Boolean(fullPage)})`;
-}
-
 /**
  * Isolated-world visual-coordinate-to-DOM semantic grounding helper.
  * Given logical viewport `(rawX, rawY)` from the live video stream or screenshot,

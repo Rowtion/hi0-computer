@@ -438,38 +438,6 @@ function matchesCompiledAllowlistCanonical(canonicalHost: string, compiled: Comp
   return false;
 }
 
-export function matchesCompiledAllowlist(hostname: string, compiled: CompiledAllowlist): boolean {
-  const host = canonicalizeHostname(hostname);
-  if (!host) return false;
-  return matchesCompiledAllowlistCanonical(host, compiled);
-}
-
-/**
- * True wildcard domain matcher supporting both exact hosts (`api.github.com`)
- * and wildcard suffixes (`*.github.com`, matching `api.github.com`, `a.b.github.com`, and apex `github.com`).
- */
-export function matchesAllowedDomain(hostname: string, allowedDomains: readonly string[]): boolean {
-  const host = canonicalizeHostname(hostname);
-  if (!host) return false;
-  // Bare IP literals never match domain allowlist entries
-  if (isIP(host) !== 0) return false;
-
-  for (const rawPattern of allowedDomains) {
-    const pat = rawPattern.trim().toLowerCase().replace(/\.+$/, '');
-    if (!pat) continue;
-    if (pat.startsWith('*.')) {
-      const suffix = pat.slice(2);
-      if (!suffix) continue;
-      if (host === suffix || host.endsWith(`.${suffix}`)) {
-        return true;
-      }
-    } else if (host === pat) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;

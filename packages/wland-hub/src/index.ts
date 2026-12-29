@@ -107,7 +107,6 @@ export {
   type ManagedAgentRouteDeps,
 } from './routes/managed-agent-routes.js';
 export {
-  attachManagedLiveWebSocketUpgrade,
   createManagedLiveWebSocketController,
   isAllowedLiveWebSocketOrigin,
   isLoopbackRemoteAddress,
