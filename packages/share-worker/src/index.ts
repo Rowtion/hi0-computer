@@ -247,6 +247,7 @@ function escapeHtmlAttr(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 }
@@ -523,12 +524,12 @@ function injectPublicEnhancementsIntoHtml(
 ): string {
   let out = html;
   if (/<\/head>/i.test(out)) {
-    out = out.replace(/<\/head>/i, `${enhancements.headTags}\n</head>`);
+    out = out.replace(/<\/head>/i, () => `${enhancements.headTags}\n</head>`);
   } else {
     out = `${enhancements.headTags}\n${out}`;
   }
   if (/<\/body>/i.test(out)) {
-    out = out.replace(/<\/body>/i, `${enhancements.badgeScript}\n</body>`);
+    out = out.replace(/<\/body>/i, () => `${enhancements.badgeScript}\n</body>`);
   } else {
     out = `${out}\n${enhancements.badgeScript}`;
   }
@@ -1032,19 +1033,29 @@ export function createShareWorkerHandler() {
             targetSlug = checked.slug;
 
             // Copy current version objects from old slug prefix to new slug prefix in R2
+            // using bounded concurrent streaming to avoid Worker 128 MB RAM spikes.
             const oldPrefix = `a/${slug}/v${row.current_version}/`;
             const newPrefix = `a/${targetSlug}/v${row.current_version}/`;
             let cursor: string | undefined;
             do {
               const page = await env.ARTIFACTS_BUCKET.list({ prefix: oldPrefix, cursor, limit: 200 });
-              for (const item of page.objects) {
-                const rel = item.key.slice(oldPrefix.length);
-                const obj = await env.ARTIFACTS_BUCKET.get(item.key);
-                if (!obj) continue;
-                const data = await obj.arrayBuffer();
-                await env.ARTIFACTS_BUCKET.put(`${newPrefix}${rel}`, data, {
-                  httpMetadata: obj.httpMetadata,
-                });
+              const RENAME_CONCURRENCY = 8;
+              for (let i = 0; i < page.objects.length; i += RENAME_CONCURRENCY) {
+                const batch = page.objects.slice(i, i + RENAME_CONCURRENCY);
+                await Promise.all(
+                  batch.map(async (item) => {
+                    const rel = item.key.slice(oldPrefix.length);
+                    const obj = await env.ARTIFACTS_BUCKET.get(item.key);
+                    if (!obj) return;
+                    await env.ARTIFACTS_BUCKET.put(
+                      `${newPrefix}${rel}`,
+                      obj.body ?? new Uint8Array(0),
+                      {
+                        httpMetadata: obj.httpMetadata,
+                      },
+                    );
+                  }),
+                );
               }
               cursor = page.truncated ? page.cursor : undefined;
             } while (cursor);
@@ -1094,6 +1105,40 @@ export function createShareWorkerHandler() {
         return new Response('Method Not Allowed', { status: 405 });
       }
 
+      // Edge cache check before hitting D1 or R2 (saves 1 D1 read + 1 R2 read per static asset hit)
+      const edgeCache =
+        typeof caches !== 'undefined' && caches && 'default' in caches
+          ? (caches as unknown as { default?: Cache }).default
+          : undefined;
+      const cacheKeyUrl = new URL(reqUrl.toString());
+      if (acceptsMarkdown(request.headers.get('accept'))) {
+        cacheKeyUrl.searchParams.set('__hi0_accept', 'md');
+      }
+      const edgeCacheKey = new Request(cacheKeyUrl.toString(), { method: 'GET' });
+      if (edgeCache) {
+        try {
+          const cachedRes = await edgeCache.match(edgeCacheKey);
+          if (cachedRes) {
+            if (method === 'HEAD') {
+              return new Response(null, { status: cachedRes.status, headers: cachedRes.headers });
+            }
+            return cachedRes;
+          }
+        } catch {
+          // Ignore edge cache lookup failure and fall through to origin
+        }
+      }
+      const cacheAndReturn = (response: Response): Response => {
+        if (edgeCache && method === 'GET' && response.status === 200) {
+          try {
+            ctx.waitUntil(edgeCache.put(edgeCacheKey, response.clone()));
+          } catch {
+            // Non-fatal cache write error
+          }
+        }
+        return response;
+      };
+
       const row = await env.SHARE_DB.prepare(
         `SELECT * FROM shared_artifacts WHERE slug = ? LIMIT 1`,
       )
@@ -1127,17 +1172,19 @@ export function createShareWorkerHandler() {
           ? await refObj.text()
           : `# ${row.title}\n\n${row.description || 'Interactive Artifact published via Hi0 Computer.'}\n\n- Live URL: ${urls.url}\n`;
         const tokens = estimateMarkdownTokens(md);
-        return new Response(method === 'HEAD' ? null : md, {
-          status: 200,
-          headers: {
-            ...publicArtifactSecurityHeaders(),
-            'content-type': 'text/markdown; charset=utf-8',
-            'x-markdown-tokens': String(tokens),
-            'content-signal': ARTIFACT_CONTENT_SIGNAL,
-            vary: 'Accept',
-            'cache-control': 'public, max-age=60',
-          },
-        });
+        return cacheAndReturn(
+          new Response(method === 'HEAD' ? null : md, {
+            status: 200,
+            headers: {
+              ...publicArtifactSecurityHeaders(),
+              'content-type': 'text/markdown; charset=utf-8',
+              'x-markdown-tokens': String(tokens),
+              'content-signal': ARTIFACT_CONTENT_SIGNAL,
+              vary: 'Accept',
+              'cache-control': 'public, max-age=60',
+            },
+          }),
+        );
       }
 
       // 5b. Thumbnail for OpenGraph social previews (`/_hi0_thumb.jpg`)
@@ -1146,14 +1193,16 @@ export function createShareWorkerHandler() {
         if (!thumbObj) {
           return new Response('Not Found', { status: 404 });
         }
-        return new Response(method === 'HEAD' ? null : thumbObj.body, {
-          status: 200,
-          headers: {
-            ...publicArtifactSecurityHeaders(),
-            'content-type': 'image/jpeg',
-            'cache-control': 'public, max-age=86400',
-          },
-        });
+        return cacheAndReturn(
+          new Response(method === 'HEAD' ? null : thumbObj.body, {
+            status: 200,
+            headers: {
+              ...publicArtifactSecurityHeaders(),
+              'content-type': 'image/jpeg',
+              'cache-control': 'public, max-age=86400',
+            },
+          }),
+        );
       }
 
       // 5c. Sub-path shared libs when accessed via `/s/<slug>/__hi0_libs/<name>`
@@ -1175,7 +1224,9 @@ export function createShareWorkerHandler() {
         if (libObj.httpMetadata?.contentEncoding) {
           headers['content-encoding'] = libObj.httpMetadata.contentEncoding;
         }
-        return new Response(method === 'HEAD' ? null : libObj.body, { status: 200, headers });
+        return cacheAndReturn(
+          new Response(method === 'HEAD' ? null : libObj.body, { status: 200, headers }),
+        );
       }
 
       // 5d. Main HTML entrypoint or static asset
@@ -1204,25 +1255,29 @@ export function createShareWorkerHandler() {
             hasReference: Boolean(row.has_reference),
           }),
         );
-        return new Response(method === 'HEAD' ? null : enhancedHtml, {
+        return cacheAndReturn(
+          new Response(method === 'HEAD' ? null : enhancedHtml, {
+            status: 200,
+            headers: {
+              ...publicArtifactSecurityHeaders(),
+              'content-type': 'text/html; charset=utf-8',
+              vary: 'Accept',
+              'cache-control': 'public, max-age=60, stale-while-revalidate=300',
+            },
+          }),
+        );
+      }
+
+      return cacheAndReturn(
+        new Response(method === 'HEAD' ? null : obj.body, {
           status: 200,
           headers: {
             ...publicArtifactSecurityHeaders(),
-            'content-type': 'text/html; charset=utf-8',
-            vary: 'Accept',
-            'cache-control': 'public, max-age=60, stale-while-revalidate=300',
+            'content-type': obj.httpMetadata?.contentType || guessContentType(targetRel),
+            'cache-control': 'public, max-age=31536000, immutable',
           },
-        });
-      }
-
-      return new Response(method === 'HEAD' ? null : obj.body, {
-        status: 200,
-        headers: {
-          ...publicArtifactSecurityHeaders(),
-          'content-type': obj.httpMetadata?.contentType || guessContentType(targetRel),
-          'cache-control': 'public, max-age=31536000, immutable',
-        },
-      });
+        }),
+      );
     },
   };
 }

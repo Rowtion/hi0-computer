@@ -46,10 +46,10 @@ import type {
 import type { CdpTarget, VmStatus } from '../vm-driver.js';
 import {
   canonicalizeReflexKey,
+  classifyInstantCasualPlayReflex,
   isExplicitWindowCloseIntent,
   isExplicitWorkerStopIntent,
   LiveActionArbiter,
-  matchInstantCasualPlayReflex,
   matchInstantInteractiveControlReflex,
   parseInstantDirectionalKeys,
 } from './live-action-arbiter.js';
@@ -148,9 +148,18 @@ export interface ManagedLiveWebSocketDeps {
   vm?: LiveReflexVmLike;
   hostBrowser?: LiveReflexHostBrowserLike | null;
   arbiter?: {
-    getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'>;
+    getSnapshot?: () => Pick<ArbiterSnapshot, 'state' | 'locked'> & {
+      controllerClientId?: string | null;
+      idleYielded?: boolean;
+    };
     guardMcpTool?: (tool: McpToolName) => unknown;
+    handback?: (
+      clientId: string,
+      options?: { clearClipboard?: boolean; preserveEpochIfIdle?: boolean },
+    ) => unknown;
   };
+  acquireAgentControlIfUnlocked?: () => boolean;
+  releaseTransientAgentControl?: () => void;
   broadcastActivityEvent?: (event: ActivityStreamEvent) => void;
   getVmStatus?: () => Promise<VmStatus | null>;
   listRecentOutputs?: () =>
@@ -324,14 +333,30 @@ export async function runLiveClientSession(
   const outputIntervalMs = Math.max(0, deps.outputStreamIntervalMs ?? 0);
 
   let ephemeralLiveSessionId: string | null = null;
+  let cachedMainVoiceSessionId: string | null = null;
+  const getSessionMeta = (id: string) =>
+    deps.host.getSessionSummary ? deps.host.getSessionSummary(id) : deps.host.getSession(id);
   const resolveMainVoiceSessionId = (): string => {
+    if (cachedMainVoiceSessionId && getSessionMeta(cachedMainVoiceSessionId)) {
+      return cachedMainVoiceSessionId;
+    }
+    const existingMain = deps.host
+      .listSessions?.(50)
+      .sessions.find((s) => s.sessionKind === 'main');
+    if (existingMain) {
+      cachedMainVoiceSessionId = existingMain.id;
+      return existingMain.id;
+    }
     if (typeof deps.host.getOrCreateMainSession === 'function') {
-      return deps.host.getOrCreateMainSession().id;
+      const id = deps.host.getOrCreateMainSession().id;
+      cachedMainVoiceSessionId = id;
+      return id;
     }
     if (!ephemeralLiveSessionId) {
       const created = deps.host.createSession({ title: 'Hi0', sessionKind: 'main' });
       ephemeralLiveSessionId = created.id;
     }
+    cachedMainVoiceSessionId = ephemeralLiveSessionId;
     return ephemeralLiveSessionId;
   };
 
@@ -523,51 +548,74 @@ export async function runLiveClientSession(
       return { ok: false, error: 'mcp_runtime_unavailable' };
     }
     const isZhUi = deps.getUiLanguage?.() !== 'en';
-    const res = await runtime.executeTool(tool, input, {
-      sessionId: activeSessionId,
-      onHighlight: (rect) => {
-        const cx = Math.round(rect.to?.x ?? rect.x + rect.width / 2);
-        const cy = Math.round(rect.to?.y ?? rect.y + rect.height / 2);
-        const resolvedWindowKey: 'host-browser' | 'stage' =
-          rect.windowKey === 'host-browser'
-            ? 'host-browser'
-            : !rect.windowKey && deps.hostBrowser?.isRunning()
+    let acquiredTransientControl = false;
+    if (deps.acquireAgentControlIfUnlocked) {
+      acquiredTransientControl = deps.acquireAgentControlIfUnlocked();
+    } else if (deps.arbiter?.getSnapshot && typeof deps.arbiter.handback === 'function') {
+      const snap = deps.arbiter.getSnapshot();
+      if (snap.state === 'HUMAN_TAKEOVER' && !snap.locked) {
+        try {
+          deps.arbiter.handback(snap.controllerClientId ?? 'local-console', {
+            clearClipboard: false,
+            preserveEpochIfIdle: true,
+          });
+          acquiredTransientControl = true;
+        } catch {
+          // Non-fatal: let mcpRuntime.executeTool report control error cleanly
+        }
+      }
+    }
+    try {
+      const res = await runtime.executeTool(tool, input, {
+        sessionId: activeSessionId,
+        onHighlight: (rect) => {
+          const cx = Math.round(rect.to?.x ?? rect.x + rect.width / 2);
+          const cy = Math.round(rect.to?.y ?? rect.y + rect.height / 2);
+          const resolvedWindowKey: 'host-browser' | 'stage' =
+            rect.windowKey === 'host-browser'
               ? 'host-browser'
-              : 'stage';
-        const fallbackLabel =
-          tool === 'ui_pointer'
-            ? isZhUi
-              ? '操作指针'
-              : 'Pointer action'
-            : isZhUi
-              ? '操作界面元素'
-              : 'Clicking control';
-        emitLiveAgentCursor({
-          summary: rect.label?.trim() || fallbackLabel,
-          tool,
-          windowKey: resolvedWindowKey,
-          kind: rect.kind ?? 'click',
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.height,
-          ...(rect.from ? { from: rect.from } : {}),
-          to: { x: cx, y: cy },
-          durationMs: 2200,
-        });
-      },
-    });
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: res.error?.message || res.error?.code || `${tool}_failed`,
-        ...(res.error?.code ? { code: res.error.code } : {}),
-      };
+              : !rect.windowKey && deps.hostBrowser?.isRunning()
+                ? 'host-browser'
+                : 'stage';
+          const fallbackLabel =
+            tool === 'ui_pointer'
+              ? isZhUi
+                ? '操作指针'
+                : 'Pointer action'
+              : isZhUi
+                ? '操作界面元素'
+                : 'Clicking control';
+          emitLiveAgentCursor({
+            summary: rect.label?.trim() || fallbackLabel,
+            tool,
+            windowKey: resolvedWindowKey,
+            kind: rect.kind ?? 'click',
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            ...(rect.from ? { from: rect.from } : {}),
+            to: { x: cx, y: cy },
+            durationMs: 2200,
+          });
+        },
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.error?.message || res.error?.code || `${tool}_failed`,
+          ...(res.error?.code ? { code: res.error.code } : {}),
+        };
+      }
+      if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+        return { ok: true, ...(res.data as Record<string, unknown>) };
+      }
+      return { ok: true, data: res.data };
+    } finally {
+      if (acquiredTransientControl) {
+        deps.releaseTransientAgentControl?.();
+      }
     }
-    if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
-      return { ok: true, ...(res.data as Record<string, unknown>) };
-    }
-    return { ok: true, data: res.data };
   };
 
   const formatCompactObserveForLlm = (
@@ -688,7 +736,7 @@ export async function runLiveClientSession(
 
   const canPersistLiveTranscript = (): boolean =>
     !bootstrapOrchestrator.isBootstrapMode &&
-    Boolean(deps.host.getSession(resolveVoiceTranscriptSessionId()));
+    Boolean(getSessionMeta(resolveVoiceTranscriptSessionId()));
 
   const shouldPersistUserTranscript = (text: string): boolean =>
     transcriptDeduper.shouldPersistUser(text);
@@ -770,9 +818,9 @@ export async function runLiveClientSession(
         return null;
       }
     },
-    onAfterVisualMutation: async () => {
+    onAfterVisualMutation: () => {
       if (visionStreamer) {
-        await visionStreamer.pushImmediateFrame();
+        void visionStreamer.pushImmediateFrame().catch(() => undefined);
       }
     },
     onLocalActionReceipt: (receipt) => {
@@ -790,9 +838,9 @@ export async function runLiveClientSession(
     getShadow: deps.getShadow,
     getUiLanguage: deps.getUiLanguage,
     onPointerAction: (ev) => emitLiveAgentCursor(ev),
-    onAfterVisualMutation: async () => {
+    onAfterVisualMutation: () => {
       if (visionStreamer) {
-        await visionStreamer.pushImmediateFrame();
+        void visionStreamer.pushImmediateFrame().catch(() => undefined);
       }
     },
   });
@@ -934,26 +982,29 @@ export async function runLiveClientSession(
     }
 
     const cleanInstruction = input.instruction.trim();
-    const mainSession =
-      typeof deps.host.getOrCreateMainSession === 'function'
-        ? deps.host.getOrCreateMainSession()
-        : deps.host.getSession(activeSessionId) ??
-          deps.host.createSession({ title: 'Hi0', sessionKind: 'main' });
+    const mainSessionId = resolveMainVoiceSessionId();
 
-    // Check if an existing delegated Task Desktop (or explicitly switched task desktop) is busy for steering
+    // Check if an existing delegated Task Desktop (or explicitly switched task desktop) is busy for steering.
+    // Never hijack an already-running worker when the user explicitly asks to open a NEW / parallel Task Desktop!
+    const explicitParallelDesktopRequest =
+      input.mode !== 'steer' &&
+      /(?:(?:再|另|新|单独|独立)开(?:一个|个|第[二三四五2-9]个)?|第[二三四五2-9]个(?:独立的?)?(?:后台)?(?:任务)?桌面|同时(?:再)?开|并行(?:开|跑|执行)|\b(?:second|third|another|new|separate|parallel)\s+(?:background\s+)?(?:task\s+)?desktop\b|\bin\s+parallel\b)/i.test(
+        `${cleanInstruction} ${latestUserSpeechTranscript}`,
+      );
+    const effectiveMode = explicitParallelDesktopRequest ? 'prompt' : input.mode;
     const steerCandidateId =
-      activeBackgroundWorkerSessionId && input.mode !== 'prompt'
+      activeBackgroundWorkerSessionId && effectiveMode !== 'prompt'
         ? activeBackgroundWorkerSessionId
-        : activeSessionId !== mainSession.id && input.mode !== 'prompt'
+        : activeSessionId !== mainSessionId && effectiveMode !== 'prompt'
           ? activeSessionId
           : null;
-    const steerCandidate = steerCandidateId ? deps.host.getSession(steerCandidateId) : null;
+    const steerCandidate = steerCandidateId ? getSessionMeta(steerCandidateId) : null;
     const shouldSteer = Boolean(
       steerCandidate &&
         steerCandidate.sessionKind !== 'main' &&
         !steerCandidate.desktopClosedAt &&
         isSessionBusyStatus(steerCandidate.status) &&
-        input.mode !== 'prompt',
+        effectiveMode !== 'prompt',
     );
 
     if (shouldSteer && steerCandidate) {
@@ -978,19 +1029,19 @@ export async function runLiveClientSession(
     }
 
     // Spawn a dedicated Task Desktop as a background branch while keeping Live voice anchored on `main`!
-    const currentSession = deps.host.getSession(activeSessionId);
+    const currentSession = getSessionMeta(activeSessionId);
     const isMainOrMissing =
       !currentSession ||
       currentSession.sessionKind === 'main' ||
       Boolean(currentSession.desktopClosedAt);
-    const shouldSpawnNewDesktop = isMainOrMissing || input.mode === 'prompt';
+    const shouldSpawnNewDesktop = isMainOrMissing || effectiveMode === 'prompt';
 
     let targetTaskSession = currentSession;
     if (shouldSpawnNewDesktop) {
       const spawned = deps.host.createSession({
         title: cleanInstruction.slice(0, 48) || 'New Task',
         sessionKind: 'task',
-        parentSessionId: mainSession.id,
+        parentSessionId: mainSessionId,
       });
       targetTaskSession = spawned;
       imBridge.registerDelegatedTask(spawned.id);
@@ -1017,7 +1068,7 @@ export async function runLiveClientSession(
             const fresh = deps.host.createSession({
               title: cleanInstruction.slice(0, 48) || 'New Task',
               sessionKind: 'task',
-              parentSessionId: mainSession.id,
+              parentSessionId: mainSessionId,
             });
             if (cleanedUp) return;
             activeBackgroundWorkerSessionId = fresh.id;
@@ -1572,7 +1623,7 @@ export async function runLiveClientSession(
           return {
             stopped: false,
             sessionId: targetId,
-            status: deps.host.getSession(targetId)?.status ?? 'running',
+            status: getSessionMeta(targetId)?.status ?? 'running',
             reason: 'explicit_user_stop_required',
           };
         }
@@ -1659,7 +1710,7 @@ export async function runLiveClientSession(
   });
 
   const ensurePersistedLiveSession = (): string => {
-    if (deps.host.getSession(activeSessionId)) {
+    if (getSessionMeta(activeSessionId)) {
       return activeSessionId;
     }
     // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
@@ -1717,7 +1768,7 @@ export async function runLiveClientSession(
       uiSynthesisBridge.activeSynthesisCount > 0 ||
       Boolean(
         activeBackgroundWorkerSessionId &&
-          isSessionBusyStatus(deps.host.getSession(activeBackgroundWorkerSessionId)?.status),
+          isSessionBusyStatus(getSessionMeta(activeBackgroundWorkerSessionId)?.status),
       ),
     arbiter: deps.arbiter,
     getShadow: deps.getShadow,
@@ -2283,7 +2334,7 @@ export async function runLiveClientSession(
         };
 
         const step1Res = await runSidecarUiAct(fc, callId);
-        // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Confirm) complete in one utterance!
+        // Optional 2nd step: re-observe after click so newly opened confirmation modals (e.g. New Game -> Start New Game) complete in one utterance!
         if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
           await new Promise<void>((resolveWait) => {
             const onAbort = () => {
@@ -2293,20 +2344,40 @@ export async function runLiveClientSession(
             const t = setTimeout(() => {
               turnAbort.signal.removeEventListener('abort', onAbort);
               resolveWait();
-            }, 160);
+            }, 180);
             t.unref?.();
             turnAbort.signal.addEventListener('abort', onAbort, { once: true });
           });
           if (!isSuperseded()) {
+            const preNames = new Set(
+              (observedRaw && Array.isArray(observedRaw.nodes) ? observedRaw.nodes : [])
+                .map((n) => String(((n ?? {}) as Record<string, unknown>).name ?? '').trim().toLowerCase())
+                .filter(Boolean),
+            );
             const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
             if (isSuperseded()) return;
             const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
             const hasConfirmCue = postNodes.some((n) => {
               const rec = (n ?? {}) as Record<string, unknown>;
-              const nm = `${String(rec.role ?? '')} ${String(rec.name ?? '')} ${String(rec.text ?? '')}`;
-              return /dialog|confirm|start new|yes,?\s*(?:start|restart|reset)|确定|确认|开始新/i.test(nm);
+              const roleStr = String(rec.role ?? '');
+              const nameStr = String(rec.name ?? '').trim();
+              const nm = `${roleStr} ${nameStr} ${String(rec.text ?? '')}`;
+              const isDialogOrNewConfirm =
+                /dialog|alertdialog/i.test(roleStr) ||
+                (!preNames.has(nameStr.toLowerCase()) &&
+                  /confirm|start new|restart|reset|yes,?\s*(?:start|restart|reset)|continue|proceed|确定|确认|开始新|重新开始/i.test(
+                    nm,
+                  ));
+              return isDialogOrNewConfirm;
             });
             if (hasConfirmCue && postObsRaw && !isSuperseded()) {
+              const cachedAfter = deps.hostBrowser?.getLatestScreencastJpeg?.();
+              const afterFrame =
+                cachedAfter?.buffer &&
+                cachedAfter.buffer.byteLength > 0 &&
+                cachedAfter.buffer.byteLength <= 180 * 1024
+                  ? cachedAfter.buffer.toString('base64')
+                  : null;
               const step2 = await queryHeliumToolSidecar({
                 apiKey,
                 baseUrl: effectiveBaseUrl,
@@ -2320,6 +2391,7 @@ export async function runLiveClientSession(
                     'A confirmation dialog appeared right after your first click. If clicking a safe non-destructive button completes the user request, call ui_act with its exact ref; otherwise NOOP.',
                 }),
                 includeBrowserTools: true,
+                screenshotJpegBase64: afterFrame,
               });
               if (!isSuperseded() && !step2.error && step2.functionCall?.name === 'ui_act') {
                 await runSidecarUiAct(
@@ -2377,6 +2449,7 @@ export async function runLiveClientSession(
       }
 
       if (fc.name === 'desktop_input' && hasInteractiveSurface) {
+        clearCasualPlayFallbackTimer();
         const rawAct = typeof fc.args.action === 'string' ? fc.args.action.trim() : '';
         if (rawAct !== 'key' && rawAct !== 'type' && rawAct !== 'stop') return;
         const keys = Array.isArray(fc.args.keys)
@@ -2624,11 +2697,12 @@ export async function runLiveClientSession(
               burstActive,
               recentCasualPlay,
             });
-            const casualPlayMatched =
+            const casualPlayMode =
               ev.final &&
               !burstActive &&
-              Boolean(deps.hostBrowser?.isRunning()) &&
-              matchInstantCasualPlayReflex(trimmedTranscript);
+              Boolean(deps.hostBrowser?.isRunning())
+                ? classifyInstantCasualPlayReflex(trimmedTranscript)
+                : null;
             const parsedDirections = parseInstantDirectionalKeys(trimmedTranscript);
 
             if (parsedDirections && parsedDirections.length > 0) {
@@ -2639,6 +2713,9 @@ export async function runLiveClientSession(
                 if (pendingIdx >= 0) {
                   const matched = pendingInterimDirectionDispatches.splice(pendingIdx, 1)[0]!;
                   const suffix = parsedDirections.slice(matched.keys.length);
+                  lastDirectionalTurnSeq = currentUserTurnSeq;
+                  lastDirectionalReflexAt = Date.now();
+                  suppressDirectionalAckUntil = Date.now() + 1_500;
                   if (suffix.length > 0) {
                     dispatchLocalDirections(suffix);
                   }
@@ -2651,6 +2728,9 @@ export async function runLiveClientSession(
                   const newSuffix = prefixMatches
                     ? parsedDirections.slice(utteranceDispatchedDirections.length)
                     : parsedDirections;
+                  lastDirectionalTurnSeq = currentUserTurnSeq;
+                  lastDirectionalReflexAt = Date.now();
+                  suppressDirectionalAckUntil = Date.now() + 1_500;
                   if (newSuffix.length > 0) {
                     dispatchLocalDirections(newSuffix);
                   }
@@ -2800,10 +2880,17 @@ export async function runLiveClientSession(
               }
             }
 
-            if (casualPlayMatched) {
-              turnHandledLocally = true;
+            if (casualPlayMode) {
+              if (casualPlayMode === 'continuous') {
+                turnHandledLocally = true;
+              }
               lastCasualPlayCommandAt = Date.now();
               clearCasualPlayFallbackTimer();
+              const watchdogRepeat = casualPlayMode === 'few_moves' ? 2 : 60;
+              const watchdogIntervalMs = casualPlayMode === 'few_moves' ? 180 : 140;
+              const watchdogDelayMs = casualPlayMode === 'few_moves' ? 950 : 450;
+              // Give Live vision (and Helium multimodal sidecar on `few_moves`) first chance
+              // to choose vision-grounded moves; fall back cleanly so the screen never stalls.
               casualPlayFallbackTimer = setTimeout(() => {
                 casualPlayFallbackTimer = null;
                 if (
@@ -2822,8 +2909,8 @@ export async function runLiveClientSession(
                       args: {
                         action: 'key',
                         keys: [...AUTONOMOUS_PLAY_KEYS],
-                        intervalMs: 140,
-                        repeat: 60,
+                        intervalMs: watchdogIntervalMs,
+                        repeat: watchdogRepeat,
                       },
                       origin: 'tier0_local_fast_path',
                     },
@@ -2832,20 +2919,22 @@ export async function runLiveClientSession(
                         sessionId: activeSessionId,
                         action: 'key',
                         keys: [...AUTONOMOUS_PLAY_KEYS],
-                        intervalMs: 140,
-                        repeat: 60,
+                        intervalMs: watchdogIntervalMs,
+                        repeat: watchdogRepeat,
                       }),
                   )
                   .then((res) => {
                     emitInstantReflexTelemetry(
                       'desktop_input',
-                      'autonomous_play:watchdog',
+                      casualPlayMode === 'few_moves'
+                        ? 'autonomous_play:few_moves'
+                        : 'autonomous_play:watchdog',
                       performance.now() - startedPerf,
                       res.ok !== false,
                     );
                   })
                   .catch(() => undefined);
-              }, 450);
+              }, watchdogDelayMs);
               casualPlayFallbackTimer.unref?.();
             }
 
@@ -3521,7 +3610,7 @@ export async function runLiveClientSession(
       }
     } else if (msgType === 'session.switch' && typeof parsed.sessionId === 'string') {
       const candidateId = parsed.sessionId.trim();
-      const candidateSession = candidateId ? deps.host.getSession(candidateId) : null;
+      const candidateSession = candidateId ? getSessionMeta(candidateId) : null;
       if (candidateSession) {
         if (candidateSession.sessionKind === 'task' && candidateSession.parentSessionId) {
           // Delegated Task Desktops remain background workers; keep Live Voice anchored on `main`!

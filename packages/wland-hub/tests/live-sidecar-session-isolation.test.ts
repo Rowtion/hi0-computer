@@ -576,6 +576,13 @@ describe('Live session controller: Helium sidecar session isolation', () => {
           if (!sessionAVisible && id === harnessSessionAId) return null;
           return origHost.getSession(id);
         };
+        const origGetSessionSummary = origHost.getSessionSummary?.bind(origHost);
+        if (origGetSessionSummary) {
+          wrapped.getSessionSummary = (id: string) => {
+            if (!sessionAVisible && id === harnessSessionAId) return null;
+            return origGetSessionSummary(id);
+          };
+        }
         return wrapped;
       },
     });

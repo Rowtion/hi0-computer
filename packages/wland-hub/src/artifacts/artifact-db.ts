@@ -12,6 +12,7 @@ const MAX_DB_BYTES = 128 * 1024 * 1024;
 const MAX_QUERY_LIMIT = 1_000;
 const MAX_QUERY_FILTERS = 10;
 const MAX_IN_VALUES = 30;
+const MAX_OPEN_ARTIFACT_DB_HANDLES = 32;
 
 const VALID_SEGMENT_RE = /^[A-Za-z0-9_.~:@+-]{1,200}$/;
 
@@ -257,9 +258,14 @@ export class ArtifactDbManager {
   private readonly getArtifactDir: (id: string) => string | null;
   private readonly handles = new Map<string, { dbPath: string; db: DatabaseSync }>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly revisions = new Map<string, number>();
 
   constructor(getArtifactDir: (id: string) => string | null) {
     this.getArtifactDir = getArtifactDir;
+  }
+
+  getRevision(artifactId: string): number {
+    return this.revisions.get(artifactId) ?? 0;
   }
 
   subscribe(artifactId: string, fn: () => void): () => void {
@@ -278,6 +284,7 @@ export class ArtifactDbManager {
   }
 
   private notifyChange(artifactId: string): void {
+    this.revisions.set(artifactId, (this.revisions.get(artifactId) ?? 0) + 1);
     const set = this.listeners.get(artifactId);
     if (!set) return;
     for (const fn of set) {
@@ -302,6 +309,9 @@ export class ArtifactDbManager {
     const existing = this.handles.get(artifactId);
     if (existing) {
       if (existing.dbPath === dbPath && existsSync(dbPath)) {
+        // Refresh LRU position
+        this.handles.delete(artifactId);
+        this.handles.set(artifactId, existing);
         return existing.db;
       }
       try {
@@ -313,6 +323,12 @@ export class ArtifactDbManager {
     }
     if (!createIfMissing && !existsSync(dbPath)) {
       return null;
+    }
+    if (this.handles.size >= MAX_OPEN_ARTIFACT_DB_HANDLES) {
+      const oldestId = this.handles.keys().next().value;
+      if (oldestId !== undefined) {
+        this.closeArtifact(oldestId);
+      }
     }
     mkdirSync(dirname(dbPath), { recursive: true });
     const db = new DatabaseSync(dbPath);
@@ -480,6 +496,17 @@ export class ArtifactDbManager {
   }
 
   count(artifactId: string, q: ArtifactDbQuery): number {
+    const filters = q.where ?? [];
+    if (filters.length === 0) {
+      const segs = checkDbPath(q.collection, false);
+      const col = segs.join('/');
+      const db = this.open(artifactId, false);
+      if (!db) return 0;
+      const row = db
+        .prepare('SELECT COUNT(*) AS cnt FROM docs WHERE collection = ?')
+        .get(col) as { cnt?: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    }
     return this.query(artifactId, { ...q, limit: MAX_DOCS_PER_ARTIFACT }).docs.length;
   }
 
@@ -487,6 +514,7 @@ export class ArtifactDbManager {
     db: DatabaseSync,
     op: ArtifactDbBatchOp,
     nowMs: number,
+    runningTotals?: { cnt: number; total: number },
   ): ArtifactDbDoc | null {
     const segs = checkDbPath(op.path, true);
     const normPath = segs.join('/');
@@ -509,6 +537,10 @@ export class ArtifactDbManager {
 
     if (op.op === 'delete') {
       db.prepare('DELETE FROM docs WHERE path = ?').run(normPath);
+      if (runningTotals && existingRow) {
+        runningTotals.cnt = Math.max(0, runningTotals.cnt - 1);
+        runningTotals.total = Math.max(0, runningTotals.total - Number(existingRow.bytes));
+      }
       return null;
     }
 
@@ -537,9 +569,11 @@ export class ArtifactDbManager {
       );
     }
 
-    const totals = db
-      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total FROM docs')
-      .get() as { cnt?: number; total?: number };
+    const totals =
+      runningTotals ??
+      ((db
+        .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total FROM docs')
+        .get() as { cnt?: number; total?: number }) ?? { cnt: 0, total: 0 });
     const prevBytes = existingRow ? Number(existingRow.bytes) : 0;
     const nextCount = Number(totals.cnt ?? 0) + (existingRow ? 0 : 1);
     const nextTotalBytes = Number(totals.total ?? 0) - prevBytes + bytes;
@@ -567,6 +601,11 @@ export class ArtifactDbManager {
          version = excluded.version,
          updated_at = excluded.updated_at`,
     ).run(normPath, col, docId, encoded, bytes, nextVersion, nowMs);
+
+    if (runningTotals) {
+      runningTotals.cnt = nextCount;
+      runningTotals.total = nextTotalBytes;
+    }
 
     return {
       path: normPath,
@@ -682,8 +721,15 @@ export class ArtifactDbManager {
           }
         }
       }
+      const initialTotals = db
+        .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(bytes), 0) AS total FROM docs')
+        .get() as { cnt?: number; total?: number } | undefined;
+      const runningTotals = {
+        cnt: Number(initialTotals?.cnt ?? 0),
+        total: Number(initialTotals?.total ?? 0),
+      };
       for (const op of ops) {
-        this.writeSingleInTx(db, op, now);
+        this.writeSingleInTx(db, op, now, runningTotals);
       }
       db.exec('COMMIT');
       this.notifyChange(artifactId);
