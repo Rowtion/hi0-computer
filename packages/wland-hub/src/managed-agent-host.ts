@@ -347,7 +347,8 @@ export interface ManagedSubmitInputOptions {
 export interface ManagedSubmitInputResult {
   accepted: true;
   mode: 'prompt' | 'steer' | 'followup' | 'ask' | 'queued';
-  session: ManagedSessionDetail | ManagedSessionSummary;
+  session: ManagedSessionSummary;
+  userMessage?: ManagedMessage;
   queued?: boolean;
   task?: ManagedQueuedTask;
   queryId?: string;
@@ -407,7 +408,7 @@ export interface ManagedAgentBackend {
   logoutOAuth(providerId: ManagedOAuthProviderId): Promise<ManagedProviderPublicConfig>;
   listSessions(limit?: number): ManagedSessionSummary[];
   getActiveSession(): ManagedSessionSummary | null;
-  getOrCreateMainSession?(): ManagedSessionDetail;
+  getOrCreateMainSession?(): ManagedSessionSummary;
   listOpenTaskDesktops?(limit?: number): ManagedSessionSummary[];
   closeDesktopSession?(sessionId: string): ManagedSessionSummary | null;
   reopenDesktopSession?(sessionId: string): ManagedSessionSummary | null;
@@ -792,7 +793,7 @@ export interface ManagedAgentHost {
     sessions: ManagedSessionSummary[];
     activeSessionId: string | null;
   };
-  getOrCreateMainSession(): ManagedSessionDetail;
+  getOrCreateMainSession(): ManagedSessionSummary;
   listOpenTaskDesktops(limit?: number): ManagedSessionSummary[];
   closeDesktopSession(sessionId: string): ManagedSessionSummary | null;
   reopenDesktopSession(sessionId: string): ManagedSessionSummary | null;
@@ -2160,10 +2161,12 @@ function createDefaultInMemoryBackend(
     getOrCreateMainSession() {
       for (const rec of sessions.values()) {
         if (rec.sessionKind === 'main') {
-          return toDetail(rec);
+          return toSummary(rec);
         }
       }
-      return this.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+      const created = this.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
+      const rec = sessions.get(created.id);
+      return rec ? toSummary(rec) : created;
     },
     listOpenTaskDesktops(limit = 20) {
       return Array.from(sessions.values())
@@ -2633,7 +2636,7 @@ function createDefaultInMemoryBackend(
         question: cleanQuestion,
         answer,
         durationMs,
-        session: toDetail(rec),
+        session: toSummary(rec),
       };
     },
     async submitInput(sessionId, text, options) {
@@ -2696,7 +2699,7 @@ function createDefaultInMemoryBackend(
           mode: 'queued',
           queued: true,
           task,
-          session: toDetail(rec),
+          session: toSummary(rec),
         };
       }
 
@@ -2722,7 +2725,8 @@ function createDefaultInMemoryBackend(
           return {
             accepted: true,
             mode: 'followup',
-            session: toDetail(rec),
+            session: toSummary(rec),
+            userMessage: userMsg,
           };
         }
 
@@ -2748,7 +2752,8 @@ function createDefaultInMemoryBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: toDetail(rec),
+          session: toSummary(rec),
+          userMessage: steerMsg,
         };
       }
 
@@ -2773,7 +2778,8 @@ function createDefaultInMemoryBackend(
       return {
         accepted: true,
         mode: 'prompt',
-        session: toDetail(rec),
+        session: toSummary(rec),
+        userMessage: userMsg,
       };
     },
     async steerSession(sessionId, text) {
@@ -4536,9 +4542,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     // and notify proactive listeners (e.g. Live Voice) when a Virtual Task Desktop finishes cleanly.
     if (backendRef) {
       try {
-        const sess = backendRef.getSession(info.sessionId);
+        const sess = backendRef.getSessionSummary
+          ? backendRef.getSessionSummary(info.sessionId)
+          : backendRef.getSession(info.sessionId);
         if (sess && sess.sessionKind === 'task' && (sess.status === 'idle' || sess.status === 'error')) {
-          const latestAsst = [...sess.messages]
+          const recentMsgs = backendRef.listRecentMessages
+            ? backendRef.listRecentMessages(info.sessionId, 10)
+            : (backendRef.getSession(info.sessionId)?.messages ?? []);
+          const latestAsst = [...recentMsgs]
             .reverse()
             .find((m) => m.role === 'assistant' && !m.sidecar && m.text.trim().length > 0);
           if (
@@ -5219,8 +5230,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       }
       const existing = backend.listSessions(50).find((s) => s.sessionKind === 'main');
       if (existing) {
-        const detail = backend.getSession(existing.id);
-        if (detail) return detail;
+        return existing;
       }
       return backend.createSession({ title: 'Hi0', sessionKind: 'main', desktopSlot: 0 });
     },
@@ -5289,7 +5299,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const mainSession = this.getOrCreateMainSession();
       const activeSession =
         input.activeSessionId && input.activeSessionId !== 'home'
-          ? backend.getSession(input.activeSessionId)
+          ? (this.getSessionSummary?.(input.activeSessionId) ??
+            backend.getSession(input.activeSessionId))
           : null;
       // Strict guard: only an OPEN virtual task desktop (allocated slot > 0, not closed) counts
       // as an active task desktop. Legacy/closed sessions (`desktopSlot: null`) can never hijack routing.
@@ -5553,10 +5564,9 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ? Math.floor(input.imageCount)
           : undefined;
       if (!cleanText && !imageCount) return;
-      const existing = backend.getSession(sessionId);
-      if (existing && Array.isArray(existing.messages) && existing.messages.length > 0) {
+      const recentTail = this.listRecentMessages?.(sessionId, 2) ?? [];
+      if (recentTail.length > 0) {
         const now = Date.now();
-        const recentTail = existing.messages.slice(-2);
         if (
           recentTail.some(
             (m) =>

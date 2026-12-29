@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import type { FxToolResult } from '@hi0/managed-agent';
+import { ManagedSessionStore, type FxToolResult } from '@hi0/managed-agent';
 import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   convertMcpToolResponseToFxResult,
@@ -1651,7 +1651,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     }
   });
 
-  it('supports single-request POST /api/managed/sessions with initial prompt or ask, validates bad payloads without creating orphan sessions, and returns ManagedSessionDetail from POST /prompt', async () => {
+  it('supports single-request POST /api/managed/sessions with initial prompt or ask, validates bad payloads without creating orphan sessions, and returns slim ManagedSessionSummary + userMessage from POST /prompt', async () => {
     const baseDataDir = makeTempDir('single-req-data');
     const workspaceDir = makeTempDir('single-req-ws');
     let persistedBeforeTurn = false;
@@ -1760,18 +1760,16 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       session: {
         id: string;
         status: string;
-        messages: Array<{ id: string; role: string; text: string }>;
+        messages?: unknown;
       };
+      userMessage?: { id: string; role: string; text: string };
     };
     assert.equal(createPromptJson.ok, true);
     assert.equal(createPromptJson.accepted, true);
     assert.equal(createPromptJson.mode, 'prompt');
-    assert.ok(Array.isArray(createPromptJson.session.messages));
-    assert.ok(
-      createPromptJson.session.messages.some(
-        (m) => m.role === 'user' && m.text === 'Run atomic startup turn',
-      ),
-    );
+    assert.equal(createPromptJson.session.messages, undefined);
+    assert.equal(createPromptJson.userMessage?.role, 'user');
+    assert.equal(createPromptJson.userMessage?.text, 'Run atomic startup turn');
 
     const completedEv = (await sse.waitForEvent(
       (ev) => ev.type === 'turn.completed' && ev.sessionId === createPromptJson.session.id,
@@ -1779,7 +1777,7 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(persistedBeforeTurn, true);
     assert.equal(completedEv.message?.text, 'Atomic response!');
 
-    // 4. Subsequent POST /api/managed/sessions/:id/prompt also returns full ManagedSessionDetail
+    // 4. Subsequent POST /api/managed/sessions/:id/prompt returns slim ManagedSessionSummary + userMessage
     const secondPromptRes = await fetch(
       `${hub.url}/api/managed/sessions/${encodeURIComponent(createPromptJson.session.id)}/prompt`,
       {
@@ -1792,16 +1790,14 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     const secondPromptJson = (await secondPromptRes.json()) as {
       ok: boolean;
       accepted: boolean;
-      session: { messages: Array<{ role: string; text: string }> };
+      session: { id: string; messages?: unknown };
+      userMessage?: { id: string; role: string; text: string };
     };
     assert.equal(secondPromptJson.ok, true);
     assert.equal(secondPromptJson.accepted, true);
-    assert.ok(Array.isArray(secondPromptJson.session.messages));
-    assert.ok(
-      secondPromptJson.session.messages.some(
-        (m) => m.role === 'user' && m.text === 'Follow-up turn',
-      ),
-    );
+    assert.equal(secondPromptJson.session.messages, undefined);
+    assert.equal(secondPromptJson.userMessage?.role, 'user');
+    assert.equal(secondPromptJson.userMessage?.text, 'Follow-up turn');
     await sse.waitForEvent(
       (ev) =>
         ev.type === 'turn.completed' &&
@@ -1809,7 +1805,22 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
         ev.seq > completedEv.seq,
     );
 
-    // 5. Single-request create + ask
+    // Explicit GET /api/managed/sessions/:id still returns full ManagedSessionDetail
+    const detailRes = await fetch(
+      `${hub.url}/api/managed/sessions/${encodeURIComponent(createPromptJson.session.id)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      ok: boolean;
+      session: { messages: Array<{ role: string; text: string }> };
+    };
+    assert.ok(Array.isArray(detailJson.session.messages));
+    assert.ok(
+      detailJson.session.messages.some((m) => m.role === 'user' && m.text === 'Follow-up turn'),
+    );
+
+    // 5. Single-request create + ask returns slim ManagedSessionSummary
     const createAskRes = await fetch(`${hub.url}/api/managed/sessions`, {
       method: 'POST',
       headers: authHeaders,
@@ -1824,14 +1835,14 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
       mode: string;
       queryId: string;
       answer: string;
-      session: { id: string; messages: Array<{ role: string; text: string }> };
+      session: { id: string; messages?: unknown };
     };
     assert.equal(createAskJson.ok, true);
     assert.equal(createAskJson.accepted, true);
     assert.equal(createAskJson.mode, 'ask');
     assert.ok(createAskJson.queryId);
     assert.equal(createAskJson.answer, 'Instant sidecar answer.');
-    assert.ok(Array.isArray(createAskJson.session.messages));
+    assert.equal(createAskJson.session.messages, undefined);
   });
 
   it('clears the Gemini key vault and public config on DELETE /api/managed/providers/gemini', async () => {
@@ -2536,5 +2547,194 @@ describe('wland-hub Managed Agent Host & /api/managed/* REST + SSE routes', () =
     assert.equal(subJson.items.length, 1);
     assert.equal(subJson.items[0]!.sessionId, s3.id);
     assert.ok(subJson.items[0]!.snippet.includes('#ERR-9941/alpha'));
+  });
+
+  it('bounds hot-path reads in interact, appendLiveMessage, POST /prompt, POST /steer, POST /ask, and POST /interact without calling getSessionDetail', async () => {
+    const baseDataDir = makeTempDir('bounded-hot-paths-data');
+    const workspaceDir = makeTempDir('bounded-hot-paths-ws');
+
+    let releaseTurn: (() => void) | null = null;
+    let turnReleased = false;
+    const releaseTurnNow = () => {
+      turnReleased = true;
+      releaseTurn?.();
+    };
+
+    const writeSse = (res: ServerResponse, content: string) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(
+        `data: ${JSON.stringify({ id: 'chatcmpl_mock', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'gpt-5.4', choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ id: 'chatcmpl_mock', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'gpt-5.4', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.end('data: [DONE]\n\n');
+    };
+
+    const mockLlmServer = createServer(async (req, res) => {
+      if (req.method === 'POST' && req.url?.endsWith('/chat/completions')) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        if (rawBody.includes('Status check?') || rawBody.includes('<live_execution_snapshot>')) {
+          writeSse(res, 'Sidecar answer: running smoothly.');
+          return;
+        }
+        if (!turnReleased) {
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+        }
+        writeSse(res, 'Done!');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+    const llmPort = (mockLlmServer.address() as { port: number }).port;
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+
+    try {
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        'X-Hi0-Session-Token': hub.sessionToken,
+      };
+
+      const cfgRes = await fetch(`${hub.url}/api/managed/providers/config`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          provider: 'openai',
+          baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+          model: 'gpt-5.4',
+          apiKey: 'sk-bounded-hot-path-test-key',
+          effortMode: 'low',
+        }),
+      });
+      assert.equal(cfgRes.status, 200);
+
+      const mainSummary = hub.managedAgentHost.getOrCreateMainSession();
+      assert.equal((mainSummary as unknown as { messages?: unknown }).messages, undefined);
+
+      // Spy on ManagedSessionStore.prototype.getSessionDetail to ensure hot paths never call it
+      const origGetSessionDetail = ManagedSessionStore.prototype.getSessionDetail;
+      let getSessionDetailCalls = 0;
+      ManagedSessionStore.prototype.getSessionDetail = function (...args) {
+        getSessionDetailCalls += 1;
+        return origGetSessionDetail.apply(this, args);
+      };
+
+      try {
+        // 1. appendLiveMessage deduplicates within 4s using bounded listRecentMessages(2)
+        hub.managedAgentHost.appendLiveMessage?.(mainSummary.id, {
+          role: 'user',
+          text: 'Voice hello world',
+          channel: 'voice',
+        });
+        hub.managedAgentHost.appendLiveMessage?.(mainSummary.id, {
+          role: 'user',
+          text: 'Voice hello world',
+          channel: 'voice',
+        });
+        assert.equal(getSessionDetailCalls, 0, 'appendLiveMessage must not call getSessionDetail');
+
+        // 2. POST /api/managed/interact returns slim ManagedSessionSummary and avoids getSessionDetail
+        const interactRes = await fetch(`${hub.url}/api/managed/interact`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            text: 'Hello Hi0 from interact',
+            channel: 'orb',
+          }),
+        });
+        assert.equal(interactRes.status, 200);
+        const interactJson = (await interactRes.json()) as {
+          ok: boolean;
+          session: { id: string; messages?: unknown };
+          userMessage?: { id: string; text: string };
+        };
+        assert.equal(interactJson.ok, true);
+        assert.equal(interactJson.session.messages, undefined);
+        assert.equal(interactJson.userMessage?.text, 'Hello Hi0 from interact');
+        assert.equal(getSessionDetailCalls, 0, 'POST /interact must not call getSessionDetail');
+
+        // 3. POST /steer while running returns slim ManagedSessionSummary + userMessage
+        const steerRes = await fetch(
+          `${hub.url}/api/managed/sessions/${encodeURIComponent(mainSummary.id)}/steer`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ text: 'Adjust course slightly' }),
+          },
+        );
+        assert.equal(steerRes.status, 200);
+        const steerJson = (await steerRes.json()) as {
+          ok: boolean;
+          mode: string;
+          session: { id: string; messages?: unknown };
+          userMessage?: { id: string; text: string; mode?: string };
+        };
+        assert.equal(steerJson.ok, true);
+        assert.equal(steerJson.mode, 'steer');
+        assert.equal(steerJson.session.messages, undefined);
+        assert.equal(steerJson.userMessage?.text, 'Adjust course slightly');
+        assert.equal(getSessionDetailCalls, 0, 'POST /steer must not call getSessionDetail');
+
+        // 4. POST /ask while running returns slim ManagedSessionSummary
+        const askRes = await fetch(
+          `${hub.url}/api/managed/sessions/${encodeURIComponent(mainSummary.id)}/ask`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ text: 'Status check?' }),
+          },
+        );
+        assert.equal(askRes.status, 200);
+        const askJson = (await askRes.json()) as {
+          ok: boolean;
+          mode: string;
+          session: { id: string; messages?: unknown };
+        };
+        assert.equal(askJson.ok, true);
+        assert.equal(askJson.mode, 'ask');
+        assert.equal(askJson.session.messages, undefined);
+        assert.equal(getSessionDetailCalls, 0, 'POST /ask must not call getSessionDetail');
+
+        releaseTurnNow();
+      } finally {
+        ManagedSessionStore.prototype.getSessionDetail = origGetSessionDetail;
+      }
+
+      // 5. Explicit GET /api/managed/sessions/:id still returns full ManagedSessionDetail
+      // and confirms deduplicated live message (only 1 'Voice hello world')
+      const detailRes = await fetch(
+        `${hub.url}/api/managed/sessions/${encodeURIComponent(mainSummary.id)}`,
+        { headers: authHeaders },
+      );
+      assert.equal(detailRes.status, 200);
+      const detailJson = (await detailRes.json()) as {
+        ok: boolean;
+        session: { messages: Array<{ role: string; text: string }> };
+      };
+      assert.ok(Array.isArray(detailJson.session.messages));
+      const voiceDupCount = detailJson.session.messages.filter(
+        (m) => m.text === 'Voice hello world',
+      ).length;
+      assert.equal(voiceDupCount, 1, '4-second appendLiveMessage deduplication must be preserved');
+    } finally {
+      releaseTurnNow();
+      await hub.close();
+      await new Promise<void>((resolve) => mockLlmServer.close(() => resolve()));
+      rmSync(baseDataDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
   });
 });

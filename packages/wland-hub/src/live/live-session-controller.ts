@@ -370,7 +370,15 @@ export async function runLiveClientSession(
   if (bootstrapParam) {
     activeSessionId = `bootstrap_${randomUUID().slice(0, 8)}`;
   } else if (requestedSessionId) {
-    const requestedSession = deps.host.getSession(requestedSessionId);
+    const requestedSession = getSessionMeta(requestedSessionId);
+    const requestedSessionHasNoMessages = () => {
+      if (!requestedSession) return false;
+      if (deps.host.listRecentMessages) {
+        return deps.host.listRecentMessages(requestedSession.id, 1).length === 0;
+      }
+      const detail = deps.host.getSession(requestedSession.id);
+      return (detail?.messages?.length ?? 0) === 0;
+    };
     if (requestedSession?.sessionKind === 'task' && requestedSession.parentSessionId) {
       // Never allow a delegated Task Desktop URL parameter to hijack Live Voice off the unified `main` timeline
       activeSessionId = resolveMainVoiceSessionId();
@@ -379,7 +387,7 @@ export async function runLiveClientSession(
       requestedSession &&
       (requestedSession.sessionKind === 'main' ||
         isSessionBusyStatus(requestedSession.status) ||
-        (requestedSession.status === 'idle' && requestedSession.messages.length === 0))
+        (requestedSession.status === 'idle' && requestedSessionHasNoMessages()))
     ) {
       activeSessionId = requestedSession.id;
     } else {

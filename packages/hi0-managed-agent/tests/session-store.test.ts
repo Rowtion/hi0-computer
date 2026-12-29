@@ -7,6 +7,7 @@ import type { ManagedSessionEvent } from '@hi0/protocol';
 import {
   DEFAULT_AGENT_BLUEPRINT_ID,
   ManagedSessionStore,
+  SECRET_REDACTION_VERSION,
   SqliteDurableWorld,
   maskApiKey,
   openManagedSqliteDb,
@@ -3134,5 +3135,239 @@ test('ManagedSessionStore delta pruning uses partial index idx_managed_events_se
     assert.ok(nonDeltaCountRow.cnt >= 50_022);
   } finally {
     store.close();
+  }
+});
+
+test('ManagedSessionStore stamps redaction_version, migrates legacy tables, and still redacts version 0 rows on read', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-redaction-ver-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+
+  // 1. Create a legacy DB missing redaction_version on managed_messages and managed_events
+  const legacyDb = openManagedSqliteDb(dbPath);
+  try {
+    legacyDb.exec(`
+      CREATE TABLE managed_sessions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        provider TEXT NOT NULL DEFAULT 'gemini',
+        model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+        last_message_preview TEXT,
+        pending_question_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE managed_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        thought TEXT,
+        mode TEXT,
+        tool_traces_json TEXT,
+        stop_reason TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE managed_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        timestamp INTEGER NOT NULL
+      );
+    `);
+
+    const now = Date.now();
+    legacyDb
+      .prepare(
+        `INSERT INTO managed_sessions (id, agent_id, title, status, provider, model, created_at, updated_at)
+         VALUES (?, ?, ?, 'idle', 'gemini', 'gemini-2.5-flash', ?, ?)`,
+      )
+      .run('sess_legacy', DEFAULT_AGENT_BLUEPRINT_ID, 'Legacy', now, now);
+
+    // Insert unscrubbed legacy rows containing raw secret patterns
+    legacyDb
+      .prepare(
+        `INSERT INTO managed_messages (id, session_id, role, text, thought, tool_traces_json, created_at)
+         VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
+      )
+      .run(
+        'mmsg_legacy_1',
+        'sess_legacy',
+        'Leaked key sk-ant-legacy-secret-1234567890abcdef and Bearer tok_legacy_bearer_abcdef123456',
+        'Thinking about AIzaSyLegacyGoogleApiKey1234567890',
+        JSON.stringify([
+          {
+            toolCallId: 'tc_1',
+            toolName: 'bash',
+            args: { cmd: 'curl -H "Authorization: Bearer supersecret_legacy_token_9999"' },
+            resultPreview: 'ghp_1234567890abcdefghij1234567890ab',
+            status: 'completed',
+          },
+        ]),
+        now,
+      );
+
+    legacyDb
+      .prepare(
+        `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        'sess_legacy',
+        'text.delta',
+        JSON.stringify({ delta: 'Legacy event sk-proj-legacy-event-secret-9876543210' }),
+        now,
+      );
+  } finally {
+    legacyDb.close();
+  }
+
+  // 2. Open with ManagedSessionStore -> additive migration adds redaction_version DEFAULT 0
+  const store = new ManagedSessionStore({ dbPath });
+  try {
+    const legacyMsgVer = store.db
+      .prepare('SELECT redaction_version FROM managed_messages WHERE id = ?')
+      .get('mmsg_legacy_1') as { redaction_version: number };
+    assert.equal(legacyMsgVer.redaction_version, 0);
+
+    const legacyEvtVer = store.db
+      .prepare('SELECT redaction_version FROM managed_events WHERE session_id = ? LIMIT 1')
+      .get('sess_legacy') as { redaction_version: number };
+    assert.equal(legacyEvtVer.redaction_version, 0);
+
+    // Reading legacy version 0 message row must still redact all regex patterns
+    const messages = store.listMessages('sess_legacy');
+    assert.equal(messages.length, 1);
+    const hydrated = messages[0]!;
+    assert.ok(!hydrated.text.includes('sk-ant-legacy-secret-1234567890abcdef'));
+    assert.ok(!hydrated.text.includes('tok_legacy_bearer_abcdef123456'));
+    assert.ok(hydrated.text.includes('[REDACTED]'));
+    assert.ok(!hydrated.thought?.includes('AIzaSyLegacyGoogleApiKey1234567890'));
+    assert.ok(hydrated.thought?.includes('[REDACTED]'));
+    const traceJson = JSON.stringify(hydrated.toolTraces ?? []);
+    assert.ok(!traceJson.includes('supersecret_legacy_token_9999'));
+    assert.ok(!traceJson.includes('ghp_1234567890abcdefghij1234567890ab'));
+
+    // Reading legacy version 0 event row must still redact all regex patterns
+    const events = store.listEventsAfter(0, 'sess_legacy', 50);
+    assert.equal(events.length, 1);
+    assert.ok(!JSON.stringify(events[0]).includes('sk-proj-legacy-event-secret-9876543210'));
+    assert.ok(JSON.stringify(events[0]).includes('[REDACTED]'));
+
+    // 3. New writes are stamped with SECRET_REDACTION_VERSION
+    const freshMsg = store.appendMessage({
+      sessionId: 'sess_legacy',
+      role: 'user',
+      text: 'Fresh message with sk-ant-fresh-write-1234567890abcdef',
+    });
+    const freshMsgVer = store.db
+      .prepare('SELECT redaction_version FROM managed_messages WHERE id = ?')
+      .get(freshMsg.id) as { redaction_version: number };
+    assert.equal(freshMsgVer.redaction_version, SECRET_REDACTION_VERSION);
+    assert.ok(!freshMsg.text.includes('sk-ant-fresh-write-1234567890abcdef'));
+
+    const freshEvt = store.appendEvent({
+      type: 'turn.heartbeat',
+      sessionId: 'sess_legacy',
+      turnId: 't_fresh',
+      phase: 'thinking',
+      elapsedMs: 100,
+    });
+    const freshEvtVer = store.db
+      .prepare('SELECT redaction_version FROM managed_events WHERE seq = ?')
+      .get(freshEvt.seq) as { redaction_version: number };
+    assert.equal(freshEvtVer.redaction_version, SECRET_REDACTION_VERSION);
+
+    const freshDeltaEvt = store.appendEvent({
+      type: 'text.delta',
+      sessionId: 'sess_legacy',
+      turnId: 't_fresh',
+      delta: 'Fresh event with sk-proj-fresh-event-1234567890abcdef',
+    });
+    assert.ok(!JSON.stringify(freshDeltaEvt).includes('sk-proj-fresh-event-1234567890abcdef'));
+  } finally {
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('ManagedSessionStore redacts newly added provider_credentials API keys when reading rows at current redaction_version', () => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'hi0-session-store-rotated-key-'));
+  const dbPath = join(rootDir, 'managed-agent.sqlite');
+  const store = new ManagedSessionStore({ dbPath });
+  try {
+    const session = store.createSession({ title: 'Key rotation test' });
+    // Choose a token that does NOT match any built-in regex shape (custom opaque provider secret)
+    const futureOpaqueKey = 'opaque-custom-provider-key-rotation-778899';
+
+    // Persist message & event BEFORE the key is stored in provider_credentials
+    const storedMsg = store.appendMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      text: `Earlier output mentioned ${futureOpaqueKey} before it was configured`,
+      thought: `Internal note ${futureOpaqueKey}`,
+      toolTraces: [
+        {
+          callId: 'tc_rot_1',
+          toolName: 'read_file',
+          status: 'completed',
+          startedAt: 100,
+          endedAt: 120,
+          outputPreview: `file contained ${futureOpaqueKey}`,
+        },
+      ],
+    });
+    const storedEvt = store.appendEvent({
+      type: 'turn.completed',
+      sessionId: session.id,
+      turnId: 'turn_rot_1',
+      stopReason: 'end_turn',
+      message: {
+        id: storedMsg.id,
+        sessionId: session.id,
+        role: 'assistant',
+        text: `Event payload with ${futureOpaqueKey}`,
+        createdAt: Date.now(),
+      },
+    });
+
+    // Confirm both rows are stamped with SECRET_REDACTION_VERSION
+    const msgVer = store.db
+      .prepare('SELECT redaction_version FROM managed_messages WHERE id = ?')
+      .get(storedMsg.id) as { redaction_version: number };
+    const evtVer = store.db
+      .prepare('SELECT redaction_version FROM managed_events WHERE seq = ?')
+      .get(storedEvt.seq) as { redaction_version: number };
+    assert.equal(msgVer.redaction_version, SECRET_REDACTION_VERSION);
+    assert.equal(evtVer.redaction_version, SECRET_REDACTION_VERSION);
+
+    // Now add the opaque key into provider_credentials
+    store.updateProviderConfig({
+      activeProvider: 'openai',
+      apiKey: futureOpaqueKey,
+    });
+
+    // Reading the already-versioned message & event must STILL redact the newly added credential
+    const readMsgs = store.listMessages(session.id);
+    assert.equal(readMsgs.length, 1);
+    assert.ok(!readMsgs[0]!.text.includes(futureOpaqueKey));
+    assert.ok(readMsgs[0]!.text.includes('[REDACTED]'));
+    assert.ok(!readMsgs[0]!.thought?.includes(futureOpaqueKey));
+    assert.ok(!JSON.stringify(readMsgs[0]!.toolTraces ?? []).includes(futureOpaqueKey));
+
+    const recentMsgs = store.listRecentMessages(session.id, 2);
+    assert.ok(!recentMsgs[0]!.text.includes(futureOpaqueKey));
+
+    const readEvents = store.listEventsAfter(0, session.id, 50);
+    const completedEv = readEvents.find((e) => e.seq === storedEvt.seq);
+    assert.ok(completedEv);
+    assert.ok(!JSON.stringify(completedEv).includes(futureOpaqueKey));
+    assert.ok(JSON.stringify(completedEv).includes('[REDACTED]'));
+  } finally {
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
   }
 });

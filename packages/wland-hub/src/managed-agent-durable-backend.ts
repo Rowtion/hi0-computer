@@ -54,6 +54,7 @@ import {
   MAX_CONCURRENT_TASK_DESKTOPS,
   type ManagedAskResponse,
   type ManagedInputMode,
+  type ManagedMessage,
   type ManagedProviderId,
   type ManagedSessionKind,
   type ManagedSessionStatus,
@@ -1458,7 +1459,7 @@ export function createDurableManagedAgentBackend(
     getOrCreateMainSession() {
       const main = store.getOrCreateMainSession();
       existingSessionIds.add(main.id);
-      return store.getSessionDetail(main.id)!;
+      return main;
     },
 
     listOpenTaskDesktops(limit) {
@@ -1589,7 +1590,7 @@ export function createDurableManagedAgentBackend(
         answer: outcome.answer,
         durationMs: outcome.durationMs,
         ...(outcome.activeTurnId ? { activeTurnId: outcome.activeTurnId } : {}),
-        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId) ?? existing,
+        session: store.getSession(sessionId) ?? existing,
       };
     },
 
@@ -1668,7 +1669,7 @@ export function createDurableManagedAgentBackend(
           mode: 'queued',
           queued: true,
           task,
-          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId) ?? existing,
+          session: store.getSession(sessionId) ?? existing,
         };
       }
       const messageId = `mmsg_${randomBytes(12).toString('hex')}`;
@@ -1678,6 +1679,7 @@ export function createDurableManagedAgentBackend(
       }
 
       let submitted;
+      let appendedUserMsg: ManagedMessage | undefined;
       try {
         if (!isRunning) {
           const userMsg = store.appendMessage({
@@ -1688,6 +1690,7 @@ export function createDurableManagedAgentBackend(
             mode: requestedMode === 'followup' ? 'followup' : requestedMode === 'steer' ? 'steer' : 'prompt',
             ...(driverImages && driverImages.length > 0 ? { imageCount: driverImages.length } : {}),
           });
+          appendedUserMsg = userMsg;
           turnState.rememberUserMessage(sessionId, messageId, userMsg);
 
           const activeCreds = store.getProviderCredentials();
@@ -1726,7 +1729,7 @@ export function createDurableManagedAgentBackend(
       }
 
       if (submitted.action === 'steered') {
-        store.appendMessage({
+        const steerMsg = store.appendMessage({
           id: submitted.messageId,
           sessionId,
           role: 'user',
@@ -1737,7 +1740,8 @@ export function createDurableManagedAgentBackend(
         return {
           accepted: true,
           mode: 'steer',
-          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
+          session: store.getSession(sessionId) ?? existing,
+          userMessage: steerMsg,
         };
       }
 
@@ -1754,14 +1758,16 @@ export function createDurableManagedAgentBackend(
         return {
           accepted: true,
           mode: 'followup',
-          session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
+          session: store.getSession(sessionId) ?? existing,
+          userMessage: queuedMsg,
         };
       }
 
       return {
         accepted: true,
         mode: 'prompt',
-        session: store.getSessionDetail(sessionId) ?? store.getSession(sessionId)!,
+        session: store.getSession(sessionId) ?? existing,
+        ...(appendedUserMsg ? { userMessage: appendedUserMsg } : {}),
       };
     },
 

@@ -5,6 +5,7 @@ import {
   askManagedSession,
   computeNextRunningTurnPollDelayMs,
   computeSseReconnectDelayMs,
+  fetchManagedSessionDetail,
   getManagedAgentSnapshot,
   resetManagedAgentStoreForTest,
   RUNNING_TURN_POLL_INITIAL_INTERVAL_MS,
@@ -860,4 +861,169 @@ test('before-and-after benchmark records baseline vs. post-fix HTTP request coun
   assert.equal(benchmark.turnCompletionRefetches.postFix, 0);
 
   resetManagedAgentStoreForTest();
+});
+
+test('sendManagedPrompt merges slim ManagedSessionSummary and userMessage from POST /prompt without extra GET refetch or message loss', async () => {
+  const restoreShims = installBrowserShims();
+  resetManagedAgentStoreForTest();
+
+  const requests: Array<{ method: string; url: string }> = [];
+  const origFetch = globalThis.fetch;
+
+  const existingDetail = {
+    id: 'sess_slim_prompt',
+    agentId: 'default-operator',
+    title: 'Long Session',
+    status: 'idle' as const,
+    provider: 'gemini' as const,
+    model: 'gemini-2.5-flash',
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    messages: [
+      {
+        id: 'mmsg_hist_1',
+        sessionId: 'sess_slim_prompt',
+        role: 'user' as const,
+        text: 'Earlier user message',
+        createdAt: 1_100,
+      },
+      {
+        id: 'mmsg_hist_2',
+        sessionId: 'sess_slim_prompt',
+        role: 'assistant' as const,
+        text: 'Earlier assistant reply',
+        createdAt: 1_200,
+      },
+    ],
+  };
+
+  let promptCallCount = 0;
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    requests.push({ method, url });
+
+    if (method === 'GET' && url.endsWith('/api/managed/sessions/sess_slim_prompt')) {
+      return new Response(JSON.stringify({ ok: true, session: existingDetail }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (method === 'POST' && url.endsWith('/api/managed/sessions/sess_slim_prompt/prompt')) {
+      promptCallCount += 1;
+      if (promptCallCount === 1) {
+        // Slim ManagedSessionSummary (no messages array) + userMessage
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            accepted: true,
+            mode: 'prompt',
+            session: {
+              id: 'sess_slim_prompt',
+              agentId: 'default-operator',
+              title: 'Long Session',
+              status: 'running',
+              provider: 'gemini',
+              model: 'gemini-2.5-flash',
+              lastMessagePreview: 'Next turn prompt',
+              createdAt: 1_000,
+              updatedAt: 3_000,
+            },
+            userMessage: {
+              id: 'mmsg_server_3',
+              sessionId: 'sess_slim_prompt',
+              role: 'user',
+              text: 'Next turn prompt',
+              mode: 'prompt',
+              createdAt: 3_000,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      // Second call: queued prompt returns slim summary without userMessage
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          accepted: true,
+          mode: 'queued',
+          queued: true,
+          task: {
+            id: 'task_q_1',
+            sessionId: 'sess_slim_prompt',
+            title: 'Queued follow-up',
+            prompt: 'Queued follow-up',
+            priority: 'MEDIUM',
+            status: 'queued',
+            queuedAt: 4_000,
+            createdAt: 4_000,
+            updatedAt: 4_000,
+          },
+          session: {
+            id: 'sess_slim_prompt',
+            agentId: 'default-operator',
+            title: 'Long Session',
+            status: 'running',
+            provider: 'gemini',
+            model: 'gemini-2.5-flash',
+            lastMessagePreview: 'Next turn prompt',
+            createdAt: 1_000,
+            updatedAt: 4_000,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  globalThis.fetch = mockFetch;
+
+  try {
+    // 1. Hydrate existing session once
+    await fetchManagedSessionDetail('sess_slim_prompt', mockFetch);
+    requests.length = 0;
+
+    // 2. Submit prompt -> server returns slim summary + userMessage
+    const updated = await sendManagedPrompt('Next turn prompt', 'prompt', {
+      sessionId: 'sess_slim_prompt',
+      fetchImpl: mockFetch,
+    });
+    assert.ok(updated);
+    assert.equal(updated.status, 'running');
+    assert.equal(updated.messages.length, 3);
+    assert.equal(updated.messages[0]?.id, 'mmsg_hist_1');
+    assert.equal(updated.messages[1]?.id, 'mmsg_hist_2');
+    assert.equal(updated.messages[2]?.id, 'mmsg_server_3');
+    assert.equal(updated.messages[2]?.text, 'Next turn prompt');
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      ['POST /api/managed/sessions/sess_slim_prompt/prompt'],
+      'POST /prompt with slim summary must not trigger an extra GET /api/managed/sessions/:id',
+    );
+
+    // 3. Submit queued prompt -> optimistic message is stripped, prior 3 messages preserved
+    requests.length = 0;
+    const queuedResult = await sendManagedPrompt('Queued follow-up', 'prompt', {
+      sessionId: 'sess_slim_prompt',
+      fetchImpl: mockFetch,
+    });
+    assert.ok(queuedResult);
+    assert.equal(queuedResult.messages.length, 3);
+    assert.ok(!queuedResult.messages.some((m) => m.text === 'Queued follow-up'));
+    assert.equal(getManagedAgentSnapshot().queuedTasks.length, 1);
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      ['POST /api/managed/sessions/sess_slim_prompt/prompt'],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    restoreShims();
+    resetManagedAgentStoreForTest();
+  }
 });
