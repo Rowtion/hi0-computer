@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
+  resolveOnboardingGeminiModel,
   runDirectWakeWithGeminiActivation,
   saveOnboardingGeminiKey,
 } from '../src/onboarding/gemini-key-save';
@@ -95,6 +96,54 @@ test('Hi0Onboarding Act 0 handleVerifyGeminiKeyAndWake uses saveOnboardingGemini
     1,
     'handleVerifyGeminiKeyAndWake must call /api/gemini/key at most once',
   );
+  assert.ok(
+    fnBody.includes('resolveOnboardingGeminiModel(') && fnBody.includes('keyData.discoveredModels'),
+    'handleVerifyGeminiKeyAndWake must reuse discoveredModels from /api/gemini/key before falling back to fetchManagedProviderModels',
+  );
+});
+
+test('resolveOnboardingGeminiModel skips fallback probe when /api/gemini/key returns discoveredModels', async () => {
+  let fallbackCalls = 0;
+  const fallbackFetch = async () => {
+    fallbackCalls += 1;
+    return { ok: true, models: [{ id: 'gemini-2.5-flash' }] };
+  };
+
+  const publicModel = await resolveOnboardingGeminiModel(
+    ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    fallbackFetch,
+  );
+  assert.equal(publicModel, 'gemini-2.5-pro');
+  assert.equal(fallbackCalls, 0);
+
+  const internalModel = await resolveOnboardingGeminiModel(
+    ['gemini-4-neon', 'gemini-2.5-pro'],
+    fallbackFetch,
+  );
+  assert.equal(internalModel, 'auto');
+  assert.equal(fallbackCalls, 0);
+});
+
+test('resolveOnboardingGeminiModel falls back to fetchManagedProviderModels when discoveredModels is absent or empty', async () => {
+  let fallbackCalls = 0;
+  const fallbackFetch = async () => {
+    fallbackCalls += 1;
+    return { ok: true, models: [{ id: 'gemini-2.5-flash' }, { id: 'gemini-3-pro' }] };
+  };
+
+  const whenUndefined = await resolveOnboardingGeminiModel(undefined, fallbackFetch);
+  assert.equal(whenUndefined, 'gemini-3-pro');
+  assert.equal(fallbackCalls, 1);
+
+  const whenEmpty = await resolveOnboardingGeminiModel([], fallbackFetch);
+  assert.equal(whenEmpty, 'gemini-3-pro');
+  assert.equal(fallbackCalls, 2);
+
+  const whenFallbackFails = await resolveOnboardingGeminiModel([], async () => ({
+    ok: false,
+    models: [],
+  }));
+  assert.equal(whenFallbackFails, 'gemini-2.5-pro');
 });
 
 test('runDirectWakeWithGeminiActivation resolves a public model and activates Gemini when active provider is unconfigured', async () => {

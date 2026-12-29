@@ -1307,7 +1307,7 @@ export function createDurableManagedAgentBackend(
           ? targetProvider
           : undefined);
 
-      return store.updateProviderConfig({
+      const updated = store.updateProviderConfig({
         provider: targetProvider,
         ...(nextActive !== undefined ? { activeProvider: nextActive } : {}),
         ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -1320,6 +1320,18 @@ export function createDurableManagedAgentBackend(
         ...(patch.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(patch.effortMode !== undefined ? { effortMode: patch.effortMode } : {}),
       });
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        return store.recordProviderProbe(targetProvider, {
+          models: patch.discoveredModels,
+          ...(patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? { modelInfos: patch.discoveredModelInfos }
+            : {}),
+          ...(typeof patch.latencyMs === 'number' && patch.latencyMs > 0
+            ? { latencyMs: patch.latencyMs }
+            : {}),
+        });
+      }
+      return updated;
     },
 
     async upsertCustomProfile(input) {

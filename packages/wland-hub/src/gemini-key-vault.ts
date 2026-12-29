@@ -12,6 +12,7 @@ import {
   maskApiKey,
   type ProviderSecretStore,
 } from '@hi0/managed-agent';
+import type { ManagedModelInfo } from '@hi0/protocol';
 import { raceWithTimeout } from './async-timeout.js';
 import { proxyFetch } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
@@ -50,6 +51,7 @@ export type GeminiKeyValidationResult =
       latencyMs: number;
       modelsCount: number;
       discoveredModels: string[];
+      discoveredModelInfos: ManagedModelInfo[];
     }
   | {
       ok: false;
@@ -219,17 +221,19 @@ export async function validateGeminiApiKey(
     if (res.ok) {
       const payload = (await res.json().catch(() => ({}))) as { models?: unknown[] };
       const modelsCount = Array.isArray(payload?.models) ? payload.models.length : 0;
-      const discoveredModels = extractModelInfosFromPayload(
+      const discoveredModelInfos = extractModelInfosFromPayload(
         payload,
         'gemini',
         undefined,
         'live',
-      ).map((info) => info.id);
+      );
+      const discoveredModels = discoveredModelInfos.map((info) => info.id);
       return {
         ok: true,
         latencyMs,
         modelsCount,
         discoveredModels,
+        discoveredModelInfos,
       };
     }
 
