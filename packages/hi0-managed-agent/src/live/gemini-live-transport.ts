@@ -404,6 +404,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private lastAudioInputAt = 0;
   private lastVideoInputAt = 0;
   private webrtcHandshakeEpoch = 0;
+  private attachedWebRtcBridgeEpoch: number | null = null;
   private currentOutputSampleRateHz = GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
   private activeVisualOutput: LiveVisualOutputPayload | null = null;
   private abortCleanup: (() => void) | null = null;
@@ -1007,9 +1008,22 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
    */
   attachWebRtcDataChannelBridge(
     sendJson: (payload: Record<string, unknown>) => boolean,
-    options?: { emitReady?: boolean },
+    options?: { emitReady?: boolean; handshakeEpoch?: number },
   ): void {
     if (this.isTearingDown()) {
+      return;
+    }
+    const bridgeEpoch =
+      typeof options?.handshakeEpoch === 'number' &&
+      Number.isInteger(options.handshakeEpoch) &&
+      options.handshakeEpoch > 0
+        ? options.handshakeEpoch
+        : null;
+    if (
+      bridgeEpoch !== null &&
+      this.attachedWebRtcBridgeEpoch !== null &&
+      bridgeEpoch < this.attachedWebRtcBridgeEpoch
+    ) {
       return;
     }
     this.cleanupSocketOnly();
@@ -1019,6 +1033,9 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.activeTransportKind = 'webrtc';
     this.activeMode = 'interactions_live';
     this.externalEventSender = sendJson;
+    if (bridgeEpoch !== null) {
+      this.attachedWebRtcBridgeEpoch = bridgeEpoch;
+    }
     this.lifecycleState = 'connected';
 
     if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
@@ -1036,6 +1053,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   /** Resets WebRTC bridge state silently (e.g. before falling back to WebSocket transport). */
   resetWebRtcBridgeOnly(): void {
     this.webrtcHandshakeEpoch += 1;
+    this.attachedWebRtcBridgeEpoch = null;
     this.externalEventSender = null;
     this.activeTransportKind = 'websocket';
     if (!this.isTearingDown()) {
@@ -1045,8 +1063,41 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   }
 
   /** Feeds a JSON event received on the browser's `"events"` RTCDataChannel into the unified handler. */
-  handleExternalUpstreamEvent(msg: Record<string, unknown>): void {
-    if (this.isTearingDown() || this.activeTransportKind !== 'webrtc') return;
+  handleExternalUpstreamEvent(
+    msg: Record<string, unknown>,
+    options?: { handshakeEpoch?: number; interactionId?: string },
+  ): void {
+    if (
+      this.isTearingDown() ||
+      this.activeTransportKind !== 'webrtc' ||
+      !this.externalEventSender
+    ) {
+      return;
+    }
+    const msgEpoch =
+      typeof options?.handshakeEpoch === 'number' &&
+      Number.isInteger(options.handshakeEpoch) &&
+      options.handshakeEpoch > 0
+        ? options.handshakeEpoch
+        : null;
+    if (
+      msgEpoch !== null &&
+      this.attachedWebRtcBridgeEpoch !== null &&
+      msgEpoch !== this.attachedWebRtcBridgeEpoch
+    ) {
+      return;
+    }
+    const envelopeInteractionId =
+      typeof options?.interactionId === 'string' && options.interactionId.trim()
+        ? options.interactionId.trim()
+        : null;
+    if (
+      envelopeInteractionId &&
+      this.interactionId &&
+      envelopeInteractionId !== this.interactionId
+    ) {
+      return;
+    }
     this.handleUpstreamEvent(msg);
   }
 
@@ -2212,6 +2263,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     if (eventType === 'interaction.requires_reconnection') {
       if (this.activeTransportKind === 'webrtc') {
         if (this.interactionId) {
+          this.externalEventSender = null;
+          this.lifecycleState = 'connecting';
           this.options.onWebRtcRenegotiate?.({
             interactionId: this.interactionId,
             model: this.activeModel,
@@ -2230,6 +2283,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         eventType === 'interaction.cancelled' ||
         eventType === 'interaction.canceled')
     ) {
+      const eventInteractionId =
+        typeof msg.interaction_id === 'string' && msg.interaction_id.trim()
+          ? msg.interaction_id.trim()
+          : typeof msg.interactionId === 'string' && msg.interactionId.trim()
+            ? msg.interactionId.trim()
+            : null;
+      if (eventInteractionId && this.interactionId && eventInteractionId !== this.interactionId) {
+        return;
+      }
       this.emitDeduplicatedUsage(msg, sessionId);
       if (eventType === 'interaction.completed') {
         this.receivedTerminalUsage = true;
@@ -3814,6 +3876,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
   async detach(): Promise<void> {
     this.webrtcHandshakeEpoch += 1;
+    this.attachedWebRtcBridgeEpoch = null;
     const prevState = this.lifecycleState;
     const prevSessionId = this.attachedOptions?.sessionId;
     this.lifecycleState = 'detaching';

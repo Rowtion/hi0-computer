@@ -186,12 +186,23 @@ export class GeminiLiveWebRtcClient {
   async renegotiate(params: {
     interactionId: string;
     announcePrompt?: string;
+    handshakeEpoch?: number;
   }): Promise<void> {
     if (this.closed) return;
+    const targetEpoch =
+      typeof params.handshakeEpoch === 'number' &&
+      Number.isInteger(params.handshakeEpoch) &&
+      params.handshakeEpoch > 0
+        ? params.handshakeEpoch
+        : undefined;
+    if (targetEpoch !== undefined && targetEpoch < this.generation) {
+      return;
+    }
     this.pendingAnnouncePrompt = params.announcePrompt;
     await this.beginNegotiation({
       interactionId: params.interactionId,
       renegotiated: true,
+      ...(targetEpoch !== undefined ? { minHandshakeEpoch: targetEpoch } : {}),
     });
   }
 
@@ -454,10 +465,21 @@ export class GeminiLiveWebRtcClient {
   private async beginNegotiation(params: {
     interactionId?: string;
     renegotiated: boolean;
+    minHandshakeEpoch?: number;
   }): Promise<void> {
-    const myGen = ++this.generation;
+    const minEpoch =
+      typeof params.minHandshakeEpoch === 'number' &&
+      Number.isInteger(params.minHandshakeEpoch) &&
+      params.minHandshakeEpoch > 0
+        ? params.minHandshakeEpoch
+        : 0;
+    const myGen = Math.max(this.generation + 1, minEpoch);
+    this.generation = myGen;
     this.teardownPeerConnectionOnly(params.renegotiated);
     this.currentAttemptRenegotiated = params.renegotiated;
+    if (params.interactionId) {
+      this.currentInteractionId = params.interactionId;
+    }
 
     const factory =
       this.opts.peerConnectionFactory ??
@@ -512,6 +534,7 @@ export class GeminiLiveWebRtcClient {
         this.pendingAnnouncePrompt = undefined;
         this.opts.sendSignaling({
           type: 'webrtc.connected',
+          handshakeEpoch: myGen,
           interactionId: this.currentInteractionId,
           ...(announcePrompt ? { announcePrompt } : {}),
         });
@@ -541,6 +564,8 @@ export class GeminiLiveWebRtcClient {
             this.opts.onServerEvent?.(event);
             this.opts.sendSignaling({
               type: 'webrtc.dc_event',
+              handshakeEpoch: myGen,
+              interactionId: this.currentInteractionId,
               event,
             });
           }
