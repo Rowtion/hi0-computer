@@ -1500,6 +1500,8 @@ export class ArtifactStore {
     };
 
     atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    this.setCachedMeta(artDir, nextMeta);
     this.clearThumbnail(id);
     return {
       artifact: nextMeta,
