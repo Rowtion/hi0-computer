@@ -51,19 +51,33 @@ body,
 
 :root {
   --hi0-macos-titlebar-inset: 0px;
+  --hi0-shell-safe-top: 0px;
+  --hi0-shell-safe-right: 0px;
+  --hi0-shell-safe-left: 0px;
 }
 
 :root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) {
   --hi0-macos-titlebar-inset: 28px;
+  --hi0-shell-safe-top: var(--hi0-macos-titlebar-inset);
+  --hi0-shell-safe-left: 78px;
+  --hi0-shell-safe-right: 0px;
 }
 
 :root[data-hi0-fullscreen='true'] {
   --hi0-macos-titlebar-inset: 0px;
+  --hi0-shell-safe-top: 0px;
+  --hi0-shell-safe-right: 0px;
+  --hi0-shell-safe-left: 0px;
 }
 
 @media (display-mode: fullscreen) {
-  :root {
+  :root,
+  :root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']),
+  :root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) {
     --hi0-macos-titlebar-inset: 0px;
+    --hi0-shell-safe-top: 0px;
+    --hi0-shell-safe-right: 0px;
+    --hi0-shell-safe-left: 0px;
   }
 }
 

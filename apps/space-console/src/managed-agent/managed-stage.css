@@ -305,6 +305,10 @@
   font-family: var(--font-ui);
 }
 
+:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-spirit-text-receipt[data-placement='top'] {
+  margin-top: var(--hi0-win-caption-height);
+}
+
 @media (min-width: 1120px) {
   .hi0-spirit-text-receipt[data-placement='top']:not([data-occluded='true']) {
     left: 340px;

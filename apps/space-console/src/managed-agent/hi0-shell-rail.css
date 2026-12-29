@@ -119,6 +119,7 @@
 }
 
 .hi0-m3-rail[data-shell-layout='docked'][data-shell-edge='right'] .hi0-m3-rail__surface {
+  padding-top: calc(16px + var(--hi0-shell-safe-top, 0px));
   border-right: 0;
   border-left: 1px solid var(--hi0-shell-rail-border);
 }

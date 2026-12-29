@@ -11,7 +11,7 @@
   position: fixed;
   top: 12px;
   left: 84px;
-  right: 84px;
+  right: max(84px, calc(var(--hi0-shell-safe-right, 0px) + 12px));
   z-index: 4565;
   display: flex;
   justify-content: center;
@@ -646,7 +646,11 @@
 
 .hi0-mission-band {
   width: 100%;
-  padding: 20px 28px 18px;
+  padding:
+    calc(20px + var(--hi0-shell-safe-top, 0px))
+    calc(28px + var(--hi0-shell-safe-right, 0px))
+    18px
+    calc(28px + var(--hi0-shell-safe-left, 0px));
   box-sizing: border-box;
   background: var(--hi0-os-surface-bg);
   border-bottom: 1px solid var(--hi0-os-surface-border);
