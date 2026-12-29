@@ -1,4 +1,5 @@
 import { createReadStream, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, posix } from 'node:path';
 import { pipeline } from 'node:stream';
@@ -420,7 +421,17 @@ export class ArtifactHttpController {
       return true;
     }
 
-    this.handleArtifactFile(req, res, url, parsedRef, subPath || ARTIFACT_PAGE_FILE);
+    void this.handleArtifactFile(req, res, url, parsedRef, subPath || ARTIFACT_PAGE_FILE).catch((err) => {
+      if (!res.headersSent) {
+        sendJsonResponse(res, 500, {
+          ok: false,
+          code: 'upstream_error',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
+      }
+    });
     return true;
   }
 
@@ -525,13 +536,13 @@ export class ArtifactHttpController {
     else res.end(buf);
   }
 
-  private handleArtifactFile(
+  private async handleArtifactFile(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
     ref: { id: string; version?: number },
     relPath: string,
-  ): void {
+  ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
@@ -555,9 +566,9 @@ export class ArtifactHttpController {
       return;
     }
 
-    const read = this.deps.store.readVersionFile(ref.id, ref.version, relPath);
-    if (!read.ok) {
-      sendJsonResponse(res, 404, { ok: false, error: read.error });
+    const resolved = await this.deps.store.resolveVersionFileAsync(ref.id, ref.version, relPath);
+    if (!resolved.ok) {
+      sendJsonResponse(res, 404, { ok: false, error: resolved.error });
       return;
     }
 
@@ -567,19 +578,40 @@ export class ArtifactHttpController {
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
     const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
 
+    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
+    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
+
     const isHtml =
       relPath === ARTIFACT_PAGE_FILE ||
       lowerRel.endsWith('.html') ||
       lowerRel.endsWith('.htm');
 
-    let payloadBuf = read.data;
-    let contentType = lookupStaticMime(relPath);
+    const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+        'Content-Length': String(contentLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
+        'Vary': 'Accept, Sec-Fetch-Mode',
+        'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'ETag': `"${ref.id}-v${resolved.version.n}"`,
+      };
+      if (isActiveXmlOrSvgMimeType(contentType)) {
+        headers['Content-Security-Policy'] =
+          `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+      } else if (extraAncestors.length > 0) {
+        headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
+      }
+      return headers;
+    };
 
     if (isHtml) {
-      let htmlOut = read.data.toString('utf8');
+      let htmlOut = await readFile(resolved.absPath, 'utf8');
       // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
       if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
-        const resolvedRef = this.deps.getAgentReference(ref.id, read.version.n);
+        const resolvedRef = this.deps.getAgentReference(ref.id, resolved.version.n);
         if (resolvedRef) {
           htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
             referenceMd: resolvedRef.markdown,
@@ -597,24 +629,34 @@ export class ArtifactHttpController {
         const apiBase = `/a/${ref.version ? `${ref.id}@${ref.version}` : ref.id}/_api`;
         htmlOut = injectArtifactRuntime(htmlOut, {
           artifactId: ref.id,
-          version: read.version.n,
+          version: resolved.version.n,
           apiBase,
           pageToken: this.deps.store.mintPageToken(ref.id),
-          capabilities: read.version.capabilities ?? {},
+          capabilities: resolved.version.capabilities ?? {},
           theme: effectiveTheme,
         });
       }
-      payloadBuf = Buffer.from(htmlOut, 'utf8');
-      contentType = 'text/html; charset=utf-8';
-    } else if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
-      const cacheKey = `${ref.id}@${read.version.n}:${relPath}`;
-      const cachedJs = this.transpiledScriptCache.get(cacheKey);
-      if (cachedJs) {
+      const payloadBuf = Buffer.from(htmlOut, 'utf8');
+      const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
+      headers['Content-Security-Policy'] =
+        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
+      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+
+      res.writeHead(200, headers);
+      if (method === 'HEAD') res.end();
+      else res.end(payloadBuf);
+      return;
+    }
+
+    if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
+      const cacheKey = `${ref.id}@${resolved.version.n}:${relPath}`;
+      let payloadBuf = this.transpiledScriptCache.get(cacheKey);
+      if (payloadBuf) {
         this.transpiledScriptCache.delete(cacheKey);
-        this.transpiledScriptCache.set(cacheKey, cachedJs);
-        payloadBuf = cachedJs;
+        this.transpiledScriptCache.set(cacheKey, payloadBuf);
       } else {
-        const compiled = transformArtifactScript(relPath, read.data.toString('utf8'));
+        const sourceText = await readFile(resolved.absPath, 'utf8');
+        const compiled = transformArtifactScript(relPath, sourceText);
         if (!compiled.ok) {
           sendJsonResponse(res, 422, { ok: false, error: compiled.error });
           return;
@@ -626,38 +668,24 @@ export class ArtifactHttpController {
         }
         this.transpiledScriptCache.set(cacheKey, payloadBuf);
       }
-      contentType = 'text/javascript; charset=utf-8';
+      const headers = buildHeaders('text/javascript; charset=utf-8', payloadBuf.byteLength);
+      res.writeHead(200, headers);
+      if (method === 'HEAD') res.end();
+      else res.end(payloadBuf);
+      return;
     }
 
-    const headers: Record<string, string> = {
-      'Content-Type': contentType,
-      'Content-Length': String(payloadBuf.byteLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${read.version.n}"`,
-    };
-
-    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
-    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
-
-    if (isHtml) {
-      headers['Content-Security-Policy'] =
-        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
-      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
-    } else if (isActiveXmlOrSvgMimeType(contentType)) {
-      headers['Content-Security-Policy'] =
-        `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
-    } else if (extraAncestors.length > 0) {
-      headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
-    }
-
+    const headers = buildHeaders(lookupStaticMime(relPath), resolved.size);
     res.writeHead(200, headers);
-    if (method === 'HEAD') res.end();
-    else res.end(payloadBuf);
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+    pipeline(createReadStream(resolved.absPath), res, (err) => {
+      if (err && !res.destroyed) {
+        res.destroy();
+      }
+    });
   }
 
   private async handleApi(
@@ -668,7 +696,7 @@ export class ArtifactHttpController {
     apiPath: string,
   ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const meta = this.deps.store.get(ref.id);
+    const meta = await this.deps.store.getAsync(ref.id);
     const ver = meta ? this.deps.store.getVersion(meta, ref.version) : null;
     if (!meta || !ver) {
       sendJsonResponse(res, 404, { ok: false, code: 'revoked', error: 'Artifact not found' });
