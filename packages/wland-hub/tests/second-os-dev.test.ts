@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { ArtifactBackendSupervisor } from '../src/artifacts/artifact-backend-supervisor.ts';
 import {
   DevPortProxyManager,
   isValidDevPort,
@@ -1255,5 +1256,632 @@ test('DevPortProxyManager allocates dedicated tunnels for handlePortlessUpgrade 
     hostServer.closeAllConnections?.();
     await new Promise<void>((r) => hostServer.close(() => r()));
     await new Promise<void>((r) => tcpServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager coalesces concurrent discoverPorts and resolvePortForHost bursts after cache expiry', async () => {
+  let fetchCount = 0;
+  const gate: { release: (() => void) | null } = { release: null };
+  const discovered = [
+    {
+      port: 5173,
+      bind: '127.0.0.1',
+      protocol: 'tcp' as const,
+      pid: 101,
+      process: 'vite',
+      cmdline: 'vite --port 5173',
+      suggestedName: 'frontend',
+    },
+  ];
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return discovered;
+    },
+  });
+
+  try {
+    const burst = Promise.all([
+      proxy.discoverPorts(false),
+      proxy.discoverPorts(false),
+      proxy.discoverPorts(true),
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: 'frontend', directPort: null }),
+      proxy.resolvePortForHost({ label: 'frontend', directPort: null }),
+    ]);
+
+    // Wait a microtask tick so all callers enter discoverPortsWithMeta while fetch is in-flight
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1, 'concurrent callers must share one in-flight fetch');
+    gate.release?.();
+
+    const [p1, p2, p3, directPort, aliasPort1, aliasPort2] = await burst;
+    assert.equal(fetchCount, 1);
+    assert.deepEqual(p1, discovered);
+    assert.deepEqual(p2, discovered);
+    assert.deepEqual(p3, discovered);
+    assert.equal(directPort, 5173);
+    assert.equal(aliasPort1, 5173);
+    assert.equal(aliasPort2, 5173);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager skips redundant fresh retry on miss after fresh fetch and coalesces warm-cache miss retries', async () => {
+  let fetchCount = 0;
+  const gate: { release: (() => void) | null } = { release: null };
+  let currentPorts: Array<{
+    port: number;
+    bind: string;
+    protocol: 'tcp';
+    pid: number | null;
+    process: string;
+    cmdline: string;
+    suggestedName: string;
+  }> = [
+    {
+      port: 3000,
+      bind: '127.0.0.1',
+      protocol: 'tcp',
+      pid: 200,
+      process: 'node',
+      cmdline: 'node server.js',
+      suggestedName: 'api',
+    },
+  ];
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return currentPorts;
+    },
+  });
+
+  try {
+    // 1. Cold/expired cache: K=8 concurrent misses for missing port & alias must trigger only 1 fetch (not 2K)
+    const coldMissBurst = Promise.all([
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: '9999', directPort: 9999 }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+      proxy.resolvePortForHost({ label: 'missing-app', directPort: null }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1);
+    gate.release?.();
+    const coldResults = await coldMissBurst;
+    assert.deepEqual(coldResults, [null, null, null, null, null, null, null, null]);
+    assert.equal(
+      fetchCount,
+      1,
+      'expired-cache miss burst must not trigger fallback discoverPorts(true) calls',
+    );
+
+    // 2. Warm cache: a new server starts on port 5173; K=4 concurrent misses coalesce fallback fresh fetch into 1 RPC
+    currentPorts = [
+      ...currentPorts,
+      {
+        port: 5173,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 201,
+        process: 'vite',
+        cmdline: 'vite --port 5173',
+        suggestedName: 'web',
+      },
+    ];
+    gate.release = null;
+    const releaseWarmFetch = () => {
+      gate.release?.();
+    };
+
+    const warmMissBurst = Promise.all([
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: '5173', directPort: 5173 }),
+      proxy.resolvePortForHost({ label: 'web', directPort: null }),
+      proxy.resolvePortForHost({ label: 'web', directPort: null }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 2, 'warm-cache miss burst must coalesce fallback fresh fetch to 1 RPC');
+    releaseWarmFetch();
+    const warmResults = await warmMissBurst;
+    assert.deepEqual(warmResults, [5173, 5173, 5173, 5173]);
+    assert.equal(fetchCount, 2);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager stamps cachedPorts.at with fetch completion time so slow fetches keep full 2s TTL', async (t) => {
+  let fakeNow = 10_000;
+  t.mock.method(Date, 'now', () => fakeNow);
+
+  let fetchCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48081,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      // Simulate a slow 1,800ms guest response
+      fakeNow += 1_800;
+      return [
+        {
+          port: 4173,
+          bind: '127.0.0.1',
+          protocol: 'tcp',
+          pid: 300,
+          process: 'vite',
+          cmdline: 'vite preview --port 4173',
+          suggestedName: 'preview',
+        },
+      ];
+    },
+  });
+
+  try {
+    const first = await proxy.discoverPorts(false);
+    assert.equal(first.length, 1);
+    assert.equal(fetchCount, 1);
+
+    // 1,500ms after completion (3,300ms after start) must still hit the 2s post-completion TTL
+    fakeNow += 1_500;
+    const second = await proxy.discoverPorts(false);
+    assert.equal(second.length, 1);
+    assert.equal(fetchCount, 1, 'request within 2s after slow fetch completion must hit cache');
+
+    // 2,000ms after completion must expire and trigger a fresh fetch
+    fakeNow += 500;
+    const third = await proxy.discoverPorts(false);
+    assert.equal(third.length, 1);
+    assert.equal(fetchCount, 2, 'request at or after 2s post-completion TTL must refresh');
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager resets cached and in-flight discovery state when getLauncherPort changes', async () => {
+  let launcherPort: number | null = 48081;
+  let fetchCount = 0;
+  const gate: { releaseFirst: (() => void) | null } = { releaseFirst: null };
+
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => launcherPort,
+    getHubPort: () => 18789,
+    fetchGuestPorts: async () => {
+      fetchCount += 1;
+      const seenLauncherPort = launcherPort;
+      if (fetchCount === 1) {
+        await new Promise<void>((resolve) => {
+          gate.releaseFirst = resolve;
+        });
+      }
+      return [
+        {
+          port: seenLauncherPort === 48081 ? 3001 : 3002,
+          bind: '127.0.0.1',
+          protocol: 'tcp',
+          pid: seenLauncherPort ?? 0,
+          process: 'node',
+          cmdline: 'node app.js',
+          suggestedName: seenLauncherPort === 48081 ? 'old-vm' : 'new-vm',
+        },
+      ];
+    },
+  });
+
+  try {
+    // Start an in-flight discovery on launcher port 48081
+    const firstPromise = proxy.discoverPorts(false);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1);
+
+    // Simulate VM restart with a new launcher port while the old fetch is still in-flight
+    launcherPort = 49081;
+    const secondPorts = await proxy.discoverPorts(false);
+    assert.equal(fetchCount, 2, 'launcher port change must bypass stale in-flight discovery');
+    assert.equal(secondPorts[0]?.port, 3002);
+
+    // Complete the stale first fetch; it must not overwrite the new VM's cache
+    gate.releaseFirst?.();
+    await firstPromise;
+
+    const cachedAfterRestart = await proxy.discoverPorts(false);
+    assert.equal(fetchCount, 2, 'new VM discovery result must remain cached');
+    assert.equal(
+      cachedAfterRestart[0]?.port,
+      3002,
+      'stale in-flight fetch must not overwrite cache after launcher port change',
+    );
+  } finally {
+    await proxy.close();
+  }
+});
+
+test('DevPortProxyManager enforces poolMaxQueueSize (503), poolQueueTimeoutMs (504), and eager disconnect eviction from waitQueue', async () => {
+  const heldResponses: http.ServerResponse[] = [];
+  const devServer = http.createServer((_req, res) => {
+    heldResponses.push(res);
+  });
+  await new Promise<void>((r) => devServer.listen(0, '127.0.0.1', r));
+  const devPort = (devServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  let openCount = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48105,
+    getHubPort: () => hubPort,
+    poolMaxSockets: 1,
+    poolMaxFreeSockets: 1,
+    poolMaxQueueSize: 1,
+    poolQueueTimeoutMs: 120,
+    httpRequestTimeoutMs: 5_000,
+    fetchGuestPorts: async () => [
+      {
+        port: devPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 405,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'saturated',
+      },
+    ],
+    openTunnel: async (port) => {
+      openCount += 1;
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    void proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  const getWaitQueue = (): unknown[] => {
+    const portAgents = (
+      proxy as unknown as {
+        portAgents: Map<number, { agent: { waitQueue: unknown[] }; activeRequests: number }>;
+      }
+    ).portAgents;
+    return portAgents.get(devPort)?.agent.waitQueue ?? [];
+  };
+
+  const sendGet = (path: string) =>
+    new Promise<{ status: number; body: string }>((resolveRes, rejectReq) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path,
+          method: 'GET',
+          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            body += c;
+          });
+          res.on('end', () => resolveRes({ status: res.statusCode ?? 0, body }));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+
+  try {
+    // 1. Occupy the single pooled tunnel with an active stalled request
+    const activeReqPromise = sendGet('/occupy');
+    const waitStart = Date.now();
+    while (heldResponses.length < 1 && Date.now() - waitStart < 1_000) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(heldResponses.length, 1, 'Expected active request to reach upstream dev server');
+    assert.equal(openCount, 1);
+
+    // 2. Fill waitQueue to poolMaxQueueSize=1, then send an overflow request -> immediate 503
+    const queuedForTimeout = sendGet('/queued-timeout');
+    const qStart = Date.now();
+    while (getWaitQueue().length < 1 && Date.now() - qStart < 1_000) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(getWaitQueue().length, 1, 'Expected 1 entry in waitQueue');
+
+    const overflowRes = await sendGet('/overflow');
+    assert.equal(overflowRes.status, 503, 'Overflow request must fail fast with HTTP 503');
+    assert.equal(
+      getWaitQueue().length,
+      1,
+      'Overflow request must not grow waitQueue beyond poolMaxQueueSize',
+    );
+
+    // 3. Queued request times out after poolQueueTimeoutMs -> HTTP 504 without opening another tunnel
+    const timedOutRes = await queuedForTimeout;
+    assert.equal(timedOutRes.status, 504, 'Stalled queued request must time out with HTTP 504');
+    assert.equal(getWaitQueue().length, 0, 'Timed-out entry must be removed from waitQueue');
+    assert.equal(openCount, 1, 'Queue timeout must not retry or open extra tunnels');
+
+    // 4. Enqueue another request and abort the client before the active tunnel finishes -> eager eviction
+    const abortedReq = http.request({
+      host: '127.0.0.1',
+      port: hubPort,
+      path: '/queued-abort',
+      method: 'GET',
+      headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+    });
+    abortedReq.on('error', () => {
+      // Expected on client-initiated destroy
+    });
+    abortedReq.end();
+
+    const abortWaitStart = Date.now();
+    while (getWaitQueue().length < 1 && Date.now() - abortWaitStart < 1_000) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(getWaitQueue().length, 1, 'Expected aborted candidate in waitQueue');
+
+    abortedReq.destroy();
+
+    const evictWaitStart = Date.now();
+    while (getWaitQueue().length > 0 && Date.now() - evictWaitStart < 1_000) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(
+      getWaitQueue().length,
+      0,
+      'Disconnected queued client must be evicted from waitQueue immediately while active tunnel is still busy',
+    );
+
+    // Release the active request and verify clean completion
+    heldResponses[0]!.writeHead(200, { 'Content-Length': '2' });
+    heldResponses[0]!.end('ok');
+    const activeRes = await activeReqPromise;
+    assert.equal(activeRes.status, 200);
+  } finally {
+    for (const r of heldResponses) {
+      if (!r.writableEnded) r.destroy();
+    }
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    devServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => devServer.close(() => r()));
+  }
+});
+
+test('DevPortProxyManager settles premature proxyRes close, resets activeRequests to 0, and allows idle eviction', async () => {
+  // Raw TCP server that sends HTTP 200 headers promising 100 bytes, sends 5 bytes, then destroys the socket.
+  const rawServer = net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\nhello');
+      setTimeout(() => {
+        sock.destroy();
+      }, 15);
+    });
+    sock.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => rawServer.listen(0, '127.0.0.1', r));
+  const devPort = (rawServer.address() as net.AddressInfo).port;
+
+  let hubPort = 0;
+  const proxy = new DevPortProxyManager({
+    getLauncherPort: () => 48106,
+    getHubPort: () => hubPort,
+    poolIdleTimeoutMs: 100,
+    fetchGuestPorts: async () => [
+      {
+        port: devPort,
+        bind: '127.0.0.1',
+        protocol: 'tcp',
+        pid: 406,
+        process: 'vite',
+        cmdline: 'vite',
+        suggestedName: 'premature-close',
+      },
+    ],
+    openTunnel: async (port) => {
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  let handlePromise: Promise<void> | null = null;
+  const hostServer = http.createServer((req, res) => {
+    const parsed = parsePortlessHost(req.headers.host);
+    if (!parsed) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    handlePromise = proxy.handlePortlessHttp(req, res, parsed);
+  });
+  await new Promise<void>((r) => hostServer.listen(0, '127.0.0.1', r));
+  hubPort = (hostServer.address() as net.AddressInfo).port;
+
+  try {
+    await new Promise<void>((resolveReq) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: hubPort,
+          path: '/truncated',
+          method: 'GET',
+          headers: { Host: `${devPort}.hi0.localhost:${hubPort}` },
+        },
+        (res) => {
+          res.resume();
+          res.on('close', () => resolveReq());
+          res.on('end', () => resolveReq());
+        },
+      );
+      req.on('error', () => resolveReq());
+      req.end();
+    });
+
+    assert.ok(handlePromise, 'Expected handlePortlessHttp to be invoked');
+    await Promise.race([
+      handlePromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('handlePortlessHttp hung after premature proxyRes close')), 1_000),
+      ),
+    ]);
+
+    const portAgents = (
+      proxy as unknown as {
+        portAgents: Map<number, { activeRequests: number; destroyed: boolean }>;
+      }
+    ).portAgents;
+    const entry = portAgents.get(devPort);
+    assert.ok(entry, 'Expected portAgent entry before idle timeout');
+    assert.equal(entry.activeRequests, 0, 'activeRequests must return to 0 after premature proxyRes close');
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(
+      portAgents.has(devPort),
+      false,
+      'PortAgentEntry must be evicted after poolIdleTimeoutMs once activeRequests reaches 0',
+    );
+  } finally {
+    await proxy.close();
+    hostServer.closeAllConnections?.();
+    await new Promise<void>((r) => hostServer.close(() => r()));
+    await new Promise<void>((r) => rawServer.close(() => r()));
+  }
+});
+
+test('ArtifactBackendSupervisor settles proxyRequest when upstream closes proxyRes prematurely', async () => {
+  const rawServer = net.createServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart');
+      setTimeout(() => {
+        sock.destroy();
+      }, 15);
+    });
+    sock.on('error', () => sock.destroy());
+  });
+  await new Promise<void>((r) => rawServer.listen(0, '127.0.0.1', r));
+  const backendPort = (rawServer.address() as net.AddressInfo).port;
+
+  const supervisor = new ArtifactBackendSupervisor({
+    isContainerOnline: () => true,
+    execInContainer: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    openGuestTunnel: async () => {
+      const socket = await new Promise<net.Socket>((resolveConn, rejectConn) => {
+        const s = net.createConnection({ host: '127.0.0.1', port: backendPort }, () => resolveConn(s));
+        s.once('error', rejectConn);
+      });
+      return { socket, initialData: Buffer.alloc(0) };
+    },
+  });
+
+  // Seed a running backend entry pointing at our raw TCP server
+  let hostServer: http.Server | null = null;
+  try {
+    (
+      supervisor as unknown as {
+        entries: Map<
+          string,
+          {
+            phase: 'idle' | 'starting' | 'running' | 'stopping';
+            running: {
+              artifactId: string;
+              version: number;
+              port: number;
+              pidFile: string;
+              idleSleepMs: number;
+              lastActivityAt: number;
+              startedAt: number;
+              activeRequests: number;
+            } | null;
+            starting: null;
+            transitionChain: Promise<void>;
+          }
+        >;
+      }
+    ).entries.set('art-premature', {
+      phase: 'running',
+      running: {
+        artifactId: 'art-premature',
+        version: 1,
+        port: backendPort,
+        pidFile: '/tmp/nonexistent.pid',
+        idleSleepMs: 60_000,
+        lastActivityAt: Date.now(),
+        startedAt: Date.now(),
+        activeRequests: 0,
+      },
+      starting: null,
+      transitionChain: Promise.resolve(),
+    });
+
+    let proxyPromise: Promise<void> | null = null;
+    hostServer = http.createServer((req, res) => {
+      proxyPromise = supervisor.proxyRequest(
+        req,
+        res,
+        'art-premature',
+        1,
+        { runtime: 'node', entry: 'server.js' },
+        '/truncated',
+      );
+    });
+    await new Promise<void>((r) => hostServer!.listen(0, '127.0.0.1', r));
+    const hostPort = (hostServer.address() as net.AddressInfo).port;
+
+    await new Promise<void>((resolveReq) => {
+      const req = http.request({ host: '127.0.0.1', port: hostPort, path: '/truncated', method: 'GET' }, (res) => {
+        res.resume();
+        res.on('close', () => resolveReq());
+        res.on('end', () => resolveReq());
+      });
+      req.on('error', () => resolveReq());
+      req.end();
+    });
+
+    assert.ok(proxyPromise, 'Expected supervisor.proxyRequest to be invoked');
+    await Promise.race([
+      proxyPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('ArtifactBackendSupervisor.proxyRequest hung on premature close')), 1_000),
+      ),
+    ]);
+  } finally {
+    await supervisor.stopAll();
+    if (hostServer) {
+      hostServer.closeAllConnections?.();
+      await new Promise<void>((r) => hostServer!.close(() => r()));
+    }
+    await new Promise<void>((r) => rawServer.close(() => r()));
   }
 });

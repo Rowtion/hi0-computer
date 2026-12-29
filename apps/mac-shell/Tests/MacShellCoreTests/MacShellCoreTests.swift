@@ -22,6 +22,7 @@ final class MacShellCoreTests: XCTestCase {
         let enStandalone = ShellStrings.forLocale("en", appName: "Hi0 Computer", isExternalHub: false)
         XCTAssertEqual(enStandalone.openSpace, "Open Hi0 Window")
         XCTAssertEqual(enStandalone.runtimeRunning, "Running in Background")
+        XCTAssertEqual(enStandalone.retry, "Retry")
         XCTAssertEqual(enStandalone.quitHi0, "Quit Hi0 Computer")
         XCTAssertEqual(enStandalone.quitConfirmTitle, "Quit Hi0 Computer?")
         XCTAssertTrue(enStandalone.quitConfirmMessage.contains("container session"))
@@ -34,6 +35,7 @@ final class MacShellCoreTests: XCTestCase {
         let zhStandalone = ShellStrings.forLocale("zh-Hans", appName: "Hi0 Computer", isExternalHub: false)
         XCTAssertEqual(zhStandalone.openSpace, "打开 Hi0 窗口")
         XCTAssertEqual(zhStandalone.runtimeRunning, "后台运行中")
+        XCTAssertEqual(zhStandalone.retry, "重试启动")
         XCTAssertEqual(zhStandalone.quitHi0, "退出 Hi0 Computer")
         XCTAssertEqual(zhStandalone.quitConfirmAction, "退出")
         XCTAssertEqual(zhStandalone.cancel, "取消")
@@ -516,5 +518,72 @@ final class MacShellCoreTests: XCTestCase {
         XCTAssertNotEqual(fromEnv, fromPlist)
         XCTAssertNotEqual(fromEnv, fromCli)
         XCTAssertNotEqual(fromPlist, fromCli)
+    }
+
+    // MARK: - Shell HTML page builders
+
+    func testEscapeHTML() {
+        XCTAssertEqual(
+            escapeHTML(#"<div class="x">A & B</div>"#),
+            "&lt;div class=&quot;x&quot;&gt;A &amp; B&lt;/div&gt;"
+        )
+    }
+
+    func testBootAndStartupErrorPagesShareTokensChromeAndLocalization() {
+        let enStrings = ShellStrings.forLocale("en", appName: "Hi0 Computer", isExternalHub: false)
+        let zhStrings = ShellStrings.forLocale("zh-Hans", appName: "Hi0 Computer", isExternalHub: false)
+
+        let bootEn = bootPageHTML(
+            locale: "en",
+            appDisplayName: #"Hi0 <Preview> & "Test""#,
+            strings: enStrings
+        )
+        XCTAssertTrue(bootEn.contains(#"<html lang="en">"#))
+        XCTAssertTrue(bootEn.contains("*, *::before, *::after { box-sizing: border-box; }"))
+        XCTAssertTrue(bootEn.contains("--accent: #3888F0;"))
+        XCTAssertTrue(bootEn.contains("--accent-hover:"))
+        XCTAssertTrue(bootEn.contains("--spinner-track:"))
+        XCTAssertTrue(bootEn.contains("user-select: none; -webkit-user-select: none;"))
+        XCTAssertTrue(bootEn.contains(#"<div class="drag-strip" id="hi0-drag-strip"></div>"#))
+        XCTAssertTrue(bootEn.contains("window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag')"))
+        XCTAssertTrue(bootEn.contains("window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom')"))
+        XCTAssertEqual(bootEn.components(separatedBy: "getElementById('hi0-drag-strip')").count - 1, 1)
+        XCTAssertTrue(bootEn.contains(#"<h1 class="title">Hi0 &lt;Preview&gt; &amp; &quot;Test&quot;</h1>"#))
+        XCTAssertTrue(bootEn.contains("<span>Starting local service…</span>"))
+
+        let bootZh = bootPageHTML(locale: "zh-Hans", appDisplayName: "Hi0 Computer", strings: zhStrings)
+        XCTAssertTrue(bootZh.contains(#"<html lang="zh-Hans">"#))
+        XCTAssertTrue(bootZh.contains("<span>正在启动本地服务…</span>"))
+
+        let errEn = startupErrorPageHTML(
+            locale: "en",
+            title: "Startup <Failed>",
+            detail: #"Check "logs" & retry"#,
+            strings: enStrings
+        )
+        XCTAssertTrue(errEn.contains(#"<html lang="en">"#))
+        XCTAssertTrue(errEn.contains("*, *::before, *::after { box-sizing: border-box; }"))
+        XCTAssertTrue(errEn.contains("--accent: #3888F0;"))
+        XCTAssertTrue(errEn.contains("background: var(--bg); color: var(--ink);"))
+        XCTAssertTrue(errEn.contains("background: var(--card); border: 1px solid var(--border);"))
+        XCTAssertTrue(errEn.contains("background: var(--accent);"))
+        XCTAssertFalse(errEn.contains("user-select: none"))
+        XCTAssertTrue(errEn.contains(#"<div class="drag-strip" id="hi0-drag-strip"></div>"#))
+        XCTAssertTrue(errEn.contains("window.webkit.messageHandlers.hi0WindowDrag.postMessage('drag')"))
+        XCTAssertTrue(errEn.contains("window.webkit.messageHandlers.hi0WindowDrag.postMessage('zoom')"))
+        XCTAssertTrue(errEn.contains("window.webkit.messageHandlers.hi0Retry.postMessage('retry')"))
+        XCTAssertEqual(errEn.components(separatedBy: "getElementById('hi0-drag-strip')").count - 1, 1)
+        XCTAssertTrue(errEn.contains("<h1>Startup &lt;Failed&gt;</h1>"))
+        XCTAssertTrue(errEn.contains(#"<p class="detail">Check &quot;logs&quot; &amp; retry</p>"#))
+        XCTAssertTrue(errEn.contains(">Retry</button>"))
+
+        let errZh = startupErrorPageHTML(
+            locale: "zh-Hans",
+            title: "启动失败",
+            detail: "请检查日志",
+            strings: zhStrings
+        )
+        XCTAssertTrue(errZh.contains(#"<html lang="zh-Hans">"#))
+        XCTAssertTrue(errZh.contains(">重试启动</button>"))
     }
 }

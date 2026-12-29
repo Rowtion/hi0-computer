@@ -162,9 +162,12 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
         },
       }),
     );
-    await new Promise((r) => setTimeout(r, 30));
-
-    const snap1 = bridge.getLatestScreencastJpeg?.();
+    const snapDeadline = Date.now() + 2_000;
+    let snap1 = bridge.getLatestScreencastJpeg?.();
+    while (!snap1 && Date.now() < snapDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+      snap1 = bridge.getLatestScreencastJpeg?.();
+    }
     assert.ok(snap1, 'RuntimeBridge must forward getLatestScreencastJpeg');
     assert.deepEqual(snap1.buffer, goodJpeg);
     assert.equal(snap1.live, true);
@@ -419,6 +422,7 @@ describe('Worker escalation, browser stability, and Voice<->Text backend continu
       host: '127.0.0.1',
       baseDataDir,
       workspaceDir,
+      closeStepTimeoutMs: 5_000,
       initialControlState: 'AGENT_CONTROL',
       allowLoopbackEgressForTest: true,
       egressProxyLookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],

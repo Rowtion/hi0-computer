@@ -1678,7 +1678,7 @@
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid var(--ob-card-border);
-  background: var(--hi0-surface-elevated, rgba(17, 19, 24, 0.04));
+  background: var(--ob-inline-bg);
   color: var(--ob-ink-strong);
   font-family: inherit;
   font-size: 12px;
@@ -1692,7 +1692,7 @@
 }
 
 .hi0-os-ob__handoff-open-btn:hover:not(:disabled) {
-  background: var(--hi0-surface-hover, rgba(17, 19, 24, 0.08));
+  background: var(--ob-ghost-hover);
 }
 
 .hi0-os-ob__handoff-open-btn:disabled {

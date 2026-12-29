@@ -15,6 +15,12 @@ import {
   logEmitterError,
 } from './emitter-lifecycle.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
+import {
+  BLOCKED_LOCAL_HOSTNAME_SUFFIXES,
+  DEFAULT_DENIED_V4,
+  DEFAULT_DENIED_V6,
+  normalizeNetworkHostname,
+} from './network-blocklist.js';
 import type { VmRuntimeKind } from './platform.js';
 
 /**
@@ -230,67 +236,11 @@ class EgressViolationStore {
   }
 }
 
-/**
- * Hardened non-public IP blocklists combining stripe/smokescreen IP policy
- * and anthropics/sandbox-runtime cloud metadata / local interface guards.
- *
- * Kept as separate IPv4 and IPv6 BlockList instances because Node's BlockList
- * maps IPv4 checks onto `::ffff:0:0/96` if both families share one BlockList.
- */
-function buildDeniedV4BlockList(): BlockList {
-  const bl = new BlockList();
-  bl.addSubnet('0.0.0.0', 8, 'ipv4'); // Unspecified
-  bl.addSubnet('10.0.0.0', 8, 'ipv4'); // RFC 1918
-  bl.addSubnet('100.64.0.0', 10, 'ipv4'); // RFC 6598 CGNAT (incl. Alibaba 100.100.100.200)
-  bl.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback
-  bl.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-local & AWS/GCP/Azure IMDS
-  bl.addSubnet('172.16.0.0', 12, 'ipv4'); // RFC 1918
-  bl.addSubnet('192.0.0.0', 24, 'ipv4'); // IETF Protocol Assignments (incl. OCI 192.0.0.192)
-  bl.addSubnet('192.0.2.0', 24, 'ipv4'); // TEST-NET-1
-  bl.addSubnet('192.168.0.0', 16, 'ipv4'); // RFC 1918
-  bl.addSubnet('198.18.0.0', 15, 'ipv4'); // RFC 2544 Benchmarking / Proxy Fake-IP
-  bl.addSubnet('198.51.100.0', 24, 'ipv4'); // TEST-NET-2
-  bl.addSubnet('203.0.113.0', 24, 'ipv4'); // TEST-NET-3
-  bl.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast
-  bl.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved / Broadcast
-  // Cloud metadata outside RFC1918/link-local (from sandbox-runtime)
-  bl.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
-  return bl;
-}
-
-function buildDeniedV6BlockList(): BlockList {
-  const bl = new BlockList();
-  bl.addAddress('::', 'ipv6');
-  bl.addAddress('::1', 'ipv6');
-  bl.addSubnet('::ffff:0:0', 96, 'ipv6'); // IPv4-mapped IPv6
-  bl.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix
-  bl.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use
-  bl.addSubnet('100::', 64, 'ipv6'); // Discard-only
-  bl.addSubnet('2001::', 32, 'ipv6'); // Teredo (embeds IPv4)
-  bl.addSubnet('2002::', 16, 'ipv6'); // 6to4 (embeds IPv4)
-  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local (incl. AWS fd00:ec2::/32, GCP fd20:ce::254, etc.)
-  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
-  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
-  return bl;
-}
-
-const DEFAULT_DENIED_V4 = buildDeniedV4BlockList();
-const DEFAULT_DENIED_V6 = buildDeniedV6BlockList();
 const FAKE_IP_TUN_SUBNET = (() => {
   const bl = new BlockList();
   bl.addSubnet('198.18.0.0', 15, 'ipv4');
   return bl;
 })();
-
-const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.lan',
-  '.internal',
-  '.home',
-  '.corp',
-  '.intranet',
-] as const;
 
 const BLOCKED_REBIND_DOMAINS = [
   'nip.io',
@@ -379,8 +329,7 @@ function collectLocalInterfaceIps(): ReadonlySet<string> {
 }
 
 function canonicalizeHostname(raw: string): string | null {
-  const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0] ?? '';
-  const noDot = trimmed.replace(/\.+$/, '');
+  const noDot = normalizeNetworkHostname(raw);
   if (!noDot || noDot.length > 253) return null;
   if (noDot.includes('/') || noDot.includes('\\') || noDot.includes('@') || /\s/.test(noDot)) {
     return null;
@@ -489,39 +438,235 @@ function matchesCompiledAllowlistCanonical(canonicalHost: string, compiled: Comp
   return false;
 }
 
-export function matchesCompiledAllowlist(hostname: string, compiled: CompiledAllowlist): boolean {
-  const host = canonicalizeHostname(hostname);
-  if (!host) return false;
-  return matchesCompiledAllowlistCanonical(host, compiled);
+export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_TUNNEL_IDLE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_HTTP_UPSTREAM_TIMEOUT_MS = 20_000;
+const DEFAULT_DNS_TIMEOUT_MS = 5_000;
+const DEFAULT_DNS_MAX_CONCURRENCY = 2;
+const MAX_DNS_CONCURRENCY = 3; // Strictly below libuv's default 4-thread pool
+const DEFAULT_DNS_MAX_QUEUE_SIZE = 64;
+
+function normalizePositiveMs(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  return fallback;
+}
+
+function normalizeDnsConcurrency(value: number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.max(1, Math.min(MAX_DNS_CONCURRENCY, Math.floor(value)));
+  }
+  return DEFAULT_DNS_MAX_CONCURRENCY;
+}
+
+function normalizeDnsQueueSize(value: number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  return DEFAULT_DNS_MAX_QUEUE_SIZE;
+}
+
+interface DnsQueueWaiter {
+  resolve: () => void;
+  cancelled: boolean;
+}
+
+interface InFlightDnsEntry {
+  promise: Promise<Array<{ address: string; family: number }>>;
 }
 
 /**
- * True wildcard domain matcher supporting both exact hosts (`api.github.com`)
- * and wildcard suffixes (`*.github.com`, matching `api.github.com`, `a.b.github.com`, and apex `github.com`).
+ * Bounds OS `getaddrinfo` (`dns.promises.lookup`) concurrency below libuv's
+ * 4-thread pool, deduplicates concurrent lookups for the same canonical host
+ * (single-flight), bounds the wait queue, and enforces a per-lookup deadline.
  */
-export function matchesAllowedDomain(hostname: string, allowedDomains: readonly string[]): boolean {
-  const host = canonicalizeHostname(hostname);
-  if (!host) return false;
-  // Bare IP literals never match domain allowlist entries
-  if (isIP(host) !== 0) return false;
+class BoundedDnsResolver {
+  private readonly maxConcurrency: number;
+  private readonly maxQueueSize: number;
+  private readonly defaultTimeoutMs: number;
+  private activeCount = 0;
+  private readonly waitQueue: DnsQueueWaiter[] = [];
+  private readonly inFlight = new Map<string, InFlightDnsEntry>();
 
-  for (const rawPattern of allowedDomains) {
-    const pat = rawPattern.trim().toLowerCase().replace(/\.+$/, '');
-    if (!pat) continue;
-    if (pat.startsWith('*.')) {
-      const suffix = pat.slice(2);
-      if (!suffix) continue;
-      if (host === suffix || host.endsWith(`.${suffix}`)) {
-        return true;
-      }
-    } else if (host === pat) {
-      return true;
+  constructor(options?: {
+    maxConcurrency?: number;
+    maxQueueSize?: number;
+    timeoutMs?: number;
+  }) {
+    this.maxConcurrency = normalizeDnsConcurrency(options?.maxConcurrency);
+    this.maxQueueSize = normalizeDnsQueueSize(options?.maxQueueSize);
+    this.defaultTimeoutMs = normalizePositiveMs(options?.timeoutMs, DEFAULT_DNS_TIMEOUT_MS);
+  }
+
+  private releasePermit(): void {
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    while (this.waitQueue.length > 0 && this.activeCount < this.maxConcurrency) {
+      const next = this.waitQueue.shift()!;
+      if (next.cancelled) continue;
+      this.activeCount += 1;
+      next.resolve();
+      return;
     }
   }
-  return false;
+
+  private runWithTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    host: string,
+    onTimeout?: () => void,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        onTimeout?.();
+        reject(new Error(`DNS lookup timed out for ${host} after ${timeoutMs}ms`));
+      }, timeoutMs);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  resolve(
+    host: string,
+    lookupFn: DnsLookupFn,
+    timeoutMs?: number,
+  ): Promise<Array<{ address: string; family: number }>> {
+    const effectiveTimeoutMs = normalizePositiveMs(timeoutMs, this.defaultTimeoutMs);
+    const existing = this.inFlight.get(host);
+    if (existing) {
+      return this.runWithTimeout(existing.promise, effectiveTimeoutMs, host);
+    }
+
+    const executeSingleFlight = (): Promise<Array<{ address: string; family: number }>> =>
+      new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+        let settled = false;
+        let waiter: DnsQueueWaiter | null = null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const finishResolve = (value: Array<{ address: string; family: number }>) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (this.inFlight.get(host)?.promise === singleFlightPromise) {
+            this.inFlight.delete(host);
+          }
+          resolve(value);
+        };
+
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (this.inFlight.get(host)?.promise === singleFlightPromise) {
+            this.inFlight.delete(host);
+          }
+          reject(err);
+        };
+
+        const startLookup = () => {
+          if (settled) {
+            this.releasePermit();
+            return;
+          }
+          let lookupPromise: Promise<Array<{ address: string; family: number }>>;
+          try {
+            lookupPromise = Promise.resolve(lookupFn(host));
+          } catch (err) {
+            this.releasePermit();
+            finishReject(err);
+            return;
+          }
+          lookupPromise.then(
+            (answers) => {
+              this.releasePermit();
+              finishResolve(answers);
+            },
+            (err) => {
+              this.releasePermit();
+              finishReject(err);
+            },
+          );
+        };
+
+        timer = setTimeout(() => {
+          if (waiter) {
+            waiter.cancelled = true;
+            const idx = this.waitQueue.indexOf(waiter);
+            if (idx >= 0) {
+              this.waitQueue.splice(idx, 1);
+            }
+          }
+          finishReject(new Error(`DNS lookup timed out for ${host} after ${effectiveTimeoutMs}ms`));
+        }, effectiveTimeoutMs);
+
+        if (this.activeCount < this.maxConcurrency) {
+          this.activeCount += 1;
+          startLookup();
+        } else if (this.waitQueue.length >= this.maxQueueSize) {
+          finishReject(new Error(`DNS lookup queue exhausted for ${host}`));
+        } else {
+          waiter = {
+            cancelled: false,
+            resolve: startLookup,
+          };
+          this.waitQueue.push(waiter);
+        }
+      });
+
+    const singleFlightPromise = executeSingleFlight();
+    // Prevent unhandled rejections if all callers time out before the shared promise settles
+    singleFlightPromise.catch(() => {});
+    this.inFlight.set(host, { promise: singleFlightPromise });
+    return singleFlightPromise;
+  }
 }
 
-export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; family: number }>>;
+const defaultOsDnsResolver = new BoundedDnsResolver();
+const customLookupResolvers = new WeakMap<DnsLookupFn, BoundedDnsResolver>();
+
+function getDefaultResolverForLookup(
+  lookupImpl: DnsLookupFn | undefined,
+  options?: { dnsTimeoutMs?: number; dnsMaxConcurrency?: number; dnsMaxQueueSize?: number },
+): BoundedDnsResolver {
+  if (!lookupImpl) {
+    return defaultOsDnsResolver;
+  }
+  let resolver = customLookupResolvers.get(lookupImpl);
+  if (!resolver) {
+    resolver = new BoundedDnsResolver({
+      timeoutMs: options?.dnsTimeoutMs,
+      maxConcurrency: options?.dnsMaxConcurrency,
+      maxQueueSize: options?.dnsMaxQueueSize,
+    });
+    customLookupResolvers.set(lookupImpl, resolver);
+  }
+  return resolver;
+}
+
+const osDnsLookup: DnsLookupFn = (host) => dnsLookup(host, { all: true, verbatim: true });
 
 /**
  * Single-resolution anti-DNS-rebinding guard (adapted from anthropics/sandbox-runtime & stripe/smokescreen):
@@ -530,7 +675,15 @@ export type DnsLookupFn = (host: string) => Promise<Array<{ address: string; fam
  */
 export async function resolveAndGuardHost(
   rawHost: string,
-  options?: { allowLoopbackForTest?: boolean; allowFakeIpTun?: boolean; lookupImpl?: DnsLookupFn },
+  options?: {
+    allowLoopbackForTest?: boolean;
+    allowFakeIpTun?: boolean;
+    lookupImpl?: DnsLookupFn;
+    dnsTimeoutMs?: number;
+    dnsMaxConcurrency?: number;
+    dnsMaxQueueSize?: number;
+    dnsResolver?: BoundedDnsResolver;
+  },
 ): Promise<
   | { ok: true; canonicalHost: string; resolvedIp: string; family: 4 | 6 }
   | { ok: false; reason: EgressViolationReason; detail: string }
@@ -566,9 +719,13 @@ export async function resolveAndGuardHost(
 
   let answers: Array<{ address: string; family: number }>;
   try {
-    answers = options?.lookupImpl
-      ? await options.lookupImpl(host)
-      : await dnsLookup(host, { all: true, verbatim: true });
+    const resolver =
+      options?.dnsResolver ?? getDefaultResolverForLookup(options?.lookupImpl, options);
+    answers = await resolver.resolve(
+      host,
+      options?.lookupImpl ?? osDnsLookup,
+      options?.dnsTimeoutMs,
+    );
   } catch (err) {
     return {
       ok: false,
@@ -740,6 +897,20 @@ export interface HostEgressProxyOptions {
   /** Optional Fake-IP TUN interface detector override (primarily for deterministic unit tests). */
   detectFakeIpTun?: () => boolean;
   onViolation?: (event: EgressViolationEvent) => void;
+  /** Upstream TCP connect timeout for CONNECT and WebSocket upgrades (default 30_000ms). */
+  connectTimeoutMs?: number;
+  /** Idle timeout applied to both sockets of an established CONNECT or WebSocket tunnel (default 300_000ms). */
+  tunnelIdleTimeoutMs?: number;
+  /** Upstream HTTP request timeout for plain HTTP forwarding (default 20_000ms). */
+  httpUpstreamTimeoutMs?: number;
+  /** Per-lookup deadline for OS DNS resolution (default 5_000ms). */
+  dnsTimeoutMs?: number;
+  /** Maximum concurrent DNS lookups (default 2, clamped strictly below libuv's 4-thread pool). */
+  dnsMaxConcurrency?: number;
+  /** Maximum queued DNS lookups waiting for a concurrency permit (default 64). */
+  dnsMaxQueueSize?: number;
+  /** Optional TCP dialer override (primarily for deterministic unit tests). */
+  connectImpl?: (options: { host: string; port: number; family: 4 | 6 }) => Socket;
 }
 
 export interface ContainerEgressProxyEndpoint {
@@ -835,6 +1006,12 @@ export class HostEgressProxy {
   private readonly requestedBrowserPort: number;
   private readonly allowLoopbackForTest: boolean;
   private readonly lookupImpl?: DnsLookupFn;
+  private readonly connectImpl: (options: { host: string; port: number; family: 4 | 6 }) => Socket;
+  private readonly connectTimeoutMs: number;
+  private readonly tunnelIdleTimeoutMs: number;
+  private readonly httpUpstreamTimeoutMs: number;
+  private readonly dnsTimeoutMs: number;
+  private readonly dnsResolver: BoundedDnsResolver;
   private readonly detectFakeIpTun: () => boolean;
   private browserLoopbackAllow: BrowserLoopbackAllowFn | null;
   private browserLoopbackRewrite: BrowserLoopbackRewriteFn | null;
@@ -859,6 +1036,28 @@ export class HostEgressProxy {
     this.requestedBrowserPort = options.browserPort ?? 0;
     this.allowLoopbackForTest = Boolean(options.allowLoopbackForTest);
     this.lookupImpl = options.lookupImpl;
+    this.connectImpl = options.connectImpl ?? netConnect;
+    this.connectTimeoutMs = normalizePositiveMs(options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+    this.tunnelIdleTimeoutMs = normalizePositiveMs(
+      options.tunnelIdleTimeoutMs,
+      DEFAULT_TUNNEL_IDLE_TIMEOUT_MS,
+    );
+    this.httpUpstreamTimeoutMs = normalizePositiveMs(
+      options.httpUpstreamTimeoutMs,
+      DEFAULT_HTTP_UPSTREAM_TIMEOUT_MS,
+    );
+    this.dnsTimeoutMs = normalizePositiveMs(options.dnsTimeoutMs, DEFAULT_DNS_TIMEOUT_MS);
+    const hasCustomDnsPool =
+      options.lookupImpl !== undefined ||
+      options.dnsMaxConcurrency !== undefined ||
+      options.dnsMaxQueueSize !== undefined;
+    this.dnsResolver = hasCustomDnsPool
+      ? new BoundedDnsResolver({
+          timeoutMs: this.dnsTimeoutMs,
+          maxConcurrency: options.dnsMaxConcurrency,
+          maxQueueSize: options.dnsMaxQueueSize,
+        })
+      : defaultOsDnsResolver;
     this.detectFakeIpTun = options.detectFakeIpTun ?? hasActiveFakeIpTunInterface;
     this.browserLoopbackAllow = options.browserLoopbackAllow ?? null;
     this.browserLoopbackRewrite = options.browserLoopbackRewrite ?? null;
@@ -875,13 +1074,66 @@ export class HostEgressProxy {
 
   private createListenerServer(source: EgressViolationSource): Server {
     const server = createServer((req, res) => {
-      void this.handleHttpForward(req, res, source);
+      void this.handleHttpForward(req, res, source).catch((err) => {
+        logEmitterError(
+          {
+            subsystem: 'egress-proxy',
+            operation: 'http-forward.unhandled',
+            detail: `source=${source}`,
+          },
+          err,
+        );
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          try {
+            res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Proxy internal error');
+          } catch {
+            res.destroy();
+          }
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
     });
     server.on('connect', (req, clientSocket, head) => {
-      void this.handleConnect(req, clientSocket, head, source);
+      void this.handleConnect(req, clientSocket, head, source).catch((err) => {
+        logEmitterError(
+          {
+            subsystem: 'egress-proxy',
+            operation: 'connect.unhandled',
+            detail: `source=${source}`,
+          },
+          err,
+        );
+        if (!clientSocket.destroyed) {
+          try {
+            clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          } catch {
+            // Ignore write failure on closing socket
+          }
+          clientSocket.destroy();
+        }
+      });
     });
     server.on('upgrade', (req, socket, head) => {
-      void this.handleUpgrade(req, socket, head, source);
+      void this.handleUpgrade(req, socket, head, source).catch((err) => {
+        logEmitterError(
+          {
+            subsystem: 'egress-proxy',
+            operation: 'upgrade.unhandled',
+            detail: `source=${source}`,
+          },
+          err,
+        );
+        if (!socket.destroyed) {
+          try {
+            socket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          } catch {
+            // Ignore write failure on closing socket
+          }
+          socket.destroy();
+        }
+      });
     });
     server.on('connection', (sock) => {
       this.activeSockets.add(sock);
@@ -1140,7 +1392,7 @@ export class HostEgressProxy {
       reason: ev.reason,
       detail: ev.detail,
     });
-    this.onViolation?.(ev);
+    this.notifyViolation(ev);
     return ev;
   }
 
@@ -1155,7 +1407,77 @@ export class HostEgressProxy {
       reason: ev.reason,
       detail: ev.detail,
     });
-    this.onViolation?.(ev);
+    this.notifyViolation(ev);
+  }
+
+  private notifyViolation(ev: EgressViolationEvent): void {
+    if (!this.onViolation) return;
+    try {
+      this.onViolation(ev);
+    } catch (err) {
+      logEmitterError(
+        {
+          subsystem: 'egress-proxy',
+          operation: 'callback.onViolation',
+          detail: `reason=${ev.reason}`,
+        },
+        err,
+      );
+    }
+  }
+
+  private evaluateBrowserLoopbackAllow(
+    req: Parameters<BrowserLoopbackAllowFn>[0],
+    operation: string,
+  ): boolean {
+    if (!this.browserLoopbackAllow) return false;
+    try {
+      return Boolean(this.browserLoopbackAllow(req));
+    } catch (err) {
+      logEmitterError(
+        {
+          subsystem: 'egress-proxy',
+          operation,
+          detail: `method=${req.method}`,
+        },
+        err,
+      );
+      return false;
+    }
+  }
+
+  private evaluateBrowserLoopbackRewrite(
+    req: Parameters<BrowserLoopbackRewriteFn>[0],
+  ): BrowserLoopbackRewriteResult | null {
+    if (!this.browserLoopbackRewrite) return null;
+    try {
+      return this.browserLoopbackRewrite(req) ?? null;
+    } catch (err) {
+      logEmitterError(
+        {
+          subsystem: 'egress-proxy',
+          operation: 'http-forward.browserLoopbackRewrite',
+          detail: `method=${req.method}`,
+        },
+        err,
+      );
+      return null;
+    }
+  }
+
+  private attachTunnelIdleTimeout(upstream: Socket, clientSocket: Duplex): void {
+    const onIdleTimeout = () => {
+      if (!upstream.destroyed) {
+        upstream.destroy();
+      }
+      if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+    };
+    upstream.setTimeout(this.tunnelIdleTimeoutMs, onIdleTimeout);
+    if ('setTimeout' in clientSocket && typeof (clientSocket as Socket).setTimeout === 'function') {
+      (clientSocket as Socket).setTimeout(this.tunnelIdleTimeoutMs, onIdleTimeout);
+    }
   }
 
   private recordAllowed(input: {
@@ -1323,6 +1645,8 @@ export class HostEgressProxy {
       allowLoopbackForTest: this.allowLoopbackForTest,
       allowFakeIpTun: this.lookupImpl ? undefined : this.detectFakeIpTun(),
       lookupImpl: this.lookupImpl,
+      dnsTimeoutMs: this.dnsTimeoutMs,
+      dnsResolver: this.dnsResolver,
     });
     if (!guarded.ok) {
       this.recordViolation({
@@ -1434,13 +1758,14 @@ export class HostEgressProxy {
     if (source === 'browser' && DEV_PORT_HOST_RE.test(hostLower) && this.browserLoopbackAllow) {
       try {
         const connectUrl = new URL(`http://${hostLower}:${parsed.port}/`);
-        isAllowedDevPortConnect = Boolean(
-          this.browserLoopbackAllow({
+        isAllowedDevPortConnect = this.evaluateBrowserLoopbackAllow(
+          {
             method: 'CONNECT',
             rawUrl: connectUrl.href,
             url: connectUrl,
             port: parsed.port,
-          }),
+          },
+          'connect.browserLoopbackAllow',
         );
       } catch {
         isAllowedDevPortConnect = false;
@@ -1467,13 +1792,18 @@ export class HostEgressProxy {
     }
 
     // Dial the exact pre-validated resolved IP directly (zero DNS rebinding window)
-    const upstream: Socket = netConnect({
+    const upstream: Socket = this.connectImpl({
       host: decision.resolvedIp,
       port: parsed.port,
       family: decision.family,
     });
     this.activeSockets.add(upstream);
-    upstream.once('close', () => this.activeSockets.delete(upstream));
+    upstream.once('close', () => {
+      this.activeSockets.delete(upstream);
+      if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+    });
     clientGuard.setPeer(upstream);
 
     let connected = false;
@@ -1486,10 +1816,14 @@ export class HostEgressProxy {
       },
       {
         peer: clientSocket,
-        onError: () => {
+        onError: (err) => {
           if (!connected && !clientSocket.destroyed) {
+            const isTimeout = (err as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
+            const statusLine = isTimeout
+              ? 'HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n'
+              : 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n';
             try {
-              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+              clientSocket.write(statusLine);
             } catch {
               // Ignore write failure on closing socket
             }
@@ -1498,15 +1832,25 @@ export class HostEgressProxy {
       },
     );
 
-    upstream.setTimeout(30_000, () => upstream.destroy());
+    const onConnectTimeout = () => {
+      if (!connected) {
+        const timeoutErr = Object.assign(
+          new Error(`Upstream connect timeout after ${this.connectTimeoutMs}ms`),
+          { code: 'ETIMEDOUT' },
+        );
+        upstream.destroy(timeoutErr);
+      }
+    };
+    upstream.setTimeout(this.connectTimeoutMs, onConnectTimeout);
 
     upstream.once('connect', () => {
       connected = true;
-      upstream.setTimeout(0);
+      upstream.off('timeout', onConnectTimeout);
       if (clientSocket.destroyed) {
         upstream.destroy();
         return;
       }
+      this.attachTunnelIdleTimeout(upstream, clientSocket);
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length > 0) {
         upstream.write(head);
@@ -1515,7 +1859,12 @@ export class HostEgressProxy {
       clientSocket.pipe(upstream);
     });
 
-    clientSocket.once('close', () => upstream.destroy());
+    clientSocket.once('close', () => {
+      this.activeSockets.delete(clientSocket);
+      if (!upstream.destroyed) {
+        upstream.destroy();
+      }
+    });
   }
 
   private async handleUpgrade(
@@ -1590,13 +1939,14 @@ export class HostEgressProxy {
       Number.isInteger(port) &&
       port >= 1 &&
       port <= 65535 &&
-      Boolean(
-        this.browserLoopbackAllow({
+      this.evaluateBrowserLoopbackAllow(
+        {
           method: 'GET',
           rawUrl: rawReqUrl,
           url: targetUrl,
           port,
-        }),
+        },
+        'upgrade.browserLoopbackAllow',
       );
 
     if (!allowed) {
@@ -1604,13 +1954,18 @@ export class HostEgressProxy {
       return;
     }
 
-    const upstream: Socket = netConnect({
+    const upstream: Socket = this.connectImpl({
       host: '127.0.0.1',
       port,
       family: 4,
     });
     this.activeSockets.add(upstream);
-    upstream.once('close', () => this.activeSockets.delete(upstream));
+    upstream.once('close', () => {
+      this.activeSockets.delete(upstream);
+      if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+    });
     clientGuard.setPeer(upstream);
 
     let connected = false;
@@ -1623,10 +1978,14 @@ export class HostEgressProxy {
       },
       {
         peer: clientSocket,
-        onError: () => {
+        onError: (err) => {
           if (!connected && !clientSocket.destroyed) {
+            const isTimeout = (err as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
+            const statusLine = isTimeout
+              ? 'HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n'
+              : 'HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n';
             try {
-              clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+              clientSocket.write(statusLine);
             } catch {
               // Ignore
             }
@@ -1635,15 +1994,25 @@ export class HostEgressProxy {
       },
     );
 
-    upstream.setTimeout(30_000, () => upstream.destroy());
+    const onConnectTimeout = () => {
+      if (!connected) {
+        const timeoutErr = Object.assign(
+          new Error(`Upstream connect timeout after ${this.connectTimeoutMs}ms`),
+          { code: 'ETIMEDOUT' },
+        );
+        upstream.destroy(timeoutErr);
+      }
+    };
+    upstream.setTimeout(this.connectTimeoutMs, onConnectTimeout);
 
     upstream.once('connect', () => {
       connected = true;
-      upstream.setTimeout(0);
+      upstream.off('timeout', onConnectTimeout);
       if (clientSocket.destroyed) {
         upstream.destroy();
         return;
       }
+      this.attachTunnelIdleTimeout(upstream, clientSocket);
       const lines: string[] = [`GET ${targetUrl.pathname}${targetUrl.search} HTTP/1.1`];
       let hasHost = false;
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
@@ -1675,7 +2044,12 @@ export class HostEgressProxy {
       clientSocket.pipe(upstream);
     });
 
-    clientSocket.once('close', () => upstream.destroy());
+    clientSocket.once('close', () => {
+      this.activeSockets.delete(clientSocket);
+      if (!upstream.destroyed) {
+        upstream.destroy();
+      }
+    });
   }
 
   private async handleHttpForward(
@@ -1758,13 +2132,14 @@ export class HostEgressProxy {
       port >= 1 &&
       port <= 65535 &&
       !rawReqUrl.includes('\\') &&
-      Boolean(
-        this.browserLoopbackAllow?.({
+      this.evaluateBrowserLoopbackAllow(
+        {
           method,
           rawUrl: rawReqUrl,
           url: targetUrl,
           port,
-        }),
+        },
+        'http-forward.browserLoopbackAllow',
       );
 
     const isOAuthLoopbackCandidate =
@@ -1778,12 +2153,12 @@ export class HostEgressProxy {
       port <= 65535 &&
       !rawReqUrl.includes('\\');
     const browserRewrite = isOAuthLoopbackCandidate
-      ? (this.browserLoopbackRewrite?.({
+      ? this.evaluateBrowserLoopbackRewrite({
           method,
           rawUrl: rawReqUrl,
           url: targetUrl,
           port,
-        }) ?? null)
+        })
       : null;
 
     const decision = isAllowedBrowserLoopback
@@ -1840,7 +2215,7 @@ export class HostEgressProxy {
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
         headers: outHeaders,
-        timeout: 20_000,
+        timeout: this.httpUpstreamTimeoutMs,
       },
       (upRes) => {
         activeUpRes = upRes;
@@ -1853,6 +2228,7 @@ export class HostEgressProxy {
           },
           {
             peer: upReq,
+            destroyPeerOnClose: false,
             onError: () => {
               if (!res.writableEnded && !res.destroyed) {
                 res.destroy();
@@ -1878,6 +2254,7 @@ export class HostEgressProxy {
       },
       {
         peer: upReq,
+        destroyPeerOnClose: false,
         onError: () => {
           activeUpRes?.destroy();
         },
@@ -1892,6 +2269,7 @@ export class HostEgressProxy {
       },
       {
         peer: upReq,
+        destroyPeerOnClose: false,
         onError: () => {
           activeUpRes?.destroy();
         },
@@ -1916,10 +2294,12 @@ export class HostEgressProxy {
       );
       activeUpRes?.destroy();
       if (!res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Upstream connection failed');
-      } else if (!res.writableEnded) {
-        res.end();
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Upstream connection failed');
+        }
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
       }
     });
     upReq.once('timeout', () => {

@@ -706,5 +706,11 @@
   "settings.network.proxyErrorTimeout": "代理连接超时，请检查代理地址、端口和网络连通性。",
   "settings.network.proxyErrorUnreachable": "无法连接到代理服务器，请检查主机名、端口和防火墙规则。",
   "settings.network.proxyErrorGeneric": "代理连通性测试失败。",
-  "settings.actionContextSuffix": "，{{name}}"
+  "settings.actionContextSuffix": "，{{name}}",
+  "settings.mcp.discoveryErrorTitle": "无法检测本机 AI 应用",
+  "settings.mcp.discoveryRefreshWarning": "无法刷新本机 AI 应用状态，当前显示上次检测结果。",
+  "settings.mcp.retryDiscovery": "重试",
+  "settings.mcp.status.unavailable": "状态不可用",
+  "settings.mcp.openClientError": "无法打开 {{name}}，请手动打开应用以完成连接。",
+  "settings.mcp.openClientManualHint": "无法自动打开 {{name}}，请手动打开应用以完成连接。"
 }

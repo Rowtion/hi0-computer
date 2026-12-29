@@ -1,4 +1,5 @@
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
+import { readDocumentTheme, type DocumentTheme } from '../lib/use-document-theme';
 export {
   ARTIFACT_IFRAME_ALLOW,
   extractArtifactIdFromPreviewUrl,
@@ -135,14 +136,17 @@ export function buildArtifactVersionPreviewUrl(
   }
 }
 
-export function getCurrentConsoleTheme(): 'light' | 'dark' {
-  if (typeof document === 'undefined') return 'dark';
-  const attr = document.documentElement.getAttribute('data-theme');
-  if (attr === 'light' || attr === 'dark') return attr;
-  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
-    return 'light';
-  }
-  return 'dark';
+export function getCurrentConsoleTheme(): DocumentTheme {
+  return readDocumentTheme(() => {
+    if (
+      typeof document !== 'undefined' &&
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-color-scheme: light)').matches
+    ) {
+      return 'light';
+    }
+    return 'dark';
+  });
 }
 
 export function postThemeToArtifactIframe(iframe: HTMLIFrameElement | null, theme?: 'light' | 'dark'): void {
@@ -186,7 +190,7 @@ export async function patchArtifactMeta(
     pinned?: boolean;
     archived?: boolean;
   },
-): Promise<{ ok: boolean; pinned?: boolean }> {
+): Promise<{ ok: boolean; pinned?: boolean; archived?: boolean; error?: string }> {
   const res = await hubFetch(`/api/artifacts/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -194,9 +198,12 @@ export async function patchArtifactMeta(
   });
   const body = (await res.json().catch(() => null)) as {
     ok?: boolean;
-    artifact?: { pinned?: boolean };
+    error?: string;
+    artifact?: { pinned?: boolean; archived?: boolean };
   } | null;
-  return res.ok && body?.ok ? { ok: true, pinned: body.artifact?.pinned } : { ok: false };
+  return res.ok && body?.ok
+    ? { ok: true, pinned: body.artifact?.pinned, archived: body.artifact?.archived }
+    : { ok: false, error: body?.error };
 }
 
 export async function deleteArtifactById(id: string): Promise<boolean> {

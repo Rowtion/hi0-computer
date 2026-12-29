@@ -30,6 +30,7 @@ export interface RightCompanionDrawerProps {
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   sending?: boolean;
   lastError?: string | null;
+  onDismissError?: () => void;
   onOpenChange: (open: boolean) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -70,6 +71,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   artifactsBySessionId,
   sending,
   lastError,
+  onDismissError,
   onOpenChange,
   onOpenLinkedArtifact,
   onSendPrompt,
@@ -126,23 +128,22 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
           <X size={15} strokeWidth={2} aria-hidden="true" />
         </ChromeButton>
 
-        {open ? (
-          <Hi0ImPanel
-            configured={configured}
-            session={session}
-            streaming={effectiveStreaming}
-            artifactsBySessionId={artifactsBySessionId}
-            focusInputSeq={focusInputSeq}
-            prefillDraft={prefillDraft}
-            sending={sending}
-            lastError={lastError}
-            onOpenArtifact={onOpenLinkedArtifact}
-            onSendPrompt={onSendPrompt}
-            onCancel={onCancel}
-            onAnswerQuestion={onAnswerQuestion}
-            onOpenAgentSettings={onOpenAgentSettings}
-          />
-        ) : null}
+        <Hi0ImPanel
+          configured={configured}
+          session={session}
+          streaming={open ? effectiveStreaming : null}
+          artifactsBySessionId={artifactsBySessionId}
+          focusInputSeq={focusInputSeq}
+          prefillDraft={prefillDraft}
+          sending={sending}
+          lastError={lastError}
+          onDismissError={onDismissError}
+          onOpenArtifact={onOpenLinkedArtifact}
+          onSendPrompt={onSendPrompt}
+          onCancel={onCancel}
+          onAnswerQuestion={onAnswerQuestion}
+          onOpenAgentSettings={onOpenAgentSettings}
+        />
       </InertLayer>
     </>
   );

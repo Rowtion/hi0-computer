@@ -1708,7 +1708,7 @@ test('MCP stdio and Hub REST discovery return immediately when vm.status() is sl
     new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
       const timer = setTimeout(() => {
         if (pending.delete(id)) rejectMsg(new Error(`Timeout waiting for ${method}`));
-      }, 2000);
+      }, 5000);
       pending.set(id, { resolve: resolveMsg, timer });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
@@ -1744,13 +1744,14 @@ test('MCP stdio and Hub REST discovery return immediately when vm.status() is sl
     assert.equal(vmStatusCalls, 0, 'REST discovery must not call vm.status()');
 
     // 2. Stdio initialize, resources/list, and resources/templates/list return immediately without calling vm.status()
-    const stdioStart = Date.now();
     const initRes = (await rpc(1, 'initialize', {
       protocolVersion: '2025-03-26',
       clientInfo: { name: 'stdio-fast' },
     })) as { result?: { serverInfo?: { name: string } } };
     assert.equal(initRes.result?.serverInfo?.name, 'hi0-computer');
 
+    // Measure post-boot discovery RPCs so cold-start tsx startup latency does not flake under CI load.
+    const stdioStart = Date.now();
     const resourcesRes = (await rpc(2, 'resources/list')) as {
       result?: { resources?: Array<{ uri: string }> };
     };

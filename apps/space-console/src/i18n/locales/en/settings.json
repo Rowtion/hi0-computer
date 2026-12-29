@@ -706,5 +706,11 @@
   "settings.network.proxyErrorTimeout": "Connection timed out. Verify the proxy host, port, and network reachability.",
   "settings.network.proxyErrorUnreachable": "Could not reach the proxy server. Check the hostname, port, and firewall rules.",
   "settings.network.proxyErrorGeneric": "Proxy connection test failed.",
-  "settings.actionContextSuffix": ", {{name}}"
+  "settings.actionContextSuffix": ", {{name}}",
+  "settings.mcp.discoveryErrorTitle": "Couldn’t check local AI apps",
+  "settings.mcp.discoveryRefreshWarning": "Couldn’t refresh local AI apps. Showing last known status.",
+  "settings.mcp.retryDiscovery": "Retry",
+  "settings.mcp.status.unavailable": "Status unavailable",
+  "settings.mcp.openClientError": "Couldn’t open {{name}}. Please open it manually to finish connecting.",
+  "settings.mcp.openClientManualHint": "Couldn’t open {{name}} automatically. Please open it manually to finish connecting."
 }
