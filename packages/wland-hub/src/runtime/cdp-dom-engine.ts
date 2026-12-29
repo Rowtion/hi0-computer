@@ -689,6 +689,99 @@ export function buildObserveHelperKey(expression: string): string {
 
 export const OBSERVE_HELPER_KEY = buildObserveHelperKey(OBSERVE_EXPRESSION);
 
+export const BATCH_ASSERT_PROBE_EXPRESSION = `(opts) => {
+  const cfg = opts && typeof opts === 'object' ? opts : {};
+  const out = {};
+  if (cfg.needUrl) {
+    out.url = location.href;
+  }
+  if (cfg.needTitle) {
+    out.title = document.title || '';
+  }
+  if (cfg.needDialog) {
+    const dialogs = document.querySelectorAll(
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+    );
+    for (let i = 0; i < dialogs.length; i += 1) {
+      const dlg = dialogs[i];
+      if (!dlg || !dlg.isConnected) continue;
+      const win = (dlg.ownerDocument && dlg.ownerDocument.defaultView) || window;
+      const cs = win.getComputedStyle(dlg);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) {
+        continue;
+      }
+      const r = dlg.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      let label = dlg.getAttribute('aria-label') || '';
+      if (!label) {
+        const labelledBy = dlg.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const doc = dlg.ownerDocument || document;
+          const parts = labelledBy
+            .split(/\\s+/)
+            .map((id) => {
+              const refEl = typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+              return refEl ? String(refEl.innerText || refEl.textContent || '') : '';
+            })
+            .filter(Boolean);
+          if (parts.length > 0) label = parts.join(' ');
+        }
+      }
+      if (!label) {
+        const heading = dlg.querySelector('h1, h2, h3, h4, [class*="title"]');
+        if (heading) label = String(heading.innerText || heading.textContent || '');
+      }
+      if (!label) {
+        label = String(dlg.innerText || dlg.textContent || '');
+      }
+      const clean = String(label).replace(/\\s+/g, ' ').trim().slice(0, 64);
+      out.activeDialog = clean || 'modal';
+      break;
+    }
+  }
+  if (cfg.ref && typeof cfg.ref === 'object' && cfg.ref.snapId && cfg.ref.nodeId) {
+    const reg = window.__hi0Refs;
+    const el = reg && reg[cfg.ref.snapId] && reg[cfg.ref.snapId][cfg.ref.nodeId];
+    let refPresent = false;
+    if (el && el.isConnected) {
+      let connected = true;
+      let curDoc = el.ownerDocument;
+      let guard = 0;
+      while (curDoc && curDoc !== document && guard < 8) {
+        guard += 1;
+        try {
+          const f = curDoc.defaultView && curDoc.defaultView.frameElement;
+          if (!f || !f.isConnected) {
+            connected = false;
+            break;
+          }
+          curDoc = f.ownerDocument;
+        } catch {
+          connected = false;
+          break;
+        }
+      }
+      if (connected) {
+        const elWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const cs = elWin.getComputedStyle(el);
+        if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            refPresent = true;
+          }
+        }
+      }
+    }
+    out.refPresent = refPresent;
+  }
+  return out;
+}`;
+
+export const BATCH_ASSERT_PROBE_HELPER_KEY = buildCdpHelperKey(
+  '__hi0BatchAssertProbe',
+  BATCH_ASSERT_PROBE_EXPRESSION,
+);
+
 export const SCROLL_REF_INTO_VIEW_EXPRESSION = `async (snapId, nodeId, expectedRole, expectedName) => {
   const el = window.__hi0Refs && window.__hi0Refs[snapId] && window.__hi0Refs[snapId][nodeId];
   if (!el || !el.isConnected) return null;

@@ -1229,6 +1229,14 @@ export function createMcpActionRunner(deps: {
                       const requireNoActiveDialog =
                         assertBeforeInput?.requireNoActiveDialog === true ||
                         rec.requireNoActiveDialog === true;
+                      const requireFrameDigest =
+                        typeof assertBeforeInput?.requireFrameDigest === 'string'
+                          ? assertBeforeInput.requireFrameDigest
+                          : typeof rec.requireFrameDigest === 'string'
+                            ? rec.requireFrameDigest
+                            : typeof rec.require_frame_digest === 'string'
+                              ? rec.require_frame_digest
+                              : undefined;
                       const settleMs =
                         typeof rec.settleMs === 'number'
                           ? rec.settleMs
@@ -1247,6 +1255,8 @@ export function createMcpActionRunner(deps: {
                         'assertRef',
                         'assert_ref',
                         'requireNoActiveDialog',
+                        'requireFrameDigest',
+                        'require_frame_digest',
                         'settleMs',
                         'settle_ms',
                       ]);
@@ -1256,7 +1266,11 @@ export function createMcpActionRunner(deps: {
                         }
                       }
                       const hasAssertion = Boolean(
-                        urlIncludes || titleIncludes || requireRefPresent || requireNoActiveDialog,
+                        urlIncludes ||
+                          titleIncludes ||
+                          requireRefPresent ||
+                          requireNoActiveDialog ||
+                          requireFrameDigest,
                       );
                       normalizedSteps.push({
                         ...(typeof rec.id === 'string' ? { id: rec.id } : {}),
@@ -1269,6 +1283,7 @@ export function createMcpActionRunner(deps: {
                                 ...(titleIncludes ? { titleIncludes } : {}),
                                 ...(requireRefPresent ? { requireRefPresent } : {}),
                                 ...(requireNoActiveDialog ? { requireNoActiveDialog: true } : {}),
+                                ...(requireFrameDigest ? { requireFrameDigest } : {}),
                               },
                             }
                           : {}),
@@ -1281,7 +1296,13 @@ export function createMcpActionRunner(deps: {
                       stopOnError,
                       sessionId: meta?.sessionId ?? 'default',
                       clock: elapsedActionClock,
-                      probeUiState: async () => {
+                      probeUiState: async (assertion) => {
+                        if (typeof mcpRuntime.probeBatchUiState === 'function') {
+                          return await mcpRuntime.probeBatchUiState(assertion, {
+                            userId: osUser.id,
+                            sessionId: meta?.sessionId,
+                          });
+                        }
                         const obs = await mcpRuntime.executeTool(
                           'ui_observe',
                           { maxNodes: 80 },

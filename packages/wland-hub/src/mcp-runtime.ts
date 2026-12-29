@@ -42,6 +42,8 @@ import {
   isProtectedSecretControlNode,
 } from './ui-commitment-guard.js';
 import {
+  BATCH_ASSERT_PROBE_EXPRESSION,
+  BATCH_ASSERT_PROBE_HELPER_KEY,
   CDP_NAVIGATE_SETTLE_EXPRESSION,
   CDP_NAVIGATE_SETTLE_HELPER_KEY,
   CDP_POST_ACTION_SETTLE_EXPRESSION,
@@ -60,6 +62,10 @@ import {
   VISUAL_POINT_GROUND_HELPER_KEY,
   validateWaitSelector,
 } from './runtime/cdp-dom-engine.js';
+import type {
+  ActionBatchPreStepAssertion,
+  ActionBatchUiProbeState,
+} from './runtime/tier1-action-batch.js';
 export { validateWaitSelector };
 import {
   createGuiSnapshotStore,
@@ -6003,6 +6009,221 @@ export function createMcpRuntime(options: {
     }
   }
 
+  async function probeBatchUiState(
+    assertion: ActionBatchPreStepAssertion,
+    _opts?: { userId?: string; sessionId?: string },
+  ): Promise<ActionBatchUiProbeState> {
+    const needUrl = Boolean(assertion.urlIncludes);
+    const needTitle = Boolean(assertion.titleIncludes);
+    const needDialog = assertion.requireNoActiveDialog === true;
+    const reqRef =
+      typeof assertion.requireRefPresent === 'string' && assertion.requireRefPresent.trim()
+        ? assertion.requireRefPresent
+        : undefined;
+    const needFrameDigest = Boolean(assertion.requireFrameDigest);
+
+    if (!needUrl && !needTitle && !needDialog && !reqRef && !needFrameDigest) {
+      return {};
+    }
+
+    let frameDigest: string | null | undefined;
+    if (needFrameDigest) {
+      const sig = getDesktopFrameSignature();
+      frameDigest = sig.status === 'ok' ? sig.hash : null;
+    }
+
+    const currentEpoch = arbiter.getSnapshot().epoch;
+    const parsedRef = reqRef ? parseNodeRef(reqRef) : null;
+    const snapRecord = parsedRef ? snapshots.get(parsedRef.snapId) : undefined;
+    const latestForScope = snapRecord ? latestSnapByScope.get(snapRecord.scopeKey) : undefined;
+    const resolvedNode =
+      parsedRef &&
+      snapRecord &&
+      snapRecord.epoch === currentEpoch &&
+      (!latestForScope || latestForScope === parsedRef.snapId)
+        ? snapRecord.nodes.get(parsedRef.nodeId)
+        : undefined;
+    const hubRefValid = Boolean(parsedRef && snapRecord && resolvedNode);
+
+    // If only requireRefPresent (and optionally requireFrameDigest) was requested and the hub
+    // already knows the ref is missing/expired/superseded, short-circuit without any RPC.
+    if (!needUrl && !needTitle && !needDialog && reqRef && !hubRefValid) {
+      return {
+        ...(needFrameDigest ? { frameDigest } : {}),
+        visibleRefs: new Set<string>(),
+      };
+    }
+
+    const matchedWin = shouldPreferHostBrowserSurface() ? undefined : findMatchingWindow({});
+    const cdpRoute = resolveCdpRoute(undefined, matchedWin, undefined);
+    const useAtspi =
+      (hubRefValid && snapRecord?.channel === 'atspi') ||
+      (Boolean(matchedWin) && !cdpRoute.useCdp && !(hubRefValid && snapRecord?.channel === 'cdp'));
+
+    if (useAtspi) {
+      const visibleRefs = new Set<string>();
+      let title: string | undefined;
+      let activeDialog: string | null | undefined;
+      if (needTitle || needDialog || (reqRef && hubRefValid)) {
+        if (vm?.atspiObserve) {
+          try {
+            const res = await vm.atspiObserve({
+              app: snapRecord?.appName ?? matchedWin?.appId,
+              windowTitle: matchedWin?.title || undefined,
+              maxNodes: 80,
+            });
+            if (res.ok) {
+              if (needTitle) {
+                title = res.windowTitle || matchedWin?.title || '';
+              }
+              if (needDialog && res.modalBlocking === true) {
+                activeDialog =
+                  typeof res.modalTitle === 'string' && res.modalTitle.trim()
+                    ? res.modalTitle.trim().slice(0, 64)
+                    : 'modal';
+              }
+              if (reqRef && hubRefValid && resolvedNode && Array.isArray(res.nodes)) {
+                const targetPath = resolvedNode.atspiPath;
+                const found = res.nodes.some((raw) => {
+                  if (Array.isArray(targetPath) && targetPath.length > 0) {
+                    return (
+                      Array.isArray(raw.path) &&
+                      raw.path.length === targetPath.length &&
+                      raw.path.every((v, idx) => v === targetPath[idx])
+                    );
+                  }
+                  return raw.role === resolvedNode.role && raw.name === resolvedNode.name;
+                });
+                if (found) {
+                  visibleRefs.add(reqRef);
+                }
+              }
+            }
+          } catch {
+            // Fail closed on AT-SPI probe error without mutating runtime state
+          }
+        } else if (needTitle && matchedWin?.title) {
+          title = matchedWin.title;
+        }
+      }
+      return {
+        ...(needTitle && title !== undefined ? { title } : {}),
+        ...(needDialog && activeDialog ? { activeDialog } : {}),
+        ...(needFrameDigest ? { frameDigest } : {}),
+        ...(reqRef ? { visibleRefs } : {}),
+      };
+    }
+
+    // CDP surface path (strictly read-only: never cold-launch host browser or mutate snapshots/refs)
+    const effectiveCdpPort =
+      (hubRefValid && snapRecord?.channel === 'cdp' ? snapRecord.cdpPort : undefined) ??
+      cdpRoute.cdpPort;
+
+    if (
+      effectiveCdpPort === undefined &&
+      !matchedWin &&
+      hostBrowser?.shouldRouteDefaultCdp() &&
+      !hostBrowser.isRunning()
+    ) {
+      const vmTargets = canProbeVmCdpTargets()
+        ? await getCachedVmCdpTargets().catch(() => [])
+        : [];
+      if (vmTargets.length === 0) {
+        return {
+          ...(needFrameDigest ? { frameDigest } : {}),
+          ...(reqRef ? { visibleRefs: new Set<string>() } : {}),
+        };
+      }
+    }
+
+    const explicitTargetId =
+      hubRefValid && snapRecord?.channel === 'cdp' ? snapRecord.targetId : undefined;
+    const effectiveTargetId = await resolveCdpTargetId(explicitTargetId, cdpRoute, {
+      win: matchedWin,
+    });
+
+    if (needDialog && effectiveCdpPort === undefined && hostBrowser?.getDialogLogs) {
+      try {
+        const dialogLogs = hostBrowser.getDialogLogs({
+          targetId: effectiveTargetId,
+          limit: 5,
+        });
+        const pendingDialog = dialogLogs.entries.find((e) => e.handled === false);
+        if (pendingDialog) {
+          const label = (pendingDialog.message || pendingDialog.type || 'javascript_dialog')
+            .trim()
+            .slice(0, 64);
+          return {
+            activeDialog: label || 'javascript_dialog',
+            ...(needFrameDigest ? { frameDigest } : {}),
+            ...(reqRef ? { visibleRefs: new Set<string>() } : {}),
+          };
+        }
+      } catch {
+        // Ignore dialog log read errors and fall through to DOM dialog check
+      }
+    }
+
+    const needDomProbe = needUrl || needTitle || needDialog || (Boolean(reqRef) && hubRefValid);
+    if (!needDomProbe) {
+      return {
+        ...(needFrameDigest ? { frameDigest } : {}),
+        ...(reqRef ? { visibleRefs: new Set<string>() } : {}),
+      };
+    }
+
+    const probeArgs = {
+      ...(needUrl ? { needUrl: true } : {}),
+      ...(needTitle ? { needTitle: true } : {}),
+      ...(needDialog ? { needDialog: true } : {}),
+      ...(reqRef && hubRefValid && parsedRef
+        ? { ref: { snapId: parsedRef.snapId, nodeId: parsedRef.nodeId } }
+        : {}),
+    };
+
+    try {
+      const evaluated = await evalPageHelper<{
+        url?: string;
+        title?: string;
+        activeDialog?: string | null;
+        refPresent?: boolean;
+      }>(
+        BATCH_ASSERT_PROBE_HELPER_KEY,
+        BATCH_ASSERT_PROBE_EXPRESSION,
+        [probeArgs],
+        effectiveTargetId,
+        effectiveCdpPort,
+      );
+      const val =
+        evaluated.value && typeof evaluated.value === 'object' ? evaluated.value : {};
+      const visibleRefs = new Set<string>();
+      if (reqRef && hubRefValid && val.refPresent === true) {
+        visibleRefs.add(reqRef);
+      }
+      return {
+        ...(needUrl && typeof val.url === 'string' ? { url: val.url } : {}),
+        ...(needTitle
+          ? {
+              title:
+                typeof val.title === 'string' && val.title
+                  ? val.title
+                  : matchedWin?.title ?? '',
+            }
+          : {}),
+        ...(needDialog && typeof val.activeDialog === 'string' && val.activeDialog.trim()
+          ? { activeDialog: val.activeDialog.trim() }
+          : {}),
+        ...(needFrameDigest ? { frameDigest } : {}),
+        ...(reqRef ? { visibleRefs } : {}),
+      };
+    } catch {
+      return {
+        ...(needFrameDigest ? { frameDigest } : {}),
+        ...(reqRef ? { visibleRefs: new Set<string>() } : {}),
+      };
+    }
+  }
+
   function close(): void {
     const unsub = unsubscribeHostBrowserNavigation;
     unsubscribeHostBrowserNavigation = undefined;
@@ -6017,5 +6238,5 @@ export function createMcpRuntime(options: {
     shellJobManager.close();
   }
 
-  return { executeTool, evaluateBrowserJs, getDesktopFrameSignature, close };
+  return { executeTool, evaluateBrowserJs, probeBatchUiState, getDesktopFrameSignature, close };
 }
