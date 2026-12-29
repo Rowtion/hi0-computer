@@ -229,7 +229,7 @@ export interface DevPortProxyManagerOptions {
   /** Optional override for unit tests. */
   fetchGuestPorts?: () => Promise<DiscoveredGuestPort[]>;
   /** Optional tunnel opener override for unit tests. */
-  openTunnel?: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
+  openTunnel?: (guestPort: number, timeoutMs?: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
 }
 
 interface ActiveHostForward {
@@ -416,6 +416,7 @@ export class DevPortProxyManager {
   private readonly fetchGuestPortsOverride?: () => Promise<DiscoveredGuestPort[]>;
   private readonly openTunnelOverride?: (
     guestPort: number,
+    timeoutMs?: number,
   ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
 
   private readonly aliases = new Map<string, number>();
@@ -718,15 +719,25 @@ export class DevPortProxyManager {
     return found && this.isAllowedPort(found) ? found : null;
   }
 
-  async openTunnel(guestPort: number): Promise<{ socket: net.Socket; initialData: Buffer }> {
+  async openTunnel(
+    guestPort: number,
+    timeoutMs?: number,
+  ): Promise<{ socket: net.Socket; initialData: Buffer }> {
     if (this.openTunnelOverride) {
-      return await this.openTunnelOverride(guestPort);
+      return await this.openTunnelOverride(guestPort, timeoutMs);
     }
     const launcherPort = this.getLauncherPort();
     if (!launcherPort) {
       throw new Error('Hi0 guest runtime is not running');
     }
-    return await openGuestTcpTunnel(launcherPort, guestPort, 5_000, this.getLauncherAuthHeaders?.());
+    const effectiveTimeoutMs =
+      timeoutMs !== undefined && Number.isFinite(timeoutMs) ? Math.max(1, Math.floor(timeoutMs)) : 5_000;
+    return await openGuestTcpTunnel(
+      launcherPort,
+      guestPort,
+      effectiveTimeoutMs,
+      this.getLauncherAuthHeaders?.(),
+    );
   }
 
   private destroyPortAgentEntry(guestPort: number, entry: PortAgentEntry): void {
