@@ -8,6 +8,7 @@ import { WebRtcAudioPlaybackSink } from '../src/managed-agent/live-audio-output'
 import {
   computeRetryBackoffDelayMs,
   dispatchWebRtcDataChannelSend,
+  getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
   isNormalWebSocketCloseCode,
   LiveTransportSupervisor,
@@ -701,6 +702,42 @@ test('LiveTransportSupervisor treats WebSocket close code 4400 as fatal immediat
   assert.equal(outcome, 'fatal');
   assert.deepEqual(retries, []);
   supervisor.dispose();
+});
+
+test('LiveTransportSupervisor treats WebSocket close codes 4401 and 4403 as fatal immediately with zero retries', () => {
+  assert.equal(getFatalLiveErrorCodeForCloseCode(4400), 'gemini_api_key_required');
+  assert.equal(getFatalLiveErrorCodeForCloseCode(4401), 'unauthorized');
+  assert.equal(getFatalLiveErrorCodeForCloseCode(4403), 'forbidden');
+  assert.equal(getFatalLiveErrorCodeForCloseCode(1011), null);
+  assert.equal(getFatalLiveErrorCodeForCloseCode(1000), null);
+
+  for (const closeCode of [4401, 4403] as const) {
+    const retries: number[] = [];
+    const exhausted: number[] = [];
+    const supervisor = new LiveTransportSupervisor({
+      epoch: 9,
+      maxRetries: 3,
+      retryBaseDelayMs: 20,
+      retryMaxDelayMs: 60,
+      retryJitterRatio: 0,
+      onScheduleRetry: ({ attempt }) => {
+        retries.push(attempt);
+      },
+      onExhausted: ({ attempt }) => {
+        exhausted.push(attempt);
+      },
+    });
+
+    const outcome = supervisor.handleWebSocketDisconnect({
+      code: closeCode,
+      reason: closeCode === 4401 ? 'Unauthorized' : 'Forbidden',
+    });
+    assert.equal(outcome, 'fatal');
+    assert.equal(supervisor.retryCount, 0);
+    assert.deepEqual(retries, []);
+    assert.deepEqual(exhausted, []);
+    supervisor.dispose();
+  }
 });
 
 test('LiveTransportSupervisor treats WebSocket close code 4409 (superseded tab) as normal close without auto-reconnecting', () => {

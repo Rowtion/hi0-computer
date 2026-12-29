@@ -14,6 +14,7 @@ import {
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
+  classifyNonRetryableLiveError,
   compileStreamingHi0Ui,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
@@ -34,6 +35,8 @@ import {
   LivePreconnectPool,
   inferIntelligentUiSynthesisMode,
   INTERACTIVE_HTML_APP_CSP,
+  isNonRetryableCloseCode,
+  isNonRetryableErrorMessage,
   ManagedDuplexSidecar,
   matchInstantLiveSystemReflex,
   normalizeLiveVisualOutputInput,
@@ -4971,5 +4974,63 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     } finally {
       pool.dispose();
     }
+  });
+
+  it('classifies non-retryable Gemini auth and permission errors while keeping transient errors retryable', () => {
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'API key not valid. Please pass a valid API key.' }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        code: 1008,
+        message: 'WebSocket closed during setup (1008: API key not valid)',
+      }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 401' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ code: 4401, message: 'Unauthorized' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 403' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'PERMISSION_DENIED: model not enabled' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        message: 'WebSocket closed during setup (1008: code 1008)',
+      }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(classifyNonRetryableLiveError({ code: 1008, message: '' }), {
+      code: 'forbidden',
+      wsCloseCode: 4403,
+    });
+    assert.equal(
+      isNonRetryableErrorMessage('WebSocket closed during setup (1008: code 1008)'),
+      true,
+    );
+    assert.equal(isNonRetryableCloseCode(1008, ''), true);
+    assert.equal(isNonRetryableCloseCode(4001, ''), true);
+    assert.equal(isNonRetryableCloseCode(4003, ''), true);
+    assert.equal(isNonRetryableCloseCode(4401, ''), true);
+    assert.equal(isNonRetryableCloseCode(4403, ''), true);
+
+    assert.equal(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 503' }),
+      null,
+    );
+    assert.equal(classifyNonRetryableLiveError({ code: 1006, message: 'ECONNRESET' }), null);
+    assert.equal(classifyNonRetryableLiveError({ code: 1011, message: 'Internal error' }), null);
+    assert.equal(isNonRetryableErrorMessage('Unexpected server response: 503'), false);
+    assert.equal(isNonRetryableCloseCode(1011, 'handshake timeout'), false);
   });
 });

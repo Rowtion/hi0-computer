@@ -4117,7 +4117,7 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       'audio delivered after transient reconnect',
     );
 
-    // 2. Non-retryable abnormal upstream close -> live.closed(abnormal) + clientWs closed with code 1011
+    // 2. Non-retryable abnormal upstream close -> live.error(invalid_api_key) + live.closed(abnormal) + clientWs closed with code 4401
     failAllSubsequentUpstream = true;
     (activeUpstreamSock as WebSocket).close(1008, 'API key revoked');
 
@@ -4126,13 +4126,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       3_000,
       'clientWs closed on abnormal upstream close',
     );
+    const fatalErrorMsg = browserMsgs.find((m) => m.type === 'live.error');
+    assert.ok(fatalErrorMsg, 'Expected live.error frame before fatal abnormal close');
+    assert.equal(fatalErrorMsg.code, 'invalid_api_key');
     const closedMsg = browserMsgs.find((m) => m.type === 'live.closed');
     assert.ok(closedMsg, 'Expected live.closed frame before abnormal close');
     assert.equal(closedMsg.closeKind, 'abnormal');
     assert.equal(
       (clientCloseEvent as unknown as { code: number }).code,
-      1011,
-      'Abnormal upstream close must close clientWs with code 1011',
+      4401,
+      'Non-retryable API key revoked upstream close must close clientWs with fatal code 4401',
     );
 
     // 3. Clean client-initiated close still uses code 1000
@@ -9936,6 +9939,338 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     closeEvent.reason.length > 0,
     'attach_failed close frame should include the error reason',
   );
+  });
+
+  it('maps HTTP 401 and 403 upgrade rejections and 1008 setup rejections to fatal live.error and 4401/4403 close codes', async (t) => {
+    const cases: Array<{
+      name: string;
+      apiKey: string;
+      setupUpstream: (server: ReturnType<typeof createServer>) => void;
+      expectedErrorCode: 'invalid_api_key' | 'unauthorized' | 'forbidden';
+      expectedCloseCode: 4401 | 4403;
+    }> = [
+      {
+        name: 'HTTP 401 upgrade rejection',
+        apiKey: 'AIzaSyLiveAuth401SecretKeyValue',
+        setupUpstream: (server) => {
+          server.on('upgrade', (_req, socket) => {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+          });
+        },
+        expectedErrorCode: 'unauthorized',
+        expectedCloseCode: 4401,
+      },
+      {
+        name: 'HTTP 403 upgrade rejection',
+        apiKey: 'AIzaSyLiveAuth403SecretKeyValue',
+        setupUpstream: (server) => {
+          server.on('upgrade', (_req, socket) => {
+            socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+          });
+        },
+        expectedErrorCode: 'forbidden',
+        expectedCloseCode: 4403,
+      },
+      {
+        name: 'WS close 1008 during setup with empty reason',
+        apiKey: 'AIzaSyLiveAuth1008EmptySecretKey',
+        setupUpstream: (server) => {
+          const wss = new WebSocketServer({ server });
+          wss.on('connection', (sock) => {
+            sock.on('message', () => {
+              sock.close(1008, '');
+            });
+          });
+        },
+        expectedErrorCode: 'forbidden',
+        expectedCloseCode: 4403,
+      },
+      {
+        name: 'WS close 1008 during setup with invalid API key reason',
+        apiKey: 'AIzaSyLiveAuth1008BadKeySecretVal',
+        setupUpstream: (server) => {
+          const wss = new WebSocketServer({ server });
+          wss.on('connection', (sock) => {
+            sock.on('message', () => {
+              sock.close(
+                1008,
+                'API key not valid: AIzaSyLiveAuth1008BadKeySecretVal',
+              );
+            });
+          });
+        },
+        expectedErrorCode: 'invalid_api_key',
+        expectedCloseCode: 4401,
+      },
+    ];
+
+    for (const tc of cases) {
+      const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-fatal-auth-'));
+      const workspaceDir = join(baseDir, 'workspace');
+      mkdirSync(workspaceDir, { recursive: true });
+      const closers: Array<() => Promise<void>> = [];
+
+      const cleanup = async () => {
+        for (const close of closers.reverse()) {
+          await close().catch(() => undefined);
+        }
+        rmSync(baseDir, { recursive: true, force: true });
+      };
+      t.after(cleanup);
+
+      const upstreamHttp = createServer();
+      tc.setupUpstream(upstreamHttp);
+      await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+      const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+      closers.push(
+        () => new Promise<void>((resolve) => upstreamHttp.close(() => resolve())),
+      );
+
+      const hub = await createHubServer({
+        port: 0,
+        baseDataDir: baseDir,
+        workspaceDir,
+        initialControlLocked: false,
+        hostBrowser: null,
+      });
+      closers.push(() => hub.close());
+
+      await hub.managedAgentHost.updateProviderConfig({
+        provider: 'gemini',
+        apiKey: tc.apiKey,
+        baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+        setActive: true,
+      });
+
+      const session = hub.managedAgentHost.createSession({ title: tc.name });
+
+      const testHttp = createServer();
+      await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+      const port = (testHttp.address() as AddressInfo).port;
+
+      const ctrl = createManagedLiveWebSocketController({
+        host: hub.managedAgentHost,
+        getServerPort: () => port,
+        authenticateRequest: () => ({ kind: 'session', canControl: true }),
+        arbiter: hub.arbiter,
+      });
+      testHttp.on('upgrade', (req, socket, head) => {
+        ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+      });
+      closers.push(async () => {
+        await ctrl.close();
+        await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+      });
+
+      const events: Array<
+        | { kind: 'message'; payload: Record<string, unknown> }
+        | { kind: 'close'; code: number; reason: string }
+      > = [];
+
+      const clientWs = new WebSocket(
+        `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(session.id)}&transport=websocket&model=gemini-live-1`,
+        { headers: { Origin: `http://127.0.0.1:${port}` } },
+      );
+      closers.push(async () => {
+        if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+          clientWs.close();
+        }
+      });
+
+      clientWs.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        events.push({
+          kind: 'message',
+          payload: JSON.parse(raw.toString('utf8')) as Record<string, unknown>,
+        });
+      });
+      clientWs.on('close', (code, reasonBuf) => {
+        events.push({
+          kind: 'close',
+          code,
+          reason: reasonBuf.toString('utf8'),
+        });
+      });
+
+      await waitForCondition(
+        () => events.some((e) => e.kind === 'close'),
+        5_000,
+        `clientWs closed for ${tc.name}`,
+      );
+
+      const errorEventIdx = events.findIndex(
+        (e) =>
+          e.kind === 'message' &&
+          e.payload.type === 'live.error' &&
+          e.payload.code === tc.expectedErrorCode,
+      );
+      const closeEventIdx = events.findIndex((e) => e.kind === 'close');
+
+      assert.ok(
+        errorEventIdx >= 0,
+        `${tc.name}: expected live.error with code ${tc.expectedErrorCode}, got ${JSON.stringify(events)}`,
+      );
+      assert.ok(
+        errorEventIdx < closeEventIdx,
+        `${tc.name}: live.error must arrive before WebSocket close frame`,
+      );
+
+      const errorEvent = events[errorEventIdx] as {
+        kind: 'message';
+        payload: Record<string, unknown>;
+      };
+      const closeEvent = events[closeEventIdx] as { kind: 'close'; code: number; reason: string };
+      assert.equal(
+        closeEvent.code,
+        tc.expectedCloseCode,
+        `${tc.name}: expected WS close code ${tc.expectedCloseCode}`,
+      );
+      assert.equal(
+        String(errorEvent.payload.error ?? '').includes(tc.apiKey),
+        false,
+        `${tc.name}: live.error must never leak raw API key`,
+      );
+      assert.equal(
+        closeEvent.reason.includes(tc.apiKey),
+        false,
+        `${tc.name}: close reason must never leak raw API key`,
+      );
+
+      await cleanup();
+    }
+  });
+
+  it('maps post-connect upstream close code 1008 to fatal live.error and 4403 close code without retrying', async (t) => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'hi0-live-post-connect-1008-'));
+    const workspaceDir = join(baseDir, 'workspace');
+    mkdirSync(workspaceDir, { recursive: true });
+    const closers: Array<() => Promise<void>> = [];
+
+    t.after(async () => {
+      for (const close of closers.reverse()) {
+        await close().catch(() => undefined);
+      }
+      rmSync(baseDir, { recursive: true, force: true });
+    });
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    let upstreamSock: WebSocket | null = null;
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_post_connect_1008',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(async () => {
+      await new Promise<void>((resolve) => upstreamWss.close(() => resolve()));
+      await new Promise<void>((resolve) => upstreamHttp.close(() => resolve()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      initialControlLocked: false,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyPostConnect1008TestKey',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const session = hub.managedAgentHost.createSession({ title: 'Post Connect 1008 Test' });
+
+    const testHttp = createServer();
+    await new Promise<void>((resolve) => testHttp.listen(0, '127.0.0.1', resolve));
+    const port = (testHttp.address() as AddressInfo).port;
+
+    const ctrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => port,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: hub.arbiter,
+    });
+    testHttp.on('upgrade', (req, socket, head) => {
+      ctrl.handleUpgrade(req, socket, head, new URL(req.url ?? '/', `http://127.0.0.1:${port}`));
+    });
+    closers.push(async () => {
+      await ctrl.close();
+      await new Promise<void>((resolve) => testHttp.close(() => resolve()));
+    });
+
+    const events: Array<
+      | { kind: 'message'; payload: Record<string, unknown> }
+      | { kind: 'close'; code: number; reason: string }
+    > = [];
+
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${port}/api/managed/live?sessionId=${encodeURIComponent(session.id)}&transport=websocket&model=gemini-live-1`,
+      { headers: { Origin: `http://127.0.0.1:${port}` } },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        clientWs.close();
+      }
+    });
+
+    clientWs.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      events.push({
+        kind: 'message',
+        payload: JSON.parse(raw.toString('utf8')) as Record<string, unknown>,
+      });
+    });
+    clientWs.on('close', (code, reasonBuf) => {
+      events.push({
+        kind: 'close',
+        code,
+        reason: reasonBuf.toString('utf8'),
+      });
+    });
+
+    await waitForCondition(
+      () => events.some((e) => e.kind === 'message' && e.payload.type === 'live.ready'),
+      5_000,
+      'clientWs received live.ready',
+    );
+    assert.ok(upstreamSock, 'upstream WebSocket should be connected');
+    (upstreamSock as WebSocket).close(1008, '');
+
+    await waitForCondition(
+      () => events.some((e) => e.kind === 'close'),
+      5_000,
+      'clientWs closed after post-connect 1008',
+    );
+
+    const errorEvent = events.find(
+      (e) =>
+        e.kind === 'message' &&
+        e.payload.type === 'live.error' &&
+        e.payload.code === 'forbidden',
+    );
+    const closeEvent = events.find((e) => e.kind === 'close') as
+      | { kind: 'close'; code: number; reason: string }
+      | undefined;
+
+    assert.ok(errorEvent, `Expected live.error with code forbidden, got ${JSON.stringify(events)}`);
+    assert.equal(closeEvent?.code, 4403, 'Expected WS close code 4403 for post-connect 1008');
   });
 
   it('bootstrap.complete without speech creates zero ghost sessions, enables stage vision, and lazily promotes bootstrap_<uuid> on the first subsequent voice turn', async () => {

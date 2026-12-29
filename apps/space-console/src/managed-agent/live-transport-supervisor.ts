@@ -86,6 +86,13 @@ export function isFatalLiveErrorCode(code: string | null | undefined): boolean {
   return FATAL_LIVE_ERROR_CODES.has(code.trim().toLowerCase());
 }
 
+export function getFatalLiveErrorCodeForCloseCode(code: number): string | null {
+  if (code === 4400) return 'gemini_api_key_required';
+  if (code === 4401) return 'unauthorized';
+  if (code === 4403) return 'forbidden';
+  return null;
+}
+
 export function isNormalWebSocketCloseCode(code: number): boolean {
   // 1000 = clean close; 4409 = explicitly superseded by a newer Live Voice tab/connection (never retry!).
   return code === 1000 || code === 4409;
@@ -322,8 +329,11 @@ export class LiveTransportSupervisor {
     if (this.fatalErrorCode && isFatalLiveErrorCode(this.fatalErrorCode)) {
       return 'fatal';
     }
-    if (!params.isTimeout && params.code === 4400) {
-      this.fatalErrorCode = 'gemini_api_key_required';
+    const fatalCloseErrorCode = !params.isTimeout
+      ? getFatalLiveErrorCodeForCloseCode(params.code)
+      : null;
+    if (fatalCloseErrorCode) {
+      this.fatalErrorCode = fatalCloseErrorCode;
       this.clearRetryTimer();
       return 'fatal';
     }

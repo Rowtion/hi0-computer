@@ -82,18 +82,60 @@ const DEFAULT_RECONNECT_MAX_DELAY_MS = 4_000;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
 const WS_OPEN_STATE = 1;
 
-const NON_RETRYABLE_ERROR_RE =
-  /\b(?:401|403|unauthenticated|unauthorized|forbidden|permission[_\s-]?denied)\b|api[\s_-]*key|invalid[\s_-]*(?:api[\s_-]*)?key|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
+const INVALID_API_KEY_ERROR_RE = /invalid[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key/i;
+const UNAUTHORIZED_ERROR_RE =
+  /\b(?:401|unauthenticated|unauthorized)\b|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
+const FORBIDDEN_ERROR_RE = /\b(?:403|forbidden|permission[_\s-]?denied)\b/i;
+const EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE =
+  /(?:WebSocket closed during setup\s*\(|upstream_closed:|\bcode\s+)(1008|4001|4003|4401|4403)\b/i;
 
-function isNonRetryableErrorMessage(message: string): boolean {
-  return NON_RETRYABLE_ERROR_RE.test(message);
+interface NonRetryableLiveErrorClassification {
+  code: 'invalid_api_key' | 'unauthorized' | 'forbidden';
+  wsCloseCode: 4401 | 4403;
 }
 
-function isNonRetryableCloseCode(code: number, reason: string): boolean {
-  if (code === 1008 || code === 4001 || code === 4003 || code === 4401 || code === 4403) {
-    return true;
+export function classifyNonRetryableLiveError(params: {
+  code?: number;
+  message?: string;
+}): NonRetryableLiveErrorClassification | null {
+  const message = typeof params.message === 'string' ? params.message : '';
+  const numericCode =
+    typeof params.code === 'number' && Number.isFinite(params.code) ? params.code : undefined;
+  const embeddedMatch = EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE.exec(message);
+  const embeddedCode = embeddedMatch ? Number(embeddedMatch[1]) : undefined;
+
+  if (INVALID_API_KEY_ERROR_RE.test(message)) {
+    return { code: 'invalid_api_key', wsCloseCode: 4401 };
   }
-  return isNonRetryableErrorMessage(reason);
+  if (
+    UNAUTHORIZED_ERROR_RE.test(message) ||
+    numericCode === 4001 ||
+    numericCode === 4401 ||
+    embeddedCode === 4001 ||
+    embeddedCode === 4401
+  ) {
+    return { code: 'unauthorized', wsCloseCode: 4401 };
+  }
+  if (
+    FORBIDDEN_ERROR_RE.test(message) ||
+    numericCode === 1008 ||
+    numericCode === 4003 ||
+    numericCode === 4403 ||
+    embeddedCode === 1008 ||
+    embeddedCode === 4003 ||
+    embeddedCode === 4403
+  ) {
+    return { code: 'forbidden', wsCloseCode: 4403 };
+  }
+  return null;
+}
+
+export function isNonRetryableErrorMessage(message: string): boolean {
+  return classifyNonRetryableLiveError({ message }) !== null;
+}
+
+export function isNonRetryableCloseCode(code: number, reason: string): boolean {
+  return classifyNonRetryableLiveError({ code, message: reason }) !== null;
 }
 
 function encodePcmFrameToBase64(pcm16: Uint8Array | string): string {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import {
+  classifyNonRetryableLiveError,
   DEFAULT_HI0_LIVE_VOICE,
   GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
@@ -3318,10 +3319,12 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.error': {
+        const safeErr = redactSecretText(ev.error);
+        const fatal = classifyNonRetryableLiveError({ message: safeErr });
         sendClientJson({
           type: 'live.error',
-          code: 'upstream_error',
-          error: redactSecretText(ev.error),
+          code: fatal?.code ?? 'upstream_error',
+          error: safeErr,
         });
         return;
       }
@@ -3336,7 +3339,11 @@ export async function runLiveClientSession(
             closeKind,
             ...(ev.code !== undefined ? { code: ev.code } : {}),
           });
-          const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+          const fatal =
+            closeKind === 'abnormal'
+              ? classifyNonRetryableLiveError({ code: ev.code, message: safeReason })
+              : null;
+          const wsCloseCode = closeKind === 'abnormal' ? (fatal?.wsCloseCode ?? 1011) : 1000;
           const wsCloseReason =
             closeKind === 'abnormal'
               ? safeReason || 'Upstream live transport closed abnormally'
@@ -3421,13 +3428,14 @@ export async function runLiveClientSession(
       );
     } catch (err) {
       const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+      const fatal = classifyNonRetryableLiveError({ message: safeErr });
       if (!cleanedUp) {
         sendClientJson({
           type: 'live.error',
-          code: 'attach_failed',
+          code: fatal?.code ?? 'attach_failed',
           error: safeErr,
         });
-        await teardownClient({ code: 1011, reason: safeErr });
+        await teardownClient({ code: fatal?.wsCloseCode ?? 1011, reason: safeErr });
       }
       return;
     }
