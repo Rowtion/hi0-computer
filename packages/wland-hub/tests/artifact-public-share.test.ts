@@ -392,8 +392,10 @@ test('deleteArtifact() persists failed/timed-out takedowns to 0600 journal witho
       const journalPath = join(rootDir, '.pending-share-takedowns.json');
       const ownerKey = readFileSync(join(rootDir, '.share-owner-key'), 'utf8').trim();
       assert.equal(existsSync(journalPath), true);
-      const mode = statSync(journalPath).mode & 0o777;
-      assert.equal(mode, 0o600, `Expected 0600 permissions on journal, got 0${mode.toString(8)}`);
+      if (process.platform !== 'win32') {
+        const mode = statSync(journalPath).mode & 0o777;
+        assert.equal(mode, 0o600, `Expected 0600 permissions on journal, got 0${mode.toString(8)}`);
+      }
       const journalRaw = readFileSync(journalPath, 'utf8');
       assert.equal(journalRaw.includes(ownerKey), false, 'Journal must never store owner key secret');
 
