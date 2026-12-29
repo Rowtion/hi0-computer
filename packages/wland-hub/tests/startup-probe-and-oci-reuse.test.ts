@@ -868,7 +868,7 @@ test('WslVmDriver.inspectRunningMappedPorts: deduplicates identical closed port,
     const resSame = await driverSame.inspectRunningMappedPorts();
     assert.equal(resSame, null);
     assert.equal(probedUrlsSame.length, 1, 'identical persisted and current launcherPort must be probed only once');
-    assert.equal(probedUrlsSame[0], 'http://127.0.0.1:18081/health');
+    assert.equal(probedUrlsSame[0], 'http://127.0.0.1:18081/health?view=live');
     assert.equal(fallbackFetchHealthCalls, 0, 'must skip fallback fetchGuestHealth when persisted.launcherPort === this.launcherPort');
     assert.equal(
       driverSame.getCachedVmRunning(),

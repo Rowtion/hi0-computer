@@ -30,6 +30,7 @@ import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
+import { normalizePromptImageBlocks } from './prompt-images.js';
 import type { ManagedDesktopDigestItem } from '@hi0/protocol';
 import type {
   ManagedDriverEvent,
@@ -511,28 +512,11 @@ function buildSidecarPromptInput(
   images: readonly ManagedInputImage[],
 ): FxSessionPromptInput {
   const combinedText = `${snapshotBlock}\n\n<user_sidecar_question>\n${question.trim()}\n</user_sidecar_question>`;
-  if (images.length === 0) {
+  const imageBlocks = normalizePromptImageBlocks(images);
+  if (imageBlocks.length === 0) {
     return combinedText;
   }
-  const blocks: Array<
-    | { type: 'text'; text: string }
-    | { type: 'image'; mimeType: string; data: string; sourceRef?: string }
-  > = [{ type: 'text', text: combinedText }];
-
-  for (const img of images) {
-    if (!img?.data) continue;
-    const cleanBase64 = img.data
-      .replace(/^data:[^;,]+;base64,/i, '')
-      .replace(/\s+/g, '');
-    if (!cleanBase64) continue;
-    blocks.push({
-      type: 'image',
-      mimeType: img.mimeType?.trim() || 'image/png',
-      data: cleanBase64,
-      ...(img.sourceRef ? { sourceRef: img.sourceRef } : {}),
-    });
-  }
-  return blocks.length > 1 ? blocks : combinedText;
+  return [{ type: 'text', text: combinedText }, ...imageBlocks];
 }
 
 function estimateTextBytes(text: string | undefined): number {
@@ -651,6 +635,158 @@ export class ManagedDuplexSidecar {
 
   private capabilityKey(providerId: ManagedProviderId, model: string): string {
     return `${providerId}::${model.trim().toLowerCase()}`;
+  }
+
+  private async runEphemeralTurn(params: {
+    sidecarAgent: FxAgent;
+    providerId: ManagedProviderId;
+    activeModel: string;
+    isNativeGoogle: boolean;
+    wireModelKey: string;
+    maxAttempts: number;
+    allowLowEffort?: boolean;
+    instructions: string;
+    context: Record<string, string>;
+    messageIdPrefix: string;
+    signal: AbortSignal;
+    promptPayload: FxSessionPromptInput | (() => FxSessionPromptInput);
+    trackUsage: boolean;
+    strictStopReason: boolean;
+    errorMessages: {
+      cancelled: string;
+      failed: string;
+      stoppedPrefix?: string;
+    };
+    onDelta?: (delta: string, accumulated: string) => void | Promise<void>;
+    shouldRetryOnError?: (info: { errCode: unknown; errMsg: string }) => boolean;
+  }): Promise<{ text: string; stopReason: string }> {
+    const capKey = this.capabilityKey(params.providerId, params.activeModel);
+    const baseModelId = params.isNativeGoogle
+      ? resolveLibfxGoogleModelId(params.activeModel)
+      : params.activeModel;
+    let useLowEffort =
+      params.allowLowEffort !== false && !this.unsupportedLowEffort.has(capKey);
+    const maxAttempts = Math.max(1, params.maxAttempts);
+
+    let text = '';
+    let stopReason = '';
+    let lastError: string | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      text = '';
+      stopReason = '';
+      let emittedDelta = false;
+      const ephemeralSessionId = await params.sidecarAgent.newSessionId();
+      const modelOpts: FxModelOptions = useLowEffort
+        ? { id: baseModelId, effort: 'low' }
+        : { id: baseModelId };
+
+      const shouldRetryFailure = (errCode: unknown, errMsg: string): boolean => {
+        if (attempt + 1 < maxAttempts && !emittedDelta) {
+          if (useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
+            this.unsupportedLowEffort.add(capKey);
+            useLowEffort = false;
+            return true;
+          }
+          if (params.shouldRetryOnError?.({ errCode, errMsg })) {
+            return true;
+          }
+        }
+        lastError = errMsg;
+        return false;
+      };
+
+      try {
+        if (params.isNativeGoogle) {
+          this.activeGoogleWireModels.set(params.wireModelKey, {
+            model: params.activeModel,
+            startedAt: Date.now(),
+          });
+        }
+        const promptPayload =
+          typeof params.promptPayload === 'function'
+            ? params.promptPayload()
+            : params.promptPayload;
+        if (params.trackUsage) {
+          this.recordGenerationUsage(
+            params.sidecarAgent,
+            1,
+            estimatePromptPayloadBytes(promptPayload),
+          );
+        }
+        const result = await this.googleWireModelStorage.run(params.activeModel, async () => {
+          const fxSession = params.sidecarAgent.session(ephemeralSessionId, {
+            model: modelOpts,
+            instructions: params.instructions,
+            context: params.context,
+          });
+          const turn = fxSession.prompt(promptPayload, {
+            messageId: `${params.messageIdPrefix}_${randomUUID().replace(/-/g, '')}`,
+            signal: params.signal,
+          });
+
+          for await (const ev of turn) {
+            if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+              emittedDelta = true;
+              text += ev.delta;
+              await params.onDelta?.(ev.delta, text);
+            }
+          }
+
+          return await turn.result;
+        });
+        if (params.trackUsage && text.length > 0) {
+          this.recordGenerationUsage(params.sidecarAgent, 0, estimateTextBytes(text));
+        }
+        if (params.signal.aborted || result.stopReason === 'cancelled') {
+          lastError = params.errorMessages.cancelled;
+          break;
+        }
+        if (result.stopReason === 'error') {
+          const errCode = result.error?.code;
+          const errMsg = result.error?.message || params.errorMessages.failed;
+          if (shouldRetryFailure(errCode, errMsg)) {
+            continue;
+          }
+          break;
+        }
+        if (
+          params.strictStopReason &&
+          result.stopReason !== 'end_turn' &&
+          result.stopReason !== 'max_output_tokens' &&
+          result.stopReason !== 'max_model_turns'
+        ) {
+          lastError =
+            result.error?.message ||
+            `${params.errorMessages.stoppedPrefix ?? params.errorMessages.failed}: ${result.stopReason}`;
+          break;
+        }
+
+        stopReason = result.stopReason;
+        lastError = null;
+        break;
+      } catch (err) {
+        if (params.signal.aborted) {
+          lastError = err instanceof Error ? err.message : params.errorMessages.cancelled;
+          break;
+        }
+        const errCode =
+          err && typeof err === 'object' && 'code' in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (shouldRetryFailure(errCode, errMsg)) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (lastError !== null) {
+      throw new Error(lastError);
+    }
+
+    return { text, stopReason };
   }
 
   private async emit(
@@ -1061,134 +1197,43 @@ export class ManagedDuplexSidecar {
         }
       }
 
-      const capKey = this.capabilityKey(config.providerId, activeModel);
-      const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
-      let useLowEffort = !this.unsupportedLowEffort.has(capKey);
-
-      let answer = '';
-      let lastError: string | null = null;
-
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        answer = '';
-        let emittedDelta = false;
-        const ephemeralSessionId = await sidecarAgent.newSessionId();
-        const modelOpts: FxModelOptions = useLowEffort
-          ? { id: baseModelId, effort: 'low' }
-          : { id: baseModelId };
-
-        try {
-          if (isNativeGoogle) {
-            this.activeGoogleWireModels.set(invocationKey, {
-              model: activeModel,
-              startedAt: Date.now(),
-            });
-          }
-          const promptPayload = buildSidecarPromptInput(snapshotBlock, question, candidateImages);
-          this.recordGenerationUsage(
-            sidecarAgent,
-            1,
-            estimatePromptPayloadBytes(promptPayload),
-          );
-          const result = await this.googleWireModelStorage.run(activeModel, async () => {
-            const fxSession = sidecarAgent.session(ephemeralSessionId, {
-              model: modelOpts,
-              instructions: SIDECAR_SYSTEM_INSTRUCTIONS,
-              context: { hi0SessionId: input.sessionId, sidecarQueryId: queryId },
-            });
-            const turn = fxSession.prompt(promptPayload, {
-              messageId: `smsg_${randomUUID().replace(/-/g, '')}`,
-              signal: abortController.signal,
-            });
-
-            for await (const ev of turn) {
-              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-                emittedDelta = true;
-                answer += ev.delta;
-                await this.emit(input.sessionId, {
-                  type: 'sidecar.delta',
-                  queryId,
-                  delta: ev.delta,
-                });
-              }
-            }
-
-            return await turn.result;
+      const { text: answer } = await this.runEphemeralTurn({
+        sidecarAgent,
+        providerId: config.providerId,
+        activeModel,
+        isNativeGoogle,
+        wireModelKey: invocationKey,
+        maxAttempts: 3,
+        instructions: SIDECAR_SYSTEM_INSTRUCTIONS,
+        context: { hi0SessionId: input.sessionId, sidecarQueryId: queryId },
+        messageIdPrefix: 'smsg',
+        signal: abortController.signal,
+        promptPayload: () => buildSidecarPromptInput(snapshotBlock, question, candidateImages),
+        trackUsage: true,
+        strictStopReason: true,
+        errorMessages: {
+          cancelled: 'Sidecar query cancelled.',
+          failed: 'Sidecar query failed.',
+          stoppedPrefix: 'Sidecar query stopped with reason',
+        },
+        onDelta: async (delta) => {
+          await this.emit(input.sessionId, {
+            type: 'sidecar.delta',
+            queryId,
+            delta,
           });
-          if (answer.length > 0) {
-            this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(answer));
-          }
-          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
-            lastError = 'Sidecar query cancelled.';
-            break;
-          }
-          if (result.stopReason === 'error') {
-            const errCode = result.error?.code;
-            const errMsg = result.error?.message || 'Sidecar query failed.';
-            if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-              this.unsupportedLowEffort.add(capKey);
-              useLowEffort = false;
-              continue;
-            }
-            if (
-              !emittedDelta &&
-              candidateImages.length > 0 &&
-              /image prompts are unavailable|does not support image|vision/i.test(errMsg)
-            ) {
-              candidateImages = [];
-              continue;
-            }
-            lastError = errMsg;
-            break;
-          }
+        },
+        shouldRetryOnError: ({ errMsg }) => {
           if (
-            result.stopReason !== 'end_turn' &&
-            result.stopReason !== 'max_output_tokens' &&
-            result.stopReason !== 'max_model_turns'
-          ) {
-            lastError =
-              result.error?.message || `Sidecar query stopped with reason: ${result.stopReason}`;
-            break;
-          }
-
-          lastError = null;
-          break;
-        } catch (err) {
-          if (abortController.signal.aborted) {
-            lastError = err instanceof Error ? err.message : 'Sidecar query cancelled.';
-            break;
-          }
-          const errCode =
-            err && typeof err === 'object' && 'code' in err
-              ? (err as { code?: unknown }).code
-              : undefined;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-            this.unsupportedLowEffort.add(capKey);
-            useLowEffort = false;
-            continue;
-          }
-          if (
-            !emittedDelta &&
             candidateImages.length > 0 &&
             /image prompts are unavailable|does not support image|vision/i.test(errMsg)
           ) {
             candidateImages = [];
-            continue;
+            return true;
           }
-          lastError = errMsg;
-          break;
-        }
-      }
-
-      if (lastError !== null) {
-        emittedFailed = true;
-        await this.emit(input.sessionId, {
-          type: 'sidecar.failed',
-          queryId,
-          error: lastError,
-        });
-        throw new Error(lastError);
-      }
+          return false;
+        },
+      });
 
       const durationMs = Math.max(1, Date.now() - startedAt);
       const outcome: ManagedSidecarAskResult = {
@@ -1310,12 +1355,6 @@ export class ManagedDuplexSidecar {
           ? buildInteractiveHtmlAppPrompt(input)
           : buildIntelligentUiSynthesisPrompt(input);
 
-      const capKey = this.capabilityKey(config.providerId, activeModel);
-      const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
-      let useLowEffort = !this.unsupportedLowEffort.has(capKey);
-
-      let rawText = '';
-      let lastError: string | null = null;
       const progressThrottleMs =
         typeof input.progressThrottleMs === 'number' && Number.isFinite(input.progressThrottleMs)
           ? Math.max(0, input.progressThrottleMs)
@@ -1363,108 +1402,36 @@ export class ManagedDuplexSidecar {
         }
       };
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        rawText = '';
-        let emittedDelta = false;
-        const ephemeralSessionId = await sidecarAgent.newSessionId();
-        const modelOpts: FxModelOptions = useLowEffort
-          ? { id: baseModelId, effort: 'low' }
-          : { id: baseModelId };
-
-        try {
-          if (isNativeGoogle) {
-            this.activeGoogleWireModels.set(invocationKey, {
-              model: activeModel,
-              startedAt: Date.now(),
+      let { text: rawText } = await this.runEphemeralTurn({
+        sidecarAgent,
+        providerId: config.providerId,
+        activeModel,
+        isNativeGoogle,
+        wireModelKey: invocationKey,
+        maxAttempts: 2,
+        instructions: synthesisInstructions,
+        context: { hi0SessionId: input.sessionId, uiSynthesisId: outputId },
+        messageIdPrefix: 'uimsg',
+        signal: abortController.signal,
+        promptPayload,
+        trackUsage: true,
+        strictStopReason: true,
+        errorMessages: {
+          cancelled: 'Intelligent UI synthesis cancelled.',
+          failed: 'Intelligent UI synthesis failed.',
+          stoppedPrefix: 'Intelligent UI synthesis stopped with reason',
+        },
+        onDelta: async (delta, accumulated) => {
+          if (synthesisMode === 'app') {
+            await emitProgress('generating', {
+              milestone: detectInteractiveHtmlMilestone(accumulated),
+              charsReceived: accumulated.length,
+              attempt: 1,
             });
           }
-          this.recordGenerationUsage(
-            sidecarAgent,
-            1,
-            estimatePromptPayloadBytes(promptPayload),
-          );
-          const result = await this.googleWireModelStorage.run(activeModel, async () => {
-            const fxSession = sidecarAgent.session(ephemeralSessionId, {
-              model: modelOpts,
-              instructions: synthesisInstructions,
-              context: { hi0SessionId: input.sessionId, uiSynthesisId: outputId },
-            });
-            const turn = fxSession.prompt(promptPayload, {
-              messageId: `uimsg_${randomUUID().replace(/-/g, '')}`,
-              signal: abortController.signal,
-            });
-
-            for await (const ev of turn) {
-              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-                emittedDelta = true;
-                rawText += ev.delta;
-                if (synthesisMode === 'app') {
-                  await emitProgress('generating', {
-                    milestone: detectInteractiveHtmlMilestone(rawText),
-                    charsReceived: rawText.length,
-                    attempt: 1,
-                  });
-                }
-                await input.onDelta?.(ev.delta, rawText);
-              }
-            }
-
-            return await turn.result;
-          });
-          if (rawText.length > 0) {
-            this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(rawText));
-          }
-          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
-            lastError = 'Intelligent UI synthesis cancelled.';
-            break;
-          }
-          if (result.stopReason === 'error') {
-            const errCode = result.error?.code;
-            const errMsg = result.error?.message || 'Intelligent UI synthesis failed.';
-            if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-              this.unsupportedLowEffort.add(capKey);
-              useLowEffort = false;
-              continue;
-            }
-            lastError = errMsg;
-            break;
-          }
-          if (
-            result.stopReason !== 'end_turn' &&
-            result.stopReason !== 'max_output_tokens' &&
-            result.stopReason !== 'max_model_turns'
-          ) {
-            lastError =
-              result.error?.message ||
-              `Intelligent UI synthesis stopped with reason: ${result.stopReason}`;
-            break;
-          }
-
-          lastError = null;
-          break;
-        } catch (err) {
-          if (abortController.signal.aborted) {
-            lastError = err instanceof Error ? err.message : 'Intelligent UI synthesis cancelled.';
-            break;
-          }
-          const errCode =
-            err && typeof err === 'object' && 'code' in err
-              ? (err as { code?: unknown }).code
-              : undefined;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-            this.unsupportedLowEffort.add(capKey);
-            useLowEffort = false;
-            continue;
-          }
-          lastError = errMsg;
-          break;
-        }
-      }
-
-      if (lastError !== null) {
-        throw new Error(lastError);
-      }
+          await input.onDelta?.(delta, accumulated);
+        },
+      });
 
       // Startup boot smoke test + 1-shot targeted self-repair for synthesized HTML5 apps:
       // catches syntax errors and synchronous first-render crashes (e.g. calling resize()/draw()
@@ -1491,59 +1458,41 @@ export class ManagedDuplexSidecar {
               attempt: 2,
               force: true,
             });
-            const repairSessionId = await sidecarAgent.newSessionId();
-            const repairModelOpts: FxModelOptions = useLowEffort
-              ? { id: baseModelId, effort: 'low' }
-              : { id: baseModelId };
             const repairPrompt = buildInteractiveHtmlAppRepairPrompt(
               candidateHtml || rawText,
               smoke.error,
             );
-            this.recordGenerationUsage(
+            const { text: repairedRawText } = await this.runEphemeralTurn({
               sidecarAgent,
-              1,
-              estimatePromptPayloadBytes(repairPrompt),
-            );
-            let repairedRawText = '';
-            const repairResult = await this.googleWireModelStorage.run(activeModel, async () => {
-              const repairSession = sidecarAgent.session(repairSessionId, {
-                model: repairModelOpts,
-                instructions: synthesisInstructions,
-                context: {
-                  hi0SessionId: input.sessionId,
-                  uiSynthesisId: `${outputId}_repair`,
-                },
-              });
-              const repairTurn = repairSession.prompt(repairPrompt, {
-                messageId: `uirepair_${randomUUID().replace(/-/g, '')}`,
-                signal: abortController.signal,
-              });
-              for await (const ev of repairTurn) {
-                if (
-                  ev.type === 'text_delta' &&
-                  typeof ev.delta === 'string' &&
-                  ev.delta.length > 0
-                ) {
-                  repairedRawText += ev.delta;
-                  await emitProgress('repairing', {
-                    milestone: detectInteractiveHtmlMilestone(repairedRawText),
-                    charsReceived: repairedRawText.length,
-                    attempt: 2,
-                  });
-                }
-              }
-              return await repairTurn.result;
+              providerId: config.providerId,
+              activeModel,
+              isNativeGoogle,
+              wireModelKey: invocationKey,
+              maxAttempts: 1,
+              instructions: synthesisInstructions,
+              context: {
+                hi0SessionId: input.sessionId,
+                uiSynthesisId: `${outputId}_repair`,
+              },
+              messageIdPrefix: 'uirepair',
+              signal: abortController.signal,
+              promptPayload: repairPrompt,
+              trackUsage: true,
+              strictStopReason: true,
+              errorMessages: {
+                cancelled: 'Intelligent UI synthesis cancelled.',
+                failed: 'Intelligent UI synthesis failed.',
+                stoppedPrefix: 'Intelligent UI synthesis stopped with reason',
+              },
+              onDelta: async (_delta, accumulated) => {
+                await emitProgress('repairing', {
+                  milestone: detectInteractiveHtmlMilestone(accumulated),
+                  charsReceived: accumulated.length,
+                  attempt: 2,
+                });
+              },
             });
-            if (repairedRawText.length > 0) {
-              this.recordGenerationUsage(sidecarAgent, 0, estimateTextBytes(repairedRawText));
-            }
-            if (
-              !abortController.signal.aborted &&
-              (repairResult.stopReason === 'end_turn' ||
-                repairResult.stopReason === 'max_output_tokens' ||
-                repairResult.stopReason === 'max_model_turns') &&
-              repairedRawText.trim()
-            ) {
+            if (!abortController.signal.aborted && repairedRawText.trim()) {
               const repairedSanitized = sanitizeInteractiveHtmlApp(
                 repairedRawText,
                 input.theme ?? 'dark',
@@ -1658,91 +1607,28 @@ export class ManagedDuplexSidecar {
         ? `${baseSystem}\nRespond with strict, valid JSON only — no markdown fences, no commentary.`
         : baseSystem;
 
-      const capKey = this.capabilityKey(config.providerId, activeModel);
-      const baseModelId = isNativeGoogle ? resolveLibfxGoogleModelId(activeModel) : activeModel;
-      let useLowEffort = input.modelTier !== 'complex' && !this.unsupportedLowEffort.has(capKey);
-
-      let text = '';
-      let truncated = false;
-      let lastError: string | null = null;
-
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        text = '';
-        truncated = false;
-        let emittedDelta = false;
-        const ephemeralSessionId = await sidecarAgent.newSessionId();
-        const modelOpts: FxModelOptions = useLowEffort
-          ? { id: baseModelId, effort: 'low' }
-          : { id: baseModelId };
-
-        try {
-          if (isNativeGoogle) {
-            this.activeGoogleWireModels.set(queryId, {
-              model: activeModel,
-              startedAt: Date.now(),
-            });
-          }
-          const result = await this.googleWireModelStorage.run(activeModel, async () => {
-            const fxSession = sidecarAgent.session(ephemeralSessionId, {
-              model: modelOpts,
-              instructions,
-              context: { artifactSampleId: queryId },
-            });
-            const turn = fxSession.prompt(promptText, {
-              messageId: `asmp_${randomUUID().replace(/-/g, '')}`,
-              signal: abortController.signal,
-            });
-            for await (const ev of turn) {
-              if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
-                emittedDelta = true;
-                text += ev.delta;
-                await input.onDelta?.(ev.delta, text);
-              }
-            }
-            return await turn.result;
-          });
-
-          if (abortController.signal.aborted || result.stopReason === 'cancelled') {
-            lastError = 'Sample request cancelled.';
-            break;
-          }
-          if (result.stopReason === 'error') {
-            const errCode = result.error?.code;
-            const errMsg = result.error?.message || 'Sample request failed.';
-            if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-              this.unsupportedLowEffort.add(capKey);
-              useLowEffort = false;
-              continue;
-            }
-            lastError = errMsg;
-            break;
-          }
-          truncated = result.stopReason === 'max_output_tokens';
-          lastError = null;
-          break;
-        } catch (err) {
-          if (abortController.signal.aborted) {
-            lastError = err instanceof Error ? err.message : 'Sample request cancelled.';
-            break;
-          }
-          const errCode =
-            err && typeof err === 'object' && 'code' in err
-              ? (err as { code?: unknown }).code
-              : undefined;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          if (!emittedDelta && useLowEffort && isUnsupportedModelCapabilityCode(errCode)) {
-            this.unsupportedLowEffort.add(capKey);
-            useLowEffort = false;
-            continue;
-          }
-          lastError = errMsg;
-          break;
-        }
-      }
-
-      if (lastError !== null) {
-        throw new Error(lastError);
-      }
+      const { text, stopReason } = await this.runEphemeralTurn({
+        sidecarAgent,
+        providerId: config.providerId,
+        activeModel,
+        isNativeGoogle,
+        wireModelKey: queryId,
+        maxAttempts: 2,
+        allowLowEffort: input.modelTier !== 'complex',
+        instructions,
+        context: { artifactSampleId: queryId },
+        messageIdPrefix: 'asmp',
+        signal: abortController.signal,
+        promptPayload: promptText,
+        trackUsage: false,
+        strictStopReason: false,
+        errorMessages: {
+          cancelled: 'Sample request cancelled.',
+          failed: 'Sample request failed.',
+        },
+        onDelta: input.onDelta,
+      });
+      const truncated = stopReason === 'max_output_tokens';
 
       return { text, ...(truncated ? { truncated: true } : {}), model: activeModel };
     } finally {

@@ -154,7 +154,7 @@ export async function queryHeliumToolSidecar(options: {
             },
             ref: {
               type: 'STRING',
-              description: 'Exact node ref from `observedUi.nodes` (e.g. "s1:n5").',
+              description: 'Exact node ref from `observedUi.nodes` (e.g. "@e0:s1:n5").',
             },
             query: {
               type: 'STRING',

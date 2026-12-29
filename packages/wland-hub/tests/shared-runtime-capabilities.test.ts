@@ -1189,4 +1189,91 @@ describe('Hub shared runtime capabilities', () => {
     assert.equal(envRes.model, 'gemini-2.5-flash');
     assert.ok(envModelsTried.includes('gemini-2.5-flash'));
   });
+
+  it('synthesize_intelligent_ui redacts secrets split across deltas and matches canonical final output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-ui-stream-redact-'));
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const secretPart1 = 'sk-proj-abcdefghijkl';
+    const secretPart2 = 'mnopqrstuvwxyz123456';
+    const fullDocObj = {
+      version: 1,
+      id: 'secret-split-card',
+      title: 'API Key Audit',
+      root: {
+        type: 'stack',
+        children: [
+          {
+            type: 'hero-stat',
+            icon: 'shield',
+            value: `key=${secretPart1}${secretPart2}`,
+            label: 'Token Status',
+          },
+        ],
+      },
+    };
+    const fullRawJson = JSON.stringify(fullDocObj);
+    const splitIndex = fullRawJson.indexOf(secretPart2);
+    assert.ok(splitIndex > 0);
+    const delta1 = `\`\`\`hi0-ui\n${fullRawJson.slice(0, splitIndex)}`;
+    const delta2 = `${fullRawJson.slice(splitIndex)}\n\`\`\``;
+
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      getCurrentTheme: () => 'dark',
+      broadcastSpatialDeliverable: (payload) => {
+        broadcasts.push(payload as unknown as Record<string, unknown>);
+      },
+      synthesizeIntelligentUi: async (sessionId, opts) => {
+        await opts.onDelta?.(delta1, delta1);
+        await new Promise((r) => setTimeout(r, 125));
+        await opts.onDelta?.(delta2, delta1 + delta2);
+        return {
+          ok: true,
+          outputId: opts.outputId ?? 'iui_secret_split',
+          sessionId,
+          mode: 'dashboard',
+          rawText: delta1 + delta2,
+          durationMs: 130,
+          model: 'mock-frontier',
+        };
+      },
+    });
+
+    try {
+      const res = await bundle.registry.execute(
+        'synthesize_intelligent_ui',
+        { goal: 'Show API key audit status', title: 'API Key Audit' },
+        { surface: 'text_worker', sessionId: 'sess_ui_secret_split' },
+      );
+      assert.equal(res.ok, true);
+
+      const streamingFrames = broadcasts.filter((b) => b.status === 'streaming');
+      assert.ok(streamingFrames.length >= 1, 'Expected at least one streaming broadcast');
+      for (const frame of broadcasts) {
+        const deltaStr = String(frame.delta ?? '');
+        const textStr = String(frame.text ?? '');
+        assert.doesNotMatch(deltaStr, /sk-proj-abcdef/);
+        assert.doesNotMatch(deltaStr, /mnopqrstuvwxyz123456/);
+        assert.doesNotMatch(textStr, /sk-proj-abcdef/);
+        assert.doesNotMatch(textStr, /mnopqrstuvwxyz123456/);
+      }
+
+      const finalFrame = broadcasts[broadcasts.length - 1];
+      assert.equal(finalFrame?.status, 'completed');
+      const finalText = String(finalFrame?.text ?? '');
+      assert.match(finalText, /^```hi0-ui\n/);
+      assert.match(finalText, /"value": "key=\[(?:redacted|REDACTED)\]"/);
+      assert.match(finalText, /\n```$/);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

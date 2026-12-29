@@ -969,7 +969,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   private async probeLauncherPort(port: number): Promise<boolean> {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      const res = await fetch(`http://127.0.0.1:${port}/health?view=live`, {
         headers: this.getLauncherAuthHeaders(),
         signal: AbortSignal.timeout(1_500),
       });
@@ -1425,6 +1425,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     // Stream decompressed rootfs tar bytes directly into `wsl.exe --import <distro> <dir> - --version 2` stdin
     // so `.tar.zst` archives never write an intermediate uncompressed `.tar` file to disk.
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     const timeoutMs = 300_000;
     const child = this.spawnWslFn(
       this.activeWslBin(),
@@ -1432,6 +1435,9 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       this.wslEnv(),
     );
     if (!child.stdin) {
+      child.once('error', () => {
+        // Ignore follow-up spawn errors after rejecting missing stdin
+      });
       child.kill('SIGKILL');
       throw new Error('wsl.exe --import process missing writable stdin');
     }
@@ -1449,23 +1455,35 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
     let timedOut = false;
     let aborted = false;
+    const pipeAbortController = new AbortController();
     const timer = setTimeout(() => {
       timedOut = true;
+      pipeAbortController.abort(new Error(`wsl.exe --import timed out after ${timeoutMs}ms`));
       killProcessTree(child, process.platform, { graceMs: 200 });
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
+      pipeAbortController.abort(signal?.reason);
       killProcessTree(child, process.platform, { graceMs: 200 });
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    } else {
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }
 
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
+        child.once('error', (err) => {
+          pipeAbortController.abort(err);
+          rejectExit(err);
+        });
         child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
       },
     );
+    // Prevent unhandledRejection if child emits 'error' before exitPromise is awaited
+    exitPromise.catch(() => undefined);
 
     let pipeError: Error | null = null;
     try {
@@ -1473,7 +1491,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         createReadStream(archivePath, { highWaterMark: 1024 * 1024 }),
         createZstdDecompressorStream(),
         child.stdin,
-        ...(signal ? [{ signal }] : []),
+        { signal: pipeAbortController.signal },
       );
     } catch (err) {
       pipeError = err instanceof Error ? err : new Error(String(err));
@@ -1677,7 +1695,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   async isVmRunning(opts?: { bypassCache?: boolean }): Promise<boolean> {
     if (this.localMode) {
-      return (await this.fetchGuestHealth()) !== null;
+      return await this.probeGuestLive();
     }
     if (!opts?.bypassCache) {
       const cached = this.getCachedVmRunning();
@@ -1727,8 +1745,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     let probedCurrentPort = false;
     if (this.activeMappedPorts) {
       probedCurrentPort = true;
-      const health = await this.fetchGuestHealth();
-      if (health !== null) {
+      const live = await this.probeGuestLive();
+      if (live) {
         this.launcherKnownClosedUntil = 0;
         this.setCachedVmRunning(true);
         return this.activeMappedPorts;
@@ -1836,8 +1854,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       this.activeMappedPorts === null;
 
     if (!skipPreLaunchHealthProbe) {
-      const health = await this.fetchGuestHealth();
-      if (health?.waylandReady) {
+      const ready = await this.probeGuestReady();
+      if (ready?.waylandReady) {
         this.launcherKnownClosedUntil = 0;
         this.setCachedVmRunning(true);
         this.activeMappedPorts = {
@@ -1873,20 +1891,46 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     await this.refreshEgressProxyEndpoint();
     const args = this.buildEntrypointCommandArgs();
     const proc = this.spawnWslFn(this.activeWslBin(), args, this.wslEnv());
+    let spawnSettled = false;
+    let settleSpawnResolve: (() => void) | null = null;
+    let settleSpawnReject: ((err: Error) => void) | null = null;
+    const shouldAwaitSpawn = 'pid' in proc && proc.pid === undefined;
+    const spawnPromise = shouldAwaitSpawn
+      ? new Promise<void>((resolve, reject) => {
+          settleSpawnResolve = () => {
+            if (spawnSettled) return;
+            spawnSettled = true;
+            resolve();
+          };
+          settleSpawnReject = (err: Error) => {
+            if (spawnSettled) return;
+            spawnSettled = true;
+            reject(err);
+          };
+        })
+      : null;
+
+    proc.on('error', (err: Error) => {
+      const spawnErr = err instanceof Error ? err : new Error(String(err));
+      const message = spawnErr.message || String(err);
+      this.lastEntryStderr = `${this.lastEntryStderr}${this.lastEntryStderr ? '\n' : ''}${message}`.slice(-8192);
+      if (this.guestEntryProc === null || this.guestEntryProc === proc) {
+        this.guestEntryProc = null;
+        this.activeMappedPorts = null;
+        this.invalidateVerifiedEgressPolicy();
+        this.clearCachedStatus();
+        this.invalidateProbeCache({ keepEngine: true });
+        this.resetShellDispatcher();
+      }
+      console.error(`[hi0-wsl] distro ${this.distroName} spawn error: ${message.slice(0, 600)}`);
+      settleSpawnReject?.(spawnErr);
+    });
+
     if (this.launcherToken && proc.stdin) {
       proc.stdin.on('error', () => {
         // Ignore EPIPE if WSL exits before reading stdin
       });
-      proc.stdin.end(`${this.launcherToken}\n`);
     }
-    this.guestEntryProc = proc;
-    this.invalidateProbeCache({ keepEngine: true });
-    this.activeMappedPorts = {
-      displayPort: this.displayPort,
-      launcherPort: this.launcherPort,
-      audioPort: this.audioPort,
-    };
-    this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
 
     // Continuously drain stderr so the 64 KB Windows OS pipe can never backpressure/deadlock the guest entrypoint.
     proc.stderr?.on('data', (chunk: Buffer | string) => {
@@ -1909,6 +1953,30 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
         );
       }
     });
+
+    if (spawnPromise) {
+      const onSpawn = () => {
+        settleSpawnResolve?.();
+      };
+      proc.once('spawn', onSpawn);
+      try {
+        await spawnPromise;
+      } finally {
+        proc.off('spawn', onSpawn);
+      }
+    }
+
+    if (this.launcherToken && proc.stdin) {
+      proc.stdin.end(`${this.launcherToken}\n`);
+    }
+    this.guestEntryProc = proc;
+    this.invalidateProbeCache({ keepEngine: true });
+    this.activeMappedPorts = {
+      displayPort: this.displayPort,
+      launcherPort: this.launcherPort,
+      audioPort: this.audioPort,
+    };
+    this.writePersistedPorts(this.displayPort, this.launcherPort, this.audioPort);
     return { recreated: true };
   }
 
