@@ -721,6 +721,8 @@ globalThis.__hi0FlushLifecycle = () => {
   for (const cb of __rafQueue.splice(0, 4)) cb(16.67);
 };`;
 
+const ISOLATED_SMOKE_READY_SENTINEL = '__HI0_SMOKE_READY__';
+
 const ISOLATED_SMOKE_CHILD_SCRIPT = `'use strict';
 const vm = require('node:vm');
 let ctx = null;
@@ -736,6 +738,7 @@ function initContext(bootstrapLine) {
   });
   vm.runInContext(bootstrapSource, ctx, { timeout: 250, filename: 'hi0-smoke-bootstrap.js' });
   bootstrapped = true;
+  process.stderr.write('${ISOLATED_SMOKE_READY_SENTINEL}\\n');
 }
 
 process.stdin.on('data', (chunk) => {
@@ -802,7 +805,8 @@ const ISOLATED_SMOKE_BOOTSTRAP_FRAME = `${JSON.stringify({
 })}\n`;
 
 const SMOKE_WORKER_POOL_TARGET_SIZE = 2;
-const SMOKE_WORKER_POOL_MAX_SIZE = 2;
+const SMOKE_WORKER_POOL_MAX_SIZE = 6;
+const SMOKE_WORKER_BURST_WINDOW_MS = 150;
 const SMOKE_WORKER_IDLE_TTL_MS = 30_000;
 const SMOKE_TEST_TIMEOUT_MS = 800;
 const SMOKE_TEST_MAX_STDOUT_BYTES = 64 * 1024;
@@ -811,12 +815,15 @@ interface StandbySmokeWorker {
   child: ChildProcess;
   idleTimer: NodeJS.Timeout;
   exited: boolean;
+  ready: boolean;
   onEarlyExit: () => void;
   onEarlyError: () => void;
+  onStderrData: (chunk: Buffer | string) => void;
 }
 
 const standbySmokeWorkers: StandbySmokeWorker[] = [];
 let smokePoolExitHookRegistered = false;
+let lastSmokeCheckoutAtMs = 0;
 
 interface RefableStream {
   ref?: () => void;
@@ -854,6 +861,7 @@ function removeStandbySmokeWorker(entry: StandbySmokeWorker, kill: boolean): voi
   clearTimeout(entry.idleTimer);
   entry.child.off('exit', entry.onEarlyExit);
   entry.child.off('error', entry.onEarlyError);
+  entry.child.stderr?.off('data', entry.onStderrData);
   const idx = standbySmokeWorkers.indexOf(entry);
   if (idx >= 0) {
     standbySmokeWorkers.splice(idx, 1);
@@ -887,12 +895,14 @@ function enqueueStandbySmokeWorker(): void {
   if (standbySmokeWorkers.length >= SMOKE_WORKER_POOL_MAX_SIZE) return;
   registerSmokePoolExitHook();
   const child = spawnIsolatedSmokeWorker();
+  let stderrLineBuffer = '';
   const entry: StandbySmokeWorker = {
     child,
     idleTimer: setTimeout(() => {
       removeStandbySmokeWorker(entry, true);
     }, SMOKE_WORKER_IDLE_TTL_MS),
     exited: false,
+    ready: false,
     onEarlyExit: () => {
       entry.exited = true;
       removeStandbySmokeWorker(entry, true);
@@ -901,10 +911,29 @@ function enqueueStandbySmokeWorker(): void {
       entry.exited = true;
       removeStandbySmokeWorker(entry, true);
     },
+    onStderrData: (chunk: Buffer | string) => {
+      if (entry.ready) return;
+      stderrLineBuffer += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
+      let nlIdx = stderrLineBuffer.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = stderrLineBuffer.slice(0, nlIdx).replace(/\r$/, '');
+        stderrLineBuffer = stderrLineBuffer.slice(nlIdx + 1);
+        if (line === ISOLATED_SMOKE_READY_SENTINEL) {
+          entry.ready = true;
+          stderrLineBuffer = '';
+          return;
+        }
+        nlIdx = stderrLineBuffer.indexOf('\n');
+      }
+      if (stderrLineBuffer.length > 4096) {
+        stderrLineBuffer = stderrLineBuffer.slice(-256);
+      }
+    },
   };
   entry.idleTimer.unref();
   child.once('exit', entry.onEarlyExit);
   child.once('error', entry.onEarlyError);
+  child.stderr?.on('data', entry.onStderrData);
   unrefSmokeWorkerProcess(child);
   standbySmokeWorkers.push(entry);
 }
@@ -924,41 +953,64 @@ export function warmSmokeTestWorkerPool(count = SMOKE_WORKER_POOL_TARGET_SIZE): 
  * Immediately terminates all idle standby smoke-test workers with `SIGKILL`.
  */
 export function disposeSmokeTestWorkerPool(): void {
+  lastSmokeCheckoutAtMs = 0;
   while (standbySmokeWorkers.length > 0) {
     const entry = standbySmokeWorkers.pop()!;
     removeStandbySmokeWorker(entry, true);
   }
 }
 
+function isStandbySmokeWorkerAlive(entry: StandbySmokeWorker): boolean {
+  return (
+    !entry.exited &&
+    entry.child.exitCode === null &&
+    entry.child.signalCode === null &&
+    !entry.child.killed &&
+    Boolean(entry.child.stdin && !entry.child.stdin.destroyed && !entry.child.stdin.writableEnded)
+  );
+}
+
 function checkoutIsolatedSmokeWorker(): ChildProcess {
-  while (standbySmokeWorkers.length > 0) {
-    const entry = standbySmokeWorkers.shift()!;
-    removeStandbySmokeWorker(entry, false);
-    const isAlive =
-      !entry.exited &&
-      entry.child.exitCode === null &&
-      entry.child.signalCode === null &&
-      !entry.child.killed &&
-      Boolean(entry.child.stdin && !entry.child.stdin.destroyed && !entry.child.stdin.writableEnded);
-    if (isAlive) {
-      refSmokeWorkerProcess(entry.child);
-      try {
-        warmSmokeTestWorkerPool();
-      } catch {
-        // Best-effort synchronous refill: never abort the checked-out worker on spawn failure.
-      }
-      return entry.child;
+  for (let i = standbySmokeWorkers.length - 1; i >= 0; i -= 1) {
+    const entry = standbySmokeWorkers[i]!;
+    if (!isStandbySmokeWorkerAlive(entry)) {
+      removeStandbySmokeWorker(entry, true);
     }
-    killSmokeWorkerProcess(entry.child);
   }
 
-  const coldChild = spawnIsolatedSmokeWorker();
+  let selectedIdx = standbySmokeWorkers.findIndex((entry) => entry.ready);
+  let consumedUnready = false;
+  if (selectedIdx === -1 && standbySmokeWorkers.length > 0) {
+    selectedIdx = 0;
+    consumedUnready = true;
+  }
+
+  let child: ChildProcess;
+  if (selectedIdx >= 0) {
+    const entry = standbySmokeWorkers[selectedIdx]!;
+    removeStandbySmokeWorker(entry, false);
+    refSmokeWorkerProcess(entry.child);
+    child = entry.child;
+  } else {
+    consumedUnready = true;
+    child = spawnIsolatedSmokeWorker();
+  }
+
+  const now = Date.now();
+  const isBurstCheckout =
+    consumedUnready ||
+    (lastSmokeCheckoutAtMs > 0 && now - lastSmokeCheckoutAtMs <= SMOKE_WORKER_BURST_WINDOW_MS);
+  lastSmokeCheckoutAtMs = now;
+  const refillTarget = isBurstCheckout
+    ? SMOKE_WORKER_POOL_MAX_SIZE
+    : SMOKE_WORKER_POOL_TARGET_SIZE;
+
   try {
-    warmSmokeTestWorkerPool();
+    warmSmokeTestWorkerPool(refillTarget);
   } catch {
     // Best-effort synchronous refill: never abort the checked-out worker on spawn failure.
   }
-  return coldChild;
+  return child;
 }
 
 function runSmokePayloadInWorker(
