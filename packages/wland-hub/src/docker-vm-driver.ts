@@ -172,7 +172,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
       );
     }
 
-    args.push(imageOverride ?? this.activeImageOverride ?? this.image);
+    args.push(imageOverride ?? this.getEffectiveImage());
     return args;
   }
 
@@ -240,16 +240,17 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     this.invalidateContainerStateCache();
     this.rotateLauncherToken();
     this.writeLauncherSecretFile();
-    const createdFingerprint = this.computeContainerConfigFingerprint();
+    await this.refreshEgressProxyEndpoint();
 
     const prevOverride = this.activeImageOverride;
     this.activeImageOverride = manifest.artifactRef;
+    const createdFingerprint = this.computeContainerConfigFingerprint();
 
     let finalized = false;
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
-      this.activeImageOverride = prevOverride;
+      this.setActiveImageOverride(prevOverride);
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
       this.invalidateContainerStateCache();
@@ -280,6 +281,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
 
     try {
       await this.execCliFn(this.buildContainerRunArgs(manifest.artifactRef), 60_000);
+      this.setActiveImageOverride(manifest.artifactRef);
       this.writePersistedContainerConfigFingerprint(createdFingerprint);
       this.invalidateContainerStateCache();
     } catch (err) {
@@ -320,9 +322,7 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
   }
 
   protected async removeSnapshotImageUnlocked(imageRef: string): Promise<void> {
-    const normalizedRef = imageRef.replace(/^localhost\//i, '').toLowerCase();
-    const normalizedActive = this.activeImageOverride?.replace(/^localhost\//i, '').toLowerCase();
-    if (normalizedActive && normalizedActive === normalizedRef) {
+    if (this.isActiveImageRef(imageRef)) {
       return;
     }
     const rmArgs =
@@ -334,12 +334,13 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
     manifest: VmSnapshotInfo,
     _snapshotDir: string,
   ): Promise<void> {
-    if (this.activeImageOverride === manifest.artifactRef && this.cliBin === 'podman') {
+    const isActive = this.isActiveImageRef(manifest.artifactRef);
+    if (isActive && this.cliBin === 'podman') {
       // Never pass `podman image rm -f` against the active container's image (Podman force-removes running containers).
       return;
     }
     const rmArgs =
-      this.cliBin === 'podman' || this.activeImageOverride === manifest.artifactRef
+      this.cliBin === 'podman' || isActive
         ? ['image', 'rm', manifest.artifactRef]
         : ['image', 'rm', '-f', manifest.artifactRef];
     try {

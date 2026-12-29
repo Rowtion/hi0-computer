@@ -13,6 +13,13 @@ import styles from "./dialog.module.css";
 /** Mirrors the open state so the content can stay mounted while it animates out, and retarget mid-flight if it is reopened or closed early. */
 const OpenContext = createContext<boolean | null>(null);
 
+/** Exposes the mounted DialogContent surface element so nested portals (e.g. DropdownMenu.Portal) stay inside the modal focus and aria-hidden boundary. */
+const DialogPortalContainerContext = createContext<HTMLElement | null>(null);
+
+export function useDialogPortalContainer(): HTMLElement | null {
+  return useContext(DialogPortalContainerContext);
+}
+
 export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...props }: ComponentPropsWithoutRef<typeof DialogPrimitive.Root>) {
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = openProp ?? uncontrolled;
@@ -71,6 +78,7 @@ export function DialogContent({
 }: DialogContentProps) {
   const open = useContext(OpenContext);
   const reduced = useReducedMotion();
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   // When the open state last changed. Radix waits for the click before treating a press as outside, and a press on the trigger
   // while the dialog leaves reopens it first, so that press must not close it again.
   const change = useRef({ open, at: 0 });
@@ -136,7 +144,11 @@ export function DialogContent({
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
       {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-      <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
+      <DialogPrimitive.Content {...props} ref={setPortalContainer} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>
+        <DialogPortalContainerContext.Provider value={portalContainer}>
+          {inner}
+        </DialogPortalContainerContext.Provider>
+      </DialogPrimitive.Content>
     </>,
   );
   const isFullscreen = layout === "fullscreen";
@@ -148,13 +160,16 @@ export function DialogContent({
         {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
         <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
+            ref={setPortalContainer}
             className={classes}
             initial={reduced || isFullscreen ? { opacity: 0 } : { opacity: 0, y: 8, scale: .96 }}
             animate={isFullscreen ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
             exit={reduced || isFullscreen ? { opacity: 0, transition: fade } : { opacity: 0, y: 4, scale: .98, transition: leave }}
             transition={reduced || isFullscreen ? fade : { default: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] } }}
           >
-            {inner}
+            <DialogPortalContainerContext.Provider value={portalContainer}>
+              {inner}
+            </DialogPortalContainerContext.Provider>
           </m.div>
         </DialogPrimitive.Content>
       </>,

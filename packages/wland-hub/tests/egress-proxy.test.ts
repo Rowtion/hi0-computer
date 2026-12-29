@@ -869,3 +869,110 @@ test('HostEgressProxy rejects duplicate Host headers and CONNECT/HTTP Host misma
     await proxy.stop();
   }
 });
+
+test('HostEgressProxy Outbound Network Ledger records allowed & blocked traffic and serves Hub GET/DELETE /api/system/egress/ledger', async () => {
+  const upstream = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
+  const upstreamPort = (upstream.address() as { port: number }).port;
+
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-egress-ledger-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: dir,
+    allowLoopbackEgressForTest: true,
+    egressProxyLookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+
+  try {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+    // Configure allowlist allowing only `allowed.example`
+    const prefRes = await fetch(`${hub.url}/api/system/preferences`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        language: 'en',
+        network: { mode: 'allowlist', allowedDomains: ['allowed.example'] },
+      }),
+    });
+    assert.equal(prefRes.status, 200);
+
+    const proxyInfoRes = await fetch(`${hub.url}/api/system/egress/proxy`, { headers: authHeaders });
+    const proxyInfo = (await proxyInfoRes.json()) as { proxy: { port: number } };
+    const proxyPort = proxyInfo.proxy.port;
+
+    const sendProxiedGet = (targetHost: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: proxyPort,
+            method: 'GET',
+            path: `http://${targetHost}:${upstreamPort}/ping`,
+            headers: { Host: `${targetHost}:${upstreamPort}` },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+
+    assert.equal(await sendProxiedGet('allowed.example'), 200);
+    assert.equal(await sendProxiedGet('blocked.example'), 403);
+
+    // 1. All entries (newest-first: blocked.example then allowed.example)
+    const allRes = await fetch(`${hub.url}/api/system/egress/ledger`, { headers: authHeaders });
+    assert.equal(allRes.status, 200);
+    const allData = (await allRes.json()) as {
+      ok: boolean;
+      entries: Array<{ host: string; action: string; reason?: string }>;
+      counts: { total: number; allowed: number; blocked: number };
+    };
+    assert.equal(allData.ok, true);
+    assert.equal(allData.counts.allowed, 1);
+    assert.equal(allData.counts.blocked, 1);
+    assert.equal(allData.counts.total, 2);
+    assert.equal(allData.entries[0]?.host, 'blocked.example');
+    assert.equal(allData.entries[0]?.action, 'blocked');
+    assert.equal(allData.entries[0]?.reason, 'domain_not_allowlisted');
+    assert.equal(allData.entries[1]?.host, 'allowed.example');
+    assert.equal(allData.entries[1]?.action, 'allowed');
+
+    // 2. Filtered by action=allowed
+    const allowedOnlyRes = await fetch(`${hub.url}/api/system/egress/ledger?action=allowed`, {
+      headers: authHeaders,
+    });
+    const allowedOnly = (await allowedOnlyRes.json()) as {
+      entries: Array<{ host: string; action: string }>;
+    };
+    assert.equal(allowedOnly.entries.length, 1);
+    assert.equal(allowedOnly.entries[0]?.host, 'allowed.example');
+
+    // 3. DELETE clears ledger cleanly
+    const delRes = await fetch(`${hub.url}/api/system/egress/ledger`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterClearRes = await fetch(`${hub.url}/api/system/egress/ledger`, { headers: authHeaders });
+    const afterClear = (await afterClearRes.json()) as {
+      entries: unknown[];
+      counts: { total: number; allowed: number; blocked: number };
+    };
+    assert.equal(afterClear.entries.length, 0);
+    assert.equal(afterClear.counts.total, 0);
+  } finally {
+    await hub.close();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -828,11 +828,20 @@ function readCssPxProp(css: string, selector: string, prop: string): number {
   return Number(propMatch[1]);
 }
 
-test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill and left navigation rail', () => {
+test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill, Hi0WorkspaceStrip, and Hi0ShellRail', () => {
   const stageCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
     'utf8',
   );
+  const railCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-shell-rail.css'),
+    'utf8',
+  );
+  const stripCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  );
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
   const resetPillTop = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'top');
   const resetPillHeight = readCssPxProp(stageCss, '.hi0-dwidget-reset-pill', 'height');
@@ -843,12 +852,35 @@ test('managed-stage.css widget slot coordinates clear .hi0-dwidget-reset-pill an
     `Expected .hi0-dwidget-slot--top-right top (${topRightTop}px) to leave >= 12px gap below .hi0-dwidget-reset-pill (${resetPillTop + resetPillHeight}px)`,
   );
 
+  // Left slots clear Hi0ShellRail (left: 14px + width: 54px + 16px gap = 84px)
+  const railLeft = readCssPxProp(railCss, '.hi0-m3-rail', 'left');
+  const railWidthMatch = railCss.match(/--hi0-shell-rail-width:\s*(\d+)px/);
+  assert.ok(railWidthMatch, 'Expected --hi0-shell-rail-width in hi0-shell-rail.css');
+  const railSafeLeft = railLeft + Number(railWidthMatch[1]) + 16;
   const topLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--top-left', 'left');
   const middleLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--middle-left', 'left');
   const bottomLeft = readCssPxProp(stageCss, '.hi0-dwidget-slot--bottom-left', 'left');
-  assert.equal(topLeft, 332);
-  assert.equal(middleLeft, 332);
-  assert.equal(bottomLeft, 332);
+  assert.equal(topLeft, railSafeLeft);
+  assert.equal(middleLeft, railSafeLeft);
+  assert.equal(bottomLeft, railSafeLeft);
+
+  // Top-left slot clears Hi0WorkspaceStrip (top: 12px + height: 42px + 16px gap = 70px)
+  const stripTop = readCssPxProp(stripCss, '.hi0-workspace-strip-host', 'top');
+  const stripHeight = readCssPxProp(stripCss, '.hi0-workspace-strip', 'height');
+  const topLeftTop = readCssPxProp(stageCss, '.hi0-dwidget-slot--top-left', 'top');
+  assert.equal(topLeftTop, stripTop + stripHeight + 16);
+
+  // Widget headers reserve right-side clearance for two 24px action buttons (52px + 7px inset)
+  assert.ok(readCssPxProp(stageCss, '.hi0-dwidget__head-row', 'padding-right') >= 48);
+  assert.ok(readCssPxProp(stageCss, '.hi0-dwidget__stat-head', 'padding-right') >= 48);
+  assert.ok(readCssPxProp(stageCss, '.hi0-dwidget__title', 'padding-right') >= 48);
+
+  // App.tsx includes companionDrawerOpen in DesktopWidgetLayer receded prop
+  assert.match(
+    appSrc,
+    /<DesktopWidgetLayer[\s\S]*?receded=\{\s*[\s\S]*?\bcompanionDrawerOpen\b[\s\S]*?\}/,
+    'Expected DesktopWidgetLayer receded prop to include companionDrawerOpen',
+  );
 });
 
 test('DesktopWidgetLayer observes data-theme switches for tone=auto custom-html widgets while keeping explicit dark/light tones unchanged', async (t) => {
@@ -1143,8 +1175,8 @@ window.__widgetThemeHarnessReady = true;
       };
     })()`);
     assert.ok(rects.topRightTop >= rects.resetBottom + 12, `Expected top-right (${rects.topRightTop}) >= reset pill bottom (${rects.resetBottom}) + 12`);
-    assert.equal(rects.middleLeftLeft, 332);
-    assert.equal(rects.bottomLeftLeft, 332);
+    assert.equal(rects.middleLeftLeft, 84);
+    assert.equal(rects.bottomLeftLeft, 84);
     assert.ok(rects.middleLeftRight < rects.topRightLeft, `Expected left column right (${rects.middleLeftRight}) < right column left (${rects.topRightLeft})`);
   } finally {
     try {
