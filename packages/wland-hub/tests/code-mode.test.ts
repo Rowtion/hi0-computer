@@ -4582,5 +4582,365 @@ return { fallback: 'javascript' };
   }
 });
 
+test('CodeModeDispatcher aborts a concurrent run cleanly without teardownChild while a peer RPC socket send buffer is stalled', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-stall-abort-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const teardownReasons: string[] = [];
+  const origTeardown = (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild.bind(dispatcher);
+  (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild = (reason: string) => {
+    teardownReasons.push(reason);
+    origTeardown(reason);
+  };
+
+  try {
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    const stallSentCount = 6;
+    let stallRepliesSent = 0;
+    const stallAc = new AbortController();
+    const stalledRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 20_000,
+      signal: stallAc.signal,
+      code: `
+import json, os, socket, time
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(endpoint)
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+except OSError:
+    pass
+
+for idx in range(${stallSentCount}):
+    frame = json.dumps({
+        "id": f"stall-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"stall": True, "idx": idx},
+    }) + "\\n"
+    sock.sendall(frame.encode("utf-8"))
+
+# Intentionally never read from sock so the dispatcher's send buffer fills and stalls.
+time.sleep(15)
+`,
+      onRpcCall: async (req) => {
+        stallRepliesSent += 1;
+        return {
+          id: req.id,
+          ok: true,
+          data: { blob: 'x'.repeat(256 * 1024), idx: req.params.idx },
+        };
+      },
+    });
+
+    // Wait for all stalled replies to be dispatched to the shared dispatcher
+    const stallDeadline = Date.now() + 5_000;
+    while (stallRepliesSent < stallSentCount && Date.now() < stallDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(stallRepliesSent, stallSentCount, 'Expected all stalled RPC replies to be sent');
+    // Give the dispatcher main loop + selector a brief moment to fill the kernel buffer and enter EVENT_WRITE stall
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Launch a second concurrent run, verify it completes an RPC, then abort it mid-flight
+    let peerReady = false;
+    const peerAc = new AbortController();
+    const peerRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: peerAc.signal,
+      code: `
+import time
+info = hi0.app.list()
+assert info["peerOk"] is True
+time.sleep(15)
+`,
+      onRpcCall: async (req) => {
+        peerReady = true;
+        return { id: req.id, ok: true, data: { peerOk: true } };
+      },
+    });
+
+    const peerDeadline = Date.now() + 5_000;
+    while (!peerReady && Date.now() < peerDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(peerReady, true, 'Expected concurrent peer run to execute RPC while stalled peer is blocked');
+    // Let the peer receive its reply and enter time.sleep(15)
+    await new Promise((r) => setTimeout(r, 100));
+
+    const tAbort = performance.now();
+    peerAc.abort();
+    const peerRes = await peerRunPromise;
+    const abortElapsedMs = performance.now() - tAbort;
+
+    assert.equal(peerRes.ok, false);
+    assert.equal(peerRes.aborted, true);
+    assert.equal(peerRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.ok(
+      abortElapsedMs < 900,
+      `Expected abort to complete before 900ms fallback timer, took ${abortElapsedMs.toFixed(1)}ms`,
+    );
+    assert.deepEqual(teardownReasons, [], `Expected no teardownChild calls, got: ${teardownReasons.join('; ')}`);
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    stallAc.abort();
+    await stalledRunPromise;
+    assert.deepEqual(teardownReasons, [], `Expected no teardownChild after aborting stalled run, got: ${teardownReasons.join('; ')}`);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher delivers RPC replies to healthy concurrent runs while evicting stalled peers on write-stall timeout and queue-limit breach', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-stall-evict-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const teardownReasons: string[] = [];
+  const origTeardown = (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild.bind(dispatcher);
+  (dispatcher as unknown as {
+    teardownChild: (reason: string) => void;
+  }).teardownChild = (reason: string) => {
+    teardownReasons.push(reason);
+    origTeardown(reason);
+  };
+
+  try {
+    await dispatcher.warmup();
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // 1. Write-stall deadline eviction: 6 x 256 KiB = 1.5 MiB fills the socket buffer (< 8 MiB queue cap)
+    // and stalls without reading until _RPC_WRITE_STALL_TIMEOUT_SEC (5.0s) evicts only this connection.
+    const stallSentCount = 6;
+    let stallRepliesSent = 0;
+    const stalledRunPromise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import json, os, signal, socket, time
+
+if hasattr(signal, "SIGPIPE"):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(endpoint)
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+except OSError:
+    pass
+
+for idx in range(${stallSentCount}):
+    frame = json.dumps({
+        "id": f"evict-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"stall": True, "idx": idx},
+    }) + "\\n"
+    sock.sendall(frame.encode("utf-8"))
+
+# Never call recv(); probe with harmless empty lines until the dispatcher closes the stalled socket.
+t0 = time.monotonic()
+evicted = False
+while time.monotonic() - t0 < 10.0:
+    time.sleep(0.15)
+    try:
+        sock.sendall(b"\\n")
+    except OSError:
+        evicted = True
+        break
+elapsed = time.monotonic() - t0
+try:
+    sock.close()
+except OSError:
+    pass
+hi0.result({"evicted": evicted, "elapsedSec": elapsed})
+`,
+      onRpcCall: async (req) => {
+        stallRepliesSent += 1;
+        return {
+          id: req.id,
+          ok: true,
+          data: { blob: 's'.repeat(256 * 1024), idx: req.params.idx },
+        };
+      },
+    });
+
+    const stallDeadline = Date.now() + 5_000;
+    while (stallRepliesSent < stallSentCount && Date.now() < stallDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(stallRepliesSent, stallSentCount);
+    await new Promise((r) => setTimeout(r, 150));
+
+    // While the peer is stalled, healthy Python and JS concurrent runs must receive RPC replies promptly.
+    const tHealthy = performance.now();
+    const [healthyPy, healthyJs] = await Promise.all([
+      dispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: `
+r1 = hi0.app.list()
+r2 = hi0.app.list()
+hi0.result({"calls": [r1["seq"], r2["seq"]]})
+`,
+        onRpcCall: (() => {
+          let seq = 0;
+          return async (req) => {
+            seq += 1;
+            return { id: req.id, ok: true, data: { seq } };
+          };
+        })(),
+      }),
+      dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: `
+const a = await hi0.app.list();
+const b = await hi0.app.list();
+return { ok: a.tag === 'js' && b.tag === 'js', count: 2 };
+`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: 'js' } }),
+      }),
+    ]);
+    const healthyElapsedMs = performance.now() - tHealthy;
+
+    assert.equal(healthyPy.ok, true, healthyPy.stderrTail);
+    assert.deepEqual(healthyPy.result, { calls: [1, 2] });
+    assert.equal(healthyJs.ok, true, healthyJs.stderrTail);
+    assert.deepEqual(healthyJs.result, { ok: true, count: 2 });
+    assert.ok(
+      healthyElapsedMs < 4_000,
+      `Expected healthy concurrent runs to complete well before 5s stall eviction, took ${healthyElapsedMs.toFixed(1)}ms`,
+    );
+
+    // Stalled peer should be evicted after ~5.0s write-stall deadline
+    const stalledRes = await stalledRunPromise;
+    assert.equal(stalledRes.ok, true, stalledRes.stderrTail);
+    const stallOut = stalledRes.result as { evicted: boolean; elapsedSec: number };
+    assert.equal(stallOut.evicted, true, 'Expected stalled RPC connection to be evicted after write-stall deadline');
+    assert.ok(
+      stallOut.elapsedSec >= 4.5 && stallOut.elapsedSec < 9.0,
+      `Expected write-stall eviction around 5s, saw ${stallOut.elapsedSec.toFixed(2)}s`,
+    );
+    assert.deepEqual(teardownReasons, []);
+    assert.equal(dispatcher.stats().spawns, 1);
+
+    // 2. Outbound queue-limit breach eviction: 10 x 1 MiB = 10 MiB > 8 MiB _MAX_RPC_OUTBUF_BYTES
+    // should evict the stalled connection immediately (well before the 5.0s write-stall timeout).
+    const burstCount = 10;
+    const burstRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 12_000,
+      code: `
+import json, os, signal, socket, time
+
+if hasattr(signal, "SIGPIPE"):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+endpoint = os.environ["HI0_RPC_SOCK"]
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.connect((host, int(port)))
+else:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(endpoint)
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+except OSError:
+    pass
+
+for idx in range(${burstCount}):
+    frame = json.dumps({
+        "id": f"burst-{idx}",
+        "runId": os.environ["HI0_RUN_ID"],
+        "token": os.environ["HI0_RUN_TOKEN"],
+        "method": "app_list",
+        "params": {"burst": True, "idx": idx},
+    }) + "\\n"
+    try:
+        sock.sendall(frame.encode("utf-8"))
+    except OSError:
+        break
+
+t0 = time.monotonic()
+evicted = False
+while time.monotonic() - t0 < 4.0:
+    try:
+        sock.sendall(b"\\n")
+    except OSError:
+        evicted = True
+        break
+    time.sleep(0.05)
+elapsed = time.monotonic() - t0
+try:
+    sock.close()
+except OSError:
+    pass
+hi0.result({"evicted": evicted, "elapsedSec": elapsed})
+`,
+      onRpcCall: async (req) => ({
+        id: req.id,
+        ok: true,
+        data: { blob: 'q'.repeat(1024 * 1024), idx: req.params.idx },
+      }),
+    });
+    assert.equal(burstRes.ok, true, burstRes.stderrTail);
+    const burstOut = burstRes.result as { evicted: boolean; elapsedSec: number };
+    assert.equal(burstOut.evicted, true, 'Expected burst exceeding outbound queue cap to evict connection');
+    assert.ok(
+      burstOut.elapsedSec < 3.5,
+      `Expected queue-limit eviction well before 5s stall timeout, saw ${burstOut.elapsedSec.toFixed(2)}s`,
+    );
+
+    // Subsequent healthy run on the same shared dispatcher succeeds with no teardown
+    const afterRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: `
+info = hi0.app.list()
+hi0.result({"after": info["ok"]})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { ok: true } }),
+    });
+    assert.equal(afterRes.ok, true, afterRes.stderrTail);
+    assert.deepEqual(afterRes.result, { after: true });
+    assert.deepEqual(teardownReasons, []);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 
 
