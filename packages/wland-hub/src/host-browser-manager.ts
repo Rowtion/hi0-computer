@@ -26,6 +26,27 @@ import {
   type HostBrowserKind,
   type LaunchedHostBrowser,
 } from './host-browser-launcher.js';
+import {
+  buildOriginStorageHydrationScript,
+  deleteImportedSessionMetadata,
+  deletePendingSessionPurgeDomains,
+  domainMatchesAllowlist,
+  emptyImportedSessionStatus,
+  isImportedSessionExpired,
+  metadataToStatus,
+  parseAndFilterSessionImport,
+  readImportedSessionMetadata,
+  readPendingSessionPurgeDomains,
+  writeImportedSessionMetadata,
+  writePendingSessionPurgeDomains,
+  type HostBrowserImportedSessionStatus,
+  type HostBrowserSessionImportInput,
+  type HostBrowserSessionImportResult,
+  type HostBrowserSessionWipeResult,
+  type ImportedSessionMetadataFile,
+  type PreparedCdpCookie,
+  type PreparedOriginStorage,
+} from './host-browser-session-import.js';
 
 export type {
   HostBrowserConsoleQuery,
@@ -33,8 +54,12 @@ export type {
   HostBrowserDialogPolicy,
   HostBrowserDialogQuery,
   HostBrowserDialogResult,
+  HostBrowserImportedSessionStatus,
   HostBrowserNetworkQuery,
   HostBrowserNetworkResult,
+  HostBrowserSessionImportInput,
+  HostBrowserSessionImportResult,
+  HostBrowserSessionWipeResult,
 };
 import { isPathEqualOrInside, normalizeComparablePath, realpathCanonical } from './platform.js';
 import {
@@ -1189,6 +1214,17 @@ export class HostBrowserManager {
   private deferredAck: { ackId: number; sessionId: string; startedAt: number } | null = null;
   private lastActivityAt = Date.now();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private sessionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingSessionHydration: {
+    cookies: PreparedCdpCookie[];
+    origins: PreparedOriginStorage[];
+    revisionToken: string;
+  } | null = null;
+  private activeSessionStorageScript: {
+    script: string;
+    origins: PreparedOriginStorage[];
+  } | null = null;
+  private readonly sessionScriptIdsBySession = new Map<string, string>();
   private frameSeq = 0;
   private readonly screencastWorkerPool: SingletonWorkerPool<ScreencastDecodeOutcome>;
   private screencastDecodeInFlight = 0;
@@ -1418,8 +1454,14 @@ export class HostBrowserManager {
         await this.stop();
       }
 
+      this.clearSessionExpiryTimer();
+      this.pendingSessionHydration = null;
+      this.activeSessionStorageScript = null;
+      this.sessionScriptIdsBySession.clear();
+
       this.profileDir = nextResolved;
       this.lastLaunchFailed = false;
+      this.scheduleSessionExpiryTimer();
 
       if (typeof downloadsDir === 'string' && downloadsDir.trim()) {
         this.downloadsDir = resolve(downloadsDir.trim());
@@ -1449,6 +1491,10 @@ export class HostBrowserManager {
         if (this.browser || this.ws || this.stopPromise) {
           await this.stop();
         }
+        this.clearSessionExpiryTimer();
+        this.pendingSessionHydration = null;
+        this.activeSessionStorageScript = null;
+        this.sessionScriptIdsBySession.clear();
         await reapOrphanedHostBrowser(this.profileDir, { platform: this.platform }).catch(
           () => undefined,
         );
@@ -1465,6 +1511,427 @@ export class HostBrowserManager {
         this.emitState();
       } catch (err) {
         result = { ok: false, error: (err as Error).message };
+      }
+    });
+    this.profileSwitchQueue = task.catch(() => undefined);
+    await task;
+    return result;
+  }
+
+  private clearSessionExpiryTimer(): void {
+    if (this.sessionExpiryTimer) {
+      clearTimeout(this.sessionExpiryTimer);
+      this.sessionExpiryTimer = null;
+    }
+  }
+
+  private scheduleSessionExpiryTimer(): void {
+    this.clearSessionExpiryTimer();
+    const meta = readImportedSessionMetadata(this.profileDir);
+    if (!meta || meta.status !== 'active' || !meta.expiresAt) return;
+    const expiresAtMs = Date.parse(meta.expiresAt);
+    if (!Number.isFinite(expiresAtMs)) return;
+    const remainingMs = expiresAtMs - Date.now();
+    if (remainingMs <= 0) {
+      this.sessionExpiryTimer = setTimeout(() => {
+        this.sessionExpiryTimer = null;
+        void this.purgeExpiredSessionIfNeeded().catch(() => undefined);
+      }, 0);
+      this.sessionExpiryTimer.unref?.();
+      return;
+    }
+    // Cap individual timer delay to Node's 32-bit signed max (~24.8 days)
+    const delayMs = Math.min(remainingMs, 2_147_483_647);
+    this.sessionExpiryTimer = setTimeout(() => {
+      this.sessionExpiryTimer = null;
+      void this.purgeExpiredSessionIfNeeded().catch(() => undefined);
+    }, delayMs);
+    this.sessionExpiryTimer.unref?.();
+  }
+
+  private getPrimaryPageSessionId(): string | undefined {
+    if (this.activeTabId) {
+      const activeSid = this.targetToSession.get(this.activeTabId);
+      if (activeSid) return activeSid;
+    }
+    for (const sid of this.targetToSession.values()) {
+      if (sid) return sid;
+    }
+    return undefined;
+  }
+
+  private async removeInjectedSessionScripts(): Promise<void> {
+    if (!this.isRunning() || this.sessionScriptIdsBySession.size === 0) {
+      this.sessionScriptIdsBySession.clear();
+      return;
+    }
+    const entries = Array.from(this.sessionScriptIdsBySession.entries());
+    this.sessionScriptIdsBySession.clear();
+    await Promise.allSettled(
+      entries.map(([sessionId, identifier]) =>
+        this.sendRaw(
+          'Page.removeScriptToEvaluateOnNewDocument',
+          { identifier },
+          sessionId,
+          5_000,
+        ).catch(() => undefined),
+      ),
+    );
+  }
+
+  private async applySessionHydrationToRunningBrowser(): Promise<void> {
+    if (!this.isRunning()) return;
+    const pending = this.pendingSessionHydration;
+    const pageSessionId = this.getPrimaryPageSessionId();
+
+    if (pending && pending.cookies.length > 0) {
+      if (pageSessionId) {
+        await this.sendRaw(
+          'Network.setCookies',
+          { cookies: pending.cookies },
+          pageSessionId,
+          10_000,
+        );
+      } else {
+        await this.sendRaw(
+          'Storage.setCookies',
+          { cookies: pending.cookies },
+          undefined,
+          10_000,
+        );
+      }
+      pending.cookies = [];
+    }
+
+    if (this.activeSessionStorageScript) {
+      await this.removeInjectedSessionScripts();
+      const scriptSource = this.activeSessionStorageScript.script;
+      const allowedOrigins = new Set(this.activeSessionStorageScript.origins.map((o) => o.origin));
+      const attachedSessions = Array.from(this.targetToSession.entries());
+      await Promise.allSettled(
+        attachedSessions.map(async ([targetId, sessionId]) => {
+          const added = (await this.sendRaw(
+            'Page.addScriptToEvaluateOnNewDocument',
+            { source: scriptSource },
+            sessionId,
+            5_000,
+          ).catch(() => null)) as { identifier?: string } | null;
+          if (added?.identifier) {
+            this.sessionScriptIdsBySession.set(sessionId, added.identifier);
+          }
+          const tab = this.tabs.get(targetId);
+          if (tab?.url) {
+            try {
+              const tabOrigin = new URL(tab.url).origin;
+              if (allowedOrigins.has(tabOrigin)) {
+                await this.sendRaw(
+                  'Runtime.evaluate',
+                  { expression: scriptSource, returnByValue: true },
+                  sessionId,
+                  5_000,
+                ).catch(() => undefined);
+              }
+            } catch {
+              // Ignore non-URL tabs (e.g. about:blank)
+            }
+          }
+        }),
+      );
+    }
+  }
+
+  private async purgeDomainsFromRunningBrowser(domains: readonly string[]): Promise<void> {
+    if (!this.isRunning() || domains.length === 0) return;
+    const pageSessionId = this.getPrimaryPageSessionId();
+    const cookiesRes = (await (pageSessionId
+      ? this.sendRaw('Network.getAllCookies', {}, pageSessionId, 10_000)
+      : this.sendRaw('Storage.getCookies', {}, undefined, 10_000)
+    ).catch(() => null)) as {
+      cookies?: Array<{ name?: string; domain?: string; path?: string }>;
+    } | null;
+
+    const cookies = Array.isArray(cookiesRes?.cookies) ? cookiesRes.cookies : [];
+    const matchingCookies = cookies.filter(
+      (c) => typeof c.name === 'string' && typeof c.domain === 'string' && domainMatchesAllowlist(c.domain, domains),
+    );
+
+    if (matchingCookies.length > 0) {
+      await Promise.allSettled(
+        matchingCookies.map((c) =>
+          this.sendRaw(
+            'Network.deleteCookies',
+            {
+              name: c.name,
+              domain: c.domain,
+              ...(typeof c.path === 'string' ? { path: c.path } : {}),
+            },
+            pageSessionId,
+            5_000,
+          ).catch(() => undefined),
+        ),
+      );
+    }
+
+    const originsToClear = new Set<string>();
+    for (const d of domains) {
+      originsToClear.add(`https://${d}`);
+      originsToClear.add(`http://${d}`);
+    }
+    for (const tab of this.tabs.values()) {
+      if (!tab.url) continue;
+      try {
+        const u = new URL(tab.url);
+        if ((u.protocol === 'https:' || u.protocol === 'http:') && domainMatchesAllowlist(u.hostname, domains)) {
+          originsToClear.add(u.origin);
+        }
+      } catch {
+        // Ignore non-URL tabs
+      }
+    }
+
+    await Promise.allSettled(
+      Array.from(originsToClear).map((origin) =>
+        this.sendRaw(
+          'Storage.clearDataForOrigin',
+          {
+            origin,
+            storageTypes: 'cookies,local_storage,cache_storage,indexeddb',
+          },
+          pageSessionId,
+          5_000,
+        ).catch(() => undefined),
+      ),
+    );
+
+    // Also clear in-memory localStorage & sessionStorage on any open tab matching the purged domains
+    await Promise.allSettled(
+      Array.from(this.targetToSession.entries()).map(async ([targetId, sessionId]) => {
+        const tab = this.tabs.get(targetId);
+        if (!tab?.url) return;
+        try {
+          const u = new URL(tab.url);
+          if (domainMatchesAllowlist(u.hostname, domains)) {
+            await this.sendRaw(
+              'Runtime.evaluate',
+              {
+                expression: 'try { window.localStorage.clear(); window.sessionStorage.clear(); } catch {}',
+                returnByValue: true,
+              },
+              sessionId,
+              5_000,
+            ).catch(() => undefined);
+          }
+        } catch {
+          // Ignore
+        }
+      }),
+    );
+  }
+
+  private async reconcileImportedSessionOnStartup(): Promise<void> {
+    const pendingPurge = readPendingSessionPurgeDomains(this.profileDir);
+    const meta = readImportedSessionMetadata(this.profileDir);
+    const domainsToPurge = new Set<string>(pendingPurge);
+
+    if (isImportedSessionExpired(meta)) {
+      for (const d of meta!.allowedDomains) {
+        domainsToPurge.add(d);
+      }
+      this.pendingSessionHydration = null;
+      this.activeSessionStorageScript = null;
+      writeImportedSessionMetadata(
+        this.profileDir,
+        {
+          ...meta!,
+          status: 'expired',
+          expiredAt: new Date().toISOString(),
+        },
+        this.platform,
+      );
+    }
+
+    if (domainsToPurge.size > 0) {
+      await this.purgeDomainsFromRunningBrowser(Array.from(domainsToPurge));
+      deletePendingSessionPurgeDomains(this.profileDir);
+    }
+
+    if (this.pendingSessionHydration || this.activeSessionStorageScript) {
+      const latestMeta = readImportedSessionMetadata(this.profileDir);
+      if (latestMeta?.status === 'active' && !isImportedSessionExpired(latestMeta)) {
+        await this.applySessionHydrationToRunningBrowser();
+      }
+    }
+
+    this.scheduleSessionExpiryTimer();
+  }
+
+  async purgeExpiredSessionIfNeeded(): Promise<boolean> {
+    let purged = false;
+    const task = this.profileSwitchQueue.then(async () => {
+      const meta = readImportedSessionMetadata(this.profileDir);
+      if (!isImportedSessionExpired(meta)) {
+        this.scheduleSessionExpiryTimer();
+        return;
+      }
+      this.clearSessionExpiryTimer();
+      this.pendingSessionHydration = null;
+      this.activeSessionStorageScript = null;
+      await this.removeInjectedSessionScripts();
+
+      const domains = meta!.allowedDomains;
+      if (this.isRunning()) {
+        await this.purgeDomainsFromRunningBrowser(domains);
+        deletePendingSessionPurgeDomains(this.profileDir);
+      } else if (domains.length > 0) {
+        writePendingSessionPurgeDomains(this.profileDir, domains, this.platform);
+      }
+
+      writeImportedSessionMetadata(
+        this.profileDir,
+        {
+          ...meta!,
+          status: 'expired',
+          expiredAt: new Date().toISOString(),
+        },
+        this.platform,
+      );
+      purged = true;
+    });
+    this.profileSwitchQueue = task.catch(() => undefined);
+    await task;
+    return purged;
+  }
+
+  async getImportedSessionStatus(): Promise<HostBrowserImportedSessionStatus> {
+    await this.purgeExpiredSessionIfNeeded();
+    const meta = readImportedSessionMetadata(this.profileDir);
+    this.scheduleSessionExpiryTimer();
+    return metadataToStatus(meta);
+  }
+
+  async importBrowserSession(
+    input: HostBrowserSessionImportInput,
+  ): Promise<HostBrowserSessionImportResult> {
+    const parsed = parseAndFilterSessionImport(input);
+    if (!parsed.ok) {
+      return { ok: false, statusCode: parsed.statusCode, error: parsed.error };
+    }
+    const { prepared } = parsed;
+
+    let result: HostBrowserSessionImportResult = { ok: false, error: 'Session import failed' };
+    const task = this.profileSwitchQueue.then(async () => {
+      try {
+        const previousMeta = readImportedSessionMetadata(this.profileDir);
+        const previousDomains =
+          previousMeta && previousMeta.allowedDomains.length > 0 ? previousMeta.allowedDomains : [];
+
+        this.clearSessionExpiryTimer();
+        await this.removeInjectedSessionScripts();
+
+        const revisionToken = randomBytes(12).toString('hex');
+        const hydrationScript =
+          prepared.origins.length > 0
+            ? buildOriginStorageHydrationScript(prepared.origins, revisionToken)
+            : null;
+
+        this.pendingSessionHydration = {
+          cookies: [...prepared.cookies],
+          origins: prepared.origins,
+          revisionToken,
+        };
+        this.activeSessionStorageScript = hydrationScript
+          ? { script: hydrationScript, origins: prepared.origins }
+          : null;
+
+        if (!this.isRunning() && this.isAvailable()) {
+          await this.ensureStarted();
+        }
+
+        if (this.isRunning()) {
+          if (previousDomains.length > 0) {
+            await this.purgeDomainsFromRunningBrowser(previousDomains);
+          }
+          await this.applySessionHydrationToRunningBrowser();
+          deletePendingSessionPurgeDomains(this.profileDir);
+        } else if (previousDomains.length > 0) {
+          const toPurge = previousDomains.filter((d) => !prepared.allowedDomains.includes(d));
+          if (toPurge.length > 0) {
+            writePendingSessionPurgeDomains(this.profileDir, toPurge, this.platform);
+          }
+        }
+
+        const metadata: ImportedSessionMetadataFile = {
+          version: 1,
+          status: 'active',
+          sourceLabel: prepared.sourceLabel,
+          allowedDomains: prepared.allowedDomains,
+          importedAt: prepared.importedAt,
+          expiresAt: prepared.expiresAt,
+          ttlSeconds: prepared.ttlSeconds,
+          cookieCount: prepared.cookies.length,
+          originCount: prepared.origins.length,
+          expiredAt: null,
+        };
+        writeImportedSessionMetadata(this.profileDir, metadata, this.platform);
+        this.scheduleSessionExpiryTimer();
+
+        result = {
+          ok: true,
+          session: metadataToStatus(metadata),
+          importedCookies: prepared.cookies.length,
+          importedOrigins: prepared.origins.length,
+        };
+      } catch (err) {
+        result = {
+          ok: false,
+          statusCode: 500,
+          error: (err as Error).message || 'Failed to import browser session',
+        };
+      }
+    });
+    this.profileSwitchQueue = task.catch(() => undefined);
+    await task;
+    return result;
+  }
+
+  async wipeImportedSession(): Promise<HostBrowserSessionWipeResult> {
+    let result: HostBrowserSessionWipeResult = {
+      ok: true,
+      session: emptyImportedSessionStatus(),
+      clearedDomains: [],
+    };
+    const task = this.profileSwitchQueue.then(async () => {
+      try {
+        this.clearSessionExpiryTimer();
+        const meta = readImportedSessionMetadata(this.profileDir);
+        const domains = meta?.allowedDomains ?? [];
+
+        this.pendingSessionHydration = null;
+        this.activeSessionStorageScript = null;
+        await this.removeInjectedSessionScripts();
+
+        if (this.isRunning()) {
+          if (domains.length > 0) {
+            await this.purgeDomainsFromRunningBrowser(domains);
+          }
+          deletePendingSessionPurgeDomains(this.profileDir);
+        } else if (domains.length > 0) {
+          writePendingSessionPurgeDomains(this.profileDir, domains, this.platform);
+        }
+
+        deleteImportedSessionMetadata(this.profileDir);
+        result = {
+          ok: true,
+          session: emptyImportedSessionStatus(),
+          clearedDomains: domains,
+        };
+      } catch (err) {
+        result = {
+          ok: false,
+          error: (err as Error).message || 'Failed to wipe imported session',
+          session: metadataToStatus(readImportedSessionMetadata(this.profileDir)),
+          clearedDomains: [],
+        };
       }
     });
     this.profileSwitchQueue = task.catch(() => undefined);
@@ -2033,6 +2500,9 @@ export class HostBrowserManager {
       // Ensure at least the initial page target is attached & fenced
       await this.ensureInitialTargetsAttached();
 
+      // Enforce pending session wipes/expiry purges and hydrate any active imported session
+      await this.reconcileImportedSessionOnStartup();
+
       if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
         const firstTab = this.tabs.keys().next().value as string | undefined;
         this.activeTabId = firstTab ?? null;
@@ -2121,6 +2591,8 @@ export class HostBrowserManager {
 
   private cleanupDisconnectedState(): void {
     this.clearIdleTimer();
+    this.clearSessionExpiryTimer();
+    this.sessionScriptIdsBySession.clear();
     this.clearDeferredScreencastAck();
     this.clearScreencastRestartTimer();
     this.screencastSyncPending = false;
@@ -3611,6 +4083,24 @@ export class HostBrowserManager {
               sessionId,
               5_000,
             ).catch(() => undefined),
+          );
+        }
+        if (this.activeSessionStorageScript) {
+          const scriptSource = this.activeSessionStorageScript.script;
+          setupCalls.push(
+            this.sendRaw(
+              'Page.addScriptToEvaluateOnNewDocument',
+              { source: scriptSource },
+              sessionId,
+              5_000,
+            )
+              .then((res) => {
+                const added = res as { identifier?: string } | undefined;
+                if (added?.identifier) {
+                  this.sessionScriptIdsBySession.set(sessionId, added.identifier);
+                }
+              })
+              .catch(() => undefined),
           );
         }
       }

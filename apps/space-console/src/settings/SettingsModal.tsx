@@ -63,6 +63,7 @@ import {
   type RuntimeBootstrapSnapshot,
 } from '../onboarding/bootstrap-start';
 import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onboarding';
+import { BrowserSessionImportCard } from './BrowserSessionImportCard';
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
@@ -228,6 +229,7 @@ export function SettingsModal({
   const [clearBrowserConfirmOpen, setClearBrowserConfirmOpen] = useState(false);
   const [clearingBrowserData, setClearingBrowserData] = useState(false);
   const [browserClearStatus, setBrowserClearStatus] = useState<'idle' | 'done' | 'error'>('idle');
+  const [sessionRefreshSignal, setSessionRefreshSignal] = useState(0);
   const [isLocalMode, setIsLocalMode] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<Hi0UpdateInfo | null>(initialUpdateInfo);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -538,6 +540,7 @@ export function SettingsModal({
       }
       setClearBrowserConfirmOpen(false);
       setBrowserClearStatus('done');
+      setSessionRefreshSignal((prev) => prev + 1);
       announce(t('settings.general.browserDataCleared'), { politeness: 'polite' });
       window.setTimeout(() => setBrowserClearStatus('idle'), 2600);
     } catch {
@@ -902,25 +905,19 @@ export function SettingsModal({
                     />
                   ) : null}
 
-                  {/* Reset & Maintenance (4 aligned rows, zero developer voice-replay bloat) */}
+                  {/* Reset & Maintenance */}
                   {currentRoute === 'general/maintenance' ? (
-                    <section className="hi0-macset__section" data-section="general-maintenance">
-                      <div className="hi0-macset__group">
-                        <div className="hi0-macset__row">
-                          <div className="hi0-macset__row-left">
-                            <span className="hi0-macset__row-icon" aria-hidden="true">
-                              <Globe size={17} strokeWidth={1.9} />
-                            </span>
-                            <div className="hi0-macset__row-text">
-                              <span className="hi0-macset__row-title">
-                                {t('settings.general.browserData')}
-                              </span>
-                              <span className="hi0-macset__row-sub">
-                                {t('settings.general.browserDataDesc')}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="hi0-macset__row-right">
+                    <>
+                      <section className="hi0-macset__section" data-section="general-maintenance">
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.general.browserData')}
+                        </h3>
+                        <BrowserSessionImportCard
+                          active={open && currentRoute === 'general/maintenance'}
+                          refreshSignal={sessionRefreshSignal}
+                          maintenanceBusy={maintenanceBusy}
+                          clearingBrowserData={clearingBrowserData}
+                          clearDataButton={
                             <Button
                               ref={clearBrowserTriggerRef}
                               size="sm"
@@ -946,8 +943,8 @@ export function SettingsModal({
                                       : t('settings.general.clearBrowserDataButton')}
                               </span>
                             </Button>
-                          </div>
-                        </div>
+                          }
+                        />
 
                         <OverlayDialog
                           open={clearBrowserConfirmOpen}
@@ -1035,6 +1032,16 @@ export function SettingsModal({
                             </m.div>
                           </m.div>
                         </OverlayDialog>
+                      </section>
+
+                      <section
+                        className="hi0-macset__section"
+                        data-section="general-maintenance-environment"
+                      >
+                        <h3 className="hi0-macset__section-label">
+                          {t('settings.general.environmentSection')}
+                        </h3>
+                        <div className="hi0-macset__group">
 
                         {onRestartVm ? (
                           <div className="hi0-macset__row">
@@ -1294,6 +1301,7 @@ export function SettingsModal({
                         />
                       </div>
                     </section>
+                    </>
                   ) : null}
 
                   {/* Diagnostics */}

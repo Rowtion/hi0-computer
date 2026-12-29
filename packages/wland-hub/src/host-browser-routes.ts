@@ -17,6 +17,7 @@ import {
   type HostBrowserFrameSubscribeOptions,
   type HostBrowserHistoryAction,
   type HostBrowserHistoryResult,
+  type HostBrowserImportedSessionStatus,
   type HostBrowserInputEvent,
   type HostBrowserMouseButton,
   type HostBrowserNavigateResult,
@@ -28,6 +29,9 @@ import {
   type HostBrowserScreenshotResult,
   type HostBrowserScriptOptions,
   type HostBrowserScriptResult,
+  type HostBrowserSessionImportInput,
+  type HostBrowserSessionImportResult,
+  type HostBrowserSessionWipeResult,
   type HostBrowserStateEvent,
   type HostBrowserStatus,
   type HostBrowserTabItem,
@@ -36,6 +40,7 @@ import {
   type HostBrowserUnavailableReason,
   type HostBrowserViewport,
 } from './host-browser-manager.js';
+import { MAX_BROWSER_SESSION_IMPORT_BYTES } from './host-browser-session-import.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type {
   CdpBatchCommand,
@@ -115,6 +120,11 @@ export interface HostBrowserLike {
   setDownloadsDir(dir: string, spaceDir?: string): Promise<void>;
   switchProfileDir?(profileDir: string, downloadsDir?: string, spaceDir?: string): Promise<void>;
   clearBrowserData?(): Promise<{ ok: boolean; error?: string }>;
+  getImportedSessionStatus?(): Promise<HostBrowserImportedSessionStatus>;
+  importBrowserSession?(
+    input: HostBrowserSessionImportInput,
+  ): Promise<HostBrowserSessionImportResult>;
+  wipeImportedSession?(): Promise<HostBrowserSessionWipeResult>;
   setColorScheme?(theme: 'light' | 'dark'): Promise<void>;
   listTabs(): Promise<HostBrowserTabsResponse>;
   newTab(
@@ -2004,6 +2014,118 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
         ok: false,
         error: 'Host browser is unavailable.',
       });
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/browser/session/status') {
+      if (!hostBrowser?.getImportedSessionStatus) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'Host browser session import is unavailable.',
+        });
+        return true;
+      }
+      try {
+        const session = await hostBrowser.getImportedSessionStatus();
+        sendJson(res, 200, { ok: true, session });
+      } catch (err) {
+        sendJson(res, 500, {
+          ok: false,
+          error: (err as Error).message || 'Failed to read imported session status.',
+        });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/browser/session/import') {
+      if (!hostBrowser?.importBrowserSession) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'Host browser session import is unavailable.',
+        });
+        return true;
+      }
+      const contentLengthHeader = req.headers['content-length'];
+      if (typeof contentLengthHeader === 'string') {
+        const declaredBytes = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_BROWSER_SESSION_IMPORT_BYTES) {
+          sendJson(res, 413, {
+            ok: false,
+            error: `Session import payload exceeds ${MAX_BROWSER_SESSION_IMPORT_BYTES} byte limit.`,
+          });
+          return true;
+        }
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const statusCode =
+          typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+            ? (err as { statusCode: number }).statusCode
+            : 400;
+        sendJson(res, statusCode, {
+          ok: false,
+          error:
+            statusCode === 413
+              ? `Session import payload exceeds ${MAX_BROWSER_SESSION_IMPORT_BYTES} byte limit.`
+              : statusCode === 415
+                ? 'Content-Type must be application/json.'
+                : 'Malformed JSON body for browser session import.',
+        });
+        return true;
+      }
+      const bodyBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+      if (bodyBytes > MAX_BROWSER_SESSION_IMPORT_BYTES) {
+        sendJson(res, 413, {
+          ok: false,
+          error: `Session import payload exceeds ${MAX_BROWSER_SESSION_IMPORT_BYTES} byte limit.`,
+        });
+        return true;
+      }
+      try {
+        const result = await hostBrowser.importBrowserSession({
+          storageState: body.storageState as HostBrowserSessionImportInput['storageState'],
+          allowedDomains: Array.isArray(body.allowedDomains)
+            ? body.allowedDomains.map((d) => String(d))
+            : [],
+          ttlSeconds:
+            body.ttlSeconds === null || body.ttlSeconds === undefined
+              ? null
+              : typeof body.ttlSeconds === 'number'
+                ? body.ttlSeconds
+                : Number.NaN,
+          sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+          allowInsecure: body.allowInsecure === true,
+        });
+        const status = result.ok ? 200 : (result.statusCode ?? 400);
+        sendJson(res, status, result);
+      } catch (err) {
+        sendJson(res, 500, {
+          ok: false,
+          error: (err as Error).message || 'Failed to import browser session.',
+        });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/browser/session/wipe') {
+      if (!hostBrowser?.wipeImportedSession) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'Host browser session import is unavailable.',
+        });
+        return true;
+      }
+      try {
+        const result = await hostBrowser.wipeImportedSession();
+        sendJson(res, result.ok ? 200 : 500, result);
+      } catch (err) {
+        sendJson(res, 500, {
+          ok: false,
+          error: (err as Error).message || 'Failed to wipe imported browser session.',
+        });
+      }
       return true;
     }
 

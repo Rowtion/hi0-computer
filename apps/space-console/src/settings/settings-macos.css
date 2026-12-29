@@ -1793,3 +1793,101 @@
   line-height: 1.45;
   color: var(--md-sys-color-tertiary);
 }
+
+/* Scoped Browser Session Import Card */
+.hi0-bsess__row {
+  flex-wrap: wrap;
+}
+
+.hi0-bsess__row .hi0-macset__row-left {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.hi0-bsess__row .hi0-macset__row-right {
+  flex-shrink: 0;
+}
+
+.hi0-bsess__source-actions,
+.hi0-bsess__status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hi0-bsess__file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 170px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 55%, transparent);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.hi0-bsess__file-chip svg {
+  color: var(--md-sys-color-primary);
+  flex-shrink: 0;
+}
+
+.hi0-bsess__file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-bsess__config-row {
+  padding-top: 14px;
+  padding-bottom: 14px;
+  gap: 12px !important;
+}
+
+.hi0-bsess__paste-wrap {
+  padding-left: 52px;
+}
+
+.hi0-bsess__paste-wrap textarea {
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.hi0-bsess__domains {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  padding-left: 52px;
+}
+
+.hi0-bsess__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-left: 52px;
+}
+
+.hi0-bsess__error {
+  margin: 0;
+  padding-left: 52px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--md-sys-color-error);
+}
+
+@media (max-width: 560px) {
+  .hi0-bsess__paste-wrap,
+  .hi0-bsess__domains,
+  .hi0-bsess__controls,
+  .hi0-bsess__error {
+    padding-left: 0;
+  }
+}
+
