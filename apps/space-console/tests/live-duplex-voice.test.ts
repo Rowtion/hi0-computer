@@ -8666,4 +8666,171 @@ test('AssistantCaptionSyncScheduler enforces monotonic release order, turn isola
       'transcript.input must call clearAssistantCaptionSync() when clearCompletedPrevAssistant is true',
     );
   }
+test('hasActiveLiveVoiceTakeoverResources and stopSilentlyForTakeover tear down retry-backoff supervisors, silent-mode trackers, and prewarm refs', async () => {
+  const { hasActiveLiveVoiceTakeoverResources } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  const { LiveTransportSupervisor, WebSocketReadinessTracker } = await import(
+    '../src/managed-agent/live-transport-supervisor'
+  );
+
+  const idleRefs = {
+    ws: null,
+    webrtcClient: null,
+    fallbackCtx: null,
+    mediaStream: null,
+    transportSupervisor: null,
+    wsReadiness: null,
+    pendingFallbackSink: null,
+    prewarmedMic: null,
+    preUnlockedAudioCtx: null,
+  };
+
+  // 1. Idle / already-in-error state keeps all refs null -> early return
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(idleRefs),
+    false,
+    'Idle tab with all refs null must not trigger takeover teardown',
+  );
+
+  // 2. Each individual active/startup/supervisor ref triggers takeover teardown
+  const refKeys = Object.keys(idleRefs) as Array<keyof typeof idleRefs>;
+  for (const key of refKeys) {
+    assert.equal(
+      hasActiveLiveVoiceTakeoverResources({ ...idleRefs, [key]: {} }),
+      true,
+      `Takeover predicate must return true when ${key} is active`,
+    );
+  }
+
+  // 3. Silent-mode / pre-media retry backoff: ws/webrtc/fallbackCtx/mediaStream are all null,
+  //    while transportSupervisor holds an armed retry timer and wsReadiness is retrying.
+  let retryDueCalls = 0;
+  let scheduleRetryCalls = 0;
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 1,
+    retryBaseDelayMs: 40,
+    retryMaxDelayMs: 40,
+    retryJitterRatio: 0,
+    onScheduleRetry: () => {
+      scheduleRetryCalls += 1;
+    },
+    onRetryDue: () => {
+      retryDueCalls += 1;
+    },
+  });
+  const wsReadiness = new WebSocketReadinessTracker();
+  const attempt = wsReadiness.beginAttempt();
+  const outcome = supervisor.handleWebSocketDisconnect({
+    code: 1011,
+    reason: 'Transient silent-mode disconnect',
+  });
+  assert.equal(outcome, 'retrying');
+  assert.equal(scheduleRetryCalls, 1);
+  wsReadiness.markRetrying(attempt);
+
+  const backoffRefs: {
+    ws: unknown;
+    webrtcClient: unknown;
+    fallbackCtx: unknown;
+    mediaStream: unknown;
+    transportSupervisor: typeof supervisor | null;
+    wsReadiness: typeof wsReadiness | null;
+    pendingFallbackSink: unknown;
+    prewarmedMic: unknown;
+    preUnlockedAudioCtx: unknown;
+  } = {
+    ...idleRefs,
+    transportSupervisor: supervisor,
+    wsReadiness,
+  };
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    true,
+    'Silent-mode retry backoff with null wsRef must still trigger takeover teardown',
+  );
+
+  // Simulate stopSilentlyForTakeover -> releaseAllResources disposing supervisor & readiness tracker
+  backoffRefs.transportSupervisor?.dispose();
+  backoffRefs.transportSupervisor = null;
+  backoffRefs.wsReadiness?.markTerminalFailure();
+  backoffRefs.wsReadiness = null;
+
+  assert.equal(supervisor.isDisposed, true, 'Takeover must dispose LiveTransportSupervisor');
+  assert.equal(
+    wsReadiness.currentState,
+    'failed',
+    'Takeover must mark WebSocketReadinessTracker as failed',
+  );
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    false,
+    'Repeated takeover broadcasts must be idempotent once refs are cleared',
+  );
+
+  // Wait past the 40ms retry timer to confirm no stale retry fires and reclaims Live Voice
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    retryDueCalls,
+    0,
+    'Disposing LiveTransportSupervisor on takeover must cancel pending retry timer',
+  );
+
+  // 4. Prewarm state (prewarmedMic + preUnlockedAudioCtx) triggers takeover teardown
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources({
+      ...idleRefs,
+      prewarmedMic: { cancelled: false },
+      preUnlockedAudioCtx: { state: 'running' },
+    }),
+    true,
+    'Prewarmed mic and pre-unlocked AudioContext must trigger takeover teardown',
+  );
+
+  // 5. Verify stopSilentlyForTakeover in useLiveDuplexVoice.ts checks all 9 refs via the predicate
+  //    and closes unclaimed preUnlockedAudioCtxRef before releaseAllResources({ playStopChime: false }).
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const source = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  const takeoverStart = source.indexOf('const stopSilentlyForTakeover = useCallback(');
+  assert.notEqual(takeoverStart, -1, 'stopSilentlyForTakeover must exist in useLiveDuplexVoice.ts');
+  const takeoverEnd = source.indexOf('const liveVoiceTabIdRef', takeoverStart);
+  assert.notEqual(takeoverEnd, -1);
+  const takeoverBlock = source.slice(takeoverStart, takeoverEnd);
+
+  assert.match(
+    takeoverBlock,
+    /!hasActiveLiveVoiceTakeoverResources\(\{/,
+    'stopSilentlyForTakeover must guard via hasActiveLiveVoiceTakeoverResources',
+  );
+  for (const refExpr of [
+    'wsRef.current',
+    'webrtcClientRef.current',
+    'fallbackCtxRef.current',
+    'mediaStreamRef.current',
+    'transportSupervisorRef.current',
+    'wsReadinessRef.current',
+    'pendingFallbackSinkRef.current',
+    'prewarmedMicRef.current',
+    'preUnlockedAudioCtxRef.current',
+  ]) {
+    assert.ok(
+      takeoverBlock.includes(refExpr),
+      `stopSilentlyForTakeover must inspect ${refExpr}`,
+    );
+  }
+  const closeIdx = takeoverBlock.indexOf('closeAudioContextTracked(unclaimedCtx)');
+  const releaseIdx = takeoverBlock.indexOf('releaseAllResources({ playStopChime: false })');
+  assert.ok(
+    closeIdx !== -1 && releaseIdx !== -1 && closeIdx < releaseIdx,
+    'stopSilentlyForTakeover must close unclaimed preUnlockedAudioCtxRef before releaseAllResources',
+  );
+  assert.match(
+    takeoverBlock,
+    /preUnlockedAudioCtxRef\.current\s*=\s*null;/,
+    'stopSilentlyForTakeover must clear preUnlockedAudioCtxRef.current before closing',
+  );
 });
