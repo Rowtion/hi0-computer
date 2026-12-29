@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { describe, it } from 'node:test';
 import {
   attachStreamIdleTimeoutOverride,
@@ -584,5 +585,242 @@ describe('resilient-fetch wrapper + stream idle watchdog', () => {
       diagnostics.filter((d) => d.type === 'stream_idle_timeout').length,
       1,
     );
+  });
+
+  it('aborts upstream init.signal on stream idle timeout and delivers LlmFetchTimeoutError even when upstream cancel() never resolves', async () => {
+    const diagnostics: ResilientFetchDiagnosticEvent[] = [];
+    let upstreamSignal: AbortSignal | undefined;
+    let cancelCalled = false;
+
+    const resilient = createResilientFetch(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamSignal = init?.signal ?? undefined;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"chunk":1}\n\n'));
+            // Stall forever after first chunk.
+          },
+          cancel() {
+            cancelCalled = true;
+            // Simulate a transport whose cancel() never resolves.
+            return new Promise<void>(() => {});
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+      {
+        maxRetries: 2,
+        streamIdleTimeoutMs: 40,
+        onDiagnostic: (ev) => diagnostics.push(ev),
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/stream', {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+
+    await withKeepAlive(() =>
+      assert.rejects(
+        () => reader.read(),
+        (err: unknown) => {
+          assert.ok(err instanceof LlmFetchTimeoutError);
+          assert.equal(err.kind, 'stream_idle');
+          assert.equal(err.code, 'LLM_FETCH_STREAM_IDLE_TIMEOUT');
+          assert.equal(err.timeoutMs, 40);
+          return true;
+        },
+      ),
+    );
+
+    assert.equal(upstreamSignal?.aborted, true, 'Idle timeout must abort upstream init.signal');
+    assert.ok(upstreamSignal?.reason instanceof LlmFetchTimeoutError);
+    assert.equal(cancelCalled, true, 'Idle timeout must still initiate upstream reader cancel');
+    assert.equal(
+      diagnostics.some((d) => d.type === 'stream_idle_timeout'),
+      true,
+    );
+  });
+
+  it('aborts upstream init.signal before settling cancel() when consumer cancels a watched response body', async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    let abortedBeforeCancel = false;
+    let cancelSettled = false;
+
+    const resilient = createResilientFetch(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamSignal = init?.signal ?? undefined;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('chunk-1'));
+          },
+          cancel() {
+            abortedBeforeCancel = Boolean(upstreamSignal?.aborted);
+            if (upstreamSignal?.aborted) {
+              cancelSettled = true;
+              return;
+            }
+            return new Promise<void>((resolve) => {
+              upstreamSignal?.addEventListener(
+                'abort',
+                () => {
+                  cancelSettled = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+      {
+        streamIdleTimeoutMs: 5_000,
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/stream', {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    assert.equal((await reader.read()).done, false);
+
+    await reader.cancel('consumer_cancelled_stream');
+
+    assert.equal(abortedBeforeCancel, true, 'init.signal must be aborted before reader.cancel()');
+    assert.equal(upstreamSignal?.aborted, true);
+    assert.equal(upstreamSignal?.reason, 'consumer_cancelled_stream');
+    assert.equal(cancelSettled, true);
+  });
+
+  it('aborts upstream init.signal and delivers pull errors immediately even when upstream cancel() never resolves', async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    let cancelCalled = false;
+
+    const resilient = createResilientFetch(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        upstreamSignal = init?.signal ?? undefined;
+        let reads = 0;
+        const body = new ReadableStream<Uint8Array>({});
+        const origGetReader = body.getReader.bind(body);
+        body.getReader = (() => {
+          const inner = origGetReader();
+          return {
+            ...inner,
+            read: async () => {
+              reads += 1;
+              if (reads === 1) {
+                return { done: false as const, value: new TextEncoder().encode('ok') };
+              }
+              throw new Error('upstream_socket_reset');
+            },
+            cancel: () => {
+              cancelCalled = true;
+              return new Promise<void>(() => {});
+            },
+            releaseLock: () => inner.releaseLock(),
+            closed: inner.closed,
+          };
+        }) as typeof body.getReader;
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+      {
+        streamIdleTimeoutMs: 5_000,
+      },
+    );
+
+    const res = await resilient('https://api.example.com/v1/stream', {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.ok(res.body);
+    const reader = res.body.getReader();
+    assert.equal((await reader.read()).done, false);
+
+    await assert.rejects(() => reader.read(), /upstream_socket_reset/);
+    assert.equal(upstreamSignal?.aborted, true);
+    assert.equal(cancelCalled, true);
+  });
+
+  it('does not accumulate abort listeners on a shared callerSignal when responses with unread bodies are discarded', async () => {
+    const callerController = new AbortController();
+    const statuses = [400, 401, 403, 404, 422, 200];
+
+    const resilient = createResilientFetch(
+      async (input: string | URL | Request) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        const status = Number(url.searchParams.get('status') ?? '200');
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`status=${status}`));
+            controller.close();
+          },
+        });
+        return new Response(body, { status });
+      },
+      {
+        streamIdleTimeoutMs: 5_000,
+      },
+    );
+
+    for (let i = 0; i < 18; i += 1) {
+      const status = statuses[i % statuses.length];
+      const res = await resilient(`https://api.example.com/v1/chat?status=${status}`, {
+        method: 'POST',
+        body: '{}',
+        signal: callerController.signal,
+      });
+      assert.equal(res.status, status);
+      // Intentionally discard `res` without reading or cancelling `res.body`.
+    }
+
+    assert.equal(
+      getEventListeners(callerController.signal, 'abort').length,
+      0,
+      'Discarding unread responses must leave zero strong abort listeners on callerSignal',
+    );
+
+    // Ensure the shared callerSignal still aborts a subsequent in-flight request cleanly.
+    let activeSignal: AbortSignal | undefined;
+    const inflightResilient = createResilientFetch(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        activeSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason ?? new Error('aborted')),
+            { once: true },
+          );
+          setTimeout(() => callerController.abort(new Error('shared_signal_aborted')), 10);
+        });
+      },
+      { headerTimeoutMs: 5_000, maxRetries: 0 },
+    );
+
+    await assert.rejects(
+      () =>
+        inflightResilient('https://api.example.com/v1/chat', {
+          method: 'POST',
+          body: '{}',
+          signal: callerController.signal,
+        }),
+      /shared_signal_aborted/,
+    );
+    assert.equal(activeSignal?.aborted, true);
   });
 });

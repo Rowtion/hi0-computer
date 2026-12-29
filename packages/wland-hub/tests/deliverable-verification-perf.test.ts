@@ -367,8 +367,21 @@ interface HostBrowserInternal {
   waitForTargetSession: (targetId: string, timeoutMs?: number) => Promise<string>;
   handleCdpEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
   cleanupDisconnectedState: () => void;
+  installTargetSecurityFence: (
+    sessionId: string,
+    info: Record<string, unknown>,
+    waitingForDebugger: boolean,
+  ) => Promise<void>;
+  syncScreencast: () => Promise<void>;
+  isRunning: () => boolean;
+  tabs: Map<string, { targetId: string; title: string; url: string; loadingTimer?: ReturnType<typeof setTimeout> }>;
+  activeTabId: string | null;
+  frameSubscribers: Map<unknown, unknown>;
+  stateSubscribers: Set<(state: unknown) => void>;
   sessionToTarget: Map<string, string>;
   targetToSession: Map<string, string>;
+  sessionReady: Map<string, Promise<void>>;
+  closingTargets: Set<string>;
   offscreenProbeTargets: Set<string>;
   offscreenLoadWaiters: Map<string, unknown>;
   offscreenLoadedTargets: Set<string>;
@@ -390,6 +403,7 @@ function createMockedHostBrowser() {
 
 function assertZeroOffscreenLeaks(internal: HostBrowserInternal) {
   assert.equal(internal.offscreenProbeTargets.size, 0, 'offscreenProbeTargets must be empty');
+  assert.equal(internal.closingTargets.size, 0, 'closingTargets must be empty');
   assert.equal(internal.offscreenLoadWaiters.size, 0, 'offscreenLoadWaiters must be empty');
   assert.equal(internal.offscreenLoadedTargets.size, 0, 'offscreenLoadedTargets must be empty');
   assert.equal(
@@ -682,4 +696,392 @@ test('HostBrowserManager.verifyOffscreenPageUrl bounds concurrent probes to 3 an
   }
   assert.equal(maxActiveTargets, 3, `Expected max 3 concurrent CDP targets, saw ${maxActiveTargets}`);
   assertZeroOffscreenLeaks(internal);
+});
+
+test('HostBrowserManager.inspectOffscreenPageUrl excludes early targetCreated/attachedToTarget races and preserves emulation before navigate', async () => {
+  for (const hasVisibleTab of [true, false]) {
+    const { manager, internal } = createMockedHostBrowser();
+    let syncScreencastCalls = 0;
+    let stateEmitCalls = 0;
+    const cdpCallOrder: string[] = [];
+    let navigatedUrl = '';
+
+    if (hasVisibleTab) {
+      internal.tabs.set('tab-visible', {
+        targetId: 'tab-visible',
+        title: 'Visible Tab',
+        url: 'https://example.com',
+      });
+      internal.activeTabId = 'tab-visible';
+    } else {
+      internal.activeTabId = null;
+    }
+
+    internal.isRunning = () => true;
+    internal.frameSubscribers.set(() => {}, {});
+    internal.stateSubscribers.add(() => {
+      stateEmitCalls += 1;
+    });
+    internal.syncScreencast = async () => {
+      syncScreencastCalls += 1;
+    };
+    internal.installTargetSecurityFence = async () => {};
+
+    const probeTargetId = hasVisibleTab ? 'tid-inspect-race-1' : 'tid-inspect-race-2';
+    const probeSessionId = `sid-${probeTargetId}`;
+
+    internal.waitForTargetSession = async (targetId: string) => {
+      const sid = internal.targetToSession.get(targetId);
+      assert.ok(sid, 'Expected Target.attachedToTarget to register targetToSession');
+      return sid;
+    };
+
+    internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+      cdpCallOrder.push(method);
+      if (method === 'Target.createTarget') {
+        assert.equal(params?.url, 'about:blank#__hi0_offscreen_probe=1');
+        assert.equal(params?.background, true);
+
+        // Simulate CDP emitting targetCreated and attachedToTarget BEFORE createTarget resolves
+        internal.handleCdpEvent('Target.targetCreated', {
+          targetInfo: {
+            targetId: probeTargetId,
+            type: 'page',
+            url: params?.url,
+            title: '',
+          },
+        });
+        internal.handleCdpEvent('Target.attachedToTarget', {
+          sessionId: probeSessionId,
+          targetInfo: {
+            targetId: probeTargetId,
+            type: 'page',
+            url: params?.url,
+            title: '',
+          },
+          waitingForDebugger: false,
+        });
+        return { targetId: probeTargetId };
+      }
+      if (method === 'Page.navigate') {
+        navigatedUrl = String(params?.url ?? '');
+        internal.handleCdpEvent('Target.targetInfoChanged', {
+          targetInfo: {
+            targetId: probeTargetId,
+            type: 'page',
+            url: navigatedUrl,
+            title: 'Artifact',
+          },
+        });
+        return { frameId: 'main-frame-inspect' };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('brokenImages')) {
+          return {
+            result: {
+              value: {
+                readyState: 'complete',
+                visibleTextLength: 64,
+                visualElementCount: 2,
+                bodyHeight: 420,
+                brokenImages: [],
+                horizontalOverflow: false,
+                zeroSizeVisuals: 0,
+              },
+            },
+          };
+        }
+        if (expr.includes('webgpuAvailable')) {
+          return {
+            result: {
+              value: {
+                canvasCount: 0,
+                nonBlankCanvasCount: 0,
+                webgpuAvailable: false,
+                webglAvailable: true,
+              },
+            },
+          };
+        }
+        return { result: { value: undefined } };
+      }
+      return { success: true };
+    };
+
+    const artifactUrl = 'http://127.0.0.1:19999/artifacts/a1/index.html#section-2';
+    const res = await manager.inspectOffscreenPageUrl(artifactUrl, {
+      timeoutMs: 800,
+      width: 640,
+      height: 480,
+      theme: 'dark',
+    });
+
+    // Flush microtasks from ready.then() inside handleAttachedToTarget
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(res.ok, true);
+    assert.equal(navigatedUrl, artifactUrl, 'Page.navigate must receive unmodified artifact URL');
+
+    const deviceMetricsIdx = cdpCallOrder.indexOf('Emulation.setDeviceMetricsOverride');
+    const mediaIdx = cdpCallOrder.indexOf('Emulation.setEmulatedMedia');
+    const navigateIdx = cdpCallOrder.indexOf('Page.navigate');
+    assert.ok(
+      deviceMetricsIdx > -1 && mediaIdx > -1 && deviceMetricsIdx < navigateIdx && mediaIdx < navigateIdx,
+      `Expected emulation calls before Page.navigate, got order: ${cdpCallOrder.join(' -> ')}`,
+    );
+
+    assert.equal(internal.tabs.size, hasVisibleTab ? 1 : 0, 'this.tabs.size must remain unchanged');
+    assert.equal(
+      internal.activeTabId,
+      hasVisibleTab ? 'tab-visible' : null,
+      'activeTabId must remain unchanged',
+    );
+    assert.equal(syncScreencastCalls, 0, 'syncScreencast must not run for probe target');
+    assert.equal(stateEmitCalls, 0, 'emitState must not run during normal probe lifecycle');
+    assert.equal(internal.targetToSession.has(probeTargetId), false);
+    assert.equal(internal.sessionToTarget.has(probeSessionId), false);
+    assert.equal(internal.sessionReady.has(probeSessionId), false);
+    assertZeroOffscreenLeaks(internal);
+  }
+});
+
+test('HostBrowserManager.inspectOffscreenPageUrl and verifyOffscreenPageUrl share the max-3 concurrency pool', async () => {
+  const runConcurrencyScenario = async (mode: 'inspect-only' | 'mixed') => {
+    const { manager, internal } = createMockedHostBrowser();
+    let seq = 0;
+    let activeTargets = 0;
+    let maxActiveTargets = 0;
+
+    internal.waitForTargetSession = async (targetId: string) => {
+      const sid = `sid-${targetId}`;
+      internal.sessionToTarget.set(sid, targetId);
+      internal.targetToSession.set(targetId, sid);
+      return sid;
+    };
+
+    internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Target.createTarget') {
+        seq += 1;
+        activeTargets += 1;
+        maxActiveTargets = Math.max(maxActiveTargets, activeTargets);
+        return { targetId: `tid-${mode}-${seq}` };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        await new Promise((r) => setTimeout(r, 20));
+        if (expr.includes('brokenImages')) {
+          return {
+            result: {
+              value: {
+                readyState: 'complete',
+                visibleTextLength: 24,
+                visualElementCount: 1,
+                bodyHeight: 200,
+                brokenImages: [],
+                horizontalOverflow: false,
+                zeroSizeVisuals: 0,
+              },
+            },
+          };
+        }
+        if (expr.includes('webgpuAvailable')) {
+          return {
+            result: {
+              value: {
+                canvasCount: 0,
+                nonBlankCanvasCount: 0,
+                webgpuAvailable: false,
+                webglAvailable: false,
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              readyState: 'complete',
+              visibleTextLength: 24,
+              visualElementCount: 1,
+              bodyHeight: 200,
+            },
+          },
+        };
+      }
+      if (method === 'Target.closeTarget') {
+        activeTargets -= 1;
+        return { success: true };
+      }
+      return {};
+    };
+
+    const promises = Array.from({ length: 6 }, (_, i) => {
+      const url = `http://127.0.0.1:19999/artifacts/item-${i}.html`;
+      if (mode === 'mixed' && i % 2 === 0) {
+        return manager.verifyOffscreenPageUrl(url, { timeoutMs: 950 });
+      }
+      return manager.inspectOffscreenPageUrl(url, { timeoutMs: 950 });
+    });
+
+    const results = await Promise.all(promises);
+    assert.equal(results.length, 6);
+    for (const r of results) {
+      assert.equal(r.ok, true);
+    }
+    assert.equal(
+      maxActiveTargets,
+      3,
+      `Expected max 3 concurrent targets for ${mode}, saw ${maxActiveTargets}`,
+    );
+    assert.equal(internal.targetToSession.size, 0, 'targetToSession must have zero leaks');
+    assert.equal(internal.sessionToTarget.size, 0, 'sessionToTarget must have zero leaks');
+    assertZeroOffscreenLeaks(internal);
+  };
+
+  await runConcurrencyScenario('inspect-only');
+  await runConcurrencyScenario('mixed');
+});
+
+test('HostBrowserManager defensive probe teardown cleans up leaked tabs, sessions, and restores activeTabId on Target.closeTarget timeout', async () => {
+  // 1. inspectOffscreenPageUrl with Target.closeTarget rejection and another tracked tab to restore
+  {
+    const { manager, internal } = createMockedHostBrowser();
+    let stateEmitCalls = 0;
+    internal.tabs.set('tab-main', {
+      targetId: 'tab-main',
+      title: 'Main Tab',
+      url: 'https://example.com',
+    });
+    internal.activeTabId = 'tab-main';
+    internal.stateSubscribers.add(() => {
+      stateEmitCalls += 1;
+    });
+
+    const probeTargetId = 'tid-inspect-close-timeout';
+    const probeSessionId = `sid-${probeTargetId}`;
+
+    internal.waitForTargetSession = async (targetId: string) => {
+      internal.sessionToTarget.set(probeSessionId, targetId);
+      internal.targetToSession.set(targetId, probeSessionId);
+      internal.sessionReady.set(probeSessionId, Promise.resolve());
+      // Simulate residual leaked tab + activeTabId + frame/load entries before close fails
+      internal.tabs.set(targetId, {
+        targetId,
+        title: 'Leaked Probe',
+        url: 'http://127.0.0.1:19999/artifacts/leak.html',
+      });
+      internal.activeTabId = targetId;
+      internal.offscreenLoadedTargets.add(targetId);
+      internal.offscreenProbeMainFrames.set(targetId, 'frame-leak');
+      return probeSessionId;
+    };
+
+    internal.sendRaw = async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'Target.createTarget') return { targetId: probeTargetId };
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr.includes('brokenImages')) {
+          return {
+            result: {
+              value: {
+                readyState: 'complete',
+                visibleTextLength: 10,
+                visualElementCount: 1,
+                bodyHeight: 120,
+                brokenImages: [],
+                horizontalOverflow: false,
+                zeroSizeVisuals: 0,
+              },
+            },
+          };
+        }
+        return {
+          result: {
+            value: {
+              canvasCount: 0,
+              nonBlankCanvasCount: 0,
+              webgpuAvailable: false,
+              webglAvailable: false,
+            },
+          },
+        };
+      }
+      if (method === 'Target.closeTarget') {
+        throw new Error('CDP timeout: Target.closeTarget exceeded 1500ms');
+      }
+      return {};
+    };
+
+    const res = await manager.inspectOffscreenPageUrl(
+      'http://127.0.0.1:19999/artifacts/leak.html',
+      { timeoutMs: 800 },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(internal.tabs.has(probeTargetId), false, 'Leaked probe tab must be removed');
+    assert.equal(internal.tabs.has('tab-main'), true, 'Existing visible tab must be preserved');
+    assert.equal(internal.activeTabId, 'tab-main', 'activeTabId must be restored to tracked tab');
+    assert.equal(stateEmitCalls, 1, 'emitState must fire when defensive teardown updates tabs/activeTabId');
+    assert.equal(internal.targetToSession.has(probeTargetId), false);
+    assert.equal(internal.sessionToTarget.has(probeSessionId), false);
+    assert.equal(internal.sessionReady.has(probeSessionId), false);
+    assertZeroOffscreenLeaks(internal);
+  }
+
+  // 2. verifyOffscreenPageUrl with Target.closeTarget rejection and no remaining tracked tabs (restores activeTabId to null)
+  {
+    const { manager, internal } = createMockedHostBrowser();
+    let stateEmitCalls = 0;
+    internal.stateSubscribers.add(() => {
+      stateEmitCalls += 1;
+    });
+
+    const probeTargetId = 'tid-verify-close-timeout';
+    const probeSessionId = `sid-${probeTargetId}`;
+
+    internal.waitForTargetSession = async (targetId: string) => {
+      internal.sessionToTarget.set(probeSessionId, targetId);
+      internal.targetToSession.set(targetId, probeSessionId);
+      internal.sessionReady.set(probeSessionId, Promise.resolve());
+      internal.tabs.set(targetId, {
+        targetId,
+        title: 'Leaked Verify Probe',
+        url: 'http://127.0.0.1:19999/preview/leak.html',
+      });
+      internal.activeTabId = targetId;
+      return probeSessionId;
+    };
+
+    internal.sendRaw = async (method: string) => {
+      if (method === 'Target.createTarget') return { targetId: probeTargetId };
+      if (method === 'Runtime.evaluate') {
+        return {
+          result: {
+            value: {
+              readyState: 'complete',
+              visibleTextLength: 16,
+              visualElementCount: 1,
+              bodyHeight: 150,
+            },
+          },
+        };
+      }
+      if (method === 'Target.closeTarget') {
+        throw new Error('CDP timeout: Target.closeTarget exceeded 1500ms');
+      }
+      return {};
+    };
+
+    const res = await manager.verifyOffscreenPageUrl(
+      'http://127.0.0.1:19999/preview/leak.html',
+      { timeoutMs: 800 },
+    );
+    assert.equal(res.ok, true);
+    assert.equal(internal.tabs.size, 0, 'Leaked probe tab must be removed');
+    assert.equal(internal.activeTabId, null, 'activeTabId must be restored to null when no tabs remain');
+    assert.equal(stateEmitCalls, 1, 'emitState must fire when defensive teardown clears activeTabId');
+    assert.equal(internal.targetToSession.size, 0);
+    assert.equal(internal.sessionToTarget.size, 0);
+    assert.equal(internal.sessionReady.size, 0);
+    assertZeroOffscreenLeaks(internal);
+  }
 });

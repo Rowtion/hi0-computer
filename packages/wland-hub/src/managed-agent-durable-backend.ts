@@ -528,7 +528,7 @@ export function createDurableManagedAgentBackend(
           const fxCtxNow = store.getFxSessionContext(sessionId);
           const precompactThreshold = fxCtxNow && fxCtxNow.epochImageStepCount > 0 ? 28_000 : 84_000;
           if (fxCtxNow && fxCtxNow.lastTurnPromptTokens >= precompactThreshold) {
-            const rawEpochMsgs = store.listActiveBranchMessagesWithSeq(
+            const rawEpochMsgs = store.listMessagesWithSeqAfter(
               sessionId,
               fxCtxNow.compactedThroughSeq,
               240,
@@ -751,7 +751,7 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
     const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-    const fxCtx = overrideFxContext ?? store.getFxSessionContext(sessionId);
+    const fxCtx = overrideFxContext ?? store.getFxSessionMetadata(sessionId);
     const epochKey = fxCtx?.fxSessionId ?? sessionId;
     let cached = pinnedUserContextBySession.get(sessionId);
     if (!cached || cached.fxSessionId !== epochKey) {
@@ -911,7 +911,7 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    resolveFxSessionId: (sessionId) => store.getFxSessionContext(sessionId)?.fxSessionId ?? sessionId,
+    resolveFxSessionId: (sessionId) => store.getFxSessionMetadata(sessionId)?.fxSessionId ?? sessionId,
     saveFxSessionId: (sessionId, fxSessionId) => {
       store.setFxSessionId(sessionId, fxSessionId);
     },
@@ -919,21 +919,21 @@ export function createDurableManagedAgentBackend(
       const fxCtx = store.getFxSessionContext(sessionId);
       if (!fxCtx) return null;
 
-      const rawEpochMessages = store.listActiveBranchMessagesWithSeq(
+      const priorStats = store.getPriorEpochMessageStats(
         sessionId,
         fxCtx.compactedThroughSeq,
-        240,
+        ctx.currentMessageId,
       );
-      const priorMessages = rawEpochMessages.filter(
-        (entry) => entry.message.id !== ctx.currentMessageId && !entry.message.sidecar,
-      );
-      if (priorMessages.length === 0) {
+      if (!priorStats.hasPriorMessages) {
         return { rotated: false };
       }
 
       if (reason === 'proactive') {
-        const priorUserTurns = priorMessages.filter((entry) => entry.message.role === 'user').length;
-        const lastPriorCreatedAt = priorMessages[priorMessages.length - 1]!.message.createdAt;
+        const priorUserTurns = Math.max(
+          0,
+          fxCtx.epochTurnCount - (priorStats.excludedIsUserMessage ? 1 : 0),
+        );
+        const lastPriorCreatedAt = priorStats.lastPriorCreatedAt ?? 0;
         const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
         const decision = shouldProactivelyRotateEpoch({
           epochTurnCount: priorUserTurns,
@@ -946,9 +946,24 @@ export function createDurableManagedAgentBackend(
         }
       }
 
+      const rawEpochMessages = store.listMessagesWithSeqAfter(
+        sessionId,
+        fxCtx.compactedThroughSeq,
+        240,
+      );
+      const priorMessages = rawEpochMessages.filter(
+        (entry) => entry.message.id !== ctx.currentMessageId && !entry.message.sidecar,
+      );
+      if (priorMessages.length === 0) {
+        return { rotated: false };
+      }
+
       const compactionMode =
         reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
       const latestPriorSeq = priorMessages[priorMessages.length - 1]!.seq;
+      if (compactionMode !== 'standard') {
+        preCompactor.invalidate(sessionId);
+      }
       let summaryResult =
         compactionMode === 'standard'
           ? (await preCompactor.takeReady(sessionId, latestPriorSeq)).result
@@ -972,6 +987,7 @@ export function createDurableManagedAgentBackend(
         compactionSummary: summaryResult.summary,
         compactedThroughSeq: summaryResult.compactedThroughSeq,
       });
+      preCompactor.invalidate(sessionId);
       const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
       const refreshedInstructions = composeSessionInstructions(sessionId, {
         fxSessionId: nextFxSessionId,
@@ -1293,7 +1309,7 @@ export function createDurableManagedAgentBackend(
           ? targetProvider
           : undefined);
 
-      return store.updateProviderConfig({
+      const updated = store.updateProviderConfig({
         provider: targetProvider,
         ...(nextActive !== undefined ? { activeProvider: nextActive } : {}),
         ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -1306,6 +1322,18 @@ export function createDurableManagedAgentBackend(
         ...(patch.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(patch.effortMode !== undefined ? { effortMode: patch.effortMode } : {}),
       });
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        return store.recordProviderProbe(targetProvider, {
+          models: patch.discoveredModels,
+          ...(patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? { modelInfos: patch.discoveredModelInfos }
+            : {}),
+          ...(typeof patch.latencyMs === 'number' && patch.latencyMs > 0
+            ? { latencyMs: patch.latencyMs }
+            : {}),
+        });
+      }
+      return updated;
     },
 
     async upsertCustomProfile(input) {
@@ -1393,6 +1421,7 @@ export function createDurableManagedAgentBackend(
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
         pinnedUserContextBySession.delete(sessionId);
+        preCompactor.invalidate(sessionId);
         const released = turnState.releaseSession(sessionId);
         if (released.wasActive) {
           factoryCtx.onTurnFinished({
@@ -1404,10 +1433,12 @@ export function createDurableManagedAgentBackend(
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       if (released.wasActive) {
         factoryCtx.onTurnFinished({
           sessionId,

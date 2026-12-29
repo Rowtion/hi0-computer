@@ -36,6 +36,10 @@ import { estimateUsageCostUsd } from './pricing.js';
 import type { ResilientFetchOptions } from './resilient-fetch.js';
 import { composeManagedAgentInstructions, getActiveManagedPromptOverlay } from './prompts.js';
 import {
+  normalizePromptImageBlocks,
+  type NormalizedPromptImageBlock,
+} from './prompt-images.js';
+import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
@@ -408,26 +412,11 @@ function buildPromptInput(
   if (!images || images.length === 0) {
     return text;
   }
-  const blocks: Array<
-    | { type: 'text'; text: string }
-    | { type: 'image'; mimeType: string; data: string; sourceRef?: string }
-  > = [];
+  const blocks: Array<{ type: 'text'; text: string } | NormalizedPromptImageBlock> = [];
   if (text.trim()) {
     blocks.push({ type: 'text', text });
   }
-  for (const img of images) {
-    if (!img?.data) continue;
-    const cleanBase64 = img.data
-      .replace(/^data:[^;,]+;base64,/i, '')
-      .replace(/\s+/g, '');
-    if (!cleanBase64) continue;
-    blocks.push({
-      type: 'image',
-      mimeType: img.mimeType?.trim() || 'image/png',
-      data: cleanBase64,
-      ...(img.sourceRef ? { sourceRef: img.sourceRef } : {}),
-    });
-  }
+  blocks.push(...normalizePromptImageBlocks(images));
   return blocks.length > 0 ? blocks : text;
 }
 

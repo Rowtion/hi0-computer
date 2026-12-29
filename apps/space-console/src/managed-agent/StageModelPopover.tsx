@@ -16,7 +16,7 @@ import {
   OverlayDialog,
   SegmentedControl,
 } from '../ui';
-import { useI18n, useI18nNamespace, type MessageKey } from '../i18n';
+import { useI18n, useI18nNamespace } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ProviderBrandIcon } from './ProviderBrandIcon';
 import {
@@ -29,6 +29,7 @@ import {
   type ManagedProviderPreset,
   type ManagedProviderPublicConfig,
 } from './types';
+import { MANAGED_PROVIDER_I18N_KEYS } from './provider-config-helpers';
 import {
   fetchManagedProviderModels,
   listConnectedManagedProviders,
@@ -36,23 +37,6 @@ import {
   useManagedAgent,
   type ConnectedManagedProviderCard,
 } from './useManagedAgent';
-
-const STAGE_PROVIDER_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
-  anthropic: 'settings.agent.provider.anthropic',
-  openai: 'settings.agent.provider.openai',
-  gemini: 'settings.agent.provider.gemini',
-  gateway: 'settings.agent.provider.gateway',
-  openrouter: 'settings.agent.provider.openrouter',
-  deepseek: 'settings.agent.provider.deepseek',
-  zai: 'settings.agent.provider.zai',
-  moonshot: 'settings.agent.provider.moonshot',
-  qwen: 'settings.agent.provider.qwen',
-  ollama: 'settings.agent.provider.ollama',
-  lmstudio: 'settings.agent.provider.lmstudio',
-  custom: 'settings.agent.provider.custom',
-  codex: 'settings.agent.provider.codex',
-  grok: 'settings.agent.provider.grok',
-};
 
 interface StagePopoverRect {
   left: number;
@@ -285,7 +269,7 @@ export function StageModelPopover({
 
   const resolveCardTitle = (card: ConnectedManagedProviderCard): string => {
     if (card.isCustomRelay && card.label.trim()) return card.label.trim();
-    const key = STAGE_PROVIDER_KEYS[card.id as ManagedBuiltinProviderId];
+    const key = MANAGED_PROVIDER_I18N_KEYS[card.id as ManagedBuiltinProviderId];
     return key ? t(key) : card.label;
   };
 

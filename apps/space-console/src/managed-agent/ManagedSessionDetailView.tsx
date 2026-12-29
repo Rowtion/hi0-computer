@@ -76,7 +76,8 @@ import {
   openWorkspaceFilePicker,
   useWorkspaceAttachments,
 } from './workspace-attachments';
-import './managed-stage.css';
+// managed-stage.css is eagerly loaded by the root shell via SpiritOrbDock.tsx;
+// avoiding a duplicate import here prevents lazy Activity routes from pulling managed-agent-orb.
 import './managed-session-view.css';
 
 interface LinkedTaskDesktopCardInfo {
