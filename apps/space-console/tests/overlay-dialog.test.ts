@@ -156,6 +156,42 @@ class SimpleCdpClient {
     });
   }
 
+  async clickCenter(selector: string): Promise<void> {
+    const rect = await this.eval<{ x: number; y: number } | null>(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    assert.ok(rect, `Expected visible element matching ${selector}`);
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: rect.x,
+      y: rect.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: rect.x,
+      y: rect.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await this.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: rect.x,
+      y: rect.y,
+      button: 'left',
+      clickCount: 1,
+    });
+  }
+
+  async insertText(text: string): Promise<void> {
+    await this.send('Input.insertText', { text });
+  }
+
   close(): void {
     try {
       this.ws.close();
@@ -1075,6 +1111,441 @@ createRoot(document.getElementById('root')).render(<OnboardingStackingHarness />
     );
     assert.equal(wakingPointerEvents.top, 'none', '.hi0-os-ob__top must be pointer-events: none when waking');
     assert.equal(wakingPointerEvents.center, 'none', '.hi0-os-ob__center must be pointer-events: none when waking');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(res, 1500);
+      });
+      chrome.kill('SIGTERM');
+      await exited;
+      if (chrome.exitCode === null) {
+        chrome.kill('SIGKILL');
+      }
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore best-effort temp dir cleanup race
+    }
+  }
+});
+
+test('ModelPickerCombobox portals inside OverlayDialog, retains search focus, accepts pointer clicks, handles Escape, and falls back to document.body outside modals in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider } from '/src/i18n/index.tsx';
+import { OverlayDialog } from '/src/ui/index.tsx';
+import { ModelPickerCombobox } from '/src/settings/ModelPickerCombobox.tsx';
+import '/src/settings/agent-models.css';
+
+const MODELS = [
+  { id: 'gemini-3-flash', name: 'Gemini 3 Flash', source: 'catalog', contextWindow: 1000000, vision: true, reasoning: true },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', source: 'live', contextWindow: 200000, vision: true, reasoning: true },
+  { id: 'gpt-5-mini', name: 'GPT-5 Mini', source: 'catalog', contextWindow: 128000, vision: false, reasoning: true },
+];
+
+function ComboboxHarness() {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [modalModel, setModalModel] = useState('gemini-3-flash');
+  const [fetchCount, setFetchCount] = useState(0);
+  const [outsideInteractCount, setOutsideInteractCount] = useState(0);
+
+  const [transformedOpen, setTransformedOpen] = useState(false);
+  const [transformedModel, setTransformedModel] = useState('gemini-3-flash');
+
+  const [standaloneModel, setStandaloneModel] = useState('gemini-3-flash');
+
+  return (
+    <I18nProvider>
+      <div id="combobox-harness" style={{ padding: 24, fontFamily: 'sans-serif' }}>
+        <button id="open-modal-picker" type="button" onClick={() => setModalOpen(true)}>
+          Open Onboarding Modal
+        </button>
+        <button id="open-transformed-picker" type="button" onClick={() => setTransformedOpen(true)}>
+          Open Transformed Modal
+        </button>
+        <div id="modal-selected">{modalModel}</div>
+        <div id="fetch-count">{fetchCount}</div>
+        <div id="outside-interact-count">{outsideInteractCount}</div>
+
+        <div id="standalone-picker-wrap" style={{ marginTop: 24, width: 340 }}>
+          <div id="standalone-selected">{standaloneModel}</div>
+          <ModelPickerCombobox
+            label="Standalone Model"
+            value={standaloneModel}
+            onChange={setStandaloneModel}
+            models={MODELS}
+          />
+        </div>
+
+        <OverlayDialog
+          open={modalOpen}
+          onOpenChange={setModalOpen}
+          aria-label="Onboarding Model Setup"
+          onPointerDownOutside={() => setOutsideInteractCount((c) => c + 1)}
+          onInteractOutside={() => setOutsideInteractCount((c) => c + 1)}
+          asChild
+        >
+          <div
+            id="modal-picker-dialog"
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 6000,
+              background: '#f9f9fa',
+              padding: 40,
+              overflowY: 'auto',
+              transform: 'scale(1)',
+              willChange: 'opacity, transform',
+            }}
+          >
+            <h2>Choose Execution Model</h2>
+            <div style={{ width: 360 }}>
+              <ModelPickerCombobox
+                label="Execution Model"
+                value={modalModel}
+                onChange={setModalModel}
+                models={MODELS}
+                onFetchModels={() => setFetchCount((c) => c + 1)}
+              />
+            </div>
+          </div>
+        </OverlayDialog>
+
+        <OverlayDialog
+          open={transformedOpen}
+          onOpenChange={setTransformedOpen}
+          aria-label="Transformed Scrollable Dialog"
+          asChild
+        >
+          <div
+            id="transformed-dialog"
+            style={{
+              position: 'fixed',
+              top: 80,
+              left: 100,
+              width: 520,
+              height: 420,
+              zIndex: 6000,
+              background: '#ffffff',
+              border: '2px solid #cbd5e1',
+              borderRadius: 12,
+              padding: 24,
+              overflowY: 'auto',
+              transform: 'translateY(0) scale(1)',
+            }}
+          >
+            <div style={{ height: 180 }}>Spacer top</div>
+            <div style={{ width: 340 }}>
+              <ModelPickerCombobox
+                label="Transformed Model"
+                value={transformedModel}
+                onChange={setTransformedModel}
+                models={MODELS}
+              />
+            </div>
+            <div style={{ height: 420 }}>Spacer bottom</div>
+          </div>
+        </OverlayDialog>
+      </div>
+    </I18nProvider>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<ComboboxHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-overlay-combobox-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-overlay-combobox'),
+    logLevel: 'silent',
+    optimizeDeps: {
+      entries: ['index.html', 'src/ui/index.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'overlay-combobox-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__combobox_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__combobox_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__combobox_test__.tsx') return '/__combobox_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__combobox_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 39300 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--window-size=1280,800',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__combobox_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Chrome page CDP target should be available');
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const mounted = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.getElementById('open-modal-picker'))`),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true, 'Combobox test harness should mount');
+
+    // 1. Open modal OverlayDialog and open ModelPickerCombobox inside it
+    await cdp.clickCenter('#open-modal-picker');
+    await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.getElementById('modal-picker-dialog'))`),
+      Boolean,
+    );
+
+    await cdp.clickCenter('#modal-picker-dialog .hi0-mpick__trigger');
+    const openedState = await waitFor(
+      () =>
+        cdp!.eval<{
+          popoverExists: boolean;
+          insideDialog: boolean;
+          hasAriaHiddenAncestor: boolean;
+          activeIsSearch: boolean;
+          pointerEvents: string | null;
+          bodyPointerEvents: string | null;
+        }>(`(() => {
+          const dlg = document.getElementById('modal-picker-dialog');
+          const pop = document.querySelector('.hi0-mpick__popover');
+          const search = document.querySelector('.hi0-mpick__search-input');
+          let hiddenAncestor = false;
+          let cur = pop;
+          while (cur) {
+            if (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true') {
+              hiddenAncestor = true;
+              break;
+            }
+            cur = cur.parentElement;
+          }
+          return {
+            popoverExists: Boolean(pop),
+            insideDialog: Boolean(dlg && pop && dlg.contains(pop)),
+            hasAriaHiddenAncestor: hiddenAncestor,
+            activeIsSearch: Boolean(search && document.activeElement === search),
+            pointerEvents: pop ? getComputedStyle(pop).pointerEvents : null,
+            bodyPointerEvents: getComputedStyle(document.body).pointerEvents,
+          };
+        })()`),
+      (s) => s.popoverExists && s.activeIsSearch,
+    );
+    assert.equal(openedState.insideDialog, true, 'Popover must reside inside DialogPrimitive.Content');
+    assert.equal(openedState.hasAriaHiddenAncestor, false, 'Popover must have no aria-hidden="true" ancestor');
+    assert.equal(openedState.activeIsSearch, true, 'Opening combobox must focus searchInputRef');
+    assert.equal(openedState.pointerEvents, 'auto', 'Portaled popover must have pointer-events: auto');
+
+    // Confirm focus stays on search input after async timers (Radix FocusScope does not steal it)
+    await new Promise((r) => setTimeout(r, 120));
+    const stillFocused = await cdp.eval<boolean>(
+      `document.activeElement === document.querySelector('.hi0-mpick__search-input')`,
+    );
+    assert.equal(stillFocused, true, 'document.activeElement must stay on search input inside modal OverlayDialog');
+
+    // 2. Type query, click Clear search button via real pointer click, and click Fetch models via real pointer click
+    await cdp.insertText('claude');
+    await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-mpick__clear'))`),
+      Boolean,
+    );
+    await cdp.clickCenter('.hi0-mpick__clear');
+    const afterClear = await waitFor(
+      () =>
+        cdp!.eval<{ value: string; activeIsSearch: boolean }>(`({
+          value: document.querySelector('.hi0-mpick__search-input')?.value ?? '',
+          activeIsSearch: document.activeElement === document.querySelector('.hi0-mpick__search-input'),
+        })`),
+      (s) => s.value === '' && s.activeIsSearch,
+    );
+    assert.equal(afterClear.value, '', 'Clear button click must clear search input');
+    assert.equal(afterClear.activeIsSearch, true, 'Clear button click must keep focus on search input');
+
+    await cdp.clickCenter('[data-action="fetch-models"]');
+    const fetchCount = await waitFor(
+      () => cdp!.eval<string>(`document.getElementById('fetch-count')?.textContent ?? '0'`),
+      (v) => v === '1',
+    );
+    assert.equal(fetchCount, '1', 'Fetch models button click must fire onFetchModels');
+
+    // 3. Click a model option via real pointer click without triggering outside dismissal
+    await cdp.clickCenter('.hi0-mpick__option:nth-of-type(2)');
+    const afterSelect = await waitFor(
+      () =>
+        cdp!.eval<{
+          selected: string;
+          popoverOpen: boolean;
+          dialogOpen: boolean;
+          outsideCount: string;
+        }>(`({
+          selected: document.getElementById('modal-selected')?.textContent ?? '',
+          popoverOpen: Boolean(document.querySelector('.hi0-mpick__popover')),
+          dialogOpen: Boolean(document.getElementById('modal-picker-dialog')),
+          outsideCount: document.getElementById('outside-interact-count')?.textContent ?? '0',
+        })`),
+      (s) => s.selected === 'claude-sonnet-5-5' && !s.popoverOpen,
+    );
+    assert.equal(afterSelect.selected, 'claude-sonnet-5-5', 'Clicking model option must select it');
+    assert.equal(afterSelect.popoverOpen, false, 'Selecting model must close popover');
+    assert.equal(afterSelect.dialogOpen, true, 'Selecting model must keep OverlayDialog open');
+    assert.equal(afterSelect.outsideCount, '0', 'Clicking inside portaled popover must not trigger outside-interaction events');
+
+    // 4. Re-open combobox and press Escape: closes ONLY popover and returns focus to trigger without dismissing dialog
+    await cdp.clickCenter('#modal-picker-dialog .hi0-mpick__trigger');
+    await waitFor(
+      () => cdp!.eval<boolean>(`document.activeElement === document.querySelector('.hi0-mpick__search-input')`),
+      Boolean,
+    );
+    await cdp.pressKey('Escape');
+    const afterEscPopover = await waitFor(
+      () =>
+        cdp!.eval<{
+          popoverOpen: boolean;
+          dialogOpen: boolean;
+          activeIsTrigger: boolean;
+        }>(`({
+          popoverOpen: Boolean(document.querySelector('.hi0-mpick__popover')),
+          dialogOpen: Boolean(document.getElementById('modal-picker-dialog')),
+          activeIsTrigger: document.activeElement === document.querySelector('#modal-picker-dialog .hi0-mpick__trigger'),
+        })`),
+      (s) => !s.popoverOpen && s.activeIsTrigger,
+    );
+    assert.equal(afterEscPopover.popoverOpen, false, 'Escape must close combobox popover');
+    assert.equal(afterEscPopover.dialogOpen, true, 'Escape on open combobox must not dismiss enclosing OverlayDialog');
+    assert.equal(afterEscPopover.activeIsTrigger, true, 'Escape must restore focus to combobox trigger');
+
+    // Second Escape closes the enclosing OverlayDialog
+    await cdp.pressKey('Escape');
+    await waitFor(
+      () => cdp!.eval<boolean>(`!document.getElementById('modal-picker-dialog')`),
+      Boolean,
+    );
+
+    // 5. Transformed & scrolled OverlayDialog keeps fixed popover aligned to trigger
+    await cdp.clickCenter('#open-transformed-picker');
+    await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.getElementById('transformed-dialog'))`),
+      Boolean,
+    );
+    await cdp.eval(`(() => { const d = document.getElementById('transformed-dialog'); d.scrollTop = 120; })()`);
+    await cdp.clickCenter('#transformed-dialog .hi0-mpick__trigger');
+    const alignment = await waitFor(
+      () =>
+        cdp!.eval<{
+          popoverExists: boolean;
+          deltaTop: number;
+          deltaLeft: number;
+        }>(`(() => {
+          const trigger = document.querySelector('#transformed-dialog .hi0-mpick__trigger');
+          const pop = document.querySelector('.hi0-mpick__popover');
+          if (!trigger || !pop) return { popoverExists: false, deltaTop: 999, deltaLeft: 999 };
+          const tr = trigger.getBoundingClientRect();
+          const pr = pop.getBoundingClientRect();
+          const placement = pop.getAttribute('data-placement');
+          const expectedEdge = placement === 'top' ? tr.top - 6 : tr.bottom + 6;
+          const actualEdge = placement === 'top' ? pr.bottom : pr.top;
+          return {
+            popoverExists: true,
+            deltaTop: Math.abs(actualEdge - expectedEdge),
+            deltaLeft: Math.abs(pr.left - Math.max(12, tr.left)),
+          };
+        })()`),
+      (s) => s.popoverExists && s.deltaTop < 10,
+    );
+    assert.ok(alignment.deltaTop <= 4, `Popover vertical alignment inside transformed dialog drifted by ${alignment.deltaTop}px`);
+    assert.ok(alignment.deltaLeft <= 4, `Popover horizontal alignment inside transformed dialog drifted by ${alignment.deltaLeft}px`);
+
+    await cdp.pressKey('Escape');
+    await cdp.pressKey('Escape');
+    await waitFor(
+      () => cdp!.eval<boolean>(`!document.getElementById('transformed-dialog')`),
+      Boolean,
+    );
+
+    // 6. Outside any OverlayDialog, ModelPickerCombobox falls back to document.body
+    await cdp.clickCenter('#standalone-picker-wrap .hi0-mpick__trigger');
+    const standaloneParentIsBody = await waitFor(
+      () =>
+        cdp!.eval<boolean>(
+          `document.querySelector('.hi0-mpick__popover')?.parentElement === document.body`,
+        ),
+      Boolean,
+    );
+    assert.equal(standaloneParentIsBody, true, 'Non-modal ModelPickerCombobox must fall back to document.body');
+    await cdp.clickCenter('.hi0-mpick__option:nth-of-type(3)');
+    const standaloneSelected = await waitFor(
+      () => cdp!.eval<string>(`document.getElementById('standalone-selected')?.textContent ?? ''`),
+      (v) => v === 'gpt-5-mini',
+    );
+    assert.equal(standaloneSelected, 'gpt-5-mini', 'Standalone combobox option click must select model');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {

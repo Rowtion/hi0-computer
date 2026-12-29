@@ -680,5 +680,11 @@
   "settings.connectors.connectedCountBadge": "{{count}} Connected",
   "settings.about.rowTitleUnified": "About Hi0",
   "settings.about.rowDescUnified": "Software updates, diagnostics, open source licenses, and support",
-  "settings.actionContextSuffix": ", {{name}}"
+  "settings.actionContextSuffix": ", {{name}}",
+  "settings.mcp.discoveryErrorTitle": "Couldn’t check local AI apps",
+  "settings.mcp.discoveryRefreshWarning": "Couldn’t refresh local AI apps. Showing last known status.",
+  "settings.mcp.retryDiscovery": "Retry",
+  "settings.mcp.status.unavailable": "Status unavailable",
+  "settings.mcp.openClientError": "Couldn’t open {{name}}. Please open it manually to finish connecting.",
+  "settings.mcp.openClientManualHint": "Couldn’t open {{name}} automatically. Please open it manually to finish connecting."
 }

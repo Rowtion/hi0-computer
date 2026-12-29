@@ -11,6 +11,17 @@
  * Strictly zero module-level request state, Web Crypto timing-safe comparisons, and structured JSON logs.
  */
 
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+import {
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  buildArtifactMarkdownHeaders,
+  estimateMarkdownTokens,
+} from '@hi0/protocol/artifact-markdown';
+
+export { acceptsMarkdown, estimateMarkdownTokens };
+
 export interface R2ObjectBodyLike {
   readonly key: string;
   readonly size: number;
@@ -116,7 +127,6 @@ interface PublishSharePayload {
   thumbBase64?: string;
 }
 
-const ARTIFACT_CONTENT_SIGNAL = 'ai-train=no, search=yes, ai-input=yes';
 const MAX_BUNDLE_FILES = 200;
 const MAX_BUNDLE_BYTES = 10 * 1024 * 1024; // 10 MiB total decoded bundle
 const MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB per individual file
@@ -181,34 +191,6 @@ const RESERVED_SLUGS = new Set([
 
 const RESERVED_SEGMENTS = new Set(['admin', 'api', 'auth', 'cloud', 'www', 'oauth', 'hi0']);
 
-const MIME_BY_EXT: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.cjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.txt': 'text/plain; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.wasm': 'application/wasm',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
-  '.csv': 'text/csv; charset=utf-8',
-};
-
 function logEvent(
   level: 'info' | 'warn' | 'error',
   event: string,
@@ -253,12 +235,7 @@ function escapeHtmlAttr(raw: string): string {
 }
 
 function guessContentType(path: string): string {
-  const dot = path.lastIndexOf('.');
-  if (dot >= 0) {
-    const ext = path.slice(dot).toLowerCase();
-    if (MIME_BY_EXT[ext]) return MIME_BY_EXT[ext]!;
-  }
-  return 'application/octet-stream';
+  return lookupArtifactMime(path);
 }
 
 function normalizeRelativeAssetPath(rawPath: string): string | null {
@@ -360,50 +337,6 @@ function decodeBase64ToBytes(rawBase64: string): Uint8Array {
   return out;
 }
 
-export function acceptsMarkdown(acceptHeader: string | null | undefined): boolean {
-  const raw = (acceptHeader ?? '').trim();
-  if (!raw || !raw.toLowerCase().includes('text/markdown')) return false;
-  let markdownQ = -1;
-  let htmlQ = -1;
-  for (const part of raw.split(',')) {
-    const segs = part
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const mediaType = (segs[0] ?? '').toLowerCase();
-    if (!mediaType) continue;
-    let q = 1;
-    for (let i = 1; i < segs.length; i += 1) {
-      const m = /^q\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i.exec(segs[i]!);
-      if (m) {
-        const parsed = Number(m[1]);
-        if (Number.isFinite(parsed)) q = Math.max(0, Math.min(1, parsed));
-      }
-    }
-    if (mediaType === 'text/markdown' || mediaType === 'text/x-markdown') {
-      markdownQ = Math.max(markdownQ, q);
-    } else if (mediaType === 'text/html' || mediaType === 'application/xhtml+xml') {
-      htmlQ = Math.max(htmlQ, q);
-    }
-  }
-  return markdownQ > 0 && markdownQ >= htmlQ;
-}
-
-export function estimateMarkdownTokens(markdown: string): number {
-  if (!markdown) return 0;
-  let cjkChars = 0;
-  let otherChars = 0;
-  for (let i = 0; i < markdown.length; i += 1) {
-    const code = markdown.charCodeAt(i);
-    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
-      cjkChars += 1;
-    } else {
-      otherChars += 1;
-    }
-  }
-  return Math.max(1, Math.ceil(cjkChars * 1.15 + otherChars / 4));
-}
-
 function isPathFallbackHost(hostname: string, cleanRoot: string): boolean {
   return (
     hostname === 'localhost' ||
@@ -412,7 +345,6 @@ function isPathFallbackHost(hostname: string, cleanRoot: string): boolean {
     !cleanRoot
   );
 }
-
 function buildPublicUrls(
   reqUrl: URL,
   rootDomain: string,
@@ -601,6 +533,37 @@ function publicArtifactSecurityHeaders(
   };
 }
 
+async function serveSharedLibrary(
+  bucket: R2BucketLike,
+  libsVersion: string,
+  rawEncodedLibName: string,
+  method: string,
+): Promise<Response> {
+  let libName: string;
+  try {
+    libName = decodeURIComponent(rawEncodedLibName).trim();
+  } catch {
+    return new Response('Invalid library name', { status: 400 });
+  }
+  if (!LIB_NAME_RE.test(libName) || libName.includes('..')) {
+    return new Response('Invalid library name', { status: 400 });
+  }
+  const obj = await bucket.get(`_libs/${libsVersion}/${libName}`);
+  if (!obj) {
+    return new Response('Library not found', { status: 404 });
+  }
+  const headers: Record<string, string> = {
+    'content-type': obj.httpMetadata?.contentType || guessContentType(libName),
+    'cache-control': 'public, max-age=31536000, immutable',
+    'access-control-allow-origin': '*',
+    'x-content-type-options': 'nosniff',
+  };
+  if (obj.httpMetadata?.contentEncoding) {
+    headers['content-encoding'] = obj.httpMetadata.contentEncoding;
+  }
+  return new Response(method === 'HEAD' ? null : obj.body, { status: 200, headers });
+}
+
 export function createShareWorkerHandler() {
   return {
     async fetch(
@@ -624,30 +587,20 @@ export function createShareWorkerHandler() {
         });
       }
 
-      // 2. Shared global offline libraries (`/__hi0_libs/<name>` or `/a/_libs/<name>`)
+      // 2. Shared global offline libraries (`/__hi0_libs/<name>` or `/a/_libs/<name>` on non-subdomain hosts)
+      const incomingSubdomain = resolveIncomingSlugRoute(reqUrl, rootDomain);
       if (
+        !(incomingSubdomain?.kind === 'serve' && incomingSubdomain.isSubdomain) &&
         (reqUrl.pathname.startsWith('/__hi0_libs/') || reqUrl.pathname.startsWith('/a/_libs/')) &&
         (method === 'GET' || method === 'HEAD')
       ) {
         const prefix = reqUrl.pathname.startsWith('/__hi0_libs/') ? '/__hi0_libs/' : '/a/_libs/';
-        const rawLibName = decodeURIComponent(reqUrl.pathname.slice(prefix.length)).trim();
-        if (!LIB_NAME_RE.test(rawLibName) || rawLibName.includes('..')) {
-          return new Response('Invalid library name', { status: 400 });
-        }
-        const obj = await env.ARTIFACTS_BUCKET.get(`_libs/${defaultLibsVersion}/${rawLibName}`);
-        if (!obj) {
-          return new Response('Library not found', { status: 404 });
-        }
-        const headers: Record<string, string> = {
-          'content-type': obj.httpMetadata?.contentType || guessContentType(rawLibName),
-          'cache-control': 'public, max-age=31536000, immutable',
-          'access-control-allow-origin': '*',
-          'x-content-type-options': 'nosniff',
-        };
-        if (obj.httpMetadata?.contentEncoding) {
-          headers['content-encoding'] = obj.httpMetadata.contentEncoding;
-        }
-        return new Response(method === 'HEAD' ? null : obj.body, { status: 200, headers });
+        return serveSharedLibrary(
+          env.ARTIFACTS_BUCKET,
+          defaultLibsVersion,
+          reqUrl.pathname.slice(prefix.length),
+          method,
+        );
       }
 
       // 3. Admin APIs (protected by constant-time `ADMIN_SECRET` Worker secret)
@@ -1217,8 +1170,8 @@ export function createShareWorkerHandler() {
 
       // 5a. AI Agent Markdown Reference (`/agent.md`, `/reference.md`, or `Accept: text/markdown` on `/`)
       const wantsMarkdown =
-        assetPath === 'agent.md' ||
-        assetPath === 'reference.md' ||
+        assetPath === ARTIFACT_REFERENCE_FILE ||
+        assetPath === ARTIFACT_REFERENCE_ALIAS ||
         ((assetPath === '' || assetPath === 'index.html') &&
           acceptsMarkdown(request.headers.get('accept')));
 
@@ -1231,14 +1184,15 @@ export function createShareWorkerHandler() {
         return cacheAndReturn(
           new Response(method === 'HEAD' ? null : md, {
             status: 200,
-            headers: {
-              ...publicArtifactSecurityHeaders({ isSubdomain: resolved.isSubdomain, isHtml: false }),
-              'content-type': 'text/markdown; charset=utf-8',
-              'x-markdown-tokens': String(tokens),
-              'content-signal': ARTIFACT_CONTENT_SIGNAL,
+            headers: buildArtifactMarkdownHeaders({
+              tokens,
+              cacheControl: 'public, max-age=60',
               vary: 'Accept',
-              'cache-control': 'public, max-age=60',
-            },
+              securityHeaders: publicArtifactSecurityHeaders({
+                isSubdomain: resolved.isSubdomain,
+                isHtml: false,
+              }),
+            }),
           }),
         );
       }
@@ -1266,25 +1220,9 @@ export function createShareWorkerHandler() {
 
       // 5c. Sub-path shared libs when accessed via `/s/<slug>/__hi0_libs/<name>`
       if (assetPath.startsWith('__hi0_libs/') || assetPath.startsWith('a/_libs/')) {
-        const libName = assetPath.replace(/^(?:__hi0_libs|a\/_libs)\//, '').trim();
-        if (!LIB_NAME_RE.test(libName) || libName.includes('..')) {
-          return new Response('Invalid library name', { status: 400 });
-        }
-        const libObj = await env.ARTIFACTS_BUCKET.get(`_libs/${row.libs_version}/${libName}`);
-        if (!libObj) {
-          return new Response('Library not found', { status: 404 });
-        }
-        const headers: Record<string, string> = {
-          'content-type': libObj.httpMetadata?.contentType || guessContentType(libName),
-          'cache-control': 'public, max-age=31536000, immutable',
-          'access-control-allow-origin': '*',
-          'x-content-type-options': 'nosniff',
-        };
-        if (libObj.httpMetadata?.contentEncoding) {
-          headers['content-encoding'] = libObj.httpMetadata.contentEncoding;
-        }
+        const rawLibName = assetPath.replace(/^(?:__hi0_libs|a\/_libs)\//, '');
         return cacheAndReturn(
-          new Response(method === 'HEAD' ? null : libObj.body, { status: 200, headers }),
+          await serveSharedLibrary(env.ARTIFACTS_BUCKET, row.libs_version, rawLibName, method),
         );
       }
 

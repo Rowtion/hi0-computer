@@ -81,6 +81,16 @@ export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
   emit();
 }
 
+export function patchArtifactArchivedLocally(id: string, archived: boolean): void {
+  const idx = snapshot.findIndex((a) => a.id === id);
+  if (idx < 0) return;
+  if (Boolean(snapshot[idx]!.archived) === archived) return;
+  const next = snapshot.slice();
+  next[idx] = { ...next[idx]!, archived };
+  snapshot = next;
+  emit();
+}
+
 export function removeArtifactLocally(id: string): void {
   if (!snapshot.some((a) => a.id === id)) return;
   snapshot = snapshot.filter((a) => a.id !== id);
