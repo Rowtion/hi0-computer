@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -1533,5 +1534,237 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     assert.match(shellRes, /SHELL_TAIL_FINAL/);
     assert.match(shellRes, /truncated/);
     assert.equal(shellRes.includes('\uFFFD'), false);
+  });
+
+  it('glob_files prunes non-matching directories and avoids redundant realpath on regular subdirectories', async (t) => {
+    const ws = makeTempDir('glob-prune');
+    mkdirSync(join(ws, 'src', 'nested'), { recursive: true });
+    mkdirSync(join(ws, 'tests', 'sub'), { recursive: true });
+    mkdirSync(join(ws, 'docs', 'deep', 'more'), { recursive: true });
+    mkdirSync(join(ws, 'packages', 'alpha', 'src'), { recursive: true });
+    mkdirSync(join(ws, 'packages', 'beta', 'src'), { recursive: true });
+    mkdirSync(join(ws, 'packages', 'beta', 'other'), { recursive: true });
+
+    writeFileSync(join(ws, 'root.ts'), 'export const root = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'root.md'), '# root\n', 'utf8');
+    writeFileSync(join(ws, 'src', 'index.ts'), 'export const idx = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'src', 'nested', 'deep.ts'), 'export const deep = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'src', 'nested', 'deep.md'), '# deep\n', 'utf8');
+    writeFileSync(join(ws, 'tests', 'a.ts'), 'export const a = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'tests', 'sub', 'b.ts'), 'export const b = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'docs', 'guide.md'), '# guide\n', 'utf8');
+    writeFileSync(join(ws, 'docs', 'deep', 'more', 'file.ts'), 'export const f = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'packages', 'alpha', 'src', 'entry.ts'), 'export const e1 = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'packages', 'beta', 'src', 'entry.ts'), 'export const e2 = 1;\n', 'utf8');
+    writeFileSync(join(ws, 'packages', 'beta', 'other', 'skip.ts'), 'export const s = 1;\n', 'utf8');
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    const readdirMock = t.mock.method(fsPromises, 'readdir');
+    const realpathMock = t.mock.method(fsPromises, 'realpath');
+
+    const resetCounters = () => {
+      readdirMock.mock.resetCalls();
+      realpathMock.mock.resetCalls();
+    };
+
+    const extractPaths = (out: string): string[] =>
+      out.split('\n').filter((line) => line.startsWith('/workspace/'));
+
+    // 1. Shallow glob (*.ts) reads only root directory and performs no per-subdir realpath
+    resetCounters();
+    const shallowOut = asText(await tools.glob_files!.execute({ pattern: '*.ts' }, ctx));
+    assert.deepEqual(extractPaths(shallowOut), ['/workspace/root.ts']);
+    assert.equal(readdirMock.mock.callCount(), 1);
+    assert.ok(
+      realpathMock.mock.callCount() <= 3,
+      `Expected <= 3 realpath calls, got ${realpathMock.mock.callCount()}`,
+    );
+
+    // 2. Prefix-scoped glob (src/*.ts) and leading ./ or / variants read only root + src
+    for (const pattern of ['src/*.ts', './src/*.ts', '/src/*.ts']) {
+      resetCounters();
+      const prefixOut = asText(await tools.glob_files!.execute({ pattern }, ctx));
+      assert.deepEqual(extractPaths(prefixOut), ['/workspace/src/index.ts']);
+      assert.equal(readdirMock.mock.callCount(), 2, `Expected 2 readdir calls for ${pattern}`);
+    }
+
+    // 3. Brace glob ({src,tests}/*.ts) reads only root, src, tests in deterministic sorted order
+    resetCounters();
+    const braceOut = asText(await tools.glob_files!.execute({ pattern: '{src,tests}/*.ts' }, ctx));
+    assert.deepEqual(extractPaths(braceOut), ['/workspace/src/index.ts', '/workspace/tests/a.ts']);
+    assert.equal(readdirMock.mock.callCount(), 3);
+
+    // 4. ** matching zero directories (src/**/index.ts) and nested (src/**/*.ts)
+    resetCounters();
+    const zeroDirOut = asText(await tools.glob_files!.execute({ pattern: 'src/**/index.ts' }, ctx));
+    assert.deepEqual(extractPaths(zeroDirOut), ['/workspace/src/index.ts']);
+    assert.equal(readdirMock.mock.callCount(), 3); // root, src, src/nested
+
+    resetCounters();
+    const prefixGlobstarOut = asText(await tools.glob_files!.execute({ pattern: 'src/**/*.ts' }, ctx));
+    assert.deepEqual(extractPaths(prefixGlobstarOut), [
+      '/workspace/src/index.ts',
+      '/workspace/src/nested/deep.ts',
+    ]);
+    assert.equal(readdirMock.mock.callCount(), 3);
+
+    // 5. Wildcard prefix + ** (packages/*/src/**/*.ts) skips unrelated trees and sibling dirs
+    resetCounters();
+    const pkgOut = asText(
+      await tools.glob_files!.execute({ pattern: 'packages/*/src/**/*.ts' }, ctx),
+    );
+    assert.deepEqual(extractPaths(pkgOut), [
+      '/workspace/packages/alpha/src/entry.ts',
+      '/workspace/packages/beta/src/entry.ts',
+    ]);
+    // root, packages, packages/alpha, packages/alpha/src, packages/beta, packages/beta/src
+    assert.equal(readdirMock.mock.callCount(), 6);
+
+    // 6. Full-tree **/*.ts walks all regular dirs without calling realpath per regular subdir
+    resetCounters();
+    const fullOut = asText(await tools.glob_files!.execute({ pattern: '**/*.ts' }, ctx));
+    assert.deepEqual(extractPaths(fullOut), [
+      '/workspace/docs/deep/more/file.ts',
+      '/workspace/packages/alpha/src/entry.ts',
+      '/workspace/packages/beta/other/skip.ts',
+      '/workspace/packages/beta/src/entry.ts',
+      '/workspace/root.ts',
+      '/workspace/src/index.ts',
+      '/workspace/src/nested/deep.ts',
+      '/workspace/tests/a.ts',
+      '/workspace/tests/sub/b.ts',
+    ]);
+    assert.equal(readdirMock.mock.callCount(), 14);
+    assert.ok(
+      realpathMock.mock.callCount() <= 3,
+      `Expected <= 3 realpath calls for full regular-dir walk, got ${realpathMock.mock.callCount()}`,
+    );
+  });
+
+  it('grep_files prunes directories for path-scoped includes and descends all directories for basename includes', async (t) => {
+    const ws = makeTempDir('grep-prune');
+    mkdirSync(join(ws, 'src', 'sub'), { recursive: true });
+    mkdirSync(join(ws, 'docs', 'sub'), { recursive: true });
+
+    writeFileSync(join(ws, 'root.ts'), 'const token = "MATCH_ME";\n', 'utf8');
+    writeFileSync(join(ws, 'src', 'a.ts'), 'const token = "MATCH_ME";\n', 'utf8');
+    writeFileSync(join(ws, 'src', 'sub', 'b.ts'), 'const token = "MATCH_ME";\n', 'utf8');
+    writeFileSync(join(ws, 'docs', 'c.ts'), 'const token = "MATCH_ME";\n', 'utf8');
+    writeFileSync(join(ws, 'docs', 'sub', 'd.ts'), 'const token = "MATCH_ME";\n', 'utf8');
+    writeFileSync(join(ws, 'docs', 'notes.md'), 'MATCH_ME\n', 'utf8');
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    const readdirMock = t.mock.method(fsPromises, 'readdir');
+    const realpathMock = t.mock.method(fsPromises, 'realpath');
+
+    // 1. Basename-only include (*.ts) must descend all directories and stay sorted
+    readdirMock.mock.resetCalls();
+    realpathMock.mock.resetCalls();
+    const basenameRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MATCH_ME', include: '*.ts', mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    const basenameFiles = basenameRes.split('\n').filter((line) => line.startsWith('/workspace/'));
+    assert.deepEqual(basenameFiles, [
+      '/workspace/docs/c.ts',
+      '/workspace/docs/sub/d.ts',
+      '/workspace/root.ts',
+      '/workspace/src/a.ts',
+      '/workspace/src/sub/b.ts',
+    ]);
+    assert.equal(readdirMock.mock.callCount(), 5);
+    assert.ok(
+      realpathMock.mock.callCount() <= 3,
+      `Expected <= 3 realpath calls for basename grep walk, got ${realpathMock.mock.callCount()}`,
+    );
+
+    // 2. Path-scoped include (src/**/*.ts) prunes docs/ entirely
+    readdirMock.mock.resetCalls();
+    const scopedRes = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MATCH_ME', include: 'src/**/*.ts', mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    const scopedFiles = scopedRes.split('\n').filter((line) => line.startsWith('/workspace/'));
+    assert.deepEqual(scopedFiles, ['/workspace/src/a.ts', '/workspace/src/sub/b.ts']);
+    assert.equal(readdirMock.mock.callCount(), 3); // root, src, src/sub
+
+    // 3. Single-file grep_files honors include filter
+    const singleMatch = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MATCH_ME', path: 'src/a.ts', include: '*.ts', mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    assert.match(singleMatch, /\/workspace\/src\/a\.ts/);
+
+    const singleMiss = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'MATCH_ME', path: 'src/a.ts', include: '*.md', mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    assert.match(singleMiss, /^No matches found/);
+  });
+
+  it('glob_files and grep_files preserve symlink confinement, cycle safety, and visitedDirs accuracy under pruning', async () => {
+    const ws = makeTempDir('prune-symlink-ws');
+    const outsideDir = makeTempDir('prune-symlink-outside');
+    const outsideSecret = join(outsideDir, 'secret.ts');
+    writeFileSync(outsideSecret, 'export const secret = "SECRET_TOKEN";\n', 'utf8');
+
+    mkdirSync(join(ws, 'src', 'target'), { recursive: true });
+    writeFileSync(join(ws, 'src', 'target', 'file.ts'), 'export const safe = "SAFE_TOKEN";\n', 'utf8');
+
+    // Pruned symlink appearing lexicographically before `src` points to `src/target`;
+    // pruning `aaa_link` must not mark `src/target` as visited.
+    symlinkSync(join(ws, 'src', 'target'), join(ws, 'aaa_link'));
+    // Escaping symlinks inside matching prefix must remain blocked
+    symlinkSync(outsideDir, join(ws, 'src', 'escape_dir'));
+    symlinkSync(outsideSecret, join(ws, 'src', 'escape_file.ts'));
+    // Internal symlink cycle inside matching prefix must not hang
+    symlinkSync(join(ws, 'src'), join(ws, 'src', 'loop'));
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+      }),
+    );
+    const ctx = makeToolContext();
+
+    const globOut = asText(await tools.glob_files!.execute({ pattern: 'src/**/*.ts' }, ctx));
+    const globPaths = globOut.split('\n').filter((line) => line.startsWith('/workspace/'));
+    assert.deepEqual(globPaths, ['/workspace/src/target/file.ts']);
+
+    const grepSecret = asText(
+      await tools.grep_files!.execute({ pattern: 'SECRET_TOKEN', include: 'src/**/*.ts' }, ctx),
+    );
+    assert.match(grepSecret, /^No matches found/);
+
+    const grepSafe = asText(
+      await tools.grep_files!.execute(
+        { pattern: 'SAFE_TOKEN', include: 'src/**/*.ts', mode: 'files_with_matches' },
+        ctx,
+      ),
+    );
+    assert.match(grepSafe, /\/workspace\/src\/target\/file\.ts/);
   });
 });
