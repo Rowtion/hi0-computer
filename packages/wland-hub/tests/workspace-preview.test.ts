@@ -1079,6 +1079,7 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
     host: '127.0.0.1',
     baseDataDir,
     workspaceDir,
+    closeStepTimeoutMs: 5_000,
     vm: makeMinimalVm((app, args) => containerLaunches.push({ app, args })),
   });
 
@@ -1239,10 +1240,13 @@ test('Seam 3 (real Chrome E2E): app_launch opens Space HTML preview in Host GPU 
 
     assert.equal(secretHits, 0, 'Secret localhost server must receive 0 hits');
   } finally {
-    await hub.close();
-    secretServer.closeAllConnections?.();
-    await new Promise<void>((r) => secretServer.close(() => r()));
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await hub.close();
+    } finally {
+      secretServer.closeAllConnections?.();
+      await new Promise<void>((r) => secretServer.close(() => r()));
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 

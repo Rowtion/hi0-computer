@@ -615,9 +615,7 @@ export async function fetchProviderModels(
     };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
 
   try {
     // 2. Vercel AI Gateway (`coding-agent/v1/models` works with OR without API key!)
@@ -629,7 +627,7 @@ export async function fetchProviderModels(
       const res = await fetchFn(FX_CODING_AGENT_MODELS_URL, {
         method: 'GET',
         headers,
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
       if (res.ok) {
@@ -726,7 +724,7 @@ export async function fetchProviderModels(
           Accept: 'application/json',
           ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
         },
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
       if (res.ok) {
@@ -766,7 +764,7 @@ export async function fetchProviderModels(
       const res = await fetchFn(`${validated.url}/models`, {
         method: 'GET',
         headers,
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
       if (res.ok) {
@@ -807,7 +805,7 @@ export async function fetchProviderModels(
     const res = await fetchFn(`${validated.url}/models`, {
       method: 'GET',
       headers,
-      signal: controller.signal,
+      signal: timeoutSignal,
       redirect: 'manual',
     });
     if (res.ok) {
@@ -832,7 +830,7 @@ export async function fetchProviderModels(
       const tagsRes = await fetchFn(`${parsedOrigin}/api/tags`, {
         method: 'GET',
         headers,
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       }).catch(() => null);
       if (tagsRes && tagsRes.ok) {
@@ -861,7 +859,8 @@ export async function fetchProviderModels(
       error: mapHttpProbeError(res.status, errText, apiKey),
     };
   } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
     return {
       ok: false,
       providerId: options.providerId,
@@ -873,8 +872,6 @@ export async function fetchProviderModels(
         ? 'Model discovery timed out. Check your network or proxy configuration.'
         : 'Unable to reach endpoint. Verify network connectivity or that your local server is running.',
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1033,8 +1030,7 @@ export async function probeProviderConnection(
       };
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     try {
       let discoveredInfos: ManagedModelInfo[] = fallbackInfos;
       const catRes = await fetchFn(FX_CODING_AGENT_MODELS_URL, {
@@ -1043,7 +1039,7 @@ export async function probeProviderConnection(
           Accept: 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
       if (catRes.ok) {
@@ -1110,7 +1106,7 @@ export async function probeProviderConnection(
           max_tokens: 1,
           stream: false,
         }),
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
 
@@ -1151,8 +1147,6 @@ export async function probeProviderConnection(
           ? 'Invalid AI Gateway API key or unauthorized access.'
           : msg,
       };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -1186,9 +1180,7 @@ export async function probeProviderConnection(
     };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
 
   try {
     // 4. Native Google Gemini (Stage 1: `/v1beta/models`, Stage 2: `:generateContent`)
@@ -1208,7 +1200,7 @@ export async function probeProviderConnection(
       const modelsRes = await fetchFn(`${geminiBase}/models`, {
         method: 'GET',
         headers: geminiHeaders,
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
 
@@ -1274,7 +1266,7 @@ export async function probeProviderConnection(
             contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
             generationConfig: { maxOutputTokens: 1 },
           }),
-          signal: controller.signal,
+          signal: timeoutSignal,
           redirect: 'manual',
         },
       );
@@ -1321,7 +1313,7 @@ export async function probeProviderConnection(
       const modelsRes = await fetchFn(`${validated.url}/models`, {
         method: 'GET',
         headers: anthropicHeaders,
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
 
@@ -1379,7 +1371,7 @@ export async function probeProviderConnection(
           messages: [{ role: 'user', content: 'hi' }],
           stream: false,
         }),
-        signal: controller.signal,
+        signal: timeoutSignal,
         redirect: 'manual',
       });
 
@@ -1426,7 +1418,7 @@ export async function probeProviderConnection(
     const modelsRes = await fetchFn(`${validated.url}/models`, {
       method: 'GET',
       headers,
-      signal: controller.signal,
+      signal: timeoutSignal,
       redirect: 'manual',
     });
 
@@ -1448,7 +1440,7 @@ export async function probeProviderConnection(
         const tagsRes = await fetchFn(`${parsedOrigin}/api/tags`, {
           method: 'GET',
           headers,
-          signal: controller.signal,
+          signal: timeoutSignal,
           redirect: 'manual',
         }).catch(() => null);
         if (tagsRes && tagsRes.ok) {
@@ -1509,7 +1501,7 @@ export async function probeProviderConnection(
         max_tokens: 1,
         stream: false,
       }),
-      signal: controller.signal,
+      signal: timeoutSignal,
       redirect: 'manual',
     });
 
@@ -1533,7 +1525,7 @@ export async function probeProviderConnection(
             max_completion_tokens: 16,
             stream: false,
           }),
-          signal: controller.signal,
+          signal: timeoutSignal,
           redirect: 'manual',
         });
       } else {
@@ -1580,7 +1572,8 @@ export async function probeProviderConnection(
       error: mapHttpProbeError(chatRes.status, chatErrText, apiKey),
     };
   } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const isAbort =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
     return {
       ok: false,
       providerId: options.providerId,
@@ -1593,7 +1586,5 @@ export async function probeProviderConnection(
         ? 'Connection timed out. Check your network or proxy configuration.'
         : 'Unable to reach endpoint. Verify network connectivity or that your local server is running.',
     };
-  } finally {
-    clearTimeout(timer);
   }
 }

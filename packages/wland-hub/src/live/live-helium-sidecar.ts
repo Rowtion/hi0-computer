@@ -8,7 +8,10 @@
  * unlabeled SVG `×` close buttons, popups, menus, inputs, and native Linux desktop apps).
  */
 
-const LIVE_HELIUM_SIDECAR_MODEL = 'gemini-helium';
+import {
+  resolveAuxiliaryGeminiModels,
+  type GeminiAuxiliaryModelCandidate,
+} from '@hi0/managed-agent';
 
 export const CONTRADICTORY_ACTION_REFUSAL_RE =
   /(?:\b(?:can'?t|cannot|not able to|unable to)\s+(?:do (?:that|this|it)|change|switch|update|open|access|control|play|adjust|set|see|close|click)\b|\b(?:you'?ll (?:need|want|have) to|please)\s+(?:open|change|switch|do|go to|click|close)\b.{0,45}\byourself\b|\bopen (?:up )?(?:your )?(?:settings|it) yourself\b|无法直接|没办法直接|做不到|不能直接(?:更改|切换|更换|打开|关闭|点掉|操控|操作|控制|点击|玩)|(?:没办法|无法|不能)(?:直接)?(?:操控|操作|控制)(?:鼠标|键盘|游戏|网页|屏幕)|需要你自己(?:打开|更改|切换|设置|操作|玩)|你自己去(?:设置|打开))/i;
@@ -69,6 +72,7 @@ function buildGeminiRestBaseUrl(rawBaseUrl?: string): string {
 export async function queryHeliumToolSidecar(options: {
   apiKey: string;
   baseUrl?: string;
+  discoveredModels?: readonly string[];
   fetchFn: typeof fetch;
   signal: AbortSignal;
   timeoutMs: number;
@@ -77,9 +81,13 @@ export async function queryHeliumToolSidecar(options: {
   screenshotJpegBase64?: string | null;
 }): Promise<HeliumSidecarResult> {
   const startedAt = Date.now();
-  const model = LIVE_HELIUM_SIDECAR_MODEL;
+  const resolved = resolveAuxiliaryGeminiModels({
+    role: 'voice_grounding',
+    discoveredModels: options.discoveredModels,
+  });
+  const primaryCandidate = resolved.primary;
   if (options.signal.aborted) {
-    return { functionCall: null, model, llmMs: 0, error: 'aborted' };
+    return { functionCall: null, model: primaryCandidate.model, llmMs: 0, error: 'aborted' };
   }
 
   const restBase = buildGeminiRestBaseUrl(options.baseUrl);
@@ -262,9 +270,20 @@ export async function queryHeliumToolSidecar(options: {
   const timer = setTimeout(() => perCallAbort.abort(), options.timeoutMs);
   timer.unref?.();
 
-  try {
+  const callCandidate = async (
+    candidate: GeminiAuxiliaryModelCandidate,
+  ): Promise<{
+    result: HeliumSidecarResult;
+    status?: number;
+  }> => {
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0,
+      ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+        ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+        : {}),
+    };
     const res = await options.fetchFn(
-      `${restBase}/models/${encodeURIComponent(model)}:generateContent`,
+      `${restBase}/models/${encodeURIComponent(candidate.model)}:generateContent`,
       {
         method: 'POST',
         headers: {
@@ -280,10 +299,7 @@ export async function queryHeliumToolSidecar(options: {
           toolConfig: {
             functionCallingConfig: { mode: 'AUTO' },
           },
-          generationConfig: {
-            temperature: 0,
-            thinkingConfig: { thinkingLevel: 'MINIMAL' },
-          },
+          generationConfig,
         }),
         signal: perCallAbort.signal,
       },
@@ -292,10 +308,13 @@ export async function queryHeliumToolSidecar(options: {
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
       return {
-        functionCall: null,
-        model,
-        llmMs: Date.now() - startedAt,
-        error: `HTTP ${res.status}: ${errBody.slice(0, 120)}`,
+        status: res.status,
+        result: {
+          functionCall: null,
+          model: candidate.model,
+          llmMs: Date.now() - startedAt,
+          error: `HTTP ${res.status}: ${errBody.slice(0, 120)}`,
+        },
       };
     }
 
@@ -318,21 +337,43 @@ export async function queryHeliumToolSidecar(options: {
             ? (rawArgs as Record<string, unknown>)
             : {};
         return {
-          functionCall: { name: fc.name.trim(), args },
-          model,
-          llmMs: Date.now() - startedAt,
+          status: res.status,
+          result: {
+            functionCall: { name: fc.name.trim(), args },
+            model: candidate.model,
+            llmMs: Date.now() - startedAt,
+          },
         };
       }
     }
     return {
-      functionCall: null,
-      model,
-      llmMs: Date.now() - startedAt,
+      status: res.status,
+      result: {
+        functionCall: null,
+        model: candidate.model,
+        llmMs: Date.now() - startedAt,
+      },
     };
+  };
+
+  let attemptedModel = primaryCandidate.model;
+  try {
+    const primaryAttempt = await callCandidate(primaryCandidate);
+    if (
+      primaryAttempt.status === 404 &&
+      resolved.fallbackOnNotFound &&
+      resolved.fallbackOnNotFound.model.toLowerCase() !== primaryCandidate.model.toLowerCase() &&
+      !perCallAbort.signal.aborted
+    ) {
+      attemptedModel = resolved.fallbackOnNotFound.model;
+      const fallbackAttempt = await callCandidate(resolved.fallbackOnNotFound);
+      return fallbackAttempt.result;
+    }
+    return primaryAttempt.result;
   } catch (err) {
     return {
       functionCall: null,
-      model,
+      model: attemptedModel,
       llmMs: Date.now() - startedAt,
       error: err instanceof Error ? err.message : String(err),
     };
