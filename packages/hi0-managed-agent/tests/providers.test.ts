@@ -629,4 +629,76 @@ describe('December 2026 Frontier Catalog, Multi-Relay Providers, Live Discovery,
     await manager.disconnect('grok');
     assert.equal(saved.has('grok'), false);
   });
+
+  it('maps both TimeoutError and AbortError to timeout messages in fetchProviderModels and probeProviderConnection', async () => {
+    const makeTimeoutError = () =>
+      new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    const makeAbortError = () =>
+      Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+
+    for (const [label, createErr] of [
+      ['TimeoutError', makeTimeoutError],
+      ['AbortError', makeAbortError],
+    ] as const) {
+      const rejectFetch = (async () => {
+        throw createErr();
+      }) as typeof fetch;
+
+      const modelsRes = await fetchProviderModels({
+        providerId: 'openai',
+        apiKey: 'sk-test-timeout-key',
+        baseUrl: 'https://api.openai.com/v1',
+        fetchImpl: rejectFetch,
+      });
+      assert.equal(modelsRes.ok, false, `fetchProviderModels should fail on ${label}`);
+      assert.equal(
+        modelsRes.error,
+        'Model discovery timed out. Check your network or proxy configuration.',
+      );
+
+      const probeRes = await probeProviderConnection({
+        providerId: 'openai',
+        apiKey: 'sk-test-timeout-key',
+        baseUrl: 'https://api.openai.com/v1',
+        fetchImpl: rejectFetch,
+      });
+      assert.equal(probeRes.ok, false, `probeProviderConnection should fail on ${label}`);
+      assert.equal(
+        probeRes.error,
+        'Connection timed out. Check your network or proxy configuration.',
+      );
+    }
+
+    // Verify gateway probe shares a single AbortSignal across stage 1 and stage 2 fetches
+    const gatewaySignals: Array<AbortSignal | null | undefined> = [];
+    const gatewayFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      gatewaySignals.push(init?.signal);
+      const url = String(input);
+      if (url.includes('/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'anthropic/claude-sonnet-5.5' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const gwRes = await probeProviderConnection({
+      providerId: 'gateway',
+      apiKey: 'vck_test_key',
+      model: 'anthropic/claude-sonnet-5.5',
+      fetchImpl: gatewayFetch,
+    });
+    assert.equal(gwRes.ok, true);
+    assert.equal(gatewaySignals.length, 2);
+    assert.ok(gatewaySignals[0], 'stage 1 gateway fetch must receive a timeout signal');
+    assert.equal(
+      gatewaySignals[0],
+      gatewaySignals[1],
+      'gateway probe must share one AbortSignal across both stages',
+    );
+  });
 });

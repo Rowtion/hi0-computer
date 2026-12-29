@@ -220,12 +220,65 @@ test('ArtifactsLibraryWindow renders frameless matte gallery with underline tabs
   );
 
   assert.match(html, /data-artifacts-library="true"/);
+  assert.doesNotMatch(html, /data-companion-open="true"/);
+  assert.match(html, /data-companion-side="right"/);
   assert.match(html, /GPU Cluster Pricing Explorer/);
   assert.match(html, /Local Draft Notes/);
   assert.match(html, /role="tablist"/);
   assert.match(html, /hi0-artlib-globe-btn/);
   assert.match(html, /hi0-artlib-bottom-fade/);
   assert.doesNotMatch(html, /hi0-artlib-crumb/);
+
+  const companionRightHtml = renderToStaticMarkup(
+    React.createElement(ArtifactsLibraryWindow, {
+      open: true,
+      artifacts,
+      companionOpen: true,
+      companionSide: 'right',
+      onClose: () => undefined,
+      onOpenArtifact: () => undefined,
+      onCreateNew: () => undefined,
+    }),
+  );
+  assert.match(companionRightHtml, /data-companion-open="true"/);
+  assert.match(companionRightHtml, /data-companion-side="right"/);
+
+  const companionLeftHtml = renderToStaticMarkup(
+    React.createElement(ArtifactsLibraryWindow, {
+      open: true,
+      artifacts,
+      companionOpen: true,
+      companionSide: 'left',
+      onClose: () => undefined,
+      onOpenArtifact: () => undefined,
+      onCreateNew: () => undefined,
+    }),
+  );
+  assert.match(companionLeftHtml, /data-companion-open="true"/);
+  assert.match(companionLeftHtml, /data-companion-side="left"/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /<ArtifactsLibraryWindow[\s\S]*?companionOpen=\{companionDrawerOpen\}[\s\S]*?companionSide=\{companionSide\}/,
+  );
+
+  const artLibCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
+    'utf8',
+  );
+  assert.match(
+    artLibCss,
+    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\s*\{[\s\S]*?padding-right:\s*432px;/,
+  );
+  assert.match(
+    artLibCss,
+    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\[data-companion-side=['"]left['"]\]\s*\{[\s\S]*?padding-left:\s*432px;/,
+  );
+  assert.match(
+    artLibCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-artlib-backdrop\s*\{[\s\S]*?transition:\s*none;/,
+  );
 });
 
 test('RightCompanionDrawer renders whisper-quiet handle when closed and borderless standalone Hi0ImPanel when open (zero top Hi0 header, zero task monitor boxes)', async () => {
@@ -379,14 +432,26 @@ test('Phase 2.1/2.2 convergence: retires Shibumi ShellStyleSettingsSection, Acti
     resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
     'utf8',
   );
-  const stripZMatch = stripCss.match(/\.hi0-workspace-strip-host\s*\{[\s\S]*?z-index:\s*(\d+)/);
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const stripTokenMatch = tokensCss.match(/--hi0-z-workspace-strip:\s*(\d+)/);
+  const stripHostTokenRef = stripCss.match(
+    /\.hi0-workspace-strip-host\s*\{[\s\S]*?z-index:\s*var\(--hi0-z-workspace-strip\s*,\s*(\d+)\)/,
+  );
   const overlayZMatch = diCss.match(
     /\.hi0-di-anchor\[data-needs-you-overlay='true'\]\s*\{[\s\S]*?z-index:\s*(\d+)/,
   );
-  assert.ok(stripZMatch && overlayZMatch, 'Both workspace strip and floating NeedsYouTray overlay must declare z-index');
   assert.ok(
-    Number(overlayZMatch[1]) > Number(stripZMatch[1]),
-    `Floating NeedsYouTray overlay z-index (${overlayZMatch[1]}) must exceed Hi0WorkspaceStrip (${stripZMatch[1]})`,
+    stripTokenMatch && stripHostTokenRef && overlayZMatch,
+    'Workspace strip token, host var() usage, and floating NeedsYouTray overlay must declare z-index',
+  );
+  assert.equal(
+    Number(stripTokenMatch[1]),
+    Number(stripHostTokenRef[1]),
+    'Workspace strip CSS fallback must match --hi0-z-workspace-strip token value',
+  );
+  assert.ok(
+    Number(overlayZMatch[1]) > Number(stripTokenMatch[1]),
+    `Floating NeedsYouTray overlay z-index (${overlayZMatch[1]}) must exceed Hi0WorkspaceStrip (${stripTokenMatch[1]})`,
   );
   const cardMatch = diCss.match(/\.hi0-di-card\s*\{[\s\S]*?\}/);
   assert.ok(cardMatch, 'dynamic-island-morph.css must style .hi0-di-card for floating NeedsYouTray');
@@ -443,16 +508,183 @@ test('Pass 7b: Execution popover z-index exceeds subtitles, fades subtitles whil
     resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
     'utf8',
   );
-  const stripZ = Number(
-    stripCss.match(/\.hi0-workspace-strip-host\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0,
-  );
+  const tokensCss = readFileSync(resolve(consoleRoot, 'src/styles/tokens.css'), 'utf8');
+  const stripZ = Number(tokensCss.match(/--hi0-z-workspace-strip:\s*(\d+)/)?.[1] ?? 0);
+  const activityZ = Number(tokensCss.match(/--hi0-z-fullscreen-activity:\s*(\d+)/)?.[1] ?? 0);
+  const quickLookZ = Number(tokensCss.match(/--hi0-z-fullscreen-quicklook:\s*(\d+)/)?.[1] ?? 0);
+  const settingsZ = Number(tokensCss.match(/--z-overlay-settings:\s*(\d+)/)?.[1] ?? 0);
+  const launcherZ = Number(tokensCss.match(/--z-overlay-launcher:\s*(\d+)/)?.[1] ?? 0);
+  const dockZ = Number(tokensCss.match(/--hi0-z-dock:\s*(\d+)/)?.[1] ?? 0);
   const missionZ = Number(
     stripCss.match(/\.hi0-mission-backdrop\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0,
   );
-  assert.ok(stripZ > 4550, `Expected .hi0-workspace-strip-host z-index (${stripZ}) > 4550`);
+  assert.match(
+    stripCss,
+    /\.hi0-workspace-strip-host\s*\{[^}]*z-index:\s*var\(--hi0-z-workspace-strip,\s*\d+\)/,
+    '.hi0-workspace-strip-host must use the --hi0-z-workspace-strip token',
+  );
+  assert.ok(
+    stripZ > dockZ && stripZ < activityZ,
+    `Expected --hi0-z-workspace-strip (${stripZ}) between desktop dock (${dockZ}) and Activity fullscreen (${activityZ})`,
+  );
+  assert.ok(
+    stripZ < quickLookZ && stripZ < settingsZ && stripZ < launcherZ,
+    `Expected --hi0-z-workspace-strip (${stripZ}) below Quick Look (${quickLookZ}), Settings (${settingsZ}), and Launchpad (${launcherZ})`,
+  );
   assert.ok(missionZ > 4550, `Expected .hi0-mission-backdrop z-index (${missionZ}) > 4550`);
 
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(appSrc, /onPopoverOpenChange=\{setWorkspacePopoverOpen\}/);
   assert.match(appSrc, /subtitleSuppressed=\{workspacePopoverOpen\}/);
+});
+
+test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("2048 冲高分" -> "2048"), persistent center log trigger when idle, main-task visibility, and localized IM tool status', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const { Hi0ImPanel } = await import('../src/managed-agent/Hi0ImPanel');
+
+  // 1. "2048 冲高分" compresses to "2048", idle completed task still renders persistent center flow pill, 3 distinct zones
+  const idle2048 = makeTaskDesktop({
+    id: 'task_2048',
+    title: '2048 冲高分',
+    status: 'idle',
+    desktopSlot: 1,
+  });
+  const stripHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'task_2048',
+      taskDesktops: [idle2048],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(stripHtml, /hi0-workspace-strip__zone--spaces/);
+  assert.match(stripHtml, /hi0-workspace-strip__zone--flow/);
+  assert.match(stripHtml, /hi0-workspace-strip__zone--switcher/);
+  assert.match(stripHtml, />2048<\/span>/);
+  assert.match(stripHtml, /data-execution-flow-trigger="true"/);
+  assert.match(stripHtml, /data-mission-control-trigger="true"/);
+
+  // 2. Main-space running task surfaces top capsule even with 0 background Task Desktops
+  const mainRun = makeTaskDesktop({
+    id: 'main_run',
+    sessionKind: 'main',
+    title: 'Main',
+    status: 'running',
+    desktopSlot: null,
+  });
+  const mainStripHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      mainRunningTask: mainRun,
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(mainStripHtml, /data-workspace-strip="true"/);
+  assert.match(mainStripHtml, /data-running="true"/);
+
+  // 3. Hi0ImRunningStatus localizes tool names (never leaks `hi0_execute`) and stays visible under streaming prose during active tool calls
+  const imHtml = renderToStaticMarkup(
+    React.createElement(Hi0ImPanel, {
+      configured: true,
+      session: {
+        ...mainRun,
+        messages: [],
+      },
+      streaming: {
+        sessionId: 'main_run',
+        startedAt: Date.now() - 3_000,
+        text: '正在为你整理结果…',
+        thought: '',
+        tools: [
+          {
+            callId: 'c_exec_1',
+            toolName: 'hi0_execute',
+            status: 'running',
+            startedAt: Date.now() - 2_000,
+          },
+        ],
+      },
+      onSendPrompt: () => undefined,
+      onCancel: () => undefined,
+      onAnswerQuestion: () => undefined,
+    }),
+  );
+  assert.match(imHtml, /正在为你整理结果…/);
+  assert.match(imHtml, /data-im-running-status="true"/);
+  assert.match(imHtml, /hi0-im__typing--followup/);
+  assert.doesNotMatch(imHtml, /hi0_execute/);
+});
+
+test('Hi0WorkspaceStrip recedes on full-screen modals, disables pointer events and focus, and respects reduced motion', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const runningTask = makeTaskDesktop({
+    id: 'task_recede',
+    title: 'Active Task',
+    status: 'running',
+    desktopSlot: 1,
+  });
+
+  const recededHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: true,
+      activeDesktopId: 'task_recede',
+      taskDesktops: [runningTask],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(
+    recededHtml,
+    /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*data-workspace-strip="true"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+  assert.doesNotMatch(recededHtml, /data-popover-open="true"/);
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: false,
+      activeDesktopId: 'task_recede',
+      taskDesktops: [runningTask],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(activeHtml, /data-workspace-strip="true"/);
+  assert.doesNotMatch(activeHtml, /data-receded="true"/);
+  assert.doesNotMatch(activeHtml, /\binert\b/);
+  assert.doesNotMatch(activeHtml, /class="hi0-workspace-strip-host"[^>]*aria-hidden="true"/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /const workspaceStripReceded =\s*settingsOpen \|\|\s*launcherOpen \|\|\s*activityFullscreenOpen \|\|\s*Boolean\(quickLookPath\) \|\|\s*Boolean\(fullscreenWindow\);/,
+  );
+  assert.match(appSrc, /<Hi0WorkspaceStrip[\s\S]*?receded=\{workspaceStripReceded\}/);
+
+  const stripCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  );
+  assert.match(stripCss, /\.hi0-workspace-strip-host\[data-receded='true'\]\s*\{[\s\S]*?opacity:\s*0;/);
+  assert.match(
+    stripCss,
+    /\.hi0-workspace-strip-host\[data-receded='true'\]\s+\.hi0-workspace-strip[\s\S]*?pointer-events:\s*none;/,
+  );
+  assert.match(
+    stripCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-workspace-strip-host\[data-receded='true'\]\s*\{[\s\S]*?transform:\s*none;/,
+  );
 });

@@ -2,6 +2,17 @@
 
 import type { ComponentProps } from "react";
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
+import { useDialogPortalContainer } from "../dialog/dialog";
+
+function DropdownMenuPortal({
+  container,
+  ...props
+}: ComponentProps<typeof DropdownMenuPrimitive.Portal>) {
+  const dialogContainer = useDialogPortalContainer();
+  const resolvedContainer = container === undefined ? (dialogContainer ?? undefined) : container;
+  return <DropdownMenuPrimitive.Portal {...props} container={resolvedContainer} />;
+}
+DropdownMenuPortal.displayName = "DropdownMenu.Portal";
 
 function DropdownMenuTrigger(props: ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {
   return <DropdownMenuPrimitive.Trigger {...props} />;
@@ -70,7 +81,7 @@ DropdownMenuSubContent.displayName = "DropdownMenu.SubContent";
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
   Trigger: DropdownMenuTrigger,
-  Portal: DropdownMenuPrimitive.Portal,
+  Portal: DropdownMenuPortal,
   Content: DropdownMenuContent,
   Group: DropdownMenuGroup,
   Label: DropdownMenuLabel,

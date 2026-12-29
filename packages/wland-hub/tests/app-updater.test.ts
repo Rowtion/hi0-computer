@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -912,6 +912,312 @@ test('buildMacAtomicSwapScript rejects invalid expectedTeamId and expectedBundle
   );
 });
 
+async function runShellScriptAsync(
+  scriptPath: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn('/bin/sh', [scriptPath], {
+      env: env ?? process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+async function spawnMockShellProcess(mode: 'ignore-sigterm' | 'exit-on-sigterm'): Promise<{
+  pid: number;
+  exited: Promise<number | null>;
+  forceKill: () => void;
+}> {
+  const code =
+    mode === 'ignore-sigterm'
+      ? "process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"
+      : "process.on('SIGTERM', () => { process.exit(0); }); console.log('READY'); setInterval(() => {}, 1000);";
+  const child = spawn(process.execPath, ['-e', code], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = new Promise<number | null>((resolve) => {
+    child.on('exit', (exitCode) => resolve(exitCode));
+  });
+  await new Promise<void>((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString('utf8');
+      if (out.includes('READY')) {
+        resolve();
+      }
+    });
+    child.on('error', reject);
+    child.on('exit', (exitCode) => {
+      if (!out.includes('READY')) {
+        reject(new Error(`Mock shell process exited prematurely with code ${exitCode}`));
+      }
+    });
+  });
+  assert.ok(typeof child.pid === 'number' && child.pid > 1, 'expected valid child PID');
+  return {
+    pid: child.pid,
+    exited,
+    forceKill: () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // already exited
+      }
+    },
+  };
+}
+
+async function getExitedPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  const pid = child.pid;
+  assert.ok(typeof pid === 'number' && pid > 1, 'expected valid PID');
+  await new Promise<void>((resolve) => {
+    child.on('exit', () => resolve());
+  });
+  return pid;
+}
+
+function setupMacSwapTestFixture(params: {
+  shellPid: number | null;
+  graceWaitIterations?: number;
+  termWaitIterations?: number;
+  osascriptExitCode?: number;
+}) {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-mac-swap-test-'));
+  const appsDir = join(root, 'Applications');
+  const stagingRoot = join(root, 'staging');
+  const mockBinDir = join(root, 'mock-bin');
+  const scriptDir = mkdtempSync(join(root, 'hi0-apply-'));
+  mkdirSync(appsDir, { recursive: true });
+  mkdirSync(stagingRoot, { recursive: true });
+  mkdirSync(mockBinDir, { recursive: true });
+
+  const targetAppPath = createFakeAppBundle(appsDir, 'Hi0.app');
+  writeFileSync(join(targetAppPath, 'Contents', 'version.txt'), 'old', 'utf8');
+  const stagedAppPath = createFakeAppBundle(stagingRoot, 'Hi0.app');
+  writeFileSync(join(stagedAppPath, 'Contents', 'version.txt'), 'new', 'utf8');
+
+  const openLogPath = join(root, 'open.log');
+  const mockOpenPath = join(mockBinDir, 'open');
+  writeFileSync(
+    mockOpenPath,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${openLogPath.replace(/'/g, "'\\''")}'\nexit 0\n`,
+    'utf8',
+  );
+  chmodSync(mockOpenPath, 0o755);
+
+  const osascriptLogPath = join(root, 'osascript.log');
+  const mockOsascriptPath = join(mockBinDir, 'osascript');
+  writeFileSync(
+    mockOsascriptPath,
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${osascriptLogPath.replace(/'/g, "'\\''")}'\nexit ${params.osascriptExitCode ?? 1}\n`,
+    'utf8',
+  );
+  chmodSync(mockOsascriptPath, 0o755);
+
+  const rawScript = buildMacAtomicSwapScript({
+    stagedAppPath,
+    targetAppPath,
+    stagingRootDir: stagingRoot,
+    shellPid: params.shellPid,
+    graceWaitIterations: params.graceWaitIterations ?? 2,
+    termWaitIterations: params.termWaitIterations ?? 3,
+  });
+
+  // Ensure the production script never uses SIGKILL and uses the real macOS binaries
+  assert.equal(/SIGKILL|kill\s+-9\b|kill\s+-KILL\b/.test(rawScript), false);
+  assert.match(rawScript, /\/usr\/bin\/open -n "\$TARGET" --args --show-window/);
+  assert.match(rawScript, /\/usr\/bin\/osascript/);
+
+  const testScript = rawScript
+    .replaceAll('/usr/bin/open', mockOpenPath)
+    .replaceAll('/usr/bin/osascript', mockOsascriptPath);
+
+  const scriptPath = join(scriptDir, 'apply-update.sh');
+  writeFileSync(scriptPath, testScript, 'utf8');
+  chmodSync(scriptPath, 0o700);
+
+  return {
+    root,
+    targetAppPath,
+    backupAppPath: `${targetAppPath}.hi0-prev`,
+    stagedAppPath,
+    stagingRoot,
+    mockBinDir,
+    scriptDir,
+    scriptPath,
+    openLogPath,
+    osascriptLogPath,
+  };
+}
+
+test('buildMacAtomicSwapScript aborts without mutating target or relaunching when SHELL_PID ignores SIGTERM', { skip: process.platform === 'win32' }, async () => {
+  const mockShell = await spawnMockShellProcess('ignore-sigterm');
+  let fixture: ReturnType<typeof setupMacSwapTestFixture> | null = null;
+
+  try {
+    fixture = setupMacSwapTestFixture({
+      shellPid: mockShell.pid,
+      graceWaitIterations: 2,
+      termWaitIterations: 3,
+    });
+    const result = await runShellScriptAsync(fixture.scriptPath);
+    assert.notEqual(result.code, 0, 'script must exit non-zero when SHELL_PID refuses to exit');
+    assert.equal(existsSync(fixture.targetAppPath), true, 'TARGET must remain intact');
+    assert.equal(
+      readFileSync(join(fixture.targetAppPath, 'Contents', 'version.txt'), 'utf8'),
+      'old',
+      'TARGET must not be overwritten while SHELL_PID is alive',
+    );
+    assert.equal(existsSync(fixture.backupAppPath), false, 'BACKUP must not be created');
+    assert.equal(existsSync(fixture.stagingRoot), false, 'STAGING_ROOT must be cleaned up');
+    assert.equal(existsSync(fixture.scriptDir), false, 'hi0-apply-* script directory must be removed');
+    assert.equal(
+      existsSync(fixture.openLogPath),
+      false,
+      'must not relaunch TARGET while SHELL_PID is still running',
+    );
+  } finally {
+    mockShell.forceKill();
+    await mockShell.exited;
+    if (fixture) {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('buildMacAtomicSwapScript escalates to SIGTERM after grace wait and swaps bundle cleanly', { skip: process.platform === 'win32' }, async () => {
+  const mockShell = await spawnMockShellProcess('exit-on-sigterm');
+  let fixture: ReturnType<typeof setupMacSwapTestFixture> | null = null;
+
+  try {
+    fixture = setupMacSwapTestFixture({
+      shellPid: mockShell.pid,
+      graceWaitIterations: 2,
+      termWaitIterations: 30,
+    });
+    const result = await runShellScriptAsync(fixture.scriptPath);
+    assert.equal(result.code, 0, `expected exit 0, stderr: ${result.stderr}`);
+    const shellExitCode = await mockShell.exited;
+    assert.equal(shellExitCode, 0, 'mock shell should exit cleanly via SIGTERM handler');
+    assert.equal(existsSync(fixture.targetAppPath), true, 'TARGET must exist after swap');
+    assert.equal(
+      readFileSync(join(fixture.targetAppPath, 'Contents', 'version.txt'), 'utf8'),
+      'new',
+      'TARGET must contain newly swapped bundle',
+    );
+    assert.equal(existsSync(fixture.backupAppPath), false, 'BACKUP must be cleaned up');
+    assert.equal(existsSync(fixture.stagingRoot), false, 'STAGING_ROOT must be cleaned up');
+    assert.equal(existsSync(fixture.scriptDir), false, 'hi0-apply-* script directory must be removed');
+    assert.equal(existsSync(fixture.openLogPath), true, 'TARGET must be relaunched after swap');
+    assert.equal(
+      readFileSync(fixture.openLogPath, 'utf8').trim(),
+      `-n ${fixture.targetAppPath} --args --show-window`,
+    );
+  } finally {
+    mockShell.forceKill();
+    await mockShell.exited;
+    if (fixture) {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('buildMacAtomicSwapScript restores backup, cleans up, and relaunches target when mv fails', { skip: process.platform === 'win32' }, async () => {
+  const exitedPid = await getExitedPid();
+  const fixture = setupMacSwapTestFixture({
+    shellPid: exitedPid,
+  });
+
+  const realMv = execFileSync('which', ['mv'], { encoding: 'utf8' }).trim();
+  const mockMvPath = join(fixture.mockBinDir, 'mv');
+  writeFileSync(
+    mockMvPath,
+    `#!/bin/sh
+if [ "$1" = '${fixture.stagedAppPath.replace(/'/g, "'\\''")}' ] && [ "$2" = '${fixture.targetAppPath.replace(/'/g, "'\\''")}' ]; then
+  exit 1
+fi
+exec '${realMv.replace(/'/g, "'\\''")}' "$@"
+`,
+    'utf8',
+  );
+  chmodSync(mockMvPath, 0o755);
+
+  try {
+    const result = await runShellScriptAsync(fixture.scriptPath, {
+      ...process.env,
+      PATH: `${fixture.mockBinDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+    });
+    assert.notEqual(result.code, 0, 'script must exit non-zero when mv fails');
+    assert.equal(existsSync(fixture.targetAppPath), true, 'TARGET must be restored from BACKUP');
+    assert.equal(
+      readFileSync(join(fixture.targetAppPath, 'Contents', 'version.txt'), 'utf8'),
+      'old',
+      'restored TARGET must preserve prior bundle contents',
+    );
+    assert.equal(existsSync(fixture.backupAppPath), false, 'BACKUP must be moved back to TARGET');
+    assert.equal(existsSync(fixture.stagingRoot), false, 'STAGING_ROOT must be cleaned up');
+    assert.equal(existsSync(fixture.scriptDir), false, 'hi0-apply-* script directory must be removed');
+    assert.equal(existsSync(fixture.openLogPath), true, 'TARGET must be relaunched after failed mv');
+    assert.equal(
+      readFileSync(fixture.openLogPath, 'utf8').trim(),
+      `-n ${fixture.targetAppPath} --args --show-window`,
+    );
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('buildMacAtomicSwapScript cleans up and relaunches target when elevated osascript is cancelled', { skip: process.platform === 'win32' }, async () => {
+  const exitedPid = await getExitedPid();
+  const fixture = setupMacSwapTestFixture({
+    shellPid: exitedPid,
+    osascriptExitCode: 1,
+  });
+
+  // Make TARGET non-writable so the script enters the elevated osascript branch
+  chmodSync(fixture.targetAppPath, 0o555);
+
+  try {
+    const result = await runShellScriptAsync(fixture.scriptPath);
+    assert.notEqual(result.code, 0, 'script must exit non-zero when osascript is cancelled');
+    assert.equal(existsSync(fixture.osascriptLogPath), true, 'elevated osascript branch must be invoked');
+    assert.equal(existsSync(fixture.targetAppPath), true, 'TARGET must remain intact');
+    assert.equal(
+      readFileSync(join(fixture.targetAppPath, 'Contents', 'version.txt'), 'utf8'),
+      'old',
+      'TARGET contents must remain untouched after cancelled osascript',
+    );
+    assert.equal(existsSync(fixture.stagingRoot), false, 'STAGING_ROOT must be cleaned up');
+    assert.equal(existsSync(fixture.scriptDir), false, 'hi0-apply-* script directory must be removed');
+    assert.equal(
+      existsSync(fixture.openLogPath),
+      true,
+      'TARGET must be relaunched after cancelled osascript',
+    );
+    assert.equal(
+      readFileSync(fixture.openLogPath, 'utf8').trim(),
+      `-n ${fixture.targetAppPath} --args --show-window`,
+    );
+  } finally {
+    chmodSync(fixture.targetAppPath, 0o755);
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforces Authenticode, and writes JSON handoff manifest without fallback timer', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hi0-win-p09-'));
   const installDir = join(root, 'Program Files', 'Hi0');
@@ -1041,6 +1347,107 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
     assert.equal(existsSync(handoffFile), true);
     assert.equal(spawnedDirect.length, 0);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows Authenticode verification resolves System32 PowerShell from SystemRoot, WINDIR, and C:\\Windows fallback with -WindowStyle Hidden', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-ps-path-'));
+  const installDir = join(root, 'Program Files', 'Hi0');
+  mkdirSync(join(installDir, 'runtime'), { recursive: true });
+  writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
+  writeFileSync(join(installDir, 'unins000.exe'), 'MZ_UNINS');
+
+  const installerBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0x90)]);
+  const installerSha = sha256Hex(installerBytes);
+
+  const prevSystemRoot = process.env.SystemRoot;
+  const prevWindir = process.env.WINDIR;
+
+  const cases: Array<{
+    name: string;
+    systemRoot?: string;
+    windir?: string;
+    expectedFile: string;
+  }> = [
+    {
+      name: 'SystemRoot takes precedence over WINDIR',
+      systemRoot: 'D:\\CustomWindows',
+      windir: 'E:\\FallbackWin',
+      expectedFile: 'D:\\CustomWindows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+    {
+      name: 'WINDIR is used when SystemRoot is unset or empty',
+      systemRoot: '   ',
+      windir: 'E:\\WinNT',
+      expectedFile: 'E:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+    {
+      name: 'falls back to C:\\Windows when SystemRoot and WINDIR are both unset',
+      systemRoot: undefined,
+      windir: undefined,
+      expectedFile: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+  ];
+
+  try {
+    for (let i = 0; i < cases.length; i += 1) {
+      const tc = cases[i]!;
+      if (tc.systemRoot === undefined) {
+        delete process.env.SystemRoot;
+      } else {
+        process.env.SystemRoot = tc.systemRoot;
+      }
+      if (tc.windir === undefined) {
+        delete process.env.WINDIR;
+      } else {
+        process.env.WINDIR = tc.windir;
+      }
+
+      const calls: Array<{ file: string; args: string[]; opts?: { timeout?: number } }> = [];
+      const updater = new MacAppUpdater({
+        cacheDir: join(root, `cache-${i}`),
+        targetAppPath: installDir,
+        shellPid: 7777,
+        platform: 'win32',
+        expectedWindowsSignerSubject: 'CN=Hi0 Computer',
+        fetchFn: async () => makeByteResponse(installerBytes),
+        execFileFn: async (file, args, opts) => {
+          calls.push({ file, args, opts });
+          return { stdout: 'VALID:ABC123|CN=Hi0 Computer\r\n', stderr: '' };
+        },
+      });
+
+      const snap = await updater.downloadAndStage({
+        version: '0.3.1',
+        url: 'https://dl.hi0.dev/releases/v0.3.1/Hi0-0.3.1-win-x64-setup.exe',
+        sha256: installerSha,
+        sizeBytes: installerBytes.byteLength,
+      });
+
+      assert.equal(snap.phase, 'ready_to_restart', tc.name);
+      assert.equal(calls.length, 1, tc.name);
+      const call = calls[0]!;
+      assert.equal(call.file, tc.expectedFile, tc.name);
+      assert.deepEqual(
+        call.args.slice(0, 5),
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command'],
+        tc.name,
+      );
+      assert.match(call.args[5] ?? '', /Get-AuthenticodeSignature/, tc.name);
+      assert.deepEqual(call.opts, { timeout: 30_000 }, tc.name);
+    }
+  } finally {
+    if (prevSystemRoot === undefined) {
+      delete process.env.SystemRoot;
+    } else {
+      process.env.SystemRoot = prevSystemRoot;
+    }
+    if (prevWindir === undefined) {
+      delete process.env.WINDIR;
+    } else {
+      process.env.WINDIR = prevWindir;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1247,18 +1654,23 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     assert.equal(spawnedScripts.length, 1);
 
     // Execute generated swap script and verify atomic replacement
-    execFileSync('/bin/sh', [spawnedScripts[0]!], {
-      env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
-      stdio: 'pipe',
-    });
-    assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
-    assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    if (process.platform !== 'win32') {
+      execFileSync('/bin/sh', [spawnedScripts[0]!], {
+        env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
+        stdio: 'pipe',
+      });
+      assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
+      assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', () => {
+test(
+  'buildLinuxAtomicSwapScript restores backup automatically if swap fails',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh and chmod semantics required' : false },
+  () => {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     return;
   }

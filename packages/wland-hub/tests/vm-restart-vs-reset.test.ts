@@ -731,3 +731,162 @@ test('BaseHttpGuestVmDriver: waitForGuestReadyUnlocked() deletes launcher secret
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('BaseOciContainerVmDriver: restart() reconciles non-quota config drift (linked folders and egress proxy) while preserving persisted active checkpoint image across Hub restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-restart-config-drift-'));
+  const linkedA = join(dir, 'linked-a');
+  const linkedB = join(dir, 'linked-b');
+  mkdirSync(linkedA, { recursive: true });
+  mkdirSync(linkedB, { recursive: true });
+  const launcher = await startFakeGuestLauncher('');
+  const calls: string[][] = [];
+  const localImages = new Set<string>(['hi0-runtime:v1']);
+  let containerRunning = true;
+  let proxyPort = 49100;
+
+  const createAppleDriver = (opts?: {
+    linkedFolders?: Array<{
+      id: string;
+      name: string;
+      hostPath: string;
+      mountName: string;
+      readOnly: boolean;
+      addedAt: string;
+    }>;
+  }) => {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: 4,
+      memory: '4G',
+      linkedFolders: opts?.linkedFolders ?? [
+        {
+          id: 'linked-a',
+          name: 'linked-a',
+          hostPath: linkedA,
+          mountName: 'linked-a',
+          readOnly: false,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      resolveEgressProxyEndpoint: async () => ({
+        url: `http://192.168.64.1:${proxyPort}`,
+        hostGatewayIp: '192.168.64.1',
+        port: proxyPort,
+      }),
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'commit') {
+          localImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          if (!localImages.has(args[2]!)) throw new Error('missing');
+          return JSON.stringify([{ size: 2048 }]);
+        }
+        if (args[0] === 'stop' || args[0] === 'delete') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run' || args[0] === 'start') {
+          containerRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    return vm;
+  };
+
+  try {
+    // 1. Restore a checkpoint on driver #1
+    const vm1 = createAppleDriver();
+    const snap = await vm1.createSnapshot({ name: 'Drift Snap', includeWorkspace: false });
+    await vm1.restoreSnapshot(snap.id);
+
+    // 2. Simulate Hub restart with unchanged config -> restart() stays in-place (stop + start, no delete/run)
+    calls.length = 0;
+    const vmSame = createAppleDriver();
+    await vmSame.restart();
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vmSame.vmName));
+    assert.equal(calls.some((c) => c[0] === 'delete'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+
+    // 3. Linked folder drift (non-quota) after Hub restart -> restart() recreates with new mount AND active checkpoint image
+    calls.length = 0;
+    const vmLinkedDrift = createAppleDriver({
+      linkedFolders: [
+        {
+          id: 'linked-b',
+          name: 'linked-b',
+          hostPath: linkedB,
+          mountName: 'linked-b',
+          readOnly: true,
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    });
+    await vmLinkedDrift.restart();
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vmLinkedDrift.vmName}`));
+    const linkedRun = calls.find((c) => c[0] === 'run');
+    assert.ok(linkedRun, 'linked folder drift must recreate container on restart()');
+    assert.ok(
+      linkedRun.includes(`type=virtiofs,source=${linkedB},target=/projects/linked-b,readonly`),
+      'recreated container must include updated linked folder mount',
+    );
+    assert.equal(
+      linkedRun.at(-1),
+      snap.artifactRef,
+      'recreated container must preserve the restored checkpoint image',
+    );
+
+    // 4. Egress proxy endpoint drift (non-quota) -> restart() recreates with updated proxy env AND active checkpoint image
+    calls.length = 0;
+    proxyPort = 49222;
+    await vmLinkedDrift.restart();
+    assert.ok(calls.some((c) => c.join(' ') === `delete --force ${vmLinkedDrift.vmName}`));
+    const proxyRun = calls.find((c) => c[0] === 'run');
+    assert.ok(proxyRun, 'egress proxy endpoint drift must recreate container on restart()');
+    assert.ok(
+      proxyRun.includes('HI0_EGRESS_PROXY_URL=http://192.168.64.1:49222'),
+      'recreated container must include updated egress proxy endpoint env',
+    );
+    assert.equal(
+      proxyRun.at(-1),
+      snap.artifactRef,
+      'recreated container must preserve the restored checkpoint image after egress proxy drift',
+    );
+
+    // 5. Subsequent restart with no further drift -> back to in-place stop + start
+    calls.length = 0;
+    await vmLinkedDrift.restart();
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vmLinkedDrift.vmName));
+    assert.equal(calls.some((c) => c[0] === 'delete'), false);
+    assert.equal(calls.some((c) => c[0] === 'run'), false);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

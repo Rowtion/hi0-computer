@@ -18,58 +18,41 @@ import {
   SegmentedControl,
   Select,
 } from '../ui';
-import { useI18n, type MessageKey } from '../i18n';
+import { useI18n } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { hubFetch } from '../lib/hub-auth';
 import { openUpdateExternalUrl } from '../lib/use-in-app-updater';
 import {
   DEFAULT_MANAGED_PROVIDER_PRESETS,
-  isCustomRelayProviderId,
   mergeProviderPresets,
-  normalizeRelayProtocol,
   slugifyRelayProfileId,
   type ManagedBuiltinProviderId,
   type ManagedModelInfo,
-  type ManagedOAuthCompleteResponse,
-  type ManagedOAuthStartResponse,
   type ManagedProviderId,
-  type ManagedProviderPreset,
   type ManagedRelayProtocol,
 } from '../managed-agent/types';
+import {
+  chooseRecommendedManagedModel,
+  deriveManagedProviderAuthState,
+  deriveManagedProviderDraft,
+  MANAGED_PROVIDER_KEY_URLS,
+  resolveManagedProviderLabel,
+  resolveManagedProviderPreset,
+  saveManagedProviderConfig,
+  saveManagedRelayProfile,
+} from '../managed-agent/provider-config-helpers';
 import { ProviderBrandIcon } from '../managed-agent/ProviderBrandIcon';
+import { useManagedProviderOAuth } from '../managed-agent/useManagedProviderOAuth';
 import {
   fetchManagedProviderModels,
   listConnectedManagedProviders,
   refreshManagedProviders,
   refreshManagedStatus,
-  removeManagedProvider,
   useManagedAgent,
 } from '../managed-agent/useManagedAgent';
-import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
 
-const PROVIDER_I18N_KEYS: Partial<Record<ManagedBuiltinProviderId, MessageKey>> = {
-  anthropic: 'settings.agent.provider.anthropic',
-  openai: 'settings.agent.provider.openai',
-  gemini: 'settings.agent.provider.gemini',
-  gateway: 'settings.agent.provider.gateway',
-  openrouter: 'settings.agent.provider.openrouter',
-  deepseek: 'settings.agent.provider.deepseek',
-  zai: 'settings.agent.provider.zai',
-  moonshot: 'settings.agent.provider.moonshot',
-  qwen: 'settings.agent.provider.qwen',
-  ollama: 'settings.agent.provider.ollama',
-  lmstudio: 'settings.agent.provider.lmstudio',
-  custom: 'settings.agent.provider.custom',
-  codex: 'settings.agent.provider.codex',
-  grok: 'settings.agent.provider.grok',
-};
-
-const PROVIDER_KEY_URLS: Partial<Record<string, string>> = {
-  gemini: 'https://aistudio.google.com/apikey',
-  openai: 'https://platform.openai.com/api-keys',
-  anthropic: 'https://console.anthropic.com/settings/keys',
-  openrouter: 'https://openrouter.ai/keys',
-  deepseek: 'https://platform.deepseek.com/api_keys',
+const ONBOARDING_PROVIDER_LABEL_OVERRIDES: Partial<Record<ManagedProviderId, string>> = {
+  gemini: 'Gemini',
+  codex: 'ChatGPT',
 };
 
 const PRIMARY_PROVIDERS: readonly ManagedBuiltinProviderId[] = [
@@ -108,59 +91,18 @@ export interface OnboardingByokBrainFormProps {
   onSavedBrain: (summary: SavedBrainSummary) => void;
   /** Optional custom panel rendered in place of the default auth fields when Gemini is selected. */
   renderGeminiPanel?: () => ReactNode;
-}
-
-function chooseAutoRecommendedModel(params: {
-  providerId: ManagedProviderId;
-  isRelay: boolean;
-  protocol: ManagedRelayProtocol;
-  preset: ManagedProviderPreset;
-  discovered: readonly ManagedModelInfo[];
-  existingSavedModel?: string;
-}): { model: string; supportsFullGoogleStack: boolean } {
-  const cleanDiscovered = params.discovered.filter((m) => m.id.trim() && m.id.trim() !== 'auto');
-
-  if (params.providerId === 'gemini') {
-    return resolveGeminiModelFromDiscovered(cleanDiscovered);
-  }
-
-  const saved = (params.existingSavedModel ?? '').trim();
-  const isSuspiciousSaved =
-    !saved ||
-    saved === 'auto' ||
-    /^(?:antigravity-|deep-research-|text-embedding|embedding|imagen|veo)/i.test(saved) ||
-    /(?:^|[-/:])(?:image|computer-use|robotics|live|tts|transcribe)(?:$|[-/:])/i.test(saved);
-
-  if (
-    !isSuspiciousSaved &&
-    (cleanDiscovered.length === 0 || cleanDiscovered.some((m) => m.id === saved))
-  ) {
-    return { model: saved, supportsFullGoogleStack: false };
-  }
-
-  const presetDefault =
-    params.preset.defaultModel ||
-    (params.isRelay && params.protocol === 'anthropic-messages'
-      ? 'claude-sonnet-5-5'
-      : 'gpt-6.3-astra');
-
-  if (
-    cleanDiscovered.length === 0 ||
-    cleanDiscovered.some((m) => m.id === presetDefault)
-  ) {
-    return { model: presetDefault, supportsFullGoogleStack: false };
-  }
-
-  return {
-    model: cleanDiscovered[0]?.id || presetDefault,
-    supportsFullGoogleStack: false,
-  };
+  /** Disables form submission (e.g. while Act 0 initial engine checks are pending). */
+  submitDisabled?: boolean;
+  /** Displays the engine-checking status indicator above the submit action. */
+  engineCheckPending?: boolean;
 }
 
 export function OnboardingByokBrainForm({
   active,
   onSavedBrain,
   renderGeminiPanel,
+  submitDisabled = false,
+  engineCheckPending = false,
 }: OnboardingByokBrainFormProps) {
   const { t } = useI18n();
   const managed = useManagedAgent(active);
@@ -208,10 +150,15 @@ export function OnboardingByokBrainForm({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const [oauthBusy, setOauthBusy] = useState(false);
-  const [oauthFlow, setOauthFlow] = useState<ManagedOAuthStartResponse | null>(null);
-  const [oauthCallbackDraft, setOauthCallbackDraft] = useState('');
-  const [oauthError, setOauthError] = useState<string | null>(null);
+  const oauth = useManagedProviderOAuth({
+    providerId: selectedProviderId,
+    enabled: active,
+    fallbackError: t('settings.agent.oauthFailed'),
+    onCompleted: async () => {
+      await refreshManagedStatus();
+    },
+  });
+  const { reset: resetOAuth } = oauth;
   const { copied: copiedDeviceCode, copy: copyDeviceCode } = useCopyFeedback(1600);
 
   const autoFetchedDraftSigRef = useRef<string>('');
@@ -223,86 +170,39 @@ export function OnboardingByokBrainForm({
     void refreshManagedStatus();
   }, [active]);
 
-  const resolvePreset = useCallback(
-    (id: ManagedProviderId): ManagedProviderPreset => {
-      const exact = presets.find((p) => p.id === id);
-      if (exact) return exact;
-      if (isCustomRelayProviderId(id)) {
-        return (
-          presets.find((p) => p.id === 'custom') ??
-          DEFAULT_MANAGED_PROVIDER_PRESETS[DEFAULT_MANAGED_PROVIDER_PRESETS.length - 1]!
-        );
-      }
-      return presets[0] ?? DEFAULT_MANAGED_PROVIDER_PRESETS[0]!;
-    },
-    [presets],
-  );
-
   const resolveProviderLabel = useCallback(
-    (id: ManagedProviderId, customLabel?: string): string => {
-      if (id === 'gemini') return 'Gemini';
-      if (id === 'codex') return 'ChatGPT';
-      if (customLabel && customLabel.trim() && isCustomRelayProviderId(id)) {
-        return customLabel.trim();
-      }
-      const key = PROVIDER_I18N_KEYS[id as ManagedBuiltinProviderId];
-      if (key) return t(key);
-      const preset = presets.find((p) => p.id === id);
-      return preset?.label || customLabel || id;
-    },
+    (id: ManagedProviderId, customLabel?: string): string =>
+      resolveManagedProviderLabel({
+        id,
+        presets,
+        t,
+        customLabel,
+        labelOverrides: ONBOARDING_PROVIDER_LABEL_OVERRIDES,
+      }),
     [presets, t],
   );
 
   const hydrateForProvider = useCallback(
     (targetId: ManagedProviderId) => {
-      const preset = resolvePreset(targetId);
-      const existingCard = connectedById.get(targetId);
-      const savedEntry = managed.config.configuredProviders?.[targetId];
-      const isActiveSaved = managed.config.activeProvider === targetId && managed.configured;
-      const isRelay = targetId === 'custom' || isCustomRelayProviderId(targetId);
-
-      const nextProtocol = normalizeRelayProtocol(
-        existingCard?.protocol ??
-          savedEntry?.protocol ??
-          (isActiveSaved ? managed.config.protocol : undefined) ??
-          preset.protocol ??
-          (targetId === 'anthropic' || isRelay
-            ? 'anthropic-messages'
-            : 'openai-chat-completions'),
-      );
-
-      setRelayLabelDraft(
-        isCustomRelayProviderId(targetId)
-          ? existingCard?.label ||
-              savedEntry?.label ||
-              (targetId.startsWith('custom:') ? targetId.slice(7) : '')
-          : '',
-      );
-      setProtocolDraft(nextProtocol);
-      const resolvedBaseUrl =
-        existingCard?.baseUrl ||
-        (isActiveSaved ? managed.config.baseUrl : savedEntry?.baseUrl) ||
-        preset.defaultBaseUrl ||
-        '';
-      setBaseUrlDraft(targetId === 'custom' ? '' : resolvedBaseUrl);
-      setShowCustomBaseUrl(
-        Boolean(
-          !isRelay &&
-            targetId !== 'ollama' &&
-            targetId !== 'lmstudio' &&
-            resolvedBaseUrl &&
-            preset.defaultBaseUrl &&
-            resolvedBaseUrl !== preset.defaultBaseUrl,
-        ),
-      );
+      const preset = resolveManagedProviderPreset(presets, targetId);
+      const draft = deriveManagedProviderDraft({
+        targetId,
+        preset,
+        configured: managed.configured,
+        config: managed.config,
+        connectedById,
+        defaultRelayProtocol: 'anthropic-messages',
+      });
+      setRelayLabelDraft(draft.relayLabelDraft);
+      setProtocolDraft(draft.protocolDraft);
+      setBaseUrlDraft(draft.baseUrlDraft);
+      setShowCustomBaseUrl(draft.showCustomBaseUrl);
       setApiKeyDraft('');
       autoFetchedDraftSigRef.current = '';
       setSaveError(null);
-      setOauthFlow(null);
-      setOauthCallbackDraft('');
-      setOauthError(null);
+      resetOAuth();
     },
-    [connectedById, managed.config, managed.configured, resolvePreset],
+    [connectedById, managed.config, managed.configured, presets, resetOAuth],
   );
 
   useEffect(() => {
@@ -320,153 +220,33 @@ export function OnboardingByokBrainForm({
   );
 
   const currentPreset = useMemo(
-    () => resolvePreset(selectedProviderId),
-    [resolvePreset, selectedProviderId],
+    () => resolveManagedProviderPreset(presets, selectedProviderId),
+    [presets, selectedProviderId],
   );
-  const isNewRelay = selectedProviderId === 'custom';
-  const isRelay = isNewRelay || isCustomRelayProviderId(selectedProviderId);
-  const isLocal = selectedProviderId === 'ollama' || selectedProviderId === 'lmstudio';
-  const currentSavedCard = connectedById.get(selectedProviderId);
-  const currentSavedEntry = managed.config.configuredProviders?.[selectedProviderId];
-  const isCurrentActiveSaved =
-    managed.configured && managed.config.activeProvider === selectedProviderId;
-
-  const savedHasApiKey = Boolean(
-    !isNewRelay &&
-      ((isCurrentActiveSaved && managed.config.hasApiKey) ||
-        currentSavedCard?.hasApiKey ||
-        currentSavedEntry?.hasApiKey),
-  );
-  const savedMaskedKey =
-    (isCurrentActiveSaved ? managed.config.maskedApiKey : undefined) ||
-    currentSavedCard?.maskedApiKey ||
-    currentSavedEntry?.maskedApiKey ||
-    (savedHasApiKey ? '••••••••' : '');
-
-  const savedOauthConnected = Boolean(
-    (isCurrentActiveSaved && managed.config.oauthConnected) ||
-      currentSavedCard?.oauthConnected ||
-      currentSavedEntry?.oauthConnected,
-  );
-  const savedOauthAccount =
-    (isCurrentActiveSaved ? managed.config.oauthAccountLabel : undefined) ||
-    currentSavedCard?.oauthAccountLabel ||
-    currentSavedEntry?.oauthAccountLabel ||
-    '';
-
-  const handleStartOAuth = async () => {
-    if (oauthBusy || (selectedProviderId !== 'codex' && selectedProviderId !== 'grok')) return;
-    setOauthBusy(true);
-    setOauthError(null);
-    setOauthCallbackDraft('');
-    try {
-      const res = await hubFetch('/api/managed/oauth/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          providerId: selectedProviderId,
-          provider: selectedProviderId,
-        }),
-      });
-      const data = (await res.json().catch(() => ({ ok: false }))) as ManagedOAuthStartResponse;
-      if (!res.ok || !data.ok) {
-        setOauthError(data.error || t('settings.agent.oauthFailed'));
-        return;
-      }
-      setOauthFlow(data);
-      const targetUrl = data.verificationUrl || data.url || data.authUrl;
-      if (targetUrl) {
-        void openUpdateExternalUrl(targetUrl);
-      }
-    } catch (err) {
-      setOauthError(err instanceof Error ? err.message : t('settings.agent.oauthFailed'));
-    } finally {
-      setOauthBusy(false);
-    }
-  };
-
-  const handleCompleteOAuth = useCallback(
-    async (silentPoll = false) => {
-      if (
-        !oauthFlow?.flowId ||
-        (selectedProviderId !== 'codex' && selectedProviderId !== 'grok')
-      ) {
-        return;
-      }
-      if (!silentPoll) {
-        setOauthBusy(true);
-        setOauthError(null);
-      }
-      try {
-        const cb = oauthCallbackDraft.trim();
-        const res = await hubFetch('/api/managed/oauth/complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            flowId: oauthFlow.flowId,
-            providerId: selectedProviderId,
-            provider: selectedProviderId,
-            ...(cb ? { callbackUrl: cb, callbackAddress: cb } : {}),
-          }),
-        });
-        const data = (await res.json().catch(() => ({ ok: false }))) as ManagedOAuthCompleteResponse;
-        if (!res.ok || !data.ok) {
-          if (!silentPoll) {
-            setOauthError(data.error || t('settings.agent.oauthFailed'));
-          }
-          return;
-        }
-        if (data.status === 'pending') return;
-        setOauthFlow(null);
-        setOauthCallbackDraft('');
-        setOauthError(null);
-        await refreshManagedStatus();
-      } catch (err) {
-        if (!silentPoll) {
-          setOauthError(err instanceof Error ? err.message : t('settings.agent.oauthFailed'));
-        }
-      } finally {
-        if (!silentPoll) {
-          setOauthBusy(false);
-        }
-      }
-    },
-    [oauthCallbackDraft, oauthFlow, selectedProviderId, t],
-  );
-
-  useEffect(() => {
-    if (!active || !oauthFlow?.flowId) return;
-    const isDevice = oauthFlow.mode === 'device' || Boolean(oauthFlow.userCode);
-    if (!isDevice) return;
-    const interval = Math.max(2500, oauthFlow.intervalMs ?? 3500);
-    const timer = window.setInterval(() => {
-      void handleCompleteOAuth(true);
-    }, interval);
-    return () => window.clearInterval(timer);
-  }, [active, handleCompleteOAuth, oauthFlow]);
-
-  const handleDisconnectOAuth = async () => {
-    if (oauthBusy || (selectedProviderId !== 'codex' && selectedProviderId !== 'grok')) return;
-    setOauthBusy(true);
-    setOauthError(null);
-    try {
-      const res = await removeManagedProvider(selectedProviderId, { authKind: 'oauth' });
-      if (res.ok) {
-        setOauthFlow(null);
-      } else {
-        setOauthError(res.error || t('settings.agent.oauthFailed'));
-      }
-    } finally {
-      setOauthBusy(false);
-    }
-  };
+  const {
+    isNewRelay,
+    isRelay,
+    isLocal,
+    currentSavedCard,
+    currentSavedEntry,
+    isCurrentActiveSaved,
+    savedHasApiKey,
+    savedMaskedKey,
+    savedOauthConnected,
+    savedOauthAccount,
+  } = deriveManagedProviderAuthState({
+    providerId: selectedProviderId,
+    configured: managed.configured,
+    config: managed.config,
+    connectedById,
+  });
 
   const handleCopyDeviceCode = (code: string) => {
     void copyDeviceCode(code);
   };
 
   const handleVerifyAndContinue = useCallback(async () => {
-    if (saving) return;
+    if (saving || submitDisabled) return;
     setSaveError(null);
 
     if (currentPreset.authKind === 'oauth' && !isRelay) {
@@ -514,7 +294,7 @@ export function OnboardingByokBrainForm({
         currentSavedCard?.model ||
         (isCurrentActiveSaved ? managed.config.model : currentSavedEntry?.model);
 
-      const { model: targetModel, supportsFullGoogleStack } = chooseAutoRecommendedModel({
+      const { model: targetModel, supportsFullGoogleStack } = chooseRecommendedManagedModel({
         providerId: targetId,
         isRelay,
         protocol: protocolDraft,
@@ -529,33 +309,18 @@ export function OnboardingByokBrainForm({
           : 'auto_fast';
 
       if (isRelay) {
-        const profileRes = await hubFetch('/api/managed/providers/profiles', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: targetId,
-            profileId: targetId,
-            label: targetLabel,
-            name: targetLabel,
-            protocol: protocolDraft,
-            baseUrl: targetBaseUrl,
-            model: targetModel,
-            effortMode: currentEffort,
-            setActive: true,
-            ...(cleanKey ? { apiKey: cleanKey } : {}),
-          }),
+        const saveRes = await saveManagedRelayProfile({
+          id: targetId,
+          label: targetLabel ?? t('settings.agent.relayDefaultName'),
+          protocol: protocolDraft,
+          baseUrl: targetBaseUrl,
+          model: targetModel,
+          effortMode: currentEffort,
+          apiKey: cleanKey,
+          fallbackError: t('settings.agent.saveFailed'),
         });
-        if (!profileRes.ok) {
-          const errPayload = (await profileRes.json().catch(() => ({}))) as { error?: string };
-          setSaveError(errPayload.error || t('settings.agent.saveFailed'));
-          return;
-        }
-        const profileData = (await profileRes.json().catch(() => ({ ok: true }))) as {
-          ok?: boolean;
-          error?: string;
-        };
-        if (profileData.ok === false) {
-          setSaveError(profileData.error || t('settings.agent.saveFailed'));
+        if (!saveRes.ok) {
+          setSaveError(saveRes.error);
           return;
         }
         await refreshManagedProviders();
@@ -573,26 +338,18 @@ export function OnboardingByokBrainForm({
         return;
       }
 
-      const res = await hubFetch('/api/managed/providers/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          activeProvider: targetId,
-          provider: targetId,
-          providerId: targetId,
-          model: targetModel,
-          baseUrl: targetBaseUrl,
-          effortMode: currentEffort,
-          setActive: true,
-          ...(cleanKey ? { apiKey: cleanKey } : {}),
-        }),
+      // Persist built-in provider config via PUT /api/managed/providers/config
+      const saveRes = await saveManagedProviderConfig({
+        providerId: targetId,
+        model: targetModel,
+        baseUrl: targetBaseUrl,
+        effortMode: currentEffort,
+        apiKey: cleanKey,
+        syncGeminiKey: false,
+        fallbackError: t('settings.agent.saveFailed'),
       });
-      const data = (await res.json().catch(() => ({ ok: false }))) as {
-        ok?: boolean;
-        error?: string;
-      };
-      if (!res.ok || data.ok === false) {
-        setSaveError(data.error || t('settings.agent.saveFailed'));
+      if (!saveRes.ok) {
+        setSaveError(saveRes.error);
         return;
       }
 
@@ -632,6 +389,7 @@ export function OnboardingByokBrainForm({
     savedOauthConnected,
     saving,
     selectedProviderId,
+    submitDisabled,
     t,
   ]);
 
@@ -657,10 +415,7 @@ export function OnboardingByokBrainForm({
     return [...customSaved, ...builtins];
   }, [connectedCards, resolveProviderLabel, t]);
 
-  const oauthTargetUrl =
-    oauthFlow?.verificationUrl || oauthFlow?.url || oauthFlow?.authUrl || '';
-  const isDeviceOAuthFlow = oauthFlow?.mode === 'device' || Boolean(oauthFlow?.userCode);
-  const keyPortalUrl = PROVIDER_KEY_URLS[selectedProviderId];
+  const keyPortalUrl = MANAGED_PROVIDER_KEY_URLS[selectedProviderId];
   const alwaysShowBaseUrl = isRelay || isLocal;
   const useCustomGeminiPanel = selectedProviderId === 'gemini' && Boolean(renderGeminiPanel);
 
@@ -787,8 +542,8 @@ export function OnboardingByokBrainForm({
               <Button
                 size="sm"
                 variant={savedOauthConnected ? 'secondary' : 'primary'}
-                loading={oauthBusy && !oauthFlow}
-                onClick={() => void handleStartOAuth()}
+                loading={oauth.busy && !oauth.flow}
+                onClick={() => void oauth.start()}
               >
                 <PlugZap size={13} aria-hidden="true" />
                 <span>{t('settings.agent.oauthSignIn')}</span>
@@ -798,9 +553,9 @@ export function OnboardingByokBrainForm({
                 <IconButton
                   size="sm"
                   variant="ghost"
-                  disabled={oauthBusy}
+                  disabled={oauth.busy}
                   aria-label={t('settings.agent.oauthDisconnectAria')}
-                  onClick={() => void handleDisconnectOAuth()}
+                  onClick={() => void oauth.disconnect()}
                 >
                   <LogOut size={13} aria-hidden="true" />
                 </IconButton>
@@ -808,14 +563,14 @@ export function OnboardingByokBrainForm({
             </div>
           </div>
 
-          {oauthFlow ? (
+          {oauth.flow ? (
             <div className="hi0-agset__oauth-flow">
-              {oauthTargetUrl ? (
+              {oauth.targetUrl ? (
                 <div className="hi0-agset__oauth-actions">
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={() => void openUpdateExternalUrl(oauthTargetUrl)}
+                    onClick={() => void openUpdateExternalUrl(oauth.targetUrl)}
                   >
                     <ExternalLink size={13} aria-hidden="true" />
                     <span>{t('settings.agent.oauthOpenBrowser')}</span>
@@ -823,14 +578,14 @@ export function OnboardingByokBrainForm({
                 </div>
               ) : null}
 
-              {isDeviceOAuthFlow && oauthFlow.userCode ? (
+              {oauth.isDeviceFlow && oauth.flow.userCode ? (
                 <div className="hi0-agset__device-row">
-                  <code className="hi0-agset__device-code">{oauthFlow.userCode}</code>
+                  <code className="hi0-agset__device-code">{oauth.flow.userCode}</code>
                   <div className="hi0-agset__oauth-actions">
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => handleCopyDeviceCode(oauthFlow.userCode!)}
+                      onClick={() => handleCopyDeviceCode(oauth.flow!.userCode!)}
                     >
                       {copiedDeviceCode ? <Check size={13} /> : <Copy size={13} />}
                       <span>
@@ -840,8 +595,8 @@ export function OnboardingByokBrainForm({
                     <Button
                       size="sm"
                       variant="primary"
-                      loading={oauthBusy}
-                      onClick={() => void handleCompleteOAuth(false)}
+                      loading={oauth.busy}
+                      onClick={() => void oauth.complete(false)}
                     >
                       <span>{t('settings.agent.oauthCheckStatus')}</span>
                     </Button>
@@ -852,15 +607,15 @@ export function OnboardingByokBrainForm({
                   <Input
                     label={t('settings.agent.oauthCallbackLabel')}
                     placeholder={t('settings.agent.oauthCallbackPlaceholder')}
-                    value={oauthCallbackDraft}
-                    onChange={(ev) => setOauthCallbackDraft(ev.target.value)}
+                    value={oauth.callbackDraft}
+                    onChange={(ev) => oauth.setCallbackDraft(ev.target.value)}
                   />
                   <Button
                     size="sm"
                     variant="primary"
-                    loading={oauthBusy}
-                    disabled={!oauthCallbackDraft.trim()}
-                    onClick={() => void handleCompleteOAuth(false)}
+                    loading={oauth.busy}
+                    disabled={!oauth.callbackDraft.trim()}
+                    onClick={() => void oauth.complete(false)}
                   >
                     <span>{t('settings.agent.oauthCompleteAction')}</span>
                   </Button>
@@ -869,7 +624,7 @@ export function OnboardingByokBrainForm({
             </div>
           ) : null}
 
-          {oauthError ? <Alert tone="danger" title={oauthError} /> : null}
+          {oauth.error ? <Alert tone="danger" title={oauth.error} /> : null}
         </div>
       ) : (
         <div className="hi0-os-ob__field-stack">
@@ -941,11 +696,26 @@ export function OnboardingByokBrainForm({
         <Alert tone="danger" title={saveError} />
       ) : null}
 
+      {engineCheckPending ? (
+        <div
+          className="hi0-os-ob__wake-checking"
+          data-status="engine-checking"
+          role="status"
+          aria-live="polite"
+        >
+          <svg className="hi0-os-ob__spinner" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6.5" stroke="currentColor" strokeOpacity="0.22" strokeWidth="2" />
+            <path d="M9 2.5A6.5 6.5 0 0 1 15.5 9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+          <span>{t('onboarding.os.subChecking')}</span>
+        </div>
+      ) : null}
+
       {/* 4. Primary Verify & Continue Action */}
       <button
         type="submit"
         className="hi0-os-ob__email-submit"
-        disabled={saving}
+        disabled={saving || submitDisabled}
         data-action="save-onboarding-brain"
       >
         {saving ? t('onboarding.os.authVerifying') : t('onboarding.os.authVerifyContinue')}

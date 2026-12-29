@@ -873,16 +873,52 @@ const hi0 = {
     },
     pointer: (action, opts = {}) => rpc('ui_pointer', { action, ...opts }),
     batch: async (steps = [], opts = {}) => {
-      const stopOnError = opts.stopOnError !== false;
+      const stopOnError =
+        typeof opts === 'boolean'
+          ? opts
+          : opts && typeof opts === 'object'
+            ? opts.stopOnError !== undefined
+              ? opts.stopOnError !== false
+              : opts.stop_on_error !== undefined
+                ? opts.stop_on_error !== false
+                : true
+            : true;
+      const rawSteps = Array.isArray(steps) ? steps.slice(0, 20) : [];
+      const assertionKeys = [
+        'id',
+        'assertBefore',
+        'assertUrlContains',
+        'assert_url_contains',
+        'assertTitleContains',
+        'assert_title_contains',
+        'assertRef',
+        'assert_ref',
+        'requireNoActiveDialog',
+        'settleMs',
+        'settle_ms',
+      ];
+      const reservedKeys = new Set(['action', 'params', ...assertionKeys]);
       const normalized = [];
-      for (let i = 0; i < Math.min(20, steps.length); i += 1) {
-        const step = steps[i] || {};
-        const action = String(step.action || 'click');
+      for (const raw of rawSteps) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const action = String(raw.action || 'click');
         const params =
-          step.params && typeof step.params === 'object'
-            ? { ...step.params }
-            : Object.fromEntries(Object.entries(step).filter(([k]) => k !== 'action'));
-        normalized.push({ action, params });
+          raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)
+            ? { ...raw.params }
+            : {};
+        const entry = { action };
+        for (const akey of assertionKeys) {
+          if (Object.prototype.hasOwnProperty.call(raw, akey) && raw[akey] !== undefined) {
+            entry[akey] = raw[akey];
+          }
+        }
+        for (const [k, v] of Object.entries(raw)) {
+          if (!reservedKeys.has(k) && !(k in params)) {
+            params[k] = v;
+          }
+        }
+        entry.params = params;
+        normalized.push(entry);
       }
       return rpc('__hi0_ui_batch__', { steps: normalized, stopOnError });
     },
@@ -1724,10 +1760,11 @@ _NODE_STANDBY_HARD_MAX_POOL_SIZE = 16
 _NODE_STANDBY_DEFAULT_IDLE_DECAY_SEC = 30.0
 _NODE_STANDBY_MIN_IDLE_DECAY_SEC = 0.05
 _NODE_STANDBY_MAX_IDLE_DECAY_SEC = 600.0
-_NODE_STANDBY_DEFAULT_TAKE_WAIT_MS = 25.0
+_NODE_STANDBY_DEFAULT_TAKE_WAIT_MS = 120.0
 _NODE_STANDBY_MAX_TAKE_WAIT_MS = 200.0
 _NODE_STANDBY_BURST_WINDOW_SEC = 2.0
 _NODE_STANDBY_MAX_CONCURRENT_SPAWNS = 3
+_NODE_STANDBY_BURST_MAX_CONCURRENT_SPAWNS = 6
 _NODE_STANDBY_REPLENISH_COALESCE_SEC = 0.050
 
 
@@ -1804,6 +1841,23 @@ class _NodeStandbyManager:
 
     def start(self):
         self._schedule_replenish()
+
+    def wait_ready(self, timeout_sec=None):
+        if self._base_size <= 0 or global_shutdown.is_set():
+            return
+        timeout = self._ready_timeout_sec if timeout_sec is None else max(0.0, float(timeout_sec))
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while (
+                not self._closed
+                and not global_shutdown.is_set()
+                and len(self._ready) < self._base_size
+                and self._spawning_count > 0
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
 
     def _cleanup_proc(self, proc, close_output=True):
         if proc is None:
@@ -1983,7 +2037,15 @@ class _NodeStandbyManager:
         self._ready = live
         deficit = self._target_size - (len(self._ready) + self._spawning_count)
         if deficit > 0:
-            max_workers = max(1, min(_NODE_STANDBY_MAX_CONCURRENT_SPAWNS, self._target_size))
+            spawn_cap = (
+                min(
+                    _NODE_STANDBY_BURST_MAX_CONCURRENT_SPAWNS,
+                    max(_NODE_STANDBY_MAX_CONCURRENT_SPAWNS, os.cpu_count() or _NODE_STANDBY_MAX_CONCURRENT_SPAWNS),
+                )
+                if self._target_size > self._base_size
+                else _NODE_STANDBY_MAX_CONCURRENT_SPAWNS
+            )
+            max_workers = max(1, min(spawn_cap, self._target_size))
             slots = max(0, max_workers - self._spawning_count)
             to_spawn = min(deficit, slots)
             if to_spawn > 0:
@@ -1996,7 +2058,7 @@ class _NodeStandbyManager:
             return
         with self._cond:
             dead, to_spawn = self._compute_replenish_locked()
-            if len(self._ready) < 2:
+            if len(self._ready) + self._inflight_slots < self._target_size:
                 self._cond.notify_all()
         for p in dead:
             self._cleanup_proc(p)
@@ -2016,7 +2078,14 @@ class _NodeStandbyManager:
                             return
                         if len(self._ready) + self._inflight_slots >= self._target_size:
                             return
-                        if len(self._ready) >= self._base_size or (len(self._ready) >= 2 and self._active_runs >= 2):
+                        is_burst_refill = (
+                            self._target_size > self._base_size
+                            and len(self._ready) + self._inflight_slots < self._target_size
+                        )
+                        if not is_burst_refill and (
+                            len(self._ready) >= self._base_size
+                            or (len(self._ready) >= 2 and self._active_runs >= 2)
+                        ):
                             self._cond.wait(timeout=_NODE_STANDBY_REPLENISH_COALESCE_SEC)
                             if (
                                 self._closed
@@ -2140,7 +2209,7 @@ class _NodeStandbyManager:
             self._last_take_ts = now
             replenish_dead, to_spawn = self._compute_replenish_locked()
             dead.extend(replenish_dead)
-            if len(self._ready) < 2:
+            if len(self._ready) + self._inflight_slots < self._target_size:
                 self._cond.notify_all()
 
         for _ in range(to_spawn):
@@ -2601,6 +2670,7 @@ def main():
         node_mgr.start()
         zygote_mgr = _ZygoteManager(tpl_dir, base_env)
         zygote_mgr.start(wait=True)
+        node_mgr.wait_ready()
         emit(READY_PREFIX, {"ok": True})
 
         while True:

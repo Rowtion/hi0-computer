@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,7 +19,14 @@ import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import { WebSocket } from 'ws';
 import { createGuestShellJobManager } from '../src/runtime/guest-shell-jobs.js';
 import { createHubServer } from '../src/server.js';
-import { unlinkWorkspaceSubpathNoSymlink } from '../src/space-config.js';
+import {
+  ensureSubdirNoSymlinkAsync,
+  openWorkspaceSubpathForWriteNoSymlink,
+  openWorkspaceSubpathForWriteNoSymlinkAsync,
+  unlinkWorkspaceSubpathNoSymlink,
+  unlinkWorkspaceSubpathNoSymlinkAsync,
+  writeWorkspaceSubpathNoSymlinkAsync,
+} from '../src/space-config.js';
 import type { VmStatus } from '../src/vm-driver.js';
 
 function makeOk<T>(data: T): ToolResponse<T> {
@@ -542,6 +550,8 @@ test('GuestShellJobManager: prunes evicted finished job logs and excess spill lo
       spillFiles.push(basename(lp));
     }
 
+    await mgr.flushSpillPrune();
+
     const remainingRegularSpills = readdirSync(logsDir).filter(
       (name) => name.startsWith('shell-') && name.endsWith('.log') && name !== 'shell-0000000000001-planted.log',
     );
@@ -611,6 +621,80 @@ test('unlinkWorkspaceSubpathNoSymlink unlinks regular files and rejects symlinks
       /ELOOP/,
     );
     assert.equal(readFileSync(outsideFile, 'utf8'), 'keep-me');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('async workspace subpath helpers (ensureSubdir/open/write/unlink) reject symlinks and preserve outside targets', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'hi0-async-subpath-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'hi0-async-subpath-out-'));
+  const outsideFile = join(outsideDir, 'secret.txt');
+  writeFileSync(outsideFile, 'keep-async', 'utf8');
+
+  try {
+    // Sync openWorkspaceSubpathForWriteNoSymlink remains backward-compatible
+    const syncOpened = openWorkspaceSubpathForWriteNoSymlink(workDir, ['out', 'logs', 'sync.log']);
+    closeSync(syncOpened.fd);
+    assert.equal(existsSync(syncOpened.filePath), true);
+
+    // ensureSubdirNoSymlinkAsync creates nested dirs and rejects symlink component
+    const ensured = await ensureSubdirNoSymlinkAsync(workDir, ['out', 'logs']);
+    assert.equal(ensured, join(workDir, 'out', 'logs'));
+    symlinkSync(outsideDir, join(workDir, 'out', 'sym-logs'));
+    await assert.rejects(
+      () => ensureSubdirNoSymlinkAsync(workDir, ['out', 'sym-logs']),
+      /ELOOP/,
+    );
+
+    // openWorkspaceSubpathForWriteNoSymlinkAsync & writeWorkspaceSubpathNoSymlinkAsync
+    const asyncOpened = await openWorkspaceSubpathForWriteNoSymlinkAsync(workDir, [
+      'out',
+      'logs',
+      'opened.log',
+    ]);
+    assert.ok(asyncOpened.handle);
+    await asyncOpened.handle.close();
+
+    const writtenPath = await writeWorkspaceSubpathNoSymlinkAsync(
+      workDir,
+      ['out', 'logs', 'async.log'],
+      'hello-async',
+    );
+    assert.equal(readFileSync(writtenPath, 'utf8'), 'hello-async');
+
+    // Rejects planted symlink leaf and symlink ancestor without touching outside file
+    const symLeaf = join(ensured, 'link.log');
+    symlinkSync(outsideFile, symLeaf);
+    await assert.rejects(
+      () => writeWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'link.log'], 'pwn'),
+      /ELOOP/,
+    );
+    await assert.rejects(
+      () => writeWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'sym-logs', 'secret.txt'], 'pwn'),
+      /ELOOP/,
+    );
+
+    // unlinkWorkspaceSubpathNoSymlinkAsync
+    assert.equal(
+      await unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'async.log']),
+      true,
+    );
+    assert.equal(existsSync(writtenPath), false);
+    assert.equal(
+      await unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'missing.log']),
+      false,
+    );
+    await assert.rejects(
+      () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'logs', 'link.log']),
+      /ELOOP/,
+    );
+    await assert.rejects(
+      () => unlinkWorkspaceSubpathNoSymlinkAsync(workDir, ['out', 'sym-logs', 'secret.txt']),
+      /ELOOP/,
+    );
+    assert.equal(readFileSync(outsideFile, 'utf8'), 'keep-async');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });

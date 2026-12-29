@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   readdirSync,
@@ -130,6 +132,7 @@ export interface UninstallerDeps {
   appBundlePath?: string | null;
   shellPid?: number | null;
   rmFn?: UninstallerRmFn;
+  isPathWritableFn?: (path: string) => boolean;
   execFn?: (file: string, args: string[], timeoutMs?: number) => Promise<UninstallExecResult>;
   precheckWslRuntimeFn?: WslRuntimePrecheckFn;
   spawnDetachedCleanupFn?: (args: {
@@ -143,6 +146,12 @@ const DEFAULT_VM_NAME = 'hi0-computer';
 const DEFAULT_IMAGE_NAME = 'hi0-runtime:v1';
 const REPO_SENTINEL_FILES = ['.git', 'package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod'] as const;
 const WIN_ACTIVE_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+const MACOS_KEYCHAIN_VAULT_ACCOUNTS = ['gemini-api-key', 'provider-secrets-v1'] as const;
+const MACOS_KEYCHAIN_DELETE_TIMEOUT_MS = 10_000;
+const DEFAULT_DETACHED_INITIAL_DELAY_SEC = 0.7;
+const DEFAULT_DETACHED_POLL_INTERVAL_SEC = 0.25;
+const DEFAULT_DETACHED_GRACEFUL_ITERATIONS = 64; // 64 * 0.25s = 16s (> 9s mac-shell teardown)
+const DEFAULT_DETACHED_KILL_WAIT_ITERATIONS = 20; // 20 * 0.25s = 5s post-SIGKILL wait
 
 export function makeDefaultExecFn(
   platform: NodeJS.Platform,
@@ -615,30 +624,152 @@ function parseDockerImageRefs(stdout: string): string[] {
   return Array.from(refs);
 }
 
-export function buildDetachedMacCleanupScript(): string {
+interface DetachedMacCleanupScriptOptions {
+  initialDelaySec?: number;
+  pollIntervalSec?: number;
+  gracefulIterations?: number;
+  killWaitIterations?: number;
+  osascriptPath?: string;
+}
+
+function shellToken(value: string): string {
+  if (/^[A-Za-z0-9_./-]+$/.test(value)) {
+    return value;
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function isMacAppBundleDirectlyWritable(
+  appBundlePath: string,
+  isPathWritableFn?: (path: string) => boolean,
+): boolean {
+  const check =
+    isPathWritableFn ??
+    ((targetPath: string) => {
+      try {
+        accessSync(targetPath, fsConstants.W_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  return check(appBundlePath) && check(dirname(appBundlePath));
+}
+
+function resolveMacKeychainVaultHelperPath(
+  env: NodeJS.ProcessEnv,
+  appBundlePath: string | null,
+): string | null {
+  const candidates: string[] = [];
+  const envHelper = env.HI0_SECRET_VAULT_HELPER?.trim();
+  if (envHelper) {
+    candidates.push(envHelper);
+  }
+  if (appBundlePath) {
+    candidates.push(join(appBundlePath, 'Contents', 'MacOS', 'Hi0'));
+  }
+  for (const candidate of candidates) {
+    const st = lstatSafe(candidate);
+    if (st && !st.isSymbolicLink() && st.isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function buildDetachedMacCleanupScript(
+  options: DetachedMacCleanupScriptOptions = {},
+): string {
+  const initialDelaySec =
+    typeof options.initialDelaySec === 'number' &&
+    Number.isFinite(options.initialDelaySec) &&
+    options.initialDelaySec >= 0
+      ? options.initialDelaySec
+      : DEFAULT_DETACHED_INITIAL_DELAY_SEC;
+  const pollIntervalSec =
+    typeof options.pollIntervalSec === 'number' &&
+    Number.isFinite(options.pollIntervalSec) &&
+    options.pollIntervalSec > 0
+      ? options.pollIntervalSec
+      : DEFAULT_DETACHED_POLL_INTERVAL_SEC;
+  const gracefulIterations =
+    typeof options.gracefulIterations === 'number' &&
+    Number.isInteger(options.gracefulIterations) &&
+    options.gracefulIterations >= 1
+      ? options.gracefulIterations
+      : DEFAULT_DETACHED_GRACEFUL_ITERATIONS;
+  const killWaitIterations =
+    typeof options.killWaitIterations === 'number' &&
+    Number.isInteger(options.killWaitIterations) &&
+    options.killWaitIterations >= 0
+      ? options.killWaitIterations
+      : DEFAULT_DETACHED_KILL_WAIT_ITERATIONS;
+  const osascriptBin = shellToken(options.osascriptPath?.trim() || '/usr/bin/osascript');
+
   return [
     '#!/bin/sh',
     'SHELL_PID="$1"',
     'APP_BUNDLE="$2"',
     'DATA_DIR="$3"',
     'SELF="$4"',
-    'sleep 0.7',
+    `sleep ${initialDelaySec}`,
     'if [ -n "$SHELL_PID" ] && [ "$SHELL_PID" -gt 1 ] 2>/dev/null; then',
     '  kill -TERM "$SHELL_PID" 2>/dev/null || true',
     '  i=0',
-    '  while [ "$i" -lt 32 ]; do',
+    `  while [ "$i" -lt ${gracefulIterations} ]; do`,
     '    kill -0 "$SHELL_PID" 2>/dev/null || break',
-    '    sleep 0.25',
+    `    sleep ${pollIntervalSec}`,
     '    i=$((i + 1))',
     '  done',
+    '  if kill -0 "$SHELL_PID" 2>/dev/null; then',
+    '    kill -KILL "$SHELL_PID" 2>/dev/null || true',
+    '    k=0',
+    `    while [ "$k" -lt ${killWaitIterations} ]; do`,
+    '      kill -0 "$SHELL_PID" 2>/dev/null || break',
+    `      sleep ${pollIntervalSec}`,
+    '      k=$((k + 1))',
+    '    done',
+    '  fi',
+    '  if kill -0 "$SHELL_PID" 2>/dev/null; then',
+    '    rm -f "$SELF" 2>/dev/null || true',
+    '    exit 1',
+    '  fi',
     'fi',
+    'STATUS=0',
     'if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ]; then',
-    '  rm -rf "$DATA_DIR" 2>/dev/null || true',
+    '  rm -rf "$DATA_DIR" || STATUS=1',
     'fi',
     'if [ -n "$APP_BUNDLE" ] && [ -d "$APP_BUNDLE" ] && [ ! -L "$APP_BUNDLE" ]; then',
-    '  mv "$APP_BUNDLE" "$HOME/.Trash/Hi0-$(date +%s).app" 2>/dev/null || true',
+    '  APP_PARENT=$(dirname "$APP_BUNDLE")',
+    '  TRASH_DIR="$HOME/.Trash"',
+    '  TRASH_DEST="$TRASH_DIR/Hi0-$(date +%s)-$$.app"',
+    '  if [ ! -e "$TRASH_DIR" ] && [ ! -L "$TRASH_DIR" ]; then',
+    '    mkdir -p "$TRASH_DIR" || STATUS=1',
+    '  fi',
+    '  if [ -w "$APP_PARENT" ] && [ -w "$APP_BUNDLE" ] && [ -d "$TRASH_DIR" ] && [ ! -L "$TRASH_DIR" ] && [ -w "$TRASH_DIR" ] && [ ! -e "$TRASH_DEST" ] && [ ! -L "$TRASH_DEST" ]; then',
+    '    mv "$APP_BUNDLE" "$TRASH_DEST" || STATUS=1',
+    '  else',
+    `    ${osascriptBin} - "$APP_BUNDLE" "$TRASH_DIR" "$TRASH_DEST" <<'APPLESCRIPT' || STATUS=1`,
+    'on run argv',
+    '  set qApp to quoted form of (item 1 of argv)',
+    '  set qTrashDir to quoted form of (item 2 of argv)',
+    '  set qTrashDest to quoted form of (item 3 of argv)',
+    '  set trashCmd to "set -e" & linefeed',
+    '  set trashCmd to trashCmd & "APP_BUNDLE=" & qApp & linefeed',
+    '  set trashCmd to trashCmd & "TRASH_DIR=" & qTrashDir & linefeed',
+    '  set trashCmd to trashCmd & "TRASH_DEST=" & qTrashDest & linefeed',
+    '  set trashCmd to trashCmd & "case \\"$APP_BUNDLE\\" in *.app) ;; *) exit 1 ;; esac" & linefeed',
+    '  set trashCmd to trashCmd & "[ ! -L \\"$APP_BUNDLE\\" ] && [ -d \\"$APP_BUNDLE\\" ]" & linefeed',
+    '  set trashCmd to trashCmd & "[ ! -L \\"$TRASH_DIR\\" ] && [ -d \\"$TRASH_DIR\\" ]" & linefeed',
+    '  set trashCmd to trashCmd & "[ ! -e \\"$TRASH_DEST\\" ] && [ ! -L \\"$TRASH_DEST\\" ]" & linefeed',
+    '  set trashCmd to trashCmd & "mv \\"$APP_BUNDLE\\" \\"$TRASH_DEST\\"" & linefeed',
+    '  do shell script trashCmd with administrator privileges',
+    'end run',
+    'APPLESCRIPT',
+    '  fi',
     'fi',
     'rm -f "$SELF" 2>/dev/null || true',
+    'exit "$STATUS"',
     '',
   ].join('\n');
 }
@@ -1203,6 +1334,53 @@ export async function executeUninstall(
     }
   }
 
+  // 4b. macOS Keychain secrets (must run before scheduling bundle Trash, which moves the helper binary)
+  if (removeAppData && platform === 'darwin') {
+    const vaultHelperPath = resolveMacKeychainVaultHelperPath(env, plan.appBundlePath);
+    if (!vaultHelperPath) {
+      steps.push({
+        id: 'keychain-secrets',
+        status: 'skipped',
+        detail: 'No macOS Keychain vault helper found',
+      });
+    } else if (dryRun) {
+      steps.push({
+        id: 'keychain-secrets',
+        status: 'dry_run',
+        detail: `Would delete macOS Keychain secrets (${MACOS_KEYCHAIN_VAULT_ACCOUNTS.join(', ')})`,
+      });
+    } else {
+      const defaultDataDir = resolve(getDefaultBaseDataDir({ platform, homeDir }));
+      const isCustomDataDir =
+        Boolean(primaryDataDir) &&
+        normalizeComparablePath(primaryDataDir, platform) !==
+          normalizeComparablePath(defaultDataDir, platform);
+      const dataDirArgs = isCustomDataDir && primaryDataDir ? ['--data-dir', primaryDataDir] : [];
+      const keychainErrors: string[] = [];
+      for (const account of MACOS_KEYCHAIN_VAULT_ACCOUNTS) {
+        const delRes = await execFn(
+          vaultHelperPath,
+          ['--hi0-vault', 'delete', account, ...dataDirArgs],
+          MACOS_KEYCHAIN_DELETE_TIMEOUT_MS,
+        );
+        if (!delRes.ok) {
+          keychainErrors.push(
+            `${account}: ${delRes.error || delRes.stderr || 'Keychain deletion failed'}`,
+          );
+        }
+      }
+      if (keychainErrors.length > 0) errors.push(...keychainErrors);
+      steps.push({
+        id: 'keychain-secrets',
+        status: keychainErrors.length > 0 ? 'error' : 'removed',
+        detail:
+          keychainErrors.length > 0
+            ? `Keychain cleanup errors: ${keychainErrors.join('; ')}`
+            : `Removed macOS Keychain secrets (${MACOS_KEYCHAIN_VAULT_ACCOUNTS.join(', ')})`,
+      });
+    }
+  }
+
   // 5. Move macOS Hi0.app bundle to Trash and quit shell
   let willQuit = false;
   if (removeAppBundle) {
@@ -1215,30 +1393,40 @@ export async function executeUninstall(
             ? 'No installed Hi0.app bundle found in /Applications'
             : 'Remove the app using Windows Settings -> Installed Apps or delete the portable folder',
       });
-    } else if (dryRun) {
-      steps.push({
-        id: 'app-bundle',
-        status: 'dry_run',
-        detail: `Would move ${plan.appBundlePath} to Trash and quit Hi0`,
-      });
     } else {
-      const parsedPid =
-        deps.shellPid ??
-        (env.HI0_SHELL_PID && /^\d+$/.test(env.HI0_SHELL_PID.trim())
-          ? Number(env.HI0_SHELL_PID.trim())
-          : null);
-      const spawnCleanup = deps.spawnDetachedCleanupFn ?? defaultSpawnDetachedMacCleanup;
-      spawnCleanup({
-        shellPid: parsedPid,
-        appBundlePath: plan.appBundlePath,
-        baseDataDir: removeAppData ? primaryDataDir : null,
-      });
-      willQuit = true;
-      steps.push({
-        id: 'app-bundle',
-        status: 'removed',
-        detail: `Scheduled moving ${plan.appBundlePath} to Trash and exiting Hi0`,
-      });
+      const bundleDirectlyWritable = isMacAppBundleDirectlyWritable(
+        plan.appBundlePath,
+        deps.isPathWritableFn,
+      );
+      if (dryRun) {
+        steps.push({
+          id: 'app-bundle',
+          status: 'dry_run',
+          detail: bundleDirectlyWritable
+            ? `Would move ${plan.appBundlePath} to Trash and quit Hi0`
+            : `Would move ${plan.appBundlePath} to Trash (administrator privileges required) and quit Hi0`,
+        });
+      } else {
+        const parsedPid =
+          deps.shellPid ??
+          (env.HI0_SHELL_PID && /^\d+$/.test(env.HI0_SHELL_PID.trim())
+            ? Number(env.HI0_SHELL_PID.trim())
+            : null);
+        const spawnCleanup = deps.spawnDetachedCleanupFn ?? defaultSpawnDetachedMacCleanup;
+        spawnCleanup({
+          shellPid: parsedPid,
+          appBundlePath: plan.appBundlePath,
+          baseDataDir: removeAppData ? primaryDataDir : null,
+        });
+        willQuit = true;
+        steps.push({
+          id: 'app-bundle',
+          status: 'removed',
+          detail: bundleDirectlyWritable
+            ? `Scheduled moving ${plan.appBundlePath} to Trash and exiting Hi0`
+            : `Scheduled moving ${plan.appBundlePath} to Trash (administrator privileges required; macOS will prompt for approval) and exiting Hi0`,
+        });
+      }
     }
   }
 

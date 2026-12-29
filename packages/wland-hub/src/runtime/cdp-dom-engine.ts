@@ -1610,9 +1610,146 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
   SENSITIVE_RECTS_PROBE_EXPRESSION,
 );
 
-export function buildSensitiveRectsProbeExpression(fullPage: boolean): string {
-  return `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(${Boolean(fullPage)})`;
-}
+/**
+ * Isolated-world visual-coordinate-to-DOM semantic grounding helper.
+ * Given logical viewport `(rawX, rawY)` from the live video stream or screenshot,
+ * pierces open shadow roots and same-origin iframes to snap onto compact interactive
+ * DOM controls (filtering out `<canvas>` / `<video>` so drawing & canvas games stay pixel-exact),
+ * returning exact control center, bounding box, accessible name, and password/card secret status.
+ */
+export const VISUAL_POINT_GROUND_EXPRESSION = `(rawX, rawY, snapRadius = 12) => {
+  ${DOM_DEEP_TRAVERSAL_SNIPPET}
+  ${DOM_SECRET_FIELD_CHECK_HELPER}
+  const INTERACTIVE_SEL =
+    'button, a[href], input, textarea, select, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"], [role="combobox"], [role="textbox"], [role="searchbox"], [tabindex]:not([tabindex="-1"])';
+  const hitDeepPoint = (px, py) => {
+    let doc = document;
+    let lx = px;
+    let ly = py;
+    let ox = 0;
+    let oy = 0;
+    let el = null;
+    for (let depth = 0; depth < MAX_TRAVERSE_DEPTH && doc; depth += 1) {
+      const hit = typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(lx, ly) : null;
+      if (!hit || hit === el) break;
+      el = hit;
+      if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+        const inner = el.shadowRoot.elementFromPoint(lx, ly);
+        if (inner && inner !== el) {
+          el = inner;
+          continue;
+        }
+      }
+      const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        try {
+          if (el.contentDocument) {
+            const off = getFrameContentOffset(el);
+            ox += off.x;
+            oy += off.y;
+            lx -= off.x;
+            ly -= off.y;
+            doc = el.contentDocument;
+            continue;
+          }
+        } catch {}
+      }
+      break;
+    }
+    return { el, ox, oy };
+  };
+  const extractAccessibleName = (ctrl) => {
+    const raw =
+      ctrl.getAttribute?.('aria-label') ||
+      ctrl.getAttribute?.('title') ||
+      ctrl.getAttribute?.('placeholder') ||
+      ctrl.getAttribute?.('alt') ||
+      (typeof ctrl.innerText === 'string' && ctrl.innerText.trim() ? ctrl.innerText : '') ||
+      (typeof ctrl.textContent === 'string' && ctrl.textContent.trim() ? ctrl.textContent : '') ||
+      (ctrl.tagName === 'INPUT' ? ctrl.getAttribute?.('value') || '' : '');
+    return String(raw || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+  };
+  const inspectHit = (px, py) => {
+    const { el, ox, oy } = hitDeepPoint(px, py);
+    if (!el || typeof el.tagName !== 'string') return { kind: 'miss' };
+    const tag = el.tagName.toUpperCase();
+    const ctrl = typeof el.closest === 'function' ? el.closest(INTERACTIVE_SEL) : null;
+    if (!ctrl) {
+      if (tag === 'CANVAS' || tag === 'VIDEO') {
+        return { kind: 'canvas', tag: tag.toLowerCase() };
+      }
+      return { kind: 'miss' };
+    }
+    const ctrlTag = ctrl.tagName.toLowerCase();
+    if (ctrlTag === 'canvas' || ctrlTag === 'video') {
+      return { kind: 'canvas', tag: ctrlTag };
+    }
+    const win = (ctrl.ownerDocument && ctrl.ownerDocument.defaultView) || window;
+    const cs = win.getComputedStyle(ctrl);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity || '1') <= 0.04) {
+      return { kind: 'miss' };
+    }
+    const r = ctrl.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.width > 480 || r.height > 180) {
+      return { kind: 'miss' };
+    }
+    const left = Math.round(r.left + ox);
+    const top = Math.round(r.top + oy);
+    const width = Math.round(r.width);
+    const height = Math.round(r.height);
+    const role = (ctrl.getAttribute?.('role') || ctrlTag).toLowerCase();
+    const inputType =
+      ctrlTag === 'input'
+        ? String(ctrl.getAttribute?.('type') || ctrl.type || 'text').toLowerCase()
+        : undefined;
+    const secretCheck = classifyDomSecretElement(ctrl);
+    return {
+      kind: 'control',
+      tag: ctrlTag,
+      role,
+      name: extractAccessibleName(ctrl),
+      cx: Math.round(left + width / 2),
+      cy: Math.round(top + height / 2),
+      left,
+      top,
+      width,
+      height,
+      ...(inputType ? { inputType } : {}),
+      ...(secretCheck.protected ? { protectedSecret: true } : {}),
+    };
+  };
+  const direct = inspectHit(rawX, rawY);
+  if (direct.kind === 'control' || direct.kind === 'canvas') {
+    return { ...direct, inside: true };
+  }
+  const r = Math.max(0, Math.min(20, Math.round(Number(snapRadius) || 0)));
+  if (r <= 0) return direct;
+  const offsets = [
+    [r, 0], [-r, 0], [0, r], [0, -r],
+    [Math.round(r * 0.7), Math.round(r * 0.7)],
+    [-Math.round(r * 0.7), Math.round(r * 0.7)],
+    [Math.round(r * 0.7), -Math.round(r * 0.7)],
+    [-Math.round(r * 0.7), -Math.round(r * 0.7)],
+  ];
+  let best = null;
+  let bestDist = Infinity;
+  for (const [dx, dy] of offsets) {
+    const cand = inspectHit(rawX + dx, rawY + dy);
+    if (cand.kind === 'control') {
+      const dist = Math.hypot(cand.cx - rawX, cand.cy - rawY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = cand;
+      }
+    }
+  }
+  return best ? { ...best, inside: false } : direct;
+}`;
+
+export const VISUAL_POINT_GROUND_HELPER_KEY = buildCdpHelperKey(
+  '__hi0VisualPointGround',
+  VISUAL_POINT_GROUND_EXPRESSION,
+);
 
 export const KEY_CODE_MAP: Record<string, { code: string; key: string; keyCode: number }> = {
   Enter: { code: 'Enter', key: 'Enter', keyCode: 13 },

@@ -8,12 +8,16 @@ import type { Duplex } from 'node:stream';
 import { SETTINGS_OPEN_TARGETS } from '@hi0/protocol';
 import {
   applySubtitleStylePatch,
+  buildBootstrapSystemInstruction,
+  BOOTSTRAP_IDENTITY_TOOL,
   buildDeliverableMarkdownFilename,
   buildGroundedFallbackHi0UiDocument,
   buildHi0SystemSettingsParametersSchema,
+  buildLiveVoiceSystemInstruction,
   buildRecallHistoryParametersSchema,
   buildRememberPreferenceParametersSchema,
   buildSynthesizeIntelligentUiParametersSchema,
+  classifyNonRetryableLiveError,
   compileStreamingHi0Ui,
   composeIntelligentUiSynthesisInstructions,
   composeInteractiveHtmlAppInstructions,
@@ -34,6 +38,8 @@ import {
   LivePreconnectPool,
   inferIntelligentUiSynthesisMode,
   INTERACTIVE_HTML_APP_CSP,
+  isNonRetryableCloseCode,
+  isNonRetryableErrorMessage,
   ManagedDuplexSidecar,
   matchInstantLiveSystemReflex,
   normalizeLiveVisualOutputInput,
@@ -2424,7 +2430,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     }
   });
 
-  it('smokeTestInteractiveHtmlApp pre-warms two default workers with synchronous refill, isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+  it('smokeTestInteractiveHtmlApp pre-warms two default workers, prefers ready workers, scales burst refill up to 6 and resets when spaced, isolates single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
     const listSmokeWorkerPids = async (): Promise<number[]> => {
       const psOutput = await new Promise<string>((resolve) => {
         execFile(
@@ -2452,9 +2458,9 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       disposeSmokeTestWorkerPool();
 
       // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
-      //    back-to-back checkouts stay isolated while consuming pre-warmed workers with sync refill
+      //    single checkout maintains 2 workers while keeping 1 pre-warmed worker ready
       warmSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 200));
 
       const initialStandbyPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
       if (process.platform !== 'win32') {
@@ -2477,6 +2483,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
       assert.equal(mutatorCheck.ok, true);
 
+      let firstRefillPids: number[] = [];
       if (process.platform !== 'win32') {
         const afterFirstPids = await listSmokeWorkerPids();
         assert.equal(
@@ -2492,8 +2499,16 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
           1,
           `Expected first checkout to consume 1 pre-warmed worker and keep 1 warm standby ready (initial: ${initialStandbyPids.join(', ')}, after first: ${afterFirstPids.join(', ')})`,
         );
+        firstRefillPids = afterFirstPids.filter((pid) => !initialStandbyPids.includes(pid));
+        assert.equal(
+          firstRefillPids.length,
+          1,
+          `Expected 1 newly spawned refill worker after first checkout, found: ${firstRefillPids.join(', ')}`,
+        );
       }
 
+      // 2. Back-to-back checkout within the burst window stays isolated, prefers the remaining
+      //    ready pre-warmed worker over the newly spawned refill worker, and scales pool up to 6
       const verifierHtml = [
         '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
         '<script>',
@@ -2510,8 +2525,8 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         const afterSecondPids = await listSmokeWorkerPids();
         assert.equal(
           afterSecondPids.length,
-          2,
-          `Expected synchronous refill to maintain 2 standby workers after second checkout, found: ${afterSecondPids.join(', ')}`,
+          6,
+          `Expected rapid burst checkout to scale standby pool to max size 6, found: ${afterSecondPids.join(', ')}`,
         );
         const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
           afterSecondPids.includes(pid),
@@ -2519,11 +2534,30 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         assert.equal(
           remainingInitialAfterSecond.length,
           0,
-          `Expected back-to-back checkouts to consume both pre-warmed workers without cold fallback (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+          `Expected back-to-back checkouts to consume both ready pre-warmed workers (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+        );
+        assert.equal(
+          afterSecondPids.includes(firstRefillPids[0]!),
+          true,
+          `Expected ready-first checkout to keep the newly spawned refill worker (${firstRefillPids[0]}) in standby while consuming the ready pre-warmed worker`,
         );
       }
 
-      // 2. Cold-spawn fallback when pool is empty and under concurrent burst
+      // 3. Once checkout spacing exceeds the burst window, refill target resets to 2 (does not
+      //    spawn a 6th replacement worker when 5 ready standby workers remain)
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const spacedCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
+      assert.equal(spacedCheck.ok, true, spacedCheck.error);
+      if (process.platform !== 'win32') {
+        const afterSpacedPids = await listSmokeWorkerPids();
+        assert.equal(
+          afterSpacedPids.length,
+          5,
+          `Expected spaced checkout after burst window to reset refill target to 2 without refilling back to 6, found: ${afterSpacedPids.join(', ')}`,
+        );
+      }
+
+      // 4. Cold-spawn fallback when pool is empty and under concurrent burst
       disposeSmokeTestWorkerPool();
       const burstOkHtml =
         '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
@@ -2541,7 +2575,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.match(r2.error ?? '', /script line 2/);
       assert.equal(r3.ok, true);
 
-      // 3. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
+      // 5. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
       warmSmokeTestWorkerPool();
       disposeSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -3020,6 +3054,168 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.equal(closedEvents[0].closeKind, 'abnormal');
       assert.equal(closedEvents[0].code, 1011);
     }
+  });
+
+  it('rolls back WebRTC switchVoice non-fatally on HTTP 503 without closing the active call', async () => {
+    const apiKey = 'AIzaSyWebRtcSwitch503Secret';
+    let postCount = 0;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_503_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (postCount === 2) {
+          return new Response(
+            JSON.stringify({
+              error: { message: `Service Unavailable (key=${apiKey})` },
+            }),
+            {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            },
+          );
+        }
+        return new Response(JSON.stringify({ id: 'int_rtc_503_2', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey,
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_503', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_503', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+
+    const failedOk = await transport.switchVoice('Puck');
+    assert.equal(failedOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(renegotiates.length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    const errorEvents = events.filter((e) => e.type === 'audio.error');
+    assert.equal(errorEvents.length, 1);
+    if (errorEvents[0]?.type === 'audio.error') {
+      assert.equal(errorEvents[0].error.includes(apiKey), false);
+    }
+
+    // Retrying once upstream recovers must succeed cleanly on the same session
+    const retryOk = await transport.switchVoice('Puck');
+    assert.equal(retryOk, true);
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.currentVoiceName, 'Puck');
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]?.interactionId, 'int_rtc_503_2');
+    assert.equal(renegotiates[0]?.voice, 'Puck');
+  });
+
+  it('exits silently without closing WebSocket fallback when resetWebRtcBridgeOnly runs during in-flight WebRTC switchVoice', async () => {
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      hooks.onJson((msg) => {
+        if (msg.event_type === 'interaction.create') {
+          peer.sendJson({ interaction_id: 'v1_ws_fb_after_rtc_sw', event_type: 'interaction.created' });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    let postCount = 0;
+    let releaseSecondFetch: (() => void) | null = null;
+    const fetchMock: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/interactions')) {
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ id: 'int_rtc_fb_race_1', status: 'idle' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseSecondFetch = resolve;
+        });
+        return new Response(JSON.stringify({ id: 'int_rtc_fb_race_stale', status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected url' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyWebRtcFallbackRaceKey',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+    assert.equal(transport.state, 'connected');
+
+    const switchPromise = transport.switchVoice('Puck');
+    await waitForCondition(
+      () => releaseSecondFetch !== null,
+      1_500,
+      'in-flight WebRTC switchVoice fetch started',
+    );
+
+    // Concurrent fallback resets WebRTC bridge and attaches WebSocket transport
+    transport.resetWebRtcBridgeOnly();
+    await transport.attach(
+      { sessionId: 'msess_rtc_fb_race', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_rtc_fb_race', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.transportKind, 'websocket');
+
+    // Stale WebRTC prepare settles after fallback -> must exit silently
+    releaseSecondFetch!();
+    const switchOk = await switchPromise;
+    assert.equal(switchOk, false);
+    assert.equal(transport.state, 'connected');
+    assert.equal(transport.connected, true);
+    assert.equal(transport.transportKind, 'websocket');
+    assert.equal(transport.currentVoiceName, 'Aoede');
+    assert.equal(events.filter((e) => e.type === 'audio.error').length, 0);
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, 0);
+    assert.equal(renegotiates.length, 0);
   });
 
   it('overlaps WebSocket dialing with parallel lightweight metadata in attach, reconnect, and voice switch, and delivers legacy stageFrame asynchronously', async () => {
@@ -4971,5 +5167,854 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     } finally {
       pool.dispose();
     }
+  });
+
+  it('classifies non-retryable Gemini auth and permission errors while keeping transient errors retryable', () => {
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'API key not valid. Please pass a valid API key.' }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        code: 1008,
+        message: 'WebSocket closed during setup (1008: API key not valid)',
+      }),
+      { code: 'invalid_api_key', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 401' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ code: 4401, message: 'Unauthorized' }),
+      { code: 'unauthorized', wsCloseCode: 4401 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 403' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({ message: 'PERMISSION_DENIED: model not enabled' }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(
+      classifyNonRetryableLiveError({
+        message: 'WebSocket closed during setup (1008: code 1008)',
+      }),
+      { code: 'forbidden', wsCloseCode: 4403 },
+    );
+    assert.deepEqual(classifyNonRetryableLiveError({ code: 1008, message: '' }), {
+      code: 'forbidden',
+      wsCloseCode: 4403,
+    });
+    assert.equal(
+      isNonRetryableErrorMessage('WebSocket closed during setup (1008: code 1008)'),
+      true,
+    );
+    assert.equal(isNonRetryableCloseCode(1008, ''), true);
+    assert.equal(isNonRetryableCloseCode(4001, ''), true);
+    assert.equal(isNonRetryableCloseCode(4003, ''), true);
+    assert.equal(isNonRetryableCloseCode(4401, ''), true);
+    assert.equal(isNonRetryableCloseCode(4403, ''), true);
+
+    assert.equal(
+      classifyNonRetryableLiveError({ message: 'Unexpected server response: 503' }),
+      null,
+    );
+    assert.equal(classifyNonRetryableLiveError({ code: 1006, message: 'ECONNRESET' }), null);
+    assert.equal(classifyNonRetryableLiveError({ code: 1011, message: 'Internal error' }), null);
+    assert.equal(isNonRetryableErrorMessage('Unexpected server response: 503'), false);
+    assert.equal(isNonRetryableCloseCode(1011, 'handshake timeout'), false);
+  });
+
+  it('fences WebRTC DataChannel events by bridge attachment, handshakeEpoch, and terminal interaction_id', async () => {
+    let createCount = 0;
+    const fetchMock: typeof fetch = async () => {
+      createCount += 1;
+      return new Response(
+        JSON.stringify({ id: `int_fence_${createCount}`, status: 'idle' }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    };
+
+    const renegotiations: Array<{ interactionId: string; model: string; voice: string }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      onWebRtcRenegotiate: (payload) => renegotiations.push(payload),
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFenceKey_01',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+    });
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    const prep1 = await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_fence', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_fence', isRunning: false, recentMessages: [] }),
+    );
+    assert.equal(prep1.interactionId, 'int_fence_1');
+
+    // Bridge is not yet attached -> external upstream events must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_1',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Attach epoch 1 bridge
+    const sentEpoch1: Record<string, unknown>[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch1.push(payload);
+        return true;
+      },
+      { handshakeEpoch: 1 },
+    );
+
+    // Trigger voice switch -> prepares int_fence_2 and detaches bridge until renegotiation completes
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(renegotiations.length, 1);
+    assert.equal(renegotiations[0]?.interactionId, 'int_fence_2');
+
+    // While bridge is detached during renegotiation, late terminal events must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_1',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Attach epoch 2 bridge
+    const sentEpoch2: Record<string, unknown>[] = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch2.push(payload);
+        return true;
+      },
+      { emitReady: false, handshakeEpoch: 2 },
+    );
+
+    // Stale attach with epoch 1 must NOT rebind the bridge
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentEpoch1.push(payload);
+        return true;
+      },
+      { emitReady: false, handshakeEpoch: 1 },
+    );
+    transport.notifySystemEvent('[Check] active epoch 2 sender');
+    assert.equal(sentEpoch2.length, 1);
+    assert.equal(sentEpoch1.length, 0);
+
+    // Stale epoch 1 event must be ignored
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.completed', interaction_id: 'int_fence_2' },
+      { handshakeEpoch: 1 },
+    );
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Mismatched terminal interaction_id must be ignored for all terminal event variants
+    for (const termType of [
+      'interaction.completed',
+      'interaction.cancelled',
+      'interaction.canceled',
+    ]) {
+      transport.handleExternalUpstreamEvent(
+        { event_type: termType, interaction_id: 'int_fence_1' },
+        { handshakeEpoch: 2 },
+      );
+    }
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // interaction.requires_reconnection detaches the bridge and triggers onWebRtcRenegotiate
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.requires_reconnection' },
+      { handshakeEpoch: 2, interactionId: 'int_fence_2' },
+    );
+    assert.equal(renegotiations.length, 2);
+    assert.equal(renegotiations[1]?.interactionId, 'int_fence_2');
+
+    // Late terminal event with same interaction_id while bridge is detached must be ignored
+    transport.handleExternalUpstreamEvent({
+      event_type: 'interaction.completed',
+      interaction_id: 'int_fence_2',
+    });
+    assert.equal(events.some((e) => e.type === 'audio.closed'), false);
+
+    // Re-attach epoch 3 bridge and verify matching epoch + interaction_id closes cleanly
+    transport.attachWebRtcDataChannelBridge(() => true, { emitReady: false, handshakeEpoch: 3 });
+    transport.handleExternalUpstreamEvent(
+      { event_type: 'interaction.completed', interaction_id: 'int_fence_2' },
+      { handshakeEpoch: 3, interactionId: 'int_fence_2' },
+    );
+    assert.ok(
+      events.some((e) => e.type === 'audio.closed' && e.closeKind === 'clean'),
+      'Matching epoch and interaction_id terminal event must emit audio.closed cleanly',
+    );
+    await transport.detach();
+  });
+
+  it('gates WebRTC sends on interaction.requires_reconnection, queues critical function_result and input events in a bounded queue, drops video frames, and flushes on reconnect', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_reneg_gate_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool!: (val: Record<string, unknown>) => void;
+    const renegotiates: Array<{ interactionId: string }> = [];
+    const dc1Payloads: Array<Record<string, unknown>> = [];
+    const dc2Payloads: Array<Record<string, unknown>> = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeRenegGateKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (info) => renegotiates.push({ interactionId: info.interactionId }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_reneg_gate',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_reneg_gate',
+          status: 'idle',
+        }),
+        uiObserve: () =>
+          new Promise<Record<string, unknown>>((resolve) => {
+            resolveTool = resolve;
+          }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_reneg_gate', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_reneg_gate', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc1Payloads.push(payload);
+        return true;
+      },
+      { maxMessageSize: 65_536 },
+    );
+    assert.equal(transport.connected, true);
+
+    // Start a tool call before renegotiation begins
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_inflight_1',
+      name: 'ui_observe',
+      arguments: { query: 'status' },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Upstream requests routine reconnection -> hub must immediately pause WebRTC emission
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]?.interactionId, 'int_reneg_gate_1');
+    assert.equal(transport.state, 'connecting');
+    assert.equal(transport.connected, false);
+
+    // Video frames during renegotiation must be dropped (never sent or queued)
+    const videoSent = transport.sendVideoFrame(
+      {
+        mimeType: 'image/jpeg',
+        data: Buffer.from('tiny-jpeg-bytes').toString('base64'),
+      },
+      { force: true },
+    );
+    assert.equal(videoSent, false);
+
+    // Complete in-flight tool call during renegotiation -> queued, NOT sent on old DC
+    resolveTool({ ok: true, elements: ['btn_ok'] });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Mid-session input during renegotiation -> queued, NOT sent on old DC
+    assert.equal(transport.sendMidSessionInput('User follow-up during reconnect', 'queue'), true);
+    assert.equal(dc1Payloads.length, 0, 'Old DataChannel must receive zero payloads after requires_reconnection');
+
+    // Replacement DataChannel opens -> queued function_result and input flush in FIFO order
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc2Payloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 65_536 },
+    );
+    assert.equal(transport.connected, true);
+    assert.equal(dc2Payloads.length, 2);
+    assert.equal(dc2Payloads[0]?.event_type, 'function_result');
+    assert.equal(dc2Payloads[0]?.call_id, 'call_inflight_1');
+    assert.equal(dc2Payloads[1]?.event_type, 'input');
+
+    // Bounded queue test: push > 32 inputs during renegotiation -> capped at 32 newest items
+    transport.handleExternalUpstreamEvent({ event_type: 'interaction.requires_reconnection' });
+    for (let i = 0; i < 40; i += 1) {
+      assert.equal(transport.sendMidSessionInput(`queued-msg-${i}`, 'queue'), true);
+    }
+    const dc3Payloads: Array<Record<string, unknown>> = [];
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        dc3Payloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 65_536 },
+    );
+    assert.equal(dc3Payloads.length, 32);
+    const firstFlushedText = (dc3Payloads[0]?.content as Array<{ text: string }>)[0]?.text;
+    const lastFlushedText = (dc3Payloads[31]?.content as Array<{ text: string }>)[0]?.text;
+    assert.equal(firstFlushedText, 'queued-msg-8');
+    assert.equal(lastFlushedText, 'queued-msg-39');
+
+    await transport.detach();
+  });
+
+  it('enforces negotiated SCTP byte budgets for 70,117-byte function_result, oversized input, and oversized video frames', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_sctp_budget_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const hugeBody = 'A'.repeat(70_117);
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeBudgetKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_budget',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_budget',
+          status: 'idle',
+        }),
+        uiObserve: async () => ({ ok: true, huge: hugeBody }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_budget', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_budget', isRunning: false, recentMessages: [] }),
+    );
+    // Attach without explicit maxMessageSize -> uses safe default margin below 65,536 bytes
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      sentPayloads.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_huge_1',
+      name: 'ui_observe',
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(sentPayloads.length, 1);
+    const fnPayload = sentPayloads[0]!;
+    assert.equal(fnPayload.event_type, 'function_result');
+    assert.equal(fnPayload.call_id, 'call_huge_1');
+    const serializedFnBytes = Buffer.byteLength(JSON.stringify(fnPayload), 'utf8');
+    assert.ok(
+      serializedFnBytes < 65_536,
+      `Compacted function_result (${serializedFnBytes}B) must fit strictly below 65,536B default margin`,
+    );
+    const parsedResult = JSON.parse(String(fnPayload.result)) as Record<string, unknown>;
+    assert.equal(parsedResult.truncated, true);
+    assert.equal(parsedResult.ok, true);
+    assert.ok(typeof parsedResult.originalBytes === 'number' && parsedResult.originalBytes > 70_000);
+
+    // Re-attach with a tighter negotiated SCTP limit (16,384 bytes)
+    sentPayloads.length = 0;
+    transport.attachWebRtcDataChannelBridge(
+      (payload) => {
+        sentPayloads.push(payload);
+        return true;
+      },
+      { emitReady: false, maxMessageSize: 16_384 },
+    );
+
+    // Oversized input text must be truncated to fit <= 16,384 bytes
+    assert.equal(transport.sendMidSessionInput('B'.repeat(25_000), 'queue'), true);
+    assert.equal(sentPayloads.length, 1);
+    const inputPayload = sentPayloads[0]!;
+    assert.equal(inputPayload.event_type, 'input');
+    const serializedInputBytes = Buffer.byteLength(JSON.stringify(inputPayload), 'utf8');
+    assert.ok(serializedInputBytes <= 16_384, `Input payload (${serializedInputBytes}B) must fit <= 16,384B`);
+    const truncatedText = (inputPayload.content as Array<{ text: string }>)[0]?.text ?? '';
+    assert.ok(truncatedText.endsWith('... [truncated]'));
+
+    // Oversized video frame exceeding 16,384 bytes must be dropped cleanly
+    sentPayloads.length = 0;
+    const oversizedVideoSent = transport.sendVideoFrame(
+      {
+        mimeType: 'image/jpeg',
+        data: Buffer.alloc(15_000, 0x42).toString('base64'), // ~20,000 base64 bytes > 16,384
+      },
+      { force: true },
+    );
+    assert.equal(oversizedVideoSent, false);
+    assert.equal(sentPayloads.length, 0);
+
+    await transport.detach();
+  });
+
+  it('preserves executeToolCall cancellation guards so cancelled tool calls do not flush stale results after renegotiation', async () => {
+    const fetchMock: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'int_cancel_guard_1', status: 'idle' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    let resolveTool!: (val: Record<string, unknown>) => void;
+    const sentPayloads: Array<Record<string, unknown>> = [];
+
+    const transport = new GeminiLiveDuplexTransport({
+      model: 'gemini-live-1',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeCancelKey',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'msess_cancel',
+          action: 'dispatched' as const,
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'msess_cancel',
+          status: 'idle',
+        }),
+        uiObserve: () =>
+          new Promise<Record<string, unknown>>((resolve) => {
+            resolveTool = resolve;
+          }),
+      },
+    });
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'msess_cancel', voiceName: 'Aoede' },
+      () => ({ sessionId: 'msess_cancel', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge((payload) => {
+      sentPayloads.push(payload);
+      return true;
+    });
+
+    transport.handleExternalUpstreamEvent({
+      event_type: 'function_call',
+      call_id: 'call_cancelled_1',
+      name: 'ui_observe',
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Detach cancels all in-flight tool calls
+    await transport.detach();
+    resolveTool({ ok: true, stale: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      sentPayloads.filter((p) => p.event_type === 'function_result').length,
+      0,
+      'Cancelled tool call must not emit function_result after detach',
+    );
+  });
+
+  it('exitBootstrapMode() swaps WebSocket session in place without audio.closed, removes BOOTSTRAP_IDENTITY_TOOL, switches to desktop instructions, and keeps bootstrap disabled across switchVoice, refreshSilentContext, and runBoundedReconnect', async () => {
+    const seenCreates: Record<string, unknown>[] = [];
+    const seenMsgsByConn: Array<Array<Record<string, unknown>>> = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      const msgs: Record<string, unknown>[] = [];
+      seenMsgsByConn.push(msgs);
+      hooks.onJson((msg) => {
+        msgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          seenCreates.push(msg);
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_boot_exit_${seenCreates.length}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-duplex-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      reconnectBaseDelayMs: 5,
+      reconnectMaxDelayMs: 10,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBootstrapExitWsTest',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transport.detach());
+
+    const events: ManagedDuplexAudioEvent[] = [];
+    transport.subscribe((ev) => events.push(ev));
+
+    await transport.attach({ sessionId: 'bootstrap_abc12345', voiceName: 'Aoede' }, () => ({
+      sessionId: 'bootstrap_abc12345',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(seenCreates.length, 1);
+
+    const hasIdentityTool = (createPayload: Record<string, unknown>): boolean => {
+      const tools = Array.isArray(createPayload.tools)
+        ? (createPayload.tools as Array<{ name?: string }>)
+        : [];
+      return tools.some((t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name);
+    };
+
+    const initialCreate = seenCreates[0]!;
+    assert.equal(hasIdentityTool(initialCreate), true);
+    assert.ok(
+      String(initialCreate.system_instruction).startsWith(buildBootstrapSystemInstruction('en')),
+      'Initial bootstrap session must use buildBootstrapSystemInstruction',
+    );
+
+    const closedBefore = events.filter((e) => e.type === 'audio.closed').length;
+    transport.setSessionId('main_session_1');
+
+    // First exitBootstrapMode() swaps in place via make-before-break
+    const exitedFirst = await transport.exitBootstrapMode();
+    assert.equal(exitedFirst, true);
+    assert.equal(transport.connected, true);
+    assert.equal(transport.currentInteractionId, 'int_boot_exit_2');
+    assert.equal(events.filter((e) => e.type === 'audio.closed').length, closedBefore);
+    assert.equal(seenCreates.length, 2);
+
+    const swappedCreate = seenCreates[1]!;
+    assert.equal(hasIdentityTool(swappedCreate), false);
+    assert.ok(
+      String(swappedCreate.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-duplex-1'),
+      ),
+      'Post-exit session must use buildLiveVoiceSystemInstruction',
+    );
+
+    await waitForCondition(
+      () => (seenMsgsByConn[0] ?? []).some((m) => m.event_type === 'interaction.complete'),
+      1_000,
+      'old bootstrap socket closed cleanly with interaction.complete',
+    );
+
+    // Second exitBootstrapMode() is strictly idempotent
+    const exitedSecond = await transport.exitBootstrapMode();
+    assert.equal(exitedSecond, false);
+    assert.equal(seenCreates.length, 2);
+
+    // Subsequent refreshSilentContext() stays out of bootstrap mode
+    const refreshed = await transport.refreshSilentContext();
+    assert.equal(refreshed, true);
+    assert.equal(seenCreates.length, 3);
+    assert.equal(hasIdentityTool(seenCreates[2]!), false);
+    assert.ok(
+      String(seenCreates[2]!.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-duplex-1'),
+      ),
+    );
+
+    // Subsequent switchVoice() stays out of bootstrap mode
+    const switched = await transport.switchVoice('Puck', { announce: false });
+    assert.equal(switched, true);
+    assert.equal(seenCreates.length, 4);
+    assert.equal(hasIdentityTool(seenCreates[3]!), false);
+    assert.ok(
+      String(seenCreates[3]!.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-duplex-1'),
+      ),
+    );
+
+    // Subsequent runBoundedReconnect() stays out of bootstrap mode
+    peers[3]!.close(1011, 'transient_drop');
+    await waitForCondition(
+      () => seenCreates.length >= 5,
+      2_000,
+      'bounded reconnect created fresh upstream session',
+    );
+    assert.equal(hasIdentityTool(seenCreates[4]!), false);
+    assert.ok(
+      String(seenCreates[4]!.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-duplex-1'),
+      ),
+    );
+
+    await transport.detach();
+  });
+
+  it('exitBootstrapMode() queues swap until active assistant speech and in-flight tool calls finish on gemini-live-1', async () => {
+    const seenCreates: Record<string, unknown>[] = [];
+    const seenMsgsByConn: Array<Array<Record<string, unknown>>> = [];
+    const peers: MockWsPeer[] = [];
+
+    const mockServer = await startMockWsServer((peer, hooks) => {
+      peers.push(peer);
+      const msgs: Record<string, unknown>[] = [];
+      seenMsgsByConn.push(msgs);
+      hooks.onJson((msg) => {
+        msgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          seenCreates.push(msg);
+          peer.sendJson({
+            event_type: 'interaction.created',
+            interaction_id: `int_queue_${seenCreates.length}`,
+          });
+        }
+      });
+    });
+    cleanups.push(() => mockServer.close());
+
+    // Part 1: Queued while assistant speech is active
+    const transportA = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBootstrapQueueSpeech',
+        baseUrl: mockServer.baseUrl,
+      }),
+    });
+    cleanups.push(() => transportA.detach());
+
+    const eventsA: ManagedDuplexAudioEvent[] = [];
+    transportA.subscribe((ev) => eventsA.push(ev));
+
+    await transportA.attach({ sessionId: 'bootstrap_speech_1', voiceName: 'Aoede' }, () => ({
+      sessionId: 'bootstrap_speech_1',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(seenCreates.length, 1);
+
+    // Assistant starts speaking
+    peers[0]!.sendJson({ event_type: 'output.audio.start', mime_type: 'audio/pcm;rate=24000' });
+    peers[0]!.sendJson({
+      event_type: 'output.audio.append',
+      data: Buffer.from([1, 2, 3, 4]).toString('base64'),
+    });
+    await waitForCondition(
+      () => eventsA.some((e) => e.type === 'audio.output'),
+      1_000,
+      'audio.output received before exitBootstrapMode',
+    );
+
+    // Request exitBootstrapMode() mid-speech: must NOT swap yet
+    const queued = await transportA.exitBootstrapMode();
+    assert.equal(queued, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(seenCreates.length, 1, 'Must not swap while assistant audio is active');
+    assert.equal(eventsA.filter((e) => e.type === 'audio.closed').length, 0);
+
+    // Speech finishes -> idle turn boundary triggers make-before-break swap on gemini-live-1
+    peers[0]!.sendJson({ event_type: 'output.audio.stop' });
+    await waitForCondition(
+      () => seenCreates.length === 2,
+      1_500,
+      'queued swap ran after output.audio.stop',
+    );
+    const secondCreate = seenCreates[1]!;
+    const secondTools = (secondCreate.tools as Array<{ name?: string }>) ?? [];
+    assert.equal(
+      secondTools.some((t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name),
+      false,
+    );
+    assert.ok(
+      String(secondCreate.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-1'),
+      ),
+    );
+    assert.equal(eventsA.filter((e) => e.type === 'audio.closed').length, 0);
+    await transportA.detach();
+
+    // Part 2: Queued while a tool call is in flight
+    let resolveTool!: () => void;
+    const toolGate = new Promise<void>((r) => {
+      resolveTool = r;
+    });
+    const transportB = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyBootstrapQueueTool',
+        baseUrl: mockServer.baseUrl,
+      }),
+      workerBridge: {
+        dispatchOrSteer: async () => ({
+          accepted: true,
+          sessionId: 'bootstrap_tool_1',
+          action: 'dispatched',
+          status: 'running',
+        }),
+        stopWorker: async () => ({
+          stopped: false,
+          sessionId: 'bootstrap_tool_1',
+          status: 'idle',
+        }),
+        completeBootstrapIdentity: async () => {
+          await toolGate;
+          return { ok: true, userName: 'Ada', agentName: 'Nova' };
+        },
+      },
+    });
+    cleanups.push(() => transportB.detach());
+
+    const startPeerIdx = peers.length;
+    const startCreateCount = seenCreates.length;
+    await transportB.attach({ sessionId: 'bootstrap_tool_1', voiceName: 'Aoede' }, () => ({
+      sessionId: 'bootstrap_tool_1',
+      isRunning: false,
+      recentMessages: [],
+    }));
+    assert.equal(seenCreates.length, startCreateCount + 1);
+
+    peers[startPeerIdx]!.sendJson({
+      event_type: 'function_call',
+      call_id: 'call_boot_id_1',
+      name: 'complete_bootstrap_identity',
+      arguments: { userName: 'Ada', agentName: 'Nova' },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Request exitBootstrapMode() while tool is in flight: must wait for tool completion
+    await transportB.exitBootstrapMode();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      seenCreates.length,
+      startCreateCount + 1,
+      'Must not swap while tool call is still in flight',
+    );
+
+    // Complete tool call -> function_result is sent on original socket, then swap runs
+    resolveTool();
+    await waitForCondition(
+      () =>
+        (seenMsgsByConn[startPeerIdx] ?? []).some(
+          (m) => m.event_type === 'function_result' && m.call_id === 'call_boot_id_1',
+        ) && seenCreates.length === startCreateCount + 2,
+      1_500,
+      'tool result sent on original socket before swap completed',
+    );
+    const toolSwappedCreate = seenCreates[startCreateCount + 1]!;
+    assert.equal(
+      ((toolSwappedCreate.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+      ),
+      false,
+    );
+    await transportB.detach();
+  });
+
+  it('exitBootstrapMode() on WebRTC prepares fresh desktop interaction and emits onWebRtcRenegotiate once', async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    let createSeq = 0;
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/interactions') && init?.method === 'POST') {
+        createSeq += 1;
+        createdBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ id: `int_rtc_boot_${createSeq}`, status: 'idle' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: 'unexpected' } }), { status: 404 });
+    };
+
+    const renegotiates: Array<{
+      interactionId: string;
+      model: string;
+      voice: string;
+      announcePrompt?: string;
+    }> = [];
+    const transport = new GeminiLiveTransport({
+      model: 'gemini-live-1',
+      bootstrapMode: true,
+      bootstrapLocale: 'en',
+      fetchImpl: fetchMock,
+      resolveCredentials: () => ({
+        apiKey: 'AIzaSyFakeWebRtcBootstrapExit',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      }),
+      onWebRtcRenegotiate: (payload) => renegotiates.push(payload),
+    });
+    cleanups.push(() => transport.detach());
+
+    await transport.prepareWebRtcInteraction(
+      { sessionId: 'bootstrap_rtc_1', voiceName: 'Aoede' },
+      () => ({ sessionId: 'bootstrap_rtc_1', isRunning: false, recentMessages: [] }),
+    );
+    transport.attachWebRtcDataChannelBridge(() => true);
+
+    assert.equal(createdBodies.length, 1);
+    assert.equal(
+      ((createdBodies[0]!.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+      ),
+      true,
+    );
+    assert.ok(
+      String(createdBodies[0]!.system_instruction).startsWith(
+        buildBootstrapSystemInstruction('en'),
+      ),
+    );
+
+    transport.setSessionId('main_rtc_1');
+    const exited = await transport.exitBootstrapMode();
+    assert.equal(exited, true);
+    assert.equal(createdBodies.length, 2);
+    assert.equal(renegotiates.length, 1);
+    assert.equal(renegotiates[0]!.interactionId, 'int_rtc_boot_2');
+    assert.equal(renegotiates[0]!.announcePrompt, undefined);
+    assert.equal(
+      ((createdBodies[1]!.tools as Array<{ name?: string }>) ?? []).some(
+        (t) => t.name === BOOTSTRAP_IDENTITY_TOOL.name,
+      ),
+      false,
+    );
+    assert.ok(
+      String(createdBodies[1]!.system_instruction).startsWith(
+        buildLiveVoiceSystemInstruction('gemini-live-1'),
+      ),
+    );
+
+    // Repeated call is idempotent
+    assert.equal(await transport.exitBootstrapMode(), false);
+    assert.equal(renegotiates.length, 1);
+
+    await transport.detach();
   });
 });

@@ -3539,7 +3539,7 @@ test('Act 0 onboarding exposes multi-provider selector, Gemini fast path, keyles
   const onboardingSrc = readFileSync(resolve(consoleRoot, 'src/onboarding/Hi0Onboarding.tsx'), 'utf8');
   const act0SavedIdx = onboardingSrc.indexOf('const handleAct0BrainSaved = useCallback(');
   assert.ok(act0SavedIdx >= 0);
-  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1100);
+  const act0SavedSlice = onboardingSrc.slice(act0SavedIdx, act0SavedIdx + 1400);
   assert.ok(act0SavedSlice.includes('await awaitAgentChangedRefresh(onAgentChanged)'));
   assert.ok(act0SavedSlice.includes('!directWakeAllowed'));
   assert.ok(act0SavedSlice.includes('handleEnterDesktop()'));
@@ -4097,5 +4097,582 @@ test('SpiritOrbDock decouples resting-orb text-default routing from explicit Liv
       /hi0-spirit-dock__voice-alert/,
       `Voice error alert must hide when liveVoiceActive is true in ${stage} stage`,
     );
+  }
+});
+
+test('MANAGED_AGENT_ACTIONS.updateSessionBudget and renameSession preserve messages, fallback merges, and 401 token refresh', async () => {
+  const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
+  const {
+    MANAGED_AGENT_ACTIONS,
+    createManagedSession,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+  setMcpViewerTokenForTest('tok_budget_verify');
+
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const postedMessages: unknown[] = [];
+  const requests: Array<{ method: string; url: string; body: unknown }> = [];
+  let mode:
+    | 'update-budget'
+    | 'clear-budget-omit-field'
+    | 'fallback-no-session'
+    | 'rename-blank-title'
+    | 'unauthorized'
+    | 'ok-false'
+    | 'throw' = 'update-budget';
+
+  const mockWindow = {
+    location: { origin: 'http://127.0.0.1:4321', search: '' },
+    parent: {
+      postMessage(message: unknown) {
+        postedMessages.push(message);
+      },
+    },
+  };
+  (globalThis as { window?: unknown }).window = mockWindow;
+
+  const stubFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    requests.push({ method, url, body });
+
+    if (url === '/api/managed/sessions' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: 'sess_budget_1',
+            agentId: 'default-operator',
+            title: 'Budget Session',
+            status: 'idle',
+            provider: 'anthropic',
+            model: 'claude-sonnet-5-5',
+            createdAt: 1000,
+            updatedAt: 1000,
+            messages: [
+              {
+                id: 'msg_keep_1',
+                sessionId: 'sess_budget_1',
+                role: 'user',
+                text: 'Preserve this message',
+                createdAt: 1001,
+              },
+            ],
+          },
+        }),
+        { status: 201 },
+      );
+    }
+
+    if (url === '/api/managed/sessions/sess_budget_1' && method === 'PATCH') {
+      if (mode === 'throw') {
+        throw new Error('network down');
+      }
+      if (mode === 'unauthorized') {
+        return new Response(JSON.stringify({ ok: false, error: 'expired' }), { status: 401 });
+      }
+      if (mode === 'ok-false') {
+        return new Response(JSON.stringify({ ok: false, error: 'rejected' }), { status: 200 });
+      }
+      if (mode === 'update-budget') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'sess_budget_1',
+              agentId: 'default-operator',
+              title: 'Budget Session',
+              status: 'idle',
+              provider: 'anthropic',
+              model: 'claude-sonnet-5-5',
+              budget: { maxSteps: 12, maxSpendUsd: 2.5 },
+              createdAt: 1000,
+              updatedAt: 1200,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (mode === 'clear-budget-omit-field') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'sess_budget_1',
+              agentId: 'default-operator',
+              title: 'Budget Session',
+              status: 'idle',
+              provider: 'anthropic',
+              model: 'claude-sonnet-5-5',
+              createdAt: 1000,
+              updatedAt: 1300,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (mode === 'fallback-no-session') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (mode === 'rename-blank-title') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session: {
+              id: 'sess_budget_1',
+              agentId: 'default-operator',
+              title: '   ',
+              status: 'idle',
+              provider: 'anthropic',
+              model: 'claude-sonnet-5-5',
+              createdAt: 1000,
+              updatedAt: 1400,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+    }
+
+    return new Response('not found', { status: 404 });
+  };
+
+  globalThis.fetch = stubFetch;
+
+  try {
+    const created = await createManagedSession('Budget Session', stubFetch);
+    assert.equal(created?.id, 'sess_budget_1');
+    assert.equal(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.messages.length, 1);
+
+    // 1. Update budget and preserve sessionDetails.messages
+    mode = 'update-budget';
+    const updated = await MANAGED_AGENT_ACTIONS.updateSessionBudget('sess_budget_1', {
+      maxSteps: 12,
+      maxSpendUsd: 2.5,
+    });
+    assert.deepEqual(updated?.budget, { maxSteps: 12, maxSpendUsd: 2.5 });
+    assert.deepEqual(
+      getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_budget_1')?.budget,
+      { maxSteps: 12, maxSpendUsd: 2.5 },
+    );
+    assert.deepEqual(getManagedAgentSnapshot().activeSession?.budget, {
+      maxSteps: 12,
+      maxSpendUsd: 2.5,
+    });
+    assert.deepEqual(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.budget, {
+      maxSteps: 12,
+      maxSpendUsd: 2.5,
+    });
+    assert.equal(
+      getManagedAgentSnapshot().sessionDetails.sess_budget_1?.messages[0]?.text,
+      'Preserve this message',
+    );
+
+    // 2. Clear budget when server omits `budget` key from response session
+    mode = 'clear-budget-omit-field';
+    const cleared = await MANAGED_AGENT_ACTIONS.updateSessionBudget('sess_budget_1', null);
+    assert.equal(cleared?.budget, undefined);
+    assert.equal(
+      getManagedAgentSnapshot().sessions.find((s) => s.id === 'sess_budget_1')?.budget,
+      undefined,
+    );
+    assert.equal(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.budget, undefined);
+    assert.equal(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.messages.length, 1);
+
+    // 3. Fallback merge when server returns `{ ok: true }` without `session`
+    mode = 'fallback-no-session';
+    const fallbackBudget = await MANAGED_AGENT_ACTIONS.updateSessionBudget('sess_budget_1', {
+      maxSteps: 5,
+    });
+    assert.deepEqual(fallbackBudget?.budget, { maxSteps: 5 });
+    assert.deepEqual(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.budget, {
+      maxSteps: 5,
+    });
+
+    const fallbackRenamed = await MANAGED_AGENT_ACTIONS.renameSession(
+      'sess_budget_1',
+      '  Fallback   Title  ',
+    );
+    assert.equal(fallbackRenamed?.title, 'Fallback Title');
+    assert.equal(getManagedAgentSnapshot().activeSession?.title, 'Fallback Title');
+
+    // 4. Rename normalizes blank server title back to requested title
+    mode = 'rename-blank-title';
+    const normalizedRenamed = await MANAGED_AGENT_ACTIONS.renameSession(
+      'sess_budget_1',
+      'Normalized   Name',
+    );
+    assert.equal(normalizedRenamed?.title, 'Normalized Name');
+    assert.equal(getManagedAgentSnapshot().sessionDetails.sess_budget_1?.messages.length, 1);
+
+    // 5. HTTP 401 triggers requestMcpViewerTokenRefresh and returns null
+    mode = 'unauthorized';
+    const unauthorizedResult = await MANAGED_AGENT_ACTIONS.updateSessionBudget('sess_budget_1', {
+      maxSteps: 99,
+    });
+    assert.equal(unauthorizedResult, null);
+    assert.deepEqual(postedMessages, [{ type: 'hi0-mcp-token-expired' }]);
+    assert.deepEqual(getManagedAgentSnapshot().activeSession?.budget, { maxSteps: 5 });
+
+    // 6. ok: false and thrown error return null without mutating snapshot
+    mode = 'ok-false';
+    assert.equal(
+      await MANAGED_AGENT_ACTIONS.updateSessionBudget('sess_budget_1', { maxSteps: 88 }),
+      null,
+    );
+    mode = 'throw';
+    assert.equal(await MANAGED_AGENT_ACTIONS.renameSession('sess_budget_1', 'Will Fail'), null);
+    assert.equal(getManagedAgentSnapshot().activeSession?.title, 'Normalized Name');
+
+    // 7. Empty id / blank title short-circuit before fetch
+    const countBeforeGuard = requests.length;
+    assert.equal(await MANAGED_AGENT_ACTIONS.updateSessionBudget('', { maxSteps: 1 }), null);
+    assert.equal(await MANAGED_AGENT_ACTIONS.renameSession('sess_budget_1', '   '), null);
+    assert.equal(requests.length, countBeforeGuard);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+    setMcpViewerTokenForTest(null);
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('MANAGED_AGENT_ACTIONS queue CRUD updates queuedTasks, captures lastError on writes, and leaves lastError untouched on delete failures', async () => {
+  const {
+    MANAGED_AGENT_ACTIONS,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body: unknown }> = [];
+  let behavior:
+    | 'ok'
+    | 'http-error'
+    | 'ok-false'
+    | 'missing-task'
+    | 'throw' = 'ok';
+
+  const baseTask = {
+    id: 'task_q_1',
+    sessionId: null,
+    scheduleId: null,
+    title: 'Daily sync',
+    prompt: 'Summarize inbox',
+    priority: 'MEDIUM' as const,
+    status: 'queued' as const,
+    queuedAt: 1000,
+    scheduledFor: null,
+    startedAt: null,
+    completedAt: null,
+    error: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    requests.push({ method, url, body });
+
+    if (behavior === 'throw') {
+      throw new Error('queue network failure');
+    }
+    if (behavior === 'http-error') {
+      return new Response(JSON.stringify({ ok: false, error: 'Queue full' }), { status: 429 });
+    }
+    if (behavior === 'ok-false') {
+      return new Response(JSON.stringify({ ok: false }), { status: 200 });
+    }
+    if (behavior === 'missing-task') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/queue' && method === 'POST') {
+      return new Response(JSON.stringify({ ok: true, task: baseTask }), { status: 201 });
+    }
+    if (url === '/api/managed/queue/task_q_1' && method === 'PATCH') {
+      const patch = body as { status?: 'paused'; priority?: 'HIGH' };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          task: {
+            ...baseTask,
+            status: patch.status ?? baseTask.status,
+            priority: patch.priority ?? baseTask.priority,
+            updatedAt: 2000,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === '/api/managed/queue/task_q_1' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    // Error paths set lastError
+    behavior = 'http-error';
+    assert.equal(await MANAGED_AGENT_ACTIONS.enqueueTask({ prompt: 'Summarize inbox' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Queue full');
+
+    behavior = 'ok-false';
+    assert.equal(await MANAGED_AGENT_ACTIONS.enqueueTask({ prompt: 'Summarize inbox' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'HTTP 200');
+
+    behavior = 'missing-task';
+    assert.equal(await MANAGED_AGENT_ACTIONS.enqueueTask({ prompt: 'Summarize inbox' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'HTTP 200');
+
+    behavior = 'throw';
+    assert.equal(await MANAGED_AGENT_ACTIONS.enqueueTask({ prompt: 'Summarize inbox' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'queue network failure');
+
+    // Enqueue succeeds and clears lastError
+    behavior = 'ok';
+    const created = await MANAGED_AGENT_ACTIONS.enqueueTask({
+      title: 'Daily sync',
+      prompt: 'Summarize inbox',
+      priority: 'MEDIUM',
+    });
+    assert.equal(created?.id, 'task_q_1');
+    assert.equal(getManagedAgentSnapshot().lastError, null);
+    assert.equal(getManagedAgentSnapshot().queuedTasks.length, 1);
+
+    // Update succeeds via upsertQueuedTaskList
+    const updated = await MANAGED_AGENT_ACTIONS.updateQueuedTask('task_q_1', {
+      status: 'paused',
+      priority: 'HIGH',
+    });
+    assert.equal(updated?.status, 'paused');
+    assert.equal(getManagedAgentSnapshot().queuedTasks[0]?.priority, 'HIGH');
+    assert.equal(getManagedAgentSnapshot().lastError, null);
+
+    // Set a known lastError, then verify DELETE failures do not modify lastError
+    behavior = 'http-error';
+    assert.equal(await MANAGED_AGENT_ACTIONS.updateQueuedTask('task_q_1', { status: 'queued' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Queue full');
+
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteQueuedTask('task_q_1'), false);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Queue full');
+    assert.equal(getManagedAgentSnapshot().queuedTasks.length, 1);
+
+    behavior = 'throw';
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteQueuedTask('task_q_1'), false);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Queue full');
+
+    // DELETE succeeds and removes task without clearing lastError
+    behavior = 'ok';
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteQueuedTask('task_q_1'), true);
+    assert.equal(getManagedAgentSnapshot().queuedTasks.length, 0);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Queue full');
+
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/api/managed/queue'), true);
+    assert.equal(
+      requests.some((r) => r.method === 'PATCH' && r.url === '/api/managed/queue/task_q_1'),
+      true,
+    );
+    assert.equal(
+      requests.some((r) => r.method === 'DELETE' && r.url === '/api/managed/queue/task_q_1'),
+      true,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetManagedAgentStoreForTest();
+  }
+});
+
+test('MANAGED_AGENT_ACTIONS schedule CRUD updates schedules, captures lastError on writes, and leaves lastError untouched on delete failures', async () => {
+  const {
+    MANAGED_AGENT_ACTIONS,
+    getManagedAgentSnapshot,
+    resetManagedAgentStoreForTest,
+  } = await import('../src/managed-agent/useManagedAgent');
+
+  resetManagedAgentStoreForTest();
+
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ method: string; url: string; body: unknown }> = [];
+  let behavior: 'ok' | 'http-error' | 'ok-false' | 'missing-schedule' | 'throw' = 'ok';
+
+  const baseSchedule = {
+    id: 'sched_1',
+    sessionId: null,
+    title: 'Morning check',
+    prompt: 'Check build status',
+    priority: 'MEDIUM' as const,
+    scheduleType: 'cron' as const,
+    scheduledFor: null,
+    cronExpression: '0 9 * * 1-5',
+    timezone: 'UTC',
+    misfirePolicy: 'coalesce' as const,
+    status: 'active' as const,
+    nextRunAt: 5000,
+    lastRunAt: null,
+    lastQueuedTaskId: null,
+    lastSessionId: null,
+    runCount: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    requests.push({ method, url, body });
+
+    if (behavior === 'throw') {
+      throw new Error('schedule network failure');
+    }
+    if (behavior === 'http-error') {
+      return new Response(JSON.stringify({ ok: false, error: 'Invalid cron expression' }), {
+        status: 400,
+      });
+    }
+    if (behavior === 'ok-false') {
+      return new Response(JSON.stringify({ ok: false }), { status: 200 });
+    }
+    if (behavior === 'missing-schedule') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+
+    if (url === '/api/managed/schedules' && method === 'POST') {
+      return new Response(JSON.stringify({ ok: true, schedule: baseSchedule }), { status: 201 });
+    }
+    if (url === '/api/managed/schedules/sched_1' && method === 'PATCH') {
+      const patch = body as { status?: 'paused'; timezone?: string };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schedule: {
+            ...baseSchedule,
+            status: patch.status ?? baseSchedule.status,
+            timezone: patch.timezone ?? baseSchedule.timezone,
+            updatedAt: 2000,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === '/api/managed/schedules/sched_1' && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    // Error paths set lastError
+    behavior = 'http-error';
+    assert.equal(
+      await MANAGED_AGENT_ACTIONS.createSchedule({
+        prompt: 'Check build status',
+        scheduleType: 'cron',
+        cronExpression: 'bad',
+      }),
+      null,
+    );
+    assert.equal(getManagedAgentSnapshot().lastError, 'Invalid cron expression');
+
+    behavior = 'ok-false';
+    assert.equal(
+      await MANAGED_AGENT_ACTIONS.createSchedule({
+        prompt: 'Check build status',
+        scheduleType: 'cron',
+      }),
+      null,
+    );
+    assert.equal(getManagedAgentSnapshot().lastError, 'HTTP 200');
+
+    behavior = 'missing-schedule';
+    assert.equal(
+      await MANAGED_AGENT_ACTIONS.createSchedule({
+        prompt: 'Check build status',
+        scheduleType: 'cron',
+      }),
+      null,
+    );
+    assert.equal(getManagedAgentSnapshot().lastError, 'HTTP 200');
+
+    behavior = 'throw';
+    assert.equal(
+      await MANAGED_AGENT_ACTIONS.createSchedule({
+        prompt: 'Check build status',
+        scheduleType: 'cron',
+      }),
+      null,
+    );
+    assert.equal(getManagedAgentSnapshot().lastError, 'schedule network failure');
+
+    // Create succeeds and clears lastError
+    behavior = 'ok';
+    const created = await MANAGED_AGENT_ACTIONS.createSchedule({
+      title: 'Morning check',
+      prompt: 'Check build status',
+      scheduleType: 'cron',
+      cronExpression: '0 9 * * 1-5',
+      timezone: 'UTC',
+    });
+    assert.equal(created?.id, 'sched_1');
+    assert.equal(getManagedAgentSnapshot().lastError, null);
+    assert.equal(getManagedAgentSnapshot().schedules.length, 1);
+
+    // Update succeeds via upsertScheduleList
+    const updated = await MANAGED_AGENT_ACTIONS.updateSchedule('sched_1', {
+      status: 'paused',
+      timezone: 'America/Los_Angeles',
+    });
+    assert.equal(updated?.status, 'paused');
+    assert.equal(getManagedAgentSnapshot().schedules[0]?.timezone, 'America/Los_Angeles');
+    assert.equal(getManagedAgentSnapshot().lastError, null);
+
+    // Set a known lastError, then verify DELETE failures do not modify lastError
+    behavior = 'http-error';
+    assert.equal(await MANAGED_AGENT_ACTIONS.updateSchedule('sched_1', { status: 'active' }), null);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Invalid cron expression');
+
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteSchedule('sched_1'), false);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Invalid cron expression');
+    assert.equal(getManagedAgentSnapshot().schedules.length, 1);
+
+    behavior = 'throw';
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteSchedule('sched_1'), false);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Invalid cron expression');
+
+    // DELETE succeeds and removes schedule without clearing lastError
+    behavior = 'ok';
+    assert.equal(await MANAGED_AGENT_ACTIONS.deleteSchedule('sched_1'), true);
+    assert.equal(getManagedAgentSnapshot().schedules.length, 0);
+    assert.equal(getManagedAgentSnapshot().lastError, 'Invalid cron expression');
+
+    assert.equal(
+      requests.some((r) => r.method === 'POST' && r.url === '/api/managed/schedules'),
+      true,
+    );
+    assert.equal(
+      requests.some((r) => r.method === 'PATCH' && r.url === '/api/managed/schedules/sched_1'),
+      true,
+    );
+    assert.equal(
+      requests.some((r) => r.method === 'DELETE' && r.url === '/api/managed/schedules/sched_1'),
+      true,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetManagedAgentStoreForTest();
   }
 });

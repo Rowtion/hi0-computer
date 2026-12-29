@@ -6,6 +6,7 @@ import { AnimatePresence, animate, m, useIsPresent, useMotionValue, useReducedMo
 import type { TargetAndTransition, Variants } from "motion/react";
 import { Slot as SlotPrimitive } from "radix-ui";
 import { motionTokens } from "../motion-tokens";
+import { VisuallyHidden } from "../../../ui/a11y-primitives";
 import styles from "./button.module.css";
 
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "chip";
@@ -23,6 +24,7 @@ type BaseButtonProps = Omit<
   variant?: ButtonVariant;
   active?: boolean;
   loading?: boolean;
+  accessibleContext?: string;
   ref?: Ref<HTMLButtonElement>;
 };
 
@@ -114,6 +116,7 @@ export function Button({
   iconOnly = false,
   active,
   loading = false,
+  accessibleContext,
   disabled,
   children,
   onClick,
@@ -184,6 +187,7 @@ export function Button({
           </AnimatePresence>
         </span>
       </m.span>
+      {accessibleContext?.trim() ? <VisuallyHidden>{accessibleContext}</VisuallyHidden> : null}
     </m.button>
   );
 }

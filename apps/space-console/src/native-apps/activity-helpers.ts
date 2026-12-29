@@ -1,10 +1,6 @@
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../types/activity';
+import type { LiveActivityEntry } from '../types/activity';
 import { formatDate, formatTime, t, type LocaleId } from '../i18n';
-import {
-  classifyWorkspaceFile,
-  extractFileExtension,
-  type GalleryCategory,
-} from '../lib/file-types';
+import { extractFileExtension } from '../lib/file-types';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 
 export { normalizeWorkspaceRel };
@@ -170,54 +166,24 @@ export function formatFullTimestamp(ts?: number, localeOverride?: LocaleId): str
   );
 }
 
-export function galleryCategoryOf(name: string): GalleryCategory {
-  return classifyWorkspaceFile(name).galleryCategory;
+export interface ParsedDelimitedRows {
+  rows: string[][];
+  totalRows: number;
+  truncatedRows: boolean;
 }
 
-export function resolveEntryOutputs(
-  entry: LiveActivityEntry,
-  outputByRel: ReadonlyMap<string, LiveWorkspaceOutput>,
-  limit = 3,
-): LiveWorkspaceOutput[] {
-  const found: LiveWorkspaceOutput[] = [];
-  const seen = new Set<string>();
-  const rawPaths = [
-    ...(entry.savedPath ? [entry.savedPath] : []),
-    ...(entry.workspaceDiff ?? []),
-  ];
-  for (const raw of rawPaths) {
-    const cleaned = raw.replace(/^[+-~?]\s+/, '').trim();
-    if (!cleaned) continue;
-    const rel = normalizeWorkspaceRel(cleaned);
-    if (!rel || seen.has(rel)) continue;
-    seen.add(rel);
-    const hit = outputByRel.get(rel);
-    if (hit) {
-      found.push(hit);
-    } else {
-      const name = rel.split('/').pop() || rel;
-      found.push({
-        path: rel,
-        name,
-        area: 'out',
-        size: 0,
-        mtimeMs: entry.finishedAt ?? entry.startedAt,
-        isDirectory: false,
-        ownerUserId: entry.userId,
-        ownerDisplayName: entry.userDisplayName,
-        ownerColor: entry.userColor,
-      });
-    }
-    if (found.length >= limit) break;
-  }
-  return found;
-}
-
-export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
+export function parseDelimitedRowsBounded(
+  text: string,
+  delimiter: ',' | '\t',
+  maxRows = 200,
+): ParsedDelimitedRows {
   const rows: string[][] = [];
+  let totalRows = 0;
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
     if (!rawLine.trim()) continue;
+    totalRows += 1;
+    if (rows.length >= maxRows) continue;
     if (delimiter === '\t') {
       rows.push(rawLine.split('\t'));
     } else {
@@ -243,7 +209,14 @@ export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows 
       cells.push(cur);
       rows.push(cells);
     }
-    if (rows.length >= maxRows) break;
   }
-  return rows;
+  return {
+    rows,
+    totalRows,
+    truncatedRows: totalRows > rows.length,
+  };
+}
+
+export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {
+  return parseDelimitedRowsBounded(text, delimiter, maxRows).rows;
 }

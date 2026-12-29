@@ -1401,10 +1401,14 @@ export class ShadowCompositor {
                 this.headless = null;
               }
               this.onLinkClose?.(Boolean(ev.takenOver));
-              if (ev.takenOver) {
-                clearTimeout(timer);
-                rejectSync(new Error('ShadowCompositor taken over by another viewer'));
-              }
+              clearTimeout(timer);
+              rejectSync(
+                new Error(
+                  ev.takenOver
+                    ? 'ShadowCompositor taken over by another viewer'
+                    : 'ShadowCompositor link closed before sync',
+                ),
+              );
             } else if (ev.type === 'error') {
               this.onLinkError?.(ev.detail || 'ShadowCompositor link error');
               clearTimeout(timer);
@@ -1491,6 +1495,8 @@ export class ShadowCompositor {
         timer.unref?.();
         this.workerConnectCallbacks = { resolve, reject, timer };
       });
+      // Prevent unhandledRejection if postMessage throws before we await syncPromise
+      syncPromise.catch(() => undefined);
       this.updateWorkerRef();
 
       w.on('message', (msg: ShadowWorkerOutboundMessage) => {

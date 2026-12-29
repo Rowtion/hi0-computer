@@ -1,4 +1,4 @@
-import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
   buildGeminiInteractionsRestBaseUrl,
@@ -15,7 +15,7 @@ import {
   type LiveVoiceEngineMode,
 } from '@hi0/managed-agent';
 import { WebSocketServer } from 'ws';
-import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
+import { attachServerErrorGuard } from './emitter-lifecycle.js';
 import { proxyFetch } from './proxy-fetch.js';
 import {
   authorizeLiveUpgradeRequest,
@@ -585,25 +585,4 @@ export function createManagedLiveWebSocketController(
       });
     },
   };
-}
-
-export function attachManagedLiveWebSocketUpgrade(
-  httpServer: HttpServer,
-  deps: ManagedLiveWebSocketDeps,
-): ManagedLiveWebSocketController {
-  const controller = createManagedLiveWebSocketController(deps);
-  httpServer.on('upgrade', (req, socket, head) => {
-    guardProxySocket(socket, {
-      subsystem: 'managed-live-ws',
-      operation: 'upgrade-socket',
-    });
-    let url: URL;
-    try {
-      url = new URL(req.url ?? '/', `http://127.0.0.1:${deps.getServerPort() || 80}`);
-    } catch {
-      return;
-    }
-    controller.handleUpgrade(req, socket, head, url);
-  });
-  return controller;
 }
