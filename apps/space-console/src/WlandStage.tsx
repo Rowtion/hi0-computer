@@ -76,8 +76,10 @@ import {
   type DesktopAudioState,
 } from './lib/desktop-audio-player';
 import {
+  hasWaylandDisplayDemand,
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
+  WAYLAND_IDLE_DISCONNECT_MS,
 } from './lib/display-lifecycle';
 import { detectNonUsKeymap } from './lib/keyboard-layout';
 import type { VmLifecycleState } from './stores/hub-status-store';
@@ -185,6 +187,7 @@ export interface ActiveBrowserCanvasSummary {
 export interface WlandStageProps {
   waylandReady: boolean;
   vmLifecycleState?: VmLifecycleState;
+  waylandLaunchPending?: boolean;
   systemWaking?: boolean;
   controlState: ControlState;
   clientId?: string;
@@ -1124,6 +1127,7 @@ function syncAllWindows(
 export const WlandStage = memo(function WlandStage({
   waylandReady,
   vmLifecycleState = 'running',
+  waylandLaunchPending = false,
   systemWaking = false,
   controlState,
   clientId = 'local-console',
@@ -2994,6 +2998,31 @@ export const WlandStage = memo(function WlandStage({
     };
   }, []);
 
+  const hasWaylandDemand = hasWaylandDisplayDemand({
+    waylandWindowCount: waylandWindowSummary.count,
+    apps,
+    waylandLaunchPending,
+    actionHighlightWindowKey: actionHighlight?.windowKey,
+    hostBrowserWindowKey: HOST_BROWSER_WINDOW_KEY,
+  });
+  const [waylandDemandRetained, setWaylandDemandRetained] = useState(hasWaylandDemand);
+  const hasActiveWaylandDemand = hasWaylandDemand || waylandDemandRetained;
+
+  useEffect(() => {
+    if (hasWaylandDemand) {
+      setWaylandDemandRetained(true);
+      return;
+    }
+    if (!waylandDemandRetained) return;
+    const timer = window.setTimeout(() => {
+      setWaylandDemandRetained(false);
+    }, WAYLAND_IDLE_DISCONNECT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [hasWaylandDemand, waylandDemandRetained]);
+
+  const displayIdleDisconnected = !hasActiveWaylandDemand;
   const displayPaused = isWaylandDisplayPaused({
     vmLifecycleState,
     waylandReady,
@@ -3005,6 +3034,7 @@ export const WlandStage = memo(function WlandStage({
     vmLifecycleState,
     waylandReady,
     awaitingResumeReady,
+    hasWaylandDemand: hasActiveWaylandDemand,
   });
 
   useEffect(() => {
@@ -3014,6 +3044,13 @@ export const WlandStage = memo(function WlandStage({
     setLinkStatus((prev) => (prev === 'connecting' ? prev : 'connecting'));
     syncWaylandSummaryFromList([]);
   }, [displayPaused]);
+
+  useEffect(() => {
+    if (!displayIdleDisconnected) return;
+    retryCountRef.current = 0;
+    setTakenOver(false);
+    setLinkStatus((prev) => (prev === 'connecting' ? prev : 'connecting'));
+  }, [displayIdleDisconnected]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -4411,7 +4448,7 @@ export const WlandStage = memo(function WlandStage({
   });
 
   const { announce } = useLiveAnnouncer();
-  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill || displayPaused
+  const stageStatusNotice = bootstrapIssue || hideWaylandDisplayPill || displayPaused || displayIdleDisconnected
     ? null
     : systemWaking && !hasEverBeenReady && !(hostBrowser.isHostBrowserMode && hasBrowserWindow && !browserMinimized)
       ? { key: 'waking', text: t('stage.status.waking') }
@@ -4771,7 +4808,7 @@ export const WlandStage = memo(function WlandStage({
             <span className="hi0-pill-dot" />
             <span>{t('stage.status.waking')}</span>
           </div>
-      ) : linkStatus === 'error' && !hideWaylandDisplayPill && !displayPaused ? (
+      ) : linkStatus === 'error' && !hideWaylandDisplayPill && !displayPaused && !displayIdleDisconnected ? (
         <div className="hi0-stage-pill hi0-stage-pill--action">
           <span>{takenOver ? t('stage.status.takenOver') : t('stage.status.disconnected')}</span>
           <button
@@ -4786,7 +4823,7 @@ export const WlandStage = memo(function WlandStage({
             {t('stage.status.reconnect')}
           </button>
         </div>
-      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill && !displayPaused ? (
+      ) : linkStatus === 'reconnecting' && !hideWaylandDisplayPill && !displayPaused && !displayIdleDisconnected ? (
         <div className="hi0-stage-pill">
           <span className="hi0-pill-dot" />
           <span>{t('stage.status.reconnecting')}</span>

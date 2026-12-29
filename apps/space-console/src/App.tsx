@@ -88,6 +88,7 @@ import type { QuickLookOriginRect } from './components/quick-look-helpers';
 import type { ViewportObstacleBox } from './components/spatial-browser-canvas';
 import { extOfName, normalizeWorkspaceRel } from './native-apps/activity-helpers';
 import { formatActivitySummary, type LocalizableActivitySummary } from './lib/activity-summary';
+import { hasPendingWaylandLaunch } from './lib/display-lifecycle';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from './lib/escape-stack';
 import { isWindowsDesktopShell } from './lib/host-platform';
 import type { HubMutationResult } from './lib/hub-mutation';
@@ -1100,6 +1101,7 @@ export function App() {
     [pushDesktopToast, t],
   );
   const [launchingIds, setLaunchingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const waylandLaunchPending = hasPendingWaylandLaunch(launchingIds);
   const launchTimersRef = useRef<Map<string, number>>(new Map());
   const prevWindowCountRef = useRef(0);
   const closeRefreshTimerRef = useRef<number | null>(null);
@@ -4963,6 +4965,7 @@ export function App() {
       <WlandStage
         waylandReady={waylandReady}
         vmLifecycleState={hubStatus.vmLifecycleState}
+        waylandLaunchPending={waylandLaunchPending}
         systemWaking={
           !setupModalOpen &&
           isWaylandSystemWaking({
