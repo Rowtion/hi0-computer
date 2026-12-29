@@ -181,7 +181,10 @@ test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding
 
   const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
   assert.match(activityCss, /scroll-padding-block-end:\s*var\(--hi0-sheet-scroll-pad-end,\s*0px\)/);
-  assert.match(activityCss, /scroll-padding-block-end:\s*var\(--hi0-sheet-scroll-pad-end,\s*132px\)/);
+
+  const msessCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/managed-session-view.css'), 'utf8');
+  assert.match(msessCss, /\.hi0-msess__scroll\s*\{[^}]*overflow-y:\s*auto;/s);
+  assert.match(msessCss, /\.hi0-msess__composer-dock\s*\{[^}]*flex-shrink:\s*0;/s);
 
   const msessSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
   assert.match(msessSrc, /ResizeObserver/);
@@ -489,36 +492,38 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       assert.fail(`ManagedSessionDetailView harness failed to mount: ${diag}`);
     }
 
-    // ── Surface 1: ManagedSessionDetailView (.hi0-act-sheet__scroll + sticky .hi0-msess__composer)
+    // ── Surface 1: ManagedSessionDetailView (.hi0-msess__scroll above non-overlapping .hi0-msess__composer-dock)
     const initialComposerPad = await waitFor(
       () =>
-        cdp!.eval<{ padPx: number; composerHeight: number; scrollHeight: number; clientHeight: number }>(`(() => {
-          const sc = document.getElementById('managed-scroll-host');
-          const comp = document.querySelector('.hi0-msess__composer');
-          const pad = parseFloat(getComputedStyle(sc).scrollPaddingBlockEnd) || 0;
+        cdp!.eval<{ scrollBottom: number; composerTop: number; composerHeight: number; scrollHeight: number; clientHeight: number }>(`(() => {
+          const sc = document.querySelector('.hi0-msess__scroll');
+          const comp = document.querySelector('.hi0-msess__composer-dock');
+          const sr = sc ? sc.getBoundingClientRect() : null;
+          const cr = comp ? comp.getBoundingClientRect() : null;
           return {
-            padPx: pad,
-            composerHeight: comp ? Math.ceil(comp.getBoundingClientRect().height) : 0,
-            scrollHeight: sc.scrollHeight,
-            clientHeight: sc.clientHeight,
+            scrollBottom: sr ? Math.round(sr.bottom) : 0,
+            composerTop: cr ? Math.round(cr.top) : 0,
+            composerHeight: cr ? Math.ceil(cr.height) : 0,
+            scrollHeight: sc ? sc.scrollHeight : 0,
+            clientHeight: sc ? sc.clientHeight : 0,
           };
         })()`),
-      (s) => s.composerHeight > 0 && s.padPx >= s.composerHeight + 12,
+      (s) => s.composerHeight > 0 && s.scrollHeight > s.clientHeight,
     );
     assert.ok(
       initialComposerPad.scrollHeight > initialComposerPad.clientHeight,
       'ManagedSessionDetailView scroll container must overflow for test validity',
     );
     assert.ok(
-      initialComposerPad.padPx >= initialComposerPad.composerHeight + 12,
-      `Expected scroll-padding-block-end (${initialComposerPad.padPx}) >= composerHeight (${initialComposerPad.composerHeight}) + 12`,
+      initialComposerPad.scrollBottom <= initialComposerPad.composerTop + 1,
+      `Message scroll viewport bottom (${initialComposerPad.scrollBottom}) must sit strictly above docked composer top (${initialComposerPad.composerTop})`,
     );
 
     const checkManagedTraversal = async (label: string) => {
       await cdp!.eval(`(() => {
-        const sc = document.getElementById('managed-scroll-host');
-        sc.scrollTop = 0;
-        const first = sc.querySelector('.hi0-msess__header button, .hi0-msess__stream button');
+        const sc = document.querySelector('.hi0-msess__scroll');
+        if (sc) sc.scrollTop = 0;
+        const first = sc?.querySelector('.hi0-msess__header button, .hi0-msess__stream button');
         first?.focus();
       })()`);
 
@@ -534,7 +539,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
         }>(`(() => {
           const el = document.activeElement;
           const stream = document.querySelector('.hi0-msess__stream');
-          const comp = document.querySelector('.hi0-msess__composer');
+          const comp = document.querySelector('.hi0-msess__composer-dock');
           const inStream = Boolean(el && stream && stream.contains(el));
           const inComposer = Boolean(el && comp && comp.contains(el));
           if (!inStream || !comp) return { inStream, inComposer, overlap: 0, tag: el?.tagName ?? '', cls: el?.className ?? '' };
@@ -550,7 +555,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
           assert.equal(
             state.overlap,
             0,
-            `${label}: focused ${state.tag}.${state.cls} overlapped sticky composer by ${state.overlap}px`,
+            `${label}: focused ${state.tag}.${state.cls} overlapped docked composer by ${state.overlap}px`,
           );
         }
       }
@@ -559,7 +564,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
 
     await checkManagedTraversal('ManagedSessionDetailView initial composer');
 
-    // Grow composer dynamically with multi-line text and verify ResizeObserver updates --hi0-sheet-scroll-pad-end
+    // Grow composer dynamically with multi-line text and verify message scroll viewport shrinks cleanly without overlapping
     const expandedPad = await waitFor(
       async () => {
         await cdp!.eval(`(() => {
@@ -569,20 +574,23 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
           ta.value = 'Line 1\\nLine 2\\nLine 3\\nLine 4\\nLine 5\\nLine 6';
           ta.dispatchEvent(new Event('input', { bubbles: true }));
         })()`);
-        return cdp!.eval<{ padPx: number; composerHeight: number }>(`(() => {
-          const sc = document.getElementById('managed-scroll-host');
-          const comp = document.querySelector('.hi0-msess__composer');
+        return cdp!.eval<{ scrollBottom: number; composerTop: number; composerHeight: number }>(`(() => {
+          const sc = document.querySelector('.hi0-msess__scroll');
+          const comp = document.querySelector('.hi0-msess__composer-dock');
+          const sr = sc ? sc.getBoundingClientRect() : null;
+          const cr = comp ? comp.getBoundingClientRect() : null;
           return {
-            padPx: parseFloat(getComputedStyle(sc).scrollPaddingBlockEnd) || 0,
-            composerHeight: comp ? Math.ceil(comp.getBoundingClientRect().height) : 0,
+            scrollBottom: sr ? Math.round(sr.bottom) : 0,
+            composerTop: cr ? Math.round(cr.top) : 0,
+            composerHeight: cr ? Math.ceil(cr.height) : 0,
           };
         })()`);
       },
-      (s) => s.composerHeight > initialComposerPad.composerHeight + 40 && s.padPx >= s.composerHeight + 12,
+      (s) => s.composerHeight > initialComposerPad.composerHeight + 40 && s.scrollBottom <= s.composerTop + 1,
     );
     assert.ok(
-      expandedPad.padPx >= expandedPad.composerHeight + 12,
-      `ResizeObserver must update scroll-padding-block-end (${expandedPad.padPx}) >= expanded composerHeight (${expandedPad.composerHeight}) + 12`,
+      expandedPad.scrollBottom <= expandedPad.composerTop + 1,
+      `Message scroll viewport bottom (${expandedPad.scrollBottom}) must remain above expanded composer top (${expandedPad.composerTop})`,
     );
     await checkManagedTraversal('ManagedSessionDetailView expanded multi-line composer');
 

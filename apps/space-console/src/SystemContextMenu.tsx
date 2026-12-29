@@ -127,8 +127,6 @@ export function SystemContextMenu({ menu, onClose }: SystemContextMenuProps) {
       ref={contentRef}
       forceMount
       className="hi0-ctx-menu arc-ui"
-      data-hi0-scope="dark-obsidian"
-      data-hi0-theme="dark"
       aria-label={menuLabel}
       side={menu.side ?? 'bottom'}
       align={menu.align ?? 'start'}

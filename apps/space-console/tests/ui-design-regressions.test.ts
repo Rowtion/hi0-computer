@@ -2495,13 +2495,13 @@ test('ManagedSessionDetailView prevents header flex-crush, egg-shaped usage pill
   );
   assert.match(
     sessionViewCss,
-    /\.hi0-msess__composer-dock\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*background:\s*var\(--hi0-card\);/s,
-    'Sticky composer dock must provide a solid opaque card apron to bottom: 0 so scrolling text never peeks beneath rounded corners',
+    /\.hi0-msess__scroll\s*\{[^}]*flex:\s*1 1 auto;[^}]*overflow-y:\s*auto;/s,
+    'Session detail view must isolate messages in an independent scrollable viewport above the docked composer',
   );
   assert.match(
     sessionViewCss,
-    /\.hi0-msess__composer-dock::before\s*\{[^}]*linear-gradient\(/s,
-    'Sticky composer dock must feather scrolled content above the input box',
+    /\.hi0-msess__composer-dock\s*\{[^}]*flex-shrink:\s*0;[^}]*background:\s*var\(--hi0-card\);/s,
+    'Docked composer footer must sit cleanly below the message scroll viewport without overlapping content',
   );
   assert.match(
     sessionViewCss,
@@ -2510,12 +2510,12 @@ test('ManagedSessionDetailView prevents header flex-crush, egg-shaped usage pill
   );
   assert.match(
     activityCss,
-    /\.hi0-act-flow:has\(\.hi0-msess\)\s*\{[^}]*max-width:\s*860px;[^}]*min-height:\s*100%;/s,
-    'Session detail flow must give comfortable reading width and full-height flex anchoring',
+    /\.hi0-act-flow:has\(\.hi0-msess\)\s*\{[^}]*height:\s*100%;[^}]*overflow:\s*hidden;/s,
+    'Session detail flow must fill full height with overflow hidden so only the inner message pane scrolls',
   );
   assert.match(
     detailTsx,
     /ref=\{composerRef\}\s+className="hi0-msess__composer-dock"/,
-    'ManagedSessionDetailView must measure and pin the full sticky composer dock for scroll-padding focus visibility',
+    'ManagedSessionDetailView must keep composerRef attached to the docked footer',
   );
 });
