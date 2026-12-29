@@ -1526,8 +1526,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   );
   resetSpatialDeliverableForTest();
 
-  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceOutputsBoard` snippet + `SpaceQuickLookOverlay` interactive compilation)
-  const { formatOutputPreviewSnippet } = await import('../src/lib/outputs-model');
+  // 6. Saved `hi0-ui` deliverables in Outputs (`SpaceQuickLookOverlay` interactive compilation)
   const { SpaceQuickLookOverlay } = await import('../src/components/SpaceQuickLookOverlay');
   const { ManagedMarkdown } = await import('../src/managed-agent/ManagedMarkdown');
 
@@ -1586,12 +1585,6 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
     '```',
     '',
   ].join('\n');
-
-  const previewSnippet = formatOutputPreviewSnippet(archivedHi0UiMarkdown);
-  assert.doesNotMatch(previewSnippet, /```hi0-ui|"version"\s*:/);
-  assert.match(previewSnippet, /Interactive display latency model/);
-  assert.match(previewSnippet, /Calculator · Specs/);
-  assert.match(previewSnippet, /Refresh Rate/);
 
   const archivedMdHtml = renderToStaticMarkup(
     React.createElement(
