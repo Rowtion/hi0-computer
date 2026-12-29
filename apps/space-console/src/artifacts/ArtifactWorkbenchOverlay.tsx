@@ -306,6 +306,7 @@ export function ArtifactWorkbenchOverlay({
               {previewUrl ? (
                 <div className="hi0-art-viewport-frame-wrap">
                   <iframe
+                    key={session.previewReloadTick}
                     ref={iframeRef}
                     src={previewUrl}
                     title={title}
@@ -331,6 +332,11 @@ export function ArtifactWorkbenchOverlay({
                 initialTab={session.inspectorTab}
                 pendingAnchor={session.pendingAnchor}
                 onClearPendingAnchor={() => session.setPendingAnchor(null)}
+                onVersionPublished={() => {
+                  session.setSelectedVersion(null);
+                  session.reloadPreview();
+                  void session.refreshDetail();
+                }}
                 overlayMode={useOverlayInspector}
                 onClose={() => session.setInspectorOpen(false)}
               />

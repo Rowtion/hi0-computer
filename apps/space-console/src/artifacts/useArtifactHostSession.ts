@@ -42,6 +42,11 @@ export function useArtifactHostSession({
   const [pendingAnchor, setPendingAnchor] = useState<ArtifactCommentAnchor | null>(null);
   const [lanDialogOpen, setLanDialogOpen] = useState(false);
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
+  const [previewReloadTick, setPreviewReloadTick] = useState(0);
+
+  const reloadPreview = useCallback(() => {
+    setPreviewReloadTick((n) => n + 1);
+  }, []);
 
   const setViewport = useCallback((next: ArtifactViewportPreset) => {
     setHasExplicitViewport(true);
@@ -121,6 +126,7 @@ export function useArtifactHostSession({
 
       if (data.type === 'hi0-artifact-version-updated') {
         void refreshDetail();
+        reloadPreview();
         return;
       }
 
@@ -145,7 +151,7 @@ export function useArtifactHostSession({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [artifactId, annotateMode, iframeRef, onAnchorPicked, onEscapeFromIframe, refreshDetail]);
+  }, [artifactId, annotateMode, iframeRef, onAnchorPicked, onEscapeFromIframe, refreshDetail, reloadPreview]);
 
   const versions = detail?.artifact.versions ?? [];
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
@@ -181,6 +187,8 @@ export function useArtifactHostSession({
     lanState,
     setLanState,
     effectivePreviewUrl,
+    previewReloadTick,
+    reloadPreview,
     refreshDetail,
   };
 }

@@ -237,6 +237,58 @@ export async function fetchArtifactSources(
   return { version: body.version ?? version ?? 1, files: normalized };
 }
 
+export async function publishArtifactSourceUpdate(input: {
+  id: string;
+  baseVersion: number;
+  files: Record<string, string>;
+  tsxFilename?: string;
+}): Promise<
+  | {
+      ok: true;
+      version: ArtifactVersionSummary;
+      previewUrl: string | null;
+    }
+  | {
+      ok: false;
+      status: number;
+      conflict: boolean;
+      error: string;
+    }
+> {
+  const res = await hubFetch('/api/artifacts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: input.id,
+      baseVersion: input.baseVersion,
+      files: input.files,
+      ...(input.tsxFilename ? { tsxFilename: input.tsxFilename } : {}),
+      agent: 'user',
+      openOnStage: false,
+    }),
+  });
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+    version?: ArtifactVersionSummary;
+    previewUrl?: string | null;
+  } | null;
+  if (!res.ok || !body?.ok || !body.version) {
+    return {
+      ok: false,
+      status: res.status,
+      conflict: res.status === 409 || body?.code === 'conflict',
+      error: body?.error || `HTTP ${res.status}`,
+    };
+  }
+  return {
+    ok: true,
+    version: body.version,
+    previewUrl: body.previewUrl ?? null,
+  };
+}
+
 export async function fetchArtifactDiff(
   id: string,
   from: number,

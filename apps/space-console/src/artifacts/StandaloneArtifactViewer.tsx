@@ -123,6 +123,7 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                 }
               >
                 <iframe
+                  key={session.previewReloadTick}
                   ref={iframeRef}
                   src={effectiveUrl}
                   title={title}
@@ -146,6 +147,11 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                 initialTab={session.inspectorTab}
                 pendingAnchor={session.pendingAnchor}
                 onClearPendingAnchor={() => session.setPendingAnchor(null)}
+                onVersionPublished={() => {
+                  session.setSelectedVersion(null);
+                  session.reloadPreview();
+                  void session.refreshDetail();
+                }}
                 onClose={() => session.setInspectorOpen(false)}
               />
             ) : null}

@@ -228,6 +228,101 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.hi0-art-code-bar__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hi0-art-code-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.hi0-art-source-unsaved {
+  font-size: var(--text-eyebrow);
+  font-weight: 500;
+  color: var(--hi0-warning);
+  white-space: nowrap;
+}
+
+.hi0-art-source-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hi0-border-subtle);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink-secondary);
+  font-size: var(--text-caption);
+  line-height: var(--leading-ui);
+}
+
+.hi0-art-source-banner[data-tone="error"] {
+  border-color: var(--hi0-danger);
+  background: var(--hi0-danger-soft);
+  color: var(--hi0-danger);
+}
+
+.hi0-art-source-banner[data-tone="warning"] {
+  border-color: var(--hi0-warning);
+  background: var(--hi0-sunken);
+  color: var(--hi0-ink);
+}
+
+.hi0-art-source-banner__msg {
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.hi0-art-source-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.hi0-art-source-editor-wrap {
+  flex: 1;
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-art-source-editor-wrap > .arc-ui,
+.hi0-art-source-editor-wrap > .arc-ui > div {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hi0-art-source-textarea {
+  flex: 1;
+  min-height: 200px;
+  height: 100%;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--hi0-sunken);
+  border: 1px solid var(--hi0-border-subtle);
+  color: var(--hi0-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: var(--leading-body);
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+  field-sizing: fixed;
+  resize: none;
 }
 
 .hi0-art-code-pre {

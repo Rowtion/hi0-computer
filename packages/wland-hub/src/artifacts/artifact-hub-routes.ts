@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
 import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
-import { isValidArtifactId } from './artifact-store.js';
+import { ArtifactStoreError, isValidArtifactId, type ArtifactFileSpec } from './artifact-store.js';
 
 export interface ArtifactHubRouteDeps {
   service: ArtifactService;
@@ -83,7 +83,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       return true;
     }
 
-    // POST /api/artifacts — create new artifact (from html or tsx)
+    // POST /api/artifacts — create or update artifact (from html, tsx, or files)
     if (pathname === '/api/artifacts' && method === 'POST') {
       if (!canControl) {
         sendJson(res, 403, { ok: false, error: 'Read-only viewer cannot publish artifacts.' });
@@ -91,12 +91,23 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       }
       try {
         const body = await readJsonBody(req);
+        const files =
+          body.files && typeof body.files === 'object' && !Array.isArray(body.files)
+            ? (body.files as Record<string, ArtifactFileSpec>)
+            : undefined;
+        const baseVersion =
+          typeof body.baseVersion === 'number' && Number.isFinite(body.baseVersion)
+            ? body.baseVersion
+            : undefined;
         const pub = await service.publish({
           id: typeof body.id === 'string' ? body.id : undefined,
+          baseVersion,
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
           tsx: typeof body.tsx === 'string' ? body.tsx : undefined,
+          tsxFilename: typeof body.tsxFilename === 'string' ? body.tsxFilename : undefined,
+          files,
           reference: typeof body.reference === 'string' ? body.reference : undefined,
           agent: typeof body.agent === 'string' ? body.agent : 'user',
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
@@ -104,7 +115,21 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         });
         sendJson(res, 200, { ok: true, ...pub });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
+        const status =
+          err instanceof ArtifactStoreError
+            ? err.code === 'conflict'
+              ? 409
+              : err.code === 'not_found'
+                ? 404
+                : err.code === 'too_large'
+                  ? 413
+                  : 400
+            : 400;
+        sendJson(res, status, {
+          ok: false,
+          error: (err as Error).message,
+          ...(err instanceof ArtifactStoreError ? { code: err.code } : {}),
+        });
       }
       return true;
     }
@@ -270,7 +295,9 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
             ...withoutRef.slice(insertAt),
           ];
         }
-        sendJson(res, 200, { ok: true, files });
+        const meta = service.store.get(id);
+        const resolvedVersion = meta ? service.store.getVersion(meta, vNum)?.n : vNum;
+        sendJson(res, 200, { ok: true, ...(resolvedVersion ? { version: resolvedVersion } : {}), files });
       } catch (err) {
         sendJson(res, 404, { ok: false, error: (err as Error).message });
       }

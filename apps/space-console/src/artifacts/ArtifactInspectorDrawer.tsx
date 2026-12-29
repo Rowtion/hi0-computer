@@ -5,12 +5,14 @@ import {
   Database,
   GitCompare,
   MessageSquare,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Send,
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -23,6 +25,7 @@ import {
   fetchArtifactDbDocs,
   fetchArtifactDiff,
   fetchArtifactSources,
+  publishArtifactSourceUpdate,
   saveArtifactDbDoc,
   updateArtifactComment,
   type ArtifactCommentAnchor,
@@ -43,6 +46,7 @@ export interface ArtifactInspectorDrawerProps {
   initialTab?: ArtifactInspectorTab;
   pendingAnchor?: ArtifactCommentAnchor | null;
   onClearPendingAnchor?: () => void;
+  onVersionPublished?: (version: number) => void | Promise<void>;
   overlayMode?: boolean;
   onClose: () => void;
 }
@@ -54,6 +58,7 @@ export function ArtifactInspectorDrawer({
   initialTab = 'source',
   pendingAnchor = null,
   onClearPendingAnchor,
+  onVersionPublished,
   overlayMode = false,
   onClose,
 }: ArtifactInspectorDrawerProps) {
@@ -71,18 +76,18 @@ export function ArtifactInspectorDrawer({
     }
   }, [pendingAnchor]);
 
-  useEscapeLayer(
-    true,
-    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
-    () => {
-      onClose();
-      return true;
-    },
-  );
-
   // Source state
   const [sourceFiles, setSourceFiles] = useState<ArtifactSourceFile[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('index.html');
+  const [loadedSourceVersion, setLoadedSourceVersion] = useState<number>(activeVersion);
+  const [isEditingSource, setIsEditingSource] = useState(false);
+  const [sourceDraft, setSourceDraft] = useState('');
+  const [savingSource, setSavingSource] = useState(false);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [sourceConflict, setSourceConflict] = useState(false);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<
+    { kind: 'close' } | { kind: 'select-file'; path: string } | null
+  >(null);
   const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400);
 
   // Diff state
@@ -90,6 +95,49 @@ export function ArtifactInspectorDrawer({
   const [diffFrom, setDiffFrom] = useState<number>(Math.max(1, latestVer - 1));
   const [diffTo, setDiffTo] = useState<number>(latestVer);
   const [diffFiles, setDiffFiles] = useState<ArtifactDiffFile[]>([]);
+
+  const currentSource = sourceFiles.find((f) => f.path === selectedFile) ?? sourceFiles[0];
+  const isHistoricalVersion = activeVersion < latestVer;
+  const isBinaryFile = Boolean(currentSource?.binary);
+  const isSourceEditable = Boolean(
+    currentSource &&
+      !isBinaryFile &&
+      !isHistoricalVersion &&
+      typeof currentSource.text === 'string',
+  );
+  const hasUnsavedChanges = Boolean(
+    isEditingSource &&
+      currentSource &&
+      typeof currentSource.text === 'string' &&
+      sourceDraft !== currentSource.text,
+  );
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+
+  const requestCloseDrawer = useCallback(() => {
+    if (hasUnsavedChangesRef.current) {
+      setPendingDiscardAction({ kind: 'close' });
+      return;
+    }
+    onClose();
+  }, [onClose]);
+
+  useEscapeLayer(
+    true,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
+    () => {
+      if (pendingDiscardAction) {
+        setPendingDiscardAction(null);
+        return true;
+      }
+      if (hasUnsavedChangesRef.current) {
+        setPendingDiscardAction({ kind: 'close' });
+        return true;
+      }
+      onClose();
+      return true;
+    },
+  );
 
   // Comments state
   const [threads, setThreads] = useState<ArtifactCommentThread[]>([]);
@@ -120,13 +168,33 @@ export function ArtifactInspectorDrawer({
     setDiffFrom(Math.max(1, newest - 1));
   }, [versions, activeVersion]);
 
-  const loadSources = useCallback(async () => {
-    const res = await fetchArtifactSources(artifactId, activeVersion);
-    setSourceFiles(res.files);
-    if (res.files.length > 0 && !res.files.some((f) => f.path === selectedFile)) {
-      setSelectedFile(res.files[0].path);
-    }
-  }, [artifactId, activeVersion, selectedFile]);
+  const loadSources = useCallback(
+    async (options?: { version?: number; forceSync?: boolean }) => {
+      const targetVersion = options && 'version' in options ? options.version : activeVersion;
+      const res = await fetchArtifactSources(artifactId, targetVersion);
+      if (hasUnsavedChangesRef.current && !options?.forceSync) {
+        return;
+      }
+      setSourceFiles(res.files);
+      setLoadedSourceVersion(res.version);
+      if (res.files.length > 0) {
+        const nextFile =
+          res.files.find((f) => f.path === selectedFile) ?? res.files[0]!;
+        if (nextFile.path !== selectedFile) {
+          setSelectedFile(nextFile.path);
+        }
+        setSourceDraft(nextFile.text ?? '');
+      } else {
+        setSourceDraft('');
+      }
+      if (options?.forceSync) {
+        setSourceError(null);
+        setSourceConflict(false);
+        setPendingDiscardAction(null);
+      }
+    },
+    [artifactId, activeVersion, selectedFile],
+  );
 
   const loadDiff = useCallback(async () => {
     if (versions.length < 2) {
@@ -154,7 +222,122 @@ export function ArtifactInspectorDrawer({
     else if (tab === 'db') void loadDb();
   }, [tab, loadSources, loadDiff, loadComments, loadDb]);
 
-  const currentSource = sourceFiles.find((f) => f.path === selectedFile) ?? sourceFiles[0];
+  useEffect(() => {
+    setIsEditingSource(false);
+    setSourceError(null);
+    setSourceConflict(false);
+    setPendingDiscardAction(null);
+  }, [artifactId]);
+
+  useEffect(() => {
+    if (isHistoricalVersion && isEditingSource && !hasUnsavedChanges) {
+      setIsEditingSource(false);
+      setSourceError(null);
+      setSourceConflict(false);
+    }
+  }, [isHistoricalVersion, isEditingSource, hasUnsavedChanges]);
+
+  const applySelectFile = useCallback(
+    (nextPath: string) => {
+      setSelectedFile(nextPath);
+      const nextFile = sourceFiles.find((f) => f.path === nextPath);
+      setSourceDraft(nextFile?.text ?? '');
+      setIsEditingSource(false);
+      setSourceError(null);
+      setSourceConflict(false);
+      setPendingDiscardAction(null);
+    },
+    [sourceFiles],
+  );
+
+  const handleSelectFile = useCallback(
+    (nextPath: string) => {
+      if (nextPath === selectedFile) return;
+      if (hasUnsavedChanges) {
+        setPendingDiscardAction({ kind: 'select-file', path: nextPath });
+        return;
+      }
+      applySelectFile(nextPath);
+    },
+    [applySelectFile, hasUnsavedChanges, selectedFile],
+  );
+
+  const handleStartEditSource = useCallback(() => {
+    if (!isSourceEditable || !currentSource) return;
+    setSourceDraft(currentSource.text ?? '');
+    setSourceError(null);
+    setSourceConflict(false);
+    setPendingDiscardAction(null);
+    setIsEditingSource(true);
+  }, [currentSource, isSourceEditable]);
+
+  const handleRevertSource = useCallback(() => {
+    if (!currentSource) return;
+    setSourceDraft(currentSource.text ?? '');
+    setSourceError(null);
+    setSourceConflict(false);
+    setPendingDiscardAction(null);
+  }, [currentSource]);
+
+  const handleReloadLatestSource = useCallback(async () => {
+    await onVersionPublished?.(latestVer);
+    await loadSources({ version: undefined, forceSync: true });
+  }, [latestVer, loadSources, onVersionPublished]);
+
+  const handleSaveSource = useCallback(async () => {
+    if (!currentSource || !isEditingSource || savingSource || !hasUnsavedChanges) return;
+    setSavingSource(true);
+    setSourceError(null);
+    setSourceConflict(false);
+    setPendingDiscardAction(null);
+    try {
+      const res = await publishArtifactSourceUpdate({
+        id: artifactId,
+        baseVersion: loadedSourceVersion,
+        files: { [currentSource.path]: sourceDraft },
+      });
+      if (!res.ok) {
+        setSourceError(res.error);
+        setSourceConflict(res.conflict);
+        return;
+      }
+      const nextVersion = res.version.n;
+      setLoadedSourceVersion(nextVersion);
+      setSourceFiles((prev) =>
+        prev.map((file) =>
+          file.path === currentSource.path ? { ...file, text: sourceDraft } : file,
+        ),
+      );
+      await onVersionPublished?.(nextVersion);
+      await loadSources({ version: nextVersion, forceSync: true });
+    } finally {
+      setSavingSource(false);
+    }
+  }, [
+    artifactId,
+    currentSource,
+    hasUnsavedChanges,
+    isEditingSource,
+    loadSources,
+    loadedSourceVersion,
+    onVersionPublished,
+    savingSource,
+    sourceDraft,
+  ]);
+
+  const handleConfirmDiscard = useCallback(() => {
+    const action = pendingDiscardAction;
+    setPendingDiscardAction(null);
+    if (!action) return;
+    if (action.kind === 'close') {
+      setIsEditingSource(false);
+      setSourceError(null);
+      setSourceConflict(false);
+      onClose();
+    } else if (action.kind === 'select-file') {
+      applySelectFile(action.path);
+    }
+  }, [applySelectFile, onClose, pendingDiscardAction]);
 
   const handleSubmitComment = async (sendToAgent: boolean) => {
     const text = draftText.trim();
@@ -264,7 +447,7 @@ export function ArtifactInspectorDrawer({
           className="hi0-art-vp-btn"
           aria-label={t('artifact.closeInspector')}
           title={t('artifact.closeInspector')}
-          onClick={onClose}
+          onClick={requestCloseDrawer}
         >
           <X size={14} aria-hidden="true" />
         </ChromeButton>
@@ -274,35 +457,186 @@ export function ArtifactInspectorDrawer({
         {tab === 'source' ? (
           <>
             <div className="hi0-art-code-bar">
-              <Select
-                label={t('artifact.tabs.source')}
-                hideLabel
-                size="sm"
-                className="hi0-art-version-select"
-                value={currentSource?.path ?? 'index.html'}
-                onValueChange={(val) => setSelectedFile(val)}
-                options={
-                  sourceFiles.length > 0
-                    ? sourceFiles.map((f) => ({ value: f.path, label: f.path }))
-                    : [{ value: 'index.html', label: 'index.html' }]
-                }
-              />
-              {currentSource?.text ? (
-                <Button
+              <div className="hi0-art-code-bar__meta">
+                <Select
+                  label={t('artifact.tabs.source')}
+                  hideLabel
                   size="sm"
-                  variant="secondary"
-                  onClick={() => void copySrc(currentSource.text!)}
-                >
-                  {copiedSrc ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                  <span>{copiedSrc ? t('artifact.source.copied') : t('artifact.source.copy')}</span>
-                </Button>
-              ) : null}
+                  className="hi0-art-version-select"
+                  value={currentSource?.path ?? 'index.html'}
+                  onValueChange={handleSelectFile}
+                  options={
+                    sourceFiles.length > 0
+                      ? sourceFiles.map((f) => ({ value: f.path, label: f.path }))
+                      : [{ value: 'index.html', label: 'index.html' }]
+                  }
+                />
+                {hasUnsavedChanges ? (
+                  <span className="hi0-art-source-unsaved" data-testid="source-unsaved-indicator">
+                    {t('artifact.source.unsaved')}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="hi0-art-code-bar__actions">
+                {isEditingSource ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!hasUnsavedChanges || savingSource}
+                      onClick={handleRevertSource}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>{t('artifact.source.revert')}</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={copiedSrc ? t('artifact.source.copied') : t('artifact.source.copy')}
+                      title={copiedSrc ? t('artifact.source.copied') : t('artifact.source.copy')}
+                      onClick={() => void copySrc(sourceDraft)}
+                    >
+                      {copiedSrc ? (
+                        <Check size={12} aria-hidden="true" />
+                      ) : (
+                        <Copy size={12} aria-hidden="true" />
+                      )}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!hasUnsavedChanges || savingSource}
+                      onClick={() => void handleSaveSource()}
+                    >
+                      <span>
+                        {savingSource
+                          ? t('artifact.source.saving')
+                          : t('artifact.source.saveApply')}
+                      </span>
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    {currentSource ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!isSourceEditable}
+                        onClick={handleStartEditSource}
+                      >
+                        <Pencil size={12} aria-hidden="true" />
+                        <span>{t('artifact.source.edit')}</span>
+                      </Button>
+                    ) : null}
+                    {currentSource && typeof currentSource.text === 'string' ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void copySrc(currentSource.text!)}
+                      >
+                        {copiedSrc ? (
+                          <Check size={12} aria-hidden="true" />
+                        ) : (
+                          <Copy size={12} aria-hidden="true" />
+                        )}
+                        <span>
+                          {copiedSrc ? t('artifact.source.copied') : t('artifact.source.copy')}
+                        </span>
+                      </Button>
+                    ) : null}
+                  </>
+                )}
+              </div>
             </div>
-            {currentSource?.text ? (
-              <pre className="hi0-art-code-pre">{currentSource.text}</pre>
-            ) : (
+
+            {pendingDiscardAction ? (
+              <div className="hi0-art-source-banner" data-tone="warning" role="alert">
+                <div className="hi0-art-source-banner__msg">
+                  {t('artifact.source.unsavedConfirm')}
+                </div>
+                <div className="hi0-art-source-banner__actions">
+                  <Button size="sm" variant="danger" onClick={handleConfirmDiscard}>
+                    {t('artifact.source.discard')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setPendingDiscardAction(null)}
+                  >
+                    {t('artifact.source.keepEditing')}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {sourceError ? (
+              <div className="hi0-art-source-banner" data-tone="error" role="alert">
+                <div className="hi0-art-source-banner__msg">
+                  {sourceConflict ? t('artifact.source.conflictHint') : sourceError}
+                </div>
+                {sourceConflict ? (
+                  <>
+                    <div className="hi0-art-source-banner__msg">{sourceError}</div>
+                    <div className="hi0-art-source-banner__actions">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => void handleReloadLatestSource()}
+                      >
+                        <RefreshCw size={12} aria-hidden="true" />
+                        <span>{t('artifact.source.reloadLatest')}</span>
+                      </Button>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
+            {currentSource && isBinaryFile ? (
+              <div className="hi0-art-source-banner" data-tone="info" role="status">
+                <div className="hi0-art-source-banner__msg">
+                  {t('artifact.source.readOnlyBinary')}
+                </div>
+              </div>
+            ) : currentSource && isHistoricalVersion ? (
+              <div className="hi0-art-source-banner" data-tone="info" role="status">
+                <div className="hi0-art-source-banner__msg">
+                  {t('artifact.source.readOnlyHistorical', {
+                    version: activeVersion,
+                    latest: latestVer,
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {currentSource && !isBinaryFile && typeof currentSource.text === 'string' ? (
+              isEditingSource ? (
+                <div className="hi0-art-source-editor-wrap">
+                  <Textarea
+                    label={t('artifact.source.editorLabel', { file: currentSource.path })}
+                    hideLabel
+                    className="hi0-art-source-textarea"
+                    value={sourceDraft}
+                    spellCheck={false}
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    disabled={savingSource}
+                    onChange={(ev) => setSourceDraft(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+                        ev.preventDefault();
+                        void handleSaveSource();
+                      }
+                    }}
+                  />
+                </div>
+              ) : (
+                <pre className="hi0-art-code-pre">{currentSource.text}</pre>
+              )
+            ) : !currentSource ? (
               <div className="hi0-art-empty-hint">{t('artifact.source.empty')}</div>
-            )}
+            ) : null}
           </>
         ) : null}
 
