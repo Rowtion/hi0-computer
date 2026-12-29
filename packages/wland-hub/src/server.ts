@@ -3239,8 +3239,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
+    outputOwners,
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
+    hasActivitySubscribers: () => activityClients.size > 0,
     issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     broadcastSpatialDeliverable: (payload) => {
       seq += 1;
