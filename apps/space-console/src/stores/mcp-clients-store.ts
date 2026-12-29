@@ -42,6 +42,7 @@ export interface McpClientsSnapshot {
   awaitingHandshakeCount: number;
   loaded: boolean;
   loading: boolean;
+  error: string | null;
 }
 
 const NORMAL_POLL_MS = 15_000;
@@ -55,6 +56,7 @@ let snapshot: McpClientsSnapshot = {
   awaitingHandshakeCount: 0,
   loaded: false,
   loading: false,
+  error: null,
 };
 
 // Strictly in-memory session cache for unverified custom agent bearer tokens.
@@ -222,8 +224,8 @@ export function applyMcpClientsPayload(payload: {
   const nextClients = enrichBuiltinClients(rawClients, nextUsers);
   const digest = computeDigest(nextClients, nextUsers);
   if (snapshot.loaded && digest === lastDigest) {
-    if (snapshot.loading) {
-      snapshot = { ...snapshot, loading: false };
+    if (snapshot.loading || snapshot.error !== null) {
+      snapshot = { ...snapshot, loading: false, error: null };
       emit();
     }
     return;
@@ -241,31 +243,60 @@ export function applyMcpClientsPayload(payload: {
     awaitingHandshakeCount,
     loaded: true,
     loading: false,
+    error: null,
   };
+  emit();
+}
+
+function recordMcpClientsError(rawError: string): void {
+  const normalized = rawError.trim() || 'Unable to reach Hi0 service';
+  if (snapshot.error === normalized) return;
+  snapshot = { ...snapshot, error: normalized };
   emit();
 }
 
 export async function refreshMcpClients(options?: { showLoading?: boolean }): Promise<void> {
   if (typeof fetch !== 'function') return;
-  if (inflight) return inflight;
   if (options?.showLoading && !snapshot.loading) {
     snapshot = { ...snapshot, loading: true };
     emit();
   }
+  if (inflight) return inflight;
   inflight = (async () => {
     try {
       const res = await hubFetch('/api/mcp/clients');
-      if (!res.ok) return;
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: unknown } | null;
+        const rawErr =
+          typeof errBody?.error === 'string' && errBody.error.trim()
+            ? errBody.error.trim()
+            : `HTTP ${res.status}`;
+        recordMcpClientsError(rawErr);
+        return;
+      }
       const data = (await res.json()) as {
         ok?: boolean;
+        error?: unknown;
         clients?: Array<{ id: string; [key: string]: unknown }>;
         users?: McpOsUser[];
       };
-      if (data.ok) {
+      if (data?.ok) {
         applyMcpClientsPayload(data);
+      } else {
+        const rawErr =
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'Unexpected response from /api/mcp/clients';
+        recordMcpClientsError(rawErr);
       }
-    } catch {
-      // Ignore transient network errors while Hub boots
+    } catch (err) {
+      const rawErr =
+        err instanceof Error
+          ? err.message.trim() || err.name
+          : typeof err === 'string'
+            ? err.trim()
+            : String(err);
+      recordMcpClientsError(rawErr || 'Unable to reach Hi0 service');
     } finally {
       inflight = null;
       if (snapshot.loading) {

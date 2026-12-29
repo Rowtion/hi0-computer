@@ -16,8 +16,16 @@ const OpenContext = createContext<boolean | null>(null);
 /** Exposes the mounted DialogContent surface element so nested portals (e.g. DropdownMenu.Portal) stay inside the modal focus and aria-hidden boundary. */
 const DialogPortalContainerContext = createContext<HTMLElement | null>(null);
 
+/** Exposes the active modal OverlayDialog's in-dialog DOM container so child popovers can portal inside DialogPrimitive.Content. */
+const OverlayDialogPortalContext = createContext<HTMLElement | null>(null);
+
 export function useDialogPortalContainer(): HTMLElement | null {
-  return useContext(DialogPortalContainerContext);
+  return useContext(DialogPortalContainerContext) ?? useContext(OverlayDialogPortalContext);
+}
+
+/** Returns the active OverlayDialog's DialogPrimitive.Content element when mounted inside an OverlayDialog, or null otherwise. */
+export function useOverlayDialogPortalContainer(): HTMLElement | null {
+  return useContext(OverlayDialogPortalContext) ?? useContext(DialogPortalContainerContext);
 }
 
 export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...props }: ComponentPropsWithoutRef<typeof DialogPrimitive.Root>) {
@@ -245,6 +253,7 @@ export function OverlayDialog({
   const change = useRef({ open, at: 0 });
   const wasOpenRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     change.current = { open, at: performance.now() };
@@ -283,17 +292,20 @@ export function OverlayDialog({
   };
 
   const content = (
-    <DialogPrimitive.Content
-      {...props}
-      aria-modal={modal ? true : undefined}
-      onOpenAutoFocus={onOpenAutoFocus}
-      onCloseAutoFocus={handleCloseAutoFocus}
-      onPointerDownOutside={handlePointerDownOutside}
-      asChild={asChild}
-      forceMount={forceMount}
-    >
-      {children}
-    </DialogPrimitive.Content>
+    <OverlayDialogPortalContext.Provider value={portalContainer}>
+      <DialogPrimitive.Content
+        {...props}
+        ref={setPortalContainer}
+        aria-modal={modal ? true : undefined}
+        onOpenAutoFocus={onOpenAutoFocus}
+        onCloseAutoFocus={handleCloseAutoFocus}
+        onPointerDownOutside={handlePointerDownOutside}
+        asChild={asChild}
+        forceMount={forceMount}
+      >
+        {children}
+      </DialogPrimitive.Content>
+    </OverlayDialogPortalContext.Provider>
   );
 
   return (

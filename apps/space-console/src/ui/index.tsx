@@ -22,6 +22,7 @@ import {
   Dialog as BaseDialog,
   DialogContent as BaseDialogContent,
   OverlayDialog as BaseOverlayDialog,
+  useOverlayDialogPortalContainer,
   type OverlayDialogProps,
 } from "../components/arc/dialog/dialog";
 import { Tooltip as BaseTooltip } from "../components/arc/tooltip/tooltip";
@@ -38,6 +39,7 @@ export { LiveAnnouncerProvider, useLiveAnnouncer } from "./live-announcer";
 export { Tabs } from "../components/arc/tabs/tabs";
 export { RadioGroup } from "../components/arc/radio-group/radio-group";
 export { DropdownMenu } from "../components/arc/dropdown-menu/dropdown-menu";
+export { useOverlayDialogPortalContainer };
 export type {
   ButtonProps,
   ExpandingSearchProps,

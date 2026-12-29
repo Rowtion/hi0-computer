@@ -26,97 +26,6 @@ export interface GuestAppInfo {
   pinnedInDock?: boolean;
 }
 
-export type UnifiedAppCategory = 'create' | 'work' | 'game' | 'dev' | 'utility' | 'other';
-
-export const CORE_APP_CATEGORIES: ReadonlyArray<{
-  id: Exclude<UnifiedAppCategory, 'other'>;
-  labelKey: MessageKey;
-}> = [
-  { id: 'create', labelKey: 'catalog.category.create' },
-  { id: 'work', labelKey: 'catalog.category.work' },
-  { id: 'game', labelKey: 'catalog.category.game' },
-  { id: 'dev', labelKey: 'catalog.category.dev' },
-  { id: 'utility', labelKey: 'catalog.category.utility' },
-];
-
-const UNIFIED_CATEGORY_LABELS: Record<UnifiedAppCategory, MessageKey> = {
-  create: 'catalog.category.create',
-  work: 'catalog.category.work',
-  game: 'catalog.category.game',
-  dev: 'catalog.category.dev',
-  utility: 'catalog.category.utility',
-  other: 'catalog.category.other',
-};
-
-export function getLocalizedCategoryLabel(
-  category: UnifiedAppCategory,
-  localeOverride?: LocaleId,
-): string {
-  return t(UNIFIED_CATEGORY_LABELS[category], undefined, localeOverride);
-}
-
-const CATEGORY_ALIAS_MAP: Record<string, UnifiedAppCategory> = {
-  create: 'create',
-  creative: 'create',
-  design: 'create',
-  graphics: 'create',
-  media: 'create',
-  audiovideo: 'create',
-  audio: 'create',
-  video: 'create',
-  photography: 'create',
-  work: 'work',
-  productivity: 'work',
-  office: 'work',
-  docs: 'work',
-  editor: 'work',
-  texteditor: 'work',
-  notes: 'work',
-  game: 'game',
-  games: 'game',
-  dev: 'dev',
-  developer: 'dev',
-  development: 'dev',
-  ide: 'dev',
-  science: 'dev',
-  terminal: 'dev',
-  terminalemulator: 'dev',
-  utility: 'utility',
-  utilities: 'utility',
-  system: 'utility',
-  browser: 'utility',
-  files: 'utility',
-  network: 'utility',
-  settings: 'utility',
-  other: 'other',
-};
-
-const KNOWN_APP_CATEGORY_BY_ID: Record<string, UnifiedAppCategory> = {
-  __hi0_activity__: 'utility',
-  __hi0_settings__: 'utility',
-  chromium: 'utility',
-  files: 'utility',
-  foot: 'dev',
-};
-
-/**
- * Resolves any app (system builtin, dynamically discovered Linux .desktop,
- * or user-registered app) into the single OS-wide 5+1 category model.
- */
-export function resolveUnifiedAppCategory(
-  app: Pick<GuestAppInfo, 'id' | 'category'>,
-): UnifiedAppCategory {
-  const rawCat = (app.category ?? '').trim().toLowerCase();
-  if (rawCat && rawCat in CATEGORY_ALIAS_MAP) {
-    return CATEGORY_ALIAS_MAP[rawCat];
-  }
-  const byId = KNOWN_APP_CATEGORY_BY_ID[app.id.trim().toLowerCase()];
-  if (byId) return byId;
-  return 'other';
-}
-
-export type LauncherTab = 'all' | 'installed';
-
 const HIDDEN_DESKTOP_IDS = new Set([
   'footclient',
   'foot-server',
@@ -318,19 +227,18 @@ export function computeDockApps(
   return result;
 }
 
-export function matchesLauncherTab(app: GuestAppInfo, _tab: LauncherTab = 'all'): boolean {
+export function matchesLauncherTab(app: GuestAppInfo): boolean {
   if (!isDesktopGuiApp(app)) return false;
   return app.installed !== false;
 }
 
 export function filterLauncherApps(
   apps: readonly GuestAppInfo[],
-  tab: LauncherTab = 'all',
   query = '',
 ): GuestAppInfo[] {
   const q = query.trim().toLowerCase();
   const filtered = apps.filter((app) => {
-    if (!matchesLauncherTab(app, tab)) return false;
+    if (!matchesLauncherTab(app)) return false;
     if (!q) return true;
     const title = formatAppTitle(app).toLowerCase();
     const rawTitle = app.title?.trim().toLowerCase() ?? '';

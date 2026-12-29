@@ -17,6 +17,8 @@ import './artifacts-library-window.css';
 export interface ArtifactsLibraryWindowProps {
   open: boolean;
   artifacts: readonly ArtifactSummaryItem[];
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
   onCreateNew?: () => void;
@@ -56,6 +58,8 @@ function formatOpenedRelative(ts: number, locale: string): string {
 export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   open,
   artifacts,
+  companionOpen = false,
+  companionSide = 'right',
   onClose,
   onOpenArtifact,
   onCreateNew,
@@ -103,7 +107,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     [announce, t],
   );
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
     onClose();
     return true;
   });
@@ -167,7 +171,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         if (!nextOpen) onClose();
       }}
       onEscapeKeyDown={(ev) => {
-        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY)) {
           ev.preventDefault();
         }
       }}
@@ -175,6 +179,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
       <div
         className="hi0-artlib-backdrop"
         data-artifacts-library="true"
+        data-companion-open={companionOpen ? 'true' : undefined}
+        data-companion-side={companionSide}
         onClick={(ev) => {
           if (ev.target === ev.currentTarget) onClose();
         }}

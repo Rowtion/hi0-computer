@@ -34,9 +34,14 @@ import { createHubServer } from '../src/server.js';
 import {
   resolveSafeSpacePath,
   safeCopyNoFollow,
+  safeCopyNoFollowAsync,
   safeMkdirNoFollow,
+  safeMkdirNoFollowAsync,
+  safeOpenRegularFileNoFollowAsync,
   safeReadFileNoFollow,
+  safeReadFileNoFollowAsync,
   safeWriteFileNoFollow,
+  safeWriteFileNoFollowAsync,
 } from '../src/space-config.js';
 import {
   DEFAULT_UPDATE_PUBLIC_KEYS,
@@ -1418,6 +1423,115 @@ test('UX P0-1 + D11: Omnibar converts search queries & routes localhost:<port> v
     }
   } finally {
     await hub.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('async safe*NoFollowAsync helpers and executeWorkspaceFilesTool enforce confinement and read-only linked folders', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-async-sec-'));
+  const wsDir = join(tmpDir, 'ws');
+  const outsideDir = join(tmpDir, 'outside');
+  const linkedReadOnlyDir = join(tmpDir, 'linked-ro');
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(linkedReadOnlyDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'secret.txt'), 'OUTSIDE_SECRET', 'utf8');
+  writeFileSync(join(linkedReadOnlyDir, 'existing.txt'), 'readonly-content', 'utf8');
+  writeFileSync(join(wsDir, 'local.txt'), 'local-content', 'utf8');
+  symlinkSync(join(outsideDir, 'secret.txt'), join(wsDir, 'sym-file.txt'));
+  symlinkSync(outsideDir, join(wsDir, 'sym-dir'));
+
+  const makeOk = <T>(data: T): ToolResponse<T> => ({
+    ok: true,
+    epoch: 1,
+    controlState: 'AGENT_CONTROL',
+    disposition: { delivery: 'confirmed', retry: 'safe' },
+    data,
+  });
+  const makeFail = (code: string, message: string) => ({
+    ok: false as const,
+    error: { code, message },
+  });
+
+  try {
+    // 1. safeOpenRegularFileNoFollowAsync & safeReadFileNoFollowAsync
+    const opened = await safeOpenRegularFileNoFollowAsync(join(wsDir, 'local.txt'));
+    await opened.handle.close();
+    await assert.rejects(
+      () => safeOpenRegularFileNoFollowAsync(join(wsDir, 'sym-file.txt')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    const readRes = await safeReadFileNoFollowAsync(join(wsDir, 'local.txt'));
+    assert.equal(readRes.data.toString('utf8'), 'local-content');
+    await assert.rejects(
+      () => safeReadFileNoFollowAsync(join(wsDir, 'sym-file.txt')),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+
+    // 2. safeMkdirNoFollowAsync & safeWriteFileNoFollowAsync & safeCopyNoFollowAsync
+    await assert.rejects(
+      () => safeMkdirNoFollowAsync(join(wsDir, 'sym-dir', 'nested'), wsDir),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () =>
+        safeWriteFileNoFollowAsync(join(wsDir, 'sym-dir', 'pwn.txt'), 'x', {
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () =>
+        safeWriteFileNoFollowAsync(join(wsDir, 'sym-dir', 'pwn-append.txt'), 'x', {
+          append: true,
+          boundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    await assert.rejects(
+      () =>
+        safeCopyNoFollowAsync(join(wsDir, 'local.txt'), join(wsDir, 'sym-dir', 'copied.txt'), {
+          destBoundaryRoot: wsDir,
+        }),
+      (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'ELOOP',
+    );
+    assert.equal(readFileSync(join(outsideDir, 'secret.txt'), 'utf8'), 'OUTSIDE_SECRET');
+    assert.deepEqual(readdirSync(outsideDir), ['secret.txt']);
+
+    // 3. Read-only linked folder blocks write, edit, mkdir, and copy with ACTION_BLOCKED
+    const linkedFolders = [
+      {
+        id: 'ro',
+        name: 'ReadOnly',
+        hostPath: linkedReadOnlyDir,
+        mountName: 'ro',
+        readOnly: true,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+    for (const input of [
+      { action: 'write', path: 'projects/ro/new.txt', content: 'blocked' },
+      {
+        action: 'edit',
+        path: 'projects/ro/existing.txt',
+        edits: [{ oldText: 'readonly', newText: 'mutated' }],
+      },
+      { action: 'mkdir', path: 'projects/ro/sub' },
+      { action: 'copy', path: 'local.txt', destPath: 'projects/ro/copied.txt' },
+    ]) {
+      const res = await executeWorkspaceFilesTool({
+        wsRoot: wsDir,
+        input,
+        linkedFolders,
+        makeOk,
+        makeFail: makeFail as never,
+      });
+      assert.equal(res.ok, false, `Expected ACTION_BLOCKED for ${input.action}`);
+      assert.equal((res as { error?: { code?: string } }).error?.code, 'ACTION_BLOCKED');
+    }
+    assert.equal(readFileSync(join(linkedReadOnlyDir, 'existing.txt'), 'utf8'), 'readonly-content');
+    assert.deepEqual(readdirSync(linkedReadOnlyDir), ['existing.txt']);
+  } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
