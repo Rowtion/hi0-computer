@@ -47,11 +47,6 @@ import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLi
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
-  extractLatestThoughtHeading,
-  resolveLiveTaskPhaseLabel,
-} from './managed-agent/task-stage-phase';
-import { useManagedSessionStreaming } from './managed-agent/useManagedAgent';
-import {
   IntelligentUiActionProvider,
   type Hi0UiHostActionHandlers,
 } from './managed-agent/intelligent-ui-actions';
@@ -158,7 +153,12 @@ import {
 import { lazyWithReload, requestAppReload, shouldReloadForBuildId } from './lib/lazy-with-reload';
 import { ReconnectingWebSocket } from './lib/reconnecting-ws';
 
-import { SettingsModal } from './settings/SettingsModal';
+const SettingsModal = lazyWithReload(() =>
+  Promise.all([
+    import('./settings/SettingsModal'),
+    loadI18nNamespace('settings'),
+  ]).then(([m]) => ({ default: m.SettingsModal })),
+);
 const NeedsYouTray = lazyWithReload(() =>
   import('./agent-island/NeedsYouTray').then((m) => ({ default: m.NeedsYouTray })),
 );
@@ -285,7 +285,7 @@ import {
   useHubStatusAppSlice,
   useHubStatusPollingLifecycle,
 } from './stores/hub-status-store';
-import { refreshMcpClients, useMcpClientsLease } from './stores/mcp-clients-store';
+import { refreshMcpClients, useMcpClientsBackgroundLease } from './stores/mcp-clients-store';
 import {
   WlandStage,
   type ActiveBrowserCanvasSummary,
@@ -905,6 +905,20 @@ export function App() {
     },
     [resolveHighlightDesktopKey],
   );
+
+  useEffect(() => {
+    const timersByKey = highlightTimersByKeyRef.current;
+    return () => {
+      for (const id of timersByKey.values()) {
+        window.clearTimeout(id);
+      }
+      timersByKey.clear();
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
   const [takeoverReason, setTakeoverReason] = useState<string | null>(null);
   const [pendingFolderLinks, setPendingFolderLinks] = useState<PendingHostFolderLinkRequest[]>([]);
   const [launcherOpen, setLauncherOpen] = useState(false);
@@ -1096,7 +1110,7 @@ export function App() {
   const autoConnectPromptedRef = useRef(false);
 
   // Unified shared /api/mcp/clients poller (paused when hidden or embedded)
-  useMcpClientsLease(!embedMode);
+  useMcpClientsBackgroundLease(!embedMode);
 
   // Built-in Managed Agent shell slice (excludes high-frequency streaming/sidecar slices) + stable actions
   const managedAgent = useManagedAgentShell(!embedMode);
@@ -1134,14 +1148,6 @@ export function App() {
       seq: (prev?.seq ?? 0) + 1,
       ...(prefillDraft !== undefined ? { prefillDraft } : {}),
     }));
-  }, []);
-
-  useEffect(() => {
-    void loadI18nNamespace('settings');
-    const timer = window.setTimeout(() => {
-      void loadDesktopWindowsCardModule();
-    }, 80);
-    return () => window.clearTimeout(timer);
   }, []);
 
   const wlandRef = useRef<Wland | null>(null);
@@ -3582,6 +3588,7 @@ export function App() {
 
   const spiritOrbDockVisible =
     managedStageBarVisible ||
+    (!embedMode && !hubOffline && onboardingChecking) ||
     voiceBootstrapPhase !== 'inactive' ||
     (setupModalOpen && onboardingHeroSlot !== null);
   const spiritOrbAboveOverlay = settingsOpen || launcherOpen || Boolean(quickLookPath);
@@ -3724,53 +3731,11 @@ export function App() {
     return ids;
   }, [managedAgent.sessions, managedAgent.stageSession?.id, managedAgent.stageSession?.status]);
 
-  const activeRunningManagedSessionId = runningManagedSessionIds[0] ?? null;
+  // Foreground/Background Spatial Order: never synthesize fake mouse arrows on blank wallpaper;
+  // only genuine live agent clicks/drags (`actionHighlight` / `activeDesktopHighlight`) draw pointers.
   const streamingBySessionForSidebar = useManagedRunningSessionsLiveProgress(
     runningManagedSessionIds,
   );
-  const activeRunningLiveProgress = activeRunningManagedSessionId
-    ? streamingBySessionForSidebar?.[activeRunningManagedSessionId] ?? null
-    : null;
-
-  // Foreground/Background Spatial Order: ONLY float the ambient desktop pointer on an open desktop;
-  // never let a background code/build task invade a foreground browser, Artifact Workbench, or window.
-  const hasForegroundSurfaceOpen =
-    Boolean(activeArtifactWorkbench) ||
-    browserCanvasSummary.stageVisible ||
-    browserCanvasSummary.overviewActive ||
-    Boolean(quickLookPath) ||
-    settingsOpen ||
-    launcherOpen ||
-    windows.some((w) => !w.minimized);
-
-  const ambientStagePointerHighlight = useMemo<LiveActivityHighlight | null>(() => {
-    if (!activeRunningManagedSessionId || hasForegroundSurfaceOpen) return null;
-    const activeHeartbeat = managedAgent.heartbeatsBySession[activeRunningManagedSessionId] ?? null;
-    const activePhaseTitle =
-      activeHeartbeat?.detail?.trim() ||
-      extractLatestThoughtHeading(activeRunningLiveProgress?.thought, locale) ||
-      t('managed.stage.thinking');
-    return {
-      actionId: `ambient-managed-${activeRunningManagedSessionId}`,
-      windowKey: 'stage',
-      kind: 'move',
-      space: 'viewport_logical',
-      x: 520,
-      y: 430,
-      width: 1,
-      height: 1,
-      userId: 'hi0-agent',
-      userDisplayName: 'Hi0',
-      summary: activePhaseTitle,
-    };
-  }, [
-    activeRunningLiveProgress?.thought,
-    activeRunningManagedSessionId,
-    hasForegroundSurfaceOpen,
-    locale,
-    managedAgent.heartbeatsBySession,
-    t,
-  ]);
 
   const handleDrawerOpenNetworkSettings = useCallback(() => {
     openSettingsAt('network');
@@ -3919,14 +3884,20 @@ export function App() {
   }, [managedAgent.sessions]);
 
   const mergedExternalDesktops = useMemo<ManagedDesktopDigestItem[]>(() => {
+    const isInternalAdminClient = (raw: string | undefined | null): boolean => {
+      const low = (raw ?? '').trim().toLowerCase();
+      return low === 'hi0-builtin' || low === 'admin' || low === 'hi0-admin' || low === 'hi0 admin';
+    };
     const byClient = new Map<string, ManagedDesktopDigestItem>();
     for (const item of managedAgent.externalDesktops) {
       const key = item.client || item.sessionId.replace(/^ext:/, '');
-      if (key) byClient.set(key, item);
+      if (key && !isInternalAdminClient(key) && !isInternalAdminClient(item.displayName)) {
+        byClient.set(key, item);
+      }
     }
     const now = Date.now();
     for (const c of recentMcpClients) {
-      if (!c.name || c.name === 'hi0-builtin') continue;
+      if (!c.name || isInternalAdminClient(c.name)) continue;
       if (now - c.lastSeenAt > 15 * 60_000) continue;
       if (!byClient.has(c.name)) {
         const meta = isBuiltinClientId(c.name.toLowerCase())
@@ -4036,56 +4007,11 @@ export function App() {
     );
   }, [activeDesktopId, managedAgent.sessionDetails, managedAgent.sessions, openTaskDesktops]);
 
-  const activeTaskStreaming = useManagedSessionStreaming(activeTaskSession?.id ?? null);
   const activeTaskHeartbeat = activeTaskSession?.id
     ? managedAgent.stageSession?.id === activeTaskSession.id
       ? managedAgent.stageHeartbeat
       : (managedAgent.heartbeatsBySession?.[activeTaskSession.id] ?? null)
     : null;
-
-  // Live working feedback on a running Task Space routes purely to the crisp Agent Cursor
-  // (`AgentPointerOverlay`) on stage — zero black status brick, zero English CoT leaks.
-  const activeTaskCursorHighlight = useMemo<LiveActivityHighlight | null>(() => {
-    if (embedMode || voiceBootstrapPhase !== 'inactive' || !activeTaskSession) return null;
-    const isWorking =
-      activeTaskSession.status === 'running' ||
-      activeTaskSession.status === 'waiting_question' ||
-      activeTaskSession.status === 'waiting_human';
-    if (!isWorking || hasForegroundSurfaceOpen || artifactsLibraryOpen) return null;
-    const translatePhase = t as unknown as (
-      key: string,
-      params?: Record<string, string | number>,
-    ) => string;
-    const phaseLabel = resolveLiveTaskPhaseLabel(
-      activeTaskStreaming,
-      activeTaskHeartbeat,
-      translatePhase,
-    );
-    return {
-      actionId: `task-cursor-${activeTaskSession.id}`,
-      windowKey: 'stage',
-      kind: 'move',
-      space: 'viewport_logical',
-      x: 680,
-      y: 380,
-      width: 1,
-      height: 1,
-      userId: 'hi0-agent',
-      userDisplayName: 'Hi0',
-      summary: phaseLabel,
-    };
-  }, [
-    activeTaskHeartbeat,
-    activeTaskSession,
-    activeTaskStreaming,
-    artifactsLibraryOpen,
-    embedMode,
-    hasForegroundSurfaceOpen,
-    t,
-    voiceBootstrapPhase,
-  ]);
-
-  const companionStreaming = useManagedSessionStreaming(companionSession?.id ?? null);
 
   const companionSide: 'left' | 'right' =
     desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right';
@@ -4723,7 +4649,6 @@ export function App() {
                   prefillDraft={imPrefillDraft}
                   configured={managedAgent.configured}
                   session={companionSession}
-                  streaming={companionStreaming}
                   artifactsBySessionId={imArtifactsBySessionId}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
@@ -4866,13 +4791,7 @@ export function App() {
         onOpenExternalUrl={handleStageOpenExternalUrl}
         apps={apps}
         agentIdentity={activeAgentIdentity}
-        actionHighlight={
-          embedMode
-            ? (actionHighlight ?? ambientStagePointerHighlight)
-            : (activeDesktopHighlight ??
-                activeTaskCursorHighlight ??
-                ambientStagePointerHighlight)
-        }
+        actionHighlight={embedMode ? actionHighlight : activeDesktopHighlight}
         activeDesktopId={embedMode ? undefined : activeDesktopId}
         openTaskDesktopIds={embedMode ? undefined : openTaskDesktopIds}
         companionOpen={companionDrawerOpen}
@@ -5684,8 +5603,9 @@ export function App() {
           resetKey={settingsRequestedRoute?.seq ?? 0}
           onClose={() => setSettingsOpen(false)}
         >
-          <SettingsModal
-            open={settingsOpen}
+          <Suspense fallback={<ModalSuspenseFallback />}>
+            <SettingsModal
+              open={settingsOpen}
             onOpenChange={setSettingsOpen}
             requestedRoute={settingsRequestedRoute}
             theme={theme}
@@ -5774,6 +5694,7 @@ export function App() {
               }
             }}
           />
+          </Suspense>
         </SurfaceErrorBoundary>
       ) : null}
 

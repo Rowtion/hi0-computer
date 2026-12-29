@@ -419,10 +419,10 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel
       'expected HTTPS_PROXY CONNECT tunnel for downloadParallelRanges',
     );
 
-    // 3. checkForHi0Update via HTTPS_PROXY CONNECT
+    // 3. checkForHi0Update reuses warm keep-alive CONNECT tunnel on shared fetch and tunnels on fresh fetch
     proxy.connectTargets.length = 0;
     clearUpdateCheckCache();
-    const checkRes = await checkForHi0Update({
+    const pooledCheckRes = await checkForHi0Update({
       currentVersion: '0.4.0',
       force: true,
       manifestUrl: `https://127.0.0.1:${httpsPort}/latest.json`,
@@ -430,11 +430,32 @@ test('downloadSingleStream, downloadParallelRanges, and checkForHi0Update tunnel
       arch: 'x64',
       fetchImpl: fetchViaHttpsProxy,
     });
+    assert.equal(pooledCheckRes.ok, true);
+    assert.equal(pooledCheckRes.latestVersion, '0.9.1');
+    assert.equal(
+      proxy.connectTargets.length,
+      0,
+      'expected checkForHi0Update to reuse warm keep-alive HTTPS_PROXY CONNECT tunnel',
+    );
+
+    clearUpdateCheckCache();
+    const freshUpdateFetch = createProxyAwareFetch({
+      env: { HTTPS_PROXY: proxy.proxyUrl },
+      tlsOptions: { ca: cert },
+    });
+    const checkRes = await checkForHi0Update({
+      currentVersion: '0.4.0',
+      force: true,
+      manifestUrl: `https://127.0.0.1:${httpsPort}/latest.json`,
+      platform: 'linux',
+      arch: 'x64',
+      fetchImpl: freshUpdateFetch,
+    });
     assert.equal(checkRes.ok, true);
     assert.equal(checkRes.latestVersion, '0.9.1');
     assert.ok(
       proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
-      'expected HTTPS_PROXY CONNECT tunnel for checkForHi0Update',
+      'expected HTTPS_PROXY CONNECT tunnel for checkForHi0Update on cold pool',
     );
   } finally {
     await proxy.close();
@@ -812,35 +833,70 @@ test('validateGeminiApiKey, fetchProviderModels, and probeProviderConnection rou
       'expected validateGeminiApiKey to tunnel through HTTPS_PROXY CONNECT',
     );
 
-    // 2. fetchProviderModels via HTTPS_PROXY CONNECT
+    // 2. fetchProviderModels reuses warm keep-alive tunnel on shared fetch and tunnels on cold fetch
     proxy.connectTargets.length = 0;
-    const modelsRes = await fetchProviderModels({
+    const pooledModelsRes = await fetchProviderModels({
       providerId: 'gemini',
       apiKey: 'test-gemini-key',
       baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
       fetchImpl: fetchViaHttpsProxy,
+    });
+    assert.equal(pooledModelsRes.ok, true);
+    assert.equal(pooledModelsRes.source, 'live');
+    assert.ok(pooledModelsRes.models.includes('gemini-2.5-flash'));
+    assert.equal(
+      proxy.connectTargets.length,
+      0,
+      'expected fetchProviderModels to reuse warm keep-alive HTTPS_PROXY CONNECT tunnel',
+    );
+
+    const modelsRes = await fetchProviderModels({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
+      fetchImpl: createProxyAwareFetch({
+        env: { HTTPS_PROXY: proxy.proxyUrl },
+        tlsOptions: { ca: cert },
+      }),
     });
     assert.equal(modelsRes.ok, true);
     assert.equal(modelsRes.source, 'live');
     assert.ok(modelsRes.models.includes('gemini-2.5-flash'));
     assert.ok(
       proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
-      'expected fetchProviderModels to tunnel through HTTPS_PROXY CONNECT',
+      'expected fetchProviderModels to tunnel through HTTPS_PROXY CONNECT on cold pool',
     );
 
-    // 3. probeProviderConnection via HTTPS_PROXY CONNECT
+    // 3. probeProviderConnection reuses warm keep-alive tunnel on shared fetch and tunnels on cold fetch
     proxy.connectTargets.length = 0;
-    const probeRes = await probeProviderConnection({
+    const pooledProbeRes = await probeProviderConnection({
       providerId: 'gemini',
       apiKey: 'test-gemini-key',
       baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
       model: 'gemini-2.5-flash',
       fetchImpl: fetchViaHttpsProxy,
     });
+    assert.equal(pooledProbeRes.ok, true);
+    assert.equal(
+      proxy.connectTargets.length,
+      0,
+      'expected probeProviderConnection to reuse warm keep-alive HTTPS_PROXY CONNECT tunnel',
+    );
+
+    const probeRes = await probeProviderConnection({
+      providerId: 'gemini',
+      apiKey: 'test-gemini-key',
+      baseUrl: `https://127.0.0.1:${httpsPort}/v1beta`,
+      model: 'gemini-2.5-flash',
+      fetchImpl: createProxyAwareFetch({
+        env: { HTTPS_PROXY: proxy.proxyUrl },
+        tlsOptions: { ca: cert },
+      }),
+    });
     assert.equal(probeRes.ok, true);
     assert.ok(
       proxy.connectTargets.includes(`127.0.0.1:${httpsPort}`),
-      'expected probeProviderConnection to tunnel through HTTPS_PROXY CONNECT',
+      'expected probeProviderConnection to tunnel through HTTPS_PROXY CONNECT on cold pool',
     );
 
     // 4. Default validateGeminiApiKey (omitting fetchImpl) uses proxyFetch and honors HTTP_PROXY + NO_PROXY

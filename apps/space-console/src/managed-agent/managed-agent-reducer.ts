@@ -352,9 +352,26 @@ export function applyManagedEventToSnapshot(
       const chunk = ev.delta;
       if (chunk) {
         const cur = ensureStreamingState(streamingBySession[sid], sid, ts);
+        const nextThought = cur.thought + chunk;
+        // Incrementally scan only the newly appended tail (240 chars) for bold `**Heading**`
+        // instead of running regex across the entire growing thought buffer at 60Hz.
+        let latestThoughtHeading = cur.latestThoughtHeading ?? '';
+        const tail = nextThought.length > 240 ? nextThought.slice(-240) : nextThought;
+        const tailHeadings = tail.match(/\*\*([^*\n]{2,80})\*\*/g);
+        if (tailHeadings && tailHeadings.length > 0) {
+          latestThoughtHeading = tailHeadings[tailHeadings.length - 1]!
+            .replace(/^\*\*|\*\*$/g, '')
+            .trim();
+        } else if (!latestThoughtHeading && nextThought.trim()) {
+          latestThoughtHeading = nextThought.trim().slice(0, 64);
+        }
         streamingBySession = {
           ...streamingBySession,
-          [sid]: { ...cur, thought: cur.thought + chunk },
+          [sid]: {
+            ...cur,
+            thought: nextThought,
+            latestThoughtHeading,
+          },
         };
       }
       break;

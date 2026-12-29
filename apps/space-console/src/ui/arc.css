@@ -1,8 +1,6 @@
 @import "../components/arc/foundation.css";
-@import "../styles/generated-tokens.css";
 /* Hi0 OS v2 Unified Matte Precision Bridge for Official UI Primitives
- * All Light (Cloud) & Dark (Abyss) color, radius, and desktop control-height tokens
- * are compiled from `packages/design-system/tokens.json`.
+ * Design tokens are loaded globally once via `styles/tokens.css` -> `generated-tokens.css`.
  */
 
 .shell, :root {
