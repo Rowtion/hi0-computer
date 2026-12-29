@@ -1099,6 +1099,7 @@ test('ArtifactLanShareManager coalesces concurrent share() calls, force-closes k
 
     // 2. Unexpected error inside handleRequest() returns HTTP 500 instead of 404
     const origGet = service.store.get.bind(service.store);
+    const origGetAsync = service.store.getAsync.bind(service.store);
     const origConsoleError = console.error;
     const loggedErrors: string[] = [];
     console.error = (...args: unknown[]) => {
@@ -1111,6 +1112,12 @@ test('ArtifactLanShareManager coalesces concurrent share() calls, force-closes k
         }
         return origGet(id);
       }) as typeof service.store.get;
+      service.store.getAsync = (async (id: string) => {
+        if (id === pubA.artifact.id) {
+          throw new Error('simulated store failure');
+        }
+        return origGetAsync(id);
+      }) as typeof service.store.getAsync;
 
       const errRes = await fetch(`http://127.0.0.1:${boundPort}/${stateA.token}/`);
       assert.equal(errRes.status, 500);
@@ -1120,6 +1127,7 @@ test('ArtifactLanShareManager coalesces concurrent share() calls, force-closes k
       );
     } finally {
       service.store.get = origGet;
+      service.store.getAsync = origGetAsync;
       console.error = origConsoleError;
     }
 
@@ -1203,6 +1211,7 @@ test('ArtifactLanShareManager coalesces concurrent share() calls, force-closes k
     assert.equal(backendStopped, true);
     assert.equal(dbClosed, true);
   } finally {
+    await service.close().catch(() => undefined);
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
