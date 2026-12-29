@@ -171,7 +171,6 @@ test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders se
   assert.match(activeHtml, /hi0-workspace-strip__spaces-orb/);
   assert.match(activeHtml, /data-mission-control-trigger="true"/);
   assert.match(activeHtml, /aria-label="4"/);
-  assert.match(activeHtml, /data-hi0-scope="dark-obsidian"/);
   assert.match(activeHtml, /data-state="working"/);
   assert.match(activeHtml, /暗夜幸存者/);
   assert.match(activeHtml, /data-execution-flow-trigger="true"/);
@@ -580,7 +579,7 @@ test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("
   );
   assert.match(stripHtml, /hi0-workspace-strip-row/);
   assert.match(stripHtml, /hi0-workspace-strip__spaces-orb/);
-  assert.match(stripHtml, /data-hi0-scope="dark-obsidian"/);
+  assert.match(stripHtml, /data-serene="true"/);
   assert.match(stripHtml, /hi0-di-island__space-tag">2048<\/span>/);
   assert.match(stripHtml, /data-execution-flow-trigger="true"/);
   assert.match(stripHtml, /data-mission-control-trigger="true"/);
@@ -588,7 +587,7 @@ test('Top capsule 3-zone polish & IM running inline status: auto-compact tags ("
   assert.ok(
     stripHtml.indexOf('data-mission-control-trigger="true"') <
       stripHtml.indexOf('data-execution-flow-trigger="true"'),
-    'Left detached switcher button must precede the main obsidian Dynamic Island',
+    'Left detached switcher button must precede the main Dynamic Island',
   );
 
   // 2. Main-space running task surfaces top capsule even with 0 background Task Desktops

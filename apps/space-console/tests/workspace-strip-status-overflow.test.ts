@@ -155,7 +155,23 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
       lastMessagePreview: 'Rate limit reached while fetching sources.',
     });
 
-    // Flow pill + open execution popover on errored task
+    // Collapsed Dynamic Island pill on errored task
+    const errorCollapsedHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'home',
+        taskDesktops: [errorTask],
+        externalDesktops: [],
+        artifactSessionIds: new Set<string>(),
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        onCancelTask: () => undefined,
+      }),
+    );
+    assert.match(errorCollapsedHtml, /data-execution-flow-trigger="true"[^>]*data-status="error"/);
+    assert.match(errorCollapsedHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Failed<\/span>/);
+
+    // Expanded in-place Dynamic Island card on errored task (replaces collapsed pill)
     const errorHtml = renderToStaticMarkup(
       React.createElement(Hi0WorkspaceStrip, {
         visible: true,
@@ -170,8 +186,8 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
       }),
     );
 
-    assert.match(errorHtml, /data-execution-flow-trigger="true"[^>]*data-status="error"/);
-    assert.match(errorHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Failed<\/span>/);
+    assert.match(errorHtml, /data-open="true"/);
+    assert.doesNotMatch(errorHtml, /data-execution-flow-trigger="true"/);
     assert.match(errorHtml, /data-execution-flow-popover="true"[^>]*data-status="error"/);
     assert.match(errorHtml, /class="hi0-execution-popover__status" data-status="error">Failed</);
     assert.match(errorHtml, /Task stopped with an error\./);
@@ -183,12 +199,30 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
     assert.doesNotMatch(errorHtml, /will open automatically on this desktop/);
     assert.doesNotMatch(errorHtml, />Stop</);
 
-    // Cancelled task across flow pill, popover, and Mission Control
+    // Cancelled task across collapsed pill, in-place expanded card, and Mission Control
     const cancelledTask = makeTaskDesktop({
       id: 'task_cancel',
       title: 'Draft Report',
       status: 'cancelled',
     });
+
+    const cancelledCollapsedHtml = renderToStaticMarkup(
+      React.createElement(Hi0WorkspaceStrip, {
+        visible: true,
+        activeDesktopId: 'task_cancel',
+        taskDesktops: [cancelledTask],
+        externalDesktops: [],
+        artifactSessionIds: new Set<string>(),
+        onSelectDesktop: () => undefined,
+        onCloseTaskDesktop: () => undefined,
+        onCancelTask: () => undefined,
+      }),
+    );
+    assert.match(
+      cancelledCollapsedHtml,
+      /data-execution-flow-trigger="true"[^>]*data-status="cancelled"/,
+    );
+    assert.match(cancelledCollapsedHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Stopped<\/span>/);
 
     const cancelledPopoverHtml = renderToStaticMarkup(
       React.createElement(Hi0WorkspaceStrip, {
@@ -204,8 +238,6 @@ test('Hi0WorkspaceStrip renders error and cancelled states accurately across flo
       }),
     );
 
-    assert.match(cancelledPopoverHtml, /data-execution-flow-trigger="true"[^>]*data-status="cancelled"/);
-    assert.match(cancelledPopoverHtml, /hi0-workspace-strip__flow-text[^>]*>[\s\S]*?Stopped<\/span>/);
     assert.match(
       cancelledPopoverHtml,
       /class="hi0-execution-popover__status" data-status="cancelled">Stopped</,

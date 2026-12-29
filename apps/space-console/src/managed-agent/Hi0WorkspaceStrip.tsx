@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { m, useReducedMotion } from 'motion/react';
+import { AnimatePresence, LayoutGroup, m, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -34,6 +34,7 @@ import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { Button, ChromeButton, InertLayer } from '../ui';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -185,17 +186,13 @@ export interface Hi0WorkspaceStripProps {
 }
 
 /**
- * Top Floating Split Dynamic Island:
- * - Left detached round button (`[⊞ N]`): dedicated desktop switcher opening macOS Mission Control.
- * - Main original Dark-Obsidian Dynamic Island: spring-morphing live status pill with 5×5
- *   `PixelStatusMatrix`, `MorphingLabel`, `RollingNumber`, inline Stop pill, and expandable
- *   obsidian Execution Flow Popover (always clickable to review logs even when idle).
- *
- * Design invariants:
- * - Strictly centered (`left: 50%`); never shifts left when Right IM Drawer opens.
- * - Hidden completely when idle/alone on Home (`主空间`).
- * - Canonical dark-obsidian tokens (`[data-hi0-scope="dark-obsidian"]`, zero raw blur literals,
- *   zero rainbow borders).
+ * Original Hi0 Morphing Dynamic Island + Left Detached Round Desktop-Switcher Button (`[⊞ N]`):
+ * - Matches the original Cloud (Porcelain White in Light mode) × Abyss (Obsidian in Dark mode)
+ *   Dynamic Island proportions (`top: 18px`, `36px` active / `28px` serene idle), spinning-arc
+ *   avatar, 5×5 `PixelStatusMatrix`, `MorphingLabel`, `RollingNumber`, and **true in-place spring
+ *   morph expansion** into the execution-flow card (no detached dropdown box below the pill).
+ * - Pairs a detached round `[⊞]` / `[⊞ N]` button `8px` to the left to launch macOS Mission
+ *   Control Spaces Overview (`Ctrl+↑`).
  */
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   visible,
@@ -223,6 +220,8 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const translate = t as unknown as (key: string, params?: Record<string, string | number>) => string;
   const hostRef = useRef<HTMLElement | null>(null);
   const reducedMotion = useReducedMotion() ?? false;
+  const docTheme = useDocumentTheme();
+  const obsidianScope = docTheme === 'dark' ? 'dark-obsidian' : undefined;
 
   const [flowPopoverOpen, setFlowPopoverOpen] = useState(initialFlowPopoverOpen);
   const [selectedFlowSessionId, setSelectedFlowSessionId] = useState<string | null>(null);
@@ -247,7 +246,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [flowPool],
   );
 
-  // Keep a valid focused task for the Execution Flow Popover even when all tasks have finished
+  // Keep a valid focused task for the Execution Flow view even when all tasks have finished
   // so the user can always inspect recent execution flow logs from the Dynamic Island.
   const resolvedFlowTask = useMemo(() => {
     const pool = activeTasks.length > 0 ? activeTasks : flowPool;
@@ -269,14 +268,14 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [activeDesktopId, externalDesktops],
   );
 
-  // Auto-close popover only when no spaces remain
+  // Auto-close expanded island only when no spaces remain
   useEffect(() => {
     if (!hasDynamicDesktops && flowPopoverOpen) {
       setFlowPopoverOpen(false);
     }
   }, [flowPopoverOpen, hasDynamicDesktops]);
 
-  // Live 1s elapsed clock ONLY while popover or overview is open and tasks are running
+  // Live 1s elapsed clock ONLY while expanded or overview is open and tasks are running
   useEffect(() => {
     if ((!flowPopoverOpen && !overviewOpen) || activeTasks.length === 0) return;
     setNowMs(Date.now());
@@ -284,7 +283,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     return () => window.clearInterval(id);
   }, [activeTasks.length, flowPopoverOpen, overviewOpen]);
 
-  // Close popovers on outside click
+  // Collapse expanded island / confirm prompt on outside click
   useEffect(() => {
     if (!flowPopoverOpen && !confirmCloseSessionId) return;
     const onPointerDown = (ev: PointerEvent) => {
@@ -298,7 +297,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [confirmCloseSessionId, flowPopoverOpen]);
 
-  // Dismiss open popovers, close confirmations, and Mission Control overview when receding behind a modal
+  // Dismiss open disclosures and Mission Control overview when receding behind a modal
   useEffect(() => {
     if (!receded) return;
     setFlowPopoverOpen(false);
@@ -364,16 +363,14 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     : null;
 
   const effectiveConfirmTargetTask = !receded ? confirmTargetTask : null;
-  const effectiveFlowPopoverOpen = !receded && flowPopoverOpen;
+  const effectiveFlowPopoverOpen = !receded && flowPopoverOpen && !effectiveConfirmTargetTask;
   const effectiveOverviewOpen = !receded && overviewOpen;
 
   const anyTopPopoverOpen = Boolean(
     visible &&
       !receded &&
       hasDynamicDesktops &&
-      ((effectiveFlowPopoverOpen && !effectiveConfirmTargetTask) ||
-        effectiveConfirmTargetTask ||
-        effectiveOverviewOpen),
+      (effectiveFlowPopoverOpen || effectiveConfirmTargetTask || effectiveOverviewOpen),
   );
 
   const onPopoverOpenChangeRef = useRef(onPopoverOpenChange);
@@ -434,7 +431,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     resolvedFlowTask && !isFlowActive ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '') : '';
   const totalSpacesCount = 1 + taskDesktops.length + externalDesktops.length;
 
-  // Compact desktop context tag inside the obsidian Dynamic Island (e.g. "2048" or "Claude Code")
+  // Compact desktop tag inside the Dynamic Island (e.g. "2048" or "Claude Code")
   const islandSpaceTag = activeExternalDesktop
     ? activeExternalDesktop.displayName ||
       activeExternalDesktop.title ||
@@ -448,7 +445,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     ? mapExternalClientToProviderIcon(activeExternalDesktop.client ?? activeExternalDesktop.title)
     : null;
 
-  // Original Dynamic Island visual state (working blue rim / alert amber rim / error / serene ready)
+  // Original Dynamic Island visual state (working / alert / error / serene ready)
   const islandVisualState: 'working' | 'alert' | 'error' | 'ready' = isWaitingHuman
     ? 'alert'
     : resolvedFlowDotStatus === 'error'
@@ -456,6 +453,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
       : isFlowActive || activeExternalDesktop?.status === 'running'
         ? 'working'
         : 'ready';
+
+  const isSereneIdle =
+    !effectiveFlowPopoverOpen &&
+    islandVisualState === 'ready';
 
   const islandPixelVariant = resolveIslandPixelVariant(
     flowStreaming,
@@ -502,12 +503,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             role="toolbar"
             aria-label={t('workspaceStrip.aria' as never)}
           >
-            {/* Left Detached Round Desktop Switcher Button ([⊞ N]) */}
+            {/* Left Detached Round Desktop Switcher Button (`[⊞]` / `[⊞ N]`) */}
             <ChromeButton
               className="hi0-workspace-strip__spaces-orb"
-              data-hi0-scope="dark-obsidian"
+              data-hi0-scope={obsidianScope}
               data-mission-control-trigger="true"
               data-open={overviewOpen ? 'true' : undefined}
+              data-serene={isSereneIdle ? 'true' : undefined}
               data-multi={totalSpacesCount > 1 ? 'true' : undefined}
               data-attention={otherSpaceAttention ?? undefined}
               aria-label={t('workspaceStrip.switchSpacesAria' as never)}
@@ -519,7 +521,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 setOverviewOpen((prev) => !prev);
               }}
             >
-              <LayoutGrid size={15} strokeWidth={2} aria-hidden="true" />
+              <LayoutGrid size={isSereneIdle ? 13 : 14} strokeWidth={2} aria-hidden="true" />
               {totalSpacesCount > 1 ? (
                 <span className="hi0-workspace-strip__switcher-count tabular-nums">
                   <RollingNumber value={String(totalSpacesCount)} />
@@ -534,137 +536,410 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
               ) : null}
             </ChromeButton>
 
-            {/* Main Original Obsidian Dynamic Island */}
+            {/* Main Original Morphing Dynamic Island Shell (Cloud in Light mode, Obsidian in Dark mode) */}
             <m.div
               layout={!reducedMotion}
               transition={{ layout: diSpring }}
               className="hi0-workspace-strip"
-              data-hi0-scope="dark-obsidian"
+              data-hi0-scope={obsidianScope}
               data-state={islandVisualState}
+              data-serene={isSereneIdle ? 'true' : undefined}
               data-open={effectiveFlowPopoverOpen ? 'true' : undefined}
             >
-              <ChromeButton
-                className="hi0-workspace-strip__flow-pill"
-                data-execution-flow-trigger="true"
-                data-running={isFlowActive ? 'true' : undefined}
-                data-status={resolvedFlowDotStatus}
-                data-open={effectiveFlowPopoverOpen ? 'true' : undefined}
-                aria-label={t('workspaceStrip.executionFlowAria' as never)}
-                aria-expanded={effectiveFlowPopoverOpen}
-                title={
-                  activeExternalDesktop
-                    ? `${islandSpaceTag ?? 'Agent'} · ${flowPillLabel}`
-                    : resolvedFlowTask && flowStatus
-                      ? isFlowActive
-                        ? `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowPhaseLabel}`
-                        : `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowStatus.shortLabel}`
-                      : flowPillLabel
-                }
-                onClick={() => {
-                  setConfirmCloseSessionId(null);
-                  setOverviewOpen(false);
-                  setFlowPopoverOpen((prev) => !prev);
-                }}
-              >
-                <span className="hi0-di-island__left">
-                  {activeExternalDesktop ? (
-                    <span
-                      className="hi0-di-island__avatar"
-                      data-working={activeExternalDesktop.status === 'running' ? 'true' : undefined}
-                      aria-hidden="true"
-                    >
-                      {activeExternalBrandId ? (
-                        <Suspense fallback={<Bot size={13} strokeWidth={1.9} aria-hidden="true" />}>
-                          <ProviderBrandIcon providerId={activeExternalBrandId} size={13} />
-                        </Suspense>
-                      ) : (activeExternalDesktop.client ?? '').toLowerCase().includes('terminal') ? (
-                        <Terminal size={13} strokeWidth={1.9} aria-hidden="true" />
-                      ) : (
-                        <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
-                      )}
-                    </span>
-                  ) : isFlowActive && !isWaitingHuman ? (
-                    <span
-                      className="hi0-di-island__avatar"
-                      data-working="true"
-                      aria-hidden="true"
-                    >
-                      <span className="hi0-di-island__core-dot" />
-                    </span>
-                  ) : (
-                    <span
-                      className="hi0-workspace-strip__dot"
+              <AnimatePresence mode="popLayout" initial={false}>
+                {!effectiveFlowPopoverOpen ? (
+                  <m.div
+                    key="island-collapsed"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-di-island__pill-row"
+                    data-serene={isSereneIdle ? 'true' : undefined}
+                    initial={{ opacity: 0 }}
+                    animate={{
+                      opacity: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.03,
+                        duration: 0.16,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{
+                      opacity: 0,
+                      transition: { duration: 0.08, ease: [0.7, 0, 0.84, 0] },
+                    }}
+                  >
+                    <ChromeButton
+                      className="hi0-workspace-strip__flow-pill"
+                      data-execution-flow-trigger="true"
+                      data-running={isFlowActive ? 'true' : undefined}
                       data-status={resolvedFlowDotStatus}
-                      aria-hidden="true"
-                    />
-                  )}
+                      aria-label={t('workspaceStrip.executionFlowAria' as never)}
+                      aria-expanded={false}
+                      title={
+                        activeExternalDesktop
+                          ? `${islandSpaceTag ?? 'Agent'} · ${flowPillLabel}`
+                          : resolvedFlowTask && flowStatus
+                            ? isFlowActive
+                              ? `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowPhaseLabel}`
+                              : `${getTaskDisplayTitle(resolvedFlowTask)} · ${flowStatus.shortLabel}`
+                            : flowPillLabel
+                      }
+                      onClick={() => {
+                        setConfirmCloseSessionId(null);
+                        setOverviewOpen(false);
+                        setFlowPopoverOpen(true);
+                      }}
+                    >
+                      <span className="hi0-di-island__left">
+                        {activeExternalDesktop ? (
+                          <span
+                            className="hi0-di-island__avatar"
+                            data-working={activeExternalDesktop.status === 'running' ? 'true' : undefined}
+                            aria-hidden="true"
+                          >
+                            {activeExternalBrandId ? (
+                              <Suspense fallback={<Bot size={13} strokeWidth={1.9} aria-hidden="true" />}>
+                                <ProviderBrandIcon providerId={activeExternalBrandId} size={13} />
+                              </Suspense>
+                            ) : (activeExternalDesktop.client ?? '').toLowerCase().includes('terminal') ? (
+                              <Terminal size={13} strokeWidth={1.9} aria-hidden="true" />
+                            ) : (
+                              <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
+                            )}
+                          </span>
+                        ) : isFlowActive && !isWaitingHuman ? (
+                          <span
+                            className="hi0-di-island__avatar"
+                            data-working="true"
+                            aria-hidden="true"
+                          >
+                            <span className="hi0-di-island__core-dot" />
+                          </span>
+                        ) : (
+                          <span
+                            className="hi0-workspace-strip__dot"
+                            data-status={resolvedFlowDotStatus}
+                            aria-hidden="true"
+                          />
+                        )}
 
-                  {islandSpaceTag ? (
-                    <>
-                      <span className="hi0-di-island__space-tag">{islandSpaceTag}</span>
-                      <span className="hi0-di-island__sep" aria-hidden="true">
-                        ·
+                        {islandSpaceTag ? (
+                          <>
+                            <span className="hi0-di-island__space-tag">{islandSpaceTag}</span>
+                            <span className="hi0-di-island__sep" aria-hidden="true">
+                              ·
+                            </span>
+                          </>
+                        ) : null}
+
+                        <MorphingLabel
+                          text={flowPillLabel}
+                          className="hi0-workspace-strip__flow-text"
+                          title={flowPillLabel}
+                        />
                       </span>
-                    </>
-                  ) : null}
 
-                  <MorphingLabel
-                    text={flowPillLabel}
-                    className="hi0-workspace-strip__flow-text"
-                    title={flowPillLabel}
-                  />
-                </span>
+                      <span className="hi0-di-island__right">
+                        {showPixelMatrix ? (
+                          <PixelStatusMatrix
+                            variant={islandPixelVariant}
+                            color={isWaitingHuman ? 'var(--hi0-warning)' : 'var(--hi0-accent-text)'}
+                            size={14}
+                            active={!reducedMotion}
+                          />
+                        ) : null}
 
-                <span className="hi0-di-island__right">
-                  {showPixelMatrix ? (
-                    <PixelStatusMatrix
-                      variant={islandPixelVariant}
-                      color={isWaitingHuman ? 'var(--hi0-warning)' : 'var(--hi0-accent-text)'}
-                      size={14}
-                      active={!reducedMotion}
-                    />
-                  ) : null}
+                        {activeTasks.length > 1 ? (
+                          <span className="hi0-workspace-strip__count tabular-nums">
+                            <RollingNumber value={String(activeTasks.length)} />
+                          </span>
+                        ) : null}
 
-                  {activeTasks.length > 1 ? (
-                    <span className="hi0-workspace-strip__count tabular-nums">
-                      <RollingNumber value={String(activeTasks.length)} />
-                    </span>
-                  ) : null}
+                        {!showInlineStop ? (
+                          <ChevronDown
+                            size={12}
+                            strokeWidth={2.1}
+                            className="hi0-di-island__chevron"
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                      </span>
+                    </ChromeButton>
 
-                  {!showInlineStop ? (
-                    <ChevronDown
-                      size={13}
-                      strokeWidth={2.1}
-                      className="hi0-di-island__chevron"
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                </span>
-              </ChromeButton>
+                    {showInlineStop && resolvedFlowTask && onCancelTask ? (
+                      <ChromeButton
+                        className="hi0-di-island__stop-cta"
+                        data-action="stop-agent"
+                        aria-label={t('managed.stopAction')}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          onCancelTask(resolvedFlowTask.id);
+                          setFlowPopoverOpen(false);
+                        }}
+                      >
+                        <Square size={9} fill="currentColor" aria-hidden="true" />
+                        <span>{t('managed.stopAction')}</span>
+                      </ChromeButton>
+                    ) : null}
+                  </m.div>
+                ) : (
+                  <m.section
+                    key="island-expanded"
+                    layout={reducedMotion ? false : 'position'}
+                    className="hi0-execution-popover"
+                    data-execution-flow-popover="true"
+                    data-status={resolvedFlowDotStatus}
+                    aria-label={t('workspaceStrip.executionFlowAria' as never)}
+                    initial={{ opacity: 0, scale: reducedMotion ? 1 : 0.97 }}
+                    animate={{
+                      opacity: 1,
+                      scale: 1,
+                      transition: {
+                        delay: reducedMotion ? 0 : 0.04,
+                        duration: 0.2,
+                        ease: [0.16, 1, 0.3, 1],
+                      },
+                    }}
+                    exit={{
+                      opacity: 0,
+                      scale: reducedMotion ? 1 : 0.98,
+                      transition: { duration: 0.095, ease: [0.7, 0, 0.84, 0] },
+                    }}
+                  >
+                    {/* Original Dynamic Island Expanded Top Bar */}
+                    <div className="hi0-di-island__expanded-bar">
+                      {flowPool.length > 1 && resolvedFlowTask ? (
+                        <LayoutGroup id="hi0-di-space-tabs">
+                          <div className="hi0-execution-popover__switcher">
+                            {flowPool.map((task) => {
+                              const selected = task.id === resolvedFlowTask.id;
+                              const taskStatus = resolveDesktopStatus(
+                                task.status,
+                                artifactSessionIds.has(task.id),
+                                translate,
+                              );
+                              return (
+                                <ChromeButton
+                                  key={task.id}
+                                  className="hi0-execution-popover__chip"
+                                  data-active={selected ? 'true' : undefined}
+                                  onClick={() => setSelectedFlowSessionId(task.id)}
+                                >
+                                  {selected ? (
+                                    <m.span
+                                      layoutId="hi0-di-tab-thumb"
+                                      className="hi0-execution-popover__chip-thumb"
+                                      transition={
+                                        reducedMotion
+                                          ? { duration: 0 }
+                                          : { type: 'spring', stiffness: 460, damping: 34, mass: 0.72 }
+                                      }
+                                      aria-hidden="true"
+                                    />
+                                  ) : null}
+                                  <span className="hi0-execution-popover__chip-inner">
+                                    <span
+                                      className="hi0-workspace-strip__dot"
+                                      data-status={taskStatus.dotStatus}
+                                      aria-hidden="true"
+                                    />
+                                    <span>{summarizeCompactDesktopLabel(getTaskDisplayTitle(task))}</span>
+                                  </span>
+                                </ChromeButton>
+                              );
+                            })}
+                          </div>
+                        </LayoutGroup>
+                      ) : (
+                        <div className="hi0-execution-popover__title-wrap">
+                          <span
+                            className="hi0-workspace-strip__dot"
+                            data-status={resolvedFlowDotStatus}
+                            aria-hidden="true"
+                          />
+                          <h3 className="hi0-execution-popover__title">
+                            {resolvedFlowTask
+                              ? getTaskDisplayTitle(resolvedFlowTask)
+                              : translate('workspaceStrip.flowIdleLabel')}
+                          </h3>
+                        </div>
+                      )}
 
-              {showInlineStop && resolvedFlowTask && onCancelTask ? (
-                <ChromeButton
-                  className="hi0-di-island__stop-cta"
-                  data-action="stop-agent"
-                  aria-label={t('managed.stopAction')}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onCancelTask(resolvedFlowTask.id);
-                    setFlowPopoverOpen(false);
-                  }}
-                >
-                  <Square size={9} fill="currentColor" aria-hidden="true" />
-                  <span>{t('managed.stopAction')}</span>
-                </ChromeButton>
-              ) : null}
+                      <div className="hi0-di-island__expanded-tools">
+                        {isFlowActive ? (
+                          <span className="hi0-execution-popover__clock tabular-nums">
+                            <RollingNumber value={formatElapsedClock(flowElapsedMs)} />
+                          </span>
+                        ) : flowStatus ? (
+                          <span
+                            className="hi0-execution-popover__status"
+                            data-status={flowStatus.dotStatus}
+                          >
+                            {flowStatus.shortLabel}
+                          </span>
+                        ) : null}
+
+                        <ChromeButton
+                          className="hi0-di-island__close-btn"
+                          aria-label={t('common.close')}
+                          onClick={() => setFlowPopoverOpen(false)}
+                        >
+                          <X size={13} strokeWidth={2.2} aria-hidden="true" />
+                        </ChromeButton>
+                      </div>
+                    </div>
+
+                    {flowPool.length > 1 && resolvedFlowTask ? (
+                      <div className="hi0-execution-popover__head">
+                        <h3 className="hi0-execution-popover__title">
+                          {getTaskDisplayTitle(resolvedFlowTask)}
+                        </h3>
+                      </div>
+                    ) : null}
+
+                    {isFlowActive ? (
+                      <>
+                        <p className="hi0-execution-popover__phase">{flowPhaseLabel}</p>
+
+                        {flowSteps.length > 0 ? (
+                          <ol className="hi0-execution-popover__steps">
+                            {flowSteps.map((step) => (
+                              <li
+                                key={step.key}
+                                className="hi0-execution-popover__step"
+                                data-status={step.status}
+                              >
+                                <span className="hi0-execution-popover__step-icon" aria-hidden="true">
+                                  {step.status === 'completed' ? (
+                                    <Check size={12} strokeWidth={2.4} />
+                                  ) : step.status === 'failed' ? (
+                                    <AlertCircle size={12} strokeWidth={2.2} />
+                                  ) : (
+                                    <span className="hi0-execution-popover__step-dot" />
+                                  )}
+                                </span>
+                                <span className="hi0-execution-popover__step-label">{step.label}</span>
+                                {step.count > 1 ? (
+                                  <span className="hi0-execution-popover__step-count tabular-nums">
+                                    ×{step.count}
+                                  </span>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ol>
+                        ) : null}
+                      </>
+                    ) : flowStatus ? (
+                      <div className="hi0-execution-popover__summary" data-terminal-summary="true">
+                        <p className="hi0-execution-popover__summary-text">
+                          {flowStatus.terminalSummary}
+                        </p>
+                        {flowTerminalPreview ? (
+                          <p className="hi0-execution-popover__summary-preview">
+                            {flowTerminalPreview}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <p className="hi0-execution-popover__empty">
+                        {translate('workspaceStrip.flowEmptySteps')}
+                      </p>
+                    )}
+
+                    {resolvedFlowTask?.pendingQuestion ? (
+                      <div className="hi0-execution-popover__question">
+                        <ManagedQuestionCard
+                          key={resolvedFlowTask.pendingQuestion.requestId}
+                          inline
+                          request={resolvedFlowTask.pendingQuestion}
+                          onAnswer={(requestId, answers) =>
+                            onAnswerQuestion?.(requestId, answers, 'answered', resolvedFlowTask.id)
+                          }
+                          onDecline={(requestId) =>
+                            onAnswerQuestion?.(requestId, {}, 'declined', resolvedFlowTask.id)
+                          }
+                        />
+                      </div>
+                    ) : null}
+
+                    {resolvedFlowTask ? (
+                      isFlowActive ? (
+                        <div className="hi0-execution-popover__footer">
+                          {resolvedFlowTask.sessionKind !== 'main' &&
+                          activeDesktopId !== resolvedFlowTask.id ? (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                setFlowPopoverOpen(false);
+                                onSelectDesktop(resolvedFlowTask.id);
+                              }}
+                            >
+                              <ArrowUpRight size={13} aria-hidden="true" />
+                              <span>{t('workspaceStrip.openSpace' as never)}</span>
+                            </Button>
+                          ) : (
+                            <span className="hi0-execution-popover__hint">
+                              {t('taskStage.deliverableAutoOpenHint' as never)}
+                            </span>
+                          )}
+                          {onCancelTask ? (
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                onCancelTask(resolvedFlowTask.id);
+                                setFlowPopoverOpen(false);
+                              }}
+                            >
+                              <Square size={11} aria-hidden="true" />
+                              <span>{t('managed.stopAction')}</span>
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="hi0-execution-popover__footer hi0-execution-popover__footer--terminal">
+                          {resolvedFlowTask.sessionKind !== 'main' ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setFlowPopoverOpen(false);
+                                onCloseTaskDesktop(resolvedFlowTask.id);
+                              }}
+                            >
+                              <span>{t('workspaceStrip.closeSpace' as never)}</span>
+                            </Button>
+                          ) : (
+                            <span />
+                          )}
+                          {resolvedFlowTask.sessionKind !== 'main' &&
+                          activeDesktopId !== resolvedFlowTask.id ? (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                setFlowPopoverOpen(false);
+                                onSelectDesktop(resolvedFlowTask.id);
+                              }}
+                            >
+                              <ArrowUpRight size={13} aria-hidden="true" />
+                              <span>{t('workspaceStrip.openSpace' as never)}</span>
+                            </Button>
+                          ) : null}
+                        </div>
+                      )
+                    ) : null}
+                  </m.section>
+                )}
+              </AnimatePresence>
             </m.div>
           </div>
 
-          {/* Running-task close guard confirmation bar (obsidian surface) */}
+          {/* Running-task close guard confirmation bar */}
           {effectiveConfirmTargetTask ? (
             <div
               className="hi0-workspace-confirm-popover"
-              data-hi0-scope="dark-obsidian"
+              data-hi0-scope={obsidianScope}
               role="alertdialog"
               aria-label={t('workspaceStrip.confirmCloseRunningTitle' as never)}
             >
@@ -690,206 +965,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 </Button>
               </div>
             </div>
-          ) : null}
-
-          {/* Obsidian Dynamic Island Expanded Execution Flow Popover */}
-          {effectiveFlowPopoverOpen && !effectiveConfirmTargetTask ? (
-            <section
-              className="hi0-execution-popover"
-              data-hi0-scope="dark-obsidian"
-              data-execution-flow-popover="true"
-              data-status={resolvedFlowDotStatus}
-              aria-label={t('workspaceStrip.executionFlowAria' as never)}
-            >
-              {flowPool.length > 1 && resolvedFlowTask ? (
-                <div className="hi0-execution-popover__switcher">
-                  {flowPool.map((task) => {
-                    const selected = task.id === resolvedFlowTask.id;
-                    const taskStatus = resolveDesktopStatus(
-                      task.status,
-                      artifactSessionIds.has(task.id),
-                      translate,
-                    );
-                    return (
-                      <ChromeButton
-                        key={task.id}
-                        className="hi0-execution-popover__chip"
-                        data-active={selected ? 'true' : undefined}
-                        onClick={() => setSelectedFlowSessionId(task.id)}
-                      >
-                        <span
-                          className="hi0-workspace-strip__dot"
-                          data-status={taskStatus.dotStatus}
-                          aria-hidden="true"
-                        />
-                        <span>{summarizeCompactDesktopLabel(getTaskDisplayTitle(task))}</span>
-                      </ChromeButton>
-                    );
-                  })}
-                </div>
-              ) : null}
-
-              <div className="hi0-execution-popover__head">
-                <div className="hi0-execution-popover__title-wrap">
-                  <span
-                    className="hi0-workspace-strip__dot"
-                    data-status={resolvedFlowDotStatus}
-                    aria-hidden="true"
-                  />
-                  <h3 className="hi0-execution-popover__title">
-                    {resolvedFlowTask
-                      ? getTaskDisplayTitle(resolvedFlowTask)
-                      : translate('workspaceStrip.flowIdleLabel')}
-                  </h3>
-                </div>
-                {isFlowActive ? (
-                  <span className="hi0-execution-popover__clock tabular-nums">
-                    <RollingNumber value={formatElapsedClock(flowElapsedMs)} />
-                  </span>
-                ) : flowStatus ? (
-                  <span
-                    className="hi0-execution-popover__status"
-                    data-status={flowStatus.dotStatus}
-                  >
-                    {flowStatus.shortLabel}
-                  </span>
-                ) : null}
-              </div>
-
-              {isFlowActive ? (
-                <>
-                  <p className="hi0-execution-popover__phase">{flowPhaseLabel}</p>
-
-                  {flowSteps.length > 0 ? (
-                    <ol className="hi0-execution-popover__steps">
-                      {flowSteps.map((step) => (
-                        <li
-                          key={step.key}
-                          className="hi0-execution-popover__step"
-                          data-status={step.status}
-                        >
-                          <span className="hi0-execution-popover__step-icon" aria-hidden="true">
-                            {step.status === 'completed' ? (
-                              <Check size={12} strokeWidth={2.4} />
-                            ) : step.status === 'failed' ? (
-                              <AlertCircle size={12} strokeWidth={2.2} />
-                            ) : (
-                              <span className="hi0-execution-popover__step-dot" />
-                            )}
-                          </span>
-                          <span className="hi0-execution-popover__step-label">{step.label}</span>
-                          {step.count > 1 ? (
-                            <span className="hi0-execution-popover__step-count tabular-nums">
-                              ×{step.count}
-                            </span>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ol>
-                  ) : null}
-                </>
-              ) : flowStatus ? (
-                <div className="hi0-execution-popover__summary" data-terminal-summary="true">
-                  <p className="hi0-execution-popover__summary-text">
-                    {flowStatus.terminalSummary}
-                  </p>
-                  {flowTerminalPreview ? (
-                    <p className="hi0-execution-popover__summary-preview">
-                      {flowTerminalPreview}
-                    </p>
-                  ) : null}
-                </div>
-              ) : (
-                <p className="hi0-execution-popover__empty">
-                  {translate('workspaceStrip.flowEmptySteps')}
-                </p>
-              )}
-
-              {resolvedFlowTask?.pendingQuestion ? (
-                <div className="hi0-execution-popover__question">
-                  <ManagedQuestionCard
-                    key={resolvedFlowTask.pendingQuestion.requestId}
-                    inline
-                    request={resolvedFlowTask.pendingQuestion}
-                    onAnswer={(requestId, answers) =>
-                      onAnswerQuestion?.(requestId, answers, 'answered', resolvedFlowTask.id)
-                    }
-                    onDecline={(requestId) =>
-                      onAnswerQuestion?.(requestId, {}, 'declined', resolvedFlowTask.id)
-                    }
-                  />
-                </div>
-              ) : null}
-
-              {resolvedFlowTask ? (
-                isFlowActive ? (
-                  <div className="hi0-execution-popover__footer">
-                    {resolvedFlowTask.sessionKind !== 'main' &&
-                    activeDesktopId !== resolvedFlowTask.id ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          setFlowPopoverOpen(false);
-                          onSelectDesktop(resolvedFlowTask.id);
-                        }}
-                      >
-                        <ArrowUpRight size={13} aria-hidden="true" />
-                        <span>{t('workspaceStrip.openSpace' as never)}</span>
-                      </Button>
-                    ) : (
-                      <span className="hi0-execution-popover__hint">
-                        {t('taskStage.deliverableAutoOpenHint' as never)}
-                      </span>
-                    )}
-                    {onCancelTask ? (
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        onClick={() => {
-                          onCancelTask(resolvedFlowTask.id);
-                          setFlowPopoverOpen(false);
-                        }}
-                      >
-                        <Square size={11} aria-hidden="true" />
-                        <span>{t('managed.stopAction')}</span>
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="hi0-execution-popover__footer hi0-execution-popover__footer--terminal">
-                    {resolvedFlowTask.sessionKind !== 'main' ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setFlowPopoverOpen(false);
-                          onCloseTaskDesktop(resolvedFlowTask.id);
-                        }}
-                      >
-                        <span>{t('workspaceStrip.closeSpace' as never)}</span>
-                      </Button>
-                    ) : (
-                      <span />
-                    )}
-                    {resolvedFlowTask.sessionKind !== 'main' &&
-                    activeDesktopId !== resolvedFlowTask.id ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          setFlowPopoverOpen(false);
-                          onSelectDesktop(resolvedFlowTask.id);
-                        }}
-                      >
-                        <ArrowUpRight size={13} aria-hidden="true" />
-                        <span>{t('workspaceStrip.openSpace' as never)}</span>
-                      </Button>
-                    ) : null}
-                  </div>
-                )
-              ) : null}
-            </section>
           ) : null}
         </div>
       </InertLayer>
