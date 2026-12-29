@@ -826,7 +826,7 @@ fn attach_webview2_permission_handler(webview: &wry::WebView, hub_state: Arc<Mut
         },
         PermissionRequestedEventHandler,
     };
-    use windows::core::PWSTR;
+    use windows_core::PWSTR;
     use wry::WebViewExtWindows;
 
     let controller = webview.controller();
