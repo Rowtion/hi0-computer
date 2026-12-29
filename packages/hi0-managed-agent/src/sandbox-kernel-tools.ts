@@ -4,7 +4,7 @@ import {
   type Dirent,
   type Stats,
 } from 'node:fs';
-import * as fsPromises from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
@@ -1206,6 +1206,84 @@ export function compileGlobMatcher(rawPattern: string): (relPosixPath: string) =
   };
 }
 
+function hasSlashInCharClass(pattern: string): boolean {
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern[i] !== '[') continue;
+    const closeIdx = pattern.indexOf(']', i + 1);
+    if (closeIdx === -1) break;
+    if (pattern.slice(i + 1, closeIdx).includes('/')) {
+      return true;
+    }
+    i = closeIdx;
+  }
+  return false;
+}
+
+interface CompiledDirPruneVariant {
+  prefixRegexes: RegExp[];
+  hasGlobstar: boolean;
+  maxDirDepth: number;
+}
+
+function compileGlobDirPruner(
+  rawPattern: string,
+): ((relDirPosix: string) => boolean) | undefined {
+  const trimmed = rawPattern.trim().replace(/\\/g, '/');
+  const variants = expandSimpleBraces(trimmed || '*');
+  const compiled: CompiledDirPruneVariant[] = [];
+
+  for (const variant of variants) {
+    const pat = variant
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+/, '')
+      .replace(/^\/+/, '');
+    if (hasSlashInCharClass(pat)) {
+      return undefined;
+    }
+    const segments = pat.split('/');
+    const firstGlobstarIdx = segments.findIndex((seg) => seg.includes('**'));
+    if (firstGlobstarIdx === 0) {
+      return undefined;
+    }
+    if (firstGlobstarIdx > 0) {
+      compiled.push({
+        prefixRegexes: segments.slice(0, firstGlobstarIdx).map((seg) => globToSingleRegExp(seg)),
+        hasGlobstar: true,
+        maxDirDepth: Number.POSITIVE_INFINITY,
+      });
+    } else {
+      const maxDirDepth = Math.max(0, segments.length - 1);
+      compiled.push({
+        prefixRegexes: segments.slice(0, maxDirDepth).map((seg) => globToSingleRegExp(seg)),
+        hasGlobstar: false,
+        maxDirDepth,
+      });
+    }
+  }
+
+  if (compiled.every((v) => !v.hasGlobstar && v.maxDirDepth === 0)) {
+    return () => false;
+  }
+
+  return (relDirPosix: string): boolean => {
+    const dirSegments = relDirPosix.split('/');
+    const depth = dirSegments.length;
+    for (const variant of compiled) {
+      if (depth > variant.maxDirDepth) continue;
+      const checkLen = Math.min(depth, variant.prefixRegexes.length);
+      let matched = true;
+      for (let i = 0; i < checkLen; i += 1) {
+        if (!variant.prefixRegexes[i]!.test(dirSegments[i]!)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+    return false;
+  };
+}
+
 function patternExplicitlyNamesDir(rawPattern: string | undefined, dirName: string): boolean {
   if (!rawPattern) return false;
   const norm = rawPattern.replace(/\\/g, '/');
@@ -1227,6 +1305,8 @@ async function walkConfinedFiles(params: {
   includeNodeModules: boolean;
   signal?: AbortSignal;
   maxFiles?: number;
+  shouldDescendDir?: (relDirPosix: string) => boolean;
+  fileFilter?: (relPosixPath: string) => boolean;
 }): Promise<WalkedSandboxFile[]> {
   const {
     baseHostPath,
@@ -1236,11 +1316,14 @@ async function walkConfinedFiles(params: {
     includeNodeModules,
     signal,
     maxFiles = 25_000,
+    shouldDescendDir,
+    fileFilter,
   } = params;
 
   if (signal?.aborted) return [];
   const baseReal = await fsPromises.realpath(baseHostPath);
   if (signal?.aborted) return [];
+  if (!isInsideAllowedRoots(baseReal, allowedRoots, false)) return [];
 
   const visitedDirs = new Set<string>([normalizeComparableHostPath(baseReal)]);
   const files: WalkedSandboxFile[] = [];
@@ -1306,12 +1389,14 @@ async function walkConfinedFiles(params: {
         }
         if (signal?.aborted || files.length >= maxFiles) return;
         if (targetStat.isDirectory()) {
+          if (shouldDescendDir && !shouldDescendDir(relPosix)) continue;
           const normKey = normalizeComparableHostPath(targetReal);
           if (visitedDirs.has(normKey)) continue;
           visitedDirs.add(normKey);
           queue.push({ hostDir: targetReal, relPrefix: relPosix });
           wakeOne();
         } else if (targetStat.isFile()) {
+          if (fileFilter && !fileFilter(relPosix)) continue;
           if (files.length >= maxFiles) return;
           files.push({
             relPosixPath: relPosix,
@@ -1323,20 +1408,14 @@ async function walkConfinedFiles(params: {
       }
 
       if (entry.isDirectory()) {
-        let dirReal: string;
-        try {
-          dirReal = await fsPromises.realpath(childPath);
-        } catch {
-          continue;
-        }
-        if (signal?.aborted || files.length >= maxFiles) return;
-        if (!isInsideAllowedRoots(dirReal, allowedRoots, false)) continue;
-        const normKey = normalizeComparableHostPath(dirReal);
+        if (shouldDescendDir && !shouldDescendDir(relPosix)) continue;
+        const normKey = normalizeComparableHostPath(childPath);
         if (visitedDirs.has(normKey)) continue;
         visitedDirs.add(normKey);
-        queue.push({ hostDir: dirReal, relPrefix: relPosix });
+        queue.push({ hostDir: childPath, relPrefix: relPosix });
         wakeOne();
       } else if (entry.isFile()) {
+        if (fileFilter && !fileFilter(relPosix)) continue;
         if (files.length >= maxFiles) return;
         files.push({
           relPosixPath: relPosix,
@@ -1814,6 +1893,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
 
         const matcher = compileGlobMatcher(input.pattern);
+        const shouldDescendDir = compileGlobDirPruner(input.pattern);
         const candidates = await walkConfinedFiles({
           baseHostPath: resolved.hostPath,
           baseVirtualPath: resolved.virtualPath,
@@ -1821,14 +1901,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           includeGit,
           includeNodeModules,
           signal: context.signal,
+          shouldDescendDir,
+          fileFilter: matcher,
         });
 
-        const matched: string[] = [];
-        for (const file of candidates) {
-          if (matcher(file.relPosixPath)) {
-            matched.push(file.virtualPath);
-          }
-        }
+        const matched = candidates.map((file) => file.virtualPath);
 
         const mode = input.mode === 'count' ? 'count' : 'matches';
         if (mode === 'count') {
@@ -1936,17 +2013,27 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         }
         const includeHasSlash = includeRaw.replace(/\\/g, '/').includes('/');
         const includeMatcher = includeRaw ? compileGlobMatcher(includeRaw) : null;
+        const includeFileFilter = includeMatcher
+          ? (relPosixPath: string) =>
+              includeMatcher(includeHasSlash ? relPosixPath : basename(relPosixPath))
+          : undefined;
+        const includeDirPruner =
+          includeMatcher && includeHasSlash ? compileGlobDirPruner(includeRaw) : undefined;
 
         const st = await fsPromises.stat(resolved.hostPath);
         let filesToScan: WalkedSandboxFile[];
         if (st.isFile()) {
-          filesToScan = [
-            {
-              relPosixPath: basename(resolved.virtualPath),
-              virtualPath: resolved.virtualPath,
-              hostRealPath: await fsPromises.realpath(resolved.hostPath),
-            },
-          ];
+          const singleRel = basename(resolved.virtualPath);
+          filesToScan =
+            !includeFileFilter || includeFileFilter(singleRel)
+              ? [
+                  {
+                    relPosixPath: singleRel,
+                    virtualPath: resolved.virtualPath,
+                    hostRealPath: await fsPromises.realpath(resolved.hostPath),
+                  },
+                ]
+              : [];
         } else if (st.isDirectory()) {
           const includeGit =
             patternExplicitlyNamesDir(includeRaw, '.git') ||
@@ -1961,6 +2048,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             includeGit,
             includeNodeModules,
             signal: context.signal,
+            shouldDescendDir: includeDirPruner,
+            fileFilter: includeFileFilter,
           });
         } else {
           throw new SandboxJailError(
@@ -1981,14 +2070,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           return `No matches found for "${input.pattern}" in ${resolved.virtualPath}.`;
         }
 
-        const filteredCandidates = includeMatcher
-          ? filesToScan.filter((candidate) => {
-              const matchTarget = includeHasSlash
-                ? candidate.relPosixPath
-                : basename(candidate.relPosixPath);
-              return includeMatcher(matchTarget);
-            })
-          : filesToScan;
+        const filteredCandidates = filesToScan;
 
         const isAsciiNeedle = isAsciiString(needle);
         const needleBuf =
