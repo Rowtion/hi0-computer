@@ -247,11 +247,14 @@ export function guardProxySocket(
 
 interface TunnelHandoffSocket extends DestroyableEmitter {
   on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
   on(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
   once(event: 'close', listener: () => void): unknown;
   off?(event: 'error', listener: (err: Error) => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
   off?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
   removeListener?(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener?(event: 'close', listener: () => void): unknown;
   removeListener?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
 }
 
