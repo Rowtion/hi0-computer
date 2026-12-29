@@ -3268,7 +3268,7 @@ export function App() {
   );
 
   const filteredLauncherApps = useMemo(() => {
-    const base = filterLauncherApps(apps, 'all', searchQuery);
+    const base = filterLauncherApps(apps, searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
     const settingsTitle = t('catalog.app.settings');
