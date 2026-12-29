@@ -18,8 +18,10 @@ import {
   formatToolInputPreview,
   formatToolResultPreview,
   inferActionTier,
+  normalizeWorkspaceOutputPath,
   parseWorkDeclaration,
   snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
@@ -193,12 +195,13 @@ export function createMcpActionRunner(deps: {
     sessionKey?: string;
   }) => void;
   snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
+  statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
 }) {
   let actionSeq = 0;
-  let pendingPostActionJobs = 0;
   let postActionEmitChain: Promise<void> = Promise.resolve();
   const elapsedActionClock = new ElapsedActionClock();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
+  const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -472,17 +475,31 @@ export function createMcpActionRunner(deps: {
       typeof effectiveInput.saveAs === 'string' &&
       effectiveInput.saveAs.trim().length > 0;
     const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
-    const shouldDiffWorkspace =
-      !isNestedCodeMode &&
-      (tool === 'shell_exec' ||
-        tool === 'hi0_execute' ||
-        isMutatingWorkspaceFiles ||
-        hasScreenshotSaveAs);
-    const wsBeforePromise = shouldDiffWorkspace
-      ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
-          () => new Map<string, { mtimeMs: number; size: number }>(),
-        )
-      : null;
+    const isKnownPathMutatingTool =
+      !isNestedCodeMode && (isMutatingWorkspaceFiles || hasScreenshotSaveAs);
+    const explicitTargetPath = (() => {
+      if (!isKnownPathMutatingTool) return null;
+      if (isMutatingWorkspaceFiles) {
+        const rawTarget =
+          wsFilesAction === 'copy' ? effectiveInput.destPath : effectiveInput.path;
+        return typeof rawTarget === 'string' ? normalizeWorkspaceOutputPath(rawTarget) : null;
+      }
+      if (hasScreenshotSaveAs) {
+        return normalizeWorkspaceOutputPath(effectiveInput.saveAs as string, {
+          defaultOutPrefix: true,
+        });
+      }
+      return null;
+    })();
+    const isOpaqueMutatingTool =
+      !isNestedCodeMode && (tool === 'shell_exec' || tool === 'hi0_execute');
+    const hasSubscribersAtStart = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+    const wsBeforePromise =
+      isOpaqueMutatingTool && hasSubscribersAtStart
+        ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
+            () => new Map<string, { mtimeMs: number; size: number }>(),
+          )
+        : null;
 
     deps.broadcastControlEvent({
       type: 'action.intent',
@@ -3105,17 +3122,34 @@ export function createMcpActionRunner(deps: {
     };
 
     const enqueuePostActionJob = (job: () => Promise<void>): void => {
-      pendingPostActionJobs += 1;
-      postActionEmitChain = postActionEmitChain
-        .then(job)
-        .catch(() => {})
-        .finally(() => {
-          pendingPostActionJobs = Math.max(0, pendingPostActionJobs - 1);
-        });
+      postActionEmitChain = postActionEmitChain.then(job).catch(() => {});
     };
 
+    const resolvedExplicitTargetPath = isKnownPathMutatingTool
+      ? (hasScreenshotSaveAs && typeof entry.savedPath === 'string'
+          ? normalizeWorkspaceOutputPath(entry.savedPath)
+          : null) ?? explicitTargetPath
+      : null;
     const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
-    if (wsBeforePromise) {
+    const shouldBroadcastOutputs =
+      declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
+
+    if (resolvedExplicitTargetPath && finalResult.ok) {
+      enqueuePostActionJob(async () => {
+        let workspaceDiff: string[] = [];
+        try {
+          const verifiedPath = await checkWorkspaceTargetPath(wsRoot, resolvedExplicitTargetPath);
+          if (verifiedPath) {
+            workspaceDiff = [verifiedPath];
+            entry.workspaceDiff = workspaceDiff;
+            deps.outputOwners.set(verifiedPath, ownerInfo);
+          }
+        } catch {
+          // Never drop action.result or activity.done on filesystem errors
+        }
+        await emitActionResultAndDone(workspaceDiff);
+      });
+    } else if (wsBeforePromise && hasSubscribers) {
       enqueuePostActionJob(async () => {
         let workspaceDiff: string[] = [];
         try {
@@ -3135,18 +3169,10 @@ export function createMcpActionRunner(deps: {
         }
         await emitActionResultAndDone(workspaceDiff);
       });
-    } else if (isNestedCodeMode && !hasSubscribers) {
-      void emitActionResultAndDone([]);
-    } else if (pendingPostActionJobs > 0) {
+    } else if (shouldBroadcastOutputs && hasSubscribers) {
       enqueuePostActionJob(() => emitActionResultAndDone([]));
     } else {
-      const shouldBroadcastOutputs =
-        declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
-      if (shouldBroadcastOutputs && hasSubscribers) {
-        enqueuePostActionJob(() => emitActionResultAndDone([]));
-      } else {
-        void emitActionResultAndDone([]);
-      }
+      void emitActionResultAndDone([]);
     }
 
     return finalResult;
