@@ -204,22 +204,17 @@ export async function syncExternalModelCatalog(
 
   const run = (async (): Promise<ExternalCatalogCachePayload | null> => {
     const fetchJsonSafe = async (url: string): Promise<unknown | null> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
       try {
         const res = await fetchFn(url, {
           method: 'GET',
           headers: { Accept: 'application/json' },
-          signal: controller.signal,
+          signal: AbortSignal.timeout(timeoutMs),
           redirect: 'manual',
         });
         if (!res.ok) return null;
         return await res.json().catch(() => null);
       } catch {
         return null;
-      } finally {
-        clearTimeout(timer);
       }
     };
 

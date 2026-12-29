@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   Check,
   CheckSquare,
   Download,
@@ -19,14 +20,11 @@ import { OutputThumbnail } from '../components/OutputThumbnail';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import {
   buildAuthenticatedArtifactThumbUrl,
-  notifyArtifactsChanged,
-  removeArtifactLocally,
   useArtifactsList,
   type ArtifactSummaryItem,
 } from '../artifacts/artifacts-list-store';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
-import { hubFetch } from '../lib/hub-auth';
 import {
   buildOutputDownloadUrl,
   buildOutputThumbUrl,
@@ -46,6 +44,7 @@ import type { WorkspaceFsEntry } from '../lib/workspace-fs';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import {
   Button,
+  ChromeButton,
   Dialog,
   DialogContent,
   EmptyState,
@@ -58,6 +57,12 @@ import {
 } from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import { WorkspaceFilesView } from './WorkspaceFilesView';
+import {
+  classifyBulkRemovalSelection,
+  executeBulkOutputsRemoval,
+  resolveBulkRemoveDialogCopy,
+  restoreArchivedOutputsArtifacts,
+} from './outputs-gallery-actions';
 import './outputs-gallery.css';
 
 export type OutputsGalleryMode = 'deliverables' | 'workspace';
@@ -70,6 +75,7 @@ export interface OutputsGalleryViewProps {
   defaultMode?: OutputsGalleryMode;
   defaultWorkspaceDir?: string;
   initialWorkspaceEntries?: readonly WorkspaceFsEntry[];
+  defaultArchivedUndoIds?: readonly string[];
   onOpenOutput: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -111,6 +117,7 @@ export function OutputsGalleryView({
   defaultMode = 'deliverables',
   defaultWorkspaceDir = '',
   initialWorkspaceEntries,
+  defaultArchivedUndoIds,
   onOpenOutput,
   onCreateSession,
 }: OutputsGalleryViewProps) {
@@ -134,6 +141,11 @@ export function OutputsGalleryView({
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeletingMode, setBulkDeletingMode] = useState<'gallery' | 'disk' | null>(null);
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
+  const [lastArchivedArtifactIds, setLastArchivedArtifactIds] = useState<string[]>(() =>
+    defaultArchivedUndoIds ? [...defaultArchivedUndoIds] : [],
+  );
+  const [restoringArchived, setRestoringArchived] = useState(false);
+  const [undoArchiveError, setUndoArchiveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!searchFocusSignal) return;
@@ -220,6 +232,16 @@ export function OutputsGalleryView({
     [unifiedOutputs, selectedRelSet],
   );
 
+  const selectionSummary = useMemo(
+    () => classifyBulkRemovalSelection(activeSelectedRels),
+    [activeSelectedRels],
+  );
+
+  const bulkRemoveDialogCopy = useMemo(
+    () => resolveBulkRemoveDialogCopy(selectionSummary, t, tp),
+    [selectionSummary, t, tp],
+  );
+
   const filtersActive = hasActiveGalleryFilters(filters);
   const isEmptyFilter = totalNonDir > 0 && items.length === 0;
 
@@ -288,55 +310,55 @@ export function OutputsGalleryView({
     if (activeSelectedRels.length === 0) return;
     setBulkDeletingMode(mode);
     setBulkDeleteError(null);
-    const endpoint = mode === 'disk' ? '/api/space/file' : '/api/outputs';
-    let firstError: string | null = null;
-    const succeeded = new Set<string>();
 
-    for (const rel of activeSelectedRels) {
-      try {
-        if (rel.startsWith('artifact:')) {
-          const artId = rel.slice('artifact:'.length).trim();
-          const res = await hubFetch(`/api/artifacts/${encodeURIComponent(artId)}`, {
-            method: 'DELETE',
-          });
-          const body = (await res.json().catch(() => null)) as {
-            ok?: boolean;
-            error?: string;
-          } | null;
-          if (res.ok && body?.ok) {
-            succeeded.add(rel);
-            removeArtifactLocally(artId);
-            notifyArtifactsChanged();
-          } else if (!firstError) {
-            firstError = body?.error || t('quickLook.deleteFailed');
-          }
-          continue;
-        }
-        const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
-          method: 'DELETE',
-        });
-        const body = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          error?: string;
-        } | null;
-        if (res.ok && body?.ok) {
-          succeeded.add(rel);
-        } else if (!firstError) {
-          firstError = body?.error || t('quickLook.deleteFailed');
-        }
-      } catch {
-        if (!firstError) firstError = t('quickLook.deleteFailed');
-      }
-    }
+    const { succeeded, archivedArtifactIds, deletedArtifactIds, firstError } =
+      await executeBulkOutputsRemoval({
+        rels: activeSelectedRels,
+        mode,
+        fallbackError: t('quickLook.deleteFailed'),
+      });
 
     setBulkDeletingMode(null);
     if (succeeded.size > 0) {
       setSelectedRels((prev) => prev.filter((r) => !succeeded.has(r)));
     }
+    if (archivedArtifactIds.length > 0) {
+      setLastArchivedArtifactIds(archivedArtifactIds);
+      setUndoArchiveError(null);
+      announce(tp('outputs.gallery.archivedUndoBanner', archivedArtifactIds.length), {
+        politeness: 'polite',
+        dedupeKey: 'outputs-gallery:archived',
+      });
+    }
+    if (deletedArtifactIds.length > 0) {
+      const deletedSet = new Set(deletedArtifactIds);
+      setLastArchivedArtifactIds((prev) => prev.filter((id) => !deletedSet.has(id)));
+    }
     if (firstError) {
       setBulkDeleteError(firstError);
     } else {
       setBulkDeleteOpen(false);
+    }
+  };
+
+  const handleUndoArchive = async () => {
+    if (lastArchivedArtifactIds.length === 0 || restoringArchived) return;
+    setRestoringArchived(true);
+    setUndoArchiveError(null);
+    const { restoredIds, failedIds, firstError } = await restoreArchivedOutputsArtifacts({
+      artifactIds: lastArchivedArtifactIds,
+      fallbackError: t('outputs.gallery.undoArchiveFailed'),
+    });
+    setRestoringArchived(false);
+    setLastArchivedArtifactIds(failedIds);
+    if (restoredIds.length > 0) {
+      announce(tp('outputs.gallery.undoArchiveRestored', restoredIds.length), {
+        politeness: 'polite',
+        dedupeKey: 'outputs-gallery:restored',
+      });
+    }
+    if (firstError) {
+      setUndoArchiveError(firstError);
     }
   };
 
@@ -610,6 +632,51 @@ export function OutputsGalleryView({
             </div>
           </div>
         ) : null}
+
+        {lastArchivedArtifactIds.length > 0 ? (
+          <div
+            className="hi0-og-undo-banner"
+            role="status"
+            aria-live="polite"
+            data-banner="archive-undo"
+          >
+            <div className="hi0-og-undo-banner__left">
+              <Archive size={14} className="hi0-og-undo-banner__icon" aria-hidden="true" />
+              <span className="hi0-og-undo-banner__text tabular-nums">
+                {tp('outputs.gallery.archivedUndoBanner', lastArchivedArtifactIds.length)}
+              </span>
+              {undoArchiveError ? (
+                <span className="hi0-og-undo-banner__error" role="alert">
+                  {undoArchiveError}
+                </span>
+              ) : null}
+            </div>
+            <div className="hi0-og-undo-banner__actions">
+              <ChromeButton
+                className="hi0-og-undo-banner__btn"
+                data-action="undo-archive-artifacts"
+                disabled={restoringArchived}
+                onClick={() => void handleUndoArchive()}
+              >
+                {restoringArchived
+                  ? t('outputs.gallery.undoArchiveRestoring')
+                  : t('outputs.gallery.undoArchive')}
+              </ChromeButton>
+              <ChromeButton
+                className="hi0-og-undo-banner__dismiss hi0-icon-hit-24"
+                data-action="dismiss-archive-undo"
+                aria-label={t('outputs.gallery.dismissUndoAria')}
+                disabled={restoringArchived}
+                onClick={() => {
+                  setLastArchivedArtifactIds([]);
+                  setUndoArchiveError(null);
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </ChromeButton>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       {mode === 'workspace' ? (
@@ -803,7 +870,7 @@ export function OutputsGalleryView({
       >
         <DialogContent
           title={t('outputs.gallery.bulkRemoveTitle')}
-          description={tp('outputs.gallery.bulkRemoveDescription', activeSelectedRels.length)}
+          description={bulkRemoveDialogCopy.description}
           closeLabel={t('common.cancel')}
         >
           {bulkDeleteError ? (
@@ -839,7 +906,7 @@ export function OutputsGalleryView({
               disabled={Boolean(bulkDeletingMode)}
               onClick={() => void executeBulkRemoval('disk')}
             >
-              {t('quickLook.deleteFromDisk')}
+              {bulkRemoveDialogCopy.dangerLabel}
             </Button>
           </div>
         </DialogContent>

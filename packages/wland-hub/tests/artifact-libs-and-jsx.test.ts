@@ -4,6 +4,7 @@ import {
   getArtifactImportMapJson,
   isTranspilableArtifactScript,
   listArtifactLibs,
+  listVirtualEsmArtifactLibs,
   readArtifactLib,
   transformArtifactScript,
   wrapStandaloneReactArtifact,
@@ -81,6 +82,39 @@ test('offline artifact libraries resolve cleanly, guard traversal, and ship zero
   assert.match(threeAddonsShim, /export const RoomEnvironment = __mod\.RoomEnvironment;/);
   assert.match(threeAddonsShim, /export const EffectComposer = __mod\.EffectComposer;/);
   assert.match(threeAddonsShim, /export const RoundedBoxGeometry = __mod\.RoundedBoxGeometry;/);
+});
+
+test('listVirtualEsmArtifactLibs exposes all 14 canonical offline ESM shims and every shim resolves', () => {
+  const expectedShims = [
+    'esm-react.mjs',
+    'esm-react-dom.mjs',
+    'esm-lucide-react.mjs',
+    'esm-recharts.mjs',
+    'esm-papaparse.mjs',
+    'esm-lodash.mjs',
+    'esm-d3.mjs',
+    'esm-three.mjs',
+    'esm-three-addons.mjs',
+    'esm-katex.mjs',
+    'esm-chart.mjs',
+    'esm-mermaid.mjs',
+    'esm-pele.mjs',
+    'esm-marked.mjs',
+  ];
+
+  const shims = listVirtualEsmArtifactLibs();
+  assert.equal(shims.length, 14);
+  assert.deepEqual(shims, expectedShims);
+
+  for (const name of shims) {
+    const resolved = readArtifactLib(name);
+    assert.ok(resolved, `Expected virtual ESM shim ${name} to resolve via readArtifactLib()`);
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.contentType, 'text/javascript; charset=utf-8');
+    assert.equal(resolved.cacheable, true);
+    assert.ok(resolved.data.byteLength > 0, `Expected non-empty payload for ${name}`);
+    assert.match(resolved.data.toString('utf8'), /export default __mod;/);
+  }
 });
 
 test('server-side Sucrase TSX/JSX transpiler runs inside node:vm and rewrites bare imports', () => {

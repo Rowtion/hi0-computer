@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { connect as netConnect } from 'node:net';
+import { connect as netConnect, createServer as createNetServer, Socket } from 'node:net';
 import { networkInterfaces, tmpdir, type NetworkInterfaceInfo } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,8 +11,6 @@ import {
   getBlockedLocalOrRebindHostnameReason,
   hasActiveFakeIpTunInterface,
   HostEgressProxy,
-  matchesAllowedDomain,
-  matchesCompiledAllowlist,
   NETWORK_INTERFACE_SNAPSHOT_TTL_MS,
   resetNetworkInterfaceSnapshotCacheForTest,
   resolveAndGuardHost,
@@ -23,15 +21,6 @@ import {
   type NetworkEgressPolicy,
 } from '../src/network-egress.js';
 import { createHubServer } from '../src/server.js';
-
-test('matchesAllowedDomain supports true wildcards and rejects IP literals', () => {
-  assert.equal(matchesAllowedDomain('api.github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('a.b.github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('github.com', ['*.github.com']), true);
-  assert.equal(matchesAllowedDomain('evilgithub.com', ['*.github.com']), false);
-  assert.equal(matchesAllowedDomain('127.0.0.1', ['*.github.com', '127.0.0.1']), false);
-  assert.equal(matchesAllowedDomain('PYPI.ORG.', ['pypi.org']), true);
-});
 
 test('classifyResolvedAddress and resolveAndGuardHost block RFC1918, metadata, Fake-IP, and IPv6-embedded SSRF', async () => {
   const deniedSamples = [
@@ -661,7 +650,7 @@ test('network interface snapshot cache reuses one snapshot within TTL, refreshes
 });
 
 test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildcard, apex, trailing-dot, IP-literal rejection, and dynamic/in-place updates', async () => {
-  const compiled = compileAllowedDomains([
+  const initialDomains = [
     ' *.GitHub.COM.. ',
     'pypi.org',
     '127.0.0.1',
@@ -669,24 +658,14 @@ test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildca
     '*.',
     '   ',
     '*.github.com',
-  ]);
+  ];
+  const compiled = compileAllowedDomains(initialDomains);
   assert.equal(compiled.exactHosts.has('github.com'), true);
   assert.equal(compiled.exactHosts.has('pypi.org'), true);
   assert.deepEqual(compiled.wildcardSuffixes, ['.github.com']);
 
-  assert.equal(matchesCompiledAllowlist('api.github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('a.b.github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('github.com', compiled), true);
-  assert.equal(matchesCompiledAllowlist('GITHUB.COM.', compiled), true);
-  assert.equal(matchesCompiledAllowlist('evilgithub.com', compiled), false);
-  assert.equal(matchesCompiledAllowlist('PYPI.ORG.', compiled), true);
-  assert.equal(matchesCompiledAllowlist('sub.pypi.org', compiled), false);
-  assert.equal(matchesCompiledAllowlist('127.0.0.1', compiled), false);
-  assert.equal(matchesCompiledAllowlist('::1', compiled), false);
-
-  // Verify HostEgressProxy recompiles immediately on both in-place mutation and array replacement
-  const allowedDomains = ['*.first.example'];
-  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains };
+  // Verify wildcard, apex, trailing-dot, and IP-literal matching through HostEgressProxy.evaluateDestination
+  let policy: NetworkEgressPolicy = { mode: 'allowlist', allowedDomains: initialDomains };
   const proxy = new HostEgressProxy({
     getPolicy: () => policy,
     lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
@@ -701,6 +680,20 @@ test('compileAllowedDomains and HostEgressProxy cached allowlist preserve wildca
       ) => Promise<{ ok: boolean; status?: number }>;
     }
   ).evaluateDestination.bind(proxy);
+
+  assert.equal((await evaluateDestination('CONNECT', 'api.github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'a.b.github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'github.com', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'GITHUB.COM.', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'evilgithub.com', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', 'PYPI.ORG.', 443)).ok, true);
+  assert.equal((await evaluateDestination('CONNECT', 'sub.pypi.org', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', '127.0.0.1', 443)).ok, false);
+  assert.equal((await evaluateDestination('CONNECT', '::1', 443)).ok, false);
+
+  // Verify HostEgressProxy recompiles immediately on both in-place mutation and array replacement
+  const allowedDomains = ['*.first.example'];
+  policy = { mode: 'allowlist', allowedDomains };
 
   assert.equal((await evaluateDestination('CONNECT', 'api.first.example', 443)).ok, true);
   assert.equal((await evaluateDestination('CONNECT', 'first.example.', 443)).ok, true);
@@ -981,5 +974,492 @@ test('HostEgressProxy Outbound Network Ledger records allowed & blocked traffic 
     await hub.close();
     await new Promise<void>((r) => upstream.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(predicate(), `Condition not met within ${timeoutMs}ms`);
+}
+
+test('HostEgressProxy returns 504 Gateway Timeout, destroys clientSocket, and empties activeSockets on CONNECT and upgrade dial timeouts', async () => {
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    allowLoopbackForTest: true,
+    connectTimeoutMs: 60,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+    browserLoopbackAllow: () => true,
+    // Return an unconnected Socket that never emits 'connect' so connectTimeoutMs fires deterministically
+    connectImpl: () => new Socket(),
+  });
+  const activeSockets = (proxy as unknown as { activeSockets: Set<import('node:stream').Duplex> }).activeSockets;
+  const containerListener = await proxy.start();
+  const browserListener = await proxy.startBrowserListener();
+
+  try {
+    // 1. CONNECT dial timeout -> 504 Gateway Timeout + clientSocket closed + activeSockets empty
+    const connectResp = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: containerListener.port });
+      let out = '';
+      sock.once('connect', () => {
+        sock.write('CONNECT slow.example.com:443 HTTP/1.1\r\nHost: slow.example.com:443\r\n\r\n');
+      });
+      sock.on('data', (chunk) => {
+        out += chunk.toString('utf8');
+      });
+      sock.once('close', () => resolve(out));
+      sock.once('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+          resolve(out);
+        } else {
+          reject(err);
+        }
+      });
+    });
+    assert.match(connectResp, /^HTTP\/1\.1 504 Gateway Timeout/);
+    await waitForCondition(() => activeSockets.size === 0);
+    assert.equal(activeSockets.size, 0);
+
+    // 2. WebSocket upgrade dial timeout -> 504 Gateway Timeout + clientSocket closed + activeSockets empty
+    const upgradeResp = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
+      let out = '';
+      sock.once('connect', () => {
+        sock.write(
+          'GET http://myapp.hi0.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+        );
+      });
+      sock.on('data', (chunk) => {
+        out += chunk.toString('utf8');
+      });
+      sock.once('close', () => resolve(out));
+      sock.once('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') {
+          resolve(out);
+        } else {
+          reject(err);
+        }
+      });
+    });
+    assert.match(upgradeResp, /^HTTP\/1\.1 504 Gateway Timeout/);
+    await waitForCondition(() => activeSockets.size === 0);
+    assert.equal(activeSockets.size, 0);
+  } finally {
+    await proxy.stop();
+  }
+});
+
+test('HostEgressProxy enforces symmetric close teardown when upstream.destroy() is called without an error', async () => {
+  const upstreamServer = createNetServer((sock) => {
+    sock.on('error', () => {});
+  });
+  await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+  const upPort = (upstreamServer.address() as { port: number }).port;
+
+  let capturedUpstream: Socket | null = null;
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    allowLoopbackForTest: true,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+    connectImpl: (opts) => {
+      const sock = netConnect(opts);
+      capturedUpstream = sock;
+      return sock;
+    },
+  });
+  const activeSockets = (proxy as unknown as { activeSockets: Set<import('node:stream').Duplex> }).activeSockets;
+  const { port: proxyPort } = await proxy.start();
+
+  try {
+    let clientClosed = false;
+    await new Promise<void>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
+      let buf = '';
+      let destroyedUpstream = false;
+      sock.once('connect', () => {
+        sock.write(`CONNECT peer-close.example:${upPort} HTTP/1.1\r\nHost: peer-close.example:${upPort}\r\n\r\n`);
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (!destroyedUpstream && buf.includes('200 Connection Established')) {
+          destroyedUpstream = true;
+          assert.ok(capturedUpstream);
+          // Errorless destroy on upstream must close clientSocket and clear activeSockets
+          capturedUpstream.destroy();
+        }
+      });
+      sock.once('close', () => {
+        clientClosed = true;
+        resolve();
+      });
+      sock.once('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(err);
+      });
+    });
+
+    assert.equal(clientClosed, true);
+    await waitForCondition(() => activeSockets.size === 0);
+    assert.equal(activeSockets.size, 0);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  }
+});
+
+test('HostEgressProxy closes idle established tunnels after tunnelIdleTimeoutMs and empties activeSockets', async () => {
+  const upstreamSockets = new Set<Socket>();
+  const upstreamServer = createNetServer((sock) => {
+    upstreamSockets.add(sock);
+    sock.once('close', () => upstreamSockets.delete(sock));
+    sock.on('error', () => {});
+  });
+  await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+  const upPort = (upstreamServer.address() as { port: number }).port;
+
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    allowLoopbackForTest: true,
+    tunnelIdleTimeoutMs: 80,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  const activeSockets = (proxy as unknown as { activeSockets: Set<import('node:stream').Duplex> }).activeSockets;
+  const { port: proxyPort } = await proxy.start();
+
+  try {
+    const startedAt = Date.now();
+    const closedAfterMs = await new Promise<number>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: proxyPort });
+      let buf = '';
+      sock.once('connect', () => {
+        sock.write(`CONNECT idle.example:${upPort} HTTP/1.1\r\nHost: idle.example:${upPort}\r\n\r\n`);
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        // Once established, stay silent so tunnelIdleTimeoutMs expires
+      });
+      sock.once('close', () => {
+        assert.match(buf, /200 Connection Established/);
+        resolve(Date.now() - startedAt);
+      });
+      sock.once('error', (err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(err);
+      });
+    });
+
+    assert.ok(closedAfterMs >= 50, `Expected idle tunnel to remain open briefly, closed in ${closedAfterMs}ms`);
+    assert.ok(closedAfterMs < 1_500, `Expected idle tunnel to close promptly, took ${closedAfterMs}ms`);
+    await waitForCondition(() => activeSockets.size === 0);
+    assert.equal(activeSockets.size, 0);
+  } finally {
+    await proxy.stop();
+    for (const sock of upstreamSockets) sock.destroy();
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+  }
+});
+
+test('HostEgressProxy and resolveAndGuardHost bound DNS lookup timeouts, coalesce duplicate hosts, and enforce concurrency/queue limits', async () => {
+  // 1. Hung lookupImpl times out with 502 and dns_lookup_failed
+  const releaseHungLookups: Array<() => void> = [];
+  const hungProxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    dnsTimeoutMs: 60,
+    lookupImpl: () =>
+      new Promise<Array<{ address: string; family: number }>>((resolve) => {
+        releaseHungLookups.push(() => resolve([{ address: '93.184.216.34', family: 4 }]));
+      }),
+  });
+  const hungStarted = await hungProxy.start();
+  try {
+    const resStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: hungStarted.port,
+          method: 'GET',
+          path: 'http://hung-dns.example/test',
+          headers: { Host: 'hung-dns.example' },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(resStatus, 502);
+    assert.equal(hungProxy.getViolations().at(-1)?.reason, 'dns_lookup_failed');
+  } finally {
+    for (const release of releaseHungLookups) {
+      release();
+    }
+    await hungProxy.stop();
+  }
+
+  // 2. Single-flight deduplication for the same host + concurrency semaphore cap across distinct hosts
+  let inFlight = 0;
+  let maxObservedInFlight = 0;
+  const callsByHost = new Map<string, number>();
+  const resolversByHost = new Map<string, () => void>();
+
+  const controlledLookup = (host: string) => {
+    callsByHost.set(host, (callsByHost.get(host) ?? 0) + 1);
+    inFlight += 1;
+    maxObservedInFlight = Math.max(maxObservedInFlight, inFlight);
+    return new Promise<Array<{ address: string; family: number }>>((resolve) => {
+      resolversByHost.set(host, () => {
+        inFlight -= 1;
+        resolve([{ address: '93.184.216.34', family: 4 }]);
+      });
+    });
+  };
+
+  // Fire 4 concurrent lookups for the SAME host -> must coalesce into 1 lookup call
+  const sameHostPromises = [
+    resolveAndGuardHost('coalesce.example', {
+      lookupImpl: controlledLookup,
+      dnsTimeoutMs: 2_000,
+      dnsMaxConcurrency: 2,
+      dnsMaxQueueSize: 1,
+    }),
+    resolveAndGuardHost('COALESCE.EXAMPLE.', {
+      lookupImpl: controlledLookup,
+      dnsTimeoutMs: 2_000,
+      dnsMaxConcurrency: 2,
+      dnsMaxQueueSize: 1,
+    }),
+    resolveAndGuardHost('coalesce.example', {
+      lookupImpl: controlledLookup,
+      dnsTimeoutMs: 2_000,
+      dnsMaxConcurrency: 2,
+      dnsMaxQueueSize: 1,
+    }),
+    resolveAndGuardHost('coalesce.example', {
+      lookupImpl: controlledLookup,
+      dnsTimeoutMs: 2_000,
+      dnsMaxConcurrency: 2,
+      dnsMaxQueueSize: 1,
+    }),
+  ];
+
+  // Fire 3 more distinct hosts while coalesce.example occupies slot 1:
+  // - distinct-1.example occupies slot 2 (maxConcurrency = 2)
+  // - distinct-2.example enters waitQueue (maxQueueSize = 1)
+  // - distinct-3.example overflows waitQueue -> fails fast with dns_lookup_failed
+  const distinct1 = resolveAndGuardHost('distinct-1.example', {
+    lookupImpl: controlledLookup,
+    dnsTimeoutMs: 2_000,
+    dnsMaxConcurrency: 2,
+    dnsMaxQueueSize: 1,
+  });
+  const distinct2 = resolveAndGuardHost('distinct-2.example', {
+    lookupImpl: controlledLookup,
+    dnsTimeoutMs: 2_000,
+    dnsMaxConcurrency: 2,
+    dnsMaxQueueSize: 1,
+  });
+  const distinct3 = resolveAndGuardHost('distinct-3.example', {
+    lookupImpl: controlledLookup,
+    dnsTimeoutMs: 2_000,
+    dnsMaxConcurrency: 2,
+    dnsMaxQueueSize: 1,
+  });
+
+  const overflowResult = await distinct3;
+  assert.equal(overflowResult.ok, false);
+  if (!overflowResult.ok) {
+    assert.equal(overflowResult.reason, 'dns_lookup_failed');
+  }
+  assert.equal(callsByHost.get('coalesce.example'), 1);
+  assert.equal(maxObservedInFlight, 2);
+  assert.equal(callsByHost.has('distinct-2.example'), false);
+
+  // Release slot 1 -> distinct-2.example should now run while still respecting maxConcurrency=2
+  resolversByHost.get('coalesce.example')?.();
+  const sameResults = await Promise.all(sameHostPromises);
+  for (const r of sameResults) {
+    assert.equal(r.ok, true);
+  }
+  await waitForCondition(() => resolversByHost.has('distinct-2.example'));
+  assert.equal(maxObservedInFlight, 2);
+
+  resolversByHost.get('distinct-1.example')?.();
+  resolversByHost.get('distinct-2.example')?.();
+  assert.equal((await distinct1).ok, true);
+  assert.equal((await distinct2).ok, true);
+});
+
+test('HostEgressProxy isolates throwing browserLoopbackAllow, browserLoopbackRewrite, and onViolation callbacks without unhandled rejections', async () => {
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'none', allowedDomains: [] }),
+    browserLoopbackAllow: () => {
+      throw new Error('boom in browserLoopbackAllow');
+    },
+    browserLoopbackRewrite: () => {
+      throw new Error('boom in browserLoopbackRewrite');
+    },
+    onViolation: () => {
+      throw new Error('boom in onViolation');
+    },
+  });
+  const browserListener = await proxy.startBrowserListener();
+
+  try {
+    // 1. Throwing browserLoopbackAllow on HTTP preview loopback -> fails closed with 403
+    const httpAllowStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: browserListener.port,
+          method: 'GET',
+          path: 'http://127.0.0.1:41234/preview',
+          headers: { Host: '127.0.0.1:41234' },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(httpAllowStatus, 403);
+
+    // 2. Throwing browserLoopbackRewrite on OAuth localhost callback -> fails closed with 403
+    const httpRewriteStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: browserListener.port,
+          method: 'GET',
+          path: 'http://localhost:5173/oauth/callback',
+          headers: { Host: 'localhost:5173' },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(httpRewriteStatus, 403);
+
+    // 3. Throwing browserLoopbackAllow on WebSocket upgrade -> fails closed with 403
+    const wsUpgradeResp = await new Promise<string>((resolve, reject) => {
+      const sock = netConnect({ host: '127.0.0.1', port: browserListener.port });
+      let out = '';
+      sock.once('connect', () => {
+        sock.write(
+          'GET http://myapp.hi0.localhost:5173/hmr HTTP/1.1\r\nHost: myapp.hi0.localhost:5173\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+        );
+      });
+      sock.on('data', (c) => (out += c.toString('utf8')));
+      sock.once('close', () => resolve(out));
+      sock.once('error', reject);
+    });
+    assert.match(wsUpgradeResp, /^HTTP\/1\.1 403 Forbidden/);
+
+    // 4. Throwing onViolation still records violations and never rejects
+    assert.ok(proxy.getViolations().length >= 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(unhandledRejections.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    await proxy.stop();
+  }
+});
+
+test('HostEgressProxy destroys client response stream on mid-stream upstream error or timeout after headersSent', async () => {
+  const stalledUpstream = createServer((_req, res) => {
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Transfer-Encoding': 'chunked',
+    });
+    res.write('partial-chunk-before-timeout');
+    // Intentionally never end the response so httpUpstreamTimeoutMs triggers after headersSent
+  });
+  await new Promise<void>((r) => stalledUpstream.listen(0, '127.0.0.1', r));
+  const upPort = (stalledUpstream.address() as { port: number }).port;
+
+  const proxy = new HostEgressProxy({
+    getPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+    allowLoopbackForTest: true,
+    httpUpstreamTimeoutMs: 80,
+    lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  const { port: proxyPort } = await proxy.start();
+
+  try {
+    const result = await new Promise<{
+      status: number;
+      body: string;
+      complete: boolean;
+      abortedOrErrored: boolean;
+    }>((resolve) => {
+      let status = 0;
+      let body = '';
+      let complete = false;
+      let abortedOrErrored = false;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve({ status, body, complete, abortedOrErrored });
+      };
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: proxyPort,
+          method: 'GET',
+          path: `http://stream-timeout.example:${upPort}/stream`,
+          headers: { Host: `stream-timeout.example:${upPort}` },
+        },
+        (res) => {
+          status = res.statusCode ?? 0;
+          res.on('data', (chunk) => {
+            body += chunk.toString('utf8');
+          });
+          res.on('aborted', () => {
+            abortedOrErrored = true;
+          });
+          res.on('error', () => {
+            abortedOrErrored = true;
+            finish();
+          });
+          res.on('end', () => {
+            complete = res.complete;
+          });
+          res.on('close', () => {
+            complete = res.complete;
+            finish();
+          });
+        },
+      );
+      req.on('error', () => {
+        abortedOrErrored = true;
+        finish();
+      });
+      req.end();
+    });
+
+    assert.equal(result.status, 200);
+    assert.equal(result.body, 'partial-chunk-before-timeout');
+    assert.equal(result.complete, false, 'Expected client response to be truncated/destroyed, not cleanly ended');
+    assert.equal(result.abortedOrErrored, true);
+  } finally {
+    await proxy.stop();
+    stalledUpstream.closeAllConnections?.();
+    await new Promise<void>((r) => stalledUpstream.close(() => r()));
   }
 });

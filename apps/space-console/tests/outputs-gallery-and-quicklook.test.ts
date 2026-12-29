@@ -184,9 +184,10 @@ test('filterAndSortGalleryOutputs supports modified_desc, modified_asc, and crea
 });
 
 test('isTextReadableQuickLookFile distinguishes text-readable formats from binary files', async () => {
-  const { isTextReadableQuickLookFile } = await import(
+  const { isTextReadableQuickLookFile, resolveQuickLookKind } = await import(
     '../src/components/SpaceQuickLookOverlay'
   );
+  const { AUDIO_EXTS, VIDEO_EXTS } = await import('../src/lib/file-types');
   for (const name of [
     'brief.md',
     'notes.txt',
@@ -212,6 +213,24 @@ test('isTextReadableQuickLookFile distinguishes text-readable formats from binar
       isTextReadableQuickLookFile(name),
       false,
       `Expected ${name} to be non-text binary`,
+    );
+  }
+  for (const ext of VIDEO_EXTS) {
+    const name = `clip${ext}`;
+    assert.equal(resolveQuickLookKind(name), 'video', `Expected ${name} to resolve as video`);
+    assert.equal(
+      isTextReadableQuickLookFile(name),
+      false,
+      `Expected video ${name} to be non-text`,
+    );
+  }
+  for (const ext of AUDIO_EXTS) {
+    const name = `recording${ext}`;
+    assert.equal(resolveQuickLookKind(name), 'audio', `Expected ${name} to resolve as audio`);
+    assert.equal(
+      isTextReadableQuickLookFile(name),
+      false,
+      `Expected audio ${name} to be non-text`,
     );
   }
 });
@@ -338,8 +357,14 @@ test('SpaceQuickLookOverlay toolbar exposes Download and Delete for all types an
     assert.match(html, /data-action="ql-delete"/, `Delete missing for ${path}`);
   }
 
-  // Binary files: Download + Delete, NO Copy Content
-  for (const path of ['out/chart.png', 'out/deck.pdf', 'out/model.xlsx']) {
+  // Binary files (including video and audio): Download + Delete, NO Copy Content
+  for (const path of [
+    'out/chart.png',
+    'out/deck.pdf',
+    'out/model.xlsx',
+    'out/demo.mp4',
+    'out/podcast.mp3',
+  ]) {
     const html = renderForPath(path);
     assert.match(html, /data-action="ql-download"/, `Download missing for ${path}`);
     assert.match(html, /download=1/, `download=1 URL missing for ${path}`);
@@ -350,6 +375,138 @@ test('SpaceQuickLookOverlay toolbar exposes Download and Delete for all types an
     );
     assert.match(html, /data-action="ql-delete"/, `Delete missing for ${path}`);
   }
+
+  // Video renders native <video controls playsInline preload="metadata"> backed by /api/space/file
+  const videoHtml = renderForPath('out/demo.mp4');
+  assert.match(
+    videoHtml,
+    /<video[^>]*src="\/api\/space\/file\?path=out%2Fdemo\.mp4"[^>]*controls=""[^>]*playsInline=""[^>]*preload="metadata"/i,
+  );
+
+  // Audio renders styled audio preview card with <audio controls preload="metadata"> backed by /api/space/file
+  const audioHtml = renderForPath('out/podcast.mp3');
+  assert.match(audioHtml, /hi0-ql-audio-card/);
+  assert.match(
+    audioHtml,
+    /<audio[^>]*src="\/api\/space\/file\?path=out%2Fpodcast\.mp3"[^>]*controls=""[^>]*preload="metadata"/i,
+  );
+});
+
+test('Quick Look arrow key guard stands down for focused video and audio elements', async () => {
+  const { shouldIgnoreQuickLookArrowKey } = await import('../src/components/quick-look-helpers');
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'VIDEO' } }, null),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'AUDIO' } }, null),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({}, { tagName: 'VIDEO' }),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({}, { tagName: 'AUDIO' }),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreQuickLookArrowKey({ target: { tagName: 'DIV' } }, { tagName: 'DIV' }),
+    false,
+  );
+});
+
+test('copyQuickLookTextContent invokes onFetchFailed when /api/space/text returns non-OK or rejects', async () => {
+  const { copyQuickLookTextContent } = await import('../src/components/quick-look-helpers');
+
+  // Non-OK response triggers onFetchFailed with error detail and does not call copyText
+  const nonOkWarnings: Array<string | undefined> = [];
+  const nonOkCopied: string[] = [];
+  const nonOkResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => ({
+      ok: false,
+      json: async () => ({ ok: false, error: 'File too large' }),
+    }),
+    copyText: async (text) => {
+      nonOkCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      nonOkWarnings.push(detail);
+    },
+  });
+  assert.equal(nonOkResult, false);
+  assert.deepEqual(nonOkCopied, []);
+  assert.deepEqual(nonOkWarnings, ['File too large']);
+
+  // Rejected fetch triggers onFetchFailed without throwing
+  const rejectedWarnings: Array<string | undefined> = [];
+  const rejectedCopied: string[] = [];
+  const rejectedResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => {
+      throw new Error('Network unreachable');
+    },
+    copyText: async (text) => {
+      rejectedCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      rejectedWarnings.push(detail);
+    },
+  });
+  assert.equal(rejectedResult, false);
+  assert.deepEqual(rejectedCopied, []);
+  assert.equal(rejectedWarnings.length, 1);
+
+  // OK fetch copies returned content without warning
+  const okWarnings: Array<string | undefined> = [];
+  const okCopied: string[] = [];
+  const okResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: null,
+    fetchText: async () => ({
+      ok: true,
+      json: async () => ({ ok: true, content: 'hello world' }),
+    }),
+    copyText: async (text) => {
+      okCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      okWarnings.push(detail);
+    },
+  });
+  assert.equal(okResult, true);
+  assert.deepEqual(okCopied, ['hello world']);
+  assert.deepEqual(okWarnings, []);
+
+  // Cached text copies directly without calling fetchText
+  let fetchCalled = false;
+  const cachedWarnings: Array<string | undefined> = [];
+  const cachedCopied: string[] = [];
+  const cachedResult = await copyQuickLookTextContent({
+    relPath: 'out/report.md',
+    cachedText: 'cached body',
+    fetchText: async () => {
+      fetchCalled = true;
+      return { ok: true, json: async () => ({ ok: true, content: 'remote' }) };
+    },
+    copyText: async (text) => {
+      cachedCopied.push(text);
+      return true;
+    },
+    onFetchFailed: (detail) => {
+      cachedWarnings.push(detail);
+    },
+  });
+  assert.equal(cachedResult, true);
+  assert.equal(fetchCalled, false);
+  assert.deepEqual(cachedCopied, ['cached body']);
+  assert.deepEqual(cachedWarnings, []);
 });
 
 test('parseActivityTarget routes outputs to gallery view, managed:<id> to session, and null/other to default history', async () => {
@@ -520,5 +677,293 @@ test('OutputsGalleryView renders Deliverables/Workspace Files toggle and Workspa
   assert.match(workspaceHtml, /charts/);
   assert.match(workspaceHtml, /revenue_summary\.csv/);
   assert.match(workspaceHtml, /Drag and drop files anywhere to upload to \/workspace\/data\/q4-analysis/);
+});
+
+test('buildOutputDownloadUrl routes artifact:<id> paths to Artifact HTML export and preserves workspace file downloads', async () => {
+  const { buildOutputDownloadUrl } = await import('../src/lib/outputs-model');
+  const { getArtifactExportUrl } = await import('../src/artifacts/artifact-api');
+
+  assert.equal(
+    buildOutputDownloadUrl('artifact:art_dashboard_1', 1730000000000),
+    getArtifactExportUrl('art_dashboard_1', 'html'),
+  );
+  assert.equal(
+    buildOutputDownloadUrl('artifact:art_dashboard_1'),
+    '/api/artifacts/art_dashboard_1/export?format=html',
+  );
+  assert.equal(
+    buildOutputDownloadUrl('artifact:art with spaces/1'),
+    '/api/artifacts/art%20with%20spaces%2F1/export?format=html',
+  );
+  assert.equal(
+    buildOutputDownloadUrl('/workspace/out/report.md', 1730000000000),
+    '/api/space/file?path=out%2Freport.md&t=1730000000000&download=1',
+  );
+});
+
+test('executeBulkOutputsRemoval archives Artifacts in gallery mode, deletes permanently in disk mode, and restoreArchivedOutputsArtifacts restores them', async () => {
+  const {
+    executeBulkOutputsRemoval,
+    restoreArchivedOutputsArtifacts,
+  } = await import('../src/native-apps/outputs-gallery-actions');
+  const {
+    getArtifactsListSnapshot,
+    notifyArtifactsChanged,
+    resetArtifactsListStoreForTest,
+  } = await import('../src/artifacts/artifacts-list-store');
+
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+  let serverArtifacts = [
+    {
+      id: 'art-1',
+      title: 'Q3 Revenue Dashboard',
+      archived: false,
+      createdAt: 1700000000000,
+      updatedAt: 1700000005000,
+      latestVersion: 2,
+      capabilities: [],
+      previewUrl: null,
+    },
+    {
+      id: 'art-2',
+      title: 'Pricing Tier Calculator',
+      archived: false,
+      createdAt: 1700000001000,
+      updatedAt: 1700000006000,
+      latestVersion: 1,
+      capabilities: [],
+      previewUrl: null,
+    },
+  ];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const parsedBody =
+      typeof init?.body === 'string' && init.body.length > 0
+        ? JSON.parse(init.body)
+        : undefined;
+    requests.push({ url, method, body: parsedBody });
+
+    if (url === '/api/artifacts' && method === 'GET') {
+      return new Response(JSON.stringify({ ok: true, artifacts: serverArtifacts }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const patchMatch = url.match(/^\/api\/artifacts\/([^/?]+)$/);
+    if (patchMatch && method === 'PATCH') {
+      const id = decodeURIComponent(patchMatch[1]);
+      const archived = Boolean((parsedBody as { archived?: boolean } | undefined)?.archived);
+      serverArtifacts = serverArtifacts.map((a) => (a.id === id ? { ...a, archived } : a));
+      return new Response(JSON.stringify({ ok: true, artifact: { id, archived } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (patchMatch && method === 'DELETE') {
+      const id = decodeURIComponent(patchMatch[1]);
+      serverArtifacts = serverArtifacts.filter((a) => a.id !== id);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if ((url.startsWith('/api/outputs?') || url.startsWith('/api/space/file?')) && method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({ ok: false, error: 'unexpected request' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    resetArtifactsListStoreForTest();
+    notifyArtifactsChanged();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(getArtifactsListSnapshot().length, 2);
+
+    // 1. Gallery removal mode: archives Artifacts via PATCH and hides workspace files via DELETE /api/outputs
+    requests.length = 0;
+    const galleryResult = await executeBulkOutputsRemoval({
+      rels: ['artifact:art-1', 'out/report.md'],
+      mode: 'gallery',
+      fallbackError: 'Failed',
+    });
+    assert.equal(galleryResult.firstError, null);
+    assert.deepEqual(Array.from(galleryResult.succeeded).sort(), ['artifact:art-1', 'out/report.md']);
+    assert.deepEqual(galleryResult.archivedArtifactIds, ['art-1']);
+    assert.deepEqual(galleryResult.deletedArtifactIds, []);
+
+    const artifactDeleteCalls = requests.filter(
+      (r) => r.url.startsWith('/api/artifacts/') && r.method === 'DELETE',
+    );
+    assert.equal(artifactDeleteCalls.length, 0, 'Gallery removal must never call DELETE /api/artifacts/<id>');
+    assert.ok(
+      requests.some(
+        (r) =>
+          r.url === '/api/artifacts/art-1' &&
+          r.method === 'PATCH' &&
+          (r.body as { archived?: boolean })?.archived === true,
+      ),
+    );
+    assert.ok(
+      requests.some(
+        (r) => r.url === '/api/outputs?path=out%2Freport.md' && r.method === 'DELETE',
+      ),
+    );
+    assert.equal(
+      getArtifactsListSnapshot().find((a) => a.id === 'art-1')?.archived,
+      true,
+      'Local store must mark art-1 archived immediately',
+    );
+    assert.equal(getArtifactsListSnapshot().length, 2, 'Archived artifact remains in cached store');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(requests.some((r) => r.url === '/api/artifacts' && r.method === 'GET'));
+
+    // 2. Undo restore: unarchives via PATCH { archived: false } and updates local store
+    requests.length = 0;
+    const restoreResult = await restoreArchivedOutputsArtifacts({
+      artifactIds: ['art-1'],
+      fallbackError: 'Restore failed',
+    });
+    assert.equal(restoreResult.firstError, null);
+    assert.deepEqual(restoreResult.restoredIds, ['art-1']);
+    assert.deepEqual(restoreResult.failedIds, []);
+    assert.ok(
+      requests.some(
+        (r) =>
+          r.url === '/api/artifacts/art-1' &&
+          r.method === 'PATCH' &&
+          (r.body as { archived?: boolean })?.archived === false,
+      ),
+    );
+    assert.equal(
+      getArtifactsListSnapshot().find((a) => a.id === 'art-1')?.archived,
+      false,
+      'Local store must mark art-1 unarchived immediately',
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 3. Disk deletion mode: permanently deletes Artifacts via DELETE /api/artifacts/<id> and files via DELETE /api/space/file
+    requests.length = 0;
+    const diskResult = await executeBulkOutputsRemoval({
+      rels: ['artifact:art-2', 'out/metrics.csv'],
+      mode: 'disk',
+      fallbackError: 'Failed',
+    });
+    assert.equal(diskResult.firstError, null);
+    assert.deepEqual(Array.from(diskResult.succeeded).sort(), ['artifact:art-2', 'out/metrics.csv']);
+    assert.deepEqual(diskResult.archivedArtifactIds, []);
+    assert.deepEqual(diskResult.deletedArtifactIds, ['art-2']);
+    assert.ok(
+      requests.some((r) => r.url === '/api/artifacts/art-2' && r.method === 'DELETE'),
+    );
+    assert.ok(
+      requests.some((r) => r.url === '/api/space/file?path=out%2Fmetrics.csv' && r.method === 'DELETE'),
+    );
+    assert.equal(
+      getArtifactsListSnapshot().some((a) => a.id === 'art-2'),
+      false,
+      'Permanently deleted artifact must be removed from local store',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetArtifactsListStoreForTest();
+  }
+});
+
+test('selection-aware bulk removal dialog copy and inline archive undo banner localize across en and zh-Hans', async () => {
+  const { I18nProvider, setLocale, t, tp } = await import('../src/i18n');
+  const {
+    classifyBulkRemovalSelection,
+    resolveBulkRemoveDialogCopy,
+  } = await import('../src/native-apps/outputs-gallery-actions');
+  const { OutputsGalleryView } = await import('../src/native-apps/OutputsGalleryView');
+
+  try {
+    await setLocale('en', { persist: false, syncStorage: false });
+
+    const filesOnly = resolveBulkRemoveDialogCopy(
+      classifyBulkRemovalSelection(['out/report.md', 'out/chart.png']),
+      t,
+      tp,
+    );
+    assert.match(filesOnly.description, /2 selected items/);
+    assert.equal(filesOnly.dangerLabel, 'Delete File from Disk');
+
+    const artifactsOnly = resolveBulkRemoveDialogCopy(
+      classifyBulkRemovalSelection(['artifact:art-1']),
+      t,
+      tp,
+    );
+    assert.match(artifactsOnly.description, /1 Artifact selected/);
+    assert.match(artifactsOnly.description, /archives it reversibly/);
+    assert.match(artifactsOnly.description, /shares, assets, and version history/);
+    assert.equal(artifactsOnly.dangerLabel, 'Delete Permanently');
+
+    const mixedEn = resolveBulkRemoveDialogCopy(
+      classifyBulkRemovalSelection(['artifact:art-1', 'artifact:art-2', 'out/report.md']),
+      t,
+      tp,
+    );
+    assert.match(mixedEn.description, /2 Artifacts and 1 workspace file selected/);
+    assert.match(mixedEn.description, /archives Artifacts reversibly/);
+    assert.match(mixedEn.description, /version history, and disk files/);
+    assert.equal(mixedEn.dangerLabel, 'Delete Permanently');
+
+    const enBannerHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(OutputsGalleryView, {
+          outputs: SAMPLE_OUTPUTS,
+          defaultSelectionMode: true,
+          defaultArchivedUndoIds: ['art-1'],
+          onOpenOutput: () => undefined,
+        }),
+      ),
+    );
+    assert.match(enBannerHtml, /data-banner="archive-undo"/);
+    assert.match(enBannerHtml, /Archived 1 Artifact from gallery/);
+    assert.match(enBannerHtml, /data-action="undo-archive-artifacts"/);
+    assert.match(enBannerHtml, />Undo</);
+
+    await setLocale('zh-Hans', { persist: false, syncStorage: false });
+
+    const mixedZh = resolveBulkRemoveDialogCopy(
+      classifyBulkRemovalSelection(['artifact:art-1', 'artifact:art-2', 'out/report.md']),
+      t,
+      tp,
+    );
+    assert.match(mixedZh.description, /2 个交互作品与 1 个工作区文件/);
+    assert.match(mixedZh.description, /可逆归档/);
+    assert.equal(mixedZh.dangerLabel, '永久删除');
+
+    const zhBannerHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(OutputsGalleryView, {
+          outputs: SAMPLE_OUTPUTS,
+          defaultArchivedUndoIds: ['art-1', 'art-2'],
+          onOpenOutput: () => undefined,
+        }),
+      ),
+    );
+    assert.match(zhBannerHtml, /已从产出库归档 2 个交互作品/);
+    assert.match(zhBannerHtml, />撤销</);
+  } finally {
+    await setLocale('en', { persist: false, syncStorage: false });
+  }
 });
 

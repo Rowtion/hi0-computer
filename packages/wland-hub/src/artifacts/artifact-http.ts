@@ -1,18 +1,19 @@
 import { createReadStream, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname, posix } from 'node:path';
+import { posix } from 'node:path';
 import { pipeline } from 'node:stream';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
 import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
 import {
-  ARTIFACT_CONTENT_SIGNAL,
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
   acceptsMarkdown,
   injectAgentReferenceMetadataIntoHtml,
+  sendArtifactMarkdownResponse,
   type ResolvedAgentReference,
 } from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
@@ -141,96 +142,6 @@ function sanitizeSelfPublishFileSpec(
     ok: false,
     error: 'Self-publish file values must be a string, { text }, { content }, { delete: true }, or null.',
   };
-}
-
-function lookupStaticMime(filePath: string): string {
-  switch (extname(filePath).toLowerCase()) {
-    case '.html':
-    case '.htm':
-      return 'text/html; charset=utf-8';
-    case '.css':
-      return 'text/css; charset=utf-8';
-    case '.js':
-    case '.mjs':
-    case '.jsx':
-    case '.ts':
-    case '.tsx':
-      return 'text/javascript; charset=utf-8';
-    case '.json':
-    case '.map':
-      return 'application/json; charset=utf-8';
-    case '.wgsl':
-    case '.glsl':
-    case '.vert':
-    case '.frag':
-    case '.vs':
-    case '.fs':
-    case '.obj':
-    case '.mtl':
-    case '.txt':
-      return 'text/plain; charset=utf-8';
-    case '.md':
-      return 'text/markdown; charset=utf-8';
-    case '.csv':
-      return 'text/csv; charset=utf-8';
-    case '.xml':
-      return 'application/xml; charset=utf-8';
-    case '.glb':
-      return 'model/gltf-binary';
-    case '.gltf':
-      return 'model/gltf+json; charset=utf-8';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.avif':
-      return 'image/avif';
-    case '.gif':
-      return 'image/gif';
-    case '.ico':
-      return 'image/x-icon';
-    case '.woff':
-      return 'font/woff';
-    case '.woff2':
-      return 'font/woff2';
-    case '.ttf':
-      return 'font/ttf';
-    case '.otf':
-      return 'font/otf';
-    case '.wasm':
-      return 'application/wasm';
-    case '.pdf':
-      return 'application/pdf';
-    case '.mp4':
-      return 'video/mp4';
-    case '.webm':
-      return 'video/webm';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.wav':
-      return 'audio/wav';
-    case '.ogg':
-    case '.oga':
-    case '.opus':
-      return 'audio/ogg';
-    case '.m4a':
-    case '.aac':
-      return 'audio/mp4';
-    case '.flac':
-      return 'audio/flac';
-    case '.bin':
-    case '.hdr':
-    case '.exr':
-    case '.ktx2':
-    case '.dds':
-    default:
-      return 'application/octet-stream';
-  }
 }
 
 function normalizeBaseMimeType(mimeType: string): string {
@@ -517,23 +428,17 @@ export class ArtifactHttpController {
     ref: { id: string; version?: number },
     resolved: ResolvedAgentReference,
   ): void {
-    const buf = Buffer.from(resolved.markdown, 'utf8');
-    res.writeHead(200, {
-      'Content-Type': 'text/markdown; charset=utf-8',
-      'Content-Length': String(buf.byteLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'X-Markdown-Tokens': String(resolved.tokens),
-      'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-      'X-Hi0-Agent-Reference': resolved.explicit ? 'authored' : 'synthesized',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${resolved.version}-md"`,
+    sendArtifactMarkdownResponse(res, method, resolved, {
+      cacheControl: ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+      vary: 'Accept, Sec-Fetch-Mode',
+      corsOrigin: '*',
+      etag: `"${ref.id}-v${resolved.version}-md"`,
+      securityHeaders: {
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      },
     });
-    if (method === 'HEAD') res.end();
-    else res.end(buf);
   }
 
   private async handleArtifactFile(
@@ -675,7 +580,7 @@ export class ArtifactHttpController {
       return;
     }
 
-    const headers = buildHeaders(lookupStaticMime(relPath), resolved.size);
+    const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size);
     res.writeHead(200, headers);
     if (method === 'HEAD') {
       res.end();
