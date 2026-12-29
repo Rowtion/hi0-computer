@@ -1045,6 +1045,107 @@ test('Windows self-update stages in cacheDir/updates with EXDEV fallback, enforc
   }
 });
 
+test('Windows Authenticode verification resolves System32 PowerShell from SystemRoot, WINDIR, and C:\\Windows fallback with -WindowStyle Hidden', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-win-ps-path-'));
+  const installDir = join(root, 'Program Files', 'Hi0');
+  mkdirSync(join(installDir, 'runtime'), { recursive: true });
+  writeFileSync(join(installDir, 'Hi0.exe'), 'MZ_DUMMY');
+  writeFileSync(join(installDir, 'unins000.exe'), 'MZ_UNINS');
+
+  const installerBytes = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0x90)]);
+  const installerSha = sha256Hex(installerBytes);
+
+  const prevSystemRoot = process.env.SystemRoot;
+  const prevWindir = process.env.WINDIR;
+
+  const cases: Array<{
+    name: string;
+    systemRoot?: string;
+    windir?: string;
+    expectedFile: string;
+  }> = [
+    {
+      name: 'SystemRoot takes precedence over WINDIR',
+      systemRoot: 'D:\\CustomWindows',
+      windir: 'E:\\FallbackWin',
+      expectedFile: 'D:\\CustomWindows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+    {
+      name: 'WINDIR is used when SystemRoot is unset or empty',
+      systemRoot: '   ',
+      windir: 'E:\\WinNT',
+      expectedFile: 'E:\\WinNT\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+    {
+      name: 'falls back to C:\\Windows when SystemRoot and WINDIR are both unset',
+      systemRoot: undefined,
+      windir: undefined,
+      expectedFile: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+    },
+  ];
+
+  try {
+    for (let i = 0; i < cases.length; i += 1) {
+      const tc = cases[i]!;
+      if (tc.systemRoot === undefined) {
+        delete process.env.SystemRoot;
+      } else {
+        process.env.SystemRoot = tc.systemRoot;
+      }
+      if (tc.windir === undefined) {
+        delete process.env.WINDIR;
+      } else {
+        process.env.WINDIR = tc.windir;
+      }
+
+      const calls: Array<{ file: string; args: string[]; opts?: { timeout?: number } }> = [];
+      const updater = new MacAppUpdater({
+        cacheDir: join(root, `cache-${i}`),
+        targetAppPath: installDir,
+        shellPid: 7777,
+        platform: 'win32',
+        expectedWindowsSignerSubject: 'CN=Hi0 Computer',
+        fetchFn: async () => makeByteResponse(installerBytes),
+        execFileFn: async (file, args, opts) => {
+          calls.push({ file, args, opts });
+          return { stdout: 'VALID:ABC123|CN=Hi0 Computer\r\n', stderr: '' };
+        },
+      });
+
+      const snap = await updater.downloadAndStage({
+        version: '0.3.1',
+        url: 'https://dl.hi0.dev/releases/v0.3.1/Hi0-0.3.1-win-x64-setup.exe',
+        sha256: installerSha,
+        sizeBytes: installerBytes.byteLength,
+      });
+
+      assert.equal(snap.phase, 'ready_to_restart', tc.name);
+      assert.equal(calls.length, 1, tc.name);
+      const call = calls[0]!;
+      assert.equal(call.file, tc.expectedFile, tc.name);
+      assert.deepEqual(
+        call.args.slice(0, 5),
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command'],
+        tc.name,
+      );
+      assert.match(call.args[5] ?? '', /Get-AuthenticodeSignature/, tc.name);
+      assert.deepEqual(call.opts, { timeout: 30_000 }, tc.name);
+    }
+  } finally {
+    if (prevSystemRoot === undefined) {
+      delete process.env.SystemRoot;
+    } else {
+      process.env.SystemRoot = prevSystemRoot;
+    }
+    if (prevWindir === undefined) {
+      delete process.env.WINDIR;
+    } else {
+      process.env.WINDIR = prevWindir;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('isAllowedUpdateDownloadUrl allows configured HTTPS mirror, rejects HTTP mirrors and unlisted redirect hosts', () => {
   const prevMirror = process.env.HI0_UPDATE_MIRROR_URL;
   try {

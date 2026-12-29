@@ -24,6 +24,7 @@ import { promisify } from 'node:util';
 import { computeFileSha256, downloadSingleStream } from './download-manager.js';
 import { spawnDetachedSafely } from './emitter-lifecycle.js';
 import { proxyFetch } from './proxy-fetch.js';
+import { resolveWindowsSystem32Path } from './wsl-vm-driver.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -571,6 +572,7 @@ async function defaultExecFile(
   const res = await execFileAsync(file, args, {
     timeout: opts?.timeout ?? 60_000,
     maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
   });
   return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
 }
@@ -785,10 +787,12 @@ export class MacAppUpdater {
     let execErr: unknown = null;
     try {
       const res = await this.execFileFn(
-        'powershell.exe',
+        resolveWindowsSystem32Path(['WindowsPowerShell', 'v1.0', 'powershell.exe']),
         [
           '-NoProfile',
           '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
           '-Command',
           `$sig = Get-AuthenticodeSignature -FilePath '${escaped}'; if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate) { Write-Output ('INVALID:' + $sig.Status); exit 1 }; Write-Output ('VALID:' + $sig.SignerCertificate.Thumbprint + '|' + $sig.SignerCertificate.Subject)`,
         ],
