@@ -543,7 +543,6 @@ export class BackgroundPreCompactor {
           ).then((value) => ({ kind: 'ok' as const, value })),
           new Promise<{ kind: 'timeout' }>((resolve) => {
             timer = setTimeout(() => resolve({ kind: 'timeout' }), this.guardTimeoutMs);
-            timer.unref?.();
           }),
         ]);
         if (timer) clearTimeout(timer);
