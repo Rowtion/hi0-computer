@@ -3334,6 +3334,23 @@ export function App() {
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
 
+  const handleOpenAgentSettingsFromOrb = useCallback(() => {
+    if (voiceBootstrapPhaseRef.current !== 'inactive') {
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+        onboardingWakeExitTimerRef.current = null;
+      }
+      spiritOrbDockRef.current?.stopBootstrapVoice();
+      voiceBootstrapPhaseRef.current = 'inactive';
+      setVoiceBootstrapPhase('inactive');
+    }
+    if (managedAgent.configured) {
+      openSettingsAt('agent');
+    } else {
+      openOnboardingSetup('login');
+    }
+  }, [managedAgent.configured, openOnboardingSetup, openSettingsAt]);
+
   // Track real runtime readiness while in Act 1 (`abyss`) via pushed `/ws/control` readiness
   // events (with `/api/system/bootstrap` HTTP polling as fallback when disconnected) so
   // SpiritOrbDock can render the 1px SVG progress arc, strictly gate Act 2 dawn reveal on real
@@ -5968,9 +5985,7 @@ export function App() {
           }
           setCompanionDrawerOpen(true);
         }}
-        onOpenAgentSettings={() =>
-          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
-        }
+        onOpenAgentSettings={handleOpenAgentSettingsFromOrb}
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
     </SurfaceErrorBoundary>

@@ -2475,7 +2475,11 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.error': {
-            const code = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const rawCode = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const code =
+              rawCode.trim().toLowerCase() === 'missing_api_key'
+                ? 'gemini_api_key_required'
+                : rawCode;
             const errText =
               typeof msg.error === 'string' && msg.error
                 ? msg.error
@@ -2579,6 +2583,9 @@ export function useLiveDuplexVoice(
               getFatalLiveErrorCodeForCloseCode(ev.code) ?? lastLiveError?.code ?? 'live_error',
               closeReason,
             );
+            if (ev.code === 4400 && !configured) {
+              onOpenAgentSettings?.();
+            }
             return;
           }
           releaseAllResources();

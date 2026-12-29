@@ -397,7 +397,7 @@ export async function runLiveClientSession(
       clientWs,
       JSON.stringify({
         type: 'live.error',
-        code: 'missing_api_key',
+        code: 'gemini_api_key_required',
         error: 'Configure your Google Gemini API key in Settings before starting Live Voice.',
       }),
       {

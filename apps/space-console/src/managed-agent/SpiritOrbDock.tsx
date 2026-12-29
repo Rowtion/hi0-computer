@@ -3268,35 +3268,32 @@ export function SpiritOrbDock({
               >
                 {t('managed.voice.configureKey')}
               </ChromeButton>
-            ) : (
-              <>
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__cta"
-                  onClick={handleToggleVoice}
-                >
-                  {t('managed.voice.retry')}
-                </ChromeButton>
-                {isBootstrapActive &&
-                (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
-                  <ChromeButton
-                    type="button"
-                    className="hi0-spirit-live-caption__cta"
-                    onClick={handleBootstrapExitAction}
-                  >
-                    {t('onboarding.voice.continueToDesktop')}
-                  </ChromeButton>
-                ) : null}
-                <ChromeButton
-                  type="button"
-                  className="hi0-spirit-live-caption__mute"
-                  aria-label={t('common.close')}
-                  onClick={() => setDismissedVoiceError(visibleVoiceError)}
-                >
-                  <X size={12} aria-hidden="true" />
-                </ChromeButton>
-              </>
-            )}
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__cta"
+              onClick={handleToggleVoice}
+            >
+              {t('managed.voice.retry')}
+            </ChromeButton>
+            {isBootstrapActive &&
+            (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding) ? (
+              <ChromeButton
+                type="button"
+                className="hi0-spirit-live-caption__cta"
+                onClick={handleBootstrapExitAction}
+              >
+                {t('onboarding.voice.continueToDesktop')}
+              </ChromeButton>
+            ) : null}
+            <ChromeButton
+              type="button"
+              className="hi0-spirit-live-caption__mute"
+              aria-label={t('common.close')}
+              onClick={() => setDismissedVoiceError(visibleVoiceError)}
+            >
+              <X size={12} aria-hidden="true" />
+            </ChromeButton>
           </div>
         ) : null}
 

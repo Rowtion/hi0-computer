@@ -17,6 +17,7 @@ const DEFAULT_WS_RETRY_JITTER_RATIO = 0.25;
 
 const FATAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
   'gemini_api_key_required',
+  'missing_api_key',
   'auth_required',
   'unauthorized',
   'invalid_api_key',
