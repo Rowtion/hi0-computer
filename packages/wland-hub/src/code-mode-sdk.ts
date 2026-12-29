@@ -11,6 +11,7 @@
 export const CODE_MODE_RPC_PREFIX = '__HI0_RPC_REQ__';
 export const CODE_MODE_STDOUT_PREFIX = '__HI0_STDOUT__';
 export const CODE_MODE_STDERR_PREFIX = '__HI0_STDERR__';
+export const CODE_MODE_RESULT_PREFIX = '__HI0_RESULT__';
 export const CODE_MODE_EXIT_PREFIX = '__HI0_EXIT__';
 export const CODE_MODE_READY_PREFIX = '__HI0_READY__';
 
@@ -138,7 +139,12 @@ def _rpc(method, params=None):
     with _STATE_LOCK:
         _NEXT_ID += 1
         req_id = f"py_{os.getpid()}_{_NEXT_ID}"
-    payload = (json.dumps({"id": req_id, "method": method, "params": params or {}}, ensure_ascii=False) + "\n").encode("utf-8")
+    frame_obj = {"id": req_id, "method": method, "params": params or {}}
+    run_token = os.environ.get("HI0_RUN_TOKEN", "")
+    if run_token:
+        frame_obj["runId"] = os.environ.get("HI0_RUN_ID", "")
+        frame_obj["token"] = run_token
+    payload = (json.dumps(frame_obj, ensure_ascii=False) + "\n").encode("utf-8")
     if len(payload) > _MAX_RPC_FRAME_BYTES:
         raise Hi0RpcError(
             f"RPC payload for {method} ({len(payload)} bytes) exceeds 3.8 MiB single-call limit; write large files directly via open() in /workspace or /projects instead.",
@@ -649,8 +655,30 @@ def result(value):
         value = str(value)
         raw = json.dumps(value, ensure_ascii=False)
     total_bytes = len(raw.encode("utf-8"))
+    out_raw = raw
     if total_bytes > _MAX_RESULT_BYTES and total_bytes > (_MAX_RPC_FRAME_BYTES - 65536):
         value = _spill_result_locally(raw, total_bytes)
+        out_raw = json.dumps(value, ensure_ascii=False)
+    result_path = os.environ.get("HI0_RESULT_PATH", "")
+    if result_path:
+        tmp_path = f"{result_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        try:
+            with f:
+                f.write(out_raw)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, result_path)
+        return {"recorded": True}
     return _rpc("__hi0_result__", {"value": value})
 
 
@@ -768,7 +796,13 @@ function rpc(method, params = {}) {
     const id = 'js_' + process.pid + '_' + (++nextId);
     let frame;
     try {
-      frame = JSON.stringify({ id, method, params }) + '\n';
+      const frameObj = { id, method, params };
+      const runToken = process.env.HI0_RUN_TOKEN || '';
+      if (runToken) {
+        frameObj.runId = process.env.HI0_RUN_ID || '';
+        frameObj.token = runToken;
+      }
+      frame = JSON.stringify(frameObj) + '\n';
     } catch (err) {
       reject(err);
       return;
@@ -1002,7 +1036,12 @@ const hi0 = {
       safeValue = String(value);
       raw = JSON.stringify(safeValue);
     }
-    const totalBytes = raw ? Buffer.byteLength(raw, 'utf8') : 0;
+    if (raw === undefined) {
+      safeValue = null;
+      raw = 'null';
+    }
+    const totalBytes = Buffer.byteLength(raw, 'utf8');
+    let outRaw = raw;
     if (totalBytes > MAX_RESULT_BYTES && totalBytes > MAX_RPC_FRAME_BYTES - 65536) {
       const rawRunId = (process.env.HI0_RUN_ID || '').trim() || ('js_' + process.pid + '_' + Date.now());
       const safeId = rawRunId.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 96) || ('js_' + process.pid);
@@ -1024,6 +1063,19 @@ const hi0 = {
         preview,
         hint: 'Full unmodified JSON payload (' + totalBytes + ' bytes) saved to ' + spilledTo + '. Read slices with read_file or inspect with hi0_execute.',
       };
+      outRaw = JSON.stringify(safeValue);
+    }
+    const resultPath = process.env.HI0_RESULT_PATH || '';
+    if (resultPath) {
+      const tmpPath = resultPath + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 10) + '.tmp';
+      try {
+        fs.writeFileSync(tmpPath, outRaw, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, resultPath);
+      } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw err;
+      }
+      return Promise.resolve({ recorded: true });
     }
     return rpc('__hi0_result__', { value: safeValue });
   },
@@ -1061,13 +1113,17 @@ import array
 import codecs
 from collections import deque
 import glob
+import hmac
 import json
 import os
+import secrets
 import select
+import selectors
 import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1077,8 +1133,10 @@ import time
 RPC_PREFIX = "${CODE_MODE_RPC_PREFIX}"
 STDOUT_PREFIX = "${CODE_MODE_STDOUT_PREFIX}"
 STDERR_PREFIX = "${CODE_MODE_STDERR_PREFIX}"
+RESULT_PREFIX = "${CODE_MODE_RESULT_PREFIX}"
 EXIT_PREFIX = "${CODE_MODE_EXIT_PREFIX}"
 READY_PREFIX = "${CODE_MODE_READY_PREFIX}"
+_MAX_RPC_FRAME_BYTES = 3_984_588
 
 out_lock = threading.Lock()
 runs_lock = threading.Lock()
@@ -2361,17 +2419,347 @@ def _build_base_env(tpl_dir):
     return env
 
 
-def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_mgr=None, node_mgr=None):
-    run_dir = tempfile.mkdtemp(prefix="hi0-cm-")
-    try:
-        os.chmod(run_dir, 0o700)
-    except OSError:
-        pass
-    sock_path = os.path.join(run_dir, "rpc.sock")
+def _verify_peer_uid(conn):
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX") or conn.family != socket.AF_UNIX:
+        return True
+    expected_uid = os.geteuid()
+    if hasattr(socket, "SO_PEERCRED"):
+        try:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+            _pid, uid, _gid = struct.unpack("iII", creds)
+            return uid == expected_uid
+        except OSError:
+            return False
+    if hasattr(conn, "getpeereid"):
+        try:
+            uid, _gid = conn.getpeereid()
+            return uid == expected_uid
+        except OSError:
+            return False
+    if sys.platform == "darwin":
+        try:
+            creds = conn.getsockopt(0, 0x001, 76)
+            cr_version, uid = struct.unpack("II", creds[:8])
+            return cr_version == 0 and uid == expected_uid
+        except OSError:
+            return False
+    return True
+
+
+def _send_all_nonblocking(conn, data, timeout=5.0):
+    view = memoryview(data)
+    total = len(view)
+    sent = 0
+    deadline = time.monotonic() + timeout
+    while sent < total:
+        try:
+            n = conn.send(view[sent:])
+            if n <= 0:
+                raise ConnectionError("RPC socket closed during write")
+            sent += n
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out writing RPC reply")
+            _, writable, _ = select.select([], [conn], [], remaining)
+            if not writable:
+                raise TimeoutError("Timed out writing RPC reply")
+
+
+class _RpcConnState:
+    __slots__ = ("conn", "buf", "write_lock", "run_id", "closed", "accepted_at")
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.buf = bytearray()
+        self.write_lock = threading.Lock()
+        self.run_id = None
+        self.closed = False
+        self.accepted_at = time.monotonic()
+
+
+_MAX_RPC_CONNS = 128
+_UNAUTH_CONN_TTL_SEC = 5.0
+
+
+class _SharedRpcServer:
+    def __init__(self, tpl_dir):
+        self._lock = threading.Lock()
+        self._closed = False
+        self._pending_close = deque()
+        self._sel = selectors.DefaultSelector()
+        self._sock_path = os.path.join(tpl_dir, "rpc.sock")
+        if os.name != "nt" and hasattr(socket, "AF_UNIX"):
+            self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._srv.bind(self._sock_path)
+            try:
+                os.chmod(self._sock_path, 0o600)
+            except OSError:
+                pass
+            self.endpoint = self._sock_path
+        else:
+            self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._srv.bind(("127.0.0.1", 0))
+            self.endpoint = f"tcp://127.0.0.1:{self._srv.getsockname()[1]}"
+        self._srv.listen(64)
+        self._srv.setblocking(False)
+        self._sel.register(self._srv, selectors.EVENT_READ, data="accept")
+
+        self._wake_is_socket = os.name == "nt"
+        if not self._wake_is_socket:
+            self._wake_r, self._wake_w = os.pipe()
+            os.set_blocking(self._wake_r, False)
+            os.set_blocking(self._wake_w, False)
+            self._sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+        else:
+            self._wake_r, self._wake_w = socket.socketpair()
+            self._wake_r.setblocking(False)
+            self._wake_w.setblocking(False)
+            self._sel.register(self._wake_r, selectors.EVENT_READ, data="wake")
+
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _wake(self):
+        try:
+            if self._wake_is_socket:
+                self._wake_w.send(b"\x01")
+            else:
+                os.write(self._wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def _drain_wake(self):
+        while True:
+            try:
+                data = self._wake_r.recv(4096) if self._wake_is_socket else os.read(self._wake_r, 4096)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _close_conn_on_loop(self, cstate):
+        with cstate.write_lock:
+            if cstate.closed:
+                return
+            cstate.closed = True
+            conn = cstate.conn
+            run_id = cstate.run_id
+            try:
+                self._sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if run_id:
+            with runs_lock:
+                st = runs.get(run_id)
+            if st is not None:
+                with st["pending_lock"]:
+                    st["conns"].discard(cstate)
+
+    def disconnect_conns(self, cstates):
+        if not cstates:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            self._pending_close.extend(cstates)
+        self._wake()
+
+    def _accept_pending(self):
+        while True:
+            try:
+                conn, _ = self._srv.accept()
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not _verify_peer_uid(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            active_conns = sum(1 for k in self._sel.get_map().values() if isinstance(k.data, _RpcConnState))
+            if active_conns >= _MAX_RPC_CONNS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                conn.setblocking(False)
+                cstate = _RpcConnState(conn)
+                self._sel.register(conn, selectors.EVENT_READ, data=cstate)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _handle_read(self, cstate):
+        conn = cstate.conn
+        try:
+            chunk = conn.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._close_conn_on_loop(cstate)
+            return
+        if not chunk:
+            self._close_conn_on_loop(cstate)
+            return
+        buf = cstate.buf
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                if len(buf) > _MAX_RPC_FRAME_BYTES:
+                    self._close_conn_on_loop(cstate)
+                return
+            if nl > _MAX_RPC_FRAME_BYTES:
+                self._close_conn_on_loop(cstate)
+                return
+            raw_bytes = bytes(buf[:nl])
+            del buf[: nl + 1]
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except Exception:
+                self._close_conn_on_loop(cstate)
+                return
+            if not isinstance(req, dict):
+                self._close_conn_on_loop(cstate)
+                return
+            req_id = req.get("id")
+            req_run_id = req.get("runId")
+            req_token = req.get("token")
+            if (
+                not isinstance(req_id, str)
+                or not req_id
+                or not isinstance(req_run_id, str)
+                or not req_run_id
+                or not isinstance(req_token, str)
+                or not req_token
+            ):
+                self._close_conn_on_loop(cstate)
+                return
+            if cstate.run_id is not None and cstate.run_id != req_run_id:
+                self._close_conn_on_loop(cstate)
+                return
+            with runs_lock:
+                st = runs.get(req_run_id)
+            if st is None or st["aborted"] or st["shutdown"].is_set():
+                self._close_conn_on_loop(cstate)
+                return
+            if not hmac.compare_digest(req_token, st["token"]):
+                self._close_conn_on_loop(cstate)
+                return
+            with st["pending_lock"]:
+                if st["aborted"] or st["shutdown"].is_set():
+                    self._close_conn_on_loop(cstate)
+                    return
+                if cstate.run_id is None:
+                    cstate.run_id = req_run_id
+                    st["conns"].add(cstate)
+                st["pending"][req_id] = cstate
+            framed_req = {
+                "id": req_id,
+                "runId": req_run_id,
+                "method": req.get("method"),
+                "params": req.get("params") if isinstance(req.get("params"), dict) else {},
+            }
+            emit(RPC_PREFIX, framed_req)
+
+    def _loop(self):
+        try:
+            while not self._closed and not global_shutdown.is_set():
+                try:
+                    events = self._sel.select(timeout=0.5)
+                except OSError:
+                    break
+                for key, _mask in events:
+                    tag = key.data
+                    if tag == "wake":
+                        self._drain_wake()
+                    elif tag == "accept":
+                        self._accept_pending()
+                    else:
+                        self._handle_read(tag)
+                while True:
+                    with self._lock:
+                        if not self._pending_close:
+                            break
+                        cstate = self._pending_close.popleft()
+                    self._close_conn_on_loop(cstate)
+                now = time.monotonic()
+                for key in list(self._sel.get_map().values()):
+                    st_conn = key.data
+                    if isinstance(st_conn, _RpcConnState) and st_conn.run_id is None and (now - st_conn.accepted_at) > _UNAUTH_CONN_TTL_SEC:
+                        self._close_conn_on_loop(st_conn)
+        finally:
+            try:
+                for key in list(self._sel.get_map().values()):
+                    if isinstance(key.data, _RpcConnState):
+                        self._close_conn_on_loop(key.data)
+            except Exception:
+                pass
+            try:
+                self._sel.close()
+            except Exception:
+                pass
+            try:
+                self._srv.close()
+            except Exception:
+                pass
+            for w in (self._wake_r, self._wake_w):
+                try:
+                    if self._wake_is_socket:
+                        w.close()
+                    else:
+                        os.close(w)
+                except Exception:
+                    pass
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._wake()
+        try:
+            self._thread.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            if os.path.exists(self._sock_path):
+                os.unlink(self._sock_path)
+        except OSError:
+            pass
+
+
+def _safe_run_stem(run_id):
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(run_id)).strip("._-")[:96]
+    return safe or f"run_{os.getpid()}"
+
+
+def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, extra_env=None, zygote_mgr=None, node_mgr=None):
+    run_token = secrets.token_hex(32)
+    run_stem = f"{_safe_run_stem(run_id)}_{run_token[:8]}"
+    result_path = os.path.join(runs_dir, f"{run_stem}.result.json")
+    script_path = None
     run_shutdown = threading.Event()
     pending_lock = threading.Lock()
     state = {
         "proc": None,
+        "token": run_token,
         "shutdown": run_shutdown,
         "pending_lock": pending_lock,
         "pending": {},
@@ -2380,64 +2768,6 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
     }
     with runs_lock:
         runs[run_id] = state
-
-    def handle_rpc_conn(conn):
-        conn_lock = threading.Lock()
-        with pending_lock:
-            state["conns"].add(conn)
-        buf = bytearray()
-        try:
-            while not run_shutdown.is_set() and not global_shutdown.is_set():
-                chunk = conn.recv(65536)
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                while True:
-                    nl = buf.find(b"\n")
-                    if nl == -1:
-                        break
-                    raw = bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
-                    del buf[: nl + 1]
-                    if not raw:
-                        continue
-                    req = json.loads(raw)
-                    req_id = req.get("id")
-                    if not req_id:
-                        continue
-                    with pending_lock:
-                        state["pending"][req_id] = (conn, conn_lock)
-                    framed_req = {
-                        "id": req_id,
-                        "runId": run_id,
-                        "method": req.get("method"),
-                        "params": req.get("params") if isinstance(req.get("params"), dict) else {},
-                    }
-                    emit(RPC_PREFIX, framed_req)
-        except Exception:
-            pass
-        finally:
-            with pending_lock:
-                state["conns"].discard(conn)
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def rpc_server(srv):
-        try:
-            while not run_shutdown.is_set() and not global_shutdown.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                threading.Thread(target=handle_rpc_conn, args=(conn,), daemon=True).start()
-        finally:
-            try:
-                srv.close()
-            except Exception:
-                pass
 
     def stream_pipe(pipe, prefix):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -2457,27 +2787,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
             pass
 
     exit_code = -1
-    srv = None
-    rpc_thread = None
     took_node_standby = False
     try:
-        if os.name != "nt" and hasattr(socket, "AF_UNIX"):
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(sock_path)
-            try:
-                os.chmod(sock_path, 0o600)
-            except OSError:
-                pass
-            rpc_endpoint = sock_path
-        else:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.bind(("127.0.0.1", 0))
-            rpc_endpoint = f"tcp://127.0.0.1:{srv.getsockname()[1]}"
-        srv.listen(32)
-        srv.settimeout(0.25)
-        rpc_thread = threading.Thread(target=rpc_server, args=(srv,), daemon=True)
-        rpc_thread.start()
-
         env = base_env.copy()
         proxy_env = _load_proxy_env()
         if proxy_env:
@@ -2486,14 +2797,17 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
             for ek, ev in extra_env.items():
                 if isinstance(ek, str) and isinstance(ev, str) and ek:
                     env[ek] = ev
-        env["HI0_RPC_SOCK"] = rpc_endpoint
+        env["HI0_RPC_SOCK"] = rpc_server.endpoint
         env["HI0_RUN_ID"] = run_id
+        env["HI0_RUN_TOKEN"] = run_token
+        env["HI0_RESULT_PATH"] = result_path
 
-        work_cwd = cwd if os.path.isdir(cwd) else "/workspace" if os.path.isdir("/workspace") else run_dir
+        work_cwd = cwd if os.path.isdir(cwd) else "/workspace" if os.path.isdir("/workspace") else tpl_dir
 
         proc = None
         if lang in ("js", "javascript", "node", "ts", "typescript"):
-            entry_path = os.path.join(run_dir, "script.mjs")
+            entry_path = os.path.join(runs_dir, f"{run_stem}.script.mjs")
+            script_path = entry_path
             stripped = code.strip()
             if stripped.startswith("export default "):
                 stripped = stripped[len("export default "):].strip()
@@ -2528,14 +2842,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                     proc = None
 
             if proc is None:
-                js_dst = os.path.join(run_dir, "hi0.mjs")
-                js_src = os.path.join(tpl_dir, "hi0.mjs")
-                try:
-                    os.symlink(js_src, js_dst)
-                except OSError:
-                    shutil.copyfile(js_src, js_dst)
                 wrapper = (
-                    "import hi0 from './hi0.mjs';\n"
+                    "import hi0 from '../hi0.mjs';\n"
                     "globalThis.hi0 = hi0;\n"
                     + body + "\n"
                     "if (__res !== undefined) { await hi0.result(__res); }\n"
@@ -2553,7 +2861,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                     start_new_session=(os.name != "nt"),
                 )
         else:
-            user_path = os.path.join(run_dir, "user_script.py")
+            user_path = os.path.join(runs_dir, f"{run_stem}.py")
+            script_path = user_path
             with open(user_path, "w", encoding="utf-8") as f:
                 f.write(code)
 
@@ -2592,39 +2901,89 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                     p_stream.close()
             except Exception:
                 pass
+        has_result_payload = False
+        result_payload = None
+        if not state["aborted"]:
+            rfd = None
+            try:
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                rfd = os.open(result_path, open_flags)
+                rst = os.fstat(rfd)
+                if stat.S_ISREG(rst.st_mode) and rst.st_size <= _MAX_RPC_FRAME_BYTES:
+                    chunks = []
+                    total_read = 0
+                    while True:
+                        part = os.read(rfd, 65536)
+                        if not part:
+                            break
+                        total_read += len(part)
+                        if total_read > _MAX_RPC_FRAME_BYTES:
+                            chunks = None
+                            break
+                        chunks.append(part)
+                    if chunks:
+                        raw_res = b"".join(chunks).decode("utf-8", errors="replace")
+                        if raw_res:
+                            result_payload = json.loads(raw_res)
+                            has_result_payload = True
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+            finally:
+                if rfd is not None:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(result_path)
+                except OSError:
+                    pass
     except Exception as exc:
         emit(STDERR_PREFIX, {"runId": run_id, "chunk": f"{exc}\n"})
         exit_code = 1
+        has_result_payload = False
+        result_payload = None
     finally:
         if took_node_standby and node_mgr is not None:
             node_mgr.release_active()
         run_shutdown.set()
-        if srv is not None:
-            try:
-                srv.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                srv.close()
-            except Exception:
-                pass
         proc = state.get("proc")
         if proc is not None and proc.poll() is None:
             _kill_proc(proc)
         with pending_lock:
-            for c in list(state["conns"]):
-                try:
-                    c.close()
-                except Exception:
-                    pass
+            conns_to_close = list(state["conns"])
             state["conns"].clear()
             state["pending"].clear()
         with runs_lock:
             runs.pop(run_id, None)
-        emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
-        if rpc_thread is not None:
-            rpc_thread.join(timeout=0.5)
-        shutil.rmtree(run_dir, ignore_errors=True)
+        if conns_to_close:
+            rpc_server.disconnect_conns(conns_to_close)
+        if has_result_payload and not state["aborted"]:
+            out_frames = (
+                RESULT_PREFIX + json.dumps({"runId": run_id, "value": result_payload}, ensure_ascii=False) + "\n"
+                + EXIT_PREFIX + json.dumps({"runId": run_id, "exitCode": exit_code}, ensure_ascii=False) + "\n"
+            ).encode("utf-8", errors="replace")
+            with out_lock:
+                sys.stdout.buffer.write(out_frames)
+                sys.stdout.buffer.flush()
+        else:
+            emit(EXIT_PREFIX, {"runId": run_id, "exitCode": exit_code})
+        if script_path is not None:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
+        try:
+            os.unlink(result_path)
+        except OSError:
+            pass
+        for tmp_res in glob.glob(f"{result_path}.*.tmp"):
+            try:
+                os.unlink(tmp_res)
+            except OSError:
+                pass
 
 
 def main():
@@ -2640,8 +2999,15 @@ def main():
         os.chmod(tpl_dir, 0o700)
     except OSError:
         pass
+    runs_dir = os.path.join(tpl_dir, "runs")
+    os.makedirs(runs_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(runs_dir, 0o700)
+    except OSError:
+        pass
     zygote_mgr = None
     node_mgr = None
+    rpc_server = None
     try:
         with open(os.path.join(tpl_dir, "hi0.py"), "w", encoding="utf-8") as f:
             f.write(str(init.get("pySdk") or ""))
@@ -2665,6 +3031,7 @@ def main():
         except OSError:
             pass
 
+        rpc_server = _SharedRpcServer(tpl_dir)
         base_env = _build_base_env(tpl_dir)
         node_mgr = _NodeStandbyManager(tpl_dir, base_env)
         node_mgr.start()
@@ -2697,7 +3064,7 @@ def main():
                 extra_env = msg.get("extraEnv") if isinstance(msg.get("extraEnv"), dict) else None
                 threading.Thread(
                     target=_run_job,
-                    args=(run_id, lang, code, cwd, tpl_dir, base_env, extra_env, zygote_mgr, node_mgr),
+                    args=(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, extra_env, zygote_mgr, node_mgr),
                     daemon=True,
                 ).start()
             elif mtype == "abort":
@@ -2720,19 +3087,19 @@ def main():
                 with st["pending_lock"]:
                     entry = st["pending"].pop(req_id, None)
                 if entry is not None:
-                    conn, conn_lock = entry
+                    cstate = entry
                     reply_obj = {k: v for k, v in msg.items() if k not in ("type", "runId")}
                     try:
                         data = (json.dumps(reply_obj, ensure_ascii=False) + "\n").encode("utf-8")
-                        with conn_lock:
-                            conn.sendall(data)
+                        with cstate.write_lock:
+                            if not cstate.closed:
+                                _send_all_nonblocking(cstate.conn, data)
                     except Exception:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                        rpc_server.disconnect_conns([cstate])
     finally:
         global_shutdown.set()
+        if rpc_server is not None:
+            rpc_server.close()
         if zygote_mgr is not None:
             zygote_mgr.close()
         if node_mgr is not None:

@@ -75,8 +75,8 @@ export const IMAGE_EXTS = new Set([
   '.tif',
   '.tiff',
 ]);
-const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
-const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
+export const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
+export const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.flac']);
 const HTML_EXTS = new Set(['.html', '.htm']);
 const DATA_EXTS = new Set([
   '.csv',

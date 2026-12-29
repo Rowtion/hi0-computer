@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
+  AlertCircle,
   Archive,
   ArchiveRestore,
   Check,
@@ -9,18 +10,31 @@ import {
   Layers,
   LayoutGrid,
   List,
+  Loader2,
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
-import { copyTextToClipboard } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Button, ChromeButton, DropdownMenu, Input, useLiveAnnouncer } from '../ui';
+import { useKeyedCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { detectClientHostOs } from '../lib/host-platform';
+import {
+  Alert,
+  Button,
+  ChromeButton,
+  DropdownMenu,
+  EmptyState,
+  Input,
+  OverlayDialog,
+  Tabs,
+  useLiveAnnouncer,
+} from '../ui';
 import {
   deleteArtifactById,
   duplicateArtifactById,
@@ -35,6 +49,7 @@ import {
   removeArtifactLocally,
   upsertArtifactLocally,
   useArchivedArtifactsList,
+  type ArtifactsListStatus,
   type ArtifactSummaryItem,
 } from './artifacts-list-store';
 import './artifacts-library-window.css';
@@ -42,9 +57,15 @@ import './artifacts-library-window.css';
 export interface ArtifactsLibraryWindowProps {
   open: boolean;
   artifacts: readonly ArtifactSummaryItem[];
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
+  status?: ArtifactsListStatus;
+  error?: string | null;
+  onRetry?: () => void;
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
   onCreateNew?: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 type LibraryTab = 'all' | 'recent' | 'shared' | 'archived';
@@ -90,18 +111,25 @@ function isArtifactShared(item: ArtifactSummaryItem): boolean {
 export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   open,
   artifacts,
+  companionOpen = false,
+  companionSide = 'right',
+  status = 'ready',
+  error = null,
+  onRetry,
   onClose,
   onOpenArtifact,
   onCreateNew,
+  returnFocusRef,
 }: ArtifactsLibraryWindowProps) {
   const { t, locale } = useI18n();
   useI18nNamespace('artifacts');
+  const titleId = useId();
   const { announce } = useLiveAnnouncer();
   const [tab, setTab] = useState<LibraryTab>('all');
   const [view, setView] = useState<LibraryView>('grid');
   const [query, setQuery] = useState('');
   const [selectedFolder, setSelectedFolder] = useState<string>(FOLDER_ALL);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKeys, copyKey } = useKeyedCopyFeedback(1500);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -110,53 +138,36 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [savingFolder, setSavingFolder] = useState(false);
   const [deleteDialogArtifact, setDeleteDialogArtifact] = useState<ArtifactSummaryItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const renameWrapRef = useRef<HTMLDivElement | null>(null);
   const pendingRenameFocusRef = useRef(false);
   const renameCommittedOrCancelledRef = useRef(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
+  const searchShortcut = useMemo(
+    () => (detectClientHostOs() === 'macos' ? '⌘F' : 'Ctrl+F'),
+    [],
+  );
 
   const { artifacts: archivedArtifacts, loading: archivedLoading } = useArchivedArtifactsList(
     open && tab === 'archived',
   );
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
-
   const handleCopyPublicLink = useCallback(
     async (id: string, url: string) => {
-      const ok = await copyTextToClipboard(url);
-      if (!ok || !mountedRef.current) return;
-      setCopiedId(id);
-      announce(t('artifactsLibrary.copied' as never), { politeness: 'polite' });
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
+      const ok = await copyKey(id, url);
+      if (ok) {
+        announce(t('artifactsLibrary.copied' as never), { politeness: 'polite' });
       }
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        if (mountedRef.current) {
-          setCopiedId((cur) => (cur === id ? null : cur));
-        }
-      }, 1500);
     },
-    [announce, t],
+    [announce, copyKey, t],
   );
 
-  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
     onClose();
     return true;
   });
 
-  useEscapeLayer(open && openMenuId !== null, ESCAPE_LAYER_PRIORITY.LAUNCHER + 10, () => {
+  useEscapeLayer(open && openMenuId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 2, () => {
     setOpenMenuId(null);
     return true;
   });
@@ -167,7 +178,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     setEditingTitle('');
   }, []);
 
-  useEscapeLayer(open && editingId !== null, ESCAPE_LAYER_PRIORITY.LAUNCHER + 15, () => {
+  useEscapeLayer(open && editingId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 4, () => {
     cancelRename();
     return true;
   });
@@ -321,17 +332,21 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     if (!deleteDialogArtifact) return;
     const targetId = deleteDialogArtifact.id;
     setDeleting(true);
+    setDeleteError(null);
     try {
-      const ok = await deleteArtifactById(targetId);
-      if (ok) {
+      const res = await deleteArtifactById(targetId);
+      if (res.ok) {
         removeArtifactLocally(targetId);
         notifyArtifactsChanged();
+        setDeleteDialogArtifact(null);
+      } else {
+        setDeleteError(res.error || t('artifactsLibrary.deleteFailedDesc' as never));
         setDeleteDialogArtifact(null);
       }
     } finally {
       setDeleting(false);
     }
-  }, [deleteDialogArtifact]);
+  }, [deleteDialogArtifact, t]);
 
   const tabItems = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -417,6 +432,82 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const renderOverflowMenu = (item: ArtifactSummaryItem, variant: 'grid' | 'list') => {
     const isMenuOpen = openMenuId === item.id;
     const isBusy = busyId === item.id;
+    const menuContent = (
+      <DropdownMenu.Content
+        className="hi0-artlib-menu arc-ui"
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        collisionPadding={10}
+        onClick={(ev) => ev.stopPropagation()}
+        onCloseAutoFocus={(ev) => {
+          if (pendingRenameFocusRef.current) {
+            ev.preventDefault();
+            pendingRenameFocusRef.current = false;
+          }
+        }}
+      >
+        <DropdownMenu.Item
+          className="hi0-artlib-menu-item"
+          data-action="artifact-menu-rename"
+          onSelect={() => startRename(item)}
+        >
+          <Pencil size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>{t('artifact.gallery.rename')}</span>
+        </DropdownMenu.Item>
+        <DropdownMenu.Item
+          className="hi0-artlib-menu-item"
+          data-action="artifact-menu-move-folder"
+          onSelect={() => {
+            setOpenMenuId(null);
+            setFolderDialogArtifact(item);
+          }}
+        >
+          <FolderInput size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>{t('artifact.gallery.moveToFolder')}</span>
+        </DropdownMenu.Item>
+        <DropdownMenu.Item
+          className="hi0-artlib-menu-item"
+          data-action="artifact-menu-duplicate"
+          onSelect={() => {
+            setOpenMenuId(null);
+            void handleDuplicateArtifact(item);
+          }}
+        >
+          <Copy size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>{t('artifact.gallery.duplicate')}</span>
+        </DropdownMenu.Item>
+        <DropdownMenu.Item
+          className="hi0-artlib-menu-item"
+          data-action={item.archived ? 'artifact-menu-unarchive' : 'artifact-menu-archive'}
+          onSelect={() => {
+            setOpenMenuId(null);
+            void handleToggleArchive(item);
+          }}
+        >
+          {item.archived ? (
+            <ArchiveRestore size={14} strokeWidth={1.85} aria-hidden="true" />
+          ) : (
+            <Archive size={14} strokeWidth={1.85} aria-hidden="true" />
+          )}
+          <span>
+            {item.archived ? t('artifact.gallery.unarchive') : t('artifact.gallery.archive')}
+          </span>
+        </DropdownMenu.Item>
+        <DropdownMenu.Separator className="hi0-artlib-menu-sep" />
+        <DropdownMenu.Item
+          className="hi0-artlib-menu-item hi0-artlib-menu-item--danger"
+          data-action="artifact-menu-delete"
+          onSelect={() => {
+            setOpenMenuId(null);
+            setDeleteDialogArtifact(item);
+          }}
+        >
+          <Trash2 size={14} strokeWidth={1.85} aria-hidden="true" />
+          <span>{t('artifact.gallery.delete')}</span>
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    );
     return (
       <DropdownMenu.Root
         modal={false}
@@ -437,110 +528,399 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
             <MoreHorizontal size={14} strokeWidth={1.9} aria-hidden="true" />
           </ChromeButton>
         </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content
-            className="hi0-artlib-menu arc-ui"
-            side="bottom"
-            align="end"
-            sideOffset={6}
-            collisionPadding={10}
-            onClick={(ev) => ev.stopPropagation()}
-            onCloseAutoFocus={(ev) => {
-              if (pendingRenameFocusRef.current) {
-                ev.preventDefault();
-                pendingRenameFocusRef.current = false;
-              }
-            }}
-          >
-            <DropdownMenu.Item
-              className="hi0-artlib-menu-item"
-              data-action="artifact-menu-rename"
-              onSelect={() => startRename(item)}
-            >
-              <Pencil size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>{t('artifact.gallery.rename')}</span>
-            </DropdownMenu.Item>
-            <DropdownMenu.Item
-              className="hi0-artlib-menu-item"
-              data-action="artifact-menu-move-folder"
-              onSelect={() => {
-                setOpenMenuId(null);
-                setFolderDialogArtifact(item);
-              }}
-            >
-              <FolderInput size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>{t('artifact.gallery.moveToFolder')}</span>
-            </DropdownMenu.Item>
-            <DropdownMenu.Item
-              className="hi0-artlib-menu-item"
-              data-action="artifact-menu-duplicate"
-              onSelect={() => {
-                setOpenMenuId(null);
-                void handleDuplicateArtifact(item);
-              }}
-            >
-              <Copy size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>{t('artifact.gallery.duplicate')}</span>
-            </DropdownMenu.Item>
-            <DropdownMenu.Item
-              className="hi0-artlib-menu-item"
-              data-action={item.archived ? 'artifact-menu-unarchive' : 'artifact-menu-archive'}
-              onSelect={() => {
-                setOpenMenuId(null);
-                void handleToggleArchive(item);
-              }}
-            >
-              {item.archived ? (
-                <ArchiveRestore size={14} strokeWidth={1.85} aria-hidden="true" />
-              ) : (
-                <Archive size={14} strokeWidth={1.85} aria-hidden="true" />
-              )}
-              <span>
-                {item.archived ? t('artifact.gallery.unarchive') : t('artifact.gallery.archive')}
-              </span>
-            </DropdownMenu.Item>
-            <DropdownMenu.Separator className="hi0-artlib-menu-sep" />
-            <DropdownMenu.Item
-              className="hi0-artlib-menu-item hi0-artlib-menu-item--danger"
-              data-action="artifact-menu-delete"
-              onSelect={() => {
-                setOpenMenuId(null);
-                setDeleteDialogArtifact(item);
-              }}
-            >
-              <Trash2 size={14} strokeWidth={1.85} aria-hidden="true" />
-              <span>{t('artifact.gallery.delete')}</span>
-            </DropdownMenu.Item>
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
+        {typeof document === 'undefined' || !document.body ? (
+          menuContent
+        ) : (
+          <DropdownMenu.Portal>{menuContent}</DropdownMenu.Portal>
+        )}
       </DropdownMenu.Root>
     );
   };
 
-  if (!open) return null;
+  const hasActiveFilters =
+    query.trim().length > 0 || tab !== 'all' || effectiveSelectedFolder !== FOLDER_ALL;
+
+  const libraryBodyContent = (
+    <>
+      {deleteError ? (
+        <div className="hi0-artlib-alert">
+          <Alert
+            tone="danger"
+            title={t('artifactsLibrary.deleteFailedTitle' as never)}
+            onDismiss={() => setDeleteError(null)}
+          >
+            {deleteError}
+          </Alert>
+        </div>
+      ) : null}
+
+      {tab === 'archived' && archivedLoading && filtered.length === 0 ? (
+        <div
+          className="hi0-artlib-state"
+          data-library-state="loading"
+          role="status"
+          aria-live="polite"
+        >
+          <EmptyState
+            icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-artlib-spin" aria-hidden="true" />}
+            title={t('artifactsLibrary.loadingArchived' as never)}
+          />
+        </div>
+      ) : tab !== 'archived' && (status === 'loading' || status === 'idle') && artifacts.length === 0 ? (
+        <div
+          className="hi0-artlib-state"
+          data-library-state="loading"
+          role="status"
+          aria-live="polite"
+        >
+          <EmptyState
+            icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-artlib-spin" aria-hidden="true" />}
+            title={t('artifactsLibrary.loading' as never)}
+          />
+        </div>
+      ) : tab !== 'archived' && status === 'error' && artifacts.length === 0 ? (
+        <div className="hi0-artlib-state" data-library-state="error">
+          <EmptyState
+            icon={<AlertCircle size={22} strokeWidth={1.75} aria-hidden="true" />}
+            title={t('artifactsLibrary.loadErrorTitle' as never)}
+            description={error || t('artifactsLibrary.loadErrorDesc' as never)}
+            action={
+              onRetry ? (
+                <Button size="sm" variant="primary" onClick={onRetry}>
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>{t('artifactsLibrary.retry' as never)}</span>
+                </Button>
+              ) : undefined
+            }
+          />
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="hi0-artlib-empty" role="status" aria-live="polite">
+          <p className="hi0-artlib-empty__text">
+            {tab === 'archived'
+              ? query.trim() || effectiveSelectedFolder !== FOLDER_ALL
+                ? t('artifactsLibrary.emptyFiltered' as never)
+                : t('artifactsLibrary.emptyArchived' as never)
+              : artifacts.length === 0
+                ? t('artifactsLibrary.empty' as never)
+                : t('artifactsLibrary.emptyFiltered' as never)}
+          </p>
+          {tab === 'archived' ? (
+            query.trim() || effectiveSelectedFolder !== FOLDER_ALL ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setQuery('');
+                  setSelectedFolder(FOLDER_ALL);
+                }}
+              >
+                <span>{t('artifactsLibrary.clearFilters' as never)}</span>
+              </Button>
+            ) : null
+          ) : artifacts.length === 0 ? (
+            onCreateNew ? (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  onClose();
+                  onCreateNew();
+                }}
+              >
+                <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+                <span>{t('artifactsLibrary.newAction' as never)}</span>
+              </Button>
+            ) : null
+          ) : hasActiveFilters ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setQuery('');
+                setTab('all');
+                setSelectedFolder(FOLDER_ALL);
+              }}
+            >
+              <span>{t('artifactsLibrary.clearFilters' as never)}</span>
+            </Button>
+          ) : onCreateNew ? (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                onClose();
+                onCreateNew();
+              }}
+            >
+              <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+              <span>{t('artifactsLibrary.newAction' as never)}</span>
+            </Button>
+          ) : null}
+        </div>
+      ) : view === 'grid' ? (
+        <div className="hi0-artlib-grid">
+          {filtered.map((item) => {
+            const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
+            const publicUrl = getArtifactPublicUrl(item);
+            const isCopied = Boolean(copiedKeys[item.id]);
+            const isEditing = editingId === item.id;
+            const isMenuOpen = openMenuId === item.id;
+            const copyLinkLabel = t('artifactsLibrary.copyLinkAria' as never, {
+              title: item.title,
+            });
+            return (
+              <article key={item.id} className="hi0-artlib-card">
+                <div
+                  className="hi0-artlib-thumb-shell"
+                  data-menu-open={isMenuOpen ? 'true' : undefined}
+                >
+                  <ChromeButton
+                    className="hi0-artlib-thumb-btn"
+                    aria-label={t('artifactsLibrary.openDesktopAria' as never, {
+                      title: item.title,
+                    })}
+                    onClick={() => {
+                      onClose();
+                      onOpenArtifact(item);
+                    }}
+                  >
+                    <div className="hi0-artlib-thumb">
+                      {thumbUrl ? (
+                        <img src={thumbUrl} alt={item.title} loading="lazy" />
+                      ) : (
+                        <div className="hi0-artlib-thumb__fallback">
+                          <Layers size={22} strokeWidth={1.5} aria-hidden="true" />
+                        </div>
+                      )}
+                    </div>
+                  </ChromeButton>
+
+                  <div className="hi0-artlib-hover-actions">
+                    {renderOverflowMenu(item, 'grid')}
+                  </div>
+                </div>
+
+                <div className="hi0-artlib-card__info">
+                  <div className="hi0-artlib-card__text">
+                    {isEditing ? (
+                      <div
+                        ref={renameWrapRef}
+                        className="hi0-artlib-rename-wrap"
+                        onClick={(ev) => ev.stopPropagation()}
+                      >
+                        <Input
+                          label={t('artifact.gallery.renameAria')}
+                          hideLabel
+                          value={editingTitle}
+                          onChange={(ev) => setEditingTitle(ev.target.value)}
+                          onBlur={() => void commitRename(item)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === 'Enter') {
+                              ev.preventDefault();
+                              void commitRename(item);
+                            } else if (ev.key === 'Escape') {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              cancelRename();
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <ChromeButton
+                        className="hi0-artlib-card__title-btn"
+                        onClick={() => {
+                          onClose();
+                          onOpenArtifact(item);
+                        }}
+                      >
+                        <span className="hi0-artlib-card__title">{item.title}</span>
+                      </ChromeButton>
+                    )}
+                    <span className="hi0-artlib-card__time">
+                      {formatOpenedRelative(item.updatedAt, locale)}
+                    </span>
+                  </div>
+
+                  {publicUrl ? (
+                    <ChromeButton
+                      className="hi0-artlib-globe-btn"
+                      data-copied={isCopied ? 'true' : undefined}
+                      aria-label={
+                        isCopied ? t('artifactsLibrary.copied' as never) : copyLinkLabel
+                      }
+                      title={
+                        isCopied ? t('artifactsLibrary.copied' as never) : copyLinkLabel
+                      }
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void handleCopyPublicLink(item.id, publicUrl);
+                      }}
+                    >
+                      {isCopied ? (
+                        <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                      ) : (
+                        <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
+                      )}
+                    </ChromeButton>
+                  ) : null}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="hi0-artlib-list">
+          {filtered.map((item) => {
+            const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
+            const publicUrl = getArtifactPublicUrl(item);
+            const isCopied = Boolean(copiedKeys[item.id]);
+            const isEditing = editingId === item.id;
+            const copyLinkLabel = t('artifactsLibrary.copyLinkAria' as never, {
+              title: item.title,
+            });
+            return (
+              <div key={item.id} className="hi0-artlib-list-row">
+                {isEditing ? (
+                  <div className="hi0-artlib-list-row__editing">
+                    <div className="hi0-artlib-list-thumb">
+                      {thumbUrl ? (
+                        <img src={thumbUrl} alt={item.title} loading="lazy" />
+                      ) : (
+                        <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
+                      )}
+                    </div>
+                    <div
+                      ref={renameWrapRef}
+                      className="hi0-artlib-rename-wrap hi0-artlib-rename-wrap--list"
+                      onClick={(ev) => ev.stopPropagation()}
+                    >
+                      <Input
+                        label={t('artifact.gallery.renameAria')}
+                        hideLabel
+                        value={editingTitle}
+                        onChange={(ev) => setEditingTitle(ev.target.value)}
+                        onBlur={() => void commitRename(item)}
+                        onKeyDown={(ev) => {
+                          if (ev.key === 'Enter') {
+                            ev.preventDefault();
+                            void commitRename(item);
+                          } else if (ev.key === 'Escape') {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            cancelRename();
+                          }
+                        }}
+                      />
+                    </div>
+                    <span className="hi0-artlib-card__time">
+                      {formatOpenedRelative(item.updatedAt, locale)}
+                    </span>
+                  </div>
+                ) : (
+                  <ChromeButton
+                    className="hi0-artlib-list-row__main"
+                    aria-label={t('artifactsLibrary.openDesktopAria' as never, {
+                      title: item.title,
+                    })}
+                    onClick={() => {
+                      onClose();
+                      onOpenArtifact(item);
+                    }}
+                  >
+                    <div className="hi0-artlib-list-thumb">
+                      {thumbUrl ? (
+                        <img src={thumbUrl} alt={item.title} loading="lazy" />
+                      ) : (
+                        <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
+                      )}
+                    </div>
+                    <span className="hi0-artlib-list-title">{item.title}</span>
+                    <span className="hi0-artlib-card__time">
+                      {formatOpenedRelative(item.updatedAt, locale)}
+                    </span>
+                  </ChromeButton>
+                )}
+
+                <div className="hi0-artlib-list-actions">
+                  {publicUrl ? (
+                    <ChromeButton
+                      className="hi0-artlib-globe-btn"
+                      data-copied={isCopied ? 'true' : undefined}
+                      aria-label={
+                        isCopied ? t('artifactsLibrary.copied' as never) : copyLinkLabel
+                      }
+                      title={
+                        isCopied ? t('artifactsLibrary.copied' as never) : copyLinkLabel
+                      }
+                      onClick={() => {
+                        void handleCopyPublicLink(item.id, publicUrl);
+                      }}
+                    >
+                      {isCopied ? (
+                        <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                      ) : (
+                        <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
+                      )}
+                    </ChromeButton>
+                  ) : null}
+                  {renderOverflowMenu(item, 'list')}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
 
   return (
-    <div
-      className="hi0-artlib-backdrop"
-      data-artifacts-library="true"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onClose();
+    <OverlayDialog
+      open={open}
+      modal={true}
+      asChild
+      aria-labelledby={titleId}
+      returnFocusRef={returnFocusRef}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY)) {
+          ev.preventDefault();
+        }
       }}
     >
-      <OverlayDragStrip zIndex={4236} />
-
-      <section
-        className="hi0-artlib-window"
-        aria-label={t('artifactsLibrary.editorialTitle' as never)}
-        onClick={(ev) => ev.stopPropagation()}
+      <div
+        className="hi0-artlib-backdrop"
+        data-artifacts-library="true"
+        data-companion-open={companionOpen ? 'true' : undefined}
+        data-companion-side={companionSide}
+        onClick={(ev) => {
+          if (ev.target === ev.currentTarget) onClose();
+        }}
       >
-        <header className="hi0-artlib-header">
-          <h2 className="hi0-artlib-title">
-            {t('artifactsLibrary.editorialTitle' as never)}
-          </h2>
+        <OverlayDragStrip zIndex={4236} />
 
-          <div className="hi0-artlib-header__right">
-            <div ref={searchWrapRef} className="hi0-artlib-search">
+        <Tabs.Root
+          asChild
+          value={tab}
+          onValueChange={(next) => {
+            setTab(next as LibraryTab);
+            setSelectedFolder(FOLDER_ALL);
+          }}
+        >
+          <section
+            className="hi0-artlib-window"
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <header className="hi0-artlib-header">
+              <h2 id={titleId} className="hi0-artlib-title">
+                {t('artifactsLibrary.editorialTitle' as never)}
+              </h2>
+
+            <div className="hi0-artlib-header__right">
+              <div ref={searchWrapRef} className="hi0-artlib-search hi0-focus-ring-within">
               <Search
                 size={14}
                 strokeWidth={1.9}
@@ -556,7 +936,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
               />
               {!query ? (
                 <kbd className="hi0-artlib-search__kbd" aria-hidden="true">
-                  ⌘F
+                  {searchShortcut}
                 </kbd>
               ) : (
                 <ChromeButton
@@ -580,9 +960,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         </header>
 
         <div className="hi0-artlib-subbar">
-          <div
+          <Tabs.List
             className="hi0-artlib-tabs"
-            role="tablist"
             aria-label={t('artifactsLibrary.title' as never)}
           >
             {(
@@ -593,22 +972,16 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                 ['archived', t('artifactsLibrary.filterArchived' as never)],
               ] as const
             ).map(([key, label]) => (
-              <ChromeButton
+              <Tabs.Trigger
                 key={key}
-                role="tab"
-                aria-selected={tab === key}
+                value={key}
                 className="hi0-artlib-tab"
                 data-tab={key}
-                data-active={tab === key ? 'true' : undefined}
-                onClick={() => {
-                  setTab(key);
-                  setSelectedFolder(FOLDER_ALL);
-                }}
               >
                 {label}
-              </ChromeButton>
+              </Tabs.Trigger>
             ))}
-          </div>
+          </Tabs.List>
 
           <div className="hi0-artlib-controls">
             <div
@@ -652,308 +1025,81 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           </div>
         </div>
 
-        {folderSummary.hasFolders ? (
-          <div
-            className="hi0-artlib-folders"
-            role="group"
-            aria-label={t('artifactsLibrary.foldersAria' as never)}
-          >
-            <ChromeButton
-              className="hi0-artlib-folder-pill"
-              data-active={effectiveSelectedFolder === FOLDER_ALL ? 'true' : undefined}
-              aria-pressed={effectiveSelectedFolder === FOLDER_ALL}
-              onClick={() => setSelectedFolder(FOLDER_ALL)}
-            >
-              {t('artifactsLibrary.allFolders' as never)}
-            </ChromeButton>
-            {folderSummary.folders.map(([folderName, count]) => (
-              <ChromeButton
-                key={folderName}
-                className="hi0-artlib-folder-pill"
-                data-active={effectiveSelectedFolder === folderName ? 'true' : undefined}
-                aria-pressed={effectiveSelectedFolder === folderName}
-                onClick={() => setSelectedFolder(folderName)}
+            {folderSummary.hasFolders ? (
+              <div
+                className="hi0-artlib-folders"
+                role="group"
+                aria-label={t('artifactsLibrary.foldersAria' as never)}
               >
-                {`${folderName} (${count})`}
-              </ChromeButton>
-            ))}
-            {folderSummary.uncategorizedCount > 0 ? (
-              <ChromeButton
-                className="hi0-artlib-folder-pill"
-                data-active={effectiveSelectedFolder === FOLDER_UNCATEGORIZED ? 'true' : undefined}
-                aria-pressed={effectiveSelectedFolder === FOLDER_UNCATEGORIZED}
-                onClick={() => setSelectedFolder(FOLDER_UNCATEGORIZED)}
-              >
-                {`${t('artifactsLibrary.uncategorized' as never)} (${folderSummary.uncategorizedCount})`}
-              </ChromeButton>
+                <ChromeButton
+                  className="hi0-artlib-folder-pill"
+                  data-active={effectiveSelectedFolder === FOLDER_ALL ? 'true' : undefined}
+                  aria-pressed={effectiveSelectedFolder === FOLDER_ALL}
+                  onClick={() => setSelectedFolder(FOLDER_ALL)}
+                >
+                  {t('artifactsLibrary.allFolders' as never)}
+                </ChromeButton>
+                {folderSummary.folders.map(([folderName, count]) => (
+                  <ChromeButton
+                    key={folderName}
+                    className="hi0-artlib-folder-pill"
+                    data-active={effectiveSelectedFolder === folderName ? 'true' : undefined}
+                    aria-pressed={effectiveSelectedFolder === folderName}
+                    onClick={() => setSelectedFolder(folderName)}
+                  >
+                    {`${folderName} (${count})`}
+                  </ChromeButton>
+                ))}
+                {folderSummary.uncategorizedCount > 0 ? (
+                  <ChromeButton
+                    className="hi0-artlib-folder-pill"
+                    data-active={effectiveSelectedFolder === FOLDER_UNCATEGORIZED ? 'true' : undefined}
+                    aria-pressed={effectiveSelectedFolder === FOLDER_UNCATEGORIZED}
+                    onClick={() => setSelectedFolder(FOLDER_UNCATEGORIZED)}
+                  >
+                    {`${t('artifactsLibrary.uncategorized' as never)} (${folderSummary.uncategorizedCount})`}
+                  </ChromeButton>
+                ) : null}
+              </div>
             ) : null}
-          </div>
-        ) : null}
 
-        <div className="hi0-artlib-body-wrap">
-          <div className="hi0-artlib-body">
-            {tab === 'archived' && archivedLoading && filtered.length === 0 ? (
-              <div className="hi0-artlib-empty" role="status" aria-live="polite">
-                {t('artifactsLibrary.loadingArchived' as never)}
-              </div>
-            ) : filtered.length === 0 ? (
-              <div className="hi0-artlib-empty" role="status" aria-live="polite">
-                {tab === 'archived'
-                  ? query.trim()
-                    ? t('artifactsLibrary.emptyFiltered' as never)
-                    : t('artifactsLibrary.emptyArchived' as never)
-                  : artifacts.length === 0
-                    ? t('artifactsLibrary.empty' as never)
-                    : t('artifactsLibrary.emptyFiltered' as never)}
-              </div>
-            ) : view === 'grid' ? (
-              <div className="hi0-artlib-grid">
-                {filtered.map((item) => {
-                  const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
-                  const publicUrl = getArtifactPublicUrl(item);
-                  const isCopied = copiedId === item.id;
-                  const isEditing = editingId === item.id;
-                  const isMenuOpen = openMenuId === item.id;
-                  return (
-                    <article key={item.id} className="hi0-artlib-card">
-                      <div
-                        className="hi0-artlib-thumb-shell"
-                        data-menu-open={isMenuOpen ? 'true' : undefined}
-                      >
-                        <ChromeButton
-                          className="hi0-artlib-thumb-btn"
-                          aria-label={t('artifactsLibrary.openDesktopAria' as never, {
-                            title: item.title,
-                          })}
-                          onClick={() => {
-                            onClose();
-                            onOpenArtifact(item);
-                          }}
-                        >
-                          <div className="hi0-artlib-thumb">
-                            {thumbUrl ? (
-                              <img src={thumbUrl} alt={item.title} loading="lazy" />
-                            ) : (
-                              <div className="hi0-artlib-thumb__fallback">
-                                <Layers size={22} strokeWidth={1.5} aria-hidden="true" />
-                              </div>
-                            )}
-                          </div>
-                        </ChromeButton>
+            {(['all', 'recent', 'shared', 'archived'] as const).map((tabKey) => (
+              <Tabs.Content key={tabKey} value={tabKey} className="hi0-artlib-body-wrap">
+                <div className="hi0-artlib-body">{libraryBodyContent}</div>
+                <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
+              </Tabs.Content>
+            ))}
+          </section>
+        </Tabs.Root>
 
-                        <div className="hi0-artlib-hover-actions">
-                          {renderOverflowMenu(item, 'grid')}
-                        </div>
-                      </div>
+        <ArtifactMoveFolderDialog
+          open={folderDialogArtifact !== null}
+          artifactTitle={folderDialogArtifact?.title ?? ''}
+          currentFolder={folderDialogArtifact?.folder}
+          existingFolders={allExistingFolders}
+          saving={savingFolder}
+          onClose={() => {
+            if (!savingFolder) setFolderDialogArtifact(null);
+          }}
+          onSave={(folder) => void handleSaveFolder(folder)}
+        />
 
-                      <div className="hi0-artlib-card__info">
-                        <div className="hi0-artlib-card__text">
-                          {isEditing ? (
-                            <div
-                              ref={renameWrapRef}
-                              className="hi0-artlib-rename-wrap"
-                              onClick={(ev) => ev.stopPropagation()}
-                            >
-                              <Input
-                                label={t('artifact.gallery.renameAria')}
-                                hideLabel
-                                value={editingTitle}
-                                onChange={(ev) => setEditingTitle(ev.target.value)}
-                                onBlur={() => void commitRename(item)}
-                                onKeyDown={(ev) => {
-                                  if (ev.key === 'Enter') {
-                                    ev.preventDefault();
-                                    void commitRename(item);
-                                  } else if (ev.key === 'Escape') {
-                                    ev.preventDefault();
-                                    ev.stopPropagation();
-                                    cancelRename();
-                                  }
-                                }}
-                              />
-                            </div>
-                          ) : (
-                            <ChromeButton
-                              className="hi0-artlib-card__title-btn"
-                              onClick={() => {
-                                onClose();
-                                onOpenArtifact(item);
-                              }}
-                            >
-                              <span className="hi0-artlib-card__title">{item.title}</span>
-                            </ChromeButton>
-                          )}
-                          <span className="hi0-artlib-card__time">
-                            {formatOpenedRelative(item.updatedAt, locale)}
-                          </span>
-                        </div>
-
-                        {publicUrl ? (
-                          <ChromeButton
-                            className="hi0-artlib-globe-btn"
-                            data-copied={isCopied ? 'true' : undefined}
-                            aria-label={
-                              isCopied
-                                ? t('artifactsLibrary.copied' as never)
-                                : t('artifactsLibrary.copyLinkAria' as never)
-                            }
-                            title={
-                              isCopied
-                                ? t('artifactsLibrary.copied' as never)
-                                : t('artifactsLibrary.copyLinkAria' as never)
-                            }
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              void handleCopyPublicLink(item.id, publicUrl);
-                            }}
-                          >
-                            {isCopied ? (
-                              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                            ) : (
-                              <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
-                            )}
-                          </ChromeButton>
-                        ) : null}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="hi0-artlib-list">
-                {filtered.map((item) => {
-                  const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
-                  const publicUrl = getArtifactPublicUrl(item);
-                  const isCopied = copiedId === item.id;
-                  const isEditing = editingId === item.id;
-                  return (
-                    <div key={item.id} className="hi0-artlib-list-row">
-                      {isEditing ? (
-                        <div className="hi0-artlib-list-row__editing">
-                          <div className="hi0-artlib-list-thumb">
-                            {thumbUrl ? (
-                              <img src={thumbUrl} alt={item.title} loading="lazy" />
-                            ) : (
-                              <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
-                            )}
-                          </div>
-                          <div
-                            ref={renameWrapRef}
-                            className="hi0-artlib-rename-wrap hi0-artlib-rename-wrap--list"
-                            onClick={(ev) => ev.stopPropagation()}
-                          >
-                            <Input
-                              label={t('artifact.gallery.renameAria')}
-                              hideLabel
-                              value={editingTitle}
-                              onChange={(ev) => setEditingTitle(ev.target.value)}
-                              onBlur={() => void commitRename(item)}
-                              onKeyDown={(ev) => {
-                                if (ev.key === 'Enter') {
-                                  ev.preventDefault();
-                                  void commitRename(item);
-                                } else if (ev.key === 'Escape') {
-                                  ev.preventDefault();
-                                  ev.stopPropagation();
-                                  cancelRename();
-                                }
-                              }}
-                            />
-                          </div>
-                          <span className="hi0-artlib-card__time">
-                            {formatOpenedRelative(item.updatedAt, locale)}
-                          </span>
-                        </div>
-                      ) : (
-                        <ChromeButton
-                          className="hi0-artlib-list-row__main"
-                          aria-label={t('artifactsLibrary.openDesktopAria' as never, {
-                            title: item.title,
-                          })}
-                          onClick={() => {
-                            onClose();
-                            onOpenArtifact(item);
-                          }}
-                        >
-                          <div className="hi0-artlib-list-thumb">
-                            {thumbUrl ? (
-                              <img src={thumbUrl} alt={item.title} loading="lazy" />
-                            ) : (
-                              <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
-                            )}
-                          </div>
-                          <span className="hi0-artlib-list-title">{item.title}</span>
-                          <span className="hi0-artlib-card__time">
-                            {formatOpenedRelative(item.updatedAt, locale)}
-                          </span>
-                        </ChromeButton>
-                      )}
-
-                      <div className="hi0-artlib-list-actions">
-                        {publicUrl ? (
-                          <ChromeButton
-                            className="hi0-artlib-globe-btn"
-                            data-copied={isCopied ? 'true' : undefined}
-                            aria-label={
-                              isCopied
-                                ? t('artifactsLibrary.copied' as never)
-                                : t('artifactsLibrary.copyLinkAria' as never)
-                            }
-                            title={
-                              isCopied
-                                ? t('artifactsLibrary.copied' as never)
-                                : t('artifactsLibrary.copyLinkAria' as never)
-                            }
-                            onClick={() => {
-                              void handleCopyPublicLink(item.id, publicUrl);
-                            }}
-                          >
-                            {isCopied ? (
-                              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                            ) : (
-                              <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
-                            )}
-                          </ChromeButton>
-                        ) : null}
-                        {renderOverflowMenu(item, 'list')}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-          <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
-        </div>
-      </section>
-
-      <ArtifactMoveFolderDialog
-        open={folderDialogArtifact !== null}
-        artifactTitle={folderDialogArtifact?.title ?? ''}
-        currentFolder={folderDialogArtifact?.folder}
-        existingFolders={allExistingFolders}
-        saving={savingFolder}
-        onClose={() => {
-          if (!savingFolder) setFolderDialogArtifact(null);
-        }}
-        onSave={(folder) => void handleSaveFolder(folder)}
-      />
-
-      <ArtifactDeleteConfirmDialog
-        open={deleteDialogArtifact !== null}
-        artifactTitle={deleteDialogArtifact?.title ?? ''}
-        lanShared={Boolean(deleteDialogArtifact?.lanShared)}
-        publicShared={Boolean(
-          deleteDialogArtifact?.publicShare?.url ||
-            deleteDialogArtifact?.publicShared ||
-            deleteDialogArtifact?.publicUrl,
-        )}
-        deleting={deleting}
-        onCancel={() => {
-          if (!deleting) setDeleteDialogArtifact(null);
-        }}
-        onConfirm={() => void handleConfirmDelete()}
-      />
-    </div>
+        <ArtifactDeleteConfirmDialog
+          open={deleteDialogArtifact !== null}
+          artifactTitle={deleteDialogArtifact?.title ?? ''}
+          lanShared={Boolean(deleteDialogArtifact?.lanShared)}
+          publicShared={Boolean(
+            deleteDialogArtifact?.publicShare?.url ||
+              deleteDialogArtifact?.publicShared ||
+              deleteDialogArtifact?.publicUrl,
+          )}
+          deleting={deleting}
+          onCancel={() => {
+            if (!deleting) setDeleteDialogArtifact(null);
+          }}
+          onConfirm={() => void handleConfirmDelete()}
+        />
+      </div>
+    </OverlayDialog>
   );
 });

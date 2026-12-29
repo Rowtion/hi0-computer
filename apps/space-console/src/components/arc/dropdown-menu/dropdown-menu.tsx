@@ -58,15 +58,40 @@ function DropdownMenuItemIndicator(
 }
 DropdownMenuItemIndicator.displayName = "DropdownMenu.ItemIndicator";
 
+function DropdownMenuGroup(props: ComponentProps<typeof DropdownMenuPrimitive.Group>) {
+  return <DropdownMenuPrimitive.Group {...props} />;
+}
+DropdownMenuGroup.displayName = "DropdownMenu.Group";
+
+function DropdownMenuLabel(props: ComponentProps<typeof DropdownMenuPrimitive.Label>) {
+  return <DropdownMenuPrimitive.Label {...props} />;
+}
+DropdownMenuLabel.displayName = "DropdownMenu.Label";
+
+function DropdownMenuSubTrigger(props: ComponentProps<typeof DropdownMenuPrimitive.SubTrigger>) {
+  return <DropdownMenuPrimitive.SubTrigger {...props} />;
+}
+DropdownMenuSubTrigger.displayName = "DropdownMenu.SubTrigger";
+
+function DropdownMenuSubContent(props: ComponentProps<typeof DropdownMenuPrimitive.SubContent>) {
+  return <DropdownMenuPrimitive.SubContent {...props} />;
+}
+DropdownMenuSubContent.displayName = "DropdownMenu.SubContent";
+
 export const DropdownMenu = {
   Root: DropdownMenuPrimitive.Root,
   Trigger: DropdownMenuTrigger,
   Portal: DropdownMenuPortal,
   Content: DropdownMenuContent,
+  Group: DropdownMenuGroup,
+  Label: DropdownMenuLabel,
   Item: DropdownMenuItem,
   CheckboxItem: DropdownMenuCheckboxItem,
   ItemIndicator: DropdownMenuItemIndicator,
   RadioGroup: DropdownMenuRadioGroup,
   RadioItem: DropdownMenuRadioItem,
   Separator: DropdownMenuSeparator,
+  Sub: DropdownMenuPrimitive.Sub,
+  SubTrigger: DropdownMenuSubTrigger,
+  SubContent: DropdownMenuSubContent,
 };

@@ -24,10 +24,23 @@ export interface ArtifactSummaryItem {
   publicShare?: { url: string; slug: string } | null;
 }
 
+export type ArtifactsListStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+interface ArtifactsListSnapshot {
+  items: readonly ArtifactSummaryItem[];
+  status: ArtifactsListStatus;
+  error: string | null;
+}
+
 const EMPTY_ARTIFACTS: readonly ArtifactSummaryItem[] = [];
-let snapshot: readonly ArtifactSummaryItem[] = EMPTY_ARTIFACTS;
+let storeSnapshot: ArtifactsListSnapshot = {
+  items: EMPTY_ARTIFACTS,
+  status: 'idle',
+  error: null,
+};
 let archivedSnapshot: readonly ArtifactSummaryItem[] = EMPTY_ARTIFACTS;
 let hasFetched = false;
+let hasLoadedOnce = false;
 let hasFetchedArchived = false;
 let archivedLoading = false;
 let inflightRefresh: Promise<readonly ArtifactSummaryItem[]> | null = null;
@@ -41,7 +54,11 @@ function emit(): void {
 }
 
 export function getArtifactsListSnapshot(): readonly ArtifactSummaryItem[] {
-  return snapshot;
+  return storeSnapshot.items;
+}
+
+function getArtifactsListStateSnapshot(): ArtifactsListSnapshot {
+  return storeSnapshot;
 }
 
 export function getArchivedArtifactsListSnapshot(): readonly ArtifactSummaryItem[] {
@@ -59,28 +76,71 @@ export function buildAuthenticatedArtifactThumbUrl(
   return appendViewerTokenToUrl(item.thumbUrl);
 }
 
-async function refreshArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
+async function refreshArtifactsList(forceLoading = false): Promise<readonly ArtifactSummaryItem[]> {
   if (inflightRefresh) return inflightRefresh;
+  if (forceLoading || !hasLoadedOnce || storeSnapshot.status === 'error') {
+    storeSnapshot = {
+      items: storeSnapshot.items,
+      status: 'loading',
+      error: null,
+    };
+    emit();
+  }
   inflightRefresh = (async () => {
     try {
       const res = await hubFetch('/api/artifacts');
       const body = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        error?: string;
         artifacts?: ArtifactSummaryItem[];
       } | null;
       if (res.ok && body?.ok && Array.isArray(body.artifacts)) {
-        snapshot = body.artifacts;
         hasFetched = true;
+        hasLoadedOnce = true;
+        storeSnapshot = {
+          items: body.artifacts,
+          status: 'ready',
+          error: null,
+        };
+        emit();
+      } else {
+        const msg =
+          typeof body?.error === 'string' && body.error.trim().length > 0
+            ? body.error.trim()
+            : `HTTP ${res.status}`;
+        if (forceLoading || !hasLoadedOnce) {
+          storeSnapshot = {
+            items: storeSnapshot.items,
+            status: 'error',
+            error: msg,
+          };
+          emit();
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.trim().length > 0
+          ? err.message.trim()
+          : 'Network error';
+      if (forceLoading || !hasLoadedOnce) {
+        storeSnapshot = {
+          items: storeSnapshot.items,
+          status: 'error',
+          error: msg,
+        };
         emit();
       }
-    } catch {
-      // Keep last known snapshot on transient network error
     } finally {
       inflightRefresh = null;
     }
-    return snapshot;
+    return storeSnapshot.items;
   })();
   return inflightRefresh;
+}
+
+function retryArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
+  hasFetched = true;
+  return refreshArtifactsList(true);
 }
 
 async function refreshArchivedArtifactsList(): Promise<readonly ArtifactSummaryItem[]> {
@@ -146,16 +206,16 @@ export function patchArtifactMetaLocally(
   id: string,
   patch: ArtifactMetaPatch,
 ): () => void {
-  const prevActive = snapshot;
+  const prevStore = storeSnapshot;
   const prevArchived = archivedSnapshot;
 
-  const activeIdx = snapshot.findIndex((a) => a.id === id);
+  const activeIdx = storeSnapshot.items.findIndex((a) => a.id === id);
   const archivedIdx = archivedSnapshot.findIndex((a) => a.id === id);
   if (activeIdx < 0 && archivedIdx < 0) {
     return () => {};
   }
 
-  let nextActive = snapshot.slice();
+  let nextActive = storeSnapshot.items.slice();
   let nextArchived = archivedSnapshot.slice();
 
   if (patch.archived === true) {
@@ -191,12 +251,12 @@ export function patchArtifactMetaLocally(
     }
   }
 
-  snapshot = nextActive;
+  storeSnapshot = { ...storeSnapshot, items: nextActive };
   archivedSnapshot = nextArchived;
   emit();
 
   return () => {
-    snapshot = prevActive;
+    storeSnapshot = prevStore;
     archivedSnapshot = prevArchived;
     emit();
   };
@@ -204,6 +264,34 @@ export function patchArtifactMetaLocally(
 
 export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
   patchArtifactMetaLocally(id, { pinned });
+}
+
+export function patchArtifactArchivedLocally(id: string, archived: boolean): void {
+  const idx = storeSnapshot.items.findIndex((a) => a.id === id);
+  if (idx >= 0) {
+    const current = storeSnapshot.items[idx]!;
+    if (Boolean(current.archived) !== archived) {
+      const updated = { ...current, archived };
+      const next = storeSnapshot.items.slice();
+      next[idx] = updated;
+      storeSnapshot = { ...storeSnapshot, items: next };
+      if (archived) {
+        const archivedIdx = archivedSnapshot.findIndex((a) => a.id === id);
+        if (archivedIdx >= 0) {
+          const nextArch = archivedSnapshot.slice();
+          nextArch[archivedIdx] = updated;
+          archivedSnapshot = nextArch;
+        } else {
+          archivedSnapshot = [updated, ...archivedSnapshot];
+        }
+      } else if (archivedSnapshot.some((a) => a.id === id)) {
+        archivedSnapshot = archivedSnapshot.filter((a) => a.id !== id);
+      }
+      emit();
+    }
+    return;
+  }
+  patchArtifactMetaLocally(id, { archived });
 }
 
 export function upsertArtifactLocally(item: ArtifactSummaryItem): void {
@@ -217,24 +305,27 @@ export function upsertArtifactLocally(item: ArtifactSummaryItem): void {
       archivedSnapshot = [item, ...archivedSnapshot];
     }
   } else {
-    const idx = snapshot.findIndex((a) => a.id === item.id);
+    const idx = storeSnapshot.items.findIndex((a) => a.id === item.id);
     if (idx >= 0) {
-      const next = snapshot.slice();
+      const next = storeSnapshot.items.slice();
       next[idx] = item;
-      snapshot = next;
+      storeSnapshot = { ...storeSnapshot, items: next };
     } else {
-      snapshot = [item, ...snapshot];
+      storeSnapshot = { ...storeSnapshot, items: [item, ...storeSnapshot.items] };
     }
   }
   emit();
 }
 
 export function removeArtifactLocally(id: string): void {
-  const inActive = snapshot.some((a) => a.id === id);
+  const inActive = storeSnapshot.items.some((a) => a.id === id);
   const inArchived = archivedSnapshot.some((a) => a.id === id);
   if (!inActive && !inArchived) return;
   if (inActive) {
-    snapshot = snapshot.filter((a) => a.id !== id);
+    storeSnapshot = {
+      ...storeSnapshot,
+      items: storeSnapshot.items.filter((a) => a.id !== id),
+    };
   }
   if (inArchived) {
     archivedSnapshot = archivedSnapshot.filter((a) => a.id !== id);
@@ -268,6 +359,25 @@ export function useArtifactsList(): readonly ArtifactSummaryItem[] {
   );
 }
 
+export function useArtifactsListState(): {
+  items: readonly ArtifactSummaryItem[];
+  status: ArtifactsListStatus;
+  error: string | null;
+  retry: () => Promise<readonly ArtifactSummaryItem[]>;
+} {
+  const state = useSyncExternalStore(
+    subscribeArtifacts,
+    getArtifactsListStateSnapshot,
+    getArtifactsListStateSnapshot,
+  );
+  return {
+    items: state.items,
+    status: state.status,
+    error: state.error,
+    retry: retryArtifactsList,
+  };
+}
+
 export function useArchivedArtifactsList(enabled: boolean): {
   artifacts: readonly ArtifactSummaryItem[];
   loading: boolean;
@@ -292,9 +402,14 @@ export function useArchivedArtifactsList(enabled: boolean): {
 }
 
 export function resetArtifactsListStoreForTest(): void {
-  snapshot = EMPTY_ARTIFACTS;
+  storeSnapshot = {
+    items: EMPTY_ARTIFACTS,
+    status: 'idle',
+    error: null,
+  };
   archivedSnapshot = EMPTY_ARTIFACTS;
   hasFetched = false;
+  hasLoadedOnce = false;
   hasFetchedArchived = false;
   archivedLoading = false;
   inflightRefresh = null;
