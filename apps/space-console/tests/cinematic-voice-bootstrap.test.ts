@@ -929,10 +929,9 @@ test('missing-key voice error toast preserves retry, bootstrap exit, and close b
     alertSlice.slice(configureKeyIdx, retryIdx).includes(') : null}'),
     'Configure key CTA must be rendered alongside Retry, bootstrap exit, and close buttons',
   );
-  assert.ok(
-    alertSlice
-      .slice(retryIdx, bootstrapExitIdx)
-      .includes('isBootstrapActive &&\n            (onCompleteVoiceBootstrap || onAbortVoiceBootstrapToOnboarding)'),
+  assert.match(
+    alertSlice.slice(retryIdx, bootstrapExitIdx),
+    /isBootstrapActive\s*&&\s*\(onCompleteVoiceBootstrap\s*\|\|\s*onAbortVoiceBootstrapToOnboarding\)/,
     'Bootstrap exit button must remain gated by isBootstrapActive and exit callbacks',
   );
 

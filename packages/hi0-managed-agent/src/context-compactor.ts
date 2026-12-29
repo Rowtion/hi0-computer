@@ -543,10 +543,8 @@ export class BackgroundPreCompactor {
           ).then((value) => ({ kind: 'ok' as const, value })),
           new Promise<{ kind: 'timeout' }>((resolve) => {
             timer = setTimeout(() => resolve({ kind: 'timeout' }), this.guardTimeoutMs);
-            timer.unref?.();
           }),
         ]);
-        if (timer) clearTimeout(timer);
         if (guardOutcome.kind === 'timeout') {
           guardFallback = true;
         } else if (guardOutcome.value.stale) {
@@ -558,8 +556,9 @@ export class BackgroundPreCompactor {
           };
         }
       } catch {
-        if (timer) clearTimeout(timer);
         guardFallback = true;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
 
