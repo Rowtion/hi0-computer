@@ -260,7 +260,6 @@ export async function queryHeliumToolSidecar(options: {
         headers: {
           'content-type': 'application/json',
           'x-goog-api-key': options.apiKey,
-          connection: 'close',
         },
         body: JSON.stringify({
           systemInstruction: {

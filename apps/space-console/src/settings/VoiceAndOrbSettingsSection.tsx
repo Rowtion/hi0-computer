@@ -124,7 +124,7 @@ export function VoiceAndOrbSettingsSection(_props: VoiceAndOrbSettingsSectionPro
         </div>
       </section>
 
-      {/* 3. Developer / Experimental (collapsed native disclosure; default-off Duplex preview engine) */}
+      {/* 3. Developer / Experimental (collapsed native disclosure; default-on full-duplex engine with gemini-live-1 fallback) */}
       <section className="hi0-macset__section">
         <details className="hi0-macset__details" data-section="voice-developer-experimental">
           <summary className="hi0-macset__section-label" style={{ cursor: 'pointer' }}>

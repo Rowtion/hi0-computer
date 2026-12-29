@@ -3260,6 +3260,39 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     assert.ok(freshFinal && freshFinal.type === 'audio.transcript.input');
     assert.equal(freshFinal.text, 'fresh turn text');
 
+    // Missing `source` with `transcription_type` must resolve to 'user' (never misattributed as 'model'),
+    // and modern `transcript_id` frames with NO source/role/transcription_type must be ignored instead of
+    // polluting assistant output.
+    const beforeSourceGuard = events.length;
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_user_no_source',
+      transcription_type: 'interim',
+      text: '往左滑',
+    });
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.start',
+      transcript_id: 'tr_ambiguous_missing_source',
+    });
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_ambiguous_missing_source',
+      text: 'should not leak as model output',
+    });
+    transport.handleExternalUpstreamEvent({
+      event_type: 'output.transcript.stop',
+      transcript_id: 'tr_ambiguous_missing_source',
+    });
+    const guardSlice = events.slice(beforeSourceGuard);
+    assert.equal(
+      guardSlice.filter((e) => e.type === 'audio.transcript.output').length,
+      0,
+      'Missing source on modern transcript_id frames must never fall back to model output',
+    );
+    const inferredUser = guardSlice.find((e) => e.type === 'audio.transcript.input');
+    assert.ok(inferredUser && inferredUser.type === 'audio.transcript.input');
+    assert.equal(inferredUser.text, '往左滑');
+
     await transport.detach();
   });
 
@@ -4343,11 +4376,13 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     const dispatchTool = tools.find((t) => t.name === 'dispatch_or_steer_worker')!;
     assert.match(dispatchTool.description, /Task Desktop/i);
     assert.match(dispatchTool.description, /script/i);
+    const uiActTool = tools.find((t) => t.name === 'ui_act')!;
+    assert.match(uiActTool.description, /PRIMARY full Computer Use actuator/i);
     const browserActionTool = tools.find((t) => t.name === 'browser_action')!;
-    assert.match(browserActionTool.description, /PRIMARY tool to click any visible webpage button/i);
+    assert.match(browserActionTool.description, /Lightweight browser shortcut/i);
     assert.match(browserActionTool.description, /activeDialog/i);
     const desktopInputTool = tools.find((t) => t.name === 'desktop_input')!;
-    assert.match(desktopInputTool.description, /ALWAYS use `browser_action` \(`click_text`\)/i);
+    assert.match(desktopInputTool.description, /ALWAYS use `ui_act`/i);
 
     await transport.detach();
   });
