@@ -5941,6 +5941,597 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             server.server_close()
             echo_srv.close()
 
+    def test_set_clipboard_normal_real_pipe_and_empty_string(self) -> None:
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+        out_path = os.path.join(self.tmp.name, "clipboard_out.bin")
+
+        def _spawn_reader(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; "
+                        "data = sys.stdin.buffer.read(); "
+                        "open(sys.argv[1], 'wb').write(data)"
+                    ),
+                    out_path,
+                ],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        large_text = "é" * (128 * 1024)  # 256 KiB UTF-8 (> 64 KiB pipe buffer)
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_reader):
+                res = guest_launcher.set_clipboard(large_text, timeout=2.5)
+                self.assertEqual(
+                    res, {"ok": True, "bytes": len(large_text.encode("utf-8"))}
+                )
+                proc_large = spawned[-1]
+                self.assertIsNotNone(proc_large.stdin)
+                assert proc_large.stdin is not None
+                self.assertTrue(proc_large.stdin.closed)
+                self.assertIn(proc_large, guest_launcher.RETIRED_PROCS)
+                self.assertEqual(proc_large.wait(timeout=5.0), 0)
+                with open(out_path, "rb") as f:
+                    self.assertEqual(f.read(), large_text.encode("utf-8"))
+
+                res_empty = guest_launcher.set_clipboard("", timeout=2.5)
+                self.assertEqual(res_empty, {"ok": True, "bytes": 0})
+                proc_empty = spawned[-1]
+                self.assertIsNotNone(proc_empty.stdin)
+                assert proc_empty.stdin is not None
+                self.assertTrue(proc_empty.stdin.closed)
+                self.assertIn(proc_empty, guest_launcher.RETIRED_PROCS)
+                self.assertEqual(proc_empty.wait(timeout=5.0), 0)
+                with open(out_path, "rb") as f:
+                    self.assertEqual(f.read(), b"")
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_set_clipboard_stalled_pipe_times_out_and_cleans_up(self) -> None:
+        import time
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_stalled(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        payload = "x" * (256 * 1024)  # > 64 KiB Linux pipe buffer
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_stalled):
+                started = time.monotonic()
+                res = guest_launcher.set_clipboard(payload, timeout=0.2)
+                elapsed = time.monotonic() - started
+
+            self.assertFalse(res["ok"])
+            self.assertIn("timed out", str(res.get("error", "")).lower())
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.assertIsNotNone(proc.stdin)
+            assert proc.stdin is not None
+            self.assertTrue(proc.stdin.closed)
+            self.assertIsNotNone(proc.poll())
+            self.assertIn(proc, guest_launcher.RETIRED_PROCS)
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_set_clipboard_broken_pipe_closes_stdin_terminates_and_retires_proc(
+        self,
+    ) -> None:
+        # 1. Mocked BrokenPipeError where stdin.close() also raises OSError:
+        # close error must be suppressed and not mask the write error.
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.stdin.write.side_effect = BrokenPipeError("broken pipe during write")
+        fake_proc.stdin.close.side_effect = OSError("close failed")
+        fake_proc.poll.return_value = None
+
+        with mock.patch.object(subprocess, "Popen", return_value=fake_proc):
+            res = guest_launcher.set_clipboard("hello", timeout=1.0)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("broken pipe during write", str(res.get("error", "")))
+        fake_proc.stdin.close.assert_called_once()
+        fake_proc.terminate.assert_called_once()
+        self.assertIn(fake_proc, guest_launcher.RETIRED_PROCS)
+
+        # 2. Real pipe whose reader exits immediately without draining stdin.
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_early_exit(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [sys.executable, "-c", "import sys; sys.exit(1)"],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_early_exit):
+                res_real = guest_launcher.set_clipboard("y" * (256 * 1024), timeout=2.0)
+            self.assertFalse(res_real["ok"])
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.assertIsNotNone(proc.stdin)
+            assert proc.stdin is not None
+            self.assertTrue(proc.stdin.closed)
+            self.assertIn(proc, guest_launcher.RETIRED_PROCS)
+            proc.wait(timeout=2.0)
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+
+class TestHealthScopedViews(unittest.TestCase):
+    def _request_json(
+        self, url: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, bytes, dict]:
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, raw, json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, raw, json.loads(raw.decode("utf-8"))
+
+    def test_scoped_health_views_avoid_heavy_scans_and_preserve_auth(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        test_token = "test-scoped-health-token"
+        auth_headers = {"X-Hi0-Launcher-Token": test_token}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                # Auth must still be enforced on all /health views
+                for query in (
+                    "",
+                    "?view=live",
+                    "?view=ready",
+                    "?view=mounts",
+                    "?view=full",
+                ):
+                    status_code, _, err_body = self._request_json(
+                        f"http://127.0.0.1:{port}/health{query}"
+                    )
+                    self.assertEqual(
+                        status_code, 403, f"/health{query} must require token"
+                    )
+                    self.assertFalse(err_body.get("ok"))
+
+                # view=live: zero /proc, app, mount, or Wayland probes; payload < 100 bytes
+                with (
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "is_wayland_socket_ready",
+                        side_effect=AssertionError(
+                            "is_wayland_socket_ready must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_read_mount_ids",
+                        side_effect=AssertionError(
+                            "_read_mount_ids must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "status_payload",
+                        side_effect=AssertionError(
+                            "status_payload must not run for view=live"
+                        ),
+                    ),
+                ):
+                    code, raw, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=live", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(body, {"ok": True})
+                    self.assertLess(len(raw), 100)
+
+                # view=ready: probes Wayland socket only; zero /proc, app, or mount scans
+                for expected_ready in (False, True):
+                    with (
+                        mock.patch.object(
+                            guest_launcher,
+                            "is_wayland_socket_ready",
+                            return_value=expected_ready,
+                        ) as ready_mock,
+                        mock.patch.object(
+                            guest_launcher,
+                            "_scan_running_gui_comms",
+                            side_effect=AssertionError(
+                                "_scan_running_gui_comms must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "_resolve_all_apps",
+                            side_effect=AssertionError(
+                                "_resolve_all_apps must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "_read_mount_ids",
+                            side_effect=AssertionError(
+                                "_read_mount_ids must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "status_payload",
+                            side_effect=AssertionError(
+                                "status_payload must not run for view=ready"
+                            ),
+                        ),
+                    ):
+                        code, raw, body = self._request_json(
+                            f"http://127.0.0.1:{port}/health?view=ready", auth_headers
+                        )
+                        self.assertEqual(code, 200)
+                        self.assertEqual(
+                            body, {"ok": True, "waylandReady": expected_ready}
+                        )
+                        self.assertLess(len(raw), 100)
+                        ready_mock.assert_called_once()
+
+                # view=mounts: calls only _read_mount_ids(); omits mountIds when empty
+                with (
+                    mock.patch.object(
+                        guest_launcher,
+                        "_read_mount_ids",
+                        return_value={"apps": "a-1", "workspace": "w-2"},
+                    ) as mounts_mock,
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "is_wayland_socket_ready",
+                        side_effect=AssertionError(
+                            "is_wayland_socket_ready must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "status_payload",
+                        side_effect=AssertionError(
+                            "status_payload must not run for view=mounts"
+                        ),
+                    ),
+                ):
+                    code, _, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=mounts", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(
+                        body,
+                        {"ok": True, "mountIds": {"apps": "a-1", "workspace": "w-2"}},
+                    )
+                    mounts_mock.assert_called_once()
+
+                with (
+                    mock.patch.object(
+                        guest_launcher, "_read_mount_ids", return_value={}
+                    ) as empty_mounts_mock,
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=mounts"
+                        ),
+                    ),
+                ):
+                    code, _, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=mounts", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(body, {"ok": True})
+                    self.assertNotIn("mountIds", body)
+                    empty_mounts_mock.assert_called_once()
+
+                # Bare /health, view=full, and unknown view fall back safely to status_payload()
+                sentinel = {
+                    "ok": True,
+                    "waylandReady": True,
+                    "firewallActive": False,
+                    "blockedCidrs": [],
+                    "theme": "dark",
+                    "resources": {},
+                    "gpu": {},
+                    "apps": [],
+                }
+                for query in ("", "?view=full", "?view=unknown_future_view"):
+                    with mock.patch.object(
+                        guest_launcher, "status_payload", return_value=sentinel
+                    ) as full_mock:
+                        code, _, body = self._request_json(
+                            f"http://127.0.0.1:{port}/health{query}", auth_headers
+                        )
+                        self.assertEqual(code, 200)
+                        self.assertEqual(body, sentinel)
+                        full_mock.assert_called_once()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class GuestLauncherAppIconTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.desktop_dir = os.path.join(self.tmp.name, "applications")
+        self.icons_user = os.path.join(self.tmp.name, "user-icons")
+        self.icons_sys = os.path.join(self.tmp.name, "sys-icons")
+        self.outside_dir = os.path.join(self.tmp.name, "outside")
+        self.runtime_dir = os.path.join(self.tmp.name, "runtime")
+        self.fw_path = os.path.join(self.tmp.name, "hi0-firewall.json")
+        for d in (
+            self.desktop_dir,
+            self.icons_user,
+            self.icons_sys,
+            self.outside_dir,
+            self.runtime_dir,
+        ):
+            os.makedirs(d, exist_ok=True)
+
+        self.patches: list[Any] = [
+            mock.patch.object(guest_launcher, "DESKTOP_APP_DIRS", [self.desktop_dir]),
+            mock.patch.object(
+                guest_launcher,
+                "APP_ICON_SEARCH_DIRS",
+                (self.icons_user, self.icons_sys),
+            ),
+            mock.patch.object(
+                guest_launcher,
+                "APP_ICON_ALLOWED_ROOTS",
+                (self.icons_user, self.icons_sys),
+            ),
+            mock.patch.object(guest_launcher, "RUNTIME_DIR", self.runtime_dir),
+            mock.patch.object(
+                guest_launcher,
+                "WAYLAND_SOCKET",
+                os.path.join(self.runtime_dir, "wayland-0"),
+            ),
+            mock.patch.object(guest_launcher, "FIREWALL_STATUS_PATH", self.fw_path),
+        ]
+        for p in self.patches:
+            p.start()
+        guest_launcher.invalidate_app_discovery_caches()
+
+    def tearDown(self) -> None:
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _write_desktop(self, filename: str, name: str, icon: str | None = None) -> str:
+        path = os.path.join(self.desktop_dir, filename)
+        lines = [
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={name}",
+            f"Exec={sys.executable}",
+        ]
+        if icon is not None:
+            lines.append(f"Icon={icon}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def test_parse_desktop_file_captures_icon_internally_without_changing_status_payload(
+        self,
+    ) -> None:
+        desktop_path = self._write_desktop("demo.desktop", "Demo", icon="demo-custom")
+        parsed = guest_launcher.parse_desktop_file(desktop_path)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.get("icon"), "demo-custom")
+
+        payload = guest_launcher.status_payload()
+        demo = next((a for a in payload["apps"] if a["id"] == "demo"), None)
+        self.assertIsNotNone(demo)
+        assert demo is not None
+        self.assertNotIn("icon", demo)
+
+    def test_icon_endpoint_hit_miss_validation_auth_confinement_and_size_cap(
+        self,
+    ) -> None:
+        import http.client
+
+        from hi0_guest import auth_proxy, http_lite
+
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>'
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 "
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+
+        self._write_desktop("demo.desktop", "Demo", icon="demo-icon")
+        with open(os.path.join(self.icons_user, "demo-icon.svg"), "wb") as f:
+            f.write(svg_bytes)
+
+        abs_png = os.path.join(self.icons_sys, "direct.png")
+        with open(abs_png, "wb") as f:
+            f.write(png_bytes)
+        self._write_desktop("absapp.desktop", "AbsApp", icon=abs_png)
+
+        with open(os.path.join(self.icons_sys, "webpapp.webp"), "wb") as f:
+            f.write(webp_bytes)
+        with open(os.path.join(self.icons_sys, "jpgapp.jpg"), "wb") as f:
+            f.write(jpg_bytes)
+
+        # Outside secret + symlink escape + oversized + empty
+        outside_svg = os.path.join(self.outside_dir, "secret.svg")
+        with open(outside_svg, "wb") as f:
+            f.write(b"<svg>secret</svg>")
+        os.symlink(outside_svg, os.path.join(self.icons_user, "escape-app.svg"))
+        self._write_desktop("outside-abs.desktop", "OutsideAbs", icon=outside_svg)
+
+        with open(os.path.join(self.icons_user, "oversize.png"), "wb") as f:
+            f.write(b"x" * (512 * 1024 + 1))
+        with open(os.path.join(self.icons_user, "empty.svg"), "wb") as f:
+            f.write(b"")
+
+        backend_sock = os.path.join(self.tmp.name, "launcher-backend.sock")
+        backend_srv = http_lite.ThreadingUnixStreamHTTPServer(
+            backend_sock, guest_launcher.Handler
+        )
+        backend_srv.allowed_peer_uid = os.getuid()
+        t_backend = threading.Thread(target=backend_srv.serve_forever, daemon=True)
+        t_backend.start()
+
+        proxy_srv = auth_proxy.AuthProxyHTTPServer(
+            ("127.0.0.1", 0), auth_proxy.AuthProxyHandler
+        )
+        proxy_srv.backend_socket = backend_sock
+        proxy_port = proxy_srv.server_address[1]
+        t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+        t_proxy.start()
+
+        test_token = "icon-endpoint-token-0123456789abcdef"
+
+        def _req(
+            url_path: str, token: str | None = test_token
+        ) -> tuple[int, dict[str, str], bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=3.0)
+            try:
+                headers = {"X-Hi0-Launcher-Token": token} if token is not None else {}
+                conn.request("GET", url_path, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, body
+            finally:
+                conn.close()
+
+        try:
+            with mock.patch.object(http_lite, "_LAUNCHER_TOKEN", test_token):
+                # Unauthorized requests -> 403
+                status, _, _ = _req("/apps/demo/icon", token=None)
+                self.assertEqual(status, 403)
+                status, _, _ = _req("/apps/demo/icon", token="wrong-token")
+                self.assertEqual(status, 403)
+
+                # Valid hits across allowed extensions
+                status, hdrs, body = _req("/apps/demo/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/svg+xml")
+                self.assertEqual(body, svg_bytes)
+
+                status, hdrs, body = _req("/apps/absapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/png")
+                self.assertEqual(body, png_bytes)
+
+                status, hdrs, body = _req("/apps/webpapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/webp")
+                self.assertEqual(body, webp_bytes)
+
+                status, hdrs, body = _req("/apps/jpgapp/icon")
+                self.assertEqual(status, 200)
+                self.assertEqual(hdrs.get("content-type"), "image/jpeg")
+                self.assertEqual(body, jpg_bytes)
+
+                # Miss -> 204 No Content (no Content-Length header, empty body)
+                status, hdrs, body = _req("/apps/no-such-app/icon")
+                self.assertEqual(status, 204)
+                self.assertNotIn("content-length", hdrs)
+                self.assertEqual(body, b"")
+
+                # Invalid IDs -> 400
+                for bad_path in (
+                    "/apps/../icon",
+                    "/apps/%2e%2e/icon",
+                    "/apps/a%2fb/icon",
+                    "/apps/a/b/icon",
+                    "/apps//icon",
+                    f"/apps/{'a' * 65}/icon",
+                    "/apps/bad$id/icon",
+                ):
+                    status, _, _ = _req(bad_path)
+                    self.assertEqual(status, 400, f"Expected 400 for {bad_path}")
+
+                # Symlink escape, outside absolute path, oversized (>512 KiB), empty -> 204
+                for blocked_id in ("escape-app", "outside-abs", "oversize", "empty"):
+                    status, _, body = _req(f"/apps/{blocked_id}/icon")
+                    self.assertEqual(
+                        status, 204, f"Expected 204 for blocked icon {blocked_id}"
+                    )
+                    self.assertEqual(body, b"")
+
+                # Verify cached desktop discovery is reused without re-parsing .desktop files
+                with mock.patch.object(
+                    guest_launcher,
+                    "parse_desktop_file",
+                    wraps=guest_launcher.parse_desktop_file,
+                ) as spy_parse:
+                    status, _, body = _req("/apps/demo/icon")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body, svg_bytes)
+                    self.assertEqual(spy_parse.call_count, 0)
+        finally:
+            proxy_srv.shutdown()
+            proxy_srv.server_close()
+            backend_srv.shutdown()
+            backend_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

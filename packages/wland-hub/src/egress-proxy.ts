@@ -94,6 +94,96 @@ export function isChromeHousekeepingHost(rawHost: string): boolean {
   return false;
 }
 
+interface EgressLedgerEntry {
+  id: number;
+  timestamp: number;
+  action: 'allowed' | 'blocked';
+  method: 'CONNECT' | 'HTTP';
+  host: string;
+  port: number;
+  source: EgressViolationSource;
+  reason?: EgressViolationReason;
+  detail?: string;
+}
+
+interface EgressLedgerCounts {
+  total: number;
+  allowed: number;
+  blocked: number;
+}
+
+/**
+ * Bounded sanitized ring buffer recording every allowed and blocked outbound request
+ * routed through HostEgressProxy so users can audit sandbox network activity transparently.
+ */
+class EgressLedgerStore {
+  private readonly maxSize: number;
+  private entries: EgressLedgerEntry[] = [];
+  private nextId = 1;
+  private totalAllowed = 0;
+  private totalBlocked = 0;
+
+  constructor(maxSize = 200) {
+    this.maxSize = Math.max(20, maxSize);
+  }
+
+  record(input: Omit<EgressLedgerEntry, 'id' | 'timestamp'>): EgressLedgerEntry {
+    const entry: EgressLedgerEntry = {
+      id: this.nextId++,
+      timestamp: Date.now(),
+      action: input.action,
+      method: input.method,
+      host: sanitizeViolationText(input.host, 128),
+      port: input.port,
+      source: input.source,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.detail ? { detail: sanitizeViolationText(input.detail, 220) } : {}),
+    };
+    if (entry.action === 'allowed') {
+      this.totalAllowed += 1;
+    } else {
+      this.totalBlocked += 1;
+    }
+    this.entries.push(entry);
+    if (this.entries.length > this.maxSize) {
+      this.entries = this.entries.slice(-this.maxSize);
+    }
+    return entry;
+  }
+
+  list(options?: {
+    limit?: number;
+    action?: 'allowed' | 'blocked';
+    source?: EgressViolationSource;
+  }): EgressLedgerEntry[] {
+    let filtered = this.entries;
+    if (options?.action) {
+      filtered = filtered.filter((e) => e.action === options.action);
+    }
+    if (options?.source) {
+      filtered = filtered.filter((e) => e.source === options.source);
+    }
+    const sliced =
+      options?.limit !== undefined ? filtered.slice(-Math.max(1, options.limit)) : filtered;
+    // Return newest-first for immediate audit scanning
+    return [...sliced].reverse();
+  }
+
+  getCounts(): EgressLedgerCounts {
+    return {
+      total: this.totalAllowed + this.totalBlocked,
+      allowed: this.totalAllowed,
+      blocked: this.totalBlocked,
+    };
+  }
+
+  clear(): void {
+    this.entries = [];
+    this.totalAllowed = 0;
+    this.totalBlocked = 0;
+  }
+}
+
 /**
  * Bounded sanitized ring buffer of blocked egress attempts (inspired by anthropics/sandbox-runtime).
  */
@@ -1010,6 +1100,7 @@ export class HostEgressProxy {
   private browserLoopbackRewrite: BrowserLoopbackRewriteFn | null;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
+  private readonly ledger = new EgressLedgerStore(200);
   private server: Server | null = null;
   private boundPort: number | null = null;
   private gatewayServer: Server | null = null;
@@ -1357,14 +1448,48 @@ export class HostEgressProxy {
     this.violations.clear();
   }
 
+  getLedger(options?: {
+    limit?: number;
+    action?: 'allowed' | 'blocked';
+    source?: EgressViolationSource;
+  }): EgressLedgerEntry[] {
+    return this.ledger.list(options);
+  }
+
+  getLedgerCounts(): EgressLedgerCounts {
+    return this.ledger.getCounts();
+  }
+
+  clearLedger(): void {
+    this.ledger.clear();
+  }
+
   recordExternalViolation(input: Omit<EgressViolationEvent, 'id' | 'timestamp'>): EgressViolationEvent {
     const ev = this.violations.record(input);
+    this.ledger.record({
+      action: 'blocked',
+      method: ev.method,
+      host: ev.host,
+      port: ev.port,
+      source: ev.source ?? 'container',
+      reason: ev.reason,
+      detail: ev.detail,
+    });
     this.notifyViolation(ev);
     return ev;
   }
 
   private recordViolation(input: Omit<EgressViolationEvent, 'id' | 'timestamp'>): void {
     const ev = this.violations.record(input);
+    this.ledger.record({
+      action: 'blocked',
+      method: ev.method,
+      host: ev.host,
+      port: ev.port,
+      source: ev.source ?? 'container',
+      reason: ev.reason,
+      detail: ev.detail,
+    });
     this.notifyViolation(ev);
   }
 
@@ -1436,6 +1561,21 @@ export class HostEgressProxy {
     if ('setTimeout' in clientSocket && typeof (clientSocket as Socket).setTimeout === 'function') {
       (clientSocket as Socket).setTimeout(this.tunnelIdleTimeoutMs, onIdleTimeout);
     }
+  }
+
+  private recordAllowed(input: {
+    method: 'CONNECT' | 'HTTP';
+    host: string;
+    port: number;
+    source: EgressViolationSource;
+  }): void {
+    this.ledger.record({
+      action: 'allowed',
+      method: input.method,
+      host: input.host,
+      port: input.port,
+      source: input.source,
+    });
   }
 
   private getCompiledAllowlist(allowedDomains: readonly string[]): CompiledAllowlist {
@@ -1610,6 +1750,12 @@ export class HostEgressProxy {
       };
     }
 
+    this.recordAllowed({
+      method,
+      host: guarded.canonicalHost,
+      port,
+      source,
+    });
     return guarded;
   }
 

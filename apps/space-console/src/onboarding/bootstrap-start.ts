@@ -190,6 +190,92 @@ export async function awaitAgentChangedRefresh(
   }
 }
 
+interface SpaceSelectResult {
+  ok: boolean;
+  spaceDir?: string;
+  error?: string;
+}
+
+/**
+ * Ensures the Hub workspace directory is initialized before a first-run Act 0
+ * exit closes onboarding. Resolves the target directory from onboarding state
+ * or a single fallback `GET /api/space` fetch, deduplicates via the shared
+ * `selectSpaceDir` runner, and surfaces errors instead of silently continuing.
+ */
+export async function ensureOnboardingSpaceInitialized(options: {
+  reconfigureMode: boolean;
+  isSpaceInitialized: () => boolean;
+  candidateDir: string;
+  fetchFn: BootstrapStartFetch;
+  selectSpaceDir: (dir: string) => Promise<SpaceSelectResult>;
+  onSpaceSelected: (resolvedDir: string) => void;
+  onClearWsError: () => void;
+  onError: (message: string) => void;
+  fallbackError: string;
+}): Promise<boolean> {
+  const {
+    reconfigureMode,
+    isSpaceInitialized,
+    candidateDir,
+    fetchFn,
+    selectSpaceDir,
+    onSpaceSelected,
+    onClearWsError,
+    onError,
+    fallbackError,
+  } = options;
+
+  if (reconfigureMode || isSpaceInitialized()) {
+    return true;
+  }
+
+  onClearWsError();
+  let targetDir = candidateDir.trim();
+
+  if (!targetDir) {
+    try {
+      const res = await fetchFn('/api/space');
+      const data = res.ok
+        ? ((await res.json().catch(() => null)) as {
+            ok?: boolean;
+            initialized?: boolean;
+            spaceDir?: string;
+            defaultSpaceDir?: string;
+          } | null)
+        : null;
+      if (data?.ok) {
+        if (data.initialized && data.spaceDir?.trim()) {
+          onSpaceSelected(data.spaceDir.trim());
+          return true;
+        }
+        targetDir = (data.defaultSpaceDir || data.spaceDir || '').trim();
+      }
+    } catch {
+      // Fall through to empty-path error handling below
+    }
+  }
+
+  if (!targetDir) {
+    onError(fallbackError);
+    return false;
+  }
+
+  try {
+    const selRes = await selectSpaceDir(targetDir);
+    if (!selRes.ok) {
+      onError(selRes.error?.trim() || fallbackError);
+      return false;
+    }
+    const resolvedDir = selRes.spaceDir?.trim() || targetDir;
+    onSpaceSelected(resolvedDir);
+    return true;
+  } catch (err) {
+    const rawError = err instanceof Error ? err.message.trim() : '';
+    onError(rawError || fallbackError);
+    return false;
+  }
+}
+
 /**
  * Coordinates Act 0 onboarding startup so `selectSpaceDir` and
  * `POST /api/system/bootstrap/start` fire immediately after reading the fast
@@ -210,7 +296,7 @@ export async function runOnboardingPrewarm(options: {
   resetSpaceSelectStarted?: () => void;
   spaceInitialized: boolean;
   targetDir: string;
-  selectSpaceDir: (dir: string) => Promise<{ ok: boolean; spaceDir?: string }>;
+  selectSpaceDir: (dir: string) => Promise<SpaceSelectResult>;
   onSpaceSelected: (resolvedDir: string) => void;
   onBootstrap: (snapshot: RuntimeBootstrapSnapshot) => void;
   onClearWsError: () => void;
@@ -319,7 +405,7 @@ export async function runOnboardingPrewarm(options: {
   if (!spaceInitialized && trimmedTargetDir && !(hasStartedSpaceSelect?.() ?? false)) {
     markSpaceSelectStarted?.();
     const selRes = await selectSpaceDir(trimmedTargetDir).catch(() => ({ ok: false as const }));
-    if (!isCancelled() && selRes.ok) {
+    if (selRes.ok) {
       onSpaceSelected(selRes.spaceDir || trimmedTargetDir);
     } else {
       resetSpaceSelectStarted?.();

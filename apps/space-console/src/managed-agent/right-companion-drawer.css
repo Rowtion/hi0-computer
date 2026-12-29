@@ -1,5 +1,5 @@
 /* Hi0 Material Design 3 Borderless Floating Right IM Sheet
- * Unified matte tonal Cloud × Abyss OS surface (`--hi0-os-surface-bg`, 0px backdrop blur).
+ * Unified Cloud × Abyss + M3 frosted OS shell surface (`--hi0-os-surface-bg`, `--hi0-os-surface-blur`).
  * Zero top title, zero top divider line — only a quiet floating close button.
  */
 
@@ -28,6 +28,10 @@
   transition:
     transform var(--md-sys-motion-duration-medium) var(--md-sys-motion-easing-emphasized-decelerate),
     opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+:root[data-hi0-shell='windows'] .hi0-companion-sheet:not([data-dock-side='left']) {
+  top: calc(16px + var(--hi0-shell-safe-top, 0px));
 }
 
 .hi0-companion-sheet[data-dock-side='left'] {

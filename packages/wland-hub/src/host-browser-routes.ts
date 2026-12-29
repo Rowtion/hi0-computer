@@ -1182,7 +1182,7 @@ export function createHostBrowserRouteController(deps: HostBrowserRouteControlle
               return;
             }
             void hostBrowser
-              .captureScreenshot(seedTargetId, { format: 'jpeg', quality: 80 })
+              .captureScreenshot(seedTargetId, { format: 'jpeg', quality: 94 })
               .then((shot) => {
                 if (
                   closed ||

@@ -387,30 +387,69 @@ test('pin-update-keys.mjs pins valid Ed25519 keys (including rotation lists and 
   }
 });
 
-test('release workflow gates macOS and Windows packaging behind Ubuntu verify-workspace job', () => {
-  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+test('release and CI workflows share reusable verify-gates workflow and package-macos caches SwiftPM artifacts', () => {
+  const releaseWorkflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+  const ciWorkflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const verifyGatesWorkflow = readFileSync(join(ROOT, '.github/workflows/verify-gates.yml'), 'utf8');
 
-  const verifyMatch = workflow.match(/^  verify-workspace:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(verifyMatch, 'expected verify-workspace job in release.yml');
-  const verifyJob = verifyMatch[1];
-  assert.match(verifyJob, /^\s+needs:\s*\[validate\]/m);
-  assert.match(verifyJob, /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(verifyJob, /^\s+timeout-minutes:\s*20/m);
-  assert.match(verifyJob, /run:\s*pnpm install --frozen-lockfile/);
-  assert.match(verifyJob, /run:\s*pnpm build/);
-  assert.match(verifyJob, /run:\s*pnpm typecheck:only/);
-  assert.match(verifyJob, /run:\s*pnpm design:check/);
-  assert.match(verifyJob, /run:\s*pnpm deadcode:check/);
-  assert.match(verifyJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
-  assert.match(verifyJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyJob, /run:\s*pnpm -r test/);
+  assert.match(verifyGatesWorkflow, /^on:\r?\n  workflow_call:/m);
+  assert.match(verifyGatesWorkflow, /^permissions:\r?\n  contents: read/m);
 
-  const macMatch = workflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  const lintInfraMatch = verifyGatesWorkflow.match(/^  lint-infra:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(lintInfraMatch, 'expected lint-infra job in verify-gates.yml');
+  assert.match(lintInfraMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(lintInfraMatch[1], /shellcheck --/);
+  assert.match(lintInfraMatch[1], /hadolint container\/Containerfile/);
+  assert.match(lintInfraMatch[1], /actionlint -shellcheck/);
+
+  const staticChecksMatch = verifyGatesWorkflow.match(/^  static-checks:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(staticChecksMatch, 'expected static-checks job in verify-gates.yml');
+  assert.match(staticChecksMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm build/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm typecheck:only/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm verify:release --offline/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm design:check/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm deadcode:check/);
+  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 check container/);
+  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 format --check container/);
+  assert.match(staticChecksMatch[1], /uvx mypy==2\.4\.1 container/);
+  assert.match(staticChecksMatch[1], /unittest discover -s container\/tests -v/);
+
+  const verifyLinuxMatch = verifyGatesWorkflow.match(/^  verify-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(verifyLinuxMatch, 'expected verify-linux job in verify-gates.yml');
+  assert.match(verifyLinuxMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyLinuxMatch[1], /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyLinuxMatch[1], /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r test/);
+
+  const releaseVerifyMatch = releaseWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(releaseVerifyMatch, 'expected verify-gates job in release.yml');
+  assert.match(releaseVerifyMatch[1], /^\s+needs:\s*\[validate\]/m);
+  assert.match(releaseVerifyMatch[1], /^\s+uses:\s*\.\/\.github\/workflows\/verify-gates\.yml/m);
+  assert.doesNotMatch(releaseVerifyMatch[1], /^\s+secrets:/m);
+
+  const macMatch = releaseWorkflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(macMatch, 'expected package-macos job in release.yml');
-  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-gates\]/m);
   assert.doesNotMatch(macMatch[1], /pnpm typecheck:only/);
+  const cacheIdx = macMatch[1].indexOf('uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9');
+  const swiftTestIdx = macMatch[1].indexOf('swift test --package-path apps/mac-shell');
+  assert.ok(cacheIdx > 0 && swiftTestIdx > cacheIdx, 'expected SwiftPM actions/cache step before swift test in package-macos');
+  assert.match(macMatch[1], /path:\s*apps\/mac-shell\/\.build/);
 
-  const winMatch = workflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  const winMatch = releaseWorkflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(winMatch, 'expected package-windows job in release.yml');
-  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-gates\]/m);
+
+  const ciVerifyMatch = ciWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(ciVerifyMatch, 'expected verify-gates job in ci.yml');
+  assert.match(ciVerifyMatch[1], /^\s+uses:\s*\.\/\.github\/workflows\/verify-gates\.yml/m);
+  assert.doesNotMatch(ciVerifyMatch[1], /^\s+secrets:/m);
+
+  const ciGateMatch = ciWorkflow.match(/^  ci-gate:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(ciGateMatch, 'expected ci-gate job in ci.yml');
+  assert.match(ciGateMatch[1], /^\s+name:\s*CI Gate/m);
+  assert.match(ciGateMatch[1], /^\s+needs:\s*\[changes,\s*verify-gates,\s*verify-macos-native\]/m);
+  assert.match(ciGateMatch[1], /VERIFY_GATES_RESULT:\s*\$\{\{\s*needs\.verify-gates\.result\s*\}\}/);
 });

@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import type {
   GeminiLiveBrowserActionInput,
   GeminiLiveDesktopInput,
   GeminiLiveOpenUrlOrAppInput,
 } from '@hi0/managed-agent';
-import type { McpToolName } from '@hi0/protocol';
+import type { ActivityHighlightKind, McpToolName } from '@hi0/protocol';
 import { isExplicitPrivacyTakeoverActive, type ArbiterSnapshot } from './arbiter.js';
 import { raceWithTimeout, withTimeoutOrNull } from './async-timeout.js';
+import { resolveCdpEditCommands } from './host-browser-manager.js';
+import { parseCdpKeyCombo } from './mcp-runtime.js';
 import { redactSecretText } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import {
@@ -113,8 +116,8 @@ export interface LiveReflexHostBrowserLike {
 export interface ReflexPointerActionEvent {
   summary: string;
   tool?: McpToolName;
-  windowKey: 'host-browser' | 'stage';
-  kind: 'click' | 'move' | 'drag' | 'element';
+  windowKey: string;
+  kind: ActivityHighlightKind;
   x: number;
   y: number;
   width?: number;
@@ -125,6 +128,9 @@ export interface ReflexPointerActionEvent {
   sessionId?: string;
   client?: string;
   targetId?: string;
+  refLabel?: string;
+  deltaY?: number;
+  keyLabel?: string;
 }
 
 export interface LiveReflexActuatorDeps {
@@ -888,8 +894,14 @@ export function normalizeReflexUrl(rawUrl: string): string | null {
   if (/^file:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === 'file:' && parsed.pathname.startsWith('/workspace/')) {
-        return parsed.toString();
+      if (parsed.protocol !== 'file:') return null;
+      const host = parsed.hostname.toLowerCase();
+      if (host !== '' && host !== 'localhost') return null;
+      const decoded = decodeURIComponent(parsed.pathname);
+      if (decoded.includes('\0')) return null;
+      const normalized = posix.normalize(decoded);
+      if (normalized === '/workspace' || normalized.startsWith('/workspace/')) {
+        return `file://${normalized}`;
       }
     } catch {
       return null;
@@ -903,7 +915,7 @@ export function normalizeReflexUrl(rawUrl: string): string | null {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
-    if (!parsed.hostname) {
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
       return null;
     }
     return parsed.toString();
@@ -1097,29 +1109,6 @@ function pickActiveOrPrimaryPageTarget(
   }
   return pages[0];
 }
-
-const CDP_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?: string }> = {
-  enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-  return: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
-  escape: { key: 'Escape', code: 'Escape', vk: 27 },
-  esc: { key: 'Escape', code: 'Escape', vk: 27 },
-  tab: { key: 'Tab', code: 'Tab', vk: 9 },
-  space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
-  backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
-  delete: { key: 'Delete', code: 'Delete', vk: 46 },
-  arrowup: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
-  up: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
-  arrowdown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
-  down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
-  arrowleft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
-  left: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
-  arrowright: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
-  right: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
-  pageup: { key: 'PageUp', code: 'PageUp', vk: 33 },
-  pagedown: { key: 'PageDown', code: 'PageDown', vk: 34 },
-  home: { key: 'Home', code: 'Home', vk: 36 },
-  end: { key: 'End', code: 'End', vk: 35 },
-};
 
 export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveReflexActuators {
   let actionCounter = 0;
@@ -2519,6 +2508,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
 
       if (input.action === 'scroll') {
         const dir = input.direction === 'up' ? 'up' : 'down';
+        const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
+        const delta = dir === 'up' ? -mag : mag;
+        const vp = deps.hostBrowser?.getStatus?.()?.viewport;
+        const wheelX = vp && vp.width > 0 ? Math.round(vp.width * 0.5) : 640;
+        const wheelY = vp && vp.height > 0 ? Math.round(vp.height * 0.5) : 400;
         emitPointer({
           summary: isZhUi()
             ? dir === 'up'
@@ -2529,25 +2523,91 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               : 'Scrolling down',
           tool: 'ui_pointer',
           windowKey: 'host-browser',
-          kind: 'drag',
-          x: 640,
-          y: dir === 'up' ? 470 : 210,
-          from: { x: 640, y: dir === 'up' ? 210 : 470 },
-          to: { x: 640, y: dir === 'up' ? 470 : 210 },
-          durationMs: 560,
+          kind: 'scroll',
+          x: wheelX,
+          y: wheelY,
+          to: { x: wheelX, y: wheelY },
+          deltaY: delta,
+          durationMs: 650,
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(targetId ? { targetId } : {}),
         });
-        const mag = Math.max(40, Math.min(4_000, Math.round(input.amount || 560)));
-        const delta = dir === 'up' ? -mag : mag;
+        // Capture pre-scroll positions (window + any inner scrollable container under viewport center)
+        const preScroll = await evalCdpJson<{
+          winY: number;
+          innerTop: number;
+          hasInner: boolean;
+        }>(
+          cdpBackend.cdpCommand,
+          `(() => {
+            const findScrollable = (x, y) => {
+              let el = document.elementFromPoint(x, y);
+              while (el && el !== document.body && el !== document.documentElement) {
+                const cs = window.getComputedStyle(el);
+                const ov = cs.overflowY || '';
+                if ((ov === 'auto' || ov === 'scroll' || ov === 'overlay') && el.scrollHeight > el.clientHeight + 4) {
+                  return el;
+                }
+                el = el.parentElement;
+              }
+              return null;
+            };
+            const inner = findScrollable(${wheelX}, ${wheelY});
+            return {
+              winY: Math.round(window.scrollY || 0),
+              innerTop: inner ? Math.round(inner.scrollTop || 0) : 0,
+              hasInner: Boolean(inner),
+            };
+          })()`,
+          targetId,
+        ).catch(() => null);
+        // Dispatch real CDP mouseWheel (handles inner SPA scroll containers + wheel listeners natively)
+        await runCdpCommand(
+          cdpBackend.cdpCommand,
+          'Input.dispatchMouseEvent',
+          { type: 'mouseWheel', x: wheelX, y: wheelY, deltaX: 0, deltaY: delta },
+          targetId,
+        );
+        const prevWinY = preScroll?.winY ?? 0;
+        const prevInnerTop = preScroll?.innerTop ?? 0;
         const scrollExpr = `(() => {
-          const prevScrollY = Math.round(window.scrollY || 0);
-          window.scrollBy({ top: ${delta}, behavior: 'instant' });
-          const scrollY = Math.round(window.scrollY || 0);
+          const findScrollable = (x, y) => {
+            let el = document.elementFromPoint(x, y);
+            while (el && el !== document.body && el !== document.documentElement) {
+              const cs = window.getComputedStyle(el);
+              const ov = cs.overflowY || '';
+              if ((ov === 'auto' || ov === 'scroll' || ov === 'overlay') && el.scrollHeight > el.clientHeight + 4) {
+                return el;
+              }
+              el = el.parentElement;
+            }
+            return null;
+          };
+          const inner = findScrollable(${wheelX}, ${wheelY});
+          const curWinY = Math.round(window.scrollY || 0);
+          const curInnerTop = inner ? Math.round(inner.scrollTop || 0) : 0;
+          let moved = curWinY !== ${prevWinY} || (Boolean(inner) && curInnerTop !== ${prevInnerTop});
+          if (!moved) {
+            if (inner) {
+              const beforeIn = Math.round(inner.scrollTop || 0);
+              inner.scrollBy({ top: ${delta}, behavior: 'instant' });
+              moved = Math.round(inner.scrollTop || 0) !== beforeIn;
+            }
+            if (!moved) {
+              window.scrollBy({ top: ${delta}, behavior: 'instant' });
+            }
+          }
+          const finalWinY = Math.round(window.scrollY || 0);
+          const finalInnerTop = inner ? Math.round(inner.scrollTop || 0) : 0;
+          const useInner = Boolean(inner) && finalInnerTop !== ${prevInnerTop};
           return {
             url: location.href || '',
             title: String(document.title || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
-            prevScrollY,
-            scrollY,
-            maxScrollY: Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
+            prevScrollY: useInner ? ${prevInnerTop} : ${prevWinY},
+            scrollY: useInner ? finalInnerTop : finalWinY,
+            maxScrollY: useInner && inner
+              ? Math.max(0, Math.round(inner.scrollHeight - inner.clientHeight))
+              : Math.max(0, Math.round((document.documentElement?.scrollHeight || 0) - window.innerHeight)),
           };
         })()`;
         const scrolled = await evalCdpJson<{
@@ -2767,6 +2827,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           y: resolvedTarget.rectY ?? resolvedTarget.cy ?? 320,
           ...(typeof resolvedTarget.rectW === 'number' ? { width: resolvedTarget.rectW } : {}),
           ...(typeof resolvedTarget.rectH === 'number' ? { height: resolvedTarget.rectH } : {}),
+          ...(typeof resolvedTarget.cx === 'number' && typeof resolvedTarget.cy === 'number'
+            ? { to: { x: resolvedTarget.cx, y: resolvedTarget.cy } }
+            : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(targetId ? { targetId } : {}),
           durationMs: 2400,
         });
 
@@ -3144,6 +3209,24 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             };
           }
 
+          emitPointer({
+            summary: isZhUi()
+              ? hitInfo?.text
+                ? `点击「${redactSecretText(hitInfo.text).slice(0, 22)}」`
+                : '点击页面'
+              : hitInfo?.text
+                ? `Clicking "${redactSecretText(hitInfo.text).slice(0, 22)}"`
+                : 'Clicking page',
+            tool: 'ui_pointer',
+            windowKey: 'host-browser',
+            kind: 'click',
+            x,
+            y,
+            to: { x, y },
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            ...(targetId ? { targetId } : {}),
+            durationMs: 1200,
+          });
           const clickRes = await dispatchCdpBatch(
             deps.hostBrowser,
             [
@@ -3177,21 +3260,6 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           const afterProbe = beforeProbe
             ? await probeInteractivePage(hbCdpCommand, targetId)
             : null;
-          emitPointer({
-            summary: isZhUi()
-              ? hitInfo?.text
-                ? `点击「${redactSecretText(hitInfo.text).slice(0, 22)}」`
-                : '点击页面'
-              : hitInfo?.text
-                ? `Clicking "${redactSecretText(hitInfo.text).slice(0, 22)}"`
-                : 'Clicking page',
-            tool: 'ui_pointer',
-            windowKey: 'host-browser',
-            kind: 'click',
-            x,
-            y,
-            durationMs: 2000,
-          });
           await notifyVisualMutation();
 
           return {
@@ -3232,6 +3300,36 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 'Password and payment card fields cannot be filled by AI. Ask the user to type their credentials directly.',
               elapsedMs: Date.now() - startedAt,
             };
+          }
+          const activeRect = await evalCdpJson<{ cx: number; cy: number; w: number; h: number } | null>(
+            deps.hostBrowser.cdpCommand,
+            `(() => {
+              let el = document.activeElement;
+              for (let d = 0; d < 8 && el && el.shadowRoot && el.shadowRoot.activeElement; d += 1) {
+                el = el.shadowRoot.activeElement;
+              }
+              if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+              const r = el.getBoundingClientRect();
+              if (r.width < 2 || r.height < 2) return null;
+              return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) };
+            })()`,
+            targetId,
+          ).catch(() => null);
+          if (activeRect) {
+            emitPointer({
+              summary: isZhUi() ? '输入文本' : 'Typing text',
+              tool: 'ui_type',
+              windowKey: 'host-browser',
+              kind: 'type',
+              x: Math.max(0, Math.round(activeRect.cx - activeRect.w / 2)),
+              y: Math.max(0, Math.round(activeRect.cy - activeRect.h / 2)),
+              width: activeRect.w,
+              height: activeRect.h,
+              to: { x: activeRect.cx, y: activeRect.cy },
+              ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+              ...(targetId ? { targetId } : {}),
+              durationMs: 1100,
+            });
           }
           const ins = await runCdpCommand(
             hbCdpCommand,
@@ -3311,33 +3409,39 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
               : 45;
 
           const buildCdpCommandsForKey = (rawKey: string): CdpBatchCommand[] => {
-            const mapped =
-              CDP_KEY_MAP[rawKey.toLowerCase()] ??
-              (rawKey.length === 1
-                ? {
-                    key: rawKey,
-                    code: /^[a-z]$/i.test(rawKey) ? `Key${rawKey.toUpperCase()}` : '',
-                    vk: rawKey.toUpperCase().charCodeAt(0),
-                    text: rawKey,
-                  }
-                : { key: rawKey, code: rawKey, vk: 0 });
+            const info = parseCdpKeyCombo(rawKey);
+            const modField = info.modifiers > 0 ? { modifiers: info.modifiers } : {};
+            const editCommands = resolveCdpEditCommands(info.key, info.modifiers);
+            const printableText =
+              info.modifiers === 0
+                ? info.key === 'Enter' || info.key === '\r'
+                  ? '\r'
+                  : info.key === ' ' || info.key === 'Space'
+                    ? ' '
+                    : info.key.length === 1
+                      ? info.key
+                      : undefined
+                : undefined;
+            const keyField = info.key === 'Space' ? ' ' : info.key;
             return [
               {
                 method: 'Input.dispatchKeyEvent',
                 params: {
-                  type: mapped.text ? 'rawKeyDown' : 'keyDown',
-                  key: mapped.key,
-                  ...(mapped.code ? { code: mapped.code } : {}),
-                  ...(mapped.vk
-                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                  type: printableText ? 'rawKeyDown' : 'keyDown',
+                  key: keyField,
+                  ...(info.code ? { code: info.code } : {}),
+                  ...(info.keyCode
+                    ? { windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }
                     : {}),
+                  ...modField,
+                  ...(editCommands ? { commands: editCommands } : {}),
                 },
               },
-              ...(mapped.text
+              ...(printableText
                 ? [
                     {
                       method: 'Input.dispatchKeyEvent',
-                      params: { type: 'char', text: mapped.text, key: mapped.key },
+                      params: { type: 'char', text: printableText, key: keyField },
                     },
                   ]
                 : []),
@@ -3345,11 +3449,12 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
                 method: 'Input.dispatchKeyEvent',
                 params: {
                   type: 'keyUp',
-                  key: mapped.key,
-                  ...(mapped.code ? { code: mapped.code } : {}),
-                  ...(mapped.vk
-                    ? { windowsVirtualKeyCode: mapped.vk, nativeVirtualKeyCode: mapped.vk }
+                  key: keyField,
+                  ...(info.code ? { code: info.code } : {}),
+                  ...(info.keyCode
+                    ? { windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }
                     : {}),
+                  ...modField,
                 },
               },
             ];
@@ -3514,6 +3619,11 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
       }
 
       const beforeHash = await captureShadowHash(shadow);
+      const focusedShadowWin =
+        typeof shadow.windows === 'function'
+          ? shadow.windows().find((w) => w.focused && !w.minimized && !w.hidden) ??
+            shadow.windows().find((w) => !w.minimized && !w.hidden)
+          : undefined;
 
       if (input.action === 'key') {
         const keySeq = (
@@ -3535,18 +3645,24 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
+        const repeatCount =
+          typeof input.repeat === 'number' && Number.isFinite(input.repeat)
+            ? Math.max(1, Math.min(80, Math.round(input.repeat)))
+            : 1;
         const intervalMs =
           typeof input.intervalMs === 'number' && Number.isFinite(input.intervalMs)
             ? Math.max(15, Math.min(800, Math.round(input.intervalMs)))
             : 45;
-        for (let i = 0; i < keySeq.length; i += 1) {
-          if (i > 0) await sleep(intervalMs);
-          await shadow.pointerAction({ action: 'key', key: keySeq[i]! });
+        const totalKeys = Math.min(400, keySeq.length * repeatCount);
+        for (let step = 0; step < totalKeys; step += 1) {
+          if (step > 0) await sleep(intervalMs);
+          if (isExplicitPrivacyTakeoverActive(deps.arbiter)) break;
+          await shadow.pointerAction({ action: 'key', key: keySeq[step % keySeq.length]! });
         }
-        if (keySeq.length === 1 && beforeHash && settleDelayMs > 0) {
+        if (totalKeys === 1 && beforeHash && settleDelayMs > 0) {
           await sleep(settleDelayMs);
         }
-        const afterHash = keySeq.length === 1 && beforeHash ? await captureShadowHash(shadow) : null;
+        const afterHash = totalKeys === 1 && beforeHash ? await captureShadowHash(shadow) : null;
         const uiChanged = beforeHash && afterHash ? beforeHash !== afterHash : undefined;
         void notifyVisualMutation();
         return {
@@ -3555,6 +3671,7 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
           action: 'key',
           key: keySeq[0],
           ...(keySeq.length > 1 ? { keys: keySeq } : {}),
+          ...(repeatCount > 1 ? { repeat: repeatCount } : {}),
           ...(uiChanged !== undefined ? { uiChanged } : {}),
           ...(uiChanged === false ? { warning: NO_UI_CHANGE_WARNING } : {}),
           elapsedMs: Date.now() - startedAt,
@@ -3571,8 +3688,30 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             elapsedMs: Date.now() - startedAt,
           };
         }
-        const x = Math.round(input.x);
-        const y = Math.round(input.y);
+        const vw = 1280;
+        const vh = 800;
+        let rx = input.x;
+        let ry = input.y;
+        if (rx > 0 && rx <= 1 && ry > 0 && ry <= 1) {
+          rx *= vw;
+          ry *= vh;
+        } else if ((rx > vw || ry > vh) && rx <= 1000 && ry <= 1000) {
+          rx = (rx / 1000) * vw;
+          ry = (ry / 1000) * vh;
+        }
+        const x = Math.max(0, Math.min(vw - 1, Math.round(rx)));
+        const y = Math.max(0, Math.min(vh - 1, Math.round(ry)));
+        emitPointer({
+          summary: isZhUi() ? '点击桌面应用' : 'Clicking app',
+          tool: 'ui_pointer',
+          windowKey: focusedShadowWin?.key ?? 'stage',
+          kind: 'click',
+          x,
+          y,
+          to: { x, y },
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          durationMs: 1200,
+        });
         await shadow.pointerAction({ action: 'click', x, y });
         if (beforeHash && settleDelayMs > 0) {
           await sleep(settleDelayMs);
@@ -3601,6 +3740,21 @@ export function createLiveReflexActuators(deps: LiveReflexActuatorDeps): LiveRef
             error: 'missing_text',
             elapsedMs: Date.now() - startedAt,
           };
+        }
+        if (focusedShadowWin) {
+          const cx = Math.round(focusedShadowWin.x + focusedShadowWin.width * 0.5);
+          const cy = Math.round(focusedShadowWin.y + focusedShadowWin.height * 0.5);
+          emitPointer({
+            summary: isZhUi() ? '输入文本' : 'Typing text',
+            tool: 'ui_type',
+            windowKey: focusedShadowWin.key,
+            kind: 'type',
+            x: cx,
+            y: cy,
+            to: { x: cx, y: cy },
+            ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+            durationMs: 1100,
+          });
         }
         await shadow.typeText(input.text);
         if (beforeHash && settleDelayMs > 0) {

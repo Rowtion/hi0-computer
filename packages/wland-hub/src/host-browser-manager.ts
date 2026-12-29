@@ -76,7 +76,12 @@ export {
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+/**
+ * Empirically calibrated for crisp Retina UI text and numeric game boards (e.g. 2048):
+ * lowering to ~82 introduces visible chroma/ringing blur on text and tiles, while q=95
+ * adds negligible latency over local 127.0.0.1 loopback.
+ */
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
 
@@ -2299,6 +2304,94 @@ export class HostBrowserManager {
     return evalRes?.result?.value ?? null;
   }
 
+  private async teardownOffscreenProbeTarget(targetId: string): Promise<void> {
+    this.clearOffscreenLoadWaiter(targetId);
+    this.offscreenLoadedTargets.delete(targetId);
+    this.offscreenProbeMainFrames.delete(targetId);
+    this.closingTargets.add(targetId);
+    await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
+      () => undefined,
+    );
+    this.diagnostics.deleteTarget(targetId);
+    this.offscreenProbeTargets.delete(targetId);
+    this.closingTargets.delete(targetId);
+
+    const sid = this.targetToSession.get(targetId);
+    if (sid) {
+      this.targetToSession.delete(targetId);
+      this.sessionToTarget.delete(sid);
+      this.sessionReady.delete(sid);
+    }
+    for (const [mappedSid, mappedTid] of this.sessionToTarget.entries()) {
+      if (mappedTid === targetId) {
+        this.sessionToTarget.delete(mappedSid);
+        this.sessionReady.delete(mappedSid);
+      }
+    }
+
+    const doomed = this.tabs.get(targetId);
+    if (doomed) {
+      if (doomed.loadingTimer) {
+        clearTimeout(doomed.loadingTimer);
+        doomed.loadingTimer = undefined;
+      }
+      this.tabs.delete(targetId);
+      this.tabViewportSig.delete(targetId);
+      this.tabSnapshots.delete(targetId);
+      this.tabSnapshotInFlight.delete(targetId);
+      this.tabHistoryRefreshInFlight.delete(targetId);
+      this.clearTabSnapshotSettleTimer(targetId);
+    }
+
+    if (this.screencastTargetId === targetId) {
+      this.screencastSessionId = null;
+      this.screencastTargetId = null;
+    }
+
+    const hadActiveTab = this.activeTabId === targetId;
+    if (hadActiveTab) {
+      const next = this.tabs.keys().next().value as string | undefined;
+      this.activeTabId = next ?? null;
+      if (this.frameSubscribers.size > 0) {
+        void this.syncScreencast();
+      }
+    }
+
+    if (doomed || hadActiveTab) {
+      this.emitState();
+    }
+  }
+
+  private async withOffscreenProbeTarget<T>(
+    options: {
+      initialUrl: string;
+      sessionTimeoutMs: number;
+      onMissingTargetId: () => T;
+    },
+    run: (ctx: { targetId: string; sessionId: string }) => Promise<T>,
+  ): Promise<T> {
+    await this.acquireOffscreenProbeSlot();
+    let targetId = '';
+    try {
+      const created = (await this.sendRaw('Target.createTarget', {
+        url: options.initialUrl,
+        background: true,
+      })) as { targetId?: string };
+      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
+      if (!targetId) {
+        return options.onMissingTargetId();
+      }
+      this.offscreenProbeTargets.add(targetId);
+      const sessionId = await this.waitForTargetSession(targetId, options.sessionTimeoutMs);
+      return await run({ targetId, sessionId });
+    } finally {
+      if (targetId) {
+        await this.teardownOffscreenProbeTarget(targetId);
+      }
+      this.releaseOffscreenProbeSlot();
+    }
+  }
+
   /**
    * Renders a preview URL inside a hidden background CDP target excluded from `this.tabs`
    * (zero UI tab flash or focus change), captures uncaught JS exceptions and post-paint DOM
@@ -2327,105 +2420,86 @@ export class HostBrowserManager {
       ? `${urlCheck.url}&__hi0_offscreen_probe=1`
       : `${urlCheck.url}#__hi0_offscreen_probe=1`;
 
-    await this.acquireOffscreenProbeSlot();
-    let targetId = '';
-    try {
-      const created = (await this.sendRaw('Target.createTarget', {
-        url: probeUrl,
-        background: true,
-      })) as { targetId?: string };
-      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
-      if (!targetId) {
-        return {
+    return this.withOffscreenProbeTarget<OffscreenPageVerificationResult>(
+      {
+        initialUrl: probeUrl,
+        sessionTimeoutMs: 2_500,
+        onMissingTargetId: () => ({
           ok: true,
           exceptions: [],
           visibleTextLength: 1,
           visualElementCount: 1,
           bodyHeight: 1,
-        };
-      }
-      this.offscreenProbeTargets.add(targetId);
-      const sessionId = await this.waitForTargetSession(targetId, 2_500);
-      const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
-      const deadline = Date.now() + timeoutMs;
+        }),
+      },
+      async ({ targetId, sessionId }) => {
+        const timeoutMs = Math.max(250, Math.min(4_000, Math.round(options?.timeoutMs ?? 900)));
+        const deadline = Date.now() + timeoutMs;
 
-      // Attach event-driven load waiter before fast-path readyState probe so no load event is missed.
-      const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
-      let metrics = await this.evaluateOffscreenProbeMetrics(
-        sessionId,
-        Math.max(150, deadline - Date.now()),
-      );
+        // Attach event-driven load waiter before fast-path readyState probe so no load event is missed.
+        const loadWaitPromise = this.waitForOffscreenTargetLoad(targetId, timeoutMs);
+        let metrics = await this.evaluateOffscreenProbeMetrics(
+          sessionId,
+          Math.max(150, deadline - Date.now()),
+        );
 
-      if (metrics?.readyState === 'complete') {
-        this.clearOffscreenLoadWaiter(targetId);
-      } else {
-        const waitOutcome = await loadWaitPromise;
-        this.clearOffscreenLoadWaiter(targetId);
-        if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
-          const remainingMs = Math.max(0, deadline - Date.now());
-          const settledMetrics = await this.evaluateOffscreenProbeMetrics(
-            sessionId,
-            Math.max(150, remainingMs),
-          );
-          if (settledMetrics) {
-            metrics = settledMetrics;
+        if (metrics?.readyState === 'complete') {
+          this.clearOffscreenLoadWaiter(targetId);
+        } else {
+          const waitOutcome = await loadWaitPromise;
+          this.clearOffscreenLoadWaiter(targetId);
+          if (waitOutcome !== 'destroyed' && waitOutcome !== 'disconnected') {
+            const remainingMs = Math.max(0, deadline - Date.now());
+            const settledMetrics = await this.evaluateOffscreenProbeMetrics(
+              sessionId,
+              Math.max(150, remainingMs),
+            );
+            if (settledMetrics) {
+              metrics = settledMetrics;
+            }
           }
         }
-      }
 
-      const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
-      const exceptions = diag.entries
-        .filter((e) => e.level === 'exception')
-        .map((e) => redactSecretText(e.text).slice(0, 220))
-        .filter(Boolean);
+        const diag = this.diagnostics.getConsoleLogs(targetId, { limit: 20 });
+        const exceptions = diag.entries
+          .filter((e) => e.level === 'exception')
+          .map((e) => redactSecretText(e.text).slice(0, 220))
+          .filter(Boolean);
 
-      const visibleTextLength = metrics?.visibleTextLength ?? 0;
-      const visualElementCount = metrics?.visualElementCount ?? 0;
-      const bodyHeight = metrics?.bodyHeight ?? 0;
+        const visibleTextLength = metrics?.visibleTextLength ?? 0;
+        const visualElementCount = metrics?.visualElementCount ?? 0;
+        const bodyHeight = metrics?.bodyHeight ?? 0;
 
-      if (exceptions.length > 0) {
+        if (exceptions.length > 0) {
+          return {
+            ok: false,
+            exceptions,
+            visibleTextLength,
+            visualElementCount,
+            bodyHeight,
+            reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
+          };
+        }
+        if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
+          return {
+            ok: false,
+            exceptions: [],
+            visibleTextLength: 0,
+            visualElementCount: 0,
+            bodyHeight,
+            reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
+          };
+        }
+
         return {
-          ok: false,
-          exceptions,
+          ok: true,
+          exceptions: [],
           visibleTextLength,
           visualElementCount,
           bodyHeight,
-          reason: `Uncaught JS exception: ${exceptions.slice(0, 2).join(' | ')}`,
         };
-      }
-      if (metrics?.readyState === 'complete' && visibleTextLength === 0 && visualElementCount === 0) {
-        return {
-          ok: false,
-          exceptions: [],
-          visibleTextLength: 0,
-          visualElementCount: 0,
-          bodyHeight,
-          reason: 'Page rendered completely blank (0 visible text and 0 visual elements after load).',
-        };
-      }
-
-      return {
-        ok: true,
-        exceptions: [],
-        visibleTextLength,
-        visualElementCount,
-        bodyHeight,
-      };
-    } finally {
-      if (targetId) {
-        this.clearOffscreenLoadWaiter(targetId);
-        this.offscreenLoadedTargets.delete(targetId);
-        this.offscreenProbeMainFrames.delete(targetId);
-        this.closingTargets.add(targetId);
-        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
-          () => undefined,
-        );
-        this.diagnostics.deleteTarget(targetId);
-        this.offscreenProbeTargets.delete(targetId);
-        this.closingTargets.delete(targetId);
-      }
-      this.releaseOffscreenProbeSlot();
-    }
+      },
+    );
   }
 
   /**
@@ -2482,32 +2556,26 @@ export class HostBrowserManager {
       zeroSizeVisuals: number;
     }
 
-    let targetId = '';
-    try {
-      const created = (await this.sendRaw('Target.createTarget', {
-        url: 'about:blank',
-        background: true,
-      })) as { targetId?: string };
-      targetId = typeof created?.targetId === 'string' ? created.targetId.trim() : '';
-      if (!targetId) {
-        return {
+    return this.withOffscreenProbeTarget<OffscreenPageVerificationResult>(
+      {
+        initialUrl: 'about:blank#__hi0_offscreen_probe=1',
+        sessionTimeoutMs: 3_000,
+        onMissingTargetId: () => ({
           ok: false,
           exceptions: [],
           visibleTextLength: 0,
           visualElementCount: 0,
           bodyHeight: 0,
           reason: 'Failed to create offscreen CDP target.',
-        };
-      }
-      this.offscreenProbeTargets.add(targetId);
-      const sessionId = await this.waitForTargetSession(targetId, 3_000);
-
-      await this.sendRaw(
-        'Emulation.setDeviceMetricsOverride',
-        { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
-        sessionId,
-        1_500,
-      ).catch(() => undefined);
+        }),
+      },
+      async ({ targetId, sessionId }) => {
+        await this.sendRaw(
+          'Emulation.setDeviceMetricsOverride',
+          { width, height, deviceScaleFactor: 1, mobile: width <= 480 },
+          sessionId,
+          1_500,
+        ).catch(() => undefined);
 
       if (theme === 'light' || theme === 'dark') {
         await this.sendRaw(
@@ -2830,17 +2898,7 @@ export class HostBrowserManager {
         ...(actionResults.length > 0 ? { actionResults } : {}),
         ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
       };
-    } finally {
-      if (targetId) {
-        this.closingTargets.add(targetId);
-        await this.sendRaw('Target.closeTarget', { targetId }, undefined, 1_500).catch(
-          () => undefined,
-        );
-        this.diagnostics.deleteTarget(targetId);
-        this.offscreenProbeTargets.delete(targetId);
-        this.closingTargets.delete(targetId);
-      }
-    }
+    });
   }
 
   async stop(graceMs?: number): Promise<void> {
@@ -3508,7 +3566,7 @@ export class HostBrowserManager {
       Boolean(params.waitingForDebugger),
     );
     this.sessionReady.set(sessionId, ready);
-    if (info.type === 'page' && !info.url?.startsWith('devtools://')) {
+    if (!isOffscreenProbe && info.type === 'page' && !info.url?.startsWith('devtools://')) {
       void ready.then(() => {
         if (
           this.isRunning() &&
@@ -4796,7 +4854,7 @@ export class HostBrowserManager {
         fromSurface: true,
       };
       if (format === 'jpeg') {
-        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 86)));
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;
