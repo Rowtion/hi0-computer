@@ -1,6 +1,7 @@
 import { Layers, X } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { dispatchEscape, ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton } from '../ui';
@@ -184,6 +185,8 @@ export function ArtifactWorkbenchOverlay({
         onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4226} />
+
       <m.section
         className="hi0-art-workbench-shell"
         data-viewport={String(session.viewport)}

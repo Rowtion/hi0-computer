@@ -964,6 +964,16 @@
   padding-top: 68px;
 }
 
+:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true'])
+  .hi0-art-workbench-backdrop:not([data-top-strip-visible="true"]) {
+  padding-top: 44px;
+}
+
+:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true'])
+  .hi0-art-workbench-backdrop:not([data-top-strip-visible="true"]) {
+  padding-top: calc(var(--hi0-win-caption-height) + 8px);
+}
+
 :root[data-theme="dark"] .hi0-art-workbench-backdrop {
   background: color-mix(in oklab, var(--md-sys-color-scrim) 34%, transparent);
 }

@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Globe, Layers, LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -129,6 +130,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4236} />
+
       <section
         className="hi0-artlib-window"
         aria-label={t('artifactsLibrary.editorialTitle' as never)}
