@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   buildGroundedFallbackHi0UiDocument,
@@ -112,6 +113,9 @@ export class Hi0TimerManager {
   private readonly now: () => number;
   private readonly timers = new Map<string, PersistedHi0Timer>();
   private readonly handles = new Map<string, ReturnType<typeof setTimeout>>();
+  private persistInFlight: Promise<void> | null = null;
+  private persistDirty = false;
+  private persistSeq = 0;
 
   constructor(options: Hi0TimerManagerOptions = {}) {
     this.persistPath = options.persistPath;
@@ -168,16 +172,44 @@ export class Hi0TimerManager {
 
   private persist(): void {
     if (!this.persistPath) return;
+    this.persistDirty = true;
+    if (this.persistInFlight) return;
+    this.persistInFlight = this.drainPersistQueue();
+  }
+
+  private async drainPersistQueue(): Promise<void> {
     try {
-      const parent = dirname(this.persistPath);
-      if (!existsSync(parent)) {
-        mkdirSync(parent, { recursive: true });
+      while (this.persistDirty) {
+        this.persistDirty = false;
+        const persistPath = this.persistPath;
+        if (!persistPath) break;
+        const payload = JSON.stringify([...this.timers.values()], null, 2);
+        const parent = dirname(persistPath);
+        this.persistSeq += 1;
+        const tmp = `${persistPath}.${process.pid}.${Date.now()}.${this.persistSeq}.tmp`;
+        try {
+          await fsPromises.mkdir(parent, { recursive: true });
+          await fsPromises.writeFile(tmp, payload, 'utf8');
+          await fsPromises.rename(tmp, persistPath);
+        } catch {
+          try {
+            await fsPromises.rm(tmp, { force: true });
+          } catch {
+            // Ignore temp cleanup failure
+          }
+        }
       }
-      const tmp = `${this.persistPath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify([...this.timers.values()], null, 2), 'utf8');
-      renameSync(tmp, this.persistPath);
-    } catch {
-      // Non-fatal persistence failure
+    } finally {
+      this.persistInFlight = null;
+      if (this.persistDirty) {
+        this.persistInFlight = this.drainPersistQueue();
+      }
+    }
+  }
+
+  async flushPersist(): Promise<void> {
+    while (this.persistInFlight) {
+      await this.persistInFlight;
     }
   }
 
@@ -2089,10 +2121,8 @@ export function createHubSharedCapabilities(
           if (effectiveCode) {
             try {
               const parent = dirname(absPath);
-              if (!existsSync(parent)) {
-                mkdirSync(parent, { recursive: true });
-              }
-              writeFileSync(absPath, effectiveCode, 'utf8');
+              await fsPromises.mkdir(parent, { recursive: true });
+              await fsPromises.writeFile(absPath, effectiveCode, 'utf8');
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
               return {
@@ -2101,13 +2131,13 @@ export function createHubSharedCapabilities(
               };
             }
           } else {
-            if (!existsSync(absPath)) {
-              return { ok: false, error: `Script file not found: ${rawScriptPath}` };
-            }
             try {
-              effectiveCode = readFileSync(absPath, 'utf8').trim();
+              effectiveCode = (await fsPromises.readFile(absPath, 'utf8')).trim();
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                return { ok: false, error: `Script file not found: ${rawScriptPath}` };
+              }
               return {
                 ok: false,
                 error: redactSecretText(err instanceof Error ? err.message : String(err)),
