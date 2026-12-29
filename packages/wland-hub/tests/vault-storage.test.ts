@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -20,7 +21,12 @@ import {
   sealAesGcmBox,
   unsealAesGcmBox,
 } from '../src/vault-storage.js';
-import { writeAtomicSecure } from '../src/windows-vault-protection.js';
+import {
+  DPAPI_SEALED_KEY_PREFIX,
+  WindowsVaultProtectionError,
+  type WindowsVaultProtectionRuntime,
+  writeAtomicSecure,
+} from '../src/windows-vault-protection.js';
 
 test('sealAesGcmBox and unsealAesGcmBox round-trip with and without AAD and reject tampering', () => {
   const key = randomBytes(32);
@@ -137,5 +143,82 @@ test('resolveNativeBackend respects explicit backend, env override, and platform
     } else {
       process.env.HI0_SECRET_VAULT_BACKEND = prevEnv;
     }
+  }
+});
+
+test('Base64MasterKeyLoader delegates Windows DPAPI sealing, NTFS ACLs, and fail-closed errors to windows-vault-protection', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-vault-storage-win-dpapi-'));
+  const prevMasterEnv = process.env.HI0_VAULT_MASTER_KEY;
+  delete process.env.HI0_VAULT_MASTER_KEY;
+  try {
+    const vaultDir = join(root, 'vault');
+    const masterKeyPath = join(vaultDir, 'provider-secrets.master.key');
+    const aclCalls: string[][] = [];
+    const xorTag = 0x5a;
+    const mockRuntime: WindowsVaultProtectionRuntime = {
+      platform: 'win32',
+      execFileSync: ((file: string, args?: readonly string[]) => {
+        if (file.toLowerCase().endsWith('whoami.exe')) {
+          return '"DESKTOP\\\\tester","S-1-5-21-1000-2000-3000-1001"\r\n';
+        }
+        if (file.toLowerCase().endsWith('icacls.exe')) {
+          aclCalls.push([...(args ?? [])]);
+          return 'processed file\r\n';
+        }
+        throw new Error(`Unexpected subprocess: ${file}`);
+      }) as WindowsVaultProtectionRuntime['execFileSync'],
+      dpapiProtect: (plain) => Buffer.from(plain.map((b) => b ^ xorTag)),
+      dpapiUnprotect: (cipher) => Buffer.from(cipher.map((b) => b ^ xorTag)),
+    };
+
+    // 1. Fresh key creation seals with DPAPI and hardens vault dir + keyfile with owner-only NTFS ACLs.
+    const loader1 = new Base64MasterKeyLoader({
+      vaultDir,
+      masterKeyPath,
+      vaultProtection: mockRuntime,
+    });
+    const createdKey = loader1.getOrCreate();
+    assert.equal(createdKey.length, 32);
+    const onDisk = readFileSync(masterKeyPath, 'utf8').trim();
+    assert.equal(onDisk.startsWith(DPAPI_SEALED_KEY_PREFIX), true);
+    assert.ok(
+      aclCalls.some((args) => args[0] === vaultDir && args.includes('/inheritance:r')),
+      'vault directory must receive owner-only NTFS ACL',
+    );
+    assert.ok(
+      aclCalls.some((args) => args[0] === masterKeyPath && args.includes('/inheritance:r')),
+      'master key file must receive owner-only NTFS ACL',
+    );
+
+    // 2. Subsequent load unseals the exact same 32-byte key via DPAPI.
+    const loader2 = new Base64MasterKeyLoader({
+      vaultDir,
+      masterKeyPath,
+      vaultProtection: mockRuntime,
+    });
+    assert.deepEqual(loader2.getOrCreate(), createdKey);
+
+    // 3. DPAPI failure fails closed with WindowsVaultProtectionError and never writes a plaintext key.
+    const failDir = join(root, 'fail-vault');
+    const failKeyPath = join(failDir, 'fail.master.key');
+    const failingLoader = new Base64MasterKeyLoader({
+      vaultDir: failDir,
+      masterKeyPath: failKeyPath,
+      vaultProtection: {
+        ...mockRuntime,
+        dpapiProtect: () => {
+          throw new Error('CryptProtectData failed');
+        },
+      },
+    });
+    assert.throws(() => failingLoader.getOrCreate(), WindowsVaultProtectionError);
+    assert.equal(existsSync(failKeyPath), false);
+  } finally {
+    if (prevMasterEnv === undefined) {
+      delete process.env.HI0_VAULT_MASTER_KEY;
+    } else {
+      process.env.HI0_VAULT_MASTER_KEY = prevMasterEnv;
+    }
+    rmSync(root, { recursive: true, force: true });
   }
 });
