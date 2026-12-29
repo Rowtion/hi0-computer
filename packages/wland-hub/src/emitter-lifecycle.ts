@@ -27,8 +27,11 @@ export interface DestroyableEmitter {
   destroyed?: boolean;
   destroy(error?: Error): unknown;
   on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'close', listener: () => void): unknown;
   off?(event: 'error', listener: (err: Error) => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
   removeListener?(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener?(event: 'close', listener: () => void): unknown;
 }
 
 export interface SocketErrorGuard {
@@ -164,22 +167,36 @@ export async function listenServerSafely(
 }
 
 /**
- * Attach an `'error'` listener to a proxy socket or stream before any async
- * `await`, write, or `pipe`. On error, emits a structured diagnostic log once,
- * runs optional `onError`, and deterministically destroys both the guarded
- * emitter and its linked peer.
+ * Attach `'error'` and `'close'` listeners to a proxy socket or stream before
+ * any async `await`, write, or `pipe`. On error, emits a structured diagnostic
+ * log once, runs optional `onError`, and deterministically destroys both the
+ * guarded emitter and its linked peer. On errorless `'close'`, destroys the
+ * linked peer as well unless `destroyPeerOnClose` is set to `false`.
  */
 export function guardProxySocket(
   socket: DestroyableEmitter,
   context: EmitterErrorContext,
   options?: {
     peer?: DestroyableEmitter | null;
+    destroyPeerOnClose?: boolean;
     onError?: (err: Error) => void;
+    onClose?: () => void;
     logger?: (message: string) => void;
   },
 ): SocketErrorGuard {
   let currentPeer: DestroyableEmitter | null = options?.peer ?? null;
+  const destroyPeerOnClose = options?.destroyPeerOnClose ?? true;
   let handled = false;
+  let closeHandled = false;
+  const destroyPeer = () => {
+    if (currentPeer && !currentPeer.destroyed) {
+      try {
+        currentPeer.destroy();
+      } catch {
+        // Ignore peer destroy failure
+      }
+    }
+  };
   const listener = (err: Error) => {
     if (handled) return;
     handled = true;
@@ -189,13 +206,7 @@ export function guardProxySocket(
     } catch {
       // Ensure deterministic resource cleanup even if callback throws
     }
-    if (currentPeer && !currentPeer.destroyed) {
-      try {
-        currentPeer.destroy();
-      } catch {
-        // Ignore peer destroy failure
-      }
-    }
+    destroyPeer();
     if (!socket.destroyed) {
       try {
         socket.destroy();
@@ -204,7 +215,20 @@ export function guardProxySocket(
       }
     }
   };
+  const closeListener = () => {
+    if (closeHandled) return;
+    closeHandled = true;
+    try {
+      options?.onClose?.();
+    } catch {
+      // Ensure deterministic resource cleanup even if callback throws
+    }
+    if (destroyPeerOnClose) {
+      destroyPeer();
+    }
+  };
   socket.on('error', listener);
+  socket.on('close', closeListener);
   return {
     setPeer(peer: DestroyableEmitter | null) {
       currentPeer = peer;
@@ -212,8 +236,10 @@ export function guardProxySocket(
     dispose() {
       if (typeof socket.off === 'function') {
         socket.off('error', listener);
+        socket.off('close', closeListener);
       } else if (typeof socket.removeListener === 'function') {
         socket.removeListener('error', listener);
+        socket.removeListener('close', closeListener);
       }
     },
   };
