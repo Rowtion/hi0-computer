@@ -1067,9 +1067,14 @@ const hi0 = {
     }
     const resultPath = process.env.HI0_RESULT_PATH || '';
     if (resultPath) {
-      const tmpPath = resultPath + '.' + process.pid + '.tmp';
-      fs.writeFileSync(tmpPath, outRaw, { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmpPath, resultPath);
+      const tmpPath = resultPath + '.' + process.pid + '.' + Math.random().toString(36).slice(2, 10) + '.tmp';
+      try {
+        fs.writeFileSync(tmpPath, outRaw, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, resultPath);
+      } catch (err) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw err;
+      }
       return Promise.resolve({ recorded: true });
     }
     return rpc('__hi0_result__', { value: safeValue });
@@ -2462,7 +2467,7 @@ def _send_all_nonblocking(conn, data, timeout=5.0):
 
 
 class _RpcConnState:
-    __slots__ = ("conn", "buf", "write_lock", "run_id", "closed")
+    __slots__ = ("conn", "buf", "write_lock", "run_id", "closed", "accepted_at")
 
     def __init__(self, conn):
         self.conn = conn
@@ -2470,6 +2475,11 @@ class _RpcConnState:
         self.write_lock = threading.Lock()
         self.run_id = None
         self.closed = False
+        self.accepted_at = time.monotonic()
+
+
+_MAX_RPC_CONNS = 128
+_UNAUTH_CONN_TTL_SEC = 5.0
 
 
 class _SharedRpcServer:
@@ -2531,25 +2541,26 @@ class _SharedRpcServer:
                 break
 
     def _close_conn_on_loop(self, cstate):
-        if cstate.closed:
-            return
-        cstate.closed = True
-        conn = cstate.conn
-        run_id = cstate.run_id
+        with cstate.write_lock:
+            if cstate.closed:
+                return
+            cstate.closed = True
+            conn = cstate.conn
+            run_id = cstate.run_id
+            try:
+                self._sel.unregister(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
         if run_id:
             with runs_lock:
                 st = runs.get(run_id)
             if st is not None:
                 with st["pending_lock"]:
                     st["conns"].discard(cstate)
-        try:
-            self._sel.unregister(conn)
-        except Exception:
-            pass
-        try:
-            conn.close()
-        except Exception:
-            pass
 
     def disconnect_conns(self, cstates):
         if not cstates:
@@ -2569,6 +2580,13 @@ class _SharedRpcServer:
             except OSError:
                 break
             if not _verify_peer_uid(conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            active_conns = sum(1 for k in self._sel.get_map().values() if isinstance(k.data, _RpcConnState))
+            if active_conns >= _MAX_RPC_CONNS:
                 try:
                     conn.close()
                 except Exception:
@@ -2681,6 +2699,11 @@ class _SharedRpcServer:
                             break
                         cstate = self._pending_close.popleft()
                     self._close_conn_on_loop(cstate)
+                now = time.monotonic()
+                for key in list(self._sel.get_map().values()):
+                    st_conn = key.data
+                    if isinstance(st_conn, _RpcConnState) and st_conn.run_id is None and (now - st_conn.accepted_at) > _UNAUTH_CONN_TTL_SEC:
+                        self._close_conn_on_loop(st_conn)
         finally:
             try:
                 for key in list(self._sel.get_map().values()):
@@ -2729,7 +2752,7 @@ def _safe_run_stem(run_id):
 
 def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, extra_env=None, zygote_mgr=None, node_mgr=None):
     run_token = secrets.token_hex(32)
-    run_stem = _safe_run_stem(run_id)
+    run_stem = f"{_safe_run_stem(run_id)}_{run_token[:8]}"
     result_path = os.path.join(runs_dir, f"{run_stem}.result.json")
     script_path = None
     run_shutdown = threading.Event()
@@ -2880,16 +2903,39 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
                 pass
         has_result_payload = False
         result_payload = None
-        if not state["aborted"] and os.path.isfile(result_path):
+        if not state["aborted"]:
+            rfd = None
             try:
-                with open(result_path, "r", encoding="utf-8") as rf:
-                    raw_res = rf.read()
-                if raw_res:
-                    result_payload = json.loads(raw_res)
-                    has_result_payload = True
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                rfd = os.open(result_path, open_flags)
+                rst = os.fstat(rfd)
+                if stat.S_ISREG(rst.st_mode) and rst.st_size <= _MAX_RPC_FRAME_BYTES:
+                    chunks = []
+                    total_read = 0
+                    while True:
+                        part = os.read(rfd, 65536)
+                        if not part:
+                            break
+                        total_read += len(part)
+                        if total_read > _MAX_RPC_FRAME_BYTES:
+                            chunks = None
+                            break
+                        chunks.append(part)
+                    if chunks:
+                        raw_res = b"".join(chunks).decode("utf-8", errors="replace")
+                        if raw_res:
+                            result_payload = json.loads(raw_res)
+                            has_result_payload = True
+            except FileNotFoundError:
+                pass
             except Exception:
                 pass
             finally:
+                if rfd is not None:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
                 try:
                     os.unlink(result_path)
                 except OSError:
@@ -2929,16 +2975,15 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, runs_dir, rpc_server, base_env, e
                 os.unlink(script_path)
             except OSError:
                 pass
-        if state["aborted"] or exit_code != 0:
+        try:
+            os.unlink(result_path)
+        except OSError:
+            pass
+        for tmp_res in glob.glob(f"{result_path}.*.tmp"):
             try:
-                os.unlink(result_path)
+                os.unlink(tmp_res)
             except OSError:
                 pass
-            for tmp_res in glob.glob(f"{result_path}.*.tmp"):
-                try:
-                    os.unlink(tmp_res)
-                except OSError:
-                    pass
 
 
 def main():

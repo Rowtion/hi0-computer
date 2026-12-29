@@ -45,7 +45,7 @@ interface CacheEntry {
 }
 
 const TRANSFORM_EXPRESSION =
-  'Sucrase.transform(__src, { transforms: __transforms, jsxRuntime: "classic", production: true }).code';
+  'Sucrase.transform(__src, { transforms: __isTsOnly ? ["typescript"] : ["typescript", "jsx"], jsxRuntime: "classic", production: true }).code';
 
 interface SucraseVmState {
   sandbox: Record<string, unknown>;
@@ -191,7 +191,7 @@ export function transformArtifactScript(
   }
 
   const ext = extname(filename.trim()).toLowerCase();
-  const transforms: string[] = ext === '.ts' ? ['typescript'] : ['typescript', 'jsx'];
+  const isTsOnly = ext === '.ts';
   const cacheKey = createHash('sha256').update(`${ext}\0${source}`).digest('hex');
   const hit = compileCache.get(cacheKey);
   if (hit) {
@@ -205,7 +205,7 @@ export function transformArtifactScript(
     const rewritten = rewriteOfflineModuleImports(source);
     vmState = getSucraseVm();
     vmState.sandbox.__src = rewritten;
-    vmState.sandbox.__transforms = transforms;
+    vmState.sandbox.__isTsOnly = isTsOnly;
     const compiled = getTransformScript().runInContext(vmState.ctx, {
       timeout: JSX_COMPILE_TIMEOUT_MS,
     });
@@ -229,7 +229,7 @@ export function transformArtifactScript(
   } finally {
     if (vmState) {
       delete vmState.sandbox.__src;
-      delete vmState.sandbox.__transforms;
+      delete vmState.sandbox.__isTsOnly;
     }
   }
 }

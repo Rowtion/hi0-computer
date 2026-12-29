@@ -674,9 +674,8 @@ async function resolveSandboxedPath(
             continue;
           }
         }
-        break;
       }
-      throw fastErr;
+      break;
     }
 
     if (fastLst && !fastLst.isSymbolicLink()) {
