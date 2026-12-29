@@ -1611,6 +1611,217 @@ export const SENSITIVE_RECTS_PROBE_HELPER_KEY = buildCdpHelperKey(
 );
 
 /**
+ * Lightweight, read-only DOM state fingerprint probe for unwatched hi0_execute checkpoints.
+ * Runs in a single bounded CDP Runtime.evaluate call and returns < 1 KiB of non-sensitive
+ * structural signals (or `{ unavailable: true }` for canvas/video-dominant or non-DOM surfaces).
+ * Raw form values, password inputs, and sensitive field contents are strictly excluded.
+ */
+export const DOM_STATE_FINGERPRINT_PROBE_EXPRESSION = `(() => {
+  try {
+    if (typeof document === 'undefined' || !document || !document.documentElement) {
+      return { unavailable: true, reason: 'no_document' };
+    }
+    const vw = Math.round(Number(window.innerWidth) || 0);
+    const vh = Math.round(Number(window.innerHeight) || 0);
+    const vpArea = vw * vh;
+    if (vpArea <= 0) {
+      return { unavailable: true, reason: 'empty_viewport' };
+    }
+    const contentType = String(document.contentType || '').toLowerCase();
+    if (
+      contentType === 'application/pdf' ||
+      contentType.startsWith('image/') ||
+      contentType.startsWith('video/') ||
+      contentType.startsWith('audio/')
+    ) {
+      return { unavailable: true, reason: 'non_dom_surface' };
+    }
+    if (
+      document.body &&
+      document.body.children &&
+      document.body.children.length === 1 &&
+      document.body.children[0].tagName === 'EMBED'
+    ) {
+      return { unavailable: true, reason: 'embed_surface' };
+    }
+
+    const mediaEls = document.querySelectorAll('canvas, video');
+    const maxMediaScan = Math.min(mediaEls.length, 16);
+    let maxSurfaceArea = 0;
+    let totalSurfaceArea = 0;
+    for (let i = 0; i < maxMediaScan; i += 1) {
+      const el = mediaEls[i];
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+          continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const ix = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        const iy = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        const area = ix * iy;
+        if (area > maxSurfaceArea) maxSurfaceArea = area;
+        totalSurfaceArea += area;
+      } catch {}
+    }
+    if (maxSurfaceArea / vpArea >= 0.25 || Math.min(totalSurfaceArea, vpArea) / vpArea >= 0.35) {
+      return { unavailable: true, reason: 'canvas_or_video_dominant' };
+    }
+
+    const fnv1a = (str, seed) => {
+      let h = seed >>> 0;
+      for (let i = 0; i < str.length; i += 1) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return h >>> 0;
+    };
+
+    const sensitiveRe = /(^|[\\s_\\-./:])(pass(word|wd|code|phrase)?|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|cvv|cvc|otp|totp|pin)($|[\\s_\\-./:])/i;
+    const sensitiveAc = new Set(['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc']);
+    const isSensitiveEl = (el) => {
+      if (!el || typeof el.getAttribute !== 'function') return true;
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      const t = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+      if (t === 'password' || el.hasAttribute('data-hi0-secret') || String(el.getAttribute('data-secret') || '').toLowerCase() === 'true') {
+        return true;
+      }
+      const ac = el.getAttribute('autocomplete');
+      if (ac) {
+        const toks = String(ac).toLowerCase().split(/\\s+/);
+        for (let i = 0; i < toks.length; i += 1) {
+          if (sensitiveAc.has(toks[i])) return true;
+        }
+      }
+      const attrs = [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')];
+      for (let i = 0; i < attrs.length; i += 1) {
+        if (attrs[i] && sensitiveRe.test(String(attrs[i]))) return true;
+      }
+      return false;
+    };
+
+    let active = document.activeElement;
+    let shadowDepth = 0;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && shadowDepth < 6) {
+      active = active.shadowRoot.activeElement;
+      shadowDepth += 1;
+    }
+    let focus = null;
+    if (active && active.tagName) {
+      const fTag = String(active.tagName).toLowerCase();
+      const fType = fTag === 'input' ? String(active.getAttribute('type') || 'text').toLowerCase() : '';
+      const fRole = String(active.getAttribute('role') || '').slice(0, 32);
+      let fRect = [0, 0, 0, 0];
+      try {
+        const fr = active.getBoundingClientRect();
+        fRect = [
+          Math.round(Number(fr.left) || 0),
+          Math.round(Number(fr.top) || 0),
+          Math.round(Number(fr.width) || 0),
+          Math.round(Number(fr.height) || 0),
+        ];
+      } catch {}
+      focus = {
+        tag: fTag,
+        ...(fType ? { type: fType } : {}),
+        ...(fRole ? { role: fRole } : {}),
+        rect: fRect,
+      };
+      if ((fTag === 'input' || fTag === 'textarea') && !isSensitiveEl(active)) {
+        const val = typeof active.value === 'string' ? active.value : '';
+        focus.valLen = val.length;
+      }
+    }
+
+    const modalEls = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    const maxModalScan = Math.min(modalEls.length, 16);
+    let visibleModalCount = 0;
+    const modalRects = [];
+    for (let i = 0; i < maxModalScan; i += 1) {
+      const m = modalEls[i];
+      try {
+        const cs = window.getComputedStyle(m);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+          continue;
+        }
+        const mr = m.getBoundingClientRect();
+        if (mr.width <= 0 || mr.height <= 0) continue;
+        visibleModalCount += 1;
+        if (modalRects.length < 4) {
+          modalRects.push([
+            Math.round(Number(mr.left) || 0),
+            Math.round(Number(mr.top) || 0),
+            Math.round(Number(mr.width) || 0),
+            Math.round(Number(mr.height) || 0),
+          ]);
+        }
+      } catch {}
+    }
+
+    let textNodes = 0;
+    let textLen = 0;
+    let textHash = 2166136261;
+    const rootNode = document.body || document.documentElement;
+    if (rootNode && typeof document.createTreeWalker === 'function') {
+      const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'INPUT', 'TEXTAREA']);
+      const showText = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      const walker = document.createTreeWalker(rootNode, showText);
+      let scannedNodes = 0;
+      let scannedChars = 0;
+      let node = walker.nextNode();
+      while (node && scannedNodes < 256 && scannedChars < 4096) {
+        scannedNodes += 1;
+        const parentTag = node.parentElement && node.parentElement.tagName ? node.parentElement.tagName.toUpperCase() : '';
+        if (!skipTags.has(parentTag)) {
+          const raw = typeof node.nodeValue === 'string' ? node.nodeValue.trim() : '';
+          if (raw.length > 0) {
+            textNodes += 1;
+            textLen += raw.length;
+            const remain = 4096 - scannedChars;
+            const slice = raw.length > remain ? raw.slice(0, remain) : raw;
+            scannedChars += slice.length;
+            textHash = fnv1a(slice, textHash ^ raw.length);
+          }
+        }
+        node = walker.nextNode();
+      }
+    }
+
+    let activeStates = 0;
+    try {
+      activeStates = document.querySelectorAll(
+        'input[type="checkbox"]:checked, input[type="radio"]:checked, [aria-expanded="true"], [aria-selected="true"], [aria-pressed="true"]',
+      ).length;
+    } catch {}
+
+    const titleStr = String(document.title || '');
+    return {
+      unavailable: false,
+      url: String(window.location && window.location.href ? window.location.href : '').slice(0, 512),
+      hash: String(window.location && window.location.hash ? window.location.hash : '').slice(0, 128),
+      titleLen: titleStr.length,
+      titleHash: fnv1a(titleStr.slice(0, 256), 2166136261),
+      vp: [vw, vh],
+      scroll: [
+        Math.round(Number(window.scrollX) || 0),
+        Math.round(Number(window.scrollY) || 0),
+        Math.round(Number(document.documentElement.scrollWidth) || 0),
+        Math.round(Number(document.documentElement.scrollHeight) || 0),
+      ],
+      focus,
+      modals: { count: visibleModalCount, rects: modalRects },
+      elCount: document.getElementsByTagName('*').length,
+      bodyChildren: document.body && document.body.children ? document.body.children.length : 0,
+      activeStates,
+      text: { nodes: textNodes, len: textLen, hash: textHash },
+    };
+  } catch {
+    return { unavailable: true, reason: 'probe_error' };
+  }
+})()`;
+
+/**
  * Isolated-world visual-coordinate-to-DOM semantic grounding helper.
  * Given logical viewport `(rawX, rawY)` from the live video stream or screenshot,
  * pierces open shadow roots and same-origin iframes to snap onto compact interactive

@@ -48,6 +48,7 @@ import {
   CDP_POST_ACTION_SETTLE_HELPER_KEY,
   CDP_WAIT_CONDITION_EXPRESSION,
   CDP_WAIT_CONDITION_HELPER_KEY,
+  DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
   KEY_CODE_MAP,
   OBSERVE_EXPRESSION,
   OBSERVE_HELPER_KEY,
@@ -6003,6 +6004,56 @@ export function createMcpRuntime(options: {
     }
   }
 
+  async function getDesktopDomStateSignature(): Promise<
+    | { status: 'ok'; hash: string; targetId: string | null }
+    | { status: 'blocked' }
+    | { status: 'unavailable' }
+  > {
+    if (arbiter.guardMcpTool('ui_screenshot')) {
+      return { status: 'blocked' };
+    }
+    if (!hostBrowser?.isRunning() || typeof hostBrowser.cdpCommand !== 'function') {
+      return { status: 'unavailable' };
+    }
+    const visibleWaylandWins =
+      shadow && shadow.isConnected()
+        ? shadow.windows().filter((w) => !w.minimized && w.width > 0 && w.height > 0)
+        : [];
+    if (!hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)) {
+      return { status: 'unavailable' };
+    }
+    const activeTargetId = hostBrowser.getActiveTabId?.() ?? undefined;
+    try {
+      const res = await hostBrowser.cdpCommand<{
+        result?: { value?: Record<string, unknown> };
+        exceptionDetails?: { text?: string };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression: DOM_STATE_FINGERPRINT_PROBE_EXPRESSION,
+          returnByValue: true,
+          awaitPromise: false,
+          timeout: 250,
+        },
+        activeTargetId,
+      );
+      if (!res.ok || res.result?.exceptionDetails) {
+        return { status: 'unavailable' };
+      }
+      const probe = res.result?.result?.value;
+      if (!probe || typeof probe !== 'object' || probe.unavailable === true) {
+        return { status: 'unavailable' };
+      }
+      const resolvedTargetId = res.targetId ?? activeTargetId ?? null;
+      const hash = createHash('sha256')
+        .update(JSON.stringify({ targetId: resolvedTargetId, probe }))
+        .digest('hex');
+      return { status: 'ok', hash, targetId: resolvedTargetId };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
   function close(): void {
     const unsub = unsubscribeHostBrowserNavigation;
     unsubscribeHostBrowserNavigation = undefined;
@@ -6017,5 +6068,11 @@ export function createMcpRuntime(options: {
     shellJobManager.close();
   }
 
-  return { executeTool, evaluateBrowserJs, getDesktopFrameSignature, close };
+  return {
+    executeTool,
+    evaluateBrowserJs,
+    getDesktopFrameSignature,
+    getDesktopDomStateSignature,
+    close,
+  };
 }
