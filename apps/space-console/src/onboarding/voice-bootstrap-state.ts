@@ -136,6 +136,88 @@ export function canStartDirectWake(input: {
   return true;
 }
 
+/**
+ * Resolves how an onboarding wizard exit (External MCP, BYOK finish, skip, footer CTA)
+ * should proceed based on runtime readiness:
+ * - `'complete'` when reconfiguring or when the runtime is already ready (or no abyss bootstrap exists).
+ * - `'block'` when not reconfiguring and `directWakeAllowed` is false (`idle`, `checking`, `need_container_cli`, `error`, `needsReboot`).
+ * - `'abyss'` when not reconfiguring, `directWakeAllowed` is true, runtime is not yet ready, and voice bootstrap is available.
+ */
+export function resolveOnboardingExitAction(input: {
+  reconfigureMode: boolean;
+  directWakeAllowed: boolean;
+  isReady: boolean;
+  hasVoiceBootstrap: boolean;
+}): 'block' | 'abyss' | 'complete' {
+  if (input.reconfigureMode) return 'complete';
+  if (!input.directWakeAllowed) return 'block';
+  if (!input.isReady && input.hasVoiceBootstrap) return 'abyss';
+  return 'complete';
+}
+
+/**
+ * Guards persisting `hi0.onboarding.v1.done` and `POST /api/space/voice-bootstrap/complete`
+ * so onboarding completion is only saved in reconfigure mode or once the runtime is ready.
+ */
+export function shouldPersistOnboardingCompletion(input: {
+  reconfigureMode: boolean;
+  waylandReady: boolean;
+  bootstrapRuntimeReady: boolean;
+}): boolean {
+  return Boolean(input.reconfigureMode || input.waylandReady || input.bootstrapRuntimeReady);
+}
+
+type Act0PendingBrainWakeAction =
+  | 'none'
+  | 'clear'
+  | 'wait'
+  | 'wake_abyss'
+  | 'enter_desktop';
+
+/**
+ * Resolves the lifecycle action for a saved Act 0 BYOK brain waiting for `directWakeAllowed`
+ * to resume after initial engine checks complete. Clears stale pending wakes on modal close,
+ * back navigation, reconfigure mode, or engine recovery / error transitions.
+ */
+export function resolveAct0PendingBrainWakeAction(input: {
+  hasPendingWake: boolean;
+  open: boolean;
+  reconfigureMode: boolean;
+  setupStep: string;
+  exiting: boolean;
+  wakingToAbyss: boolean;
+  isReady: boolean;
+  isNeedEngine: boolean;
+  isError: boolean;
+  bootstrap: Act0BootstrapSnapshotLike | null | undefined;
+  wslNeedsReboot?: boolean;
+  directWakeAllowed: boolean;
+  hasVoiceBootstrapHandler: boolean;
+}): Act0PendingBrainWakeAction {
+  if (!input.hasPendingWake) return 'none';
+  if (!input.open || input.reconfigureMode || input.setupStep !== 'byok-brain') {
+    return 'clear';
+  }
+  if (
+    input.isNeedEngine ||
+    input.isError ||
+    input.bootstrap?.phase === 'need_container_cli' ||
+    input.bootstrap?.phase === 'error' ||
+    Boolean(input.bootstrap?.needsReboot || input.wslNeedsReboot)
+  ) {
+    return 'clear';
+  }
+  if (input.exiting || input.wakingToAbyss) {
+    return 'clear';
+  }
+  if (!input.directWakeAllowed) {
+    return 'wait';
+  }
+  return !input.isReady && input.hasVoiceBootstrapHandler
+    ? 'wake_abyss'
+    : 'enter_desktop';
+}
+
 type AbyssBootstrapPollOutcome =
   | { kind: 'recover'; reason: 'need_container_cli' | 'needs_reboot' | 'error' }
   | { kind: 'progress'; ready: boolean; percent: number };

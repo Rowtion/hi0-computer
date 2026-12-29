@@ -1,9 +1,23 @@
+import type { ServerResponse } from 'node:http';
+import {
+  ARTIFACT_CONTENT_SIGNAL,
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  buildArtifactMarkdownHeaders,
+  estimateMarkdownTokens,
+  type ArtifactMarkdownHeaderOptions,
+} from '@hi0/protocol/artifact-markdown';
 import { redactSecretText } from '../redaction.js';
 import type { ArtifactMeta, ArtifactVersionRecord } from './artifact-store.js';
 
-export const ARTIFACT_REFERENCE_FILE = 'agent.md';
-export const ARTIFACT_REFERENCE_ALIAS = 'reference.md';
-export const ARTIFACT_CONTENT_SIGNAL = 'ai-train=no, search=yes, ai-input=yes';
+export {
+  ARTIFACT_CONTENT_SIGNAL,
+  ARTIFACT_REFERENCE_ALIAS,
+  ARTIFACT_REFERENCE_FILE,
+  acceptsMarkdown,
+  estimateMarkdownTokens,
+};
 const MAX_ARTIFACT_REFERENCE_BYTES = 256 * 1024;
 
 export interface ResolvedAgentReference {
@@ -46,69 +60,26 @@ export function sanitizeAgentReferenceMarkdown(raw: string): string {
 }
 
 /**
- * Parses an HTTP `Accept` header per RFC 9110 quality values (`q=0..1`).
- * Returns `true` ONLY when `text/markdown` is explicitly requested with `q > 0`
- * and its quality is >= any explicit `text/html` quality.
+ * Writes a Dual-Surface Artifact Markdown response over Node HTTP using shared protocol headers.
  */
-export function acceptsMarkdown(acceptHeader: string | string[] | undefined): boolean {
-  const raw = Array.isArray(acceptHeader) ? acceptHeader.join(',') : (acceptHeader ?? '');
-  if (!raw || !raw.toLowerCase().includes('text/markdown')) {
-    return false;
-  }
-
-  let markdownQ = -1;
-  let htmlQ = -1;
-
-  for (const part of raw.split(',')) {
-    const segs = part
-      .split(';')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const mediaType = (segs[0] ?? '').toLowerCase();
-    if (!mediaType) continue;
-
-    let q = 1;
-    for (let i = 1; i < segs.length; i += 1) {
-      const m = /^q\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i.exec(segs[i]!);
-      if (m) {
-        const parsed = Number(m[1]);
-        if (Number.isFinite(parsed)) {
-          q = Math.max(0, Math.min(1, parsed));
-        }
-      }
-    }
-
-    if (mediaType === 'text/markdown' || mediaType === 'text/x-markdown') {
-      markdownQ = Math.max(markdownQ, q);
-    } else if (mediaType === 'text/html' || mediaType === 'application/xhtml+xml') {
-      htmlQ = Math.max(htmlQ, q);
-    }
-  }
-
-  return markdownQ > 0 && markdownQ >= htmlQ;
-}
-
-/**
- * Deterministic token count estimate for `X-Markdown-Tokens` (aligned with Cloudflare Markdown for Agents).
- */
-export function estimateMarkdownTokens(markdown: string): number {
-  if (!markdown) return 0;
-  let cjkChars = 0;
-  let otherChars = 0;
-  for (let i = 0; i < markdown.length; i += 1) {
-    const code = markdown.charCodeAt(i);
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0x3040 && code <= 0x30ff) ||
-      (code >= 0xac00 && code <= 0xd7af)
-    ) {
-      cjkChars += 1;
-    } else {
-      otherChars += 1;
-    }
-  }
-  return Math.max(1, Math.ceil(cjkChars * 1.15 + otherChars / 4));
+export function sendArtifactMarkdownResponse(
+  res: ServerResponse,
+  method: string,
+  resolved: Pick<ResolvedAgentReference, 'markdown' | 'tokens' | 'explicit'>,
+  options: Omit<ArtifactMarkdownHeaderOptions, 'tokens' | 'referenceMode' | 'contentLength'>,
+): void {
+  const buf = Buffer.from(resolved.markdown, 'utf8');
+  res.writeHead(
+    200,
+    buildArtifactMarkdownHeaders({
+      ...options,
+      tokens: resolved.tokens,
+      referenceMode: resolved.explicit ? 'authored' : 'synthesized',
+      contentLength: buf.byteLength,
+    }),
+  );
+  if (method.toUpperCase() === 'HEAD') res.end();
+  else res.end(buf);
 }
 
 function decodeHtmlEntities(raw: string): string {

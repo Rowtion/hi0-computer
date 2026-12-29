@@ -19,6 +19,7 @@ export const ESCAPE_LAYER_PRIORITY = {
   ARTIFACT_INSPECTOR: 4248,
   ARTIFACT_WORKBENCH: 4245,
   BROWSER_CONTEXT_MENU: 4240,
+  ARTIFACTS_LIBRARY: 4235,
   DELIVERABLE_MENU: 4220,
   DELIVERABLE_FOCUS: 4210,
   WIDGET_SLOT_PICKER: 4200,
@@ -136,7 +137,7 @@ export function createEscapeStack(
       if (
         top.priority < ESCAPE_LAYER_PRIORITY.DIALOG_MODAL &&
         document.querySelector(
-          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
+          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog):not(.hi0-artlib-backdrop), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
         )
       ) {
         return false;

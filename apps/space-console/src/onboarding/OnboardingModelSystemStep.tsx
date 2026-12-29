@@ -26,6 +26,7 @@ export interface OnboardingModelSystemStepProps {
   active: boolean;
   savedBrain: SavedBrainSummary | null;
   geminiVoiceConfigured: boolean;
+  finishDisabled?: boolean;
   onFinish: () => void;
   onChanged?: () => void;
 }
@@ -39,6 +40,7 @@ export function OnboardingModelSystemStep({
   active,
   savedBrain,
   geminiVoiceConfigured,
+  finishDisabled = false,
   onFinish,
   onChanged,
 }: OnboardingModelSystemStepProps) {
@@ -219,7 +221,7 @@ export function OnboardingModelSystemStep({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const handleFinish = async () => {
-    if (submitting) return;
+    if (submitting || finishDisabled) return;
     setSubmitting(true);
     setSubmitError(null);
 
@@ -316,7 +318,13 @@ export function OnboardingModelSystemStep({
   };
 
   return (
-    <div className="hi0-os-ob__msys">
+    <form
+      className="hi0-os-ob__msys"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        void handleFinish();
+      }}
+    >
       <div className="hi0-os-ob__msys-list">
         {/* Layer 1: Decision & Routing */}
         <div className="hi0-os-ob__msys-row">
@@ -504,14 +512,13 @@ export function OnboardingModelSystemStep({
       ) : null}
 
       <button
-        type="button"
+        type="submit"
         className="hi0-os-ob__email-submit"
-        disabled={submitting}
+        disabled={submitting || finishDisabled}
         data-action="finish-model-system"
-        onClick={() => void handleFinish()}
       >
         {submitting ? t('onboarding.os.ctaSavingKey') : t('onboarding.os.modelSysFinishCta')}
       </button>
-    </div>
+    </form>
   );
 }

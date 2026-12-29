@@ -136,6 +136,7 @@ import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
   evaluateAbyssBootstrapPoll,
+  shouldPersistOnboardingCompletion,
   shouldPersistOnboardingOnPhaseChange,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
@@ -4076,6 +4077,13 @@ export function App() {
       mergedExternalDesktops.length > 0 ||
       mainRunningTaskForStrip !== null);
 
+  const workspaceStripReceded =
+    settingsOpen ||
+    launcherOpen ||
+    activityFullscreenOpen ||
+    Boolean(quickLookPath) ||
+    Boolean(fullscreenWindow);
+
   // Guaranteed Deliverables-First Auto-Open fallback:
   // 1) When the active Task Desktop transitions from running -> idle, refresh Artifacts immediately.
   // 2) Whenever the active Task Desktop has a linked Artifact (not manually toggled to raw stage)
@@ -4633,6 +4641,7 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0WorkspaceStrip
                   visible={workspaceStripVisible}
+                  receded={workspaceStripReceded}
                   activeDesktopId={activeDesktopId}
                   companionOpen={companionDrawerOpen}
                   companionDockSide={desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right'}
@@ -4685,6 +4694,8 @@ export function App() {
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
                   artifacts={artifactsList}
+                  companionOpen={companionDrawerOpen}
+                  companionSide={companionSide}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
                   onCreateNew={() => openTextVenue()}
@@ -4723,6 +4734,7 @@ export function App() {
                   artifactsBySessionId={imArtifactsBySessionId}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
+                  onDismissError={() => managedActions.clearError()}
                   onOpenChange={setCompanionDrawerOpen}
                   onOpenLinkedArtifact={(artifactId, meta) => {
                     openArtifactWorkbench(artifactId, meta);
@@ -5808,16 +5820,10 @@ export function App() {
                 return managedActions.refreshStatus();
               }}
               onComplete={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
+                  try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
+                  void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
                 }
-                void hubFetch('/api/space/voice-bootstrap/complete', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ completedAt: new Date().toISOString() }),
-                }).catch(() => null);
                 if (typeof window !== 'undefined') {
                   const cleaned = stripOnboardingQueryParam(window.location.href);
                   if (cleaned) {
@@ -5845,10 +5851,18 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (
+                  shouldPersistOnboardingCompletion({
+                    reconfigureMode: onboardingStepReq.reconfigure,
+                    waylandReady,
+                    bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
+                  })
+                ) {
+                  try {
+                    localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                  } catch {
+                    // Ignore
+                  }
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);

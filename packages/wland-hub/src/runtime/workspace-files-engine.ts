@@ -1,10 +1,5 @@
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  statSync,
-} from 'node:fs';
+import { existsSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import type { ErrorCode, ToolResponse } from '@hi0/protocol';
 import {
@@ -13,17 +8,43 @@ import {
   type FileEditOperation,
 } from '../file-edit.js';
 import type { McpAppHostProfile } from '../mcp-app.js';
-import { isPathEqualOrInside, realpathCanonical, trimIncompleteUtf8Tail } from '../platform.js';
+import {
+  isPathEqualOrInside,
+  realpathCanonical,
+  realpathCanonicalAsync,
+  trimIncompleteUtf8Tail,
+} from '../platform.js';
 import {
   resolveHostPathMapping,
   resolveSafeSpacePathWithRoot,
-  safeCopyNoFollow,
-  safeMkdirNoFollow,
-  safeReadFileNoFollow,
-  safeWriteFileNoFollow,
+  safeCopyNoFollowAsync,
+  safeMkdirNoFollowAsync,
+  safeReadFileNoFollowAsync,
+  safeWriteFileNoFollowAsync,
   type LinkedHostFolder,
 } from '../space-config.js';
 
+const MAX_CACHED_WORKSPACE_ROOTS = 1_024;
+const ensuredWorkspaceRoots = new Set<string>();
+
+async function ensureWorkspaceRootAsync(wsRoot: string): Promise<void> {
+  const resolvedRoot = resolve(wsRoot);
+  if (ensuredWorkspaceRoots.has(resolvedRoot)) return;
+  await fsPromises.mkdir(resolvedRoot, { recursive: true });
+  if (ensuredWorkspaceRoots.size >= MAX_CACHED_WORKSPACE_ROOTS) {
+    ensuredWorkspaceRoots.clear();
+  }
+  ensuredWorkspaceRoots.add(resolvedRoot);
+}
+
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await fsPromises.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function createActionBlockedError(message: string): Error & { code: 'ACTION_BLOCKED' } {
   const err = new Error(message) as Error & { code: 'ACTION_BLOCKED' };
@@ -31,7 +52,7 @@ function createActionBlockedError(message: string): Error & { code: 'ACTION_BLOC
   return err;
 }
 
-function canonicalizeForMountCompare(p: string): string {
+function canonicalizeForMountCompareSync(p: string): string {
   const abs = resolve(p);
   let cur = abs;
   const suffix: string[] = [];
@@ -52,15 +73,16 @@ function canonicalizeForMountCompare(p: string): string {
   return abs;
 }
 
-function assertMountWritable(
+function assertMountWritableSync(
   resolvedTarget: string,
   rawPath: string,
   linkedFolders: readonly LinkedHostFolder[],
 ): void {
-  const canonTarget = canonicalizeForMountCompare(resolvedTarget);
-  for (const folder of linkedFolders) {
-    if (!folder.readOnly) continue;
-    const canonFolder = canonicalizeForMountCompare(folder.hostPath);
+  const readOnlyFolders = linkedFolders.filter((f) => f.readOnly);
+  if (readOnlyFolders.length === 0) return;
+  const canonTarget = canonicalizeForMountCompareSync(resolvedTarget);
+  for (const folder of readOnlyFolders) {
+    const canonFolder = canonicalizeForMountCompareSync(folder.hostPath);
     if (
       isPathEqualOrInside(resolvedTarget, folder.hostPath) ||
       isPathEqualOrInside(canonTarget, canonFolder)
@@ -72,12 +94,60 @@ function assertMountWritable(
   }
 }
 
-function resolveSafeWorkspaceTarget(
+async function canonicalizeForMountCompare(p: string): Promise<string> {
+  const abs = resolve(p);
+  let cur = abs;
+  const suffix: string[] = [];
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      await fsPromises.lstat(cur);
+      try {
+        const real = await realpathCanonicalAsync(cur);
+        return suffix.length > 0 ? join(real, ...suffix.reverse()) : real;
+      } catch (realErr) {
+        if ((realErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          break;
+        }
+      }
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        break;
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    suffix.push(basename(cur));
+    cur = parent;
+  }
+  return abs;
+}
+
+async function assertMountWritable(
+  resolvedTarget: string,
+  rawPath: string,
+  linkedFolders: readonly LinkedHostFolder[],
+): Promise<void> {
+  const readOnlyFolders = linkedFolders.filter((f) => f.readOnly);
+  if (readOnlyFolders.length === 0) return;
+  const canonTarget = await canonicalizeForMountCompare(resolvedTarget);
+  for (const folder of readOnlyFolders) {
+    const canonFolder = await canonicalizeForMountCompare(folder.hostPath);
+    if (
+      isPathEqualOrInside(resolvedTarget, folder.hostPath) ||
+      isPathEqualOrInside(canonTarget, canonFolder)
+    ) {
+      throw createActionBlockedError(
+        `Cannot modify read-only linked folder "${folder.name}" (${rawPath})`,
+      );
+    }
+  }
+}
+
+function resolveWorkspaceTargetRaw(
   baseDir: string,
   relPath: string,
   linkedFolders: readonly LinkedHostFolder[] = [],
-  options?: { requireWritable?: boolean },
-): { target: string; boundaryRoot: string } {
+): { target: string; boundaryRoot: string; trimmed: string } {
   const trimmed = relPath.trim();
   let resolved: { target: string; boundaryRoot: string };
 
@@ -93,11 +163,41 @@ function resolveSafeWorkspaceTarget(
   } else {
     resolved = resolveSafeSpacePathWithRoot(baseDir, relPath, linkedFolders);
   }
+  return { ...resolved, trimmed };
+}
 
+function resolveSafeWorkspaceTargetSync(
+  baseDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  options?: { requireWritable?: boolean },
+): { target: string; boundaryRoot: string } {
+  const { target, boundaryRoot, trimmed } = resolveWorkspaceTargetRaw(
+    baseDir,
+    relPath,
+    linkedFolders,
+  );
   if (options?.requireWritable) {
-    assertMountWritable(resolved.target, trimmed || relPath, linkedFolders);
+    assertMountWritableSync(target, trimmed || relPath, linkedFolders);
   }
-  return resolved;
+  return { target, boundaryRoot };
+}
+
+async function resolveSafeWorkspaceTargetAsync(
+  baseDir: string,
+  relPath: string,
+  linkedFolders: readonly LinkedHostFolder[] = [],
+  options?: { requireWritable?: boolean },
+): Promise<{ target: string; boundaryRoot: string }> {
+  const { target, boundaryRoot, trimmed } = resolveWorkspaceTargetRaw(
+    baseDir,
+    relPath,
+    linkedFolders,
+  );
+  if (options?.requireWritable) {
+    await assertMountWritable(target, trimmed || relPath, linkedFolders);
+  }
+  return { target, boundaryRoot };
 }
 
 export function resolveSafeWorkspacePath(
@@ -106,7 +206,7 @@ export function resolveSafeWorkspacePath(
   linkedFolders: readonly LinkedHostFolder[] = [],
   options?: { requireWritable?: boolean },
 ): string {
-  return resolveSafeWorkspaceTarget(baseDir, relPath, linkedFolders, options).target;
+  return resolveSafeWorkspaceTargetSync(baseDir, relPath, linkedFolders, options).target;
 }
 
 export async function executeWorkspaceFilesTool(params: {
@@ -145,7 +245,7 @@ export async function executeWorkspaceFilesTool(params: {
   ) => ToolResponse<never>;
 }): Promise<ToolResponse<unknown>> {
   const { wsRoot, input, linkedFolders, requestHostFolderLink, makeOk, makeFail } = params;
-  mkdirSync(wsRoot, { recursive: true });
+  await ensureWorkspaceRootAsync(wsRoot);
   const action = typeof input.action === 'string' ? input.action : 'list';
   const rel = typeof input.path === 'string' ? input.path : '';
 
@@ -238,19 +338,24 @@ export async function executeWorkspaceFilesTool(params: {
 
     const requiresWriteOnTarget =
       action === 'write' || action === 'edit' || action === 'mkdir';
-    const { target, boundaryRoot } = resolveSafeWorkspaceTarget(wsRoot, rel, linkedFolders, {
-      requireWritable: requiresWriteOnTarget,
-    });
+    const { target, boundaryRoot } = await resolveSafeWorkspaceTargetAsync(
+      wsRoot,
+      rel,
+      linkedFolders,
+      {
+        requireWritable: requiresWriteOnTarget,
+      },
+    );
 
     if (action === 'list') {
-      const entries = readdirSync(target, { withFileTypes: true }).map((d) => ({
+      const entries = (await fsPromises.readdir(target, { withFileTypes: true })).map((d) => ({
         name: d.name,
         type: d.isDirectory() ? 'directory' : 'file',
       }));
       return makeOk({ path: rel || '/workspace', entries });
     }
     if (action === 'stat') {
-      const st = statSync(target);
+      const st = await fsPromises.stat(target);
       return makeOk({
         path: rel,
         size: st.size,
@@ -268,12 +373,14 @@ export async function executeWorkspaceFilesTool(params: {
       };
       const imgMime = IMAGE_MIMES[extname(target).toLowerCase()];
       if (imgMime) {
-        const lst = lstatSync(target);
+        const lst = await fsPromises.lstat(target);
         if (lst.isSymbolicLink()) {
           throw createActionBlockedError(`Refusing to read symbolic link: ${rel}`);
         }
         if (lst.isFile() && lst.size <= 4 * 1024 * 1024) {
-          const { data: raw } = safeReadFileNoFollow(target, { maxBytes: 4 * 1024 * 1024 });
+          const { data: raw } = await safeReadFileNoFollowAsync(target, {
+            maxBytes: 4 * 1024 * 1024,
+          });
           return makeOk({
             path: rel,
             kind: 'image',
@@ -284,7 +391,9 @@ export async function executeWorkspaceFilesTool(params: {
         }
       }
       const maxBytes = Math.max(1, Math.min(Number(input.maxBytes ?? 65536), 512_000));
-      const { data: sliced, stats: st, truncated } = safeReadFileNoFollow(target, { maxBytes });
+      const { data: sliced, stats: st, truncated } = await safeReadFileNoFollowAsync(target, {
+        maxBytes,
+      });
       const safeUtf8 = truncated ? trimIncompleteUtf8Tail(sliced) : sliced;
       return makeOk({
         path: rel,
@@ -313,7 +422,7 @@ export async function executeWorkspaceFilesTool(params: {
       let overwroteLargeFile = false;
       if (!append) {
         try {
-          const existingStat = lstatSync(target);
+          const existingStat = await fsPromises.lstat(target);
           if (existingStat.isSymbolicLink()) {
             return makeFail('ACTION_BLOCKED', `Refusing to write through symbolic link: ${rel}`);
           }
@@ -341,8 +450,8 @@ export async function executeWorkspaceFilesTool(params: {
           }
         }
       }
-      safeMkdirNoFollow(dirname(target), boundaryRoot);
-      safeWriteFileNoFollow(target, buf, { append, boundaryRoot });
+      await safeMkdirNoFollowAsync(dirname(target), boundaryRoot);
+      await safeWriteFileNoFollowAsync(target, buf, { append, boundaryRoot });
       return makeOk({
         path: rel,
         bytes: buf.length,
@@ -354,7 +463,7 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files edit');
       }
-      if (!existsSync(target)) {
+      if (!(await pathExistsAsync(target))) {
         return makeFail('ACTION_BLOCKED', `Target file does not exist: ${rel}`);
       }
       const rawEdits: FileEditOperation[] = [];
@@ -381,7 +490,7 @@ export async function executeWorkspaceFilesTool(params: {
           'workspace_files edit requires edits: [{ oldText, newText }] or oldText/newText.',
         );
       }
-      const { data: originalBuf } = safeReadFileNoFollow(target);
+      const { data: originalBuf } = await safeReadFileNoFollowAsync(target);
       const original = originalBuf.toString('utf8');
       const applied = applyTargetedFileEdits(original, rawEdits);
       if (!applied.ok || applied.content === undefined) {
@@ -392,7 +501,7 @@ export async function executeWorkspaceFilesTool(params: {
         return makeFail('ACTION_BLOCKED', syntaxErr);
       }
       const outBuf = Buffer.from(applied.content, 'utf8');
-      safeWriteFileNoFollow(target, outBuf, { boundaryRoot });
+      await safeWriteFileNoFollowAsync(target, outBuf, { boundaryRoot });
       return makeOk({
         path: rel,
         edited: true,
@@ -405,7 +514,7 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim()) {
         return makeFail('ACTION_BLOCKED', 'path is required for workspace_files mkdir');
       }
-      safeMkdirNoFollow(target, boundaryRoot);
+      await safeMkdirNoFollowAsync(target, boundaryRoot);
       return makeOk({
         path: rel,
         created: true,
@@ -416,16 +525,14 @@ export async function executeWorkspaceFilesTool(params: {
       if (!rel.trim() || !destRel) {
         return makeFail('ACTION_BLOCKED', 'path and destPath are required for workspace_files copy');
       }
-      if (!existsSync(target)) {
+      if (!(await pathExistsAsync(target))) {
         return makeFail('ACTION_BLOCKED', `Source path does not exist: ${rel}`);
       }
-      const { target: destTarget, boundaryRoot: destBoundaryRoot } = resolveSafeWorkspaceTarget(
-        wsRoot,
-        destRel,
-        linkedFolders,
-        { requireWritable: true },
-      );
-      safeCopyNoFollow(target, destTarget, { destBoundaryRoot });
+      const { target: destTarget, boundaryRoot: destBoundaryRoot } =
+        await resolveSafeWorkspaceTargetAsync(wsRoot, destRel, linkedFolders, {
+          requireWritable: true,
+        });
+      await safeCopyNoFollowAsync(target, destTarget, { destBoundaryRoot });
       return makeOk({
         path: rel,
         destPath: destRel,

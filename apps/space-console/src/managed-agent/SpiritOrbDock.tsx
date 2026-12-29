@@ -520,7 +520,7 @@ export function SpiritOrbDock({
   );
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [abyssComposerOpen, setAbyssComposerOpen] = useState(false);
-  const sentBubbleDeliveredTimerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
   const sentBubbleClearTimerRef = useRef<number | null>(null);
   const replyAutoFadeTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
@@ -1429,9 +1429,6 @@ export function SpiritOrbDock({
         if (hoverLeaveTimerRef.current !== null) {
           window.clearTimeout(hoverLeaveTimerRef.current);
         }
-        if (sentBubbleDeliveredTimerRef.current !== null) {
-          window.clearTimeout(sentBubbleDeliveredTimerRef.current);
-        }
         if (sentBubbleClearTimerRef.current !== null) {
           window.clearTimeout(sentBubbleClearTimerRef.current);
         }
@@ -2117,12 +2114,12 @@ export function SpiritOrbDock({
   );
 
   const submitWithMode = useCallback(
-    (overrideMode?: ManagedInputMode) => {
+    async (overrideMode?: ManagedInputMode) => {
       if (!configured) {
         onOpenAgentSettings();
         return;
       }
-      if (hasUploadingFiles || hasFailedAttachments) return;
+      if (submittingRef.current || hasUploadingFiles || hasFailedAttachments) return;
       const readyFiles = pendingFiles.filter((f) => !f.uploading && f.status !== 'error');
       const trimmed = draft.trim();
       const snippets = pendingSnippets;
@@ -2140,9 +2137,6 @@ export function SpiritOrbDock({
         ...readyFiles.map((f) => f.path),
         ...pendingImages.map((img) => img.workspacePath).filter((p): p is string => Boolean(p)),
       ];
-      setDraft('');
-      clearAttachments();
-      setPendingSnippets([]);
 
       if (
         bootstrapPhase === 'abyss' &&
@@ -2154,6 +2148,9 @@ export function SpiritOrbDock({
         snippets.length === 0
       ) {
         if (liveVoice.sendTextTurn(trimmed, { muteReplyAudio: liveVoice.silentMode })) {
+          setDraft('');
+          clearAttachments();
+          setPendingSnippets([]);
           return;
         }
       }
@@ -2200,9 +2197,10 @@ export function SpiritOrbDock({
           ? `${baseText}\n\n[Workspace input files: ${attachedPaths.join(', ')}]`
           : baseText;
 
-      // Launch brief upward-floating delivered bubble feedback right off the capsule/orb, then evaporate
+      // Launch brief upward-floating bubble right off the capsule/orb; confirm delivery only after server ack
+      let bubbleId: string | null = null;
       if (stage !== 'panel') {
-        const bubbleId = `sent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        bubbleId = `sent_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const totalSnippetChars = snippets.reduce((sum, item) => sum + item.charCount, 0);
         const bubbleLabel =
           trimmed ||
@@ -2211,13 +2209,9 @@ export function SpiritOrbDock({
             : readyFiles.length > 0
               ? readyFiles.map((f) => f.name).join(', ')
               : t('managed.orb.imagePromptFallback'));
-        if (typeof window !== 'undefined') {
-          if (sentBubbleDeliveredTimerRef.current !== null) {
-            window.clearTimeout(sentBubbleDeliveredTimerRef.current);
-          }
-          if (sentBubbleClearTimerRef.current !== null) {
-            window.clearTimeout(sentBubbleClearTimerRef.current);
-          }
+        if (typeof window !== 'undefined' && sentBubbleClearTimerRef.current !== null) {
+          window.clearTimeout(sentBubbleClearTimerRef.current);
+          sentBubbleClearTimerRef.current = null;
         }
         setSentBubble({
           id: bubbleId,
@@ -2225,24 +2219,55 @@ export function SpiritOrbDock({
           attachmentCount: imgs.length + readyFiles.length + (trimmed ? snippets.length : 0),
           delivered: false,
         });
+      }
+
+      submittingRef.current = true;
+      let delivered = false;
+      try {
+        const result = await onSendPrompt(finalPromptText, resolvedMode, {
+          sessionId: session?.id ?? null,
+          ...(imgs.length > 0 ? { images: imgs } : {}),
+        });
+        delivered = result != null && result !== false;
+      } catch {
+        delivered = false;
+      } finally {
+        submittingRef.current = false;
+      }
+
+      if (!delivered) {
+        if (bubbleId) {
+          setSentBubble((prev) => (prev && prev.id === bubbleId ? null : prev));
+        }
+        setTransientStepError(true);
         if (typeof window !== 'undefined') {
-          sentBubbleDeliveredTimerRef.current = window.setTimeout(() => {
-            sentBubbleDeliveredTimerRef.current = null;
-            setSentBubble((prev) =>
-              prev && prev.id === bubbleId ? { ...prev, delivered: true } : prev,
-            );
-          }, 180);
+          if (transientErrTimerRef.current !== null) {
+            window.clearTimeout(transientErrTimerRef.current);
+          }
+          transientErrTimerRef.current = window.setTimeout(() => {
+            transientErrTimerRef.current = null;
+            setTransientStepError(false);
+          }, 1_550);
+        }
+        return;
+      }
+
+      setDraft('');
+      clearAttachments();
+      setPendingSnippets([]);
+      if (bubbleId) {
+        const confirmedBubbleId = bubbleId;
+        setSentBubble((prev) =>
+          prev && prev.id === confirmedBubbleId ? { ...prev, delivered: true } : prev,
+        );
+        if (typeof window !== 'undefined') {
           sentBubbleClearTimerRef.current = window.setTimeout(() => {
             sentBubbleClearTimerRef.current = null;
-            setSentBubble((prev) => (prev && prev.id === bubbleId ? null : prev));
-          }, 1050);
+            setSentBubble((prev) => (prev && prev.id === confirmedBubbleId ? null : prev));
+          }, 870);
         }
       }
 
-      void onSendPrompt(finalPromptText, resolvedMode, {
-        sessionId: session?.id ?? null,
-        ...(imgs.length > 0 ? { images: imgs } : {}),
-      });
       if (
         bootstrapPhase === 'docked_missions' ||
         (bootstrapPhase === 'abyss' &&
@@ -2635,15 +2660,9 @@ export function SpiritOrbDock({
   useEffect(() => {
     if (!sentBubble) return;
     if (ephemeralReply) {
-      if (typeof window !== 'undefined') {
-        if (sentBubbleDeliveredTimerRef.current !== null) {
-          window.clearTimeout(sentBubbleDeliveredTimerRef.current);
-          sentBubbleDeliveredTimerRef.current = null;
-        }
-        if (sentBubbleClearTimerRef.current !== null) {
-          window.clearTimeout(sentBubbleClearTimerRef.current);
-          sentBubbleClearTimerRef.current = null;
-        }
+      if (typeof window !== 'undefined' && sentBubbleClearTimerRef.current !== null) {
+        window.clearTimeout(sentBubbleClearTimerRef.current);
+        sentBubbleClearTimerRef.current = null;
       }
       setSentBubble(null);
     }
