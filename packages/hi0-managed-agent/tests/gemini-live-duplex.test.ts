@@ -2454,11 +2454,24 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
     };
 
+    const waitForSmokeWorkerPids = async (
+      predicate: (pids: number[]) => boolean,
+      timeoutMs = 500,
+    ): Promise<number[]> => {
+      const deadline = Date.now() + timeoutMs;
+      let latest = await listSmokeWorkerPids();
+      while (!predicate(latest) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        latest = await listSmokeWorkerPids();
+      }
+      return latest;
+    };
+
     try {
       disposeSmokeTestWorkerPool();
 
       // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
-      //    single checkout maintains 2 workers while keeping 1 pre-warmed worker ready
+      //    single checkout maintains 2 workers via deferred refill while keeping 1 pre-warmed worker ready
       warmSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 200));
 
@@ -2485,11 +2498,16 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
 
       let firstRefillPids: number[] = [];
       if (process.platform !== 'win32') {
-        const afterFirstPids = await listSmokeWorkerPids();
+        const afterFirstPids = await waitForSmokeWorkerPids(
+          (pids) =>
+            pids.length === 2 &&
+            pids.filter((pid) => initialStandbyPids.includes(pid)).length === 1,
+          120,
+        );
         assert.equal(
           afterFirstPids.length,
           2,
-          `Expected synchronous refill to maintain 2 standby workers after first checkout, found: ${afterFirstPids.join(', ')}`,
+          `Expected deferred refill to maintain 2 standby workers after first checkout, found: ${afterFirstPids.join(', ')}`,
         );
         const remainingInitialAfterFirst = initialStandbyPids.filter((pid) =>
           afterFirstPids.includes(pid),
@@ -2509,6 +2527,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
 
       // 2. Back-to-back checkout within the burst window stays isolated, prefers the remaining
       //    ready pre-warmed worker over the newly spawned refill worker, and scales pool up to 6
+      //    via staggered deferred refills
       const verifierHtml = [
         '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
         '<script>',
@@ -2522,11 +2541,16 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.equal(verifierCheck.ok, true, verifierCheck.error);
 
       if (process.platform !== 'win32') {
-        const afterSecondPids = await listSmokeWorkerPids();
+        const afterSecondPids = await waitForSmokeWorkerPids(
+          (pids) =>
+            pids.length === 6 &&
+            initialStandbyPids.every((pid) => !pids.includes(pid)),
+          600,
+        );
         assert.equal(
           afterSecondPids.length,
           6,
-          `Expected rapid burst checkout to scale standby pool to max size 6, found: ${afterSecondPids.join(', ')}`,
+          `Expected rapid burst checkout to scale standby pool to max size 6 via staggered refills, found: ${afterSecondPids.join(', ')}`,
         );
         const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
           afterSecondPids.includes(pid),
@@ -2549,11 +2573,18 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       const spacedCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
       assert.equal(spacedCheck.ok, true, spacedCheck.error);
       if (process.platform !== 'win32') {
-        const afterSpacedPids = await listSmokeWorkerPids();
+        const afterSpacedPids = await waitForSmokeWorkerPids((pids) => pids.length === 5, 300);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        const afterSpacedSettledPids = await listSmokeWorkerPids();
         assert.equal(
           afterSpacedPids.length,
           5,
           `Expected spaced checkout after burst window to reset refill target to 2 without refilling back to 6, found: ${afterSpacedPids.join(', ')}`,
+        );
+        assert.equal(
+          afterSpacedSettledPids.length,
+          5,
+          `Expected no delayed replacement spawn after spaced checkout, found: ${afterSpacedSettledPids.join(', ')}`,
         );
       }
 
@@ -2575,7 +2606,8 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.match(r2.error ?? '', /script line 2/);
       assert.equal(r3.ok, true);
 
-      // 5. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
+      // 5. Zero leftover standby or exiting worker processes after disposeSmokeTestWorkerPool(),
+      //    and queued staggered refill timers are cancelled cleanly
       warmSmokeTestWorkerPool();
       disposeSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2586,6 +2618,67 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
           leftoverWorkers.length,
           0,
           `Expected zero leftover smoke-test workers after disposeSmokeTestWorkerPool(), found: ${leftoverWorkers.join(', ')}`,
+        );
+      }
+    } finally {
+      disposeSmokeTestWorkerPool();
+    }
+  });
+
+  it('smokeTestInteractiveHtmlApp defers burst refills without blocking checkout, resolves on stdout frame, and cancels pending refill timers and exiting workers on disposal', async () => {
+    const listSmokeWorkerPids = async (): Promise<number[]> => {
+      const psOutput = await new Promise<string>((resolve) => {
+        execFile(
+          'ps',
+          ['-ww', '-A', '-o', 'pid=,ppid=,args='],
+          { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+          (_err, stdout) => {
+            resolve(stdout ?? '');
+          },
+        );
+      });
+      return psOutput
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((trimmed) => {
+          if (!trimmed) return false;
+          const parts = trimmed.split(/\s+/);
+          const ppid = Number(parts[1]);
+          return ppid === process.pid && trimmed.includes('hi0-smoke-bootstrap.js');
+        })
+        .map((trimmed) => Number(trimmed.split(/\s+/)[0]));
+    };
+
+    try {
+      disposeSmokeTestWorkerPool();
+      warmSmokeTestWorkerPool();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      const okHtml =
+        '<!DOCTYPE html><html><body><div id="app"></div><script>document.getElementById("app").textContent = "ready";</script></body></html>';
+      const errHtml =
+        '<!DOCTYPE html><html><body><script>throw new RangeError("frame-delimited error");</script></body></html>';
+
+      // Two back-to-back checkouts trigger burst refill (target 6) asynchronously.
+      // Calling disposeSmokeTestWorkerPool() immediately must cancel queued staggered refill
+      // timers and terminate any exiting workers so zero workers spawn or linger afterwards.
+      const res1 = await smokeTestInteractiveHtmlApp(okHtml);
+      assert.equal(res1.ok, true, res1.error);
+      const res2 = await smokeTestInteractiveHtmlApp(errHtml);
+      assert.equal(res2.ok, false);
+      assert.match(res2.error ?? '', /RangeError: frame-delimited error/);
+
+      // Immediately dispose right after burst checkout before staggered refills finish
+      disposeSmokeTestWorkerPool();
+
+      // Wait longer than the full staggered refill window (5 * 15ms = 75ms) to confirm no late spawns
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      if (process.platform !== 'win32') {
+        const leftover = await listSmokeWorkerPids();
+        assert.equal(
+          leftover.length,
+          0,
+          `Expected disposeSmokeTestWorkerPool() right after burst checkout to cancel refill timers and kill exiting workers, found: ${leftover.join(', ')}`,
         );
       }
     } finally {
