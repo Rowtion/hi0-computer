@@ -1109,6 +1109,7 @@ export function App() {
   const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [spaceInitialized, setSpaceInitialized] = useState(false);
+  const spaceInitializedRef = useRef(false);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
@@ -1284,6 +1285,7 @@ export function App() {
       if (cancelled || !data?.ok) return;
       if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
       const initialized = Boolean(data.initialized);
+      spaceInitializedRef.current = initialized;
       setSpaceInitialized(initialized);
       if (!initialized) {
         setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
@@ -3266,7 +3268,7 @@ export function App() {
   );
 
   const filteredLauncherApps = useMemo(() => {
-    const base = filterLauncherApps(apps, 'all', searchQuery);
+    const base = filterLauncherApps(apps, searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
     const settingsTitle = t('catalog.app.settings');
@@ -3333,6 +3335,23 @@ export function App() {
     setOsOnboardingOpen(true);
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
+
+  const handleOpenAgentSettingsFromOrb = useCallback(() => {
+    if (voiceBootstrapPhaseRef.current !== 'inactive') {
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+        onboardingWakeExitTimerRef.current = null;
+      }
+      spiritOrbDockRef.current?.stopBootstrapVoice();
+      voiceBootstrapPhaseRef.current = 'inactive';
+      setVoiceBootstrapPhase('inactive');
+    }
+    if (managedAgent.configured) {
+      openSettingsAt('agent');
+    } else {
+      openOnboardingSetup('login');
+    }
+  }, [managedAgent.configured, openOnboardingSetup, openSettingsAt]);
 
   // Track real runtime readiness while in Act 1 (`abyss`) via pushed `/ws/control` readiness
   // events (with `/api/system/bootstrap` HTTP polling as fallback when disconnected) so
@@ -3492,6 +3511,7 @@ export function App() {
 
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
+      if (!spaceInitializedRef.current) return;
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3515,6 +3535,7 @@ export function App() {
       onboardingWakeExitTimerRef.current = window.setTimeout(
         () => {
           onboardingWakeExitTimerRef.current = null;
+          if (!spaceInitializedRef.current) return;
           setOsOnboardingOpen(false);
           setOnboardingDefaultDir(null);
         },
@@ -4550,7 +4571,7 @@ export function App() {
       }
       onContextMenu={handleDesktopContextMenu}
     >
-      {!setupModalOpen ? (
+      {!setupModalOpen && !onboardingChecking ? (
         <a
           href="#hi0-main-content"
           className="hi0-skip-link"
@@ -4561,22 +4582,26 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
-      <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+      {!onboardingChecking ? (
+        <>
+          <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
+          <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+        </>
+      ) : null}
 
       <div
-        id={setupModalOpen ? undefined : 'hi0-main-content'}
-        role={setupModalOpen ? undefined : 'main'}
+        id={setupModalOpen || onboardingChecking ? undefined : 'hi0-main-content'}
+        role={setupModalOpen || onboardingChecking ? undefined : 'main'}
         className="hi0-desktop-main"
-        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
-        tabIndex={setupModalOpen ? undefined : -1}
-        aria-hidden={setupModalOpen || undefined}
-        inert={setupModalOpen ? true : undefined}
+        aria-label={setupModalOpen || onboardingChecking ? undefined : 'Hi0 Computer workspace'}
+        tabIndex={setupModalOpen || onboardingChecking ? undefined : -1}
+        aria-hidden={setupModalOpen || onboardingChecking || undefined}
+        inert={setupModalOpen || onboardingChecking ? true : undefined}
       >
-        {!setupModalOpen ? (
+        {!setupModalOpen && !onboardingChecking ? (
           <VisuallyHidden as="h1">{t('shell.desktopHeading')}</VisuallyHidden>
         ) : null}
-        {!setupModalOpen && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
+        {!setupModalOpen && !onboardingChecking && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
 
         {/* Layer 0.5: Hi0 Material Design 3 Navigation Rail, Companion Sheet & Artifacts Library */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
@@ -4600,7 +4625,7 @@ export function App() {
                   onCloseTaskDesktop={handleCloseTaskDesktop}
                   onCancelTask={(sid) => void managedActions.cancel(sid)}
                   onAnswerQuestion={(requestId, answers, action, sid) =>
-                    void managedActions.answerQuestion(requestId, answers, action, sid)
+                    managedActions.answerQuestion(requestId, answers, action, sid)
                   }
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
@@ -4737,6 +4762,7 @@ export function App() {
                 <DesktopWidgetLayer
                   widgets={desktopCustom.widgets}
                   receded={
+                    companionDrawerOpen ||
                     browserCanvasSummary.stageVisible ||
                     browserCanvasSummary.overviewActive ||
                     activityFullscreenOpen ||
@@ -5720,6 +5746,8 @@ export function App() {
         </SurfaceErrorBoundary>
       ) : null}
 
+      {onboardingChecking ? <ModalSuspenseFallback variant="fullscreen" /> : null}
+
       {setupModalOpen ? (
         <SurfaceErrorBoundary
           surfaceName={t('onboarding.os.cardTitle')}
@@ -5733,7 +5761,7 @@ export function App() {
             void managedActions.refreshStatus();
           }}
         >
-          <Suspense fallback={<ModalSuspenseFallback />}>
+          <Suspense fallback={<ModalSuspenseFallback variant="fullscreen" />}>
             <Hi0Onboarding
               open
               workspaceDir={workspaceDir}
@@ -5743,6 +5771,7 @@ export function App() {
               initialStep={onboardingStepReq.step}
               stepSeq={onboardingStepReq.seq}
               onSpaceInitialized={(dir) => {
+                spaceInitializedRef.current = true;
                 setSpaceInitialized(true);
                 setOsOnboardingOpen(true);
                 setOnboardingDefaultDir(null);
@@ -5976,9 +6005,7 @@ export function App() {
           }
           setCompanionDrawerOpen(true);
         }}
-        onOpenAgentSettings={() =>
-          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
-        }
+        onOpenAgentSettings={handleOpenAgentSettingsFromOrb}
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
     </SurfaceErrorBoundary>

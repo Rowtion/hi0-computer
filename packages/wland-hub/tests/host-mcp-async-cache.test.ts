@@ -328,3 +328,156 @@ test('GET /api/mcp/clients performs zero sync FS calls on steady-state polls and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('HostMcpRegistry sync listClients and async listClientsAsync produce identical HostMcpClientStatus for connected, stale, broken-path, and unconfigured clients', async () => {
+  const tmp = fs.mkdtempSync(join(tmpdir(), 'hi0-host-mcp-parity-'));
+  try {
+    const validStdioCommand = join(tmp, 'bin', 'node');
+    const validStdioScript = join(tmp, 'bin', 'stdio.js');
+    fs.mkdirSync(join(tmp, 'bin'), { recursive: true });
+    fs.writeFileSync(validStdioCommand, '#!/bin/sh\n');
+    fs.writeFileSync(validStdioScript, '// stdio entry\n');
+
+    const token = 'hi0_u_parity_token';
+
+    // 1. Connected HTTP client (claude-code) with live handshake
+    fs.writeFileSync(
+      join(tmp, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          hi0: {
+            type: 'http',
+            url: 'http://127.0.0.1:1108/mcp?user=claude-code',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      }),
+    );
+
+    // 2. Connected stdio TOML client (codex)
+    fs.mkdirSync(join(tmp, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      join(tmp, '.codex', 'config.toml'),
+      [
+        '[mcp_servers.hi0]',
+        `command = ${JSON.stringify(validStdioCommand)}`,
+        `args = [${JSON.stringify(validStdioScript)}]`,
+        '',
+        '[mcp_servers.hi0.env]',
+        'HI0_HUB_URL = "http://127.0.0.1:1108"',
+        'HI0_USER = "codex"',
+        `HI0_TOKEN = ${JSON.stringify(token)}`,
+        '',
+      ].join('\n'),
+    );
+
+    // 3. Stale HTTP client (cursor) pointing to an outdated port
+    fs.mkdirSync(join(tmp, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      join(tmp, '.cursor', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          hi0: {
+            url: 'http://127.0.0.1:17700/mcp?user=cursor',
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        },
+      }),
+    );
+
+    // 4. Stale HTTP client (opencode) with wrong Bearer token
+    fs.mkdirSync(join(tmp, '.config', 'opencode'), { recursive: true });
+    fs.writeFileSync(
+      join(tmp, '.config', 'opencode', 'opencode.json'),
+      JSON.stringify({
+        mcp: {
+          hi0: {
+            type: 'remote',
+            url: 'http://127.0.0.1:1108/mcp?user=opencode',
+            headers: { Authorization: 'Bearer wrong_token' },
+          },
+        },
+      }),
+    );
+
+    // 5. Broken-path stdio client (antigravity) with non-existent absolute script path
+    fs.mkdirSync(join(tmp, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(
+      join(tmp, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          hi0: {
+            command: validStdioCommand,
+            args: [join(tmp, 'missing', 'old-stdio.js')],
+            env: {
+              HI0_HUB_URL: 'http://127.0.0.1:1108',
+              HI0_USER: 'antigravity',
+              HI0_TOKEN: token,
+            },
+          },
+        },
+      }),
+    );
+
+    // 6. Unconfigured but detected client (gemini-cli) via empty config file
+    fs.mkdirSync(join(tmp, '.gemini'), { recursive: true });
+    fs.writeFileSync(join(tmp, '.gemini', 'settings.json'), JSON.stringify({ mcpServers: {} }));
+
+    // Remaining clients (claude-desktop, windsurf, vscode) are unconfigured (and undetected unless installed on host)
+    const registry = new HostMcpRegistry({
+      homeDir: tmp,
+      platform: 'linux',
+      hubUrl: 'http://127.0.0.1:1108',
+      stdioCommand: validStdioCommand,
+      stdioScriptPath: validStdioScript,
+      getClientToken: () => token,
+      getClientLastSeenAt: (id) => (id === 'claude-code' ? 1_700_000_123_456 : null),
+    });
+
+    const syncClients = registry.listClients();
+    const asyncClients = await registry.listClientsAsync();
+    assert.deepEqual(asyncClients, syncClients);
+
+    const byId = new Map(asyncClients.map((c) => [c.id, c]));
+
+    // Verify expected states for each category
+    const claude = byId.get('claude-code')!;
+    assert.equal(claude.configured, true);
+    assert.equal(claude.connected, true);
+    assert.equal(claude.needsUpgrade, undefined);
+    assert.equal(claude.liveHandshake, true);
+    assert.equal(claude.lastSeenAt, 1_700_000_123_456);
+
+    const codex = byId.get('codex')!;
+    assert.equal(codex.configured, true);
+    assert.equal(codex.connected, true);
+    assert.equal(codex.needsUpgrade, undefined);
+
+    const cursor = byId.get('cursor')!;
+    assert.equal(cursor.configured, false);
+    assert.equal(cursor.connected, false);
+    assert.equal(cursor.needsUpgrade, true);
+    assert.equal(cursor.configuredHubUrl, 'http://127.0.0.1:17700/mcp?user=cursor');
+
+    const opencode = byId.get('opencode')!;
+    assert.equal(opencode.configured, false);
+    assert.equal(opencode.needsUpgrade, true);
+
+    const antigravity = byId.get('antigravity')!;
+    assert.equal(antigravity.configured, false);
+    assert.equal(antigravity.connected, false);
+    assert.equal(antigravity.needsUpgrade, true);
+
+    const geminiCli = byId.get('gemini-cli')!;
+    assert.equal(geminiCli.detected, true);
+    assert.equal(geminiCli.configured, false);
+    assert.equal(geminiCli.connected, false);
+    assert.equal(geminiCli.needsUpgrade, undefined);
+
+    const claudeDesktop = byId.get('claude-desktop')!;
+    assert.equal(claudeDesktop.configured, false);
+    assert.equal(claudeDesktop.needsUpgrade, undefined);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

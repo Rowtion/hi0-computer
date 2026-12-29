@@ -1133,6 +1133,364 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(hl?.windowKey, 'host-browser');
   });
 
+  it('LiveActionArbiter: coalesces concurrent identical calls via in-flight lock without double-executing', async () => {
+    let digestCalls = 0;
+    let execCount = 0;
+    let releaseExecutor!: () => void;
+    const executorGate = new Promise<void>((resolve) => {
+      releaseExecutor = resolve;
+    });
+
+    const actionArbiter = new LiveActionArbiter({
+      getCleanFrameDigest: async () => {
+        digestCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return `digest_${digestCalls}`;
+      },
+    });
+
+    const firstPromise = actionArbiter.execute(
+      {
+        tool: 'ui_act',
+        args: { sessionId: 'sess_main', action: 'click', ref: 's1:n2', confirm: true },
+        origin: 'voice_tool',
+      },
+      async () => {
+        execCount += 1;
+        await executorGate;
+        return { ok: true, uiChanged: true, clicked: 's1:n2' };
+      },
+    );
+
+    // Invoked immediately before getCleanFrameDigest or executor settles
+    const secondPromise = actionArbiter.execute(
+      {
+        tool: 'ui_act',
+        args: { ref: 's1:n2', action: 'click' },
+        origin: 'helium_sidecar',
+      },
+      async () => {
+        execCount += 1;
+        return { ok: true, uiChanged: true, clicked: 's1:n2' };
+      },
+    );
+
+    releaseExecutor();
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    assert.equal(execCount, 1, 'Concurrent equivalent calls must invoke executor exactly once');
+    assert.equal(first.ok, true);
+    assert.equal(first.status, 'verified');
+    assert.equal(second.ok, true);
+    assert.equal(second.status, 'deduped');
+    assert.equal(second.alreadyAppliedImmediately, true);
+    assert.equal(second.dedupedOfActionId, first.actionId);
+    assert.equal(second.origin, 'helium_sidecar');
+  });
+
+  it('LiveActionArbiter: strips sessionId/confirm, sorts keys, and omits undefined across all five cross-origin tools', async () => {
+    const cases: Array<{
+      label: string;
+      tool:
+        | 'ui_act'
+        | 'ui_pointer'
+        | 'close_window'
+        | 'desktop_input'
+        | 'dispatch_or_steer_worker';
+      firstOrigin: 'voice_tool' | 'helium_sidecar' | 'tier0_local_fast_path';
+      secondOrigin: 'voice_tool' | 'helium_sidecar' | 'tier0_local_fast_path';
+      firstArgs: Record<string, unknown>;
+      secondArgs: Record<string, unknown>;
+    }> = [
+      {
+        label: 'ui_act',
+        tool: 'ui_act',
+        firstOrigin: 'voice_tool',
+        secondOrigin: 'helium_sidecar',
+        firstArgs: { sessionId: 'sess_1', action: 'click', query: 'Submit', confirm: true, app: undefined },
+        secondArgs: { query: 'Submit', action: 'click' },
+      },
+      {
+        label: 'ui_pointer',
+        tool: 'ui_pointer',
+        firstOrigin: 'voice_tool',
+        secondOrigin: 'helium_sidecar',
+        firstArgs: { sessionId: 'sess_1', x: 320, y: 240, action: 'click', confirm: false, deltaY: undefined },
+        secondArgs: { action: 'click', y: 240, x: 320 },
+      },
+      {
+        label: 'close_window',
+        tool: 'close_window',
+        firstOrigin: 'tier0_local_fast_path',
+        secondOrigin: 'voice_tool',
+        firstArgs: { action: 'close' },
+        secondArgs: { sessionId: 'sess_1', action: 'close', confirm: undefined },
+      },
+      {
+        label: 'desktop_input',
+        tool: 'desktop_input',
+        firstOrigin: 'voice_tool',
+        secondOrigin: 'helium_sidecar',
+        firstArgs: { sessionId: 'sess_1', action: 'type', text: 'hello world', confirm: true },
+        secondArgs: { text: 'hello world', action: 'type' },
+      },
+      {
+        label: 'dispatch_or_steer_worker',
+        tool: 'dispatch_or_steer_worker',
+        firstOrigin: 'voice_tool',
+        secondOrigin: 'helium_sidecar',
+        firstArgs: { sessionId: 'sess_1', mode: 'auto', instruction: 'Summarize Q3 metrics' },
+        secondArgs: { instruction: 'Summarize Q3 metrics', mode: 'auto', extra: undefined },
+      },
+    ];
+
+    for (const c of cases) {
+      const actionArbiter = new LiveActionArbiter();
+      let execCount = 0;
+
+      // Sequential cross-origin dedupe
+      const r1 = await actionArbiter.execute(
+        { tool: c.tool, args: c.firstArgs, origin: c.firstOrigin },
+        async () => {
+          execCount += 1;
+          return { ok: true, uiChanged: true };
+        },
+      );
+      const r2 = await actionArbiter.execute(
+        { tool: c.tool, args: c.secondArgs, origin: c.secondOrigin },
+        async () => {
+          execCount += 1;
+          return { ok: true, uiChanged: true };
+        },
+      );
+      assert.equal(execCount, 1, `${c.label} sequential cross-origin calls must execute once`);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.status, 'deduped');
+      assert.equal(r2.alreadyAppliedImmediately, true);
+      assert.equal(r2.dedupedOfActionId, r1.actionId);
+
+      // Concurrent cross-origin dedupe after reset()
+      actionArbiter.reset();
+      execCount = 0;
+      const [c1, c2] = await Promise.all([
+        actionArbiter.execute(
+          { tool: c.tool, args: c.firstArgs, origin: c.firstOrigin },
+          async () => {
+            execCount += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            return { ok: true, uiChanged: true };
+          },
+        ),
+        actionArbiter.execute(
+          { tool: c.tool, args: c.secondArgs, origin: c.secondOrigin },
+          async () => {
+            execCount += 1;
+            return { ok: true, uiChanged: true };
+          },
+        ),
+      ]);
+      assert.equal(execCount, 1, `${c.label} concurrent cross-origin calls must execute once`);
+      assert.equal(c1.ok, true);
+      assert.equal(c2.status, 'deduped');
+      assert.equal(c2.alreadyAppliedImmediately, true);
+      assert.equal(c2.dedupedOfActionId, c1.actionId);
+    }
+  });
+
+  it('LiveActionArbiter: normalizes ui_act scroll direction/amount into deltaY for sequential and concurrent dedupe', async () => {
+    const actionArbiter = new LiveActionArbiter();
+    let execCount = 0;
+
+    // Default down 520: voice tool direction/amount vs sidecar deltaY: 520
+    const s1 = await actionArbiter.execute(
+      {
+        tool: 'ui_act',
+        args: { sessionId: 'sess_scroll', action: 'scroll', direction: 'down', amount: 520 },
+        origin: 'voice_tool',
+      },
+      async () => {
+        execCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    const s2 = await actionArbiter.execute(
+      {
+        tool: 'ui_act',
+        args: { action: 'scroll', deltaY: 520 },
+        origin: 'helium_sidecar',
+      },
+      async () => {
+        execCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    assert.equal(execCount, 1);
+    assert.equal(s2.status, 'deduped');
+    assert.equal(s2.dedupedOfActionId, s1.actionId);
+
+    // Concurrent scroll up with clamping (< 120 -> -120)
+    let upExecCount = 0;
+    const [u1, u2] = await Promise.all([
+      actionArbiter.execute(
+        {
+          tool: 'ui_act',
+          args: { sessionId: 'sess_scroll', action: 'scroll', direction: 'up', amount: 40 },
+          origin: 'voice_tool',
+        },
+        async () => {
+          upExecCount += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return { ok: true, uiChanged: true };
+        },
+      ),
+      actionArbiter.execute(
+        {
+          tool: 'ui_act',
+          args: { action: 'scroll', deltaY: -120 },
+          origin: 'helium_sidecar',
+        },
+        async () => {
+          upExecCount += 1;
+          return { ok: true, uiChanged: true };
+        },
+      ),
+    ]);
+    assert.equal(upExecCount, 1);
+    assert.equal(u1.ok, true);
+    assert.equal(u2.status, 'deduped');
+    assert.equal(u2.dedupedOfActionId, u1.actionId);
+
+    // Distinct scroll deltaY must not be suppressed
+    let distinctExecCount = 0;
+    const distinct = await actionArbiter.execute(
+      {
+        tool: 'ui_act',
+        args: { action: 'scroll', direction: 'up', amount: 300 },
+        origin: 'voice_tool',
+      },
+      async () => {
+        distinctExecCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    assert.equal(distinctExecCount, 1);
+    assert.equal(distinct.status, 'verified');
+  });
+
+  it('LiveActionArbiter: clears in-flight lock on failure/throw for immediate retry, preserves dedupeWindowMs: 0, and clears maps on reset()', async () => {
+    const actionArbiter = new LiveActionArbiter();
+
+    // 1. Returned ok: false allows immediate retry
+    let failCount = 0;
+    const failedRes = await actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:retry1' }, origin: 'voice_tool' },
+      async () => {
+        failCount += 1;
+        return { ok: false, error: 'transient_not_found' };
+      },
+    );
+    assert.equal(failedRes.ok, false);
+    assert.equal(failedRes.status, 'failed');
+
+    const retryRes = await actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:retry1' }, origin: 'voice_tool' },
+      async () => {
+        failCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    assert.equal(failCount, 2);
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.status, 'verified');
+
+    // 2. Thrown error clears in-flight lock and allows immediate retry
+    let throwCount = 0;
+    const thrownRes = await actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:retry2' }, origin: 'voice_tool' },
+      async () => {
+        throwCount += 1;
+        throw new Error('cdp_disconnected');
+      },
+    );
+    assert.equal(thrownRes.ok, false);
+    assert.equal(thrownRes.status, 'failed');
+    assert.equal(thrownRes.error, 'cdp_disconnected');
+
+    const retryAfterThrow = await actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:retry2' }, origin: 'voice_tool' },
+      async () => {
+        throwCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    assert.equal(throwCount, 2);
+    assert.equal(retryAfterThrow.ok, true);
+    assert.equal(retryAfterThrow.status, 'verified');
+
+    // 3. dedupeWindowMs: 0 never blocks rapid repeated desktop_input key presses
+    let keyCount = 0;
+    const [k1, k2] = await Promise.all([
+      actionArbiter.execute(
+        {
+          tool: 'desktop_input',
+          args: { action: 'key', key: 'ArrowRight' },
+          origin: 'voice_tool',
+          dedupeWindowMs: 0,
+        },
+        async () => {
+          keyCount += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return { ok: true };
+        },
+      ),
+      actionArbiter.execute(
+        {
+          tool: 'desktop_input',
+          args: { action: 'key', key: 'ArrowRight' },
+          origin: 'voice_tool',
+          dedupeWindowMs: 0,
+        },
+        async () => {
+          keyCount += 1;
+          return { ok: true };
+        },
+      ),
+    ]);
+    assert.equal(keyCount, 2, 'dedupeWindowMs: 0 must never coalesce rapid key presses');
+    assert.equal(k1.status, 'verified');
+    assert.equal(k2.status, 'verified');
+
+    // 4. reset() clears both recentExecutions and inFlightExecutions
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let resetExecCount = 0;
+    const pendingFirst = actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:reset' }, origin: 'voice_tool' },
+      async () => {
+        resetExecCount += 1;
+        await firstGate;
+        return { ok: true, uiChanged: true };
+      },
+    );
+
+    actionArbiter.reset();
+
+    const afterReset = await actionArbiter.execute(
+      { tool: 'ui_act', args: { action: 'click', ref: 's1:reset' }, origin: 'voice_tool' },
+      async () => {
+        resetExecCount += 1;
+        return { ok: true, uiChanged: true };
+      },
+    );
+    releaseFirst();
+    await pendingFirst;
+
+    assert.equal(resetExecCount, 2, 'reset() must clear in-flight executions so subsequent calls run');
+    assert.equal(afterReset.status, 'verified');
+  });
+
   it('handles CJK-spaced ASR transcripts across directional, casual play, close, and worker-stop reflexes', () => {
     assert.deepEqual(parseInstantDirectionalKeys('往 上,'), ['ArrowUp']);
     assert.deepEqual(parseInstantDirectionalKeys('向 左 滑'), ['ArrowLeft']);

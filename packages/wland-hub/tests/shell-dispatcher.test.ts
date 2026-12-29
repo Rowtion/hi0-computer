@@ -20,10 +20,12 @@ import { GUEST_SETPRIV_ARGS } from '../src/vm-exec-security.js';
 import { WslVmDriver } from '../src/wsl-vm-driver.js';
 
 const execFileAsync = promisify(execFile);
+const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';
+const SKIP_POSIX_SHELL = process.platform === 'win32' ? 'POSIX /bin/bash required for local ShellDispatcher execution' : false;
 
 function localPythonSpawnSpec(runnerPyCode: string): GuestExecSpec {
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', runnerPyCode],
     env: process.env,
   };
@@ -39,7 +41,7 @@ class LocalSupervisorAppleDriver extends AppleContainerVmDriver {
   ): GuestExecSpec {
     this.spawnSpecCalls.push({ pythonArgs: [...pythonArgs], options: options ? { ...options } : undefined });
     return {
-      command: 'python3',
+      command: PYTHON_BIN,
       args: [...pythonArgs],
       env: process.env,
     };
@@ -84,7 +86,7 @@ async function startCountingHealthServer(initialHealthy = true): Promise<{
   let healthy = initialHealthy;
   let healthCalls = 0;
   const server = createServer((req, res) => {
-    if (req.url === '/health') {
+    if (req.url === '/health' || req.url?.startsWith('/health?')) {
       healthCalls += 1;
       if (!healthy) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
@@ -123,7 +125,10 @@ async function startCountingHealthServer(initialHealthy = true): Promise<{
   };
 }
 
-test('ShellDispatcher via BaseHttpGuestVmDriver reuses one supervisor, isolates per-command bash children, and never falls back to per-call CLI spawn', async () => {
+test(
+  'ShellDispatcher via BaseHttpGuestVmDriver reuses one supervisor, isolates per-command bash children, and never falls back to per-call CLI spawn',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-reuse-'));
   const vm = new LocalSupervisorAppleDriver({
     baseDataDir: dir,
@@ -228,7 +233,10 @@ test('AppleContainerVmDriver, DockerVmDriver, and WslVmDriver launch persistent 
   }
 });
 
-test('ShellDispatcher preserves stdout/stderr separation, live onChunk streaming, non-zero exit codes, UTF-8 & binary stdin, and UTF-8 safe maxBytes truncation', async () => {
+test(
+  'ShellDispatcher preserves stdout/stderr separation, live onChunk streaming, non-zero exit codes, UTF-8 & binary stdin, and UTF-8 safe maxBytes truncation',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
   try {
     // 1. Separate stdout/stderr + live onChunk + non-zero exit code
@@ -321,7 +329,10 @@ test('ShellDispatcher preserves stdout/stderr separation, live onChunk streaming
   }
 });
 
-test('ShellDispatcher timeout and AbortSignal terminate entire child process group and keep dispatcher reusable', async () => {
+test(
+  'ShellDispatcher timeout and AbortSignal terminate entire child process group and keep dispatcher reusable',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-kill-'));
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
   const timeoutPidFile = join(dir, 'timeout-grandchild.pid');
@@ -386,7 +397,10 @@ test('ShellDispatcher timeout and AbortSignal terminate entire child process gro
   }
 });
 
-test('ShellDispatcher dynamically refreshes allowlisted /run/hi0-proxy.env keys before each run and ignores symlinks & disallowed keys', async () => {
+test(
+  'ShellDispatcher dynamically refreshes allowlisted /run/hi0-proxy.env keys before each run and ignores symlinks & disallowed keys',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-proxy-'));
   const proxyFile = join(dir, 'hi0-proxy.env');
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, {
@@ -443,7 +457,10 @@ test('ShellDispatcher dynamically refreshes allowlisted /run/hi0-proxy.env keys 
   }
 });
 
-test('ShellDispatcher recovers automatically when supervisor dies and reaps idle supervisor after inactivity timeout', async () => {
+test(
+  'ShellDispatcher recovers automatically when supervisor dies and reaps idle supervisor after inactivity timeout',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-recover-'));
   const healthSrv = await startCountingHealthServer(true);
   const vm = new LocalSupervisorAppleDriver({
@@ -547,33 +564,35 @@ test('BaseHttpGuestVmDriver.status() caches healthy readiness within TTL and inv
 
     // 3. Lifecycle transition (restart) invalidates readiness cache, tears down stale shell dispatcher,
     //    and pre-warms a fresh supervisor once guest readiness succeeds
-    const rBefore = await vm.execShell('echo $PPID');
-    assert.equal(rBefore.exitCode, 0);
-    const pidBeforeRestart = Number(rBefore.stdout.trim());
-    assert.ok(pidBeforeRestart > 0);
-    assert.equal(vm.getShellDispatcherStats().alive, true);
-    assert.equal(vm.getShellDispatcherStats().spawns, 1);
+    if (process.platform !== 'win32') {
+      const rBefore = await vm.execShell('echo $PPID');
+      assert.equal(rBefore.exitCode, 0);
+      const pidBeforeRestart = Number(rBefore.stdout.trim());
+      assert.ok(pidBeforeRestart > 0);
+      assert.equal(vm.getShellDispatcherStats().alive, true);
+      assert.equal(vm.getShellDispatcherStats().spawns, 1);
 
-    healthSrv.resetHealthCalls();
-    await vm.restart();
-    assert.equal(
-      await waitForPidDead(pidBeforeRestart),
-      true,
-      'restart() must tear down stale shell dispatcher process',
-    );
-    assert.equal(
-      vm.getShellDispatcherStats().spawns,
-      2,
-      'restart() must pre-warm a fresh shell supervisor once guest readiness succeeds',
-    );
-    assert.equal(vm.getShellDispatcherStats().alive, true);
-    const callsDuringRestart = healthSrv.getHealthCalls();
-    assert.ok(callsDuringRestart >= 1);
+      healthSrv.resetHealthCalls();
+      await vm.restart();
+      assert.equal(
+        await waitForPidDead(pidBeforeRestart),
+        true,
+        'restart() must tear down stale shell dispatcher process',
+      );
+      assert.equal(
+        vm.getShellDispatcherStats().spawns,
+        2,
+        'restart() must pre-warm a fresh shell supervisor once guest readiness succeeds',
+      );
+      assert.equal(vm.getShellDispatcherStats().alive, true);
+      const callsDuringRestart = healthSrv.getHealthCalls();
+      assert.ok(callsDuringRestart >= 1);
 
-    // After restart(), status() must probe fresh health (not return stale pre-restart cache)
-    const sAfterRestart = await vm.status();
-    assert.equal(sAfterRestart.vmRunning, true);
-    assert.equal(healthSrv.getHealthCalls(), callsDuringRestart + 1);
+      // After restart(), status() must probe fresh health (not return stale pre-restart cache)
+      const sAfterRestart = await vm.status();
+      assert.equal(sAfterRestart.vmRunning, true);
+      assert.equal(healthSrv.getHealthCalls(), callsDuringRestart + 1);
+    }
 
     // 4. ensureRunning() invalidates readiness cache immediately
     const callsBeforeEnsure = healthSrv.getHealthCalls();
@@ -596,7 +615,10 @@ test('BaseHttpGuestVmDriver.status() caches healthy readiness within TTL and inv
   }
 });
 
-test('Benchmark: sequential warm ShellDispatcher dispatch latency is below 25ms median and faster than cold per-command login shell spawns', async () => {
+test(
+  'Benchmark: sequential warm ShellDispatcher dispatch latency is below 25ms median and faster than cold per-command login shell spawns',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
   const iterations = 15;
 
@@ -652,7 +674,10 @@ test('Benchmark: sequential warm ShellDispatcher dispatch latency is below 25ms 
   }
 });
 
-test('ShellDispatcher.warmup() pre-boots supervisor, deduplicates concurrent execute(), schedules idle reap, and respects close()', async () => {
+test(
+  'ShellDispatcher.warmup() pre-boots supervisor, deduplicates concurrent execute(), schedules idle reap, and respects close()',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 250 });
   try {
     // 1. warmup() boots supervisor without executing any command
@@ -690,7 +715,10 @@ test('ShellDispatcher.warmup() pre-boots supervisor, deduplicates concurrent exe
   }
 });
 
-test('ShellDispatcher.warmup() swallows boot errors and lets subsequent execute() retry on demand', async () => {
+test(
+  'ShellDispatcher.warmup() swallows boot errors and lets subsequent execute() retry on demand',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   let attempt = 0;
   const flakyDispatcher = new ShellDispatcher(
     (runnerPyCode) => {
@@ -925,7 +953,10 @@ test('createHubServer calls vm.warmupShellDispatcher() when VM is running and sk
   }
 });
 
-test('Pre-warmed first execShell() avoids cold-start supervisor boot latency', async () => {
+test(
+  'Pre-warmed first execShell() avoids cold-start supervisor boot latency',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-first-lat-'));
   const coldVm = new LocalSupervisorAppleDriver({
     baseDataDir: dir,
@@ -997,13 +1028,16 @@ while True:
         continue
 `;
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', script],
     env: process.env,
   };
 }
 
-test('ShellDispatcher tears down unresponsive supervisor on abort fallback, triggers onFailure, and recovers on next execute', async () => {
+test(
+  'ShellDispatcher tears down unresponsive supervisor on abort fallback, triggers onFailure, and recovers on next execute',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-sh-abort-teardown-'));
   const pidFile1 = join(dir, 'wedged-1.pid');
   const pidFile2 = join(dir, 'wedged-2.pid');
@@ -1081,7 +1115,10 @@ test('ShellDispatcher tears down unresponsive supervisor on abort fallback, trig
   }
 });
 
-test('ShellDispatcher settles and tears down immediately when writing abort frame fails without waiting for fallback timer', async () => {
+test(
+  'ShellDispatcher settles and tears down immediately when writing abort frame fails without waiting for fallback timer',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const failureReasons: string[] = [];
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, {
     idleTimeoutMs: 60_000,
@@ -1129,7 +1166,10 @@ test('ShellDispatcher settles and tears down immediately when writing abort fram
   }
 });
 
-test('ShellDispatcher recovers once from sync and async stdin EPIPE failures (preserving stdin payload), skips retry after output, and fails cleanly when respawn also fails', async () => {
+test(
+  'ShellDispatcher recovers once from sync and async stdin EPIPE failures (preserving stdin payload), skips retry after output, and fails cleanly when respawn also fails',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const dispatcher = new ShellDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
   const internal = dispatcher as unknown as {
     child: {
@@ -1258,12 +1298,15 @@ async function runIsolatedNodeScript(
   return { stdout, stderr, elapsedMs: performance.now() - t0 };
 }
 
-test('ShellDispatcher keeps handles referenced during standalone cold execute() and unrefs idle supervisor after completion', async () => {
+test(
+  'ShellDispatcher keeps handles referenced during standalone cold execute() and unrefs idle supervisor after completion',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const { stdout, elapsedMs } = await runIsolatedNodeScript(`
     import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
     const dispatcher = new ShellDispatcher(
       (runnerPyCode) => ({
-        command: 'python3',
+        command: process.platform === 'win32' ? 'python' : 'python3',
         args: ['-u', '-c', 'import time; time.sleep(0.15)\\n' + runnerPyCode],
         env: process.env,
       }),
@@ -1292,12 +1335,15 @@ test('ShellDispatcher keeps handles referenced during standalone cold execute() 
   );
 });
 
-test('ShellDispatcher promotes concurrent background warmup({ keepAlive: false }) when foreground execute() joins', async () => {
+test(
+  'ShellDispatcher promotes concurrent background warmup({ keepAlive: false }) when foreground execute() joins',
+  { skip: SKIP_POSIX_SHELL },
+  async () => {
   const { stdout, elapsedMs } = await runIsolatedNodeScript(`
     import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
     const dispatcher = new ShellDispatcher(
       (runnerPyCode) => ({
-        command: 'python3',
+        command: process.platform === 'win32' ? 'python' : 'python3',
         args: ['-u', '-c', 'import time; time.sleep(0.2)\\n' + runnerPyCode],
         env: process.env,
       }),
@@ -1332,7 +1378,7 @@ test('ShellDispatcher background warmup({ keepAlive: false }) never blocks Node.
     import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
     const dispatcher = new ShellDispatcher(
       () => ({
-        command: 'python3',
+        command: process.platform === 'win32' ? 'python' : 'python3',
         args: ['-u', '-c', 'import time; time.sleep(15)'],
         env: process.env,
       }),
@@ -1351,7 +1397,7 @@ test('ShellDispatcher background warmup({ keepAlive: false }) never blocks Node.
     import { ShellDispatcher } from ${JSON.stringify(SHELL_DISPATCHER_MODULE_URL)};
     const dispatcher = new ShellDispatcher(
       () => ({
-        command: 'python3',
+        command: process.platform === 'win32' ? 'python' : 'python3',
         args: ['-u', '-c', 'import time; time.sleep(15)'],
         env: process.env,
       }),

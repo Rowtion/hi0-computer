@@ -142,19 +142,10 @@ function usePrefersReducedMotion(): boolean {
     const onChange = (event: MediaQueryListEvent) => {
       setPrefersReducedMotion(event.matches);
     };
-    if (typeof mql.addEventListener === 'function') {
-      mql.addEventListener('change', onChange);
-      return () => {
-        mql.removeEventListener('change', onChange);
-      };
-    }
-    if (typeof mql.addListener === 'function') {
-      mql.addListener(onChange);
-      return () => {
-        mql.removeListener(onChange);
-      };
-    }
-    return undefined;
+    mql.addEventListener('change', onChange);
+    return () => {
+      mql.removeEventListener('change', onChange);
+    };
   }, []);
 
   return prefersReducedMotion;

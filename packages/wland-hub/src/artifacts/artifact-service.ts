@@ -52,7 +52,10 @@ export interface ArtifactServiceOptions {
     command: string,
     opts?: { timeoutMs?: number },
   ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
-  openGuestTunnel?: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
+  openGuestTunnel?: (
+    guestPort: number,
+    timeoutMs?: number,
+  ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
   isContainerOnline?: () => boolean;
   onBroadcastSpatialArtifact?: (payload: {
     sessionId?: string;
