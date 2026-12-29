@@ -135,7 +135,11 @@ import {
   verifyDeliverableFileBeforePresent,
   type OffscreenPageVerificationResult,
 } from './deliverable-quality-gate.js';
-import { redactSecretText, redactStructuredValue } from './redaction.js';
+import {
+  redactSecretText,
+  redactStructuredValue,
+  StreamingSecretRedactor,
+} from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import { runWithBrowserInputGate } from './shared-runtime-capabilities.js';
 import type { ShellRunRegistry } from './shell-stream.js';
@@ -1239,9 +1243,16 @@ function createDefaultInMemoryBackend(
     'code',
   ]);
 
-  function scrubInMemoryText(raw: string): string {
-    if (!raw) return raw;
-    let out = redactSecretText(raw);
+  let cachedSortedProviderSecrets: string[] | null = null;
+
+  function invalidateProviderSecretCache(): void {
+    cachedSortedProviderSecrets = null;
+  }
+
+  function getSortedProviderSecrets(): string[] {
+    if (cachedSortedProviderSecrets !== null) {
+      return cachedSortedProviderSecrets;
+    }
     const secrets: string[] = [];
     for (const rec of providerStore.values()) {
       const k = rec.apiKey.trim();
@@ -1250,6 +1261,14 @@ function createDefaultInMemoryBackend(
       }
     }
     secrets.sort((a, b) => b.length - a.length);
+    cachedSortedProviderSecrets = secrets;
+    return secrets;
+  }
+
+  function scrubInMemoryText(raw: string): string {
+    if (!raw) return raw;
+    let out = redactSecretText(raw);
+    const secrets = getSortedProviderSecrets();
     for (const secret of secrets) {
       if (out.includes(secret)) {
         out = out.split(secret).join('[REDACTED]');
@@ -1297,6 +1316,7 @@ function createDefaultInMemoryBackend(
         updatedAt: now,
       };
       providerStore.set(id, rec);
+      invalidateProviderSecretCache();
     }
     return rec;
   }
@@ -2014,8 +2034,10 @@ function createDefaultInMemoryBackend(
       }
       if (patch.clearApiKey === true) {
         rec.apiKey = '';
+        invalidateProviderSecretCache();
       } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
         rec.apiKey = patch.apiKey.trim();
+        invalidateProviderSecretCache();
       }
       rec.updatedAt = Date.now();
       if (patch.effortMode !== undefined) {
@@ -2073,6 +2095,9 @@ function createDefaultInMemoryBackend(
         throw new Error(`Unsupported managed provider: ${String(providerId)}`);
       }
       const deleted = providerStore.delete(providerId);
+      if (deleted) {
+        invalidateProviderSecretCache();
+      }
       if (activeProvider === providerId) {
         let nextActive: ManagedProviderId = 'anthropic';
         for (const [pid] of providerStore.entries()) {
@@ -3221,6 +3246,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       entry: ActivityEntry;
       wsBefore: ReturnType<typeof snapshotWorkspaceTree> | null;
       shellRunId: string | null;
+      streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor>;
     }
   >();
 
@@ -3397,7 +3423,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         );
       }
 
-      inflightKernelEntries.set(key, { entry, wsBefore, shellRunId });
+      inflightKernelEntries.set(key, {
+        entry,
+        wsBefore,
+        shellRunId,
+        streamRedactors: {
+          stdout: new StreamingSecretRedactor(),
+          stderr: new StreamingSecretRedactor(),
+        },
+      });
       deps.broadcastControlEvent({
         type: 'action.intent',
         seq: deps.nextSeq(),
@@ -3415,16 +3449,17 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return;
     }
 
-    if (ev.phase === 'chunk') {
-      const inflight = inflightKernelEntries.get(key);
-      if (!inflight || !ev.chunk) return;
-      const stream = ev.stream ?? 'stdout';
-      const safeChunk = redactSecretText(ev.chunk);
+    const emitKernelSafeChunk = (
+      inflight: { entry: ActivityEntry; shellRunId: string | null },
+      stream: 'stdout' | 'stderr',
+      safeChunk: string,
+    ) => {
+      if (!safeChunk) return;
       inflight.entry.outputTail = (inflight.entry.outputTail + safeChunk).slice(
         -MAX_OUTPUT_TAIL_CHARS,
       );
       if (inflight.shellRunId) {
-        deps.shellRuns.appendChunk(inflight.shellRunId, stream, safeChunk);
+        deps.shellRuns.appendChunk(inflight.shellRunId, stream, safeChunk, { preRedacted: true });
       }
       deps.broadcastActivityEvent({
         type: 'activity.chunk',
@@ -3432,6 +3467,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         stream,
         chunk: safeChunk,
       });
+    };
+
+    if (ev.phase === 'chunk') {
+      const inflight = inflightKernelEntries.get(key);
+      if (!inflight || !ev.chunk) return;
+      const stream = ev.stream ?? 'stdout';
+      const safeChunk = inflight.streamRedactors[stream].push(ev.chunk);
+      if (safeChunk) {
+        emitKernelSafeChunk(inflight, stream, safeChunk);
+      }
       return;
     }
 
@@ -3439,6 +3484,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const inflight = inflightKernelEntries.get(key);
       if (!inflight) return;
       inflightKernelEntries.delete(key);
+
+      const flushedStdout = inflight.streamRedactors.stdout.flush();
+      if (flushedStdout) {
+        emitKernelSafeChunk(inflight, 'stdout', flushedStdout);
+      }
+      const flushedStderr = inflight.streamRedactors.stderr.flush();
+      if (flushedStderr) {
+        emitKernelSafeChunk(inflight, 'stderr', flushedStderr);
+      }
 
       const finishedAt = Date.now();
       const elapsedMs = ev.elapsedMs ?? Math.max(0, finishedAt - inflight.entry.startedAt);
