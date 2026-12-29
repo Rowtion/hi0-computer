@@ -19,16 +19,33 @@ const defaultRepoRoot = resolve(defaultPkgRoot, '..', '..');
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const MAX_BODY_BYTES = 64 * 1024;
-const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
-function isLoopbackOrigin(originHeader) {
+function isAllowedLoopbackHost(hostHeader, boundPort) {
+  const clean = String(hostHeader ?? '').trim();
+  if (!clean) return false;
+  const m = LOOPBACK_HOST_RE.exec(clean);
+  if (!m) return false;
+  if (boundPort > 0) {
+    const port = m[2] ? Number(m[2]) : 80;
+    return port === boundPort;
+  }
+  return true;
+}
+
+function isLoopbackOrigin(originHeader, boundPort) {
   if (!originHeader) return true;
+  if (String(originHeader).trim().toLowerCase() === 'null') return false;
   try {
     const parsed = new URL(String(originHeader));
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
-    );
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') return false;
+    if (boundPort > 0) {
+      const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+      return effectivePort === boundPort;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -389,16 +406,24 @@ export function createDesignRegistryServer({
 } = {}) {
   const catalog = buildDesignRegistryCatalog({ pkgRoot, repoRoot });
   const server = createServer((req, res) => {
+    const addr = server.address();
+    const boundPort = typeof addr === 'object' && addr && typeof addr.port === 'number' ? addr.port : 0;
     const hostHeader = String(req.headers.host ?? '').trim();
-    if (hostHeader && !LOOPBACK_HOST_RE.test(hostHeader)) {
+    if (!isAllowedLoopbackHost(hostHeader, boundPort)) {
       res.writeHead(403, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Forbidden: non-loopback Host header rejected' }));
+      res.end(JSON.stringify({ error: 'Forbidden: non-loopback or mismatched-port Host header rejected' }));
+      return;
+    }
+    const secFetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: cross-site request rejected' }));
       return;
     }
     const originHeader = req.headers.origin;
-    if (originHeader && !isLoopbackOrigin(originHeader)) {
+    if (originHeader && !isLoopbackOrigin(originHeader, boundPort)) {
       res.writeHead(403, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Forbidden: cross-origin request rejected' }));
+      res.end(JSON.stringify({ error: 'Forbidden: cross-origin or cross-port request rejected' }));
       return;
     }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as http from 'node:http';
 import {
   existsSync,
   lstatSync,
@@ -901,6 +902,114 @@ test('/api/space/thumb stages pinned fd bytes into private temp file before sips
     pruneThumbCacheDir(resolvedThumbDir, 0, 0);
     assert.equal(existsSync(stagingFile), true, 'pruneThumbCacheDir must not delete files inside .staging');
     assert.equal(existsSync(tmpFile), true, 'pruneThumbCacheDir must not delete .tmp files');
+  } finally {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DNS rebinding & reserved identity guards: Hub rejects forged/wrong-port Host, Origin==Host rebind, cross-site WS, and reserved system user IDs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-sec-dns-rebind-'));
+  const hub = await createHubServer({ port: 0, workspaceDir: dir });
+
+  const rawRequestStatus = (
+    path: string,
+    headers: Record<string, string>,
+  ): Promise<number> =>
+    new Promise((resolveStatus, rejectReq) => {
+      const req = http.request(
+        { host: '127.0.0.1', port: hub.port, path, method: 'GET', headers },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolveStatus(res.statusCode ?? 0));
+        },
+      );
+      req.on('error', rejectReq);
+      req.end();
+    });
+
+  try {
+    // 1. DNS-rebinding Host (`attacker.example:<port>`) with matching Origin (`Origin == Host`) MUST be 403
+    const rebindStatus = await rawRequestStatus('/api/health', {
+      Host: `attacker.example:${hub.port}`,
+      Origin: `http://attacker.example:${hub.port}`,
+    });
+    assert.equal(rebindStatus, 403);
+
+    // 2. Wrong-port loopback Host (`127.0.0.1:3000`) and malformed Host (`localhost:abc`) MUST be 403
+    assert.equal(
+      await rawRequestStatus('/api/health', { Host: `127.0.0.1:${hub.port === 3000 ? 3001 : 3000}` }),
+      403,
+    );
+    assert.equal(
+      await rawRequestStatus('/api/health', { Host: 'localhost:abc' }),
+      403,
+    );
+
+    // 3. Exact loopback IPv4 & bracketed IPv6 Host on bound port succeed
+    assert.equal(
+      await rawRequestStatus('/api/health', { Host: `127.0.0.1:${hub.port}` }),
+      200,
+    );
+    assert.equal(
+      await rawRequestStatus('/api/health', {
+        Host: `[::1]:${hub.port}`,
+        Origin: `http://[::1]:${hub.port}`,
+      }),
+      200,
+    );
+
+    // 4. WebSocket upgrade with forged Host or Sec-Fetch-Site: cross-site is rejected (403)
+    const wsRebindErr = await new Promise<string>((resolveErr) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${hub.port}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+        {
+          headers: {
+            Host: `attacker.example:${hub.port}`,
+            Origin: `http://attacker.example:${hub.port}`,
+          },
+        },
+      );
+      ws.on('open', () => {
+        ws.close();
+        resolveErr('OPENED');
+      });
+      ws.on('unexpected-response', (_req, res) => resolveErr(`HTTP_${res.statusCode}`));
+      ws.on('error', (err) => resolveErr(err.message));
+    });
+    assert.equal(wsRebindErr, 'HTTP_403');
+
+    const wsCrossSiteErr = await new Promise<string>((resolveErr) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${hub.port}/ws/activity?sessionToken=${encodeURIComponent(hub.sessionToken)}`,
+        {
+          headers: {
+            'Sec-Fetch-Site': 'cross-site',
+          },
+        },
+      );
+      ws.on('open', () => {
+        ws.close();
+        resolveErr('OPENED');
+      });
+      ws.on('unexpected-response', (_req, res) => resolveErr(`HTTP_${res.statusCode}`));
+      ws.on('error', (err) => resolveErr(err.message));
+    });
+    assert.equal(wsCrossSiteErr, 'HTTP_403');
+
+    // 5. Reserved system user IDs (`root`, `system`, `superuser`) cannot be created via HTTP API
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+    for (const reserved of ['root', 'system', 'superuser']) {
+      const createRes = await fetch(`${hub.url}/api/users`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ id: reserved, displayName: reserved }),
+      });
+      assert.equal(createRes.status, 403, `Reserved user "${reserved}" must be rejected`);
+    }
   } finally {
     await hub.close();
     rmSync(dir, { recursive: true, force: true });
