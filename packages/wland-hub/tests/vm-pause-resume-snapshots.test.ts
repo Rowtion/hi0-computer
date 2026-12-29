@@ -876,16 +876,17 @@ test('restoreDirectoryTreeStaged: rollback after commit or missing backupDir lea
   }
 });
 
-test('AppleContainerVmDriver: post-restore guest readiness timeout and container run failure roll back VM and host dirs', async () => {
+test('AppleContainerVmDriver: post-restore guest readiness timeout and container run failure roll back VM and host dirs via slot swap', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-tx-rollback-'));
   const fingerprintFile = join(dir, '.container-config-fingerprint.json');
+  const slotPointerFile = join(dir, '.active-container-slot.json');
   const launcherSecretDir = join(dir, '.launcher-secrets');
   const launcherSecretFile = join(launcherSecretDir, 'token');
   let guestHealthy = true;
-  let containerExists = true;
-  let containerRunning = true;
   let failNextRunImage: string | null = null;
-  let failNextCreate = false;
+  const containers = new Map<string, { running: boolean; image: string }>([
+    ['hi0-computer', { running: true, image: 'hi0-runtime:v1' }],
+  ]);
   const committedImages = new Set<string>();
   const calls: string[][] = [];
   const launcher = await startFakeGuestLauncher(() => guestHealthy);
@@ -897,30 +898,29 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
       calls.push([...args]);
       if (args[0] === 'system' && args[1] === 'status') return 'running';
       if (args[0] === 'list') {
-        if (!containerExists) {
-          return JSON.stringify([]);
-        }
-        return JSON.stringify([
-          {
-            id: vm.vmName,
-            status: containerRunning ? 'running' : 'stopped',
+        return JSON.stringify(
+          Array.from(containers.entries()).map(([id, info]) => ({
+            id,
+            status: info.running ? 'running' : 'stopped',
             configuration: {
-              id: vm.vmName,
+              id,
               publishedPorts: [
                 { hostPort: vm.displayPort, containerPort: 48080 },
                 { hostPort: vm.launcherPort, containerPort: 48081 },
               ],
             },
-          },
-        ]);
+          })),
+        );
       }
       if (args[0] === 'stop') {
-        containerRunning = false;
+        const name = args[args.length - 1]!;
+        const entry = containers.get(name);
+        if (entry) entry.running = false;
         return '';
       }
       if (args[0] === 'delete') {
-        containerRunning = false;
-        containerExists = false;
+        const name = args[args.length - 1]!;
+        containers.delete(name);
         return '';
       }
       if (args[0] === 'commit') {
@@ -938,28 +938,23 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
         committedImages.delete(args[args.length - 1]!);
         return '';
       }
-      if (args[0] === 'create') {
-        if (failNextCreate) {
-          throw new Error('apple container create failed');
-        }
-        containerExists = true;
-        containerRunning = false;
-        return '';
-      }
       if (args[0] === 'start') {
-        if (!containerExists) {
+        const name = args[args.length - 1]!;
+        const entry = containers.get(name);
+        if (!entry) {
           throw new Error('container not found');
         }
-        containerRunning = true;
+        entry.running = true;
         return '';
       }
       if (args[0] === 'run') {
         const image = args[args.length - 1]!;
+        const nameIdx = args.indexOf('--name');
+        const name = nameIdx >= 0 ? args[nameIdx + 1]! : vm.vmName;
         if (failNextRunImage && image === failNextRunImage) {
           throw new Error('apple container run failed');
         }
-        containerExists = true;
-        containerRunning = true;
+        containers.set(name, { running: true, image });
         return '';
       }
       return '';
@@ -980,10 +975,11 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
     });
 
     // Verify buildContainerCreateArgs matches buildContainerRunArgs without detached start flags
-    const runArgs = vm.buildContainerRunArgs('hi0-rollback:test');
-    const createArgs = vm.buildContainerCreateArgs('hi0-rollback:test');
+    const runArgs = vm.buildContainerRunArgs('hi0-snapshot:test', 'hi0-computer-slot-1');
+    const createArgs = vm.buildContainerCreateArgs('hi0-snapshot:test', 'hi0-computer-slot-1');
     assert.deepEqual(runArgs.slice(0, 2), ['run', '-d']);
     assert.deepEqual(createArgs, ['create', ...runArgs.slice(2)]);
+    assert.equal(runArgs[runArgs.indexOf('--name') + 1], 'hi0-computer-slot-1');
 
     ensureSpaceSubdirs(vm.workspaceDir);
     mkdirSync(vm.userStateDir, { recursive: true });
@@ -996,30 +992,40 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
     writeFileSync(join(vm.workspaceDir, 'work.txt'), 'v2-live', 'utf8');
     writeFileSync(join(vm.userStateDir, 'state.json'), '{"v":2}', 'utf8');
 
-    // Case 1: container run fails -> recreates previous VM from hi0-rollback:<token>, deletes temp tag, rolls back host dirs
+    // Case 1: container run fails -> no rollback commit, deletes failed slot, restarts previous slot via start, rolls back host dirs
     calls.length = 0;
     failNextRunImage = `hi0-snapshot:${snap.id.toLowerCase()}`;
     await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
     failNextRunImage = null;
 
-    const rollbackCommit1 = calls.find(
-      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
+    assert.equal(
+      calls.some((c) => c[0] === 'commit'),
+      false,
+      'restore must not run container commit for rollback',
     );
-    assert.ok(rollbackCommit1, 'restore must commit active container to hi0-rollback:<token>');
-    const rollbackTag1 = rollbackCommit1[2]!;
+    const failedRun1 = calls.find((c) => c[0] === 'run');
+    assert.ok(failedRun1);
+    const failedSlot1 = failedRun1[failedRun1.indexOf('--name') + 1]!;
     assert.ok(
-      calls.some((c) => c[0] === 'run' && c[c.length - 1] === rollbackTag1),
-      'run failure must recreate previous VM from hi0-rollback:<token>',
+      failedSlot1.startsWith(`${vm.vmName}-slot-`),
+      'restore must launch a new container slot',
     );
     assert.ok(
-      calls.some((c) => c[0] === 'image' && c[1] === 'rm' && c.includes(rollbackTag1)),
-      'temporary rollback tag must be deleted after rollback',
+      calls.some((c) => c[0] === 'delete' && c.includes(failedSlot1)),
+      'rollback must delete failed new slot container',
     );
-    assert.equal(committedImages.has(rollbackTag1), false);
+    assert.ok(
+      calls.some((c) => c[0] === 'start' && c[1] === vm.vmName),
+      'run failure must restart previous slot via container start',
+    );
+    assert.equal(vm.getActiveContainerName(), vm.vmName);
+    assert.equal(existsSync(slotPointerFile), false);
+    assert.equal(containers.get(vm.vmName)?.running, true);
+    assert.equal(containers.has(failedSlot1), false);
     assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
     assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
 
-    // Case 2: waitForGuestReadyUnlocked rejects -> rolls back runtime via hi0-rollback:<token> and preserves host dirs
+    // Case 2: waitForGuestReadyUnlocked rejects -> deletes new slot, restarts previous slot, preserves host dirs
     calls.length = 0;
     const origWaitReady = (
       vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
@@ -1037,20 +1043,22 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
       ).waitForGuestReadyUnlocked = origWaitReady;
     }
 
-    const rollbackCommit2 = calls.find(
-      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
-    );
-    assert.ok(rollbackCommit2);
-    const rollbackTag2 = rollbackCommit2[2]!;
+    assert.equal(calls.some((c) => c[0] === 'commit'), false);
+    const failedRun2 = calls.find((c) => c[0] === 'run');
+    assert.ok(failedRun2);
+    const failedSlot2 = failedRun2[failedRun2.indexOf('--name') + 1]!;
+    assert.ok(calls.some((c) => c[0] === 'delete' && c.includes(failedSlot2)));
     assert.ok(
-      calls.some((c) => c[0] === 'run' && c[c.length - 1] === rollbackTag2),
-      'readiness timeout must recreate previous VM from hi0-rollback:<token>',
+      calls.some((c) => c[0] === 'start' && c[1] === vm.vmName),
+      'readiness timeout must restart previous slot via container start',
     );
-    assert.equal(committedImages.has(rollbackTag2), false);
+    assert.equal(vm.getActiveContainerName(), vm.vmName);
+    assert.equal(containers.get(vm.vmName)?.running, true);
+    assert.equal(containers.has(failedSlot2), false);
     assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
     assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
 
-    // Case 3: waitForGuestReadyUnlocked resolves with waylandReady:false (non-throwing 30s timeout return) -> throws SNAPSHOT_RESTORE_UNHEALTHY and rolls back
+    // Case 3: waitForGuestReadyUnlocked resolves with waylandReady:false -> throws SNAPSHOT_RESTORE_UNHEALTHY and rolls back
     calls.length = 0;
     (
       vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
@@ -1074,39 +1082,26 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
         vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
       ).waitForGuestReadyUnlocked = origWaitReady;
     }
-    assert.ok(calls.some((c) => c[0] === 'run' && c[c.length - 1]?.startsWith('hi0-rollback:')));
+    assert.equal(calls.some((c) => c[0] === 'commit'), false);
+    assert.ok(calls.some((c) => c[0] === 'start' && c[1] === vm.vmName));
+    assert.equal(vm.getActiveContainerName(), vm.vmName);
     assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
     assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
 
     // Case 4a: when previous container was paused (wasRunning=false) and container run fails,
-    // rollback recreates the stopped container via container create without starting it,
-    // persists the config fingerprint, removes hi0-rollback:<token>, and lets resume start it in place.
+    // rollback deletes failed slot, leaves previous slot stopped without starting it,
+    // preserves config fingerprint, and cleans launcher secret.
     await vm.pause();
-    rmSync(launcherSecretDir, { recursive: true, force: true });
     calls.length = 0;
     failNextRunImage = `hi0-snapshot:${snap.id.toLowerCase()}`;
     await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
     failNextRunImage = null;
 
-    const rollbackCommit4a = calls.find(
-      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
-    );
-    assert.ok(rollbackCommit4a, 'paused restore must commit stopped container to hi0-rollback:<token>');
-    const rollbackTag4a = rollbackCommit4a[2]!;
-    const createCall4a = calls.find(
-      (c) => c[0] === 'create' && c[c.length - 1] === rollbackTag4a,
-    );
-    assert.ok(createCall4a, 'rollback must recreate stopped container via container create');
-    assert.deepEqual(createCall4a, vm.buildContainerCreateArgs(rollbackTag4a));
+    assert.equal(calls.some((c) => c[0] === 'commit'), false);
     assert.equal(
-      calls.some((c) => c[0] === 'run' && c[c.length - 1]?.startsWith('hi0-rollback:')),
+      calls.some((c) => c[0] === 'start'),
       false,
-      'rollback must not boot rollback container when VM was previously stopped',
-    );
-    assert.equal(
-      existsSync(launcherSecretDir),
-      true,
-      'rollback must ensure launcher secret mount directory exists before container create',
+      'rollback must not start previous container when VM was previously paused',
     );
     assert.equal(
       existsSync(launcherSecretFile),
@@ -1121,22 +1116,11 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
       fingerprint?: string;
     };
     assert.equal(parsedFp4a.fingerprint, vm.computeContainerConfigFingerprint());
-    assert.ok(
-      calls.some(
-        (c) =>
-          c[0] === 'image' &&
-          c[1] === 'rm' &&
-          c[2] === '--force' &&
-          c[3] === rollbackTag4a,
-      ),
-      'rollback tag must be removed via container image rm --force after create succeeds',
-    );
-    assert.equal(committedImages.has(rollbackTag4a), false);
     assert.equal(readFileSync(join(vm.workspaceDir, 'work.txt'), 'utf8'), 'v2-live');
     assert.equal(readFileSync(join(vm.userStateDir, 'state.json'), 'utf8'), '{"v":2}');
 
     // Case 4b: when previous container was paused and waitForGuestReadyUnlocked fails,
-    // rollback also recreates the stopped container via container create without starting it.
+    // rollback deletes failed new slot and keeps previous slot stopped for in-place resume.
     calls.length = 0;
     (
       vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
@@ -1153,25 +1137,13 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
         vm as unknown as { waitForGuestReadyUnlocked: () => Promise<unknown> }
       ).waitForGuestReadyUnlocked = origWaitReady;
     }
-    const rollbackCommit4b = calls.find(
-      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
-    );
-    assert.ok(rollbackCommit4b);
-    const rollbackTag4b = rollbackCommit4b[2]!;
-    assert.ok(
-      calls.some((c) => c[0] === 'create' && c[c.length - 1] === rollbackTag4b),
-      'readiness failure on paused VM must recreate stopped container via container create',
-    );
-    assert.equal(
-      calls.some((c) => c[0] === 'run' && c[c.length - 1]?.startsWith('hi0-rollback:')),
-      false,
-    );
-    assert.equal(committedImages.has(rollbackTag4b), false);
+    assert.equal(calls.some((c) => c[0] === 'commit'), false);
+    assert.equal(calls.some((c) => c[0] === 'start'), false);
     const stateAfter4b = await vm.inspectContainerState({ bypassCache: true });
     assert.equal(stateAfter4b.exists, true);
     assert.equal(stateAfter4b.running, false);
 
-    // Resuming (even from a fresh driver instance simulating a hub restart) starts the recreated container in place.
+    // Resuming (even from a fresh driver instance simulating a hub restart) starts the intact previous slot in place.
     const restartedVm: AppleContainerVmDriver = new AppleContainerVmDriver({
       baseDataDir: dir,
       launcherPort: launcher.port,
@@ -1187,44 +1159,13 @@ test('AppleContainerVmDriver: post-restore guest readiness timeout and container
     calls.length = 0;
     await restartedVm.resume();
     assert.ok(
-      calls.some((c) => c[0] === 'start' && c[1] === restartedVm.vmName),
-      'resume after failed restore on paused container must start recreated container in place',
+      calls.some((c) => c[0] === 'start' && c[1] === restartedVm.getActiveContainerName()),
+      'resume after failed restore on paused container must start previous slot in place',
     );
     assert.equal(
       calls.some((c) => c[0] === 'run'),
       false,
-      'resume must not boot a fresh base image when recreated stopped container is intact',
-    );
-
-    // Case 5: when container create fails during rollback on a paused container,
-    // hi0-rollback:<token> is retained, fingerprint is cleared, and primary restore error is thrown.
-    await vm.pause();
-    calls.length = 0;
-    failNextRunImage = `hi0-snapshot:${snap.id.toLowerCase()}`;
-    failNextCreate = true;
-    await assert.rejects(() => vm.restoreSnapshot(snap.id), /apple container run failed/);
-    failNextRunImage = null;
-    failNextCreate = false;
-
-    const rollbackCommit5 = calls.find(
-      (c) => c[0] === 'commit' && c[2]?.startsWith('hi0-rollback:'),
-    );
-    assert.ok(rollbackCommit5);
-    const rollbackTag5 = rollbackCommit5[2]!;
-    assert.ok(
-      calls.some((c) => c[0] === 'create' && c[c.length - 1] === rollbackTag5),
-      'rollback must attempt container create before retaining rollback image on failure',
-    );
-    assert.equal(
-      calls.some((c) => c[0] === 'image' && c[1] === 'rm' && c.includes(rollbackTag5)),
-      false,
-      'rollback must not delete hi0-rollback:<token> when container create fails',
-    );
-    assert.equal(committedImages.has(rollbackTag5), true);
-    assert.equal(
-      existsSync(fingerprintFile),
-      false,
-      'persisted container config fingerprint must be cleared when rollback container create fails',
+      'resume must not boot a fresh base image when stopped slot is intact',
     );
   } finally {
     await launcher.close();
@@ -3452,6 +3393,403 @@ test('BaseHttpGuestVmDriver: activeImageOverride marker handles localMode and co
       'localMode must not create host state files',
     );
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: slot-swap restore persists slot pointer, defers retired slot & backup cleanup off return path, and routes CLI calls through active slot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-slot-swap-'));
+  const slotPointerFile = join(dir, '.active-container-slot.json');
+  const launcher = await startFakeGuestLauncher(() => true);
+  const containers = new Map<string, { running: boolean; image: string }>([
+    ['hi0-computer', { running: true, image: 'hi0-runtime:v1' }],
+  ]);
+  const localImages = new Set<string>(['hi0-runtime:v1']);
+  const calls: string[][] = [];
+  let releaseDeleteGate: (() => void) | null = null;
+  let deleteGateStarted = false;
+  let blockNextDelete = false;
+
+  const createDriver = () => {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args) => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify(
+            Array.from(containers.entries()).map(([id, info]) => ({
+              id,
+              status: info.running ? 'running' : 'stopped',
+              configuration: {
+                id,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            })),
+          );
+        }
+        if (args[0] === 'commit') {
+          localImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          if (!localImages.has(args[2]!)) throw new Error('missing');
+          return JSON.stringify([{ size: 1024 }]);
+        }
+        if (args[0] === 'stop') {
+          const name = args[args.length - 1]!;
+          const entry = containers.get(name);
+          if (entry) entry.running = false;
+          return '';
+        }
+        if (args[0] === 'start') {
+          const name = args[args.length - 1]!;
+          const entry = containers.get(name);
+          if (entry) entry.running = true;
+          return '';
+        }
+        if (args[0] === 'run') {
+          const name = args[args.indexOf('--name') + 1]!;
+          const image = args[args.length - 1]!;
+          containers.set(name, { running: true, image });
+          return '';
+        }
+        if (args[0] === 'delete') {
+          const name = args[args.length - 1]!;
+          if (blockNextDelete) {
+            blockNextDelete = false;
+            deleteGateStarted = true;
+            await new Promise<void>((resolve) => {
+              releaseDeleteGate = resolve;
+            });
+          }
+          containers.delete(name);
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    return vm;
+  };
+
+  try {
+    const vm1 = createDriver();
+    ensureSpaceSubdirs(vm1.workspaceDir);
+    mkdirSync(vm1.userStateDir, { recursive: true });
+    writeFileSync(join(vm1.userStateDir, 's.txt'), 'snap1-state', 'utf8');
+    writeFileSync(join(vm1.workspaceDir, 'w.txt'), 'snap1-work', 'utf8');
+    const snap1 = await vm1.createSnapshot({ name: 'Snap 1', includeWorkspace: true });
+
+    writeFileSync(join(vm1.userStateDir, 's.txt'), 'snap2-state', 'utf8');
+    writeFileSync(join(vm1.workspaceDir, 'w.txt'), 'snap2-work', 'utf8');
+    const snap2 = await vm1.createSnapshot({ name: 'Snap 2', includeWorkspace: true });
+
+    // Restore snap1 with retired-slot deletion blocked to verify restoreSnapshot returns VmStatus immediately
+    calls.length = 0;
+    blockNextDelete = true;
+    const restored1 = await vm1.restoreSnapshot(snap1.id);
+    assert.equal(restored1.vmRunning, true);
+    assert.equal(restored1.waylandReady, true);
+    const slot1 = vm1.getActiveContainerName();
+    assert.ok(slot1.startsWith('hi0-computer-slot-'), `expected slot name, got ${slot1}`);
+    assert.equal(existsSync(slotPointerFile), true, 'slot pointer must be persisted synchronously');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(slotPointerFile).mode & 0o777, 0o600);
+    }
+    assert.equal(
+      (JSON.parse(readFileSync(slotPointerFile, 'utf8')) as { containerName: string }).containerName,
+      slot1,
+    );
+    // Retired slot is still present until background cleanup finishes
+    assert.equal(containers.has('hi0-computer'), true);
+    assert.equal(calls.some((c) => c[0] === 'commit'), false);
+
+    // Release deferred deletion and flush background cleanups
+    if (!deleteGateStarted) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    (releaseDeleteGate as (() => void) | null)?.();
+    await vm1.flushBackgroundCleanups();
+    assert.equal(containers.has('hi0-computer'), false, 'retired slot must be deleted in background');
+    const leftoverBackups = readdirSync(dir).filter((name) =>
+      name.startsWith('.hi0-restore-backup-'),
+    );
+    assert.deepEqual(leftoverBackups, [], 'background cleanup must delete .hi0-restore-backup-* dirs');
+
+    // Hub restart loads persisted active slot and routes exec / commit / pause / resume through it
+    const vm2 = createDriver();
+    assert.equal(vm2.getActiveContainerName(), slot1);
+    const spawnSpec = vm2.buildGuestRootSpawnSpec(['echo', 'hi']);
+    assert.ok(spawnSpec.args.includes(slot1));
+
+    calls.length = 0;
+    await vm2.pause();
+    assert.ok(calls.some((c) => c[0] === 'stop' && c.includes(slot1)));
+    calls.length = 0;
+    await vm2.resume();
+    assert.ok(calls.some((c) => c[0] === 'start' && c.includes(slot1)));
+
+    // Back-to-back restore uses a distinct unique slot name and retires slot1
+    calls.length = 0;
+    await vm2.restoreSnapshot(snap2.id);
+    const slot2 = vm2.getActiveContainerName();
+    assert.ok(slot2.startsWith('hi0-computer-slot-'));
+    assert.notEqual(slot2, slot1);
+    await vm2.flushBackgroundCleanups();
+    assert.equal(containers.has(slot1), false);
+    assert.equal(containers.has(slot2), true);
+
+    // reset() removes active slot and resets pointer back to vmName
+    await vm2.reset();
+    assert.equal(vm2.getActiveContainerName(), vm2.vmName);
+    assert.equal(existsSync(slotPointerFile), false);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BaseHttpGuestVmDriver: restoreSnapshot stages userStateDir and workspaceDir concurrently and rolls back succeeded stage on partial failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-parallel-stage-'));
+  const launcher = await startFakeGuestLauncher(() => true);
+  const localImages = new Set<string>(['hi0-runtime:v1']);
+  const containers = new Map<string, { running: boolean; image: string }>([
+    ['hi0-computer', { running: true, image: 'hi0-runtime:v1' }],
+  ]);
+
+  try {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify(
+            Array.from(containers.entries()).map(([id, info]) => ({
+              id,
+              status: info.running ? 'running' : 'stopped',
+              configuration: {
+                id,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            })),
+          );
+        }
+        if (args[0] === 'commit') {
+          localImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          if (!localImages.has(args[2]!)) throw new Error('missing');
+          return JSON.stringify([{ size: 1024 }]);
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    ensureSpaceSubdirs(vm.workspaceDir);
+    mkdirSync(vm.userStateDir, { recursive: true });
+    writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"v":1}', 'utf8');
+    writeFileSync(join(vm.workspaceDir, 'file.txt'), 'snap-v1', 'utf8');
+
+    const snap = await vm.createSnapshot({ name: 'Parallel Stage', includeWorkspace: true });
+
+    // Mutate live directories
+    writeFileSync(join(vm.userStateDir, 'prefs.json'), '{"v":2}', 'utf8');
+    writeFileSync(join(vm.workspaceDir, 'file.txt'), 'live-v2', 'utf8');
+
+    // Verify userStateDir and workspaceDir staging run concurrently (maxInFlight === 2)
+    // and that a failure in workspaceDir rolls back the already-succeeded userStateDir stage.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseBarrier!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const vmInternal = vm as unknown as {
+      stageDirectoryRestore: (
+        src: string,
+        dest: string,
+      ) => ReturnType<typeof restoreDirectoryTreeStaged>;
+    };
+    const origStage = vmInternal.stageDirectoryRestore.bind(vm);
+    vmInternal.stageDirectoryRestore = async (src, dest) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (inFlight === 2) {
+        releaseBarrier();
+      }
+      await bothStarted;
+      try {
+        if (dest === vm.workspaceDir) {
+          throw new Error('simulated workspace staging failure');
+        }
+        return await origStage(src, dest);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    await assert.rejects(
+      () => vm.restoreSnapshot(snap.id),
+      /simulated workspace staging failure/,
+    );
+    assert.equal(
+      maxInFlight,
+      2,
+      'userStateDir and workspaceDir staging must run concurrently',
+    );
+    assert.equal(
+      readFileSync(join(vm.userStateDir, 'prefs.json'), 'utf8'),
+      '{"v":2}',
+      'userStateDir must roll back when concurrent workspaceDir staging fails',
+    );
+    assert.equal(
+      readFileSync(join(vm.workspaceDir, 'file.txt'), 'utf8'),
+      'live-v2',
+      'workspaceDir must remain intact after failed staging',
+    );
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: startup reconciliation and orphan sweep prune stopped slot containers and stale restore dirs, and fall back on missing slot pointer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-orphan-slots-'));
+  const slotPointerFile = join(dir, '.active-container-slot.json');
+  const launcher = await startFakeGuestLauncher(() => true);
+  const containers = new Map<string, { running: boolean }>([
+    ['hi0-computer', { running: false }],
+    ['hi0-computer-slot-stale-1', { running: false }],
+    ['hi0-computer-slot-stale-2', { running: false }],
+    ['hi0-computer-slot-running-other', { running: true }],
+  ]);
+  const deletedContainers: string[] = [];
+
+  try {
+    // Seed a stale slot pointer referencing a missing crashed slot, plus stale restore backup/stage dirs
+    writeFileSync(
+      slotPointerFile,
+      JSON.stringify({
+        version: 1,
+        runtime: 'apple-container',
+        vmName: 'hi0-computer',
+        containerName: 'hi0-computer-slot-crashed-missing',
+      }),
+      'utf8',
+    );
+    const staleBackupDir = join(dir, '.hi0-restore-backup-12345-deadbeef');
+    const staleStageDir = join(dir, '.hi0-restore-stage-12345-cafebabe');
+    mkdirSync(staleBackupDir, { recursive: true });
+    mkdirSync(staleStageDir, { recursive: true });
+    writeFileSync(join(staleBackupDir, 'old.txt'), 'old', 'utf8');
+
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      execContainer: async (args) => {
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify(
+            Array.from(containers.entries()).map(([id, info]) => ({
+              id,
+              status: info.running ? 'running' : 'stopped',
+              configuration: {
+                id,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            })),
+          );
+        }
+        if (args[0] === 'start') {
+          const name = args[args.length - 1]!;
+          const entry = containers.get(name);
+          if (entry) entry.running = true;
+          return '';
+        }
+        if (args[0] === 'delete') {
+          const name = args[args.length - 1]!;
+          deletedContainers.push(name);
+          containers.delete(name);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'ls') {
+          return 'NAME TAG DIGEST\nhi0-runtime v1 sha256:base\n';
+        }
+        return '';
+      },
+    });
+    // Persist matching config fingerprint so ensureRunning starts hi0-computer in place
+    writeFileSync(
+      join(dir, '.container-config-fingerprint.json'),
+      JSON.stringify({
+        version: 1,
+        runtime: 'apple-container',
+        vmName: vm.vmName,
+        fingerprint: vm.computeContainerConfigFingerprint(),
+      }),
+      'utf8',
+    );
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+
+    await vm.ensureRunning();
+    assert.equal(
+      vm.getActiveContainerName(),
+      'hi0-computer',
+      'startup reconciliation must fall back to base vmName when pointer slot is missing',
+    );
+    assert.equal(existsSync(slotPointerFile), false);
+    assert.deepEqual(
+      deletedContainers.sort(),
+      ['hi0-computer-slot-stale-1', 'hi0-computer-slot-stale-2'],
+      'startup must prune stopped orphan slot containers without deleting running containers',
+    );
+    assert.equal(containers.has('hi0-computer-slot-running-other'), true);
+    assert.equal(existsSync(staleBackupDir), false, 'startup must prune stale .hi0-restore-backup-* dirs');
+    assert.equal(existsSync(staleStageDir), false, 'startup must prune stale .hi0-restore-stage-* dirs');
+
+    // Also verify pruneOrphanSnapshotImages() sweeps newly created stopped orphan slots & restore dirs
+    containers.set('hi0-computer-slot-stale-3', { running: false });
+    const staleBackupDir2 = join(dir, '.hi0-restore-backup-99999-abcdef01');
+    mkdirSync(staleBackupDir2, { recursive: true });
+    deletedContainers.length = 0;
+
+    await vm.pruneOrphanSnapshotImages();
+    assert.deepEqual(deletedContainers, ['hi0-computer-slot-stale-3']);
+    assert.equal(existsSync(staleBackupDir2), false);
+  } finally {
+    await launcher.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

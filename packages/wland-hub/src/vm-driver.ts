@@ -713,6 +713,7 @@ interface StagedDirectoryRestore {
 }
 
 export interface RuntimeSnapshotRestoreTransaction {
+  commitSync?: () => void;
   commit: () => Promise<void>;
   rollback: () => Promise<void>;
 }
@@ -728,7 +729,7 @@ export async function restoreDirectoryTreeStaged(
   const resolvedTarget = resolve(targetDir);
   const parent = dirname(resolvedTarget);
   await fsp.mkdir(parent, { recursive: true });
-  const token = `${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const token = `${Date.now()}-${randomBytes(4).toString('hex')}`;
   const stagedDir = join(parent, `.hi0-restore-stage-${token}`);
   const backupDir = join(parent, `.hi0-restore-backup-${token}`);
   let swapped = false;
@@ -1066,6 +1067,7 @@ export abstract class BaseHttpGuestVmDriver {
   private readonly statusListeners = new Set<(status: VmStatus) => void>();
   private shellDispatcher: ShellDispatcher | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
+  private readonly pendingBackgroundCleanups = new Set<Promise<void>>();
   protected paused = false;
   protected activeImageOverride: string | null = null;
   readonly maxSnapshots: number;
@@ -1384,7 +1386,63 @@ export abstract class BaseHttpGuestVmDriver {
     snapshotDir: string,
   ): Promise<void>;
   protected async pruneOrphanSnapshotImagesUnlocked(): Promise<string[]> {
+    await this.pruneOrphanRestoreDirsUnlocked();
     return [];
+  }
+  protected async pruneOrphanRestoreDirsUnlocked(): Promise<string[]> {
+    if (this.localMode) return [];
+    const parents = new Set([
+      dirname(resolve(this.userStateDir)),
+      dirname(resolve(this.workspaceDir)),
+    ]);
+    const removed: string[] = [];
+    for (const parent of parents) {
+      let entries: string[];
+      try {
+        entries = await fsp.readdir(parent);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (
+          !name.startsWith('.hi0-restore-backup-') &&
+          !name.startsWith('.hi0-restore-stage-')
+        ) {
+          continue;
+        }
+        const fullPath = join(parent, name);
+        try {
+          await fsp.rm(fullPath, { recursive: true, force: true });
+          removed.push(fullPath);
+        } catch {
+          // Best-effort cleanup of stale restore backup/stage directories
+        }
+      }
+    }
+    return removed;
+  }
+  protected async pruneStartupOrphansUnlocked(): Promise<void> {
+    try {
+      await this.pruneOrphanRestoreDirsUnlocked();
+    } catch {
+      // Best-effort startup cleanup of stale restore directories
+    }
+  }
+  protected scheduleBackgroundCleanup(task: () => Promise<void>): void {
+    const job = Promise.resolve()
+      .then(task)
+      .catch(() => {
+        // Best-effort background cleanup
+      })
+      .finally(() => {
+        this.pendingBackgroundCleanups.delete(job);
+      });
+    this.pendingBackgroundCleanups.add(job);
+  }
+  async flushBackgroundCleanups(): Promise<void> {
+    while (this.pendingBackgroundCleanups.size > 0) {
+      await Promise.allSettled([...this.pendingBackgroundCleanups]);
+    }
   }
   protected abstract buildShellExecSpec(
     command: string,
@@ -2039,6 +2097,7 @@ export abstract class BaseHttpGuestVmDriver {
           this.appliedCpus = this.cpus;
           this.appliedMemory = this.memory;
         }
+        await this.pruneStartupOrphansUnlocked();
       }
 
       return await this.waitForGuestReadyUnlocked();
@@ -3883,6 +3942,13 @@ export abstract class BaseHttpGuestVmDriver {
     return this.runSerializedLifecycle(() => this.pruneOrphanSnapshotImagesUnlocked());
   }
 
+  protected stageDirectoryRestore(
+    snapshotSourceDir: string,
+    targetDir: string,
+  ): Promise<StagedDirectoryRestore> {
+    return restoreDirectoryTreeStaged(snapshotSourceDir, targetDir);
+  }
+
   async restoreSnapshot(snapshotId: string): Promise<VmStatus> {
     return this.runSerializedLifecycle(() => this.restoreSnapshotUnlocked(snapshotId));
   }
@@ -3918,17 +3984,32 @@ export abstract class BaseHttpGuestVmDriver {
     const rollbacks: StagedDirectoryRestore[] = [];
     let runtimeTx: RuntimeSnapshotRestoreTransaction | null = null;
     try {
-      // Stage host state and optional workspace directories with rollback backups first
+      // Stage host state and optional workspace directories concurrently with rollback backups first
+      const stageTasks: Array<Promise<StagedDirectoryRestore>> = [];
       if (manifest.stateDir) {
         const srcState = join(snapshotDir, manifest.stateDir);
         if (existsSync(srcState)) {
-          rollbacks.push(await restoreDirectoryTreeStaged(srcState, this.userStateDir));
+          stageTasks.push(this.stageDirectoryRestore(srcState, this.userStateDir));
         }
       }
       if (manifest.includesWorkspace && manifest.workspaceDir) {
         const srcWorkspace = join(snapshotDir, manifest.workspaceDir);
         if (existsSync(srcWorkspace)) {
-          rollbacks.push(await restoreDirectoryTreeStaged(srcWorkspace, this.workspaceDir));
+          stageTasks.push(this.stageDirectoryRestore(srcWorkspace, this.workspaceDir));
+        }
+      }
+      if (stageTasks.length > 0) {
+        const settled = await Promise.allSettled(stageTasks);
+        let firstError: unknown = null;
+        for (const result of settled) {
+          if (result.status === 'fulfilled') {
+            rollbacks.push(result.value);
+          } else if (firstError === null) {
+            firstError = result.reason;
+          }
+        }
+        if (firstError !== null) {
+          throw firstError;
         }
       }
 
@@ -3948,19 +4029,30 @@ export abstract class BaseHttpGuestVmDriver {
         );
       }
 
-      // Commit two-phase runtime and host directory transactions only after guest readiness succeeds.
+      // Persist committed transactional state synchronously, then defer slow cleanup off the return path.
       try {
-        await runtimeTx.commit();
+        runtimeTx.commitSync?.();
       } catch {
-        // Best-effort runtime commit cleanup
+        // Best-effort synchronous runtime commit persistence
       }
-      for (const tx of rollbacks) {
+      const committedRuntimeTx = runtimeTx;
+      const committedRollbacks = [...rollbacks];
+      this.scheduleBackgroundCleanup(async () => {
         try {
-          await tx.commit();
+          await committedRuntimeTx.commit();
         } catch {
-          // Best-effort directory backup cleanup
+          // Best-effort runtime commit cleanup
         }
-      }
+        await Promise.allSettled(
+          committedRollbacks.map(async (tx) => {
+            try {
+              await tx.commit();
+            } catch {
+              // Best-effort directory backup cleanup
+            }
+          }),
+        );
+      });
       return status;
     } catch (err) {
       if (runtimeTx) {
@@ -4062,6 +4154,7 @@ export interface OciContainerProbeResult {
 }
 
 const CONTAINER_CONFIG_FINGERPRINT_FILENAME = '.container-config-fingerprint.json';
+const ACTIVE_CONTAINER_SLOT_FILENAME = '.active-container-slot.json';
 /**
  * Shared intermediate base class for OCI container CLI drivers
  * (`AppleContainerVmDriver` and `DockerVmDriver`).
@@ -4071,6 +4164,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   protected abstract readonly removeCommandArgs: readonly string[];
   private containerStateCache: { value: OciContainerState; expiresAt: number } | null = null;
   private pendingContainerState: Promise<OciContainerState> | null = null;
+  private activeContainerName: string | null = null;
+  private activeContainerNameLoaded = false;
 
   protected abstract getContainerCliBin(): string;
   protected abstract execContainerCli(args: string[], timeoutMs?: number): Promise<string>;
@@ -4085,8 +4180,112 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   protected abstract removeSnapshotImageUnlocked(imageRef: string): Promise<void>;
   abstract buildContainerRunArgs(imageOverride?: string): string[];
 
+  protected getActiveContainerSlotPath(): string {
+    return join(this.baseDataDir, ACTIVE_CONTAINER_SLOT_FILENAME);
+  }
+
+  protected isValidContainerSlotName(name: string): boolean {
+    if (!name || !/^[a-zA-Z0-9._-]+$/.test(name)) return false;
+    return name === this.vmName || name.startsWith(`${this.vmName}-slot-`);
+  }
+
+  protected readPersistedActiveContainerName(): string | null {
+    if (this.localMode) return null;
+    try {
+      const slotPath = this.getActiveContainerSlotPath();
+      if (!existsSync(slotPath)) return null;
+      const raw = JSON.parse(readFileSync(slotPath, 'utf8')) as {
+        version?: unknown;
+        vmName?: unknown;
+        containerName?: unknown;
+      };
+      if (raw.version !== 1 || typeof raw.containerName !== 'string') return null;
+      if (typeof raw.vmName === 'string' && raw.vmName !== this.vmName) return null;
+      const trimmed = raw.containerName.trim();
+      return this.isValidContainerSlotName(trimmed) ? trimmed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveContainerName(): string {
+    if (this.localMode) return this.vmName;
+    if (!this.activeContainerNameLoaded) {
+      this.activeContainerNameLoaded = true;
+      this.activeContainerName = this.readPersistedActiveContainerName();
+    }
+    return this.activeContainerName ?? this.vmName;
+  }
+
+  protected setActiveContainerName(
+    containerName: string | null,
+    opts?: { persist?: boolean },
+  ): void {
+    const trimmed = typeof containerName === 'string' ? containerName.trim() : '';
+    const next =
+      trimmed && this.isValidContainerSlotName(trimmed) && trimmed !== this.vmName ? trimmed : null;
+    this.activeContainerNameLoaded = true;
+    this.activeContainerName = next;
+    if (this.localMode || opts?.persist === false) return;
+    const slotPath = this.getActiveContainerSlotPath();
+    try {
+      if (next) {
+        mkdirSync(this.baseDataDir, { recursive: true });
+        writeFileSync(
+          slotPath,
+          `${JSON.stringify({
+            version: 1,
+            runtime: this.runtime,
+            vmName: this.vmName,
+            containerName: next,
+            updatedAt: new Date().toISOString(),
+          })}\n`,
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(slotPath, 0o600);
+          } catch {
+            // Non-fatal
+          }
+        }
+      } else {
+        rmSync(slotPath, { force: true });
+      }
+    } catch {
+      // Non-fatal in read-only or ephemeral test contexts
+    }
+  }
+
+  protected async pruneOrphanContainerSlotsUnlocked(): Promise<string[]> {
+    return [];
+  }
+
+  protected async pruneObservedOrphanContainerSlotsUnlocked(): Promise<string[]> {
+    return [];
+  }
+
+  protected override async pruneStartupOrphansUnlocked(): Promise<void> {
+    await super.pruneStartupOrphansUnlocked();
+    try {
+      await this.pruneObservedOrphanContainerSlotsUnlocked();
+    } catch {
+      // Best-effort startup cleanup of stopped orphan container slots
+    }
+  }
+
   protected override async pruneOrphanSnapshotImagesUnlocked(): Promise<string[]> {
     if (this.localMode) return [];
+    try {
+      await this.pruneOrphanContainerSlotsUnlocked();
+    } catch {
+      // Best-effort cleanup of orphaned container slots
+    }
+    try {
+      await this.pruneOrphanRestoreDirsUnlocked();
+    } catch {
+      // Best-effort cleanup of stale restore backup/stage directories
+    }
     let candidates: string[];
     try {
       candidates = await this.listManagedSnapshotImagesUnlocked();
@@ -4360,15 +4559,16 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
   }
 
   protected async removeContainerUnlocked(): Promise<void> {
+    const containerName = this.getActiveContainerName();
     try {
-      await this.execContainerCli([...this.removeCommandArgs, this.vmName], 15_000);
+      await this.execContainerCli([...this.removeCommandArgs, containerName], 15_000);
     } catch (err) {
       if (isContainerNotFoundError(err)) {
         return;
       }
       const detail = extractContainerCliErrorText(err);
       throw new Error(
-        `Failed to remove ${this.runtime} container "${this.vmName}" (${this.getContainerCliBin()} ${this.removeCommandArgs.join(' ')}): ${detail}`,
+        `Failed to remove ${this.runtime} container "${containerName}" (${this.getContainerCliBin()} ${this.removeCommandArgs.join(' ')}): ${detail}`,
         { cause: err },
       );
     }
@@ -4416,7 +4616,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
               continue;
             }
             const guestId = (
-              await this.execContainerCli(['exec', this.vmName, 'cat', guestMountIdPath], 8_000)
+              await this.execContainerCli(
+                ['exec', this.getActiveContainerName(), 'cat', guestMountIdPath],
+                8_000,
+              )
             ).trim();
             if (guestId !== expectedId) {
               already = false;
@@ -4431,7 +4634,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     if (wasRunning && !already) {
       try {
-        await this.execContainerCli([...this.stopCommandArgs, this.vmName], 15_000);
+        await this.execContainerCli(
+          [...this.stopCommandArgs, this.getActiveContainerName()],
+          15_000,
+        );
       } catch {
         // Proceed to forced remove even if stop fails on a wedged or already-stopped container
       }
@@ -4457,7 +4663,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
             containerState.mappedPorts.launcherPort === this.launcherPort;
           if (portsMatch) {
             try {
-              await this.execContainerCli(['unpause', this.vmName], 15_000);
+              await this.execContainerCli(['unpause', this.getActiveContainerName()], 15_000);
               this.appliedCpus = this.cpus;
               this.appliedMemory = this.memory;
               this.invalidateContainerStateCache();
@@ -4471,7 +4677,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
           this.rotateLauncherToken();
           this.writeLauncherSecretFile();
           try {
-            await this.execContainerCli(['start', this.vmName], 60_000);
+            await this.execContainerCli(['start', this.getActiveContainerName()], 60_000);
             this.appliedCpus = this.cpus;
             this.appliedMemory = this.memory;
             this.invalidateContainerStateCache();
@@ -4506,8 +4712,9 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
 
   protected override async upgradeAndRestartLegacyGuestRuntime(): Promise<boolean> {
     if (this.localMode) return false;
+    const containerName = this.getActiveContainerName();
     console.log(
-      `[hi0-vm] patching legacy v1.1.0 entrypoint in ${this.vmName} for /run/hi0-launcher-secrets/token support`,
+      `[hi0-vm] patching legacy v1.1.0 entrypoint in ${containerName} for /run/hi0-launcher-secrets/token support`,
     );
     const patchScript = [
       'set -eu',
@@ -4539,13 +4746,13 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.invalidateVerifiedEgressPolicy();
     this.clearCachedStatus();
     try {
-      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      await this.execContainerCli([...this.stopCommandArgs, containerName], 20_000);
     } catch {
       // Ignore if already stopped
     }
     this.invalidateContainerStateCache();
     this.writeLauncherSecretFile();
-    await this.execContainerCli(['start', this.vmName], 60_000);
+    await this.execContainerCli(['start', containerName], 60_000);
     this.invalidateContainerStateCache();
     return true;
   }
@@ -4556,7 +4763,10 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.cleanupLauncherSecretFile();
     this.invalidateContainerStateCache();
     try {
-      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      await this.execContainerCli(
+        [...this.stopCommandArgs, this.getActiveContainerName()],
+        20_000,
+      );
       if (this.readPersistedContainerConfigFingerprint() === null) {
         await this.refreshEgressProxyEndpoint();
         this.writePersistedContainerConfigFingerprint(this.computeContainerConfigFingerprint());
@@ -4584,7 +4794,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
       try {
-        await this.execContainerCli(['start', this.vmName], 60_000);
+        await this.execContainerCli(['start', this.getActiveContainerName()], 60_000);
         this.appliedCpus = this.cpus;
         this.appliedMemory = this.memory;
         this.invalidateContainerStateCache();
@@ -4613,15 +4823,16 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       return;
     }
     await this.unpauseIfPausedUnlocked();
+    const containerName = this.getActiveContainerName();
     try {
-      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      await this.execContainerCli([...this.stopCommandArgs, containerName], 20_000);
     } catch {
       // Ignore if already stopped
     }
     this.invalidateContainerStateCache();
     this.writeLauncherSecretFile();
     try {
-      await this.execContainerCli(['start', this.vmName], 60_000);
+      await this.execContainerCli(['start', containerName], 60_000);
       this.invalidateContainerStateCache();
     } catch {
       this.cleanupLauncherSecretFile();
@@ -4640,11 +4851,15 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.clearPersistedContainerConfigFingerprint();
     this.invalidateContainerStateCache();
     try {
-      await this.execContainerCli([...this.stopCommandArgs, this.vmName], 20_000);
+      await this.execContainerCli(
+        [...this.stopCommandArgs, this.getActiveContainerName()],
+        20_000,
+      );
     } catch {
       // Proceed to forced remove even if stop fails on a wedged or already-stopped container
     }
     await this.removeContainerUnlocked();
+    this.setActiveContainerName(this.vmName);
   }
 
   protected async removeStoppedGuestUnlocked(): Promise<void> {
@@ -4653,6 +4868,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     this.clearPersistedContainerConfigFingerprint();
     this.invalidateContainerStateCache();
     await this.removeContainerUnlocked();
+    this.setActiveContainerName(this.vmName);
   }
 
   protected override canUsePersistentShellDispatcher(): boolean {
@@ -4675,7 +4891,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         'root',
         '-w',
         resolvedCwd,
-        this.vmName,
+        this.getActiveContainerName(),
         ...buildGuestCapLockedUserExecArgs(shellArgv),
       ],
       env: this.env(),
@@ -4689,7 +4905,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         'exec',
         '-u',
         'root',
-        this.vmName,
+        this.getActiveContainerName(),
         ...buildGuestCapLockedUserExecArgs(buildGuestShellKillArgv(execToken)),
       ],
       env: this.env(),
@@ -4703,7 +4919,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
         'exec',
         '-u',
         'root',
-        this.vmName,
+        this.getActiveContainerName(),
         ...buildGuestCapLockedUserExecArgs(['python3', '-c', pyScript, arg]),
       ],
       env: this.env(),
@@ -4720,7 +4936,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     const targetUser = options?.user ?? 'root';
     const defaultCwd = targetUser === 'root' ? '/' : '/workspace';
-    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.vmName);
+    args.push('-u', 'root', '-w', options?.cwd || defaultCwd, this.getActiveContainerName());
     if (targetUser === 'root') {
       args.push('python3', '-I', ...pythonArgs);
     } else {
@@ -4741,7 +4957,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     if (options?.interactive) {
       args.push('-i');
     }
-    args.push('-u', 'root', '-w', options?.cwd || '/', this.vmName, ...argv);
+    args.push('-u', 'root', '-w', options?.cwd || '/', this.getActiveContainerName(), ...argv);
     return {
       command: this.getContainerCliBin(),
       args,
@@ -4772,6 +4988,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   protected readonly removeCommandArgs = ['delete', '--force'] as const;
   private readonly execContainerFn: AppleContainerExecFn;
   private readonly spawnContainerFn: AppleContainerSpawnFn;
+  private lastObservedStoppedOrphanSlots: string[] = [];
 
   constructor(options: AppleContainerVmDriverOptions = {}) {
     super({
@@ -4854,6 +5071,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   private buildContainerCreationArgs(
     subcommand: readonly string[],
     imageOverride?: string,
+    containerNameOverride?: string,
   ): string[] {
     const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
     const coreMountPaths: Array<[string, string]> = [
@@ -4875,7 +5093,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     const args = [
       ...subcommand,
       '--name',
-      this.vmName,
+      containerNameOverride ?? this.getActiveContainerName(),
       '--cap-add',
       'CAP_NET_ADMIN',
       '-c',
@@ -4914,12 +5132,12 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return args;
   }
 
-  buildContainerRunArgs(imageOverride?: string): string[] {
-    return this.buildContainerCreationArgs(['run', '-d'], imageOverride);
+  buildContainerRunArgs(imageOverride?: string, containerNameOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['run', '-d'], imageOverride, containerNameOverride);
   }
 
-  buildContainerCreateArgs(imageOverride?: string): string[] {
-    return this.buildContainerCreationArgs(['create'], imageOverride);
+  buildContainerCreateArgs(imageOverride?: string, containerNameOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['create'], imageOverride, containerNameOverride);
   }
 
   private getSnapshotImageRef(snapshotId: string): string {
@@ -4974,7 +5192,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     _snapshotDir: string,
   ): Promise<{ artifactType: VmSnapshotArtifactType; artifactRef: string; runtimeBytes: number }> {
     const imageRef = this.getSnapshotImageRef(snapshotId);
-    await this.execContainerCli(['commit', this.vmName, imageRef], 180_000);
+    await this.execContainerCli(['commit', this.getActiveContainerName(), imageRef], 180_000);
     let runtimeBytes = 0;
     try {
       const inspectOut = await this.execContainerCli(['image', 'inspect', imageRef], 10_000);
@@ -5024,82 +5242,63 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
     const currentState = await this.inspectContainerState({ bypassCache: true });
     const wasRunning = currentState.running;
-    let rollbackImageRef: string | null = null;
-    if (currentState.exists) {
-      const token = `${Date.now()}-${randomBytes(3).toString('hex')}`;
-      rollbackImageRef = `hi0-rollback:${token}`;
-      await this.execContainerCli(['commit', this.vmName, rollbackImageRef], 180_000);
-    }
-
-    let rollbackImageCleaned = false;
-    const removeRollbackImage = async (): Promise<void> => {
-      if (!rollbackImageRef || rollbackImageCleaned) return;
-      rollbackImageCleaned = true;
-      try {
-        await this.execContainerCli(['image', 'rm', '--force', rollbackImageRef], 30_000);
-      } catch {
-        // Best-effort cleanup of temporary rollback tag
-      }
-    };
-
+    const hadPrevContainer = currentState.exists;
+    const prevSlotName = this.getActiveContainerName();
     const prevOverride = this.activeImageOverride;
+    const prevFingerprint = this.readPersistedContainerConfigFingerprint();
+    const token = `${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const nextSlotName = `${this.vmName}-slot-${token}`;
+
     let finalized = false;
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
       this.setActiveImageOverride(prevOverride);
       this.cleanupLauncherSecretFile();
-      this.clearPersistedContainerConfigFingerprint();
       this.invalidateContainerStateCache();
       try {
-        await this.stopAndRemoveGuestUnlocked();
+        await this.execContainerCli([...this.removeCommandArgs, nextSlotName], 15_000);
       } catch {
-        // Best-effort removal of partial restored container
+        // Best-effort removal of failed new slot container
       }
-      if (rollbackImageRef) {
-        if (wasRunning) {
-          this.rotateLauncherToken();
-          this.writeLauncherSecretFile();
-          const rollbackFingerprint = this.computeContainerConfigFingerprint();
-          try {
-            await this.execContainerCli(this.buildContainerRunArgs(rollbackImageRef), 60_000);
-            this.writePersistedContainerConfigFingerprint(rollbackFingerprint);
-            this.invalidateContainerStateCache();
-          } catch {
-            this.cleanupLauncherSecretFile();
-            this.clearPersistedContainerConfigFingerprint();
-            this.invalidateProbeCache();
-          } finally {
-            await removeRollbackImage();
-          }
-        } else {
-          try {
-            if (this.launcherToken) {
-              this.ensureLauncherSecretDir();
-            }
-            const rollbackFingerprint = this.computeContainerConfigFingerprint();
-            await this.execContainerCli(this.buildContainerCreateArgs(rollbackImageRef), 60_000);
-            this.writePersistedContainerConfigFingerprint(rollbackFingerprint);
-            this.invalidateContainerStateCache();
-            await removeRollbackImage();
-          } catch {
-            this.clearPersistedContainerConfigFingerprint();
-            this.invalidateProbeCache();
-          }
+      this.setActiveContainerName(prevSlotName, { persist: true });
+      if (prevFingerprint) {
+        this.writePersistedContainerConfigFingerprint(prevFingerprint);
+      } else {
+        this.clearPersistedContainerConfigFingerprint();
+      }
+      this.invalidateContainerStateCache();
+      if (hadPrevContainer && wasRunning) {
+        this.rotateLauncherToken();
+        this.writeLauncherSecretFile();
+        try {
+          await this.execContainerCli(['start', prevSlotName], 60_000);
+          this.invalidateContainerStateCache();
+        } catch {
+          this.cleanupLauncherSecretFile();
+          this.invalidateProbeCache();
         }
       }
     };
 
+    let createdFingerprint = '';
     try {
-      await this.stopAndRemoveGuestUnlocked();
+      // Stop (without committing or deleting) the previous container slot so the new slot can bind ports cleanly.
+      if (hadPrevContainer && wasRunning) {
+        try {
+          await this.execContainerCli([...this.stopCommandArgs, prevSlotName], 20_000);
+        } catch {
+          // Proceed even if previous slot was already stopped
+        }
+      }
+      this.invalidateContainerStateCache();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
       await this.refreshEgressProxyEndpoint();
       this.activeImageOverride = imageRef;
-      const createdFingerprint = this.computeContainerConfigFingerprint();
-      await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
-      this.setActiveImageOverride(imageRef);
-      this.writePersistedContainerConfigFingerprint(createdFingerprint);
+      createdFingerprint = this.computeContainerConfigFingerprint();
+      this.setActiveContainerName(nextSlotName, { persist: false });
+      await this.execContainerCli(this.buildContainerRunArgs(imageRef, nextSlotName), 60_000);
       this.invalidateContainerStateCache();
     } catch (err) {
       await performRollback();
@@ -5107,15 +5306,102 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     }
 
     return {
+      commitSync: () => {
+        if (finalized) return;
+        this.setActiveContainerName(nextSlotName, { persist: true });
+        this.setActiveImageOverride(imageRef);
+        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+      },
       commit: async () => {
         if (finalized) return;
         finalized = true;
-        await removeRollbackImage();
+        // Ensure committed state is persisted even if commit() is called directly without commitSync().
+        this.setActiveContainerName(nextSlotName, { persist: true });
+        this.setActiveImageOverride(imageRef);
+        this.writePersistedContainerConfigFingerprint(createdFingerprint);
+        if (hadPrevContainer && prevSlotName !== nextSlotName) {
+          try {
+            await this.execContainerCli([...this.removeCommandArgs, prevSlotName], 15_000);
+          } catch {
+            // Best-effort removal of retired container slot
+          }
+        }
       },
       rollback: async () => {
         await performRollback();
       },
     };
+  }
+
+  private collectStoppedOrphanSlots(
+    entries: Array<{
+      id?: string;
+      status?: string | { state?: string };
+      configuration?: { id?: string };
+    }>,
+    activeName: string,
+    activeExists: boolean,
+  ): string[] {
+    const slotPrefix = `${this.vmName}-slot-`;
+    const orphans: string[] = [];
+    for (const item of entries) {
+      const id = item.id ?? item.configuration?.id;
+      if (!id || id === activeName) continue;
+      const stateStr = typeof item.status === 'string' ? item.status : item.status?.state;
+      if (stateStr === 'running') continue;
+      if (id.startsWith(slotPrefix) || (activeExists && id === this.vmName)) {
+        orphans.push(id);
+      }
+    }
+    return orphans;
+  }
+
+  protected override async pruneObservedOrphanContainerSlotsUnlocked(): Promise<string[]> {
+    if (this.localMode || this.lastObservedStoppedOrphanSlots.length === 0) return [];
+    const activeName = this.getActiveContainerName();
+    const candidates = this.lastObservedStoppedOrphanSlots.filter((id) => id !== activeName);
+    this.lastObservedStoppedOrphanSlots = [];
+    const removed: string[] = [];
+    for (const id of candidates) {
+      try {
+        await this.execContainerCli([...this.removeCommandArgs, id], 15_000);
+        removed.push(id);
+      } catch {
+        // Best-effort cleanup of stopped orphan container slot
+      }
+    }
+    return removed;
+  }
+
+  protected override async pruneOrphanContainerSlotsUnlocked(): Promise<string[]> {
+    if (this.localMode) return [];
+    let parsed: Array<{
+      id?: string;
+      status?: string | { state?: string };
+      configuration?: { id?: string };
+    }>;
+    try {
+      const out = await this.execContainerCli(['list', '-a', '--format', 'json'], 10_000);
+      const raw = JSON.parse(out) as unknown;
+      if (!Array.isArray(raw)) return [];
+      parsed = raw as typeof parsed;
+    } catch {
+      return [];
+    }
+    const activeName = this.getActiveContainerName();
+    const activeExists = parsed.some((item) => (item.id ?? item.configuration?.id) === activeName);
+    const orphans = this.collectStoppedOrphanSlots(parsed, activeName, activeExists);
+    this.lastObservedStoppedOrphanSlots = [];
+    const removed: string[] = [];
+    for (const id of orphans) {
+      try {
+        await this.execContainerCli([...this.removeCommandArgs, id], 15_000);
+        removed.push(id);
+      } catch {
+        // Best-effort cleanup of stopped orphan container slot
+      }
+    }
+    return removed;
   }
 
   protected async listManagedSnapshotImagesUnlocked(): Promise<string[]> {
@@ -5240,7 +5526,23 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
           cacheable: false,
         };
       }
-      const entry = parsed.find((item) => (item.id ?? item.configuration?.id) === this.vmName);
+      let activeName = this.getActiveContainerName();
+      let entry = parsed.find((item) => (item.id ?? item.configuration?.id) === activeName);
+      if (!entry && activeName !== this.vmName) {
+        const fallbackEntry = parsed.find(
+          (item) => (item.id ?? item.configuration?.id) === this.vmName,
+        );
+        if (fallbackEntry) {
+          entry = fallbackEntry;
+          activeName = this.vmName;
+          this.setActiveContainerName(this.vmName, { persist: true });
+        }
+      }
+      this.lastObservedStoppedOrphanSlots = this.collectStoppedOrphanSlots(
+        parsed,
+        activeName,
+        Boolean(entry),
+      );
       if (!entry) {
         return {
           state: { exists: false, running: false, paused: false, mappedPorts: null },
