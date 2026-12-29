@@ -749,7 +749,7 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
     const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-    const fxCtx = overrideFxContext ?? store.getFxSessionContext(sessionId);
+    const fxCtx = overrideFxContext ?? store.getFxSessionMetadata(sessionId);
     const epochKey = fxCtx?.fxSessionId ?? sessionId;
     let cached = pinnedUserContextBySession.get(sessionId);
     if (!cached || cached.fxSessionId !== epochKey) {
@@ -909,13 +909,40 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    resolveFxSessionId: (sessionId) => store.getFxSessionContext(sessionId)?.fxSessionId ?? sessionId,
+    resolveFxSessionId: (sessionId) => store.getFxSessionMetadata(sessionId)?.fxSessionId ?? sessionId,
     saveFxSessionId: (sessionId, fxSessionId) => {
       store.setFxSessionId(sessionId, fxSessionId);
     },
     maybePrepareCleanEpoch: async (sessionId, reason, ctx) => {
       const fxCtx = store.getFxSessionContext(sessionId);
       if (!fxCtx) return null;
+
+      const priorStats = store.getPriorEpochMessageStats(
+        sessionId,
+        fxCtx.compactedThroughSeq,
+        ctx.currentMessageId,
+      );
+      if (!priorStats.hasPriorMessages) {
+        return { rotated: false };
+      }
+
+      if (reason === 'proactive') {
+        const priorUserTurns = Math.max(
+          0,
+          fxCtx.epochTurnCount - (priorStats.excludedIsUserMessage ? 1 : 0),
+        );
+        const lastPriorCreatedAt = priorStats.lastPriorCreatedAt ?? 0;
+        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
+        const decision = shouldProactivelyRotateEpoch({
+          epochTurnCount: priorUserTurns,
+          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
+          epochImageStepCount: fxCtx.epochImageStepCount,
+          idleMs,
+        });
+        if (!decision.rotate) {
+          return { rotated: false };
+        }
+      }
 
       const rawEpochMessages = store.listMessagesWithSeqAfter(
         sessionId,
@@ -927,21 +954,6 @@ export function createDurableManagedAgentBackend(
       );
       if (priorMessages.length === 0) {
         return { rotated: false };
-      }
-
-      if (reason === 'proactive') {
-        const priorUserTurns = priorMessages.filter((entry) => entry.message.role === 'user').length;
-        const lastPriorCreatedAt = priorMessages[priorMessages.length - 1]!.message.createdAt;
-        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
-        const decision = shouldProactivelyRotateEpoch({
-          epochTurnCount: priorUserTurns,
-          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
-          epochImageStepCount: fxCtx.epochImageStepCount,
-          idleMs,
-        });
-        if (!decision.rotate) {
-          return { rotated: false };
-        }
       }
 
       const compactionMode =
