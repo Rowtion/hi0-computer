@@ -3255,25 +3255,31 @@ export class ManagedSessionStore {
     return sidecarRow ? this.hydrateMessageRow(sidecarRow) : null;
   }
 
-  listMessages(sessionId: string): ManagedMessage[] {
+  private listActiveMessages(sessionId: string, limit?: number): ManagedMessage[] {
     const tree = this.loadSessionTreeState(sessionId);
     if (tree.allRows.length === 0) return [];
 
-    const activeItems: Array<{ seq: number; message: ManagedMessage }> = [];
+    const activeEntries: Array<{ seq: number; row: MessageRow; isSidecar: boolean }> = [];
     for (const row of tree.activeSpineRows) {
-      activeItems.push({
-        seq: Number(row.seq),
-        message: this.hydrateSpineRowWithTree(row, tree),
-      });
+      activeEntries.push({ seq: Number(row.seq), row, isSidecar: false });
     }
     for (const row of tree.sidecarRows) {
-      activeItems.push({
-        seq: Number(row.seq),
-        message: this.hydrateMessageRow(row),
-      });
+      activeEntries.push({ seq: Number(row.seq), row, isSidecar: true });
     }
-    activeItems.sort((a, b) => a.seq - b.seq);
-    return activeItems.map((item) => item.message);
+    activeEntries.sort((a, b) => a.seq - b.seq);
+    const sliced =
+      typeof limit === 'number' && activeEntries.length > limit
+        ? activeEntries.slice(-limit)
+        : activeEntries;
+    return sliced.map((entry) =>
+      entry.isSidecar
+        ? this.hydrateMessageRow(entry.row)
+        : this.hydrateSpineRowWithTree(entry.row, tree),
+    );
+  }
+
+  listMessages(sessionId: string): ManagedMessage[] {
+    return this.listActiveMessages(sessionId);
   }
 
   listRecentMessages(sessionId: string, limit: number): ManagedMessage[] {
@@ -3281,8 +3287,7 @@ export class ManagedSessionStore {
     if (!Number.isFinite(safeLimit) || safeLimit <= 0) {
       return [];
     }
-    const active = this.listMessages(sessionId);
-    return active.length <= safeLimit ? active : active.slice(-safeLimit);
+    return this.listActiveMessages(sessionId, safeLimit);
   }
 
   listActiveBranchMessagesWithSeq(
