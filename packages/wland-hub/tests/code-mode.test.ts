@@ -3553,4 +3553,188 @@ test('CodeModeDispatcher recovers once from sync and async stdin EPIPE failures,
   }
 });
 
+test('CodeModeDispatcher startup watchdog tears down stalled supervisor, rejects coalesced callers, and recovers on next execute()', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-boot-timeout-'));
+  let spawnAttempt = 0;
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      spawnAttempt += 1;
+      if (spawnAttempt === 1) {
+        return {
+          command: 'python3',
+          args: ['-u', '-c', 'import time; time.sleep(30)'],
+          env: process.env,
+        };
+      }
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+    { bootTimeoutMs: 2_000 },
+  );
+
+  try {
+    // 1. Coalesced concurrent execute() callers both fail promptly with EXEC_FAILED on hung startup
+    const startedAt = Date.now();
+    const p1 = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"call": 1})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    const p2 = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"call": 2})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    const stalledChild = (
+      dispatcher as unknown as {
+        child: {
+          pid?: number;
+          killed?: boolean;
+          exitCode: number | null;
+          signalCode: string | null;
+          once: (event: string, listener: () => void) => void;
+        } | null;
+      }
+    ).child;
+    assert.ok(stalledChild?.pid, 'Expected stalled child process to be spawned');
+    const stalledChildExited = new Promise<void>((resolve) => {
+      if (stalledChild.exitCode !== null || stalledChild.signalCode !== null) {
+        resolve();
+        return;
+      }
+      stalledChild.once('close', () => resolve());
+    });
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(res1.ok, false);
+    assert.equal(res1.error?.code, 'EXEC_FAILED');
+    assert.match(res1.error?.message ?? '', /timed out during startup/);
+    assert.equal(res2.ok, false);
+    assert.equal(res2.error?.code, 'EXEC_FAILED');
+    assert.match(res2.error?.message ?? '', /timed out during startup/);
+    assert.ok(elapsedMs < 6_000, `Expected startup timeout to fire promptly, took ${elapsedMs}ms`);
+    assert.equal(dispatcher.stats().spawns, 1);
+    assert.equal(dispatcher.stats().alive, false);
+    await Promise.race([
+      stalledChildExited,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Stalled child process did not exit after startup timeout')), 3_000),
+      ),
+    ]);
+    assert.ok(
+      stalledChild.exitCode !== null || stalledChild.signalCode !== null,
+      'Expected stalled child process to have exited',
+    );
+
+    // 2. Subsequent execute() spawns a fresh supervisor and succeeds
+    const recovered = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"recovered": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(recovered.ok, true, recovered.error?.message ?? recovered.stderrTail);
+    assert.deepEqual(recovered.result, { recovered: true });
+    assert.equal(dispatcher.stats().spawns, 2);
+    assert.equal(dispatcher.stats().alive, true);
+  } finally {
+    dispatcher.close();
+  }
+
+  // 3. Background warmup() swallows startup timeout without throwing and recovers on next execute()
+  let warmupAttempt = 0;
+  const warmupDispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      warmupAttempt += 1;
+      if (warmupAttempt === 1) {
+        return {
+          command: 'python3',
+          args: ['-u', '-c', 'import time; time.sleep(30)'],
+          env: process.env,
+        };
+      }
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+    { bootTimeoutMs: 2_000 },
+  );
+
+  try {
+    await warmupDispatcher.warmup();
+    assert.equal(warmupDispatcher.stats().spawns, 1);
+    assert.equal(warmupDispatcher.stats().alive, false);
+
+    const afterWarmup = await warmupDispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"afterWarmup": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(afterWarmup.ok, true, afterWarmup.error?.message ?? afterWarmup.stderrTail);
+    assert.deepEqual(afterWarmup.result, { afterWarmup: true });
+    assert.equal(warmupDispatcher.stats().spawns, 2);
+  } finally {
+    warmupDispatcher.close();
+  }
+
+  // 4. reset() during startup cancels the old watchdog and never tears down a newer child
+  let resetAttempt = 0;
+  const resetDispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      resetAttempt += 1;
+      if (resetAttempt === 1) {
+        return {
+          command: 'python3',
+          args: ['-u', '-c', 'import time; time.sleep(30)'],
+          env: process.env,
+        };
+      }
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+    { bootTimeoutMs: 2_000 },
+  );
+
+  try {
+    const resetStart = Date.now();
+    const firstExec = resetDispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"first": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    resetDispatcher.reset();
+    const firstRes = await firstExec;
+    assert.equal(firstRes.ok, false);
+    assert.equal(firstRes.error?.code, 'EXEC_FAILED');
+
+    const secondRes = await resetDispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"second": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(secondRes.ok, true, secondRes.error?.message ?? secondRes.stderrTail);
+    assert.deepEqual(secondRes.result, { second: true });
+
+    // Wait past the original 2_000ms bootTimeoutMs and confirm the newer child is still alive
+    const remainingMs = Math.max(0, 2_200 - (Date.now() - resetStart));
+    if (remainingMs > 0) {
+      await new Promise((r) => setTimeout(r, remainingMs));
+    }
+    assert.equal(resetDispatcher.stats().alive, true);
+  } finally {
+    resetDispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
 

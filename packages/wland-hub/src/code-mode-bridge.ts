@@ -219,6 +219,7 @@ interface DispatcherRunState {
 export class CodeModeDispatcher {
   private readonly buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec;
   private readonly idleTimeoutMs: number;
+  private readonly bootTimeoutMs: number;
   private child: ChildProcess | null = null;
   private readyPromise: Promise<void> | null = null;
   private resolveReady: (() => void) | null = null;
@@ -236,10 +237,11 @@ export class CodeModeDispatcher {
 
   constructor(
     buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec,
-    opts?: { idleTimeoutMs?: number },
+    opts?: { idleTimeoutMs?: number; bootTimeoutMs?: number },
   ) {
     this.buildSpawnSpec = buildSpawnSpec;
     this.idleTimeoutMs = opts?.idleTimeoutMs ?? 30 * 60_000;
+    this.bootTimeoutMs = opts?.bootTimeoutMs ?? 12_000;
   }
 
   stats(): { spawns: number; executions: number; alive: boolean } {
@@ -754,24 +756,29 @@ export class CodeModeDispatcher {
     this.spawnCount += 1;
 
     const readyPromise = new Promise<void>((resolve, reject) => {
-      this.resolveReady = resolve;
-      this.rejectReady = reject;
-      const bootTimer = setTimeout(() => {
-        if (this.rejectReady === reject) {
+      let bootTimer: ReturnType<typeof setTimeout> | null = null;
+      const wrappedResolve = () => {
+        if (bootTimer) {
+          clearTimeout(bootTimer);
+          bootTimer = null;
+        }
+        resolve();
+      };
+      const wrappedReject = (err: Error) => {
+        if (bootTimer) {
+          clearTimeout(bootTimer);
+          bootTimer = null;
+        }
+        reject(err);
+      };
+      this.resolveReady = wrappedResolve;
+      this.rejectReady = wrappedReject;
+      bootTimer = setTimeout(() => {
+        if (this.child === child && this.rejectReady === wrappedReject) {
           this.teardownChild('Code Mode dispatcher timed out during startup');
         }
-      }, 12_000);
+      }, this.bootTimeoutMs);
       bootTimer.unref();
-      const origResolve = resolve;
-      this.resolveReady = () => {
-        clearTimeout(bootTimer);
-        origResolve();
-      };
-      const origReject = reject;
-      this.rejectReady = (err: Error) => {
-        clearTimeout(bootTimer);
-        origReject(err);
-      };
     });
     this.readyPromise = readyPromise;
 
