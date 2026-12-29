@@ -470,7 +470,6 @@
   color: var(--md-sys-color-on-surface);
   text-align: left;
   cursor: pointer;
-  outline: none;
   user-select: none;
   transition: background-color 110ms var(--md-sys-motion-easing-standard);
 }
@@ -478,6 +477,18 @@
 .hi0-macset__copy-item[data-highlighted],
 .hi0-macset__copy-item:hover {
   background: var(--md-sys-color-surface-container-highest);
+}
+
+.hi0-macset__copy-item[data-highlighted]:not([data-disabled]) {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .hi0-macset__copy-item[data-highlighted]:not([data-disabled]) {
+    outline: var(--hi0-focus-ring-width, 2px) solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .hi0-macset__copy-item[data-disabled] {
