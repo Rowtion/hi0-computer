@@ -7,7 +7,7 @@
     2. Silent Inno Setup installation (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-) + installed layout + HKLM registry metadata
     3. Launching installed Hi0.exe -> bundled node.exe Hub readiness -> /api/status, /, /api/system/bootstrap
     4. Single-instance Named Mutex guard (second Hi0.exe exits cleanly without disrupting first)
-    5. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 4 Code Mode tools)
+    5. Bundled MCP stdio JSON-RPC (initialize + tools/list -> 8 Code Mode MCP tools)
     6. Silent in-place upgrade over a running Hi0.exe (sentinel file in runtime removed, old process closed, upgraded Hub healthy)
     7. Win32 Job Object cleanup (hard-killing Hi0.exe immediately tears down child node.exe Hub)
     8. Portable ZIP extraction & Hub startup verification (with guaranteed temp & process cleanup)
@@ -415,7 +415,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
     if (init?.result?.serverInfo?.name !== 'hi0-computer') throw new Error('Bad serverInfo: ' + JSON.stringify(init));
     const list = await rpc(2, 'tools/list');
     const count = list?.result?.tools?.length ?? 0;
-    if (count !== 4) throw new Error('Expected 4 Code Mode MCP tools, got ' + count);
+    if (count !== 8) throw new Error('Expected 8 Code Mode MCP tools, got ' + count);
     console.log('MCP_E2E_OK tools=' + count);
   } finally {
     rl.close();
@@ -424,7 +424,7 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
 })().catch((err) => { console.error(err); process.exit(1); });
 "@
   $mcpOut = & $BundledNode -e $mcpCheckJs $BundledMcp "http://127.0.0.1:$TestPort"
-  if ($LASTEXITCODE -ne 0 -or ($mcpOut -join "`n") -notmatch 'MCP_E2E_OK tools=4') {
+  if ($LASTEXITCODE -ne 0 -or ($mcpOut -join "`n") -notmatch 'MCP_E2E_OK tools=8') {
     throw "Bundled MCP stdio smoke test failed: $mcpOut"
   }
   Write-Information "  OK: $($mcpOut -join ' ')"
