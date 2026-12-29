@@ -505,3 +505,100 @@ export async function fetchOutputSnippetsConcurrently(
   const limit = Math.max(1, Math.min(concurrency, items.length));
   await Promise.all(Array.from({ length: limit }, () => worker()));
 }
+
+interface BulkRemoveItemResult {
+  rel: string;
+  ok: boolean;
+  artifactId?: string;
+  error?: string;
+}
+
+/**
+ * Executes bulk DELETE requests for selected outputs/artifacts with bounded
+ * concurrency (max 4 in-flight by default) and aggregates results in input order.
+ */
+export async function removeOutputsConcurrently(
+  rels: readonly string[],
+  mode: 'gallery' | 'disk',
+  fallbackError: string,
+  options?: {
+    concurrency?: number;
+    fetchImpl?: typeof hubFetch;
+  },
+): Promise<{
+  succeeded: Set<string>;
+  removedArtifactIds: string[];
+  firstError: string | null;
+}> {
+  const succeeded = new Set<string>();
+  const removedArtifactIds: string[] = [];
+  if (rels.length === 0) {
+    return { succeeded, removedArtifactIds, firstError: null };
+  }
+
+  const endpoint = mode === 'disk' ? '/api/space/file' : '/api/outputs';
+  const fetchImpl = options?.fetchImpl ?? hubFetch;
+  const rawConcurrency = options?.concurrency ?? 4;
+  const safeConcurrency =
+    Number.isFinite(rawConcurrency) && rawConcurrency >= 1 ? Math.floor(rawConcurrency) : 1;
+
+  const results = new Array<BulkRemoveItemResult>(rels.length);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (nextIdx < rels.length) {
+      const i = nextIdx++;
+      const rel = rels[i]!;
+      try {
+        if (rel.startsWith('artifact:')) {
+          const artId = rel.slice('artifact:'.length).trim();
+          const res = await fetchImpl(`/api/artifacts/${encodeURIComponent(artId)}`, {
+            method: 'DELETE',
+          });
+          const body = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            error?: string;
+          } | null;
+          if (res.ok && body?.ok) {
+            results[i] = { rel, ok: true, artifactId: artId };
+          } else {
+            results[i] = { rel, ok: false, error: body?.error || fallbackError };
+          }
+          continue;
+        }
+        const res = await fetchImpl(`${endpoint}?path=${encodeURIComponent(rel)}`, {
+          method: 'DELETE',
+        });
+        const body = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (res.ok && body?.ok) {
+          results[i] = { rel, ok: true };
+        } else {
+          results[i] = { rel, ok: false, error: body?.error || fallbackError };
+        }
+      } catch {
+        results[i] = { rel, ok: false, error: fallbackError };
+      }
+    }
+  };
+
+  const limit = Math.max(1, Math.min(safeConcurrency, rels.length));
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+
+  let firstError: string | null = null;
+  for (const entry of results) {
+    if (!entry) continue;
+    if (entry.ok) {
+      succeeded.add(entry.rel);
+      if (entry.artifactId !== undefined) {
+        removedArtifactIds.push(entry.artifactId);
+      }
+    } else if (firstError === null) {
+      firstError = entry.error || fallbackError;
+    }
+  }
+
+  return { succeeded, removedArtifactIds, firstError };
+}

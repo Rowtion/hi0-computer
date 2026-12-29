@@ -422,3 +422,293 @@ test('Hi0ActivityApp renders OutputsGalleryView when initialGalleryView is true 
   assert.doesNotMatch(defaultHtml, /data-action="toggle-selection-mode"/);
 });
 
+test('removeArtifactsLocally filters snapshot once and skips no-op calls', async () => {
+  const {
+    getArtifactsListSnapshot,
+    notifyArtifactsChanged,
+    removeArtifactsLocally,
+    resetArtifactsListStoreForTest,
+  } = await import('../src/artifacts/artifacts-list-store');
+
+  const originalFetch = globalThis.fetch;
+  try {
+    resetArtifactsListStoreForTest();
+    const seeded = Array.from({ length: 5 }, (_, i) => ({
+      id: `art-${i + 1}`,
+      title: `Artifact ${i + 1}`,
+      createdAt: 1000 + i,
+      updatedAt: 2000 + i,
+      latestVersion: 1,
+      capabilities: [],
+      previewUrl: null,
+    }));
+
+    let getCount = 0;
+    globalThis.fetch = (async () => {
+      getCount += 1;
+      return new Response(JSON.stringify({ ok: true, artifacts: seeded }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    notifyArtifactsChanged();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(getCount, 1);
+
+    const initialSnapshot = getArtifactsListSnapshot();
+    assert.equal(initialSnapshot.length, 5);
+
+    // Empty iterable and unknown IDs must not replace snapshot reference
+    removeArtifactsLocally([]);
+    assert.equal(getArtifactsListSnapshot(), initialSnapshot);
+    removeArtifactsLocally(['does-not-exist']);
+    assert.equal(getArtifactsListSnapshot(), initialSnapshot);
+
+    // Batch removal removes all matching IDs in one pass
+    removeArtifactsLocally(['art-2', 'art-4', 'missing-id']);
+    const afterSnapshot = getArtifactsListSnapshot();
+    assert.notEqual(afterSnapshot, initialSnapshot);
+    assert.deepEqual(
+      afterSnapshot.map((a) => a.id),
+      ['art-1', 'art-3', 'art-5'],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetArtifactsListStoreForTest();
+  }
+});
+
+test('removeOutputsConcurrently bounds concurrency to 4, routes endpoints, and preserves firstError in selection order', async () => {
+  const { removeOutputsConcurrently } = await import('../src/lib/outputs-model');
+
+  const rels = [
+    'out/ok-file.md',
+    'artifact:slow-fail',
+    'artifact:ok-art-1',
+    'out/fast-fail.csv',
+    'artifact:throw-fail',
+    'artifact:ok-art-2',
+    'out/ok-file-2.png',
+    'artifact:ok-art-3',
+  ];
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const requestedUrls: string[] = [];
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    assert.equal(init?.method, 'DELETE');
+    requestedUrls.push(url);
+    inFlight += 1;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+
+    try {
+      if (url.includes('slow-fail')) {
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        return new Response(JSON.stringify({ ok: false, error: 'Slow earlier error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('fast-fail')) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return new Response(JSON.stringify({ ok: false, error: 'Fast later error' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('throw-fail')) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        throw new Error('network down');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    } finally {
+      inFlight -= 1;
+    }
+  }) as typeof fetch;
+
+  const result = await removeOutputsConcurrently(rels, 'disk', 'Fallback delete failed', {
+    fetchImpl: mockFetch,
+  });
+
+  assert.ok(peakInFlight <= 4, `Expected peak concurrency <= 4, got ${peakInFlight}`);
+  assert.equal(peakInFlight, 4);
+  assert.equal(requestedUrls.length, rels.length);
+  assert.ok(requestedUrls.some((u) => u === '/api/space/file?path=out%2Fok-file.md'));
+  assert.ok(requestedUrls.some((u) => u === '/api/artifacts/ok-art-1'));
+
+  assert.deepEqual(Array.from(result.succeeded), [
+    'out/ok-file.md',
+    'artifact:ok-art-1',
+    'artifact:ok-art-2',
+    'out/ok-file-2.png',
+    'artifact:ok-art-3',
+  ]);
+  assert.deepEqual(result.removedArtifactIds, ['ok-art-1', 'ok-art-2', 'ok-art-3']);
+  // Index 1 ('Slow earlier error') must win over index 3 ('Fast later error') despite finishing later
+  assert.equal(result.firstError, 'Slow earlier error');
+
+  // Workspace-only batch in gallery mode produces empty removedArtifactIds
+  const galleryUrls: string[] = [];
+  const fileOnlyResult = await removeOutputsConcurrently(
+    ['out/a.md', 'out/b.md'],
+    'gallery',
+    'Fallback delete failed',
+    {
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        galleryUrls.push(String(input));
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch,
+    },
+  );
+  assert.deepEqual(galleryUrls, ['/api/outputs?path=out%2Fa.md', '/api/outputs?path=out%2Fb.md']);
+  assert.equal(fileOnlyResult.removedArtifactIds.length, 0);
+  assert.equal(fileOnlyResult.succeeded.size, 2);
+  assert.equal(fileOnlyResult.firstError, null);
+
+  // All-failing artifact batch produces empty removedArtifactIds and fallback error on thrown fetch
+  const allFailResult = await removeOutputsConcurrently(
+    ['artifact:fail-1', 'artifact:fail-2'],
+    'gallery',
+    'Fallback delete failed',
+    {
+      fetchImpl: (async () => {
+        throw new Error('offline');
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(allFailResult.removedArtifactIds.length, 0);
+  assert.equal(allFailResult.succeeded.size, 0);
+  assert.equal(allFailResult.firstError, 'Fallback delete failed');
+});
+
+test('bulk artifact deletion runs at most 4 in-flight, triggers one GET /api/artifacts refresh, and beats serial 12-item latency', async () => {
+  const {
+    getArtifactsListSnapshot,
+    notifyArtifactsChanged,
+    removeArtifactsLocally,
+    resetArtifactsListStoreForTest,
+  } = await import('../src/artifacts/artifacts-list-store');
+  const { removeOutputsConcurrently } = await import('../src/lib/outputs-model');
+
+  const originalFetch = globalThis.fetch;
+  const ITEM_COUNT = 12;
+  const SIMULATED_RTT_MS = 25;
+  const rels = Array.from({ length: ITEM_COUNT }, (_, i) => `artifact:batch-${i + 1}`);
+  const initialArtifacts = Array.from({ length: ITEM_COUNT }, (_, i) => ({
+    id: `batch-${i + 1}`,
+    title: `Batch Artifact ${i + 1}`,
+    createdAt: 1000 + i,
+    updatedAt: 2000 + i,
+    latestVersion: 1,
+    capabilities: [],
+    previewUrl: null,
+  }));
+
+  try {
+    // Baseline: serial (concurrency = 1) + per-item refresh
+    let serialDeleteCount = 0;
+    let serialRefreshCount = 0;
+    const serialStart = performance.now();
+    for (const rel of rels) {
+      await removeOutputsConcurrently([rel], 'gallery', 'Delete failed', {
+        concurrency: 1,
+        fetchImpl: (async () => {
+          serialDeleteCount += 1;
+          await new Promise((resolve) => setTimeout(resolve, SIMULATED_RTT_MS));
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof fetch,
+      });
+      serialRefreshCount += 1;
+    }
+    const serialElapsedMs = performance.now() - serialStart;
+
+    // Parallel: default bounded worker pool (concurrency = 4) + single store reconciliation
+    resetArtifactsListStoreForTest();
+    let getArtifactsCount = 0;
+    let deleteCount = 0;
+    let inFlightDeletes = 0;
+    let peakInFlightDeletes = 0;
+    const remainingIds = new Set(initialArtifacts.map((a) => a.id));
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/artifacts' && (!init?.method || init.method === 'GET')) {
+        getArtifactsCount += 1;
+        const payload = initialArtifacts.filter((a) => remainingIds.has(a.id));
+        return new Response(JSON.stringify({ ok: true, artifacts: payload }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.startsWith('/api/artifacts/') && init?.method === 'DELETE') {
+        deleteCount += 1;
+        inFlightDeletes += 1;
+        peakInFlightDeletes = Math.max(peakInFlightDeletes, inFlightDeletes);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, SIMULATED_RTT_MS));
+          const deletedId = decodeURIComponent(url.slice('/api/artifacts/'.length));
+          remainingIds.delete(deletedId);
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        } finally {
+          inFlightDeletes -= 1;
+        }
+      }
+      throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`);
+    }) as typeof fetch;
+
+    // Seed initial store snapshot
+    notifyArtifactsChanged();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(getArtifactsListSnapshot().length, ITEM_COUNT);
+    getArtifactsCount = 0;
+
+    const parallelStart = performance.now();
+    const { succeeded, removedArtifactIds, firstError } = await removeOutputsConcurrently(
+      rels,
+      'gallery',
+      'Delete failed',
+    );
+    if (removedArtifactIds.length > 0) {
+      removeArtifactsLocally(removedArtifactIds);
+      notifyArtifactsChanged();
+    }
+    const parallelElapsedMs = performance.now() - parallelStart;
+
+    // Allow the single background refresh triggered by notifyArtifactsChanged() to settle
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(serialDeleteCount, ITEM_COUNT);
+    assert.equal(serialRefreshCount, ITEM_COUNT);
+    assert.equal(deleteCount, ITEM_COUNT);
+    assert.equal(peakInFlightDeletes, 4);
+    assert.equal(getArtifactsCount, 1);
+    assert.equal(succeeded.size, ITEM_COUNT);
+    assert.equal(removedArtifactIds.length, ITEM_COUNT);
+    assert.equal(firstError, null);
+    assert.equal(getArtifactsListSnapshot().length, 0);
+    assert.ok(
+      parallelElapsedMs < serialElapsedMs * 0.5,
+      `Expected parallel 12-item batch (${parallelElapsedMs.toFixed(1)}ms) to be >2x faster than serial (${serialElapsedMs.toFixed(1)}ms)`,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetArtifactsListStoreForTest();
+  }
+});
+

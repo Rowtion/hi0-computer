@@ -18,13 +18,12 @@ import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
-  removeArtifactLocally,
+  removeArtifactsLocally,
   useArtifactsList,
   type ArtifactSummaryItem,
 } from '../artifacts/artifacts-list-store';
 import { useI18n } from '../i18n';
 import { extractFileExtension } from '../lib/file-types';
-import { hubFetch } from '../lib/hub-auth';
 import {
   buildOutputDownloadUrl,
   buildOutputThumbUrl,
@@ -34,6 +33,7 @@ import {
   hasActiveGalleryFilters,
   isImageOutputItem,
   normalizeWorkspaceRel,
+  removeOutputsConcurrently,
   type OutputCategoryFilter,
   type OutputGallerySort,
   type OutputsGalleryFilterState,
@@ -261,48 +261,20 @@ export function OutputsGalleryView({
   };
 
   const executeBulkRemoval = async (mode: 'gallery' | 'disk') => {
-    if (activeSelectedRels.length === 0) return;
+    const targetRels = activeSelectedRels.slice();
+    if (targetRels.length === 0) return;
     setBulkDeletingMode(mode);
     setBulkDeleteError(null);
-    const endpoint = mode === 'disk' ? '/api/space/file' : '/api/outputs';
-    let firstError: string | null = null;
-    const succeeded = new Set<string>();
 
-    for (const rel of activeSelectedRels) {
-      try {
-        if (rel.startsWith('artifact:')) {
-          const artId = rel.slice('artifact:'.length).trim();
-          const res = await hubFetch(`/api/artifacts/${encodeURIComponent(artId)}`, {
-            method: 'DELETE',
-          });
-          const body = (await res.json().catch(() => null)) as {
-            ok?: boolean;
-            error?: string;
-          } | null;
-          if (res.ok && body?.ok) {
-            succeeded.add(rel);
-            removeArtifactLocally(artId);
-            notifyArtifactsChanged();
-          } else if (!firstError) {
-            firstError = body?.error || t('quickLook.deleteFailed');
-          }
-          continue;
-        }
-        const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
-          method: 'DELETE',
-        });
-        const body = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          error?: string;
-        } | null;
-        if (res.ok && body?.ok) {
-          succeeded.add(rel);
-        } else if (!firstError) {
-          firstError = body?.error || t('quickLook.deleteFailed');
-        }
-      } catch {
-        if (!firstError) firstError = t('quickLook.deleteFailed');
-      }
+    const { succeeded, removedArtifactIds, firstError } = await removeOutputsConcurrently(
+      targetRels,
+      mode,
+      t('quickLook.deleteFailed'),
+    );
+
+    if (removedArtifactIds.length > 0) {
+      removeArtifactsLocally(removedArtifactIds);
+      notifyArtifactsChanged();
     }
 
     setBulkDeletingMode(null);

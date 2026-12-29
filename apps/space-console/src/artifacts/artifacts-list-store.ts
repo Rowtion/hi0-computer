@@ -87,6 +87,15 @@ export function removeArtifactLocally(id: string): void {
   emit();
 }
 
+export function removeArtifactsLocally(ids: Iterable<string>): void {
+  const idSet = ids instanceof Set ? ids : new Set(ids);
+  if (idSet.size === 0) return;
+  const next = snapshot.filter((a) => !idSet.has(a.id));
+  if (next.length === snapshot.length) return;
+  snapshot = next;
+  emit();
+}
+
 function subscribeArtifacts(listener: () => void): () => void {
   listeners.add(listener);
   if (!hasFetched && typeof window !== 'undefined') {
