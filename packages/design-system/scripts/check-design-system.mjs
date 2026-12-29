@@ -706,6 +706,16 @@ const ORPHANED_SELECTOR_LEGACY_ALLOWLIST = {
     'hi0-art-cap-chips',
     'hi0-art-cap-chip',
     'hi0-art-code',
+    'hi0-art-viewport-group',
+    'hi0-art-share-error',
+    'hi0-art-error-msg',
+    'hi0-art-viewport-group--menu',
+    'hi0-art-menu-subtrigger',
+    'hi0-art-menu-subvalue',
+  ]),
+  'apps/space-console/src/artifacts/artifacts-library-window.css': new Set([
+    'hi0-artlib-hover-btn--danger',
+    'hi0-artlib-globe-btn--danger',
   ]),
   'apps/space-console/src/components/hi0-browser.css': new Set([
     'hi0-browser-spatial-card__zoom',

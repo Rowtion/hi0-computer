@@ -89,7 +89,7 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
   const activeHooks: Array<{ stop: () => void }> = [];
 
   try {
-    // 1. Synchronous pre-unlock helper creates/reuses AudioContext (and webkitAudioContext) and disposes cleanly
+    // 1. Synchronous pre-unlock helper creates/reuses AudioContext and disposes cleanly
     {
       const created: Array<{
         state: AudioContextState;
@@ -118,11 +118,11 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
       }
 
       (globalThis as { window?: unknown }).window = {
-        webkitAudioContext: MockSyncAudioContext,
+        AudioContext: MockSyncAudioContext,
       };
       const ref: { current: AudioContext | null } = { current: null };
       const first = preUnlockAudioContext(ref);
-      assert.ok(first, 'preUnlockAudioContext must support webkitAudioContext fallback');
+      assert.ok(first, 'preUnlockAudioContext must create an AudioContext');
       assert.equal(created.length, 1);
       assert.equal(created[0]!.resumeCalls, 1, 'must invoke resume() synchronously');
       assert.equal(ref.current, first);
@@ -836,7 +836,9 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   assert.deepEqual(openEvents, [{ interactionId: 'int_webrtc_01', renegotiated: false }]);
   assert.deepEqual(signalingOut[1], {
     type: 'webrtc.connected',
+    handshakeEpoch: 1,
     interactionId: 'int_webrtc_01',
+    maxMessageSize: 65_536,
   });
 
   createdPcs[0]?.dc?.simulateMessage({
@@ -848,16 +850,18 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(serverEvents[0]?.event_type, 'function_call');
   assert.equal(signalingOut[2]?.type, 'webrtc.dc_event');
+  assert.equal(signalingOut[2]?.handshakeEpoch, 1);
+  assert.equal(signalingOut[2]?.interactionId, 'int_webrtc_01');
 
   // Outgoing DataChannel event succeeds and enforces 64 KiB SCTP cap
   assert.equal(
-    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }),
-    true,
+    client.sendEvent({ event_type: 'function_result', call_id: 'call_time_1', result: '{"ok":true}' }).status,
+    'sent',
   );
   assert.equal(
-    client.sendEvent({ event_type: 'input.video.append', data: 'A'.repeat(70_000) }),
-    false,
-    'Payloads exceeding 64 KiB SCTP limit must be dropped safely instead of throwing',
+    client.sendEvent({ event_type: 'input.video.append', data: 'A'.repeat(70_000) }).status,
+    'rejected_oversized',
+    'Payloads exceeding 64 KiB SCTP limit must be rejected safely instead of throwing',
   );
 
   // Mid-call voice switch / reconnection renegotiates cleanly while preserving announcePrompt
@@ -872,7 +876,9 @@ test('GeminiLiveWebRtcClient negotiates Google :webrtc SDP + "events" DataChanne
   createdPcs[1]?.dc?.simulateOpen();
   assert.deepEqual(signalingOut[signalingOut.length - 1], {
     type: 'webrtc.connected',
+    handshakeEpoch: 2,
     interactionId: 'int_webrtc_02',
+    maxMessageSize: 65_536,
     announcePrompt: '[System: voice switched]',
   });
 
@@ -3595,6 +3601,19 @@ test('GeminiLiveWebRtcClient tags webrtc.offer with handshakeEpoch and drops sta
     handshakeEpoch: 2,
   });
   assert.equal(remoteDescs.length, 1);
+
+  // Renegotiate with a higher hub handshakeEpoch adopts at least the hub epoch
+  await client.renegotiate({ interactionId: 'int_epoch_5', handshakeEpoch: 5 });
+  assert.equal(client.handshakeEpoch, 5);
+  assert.equal(signalingOut[signalingOut.length - 1]?.type, 'webrtc.offer');
+  assert.equal(signalingOut[signalingOut.length - 1]?.handshakeEpoch, 5);
+
+  // Stale renegotiate with lower handshakeEpoch is ignored
+  const signalingCountBeforeStale = signalingOut.length;
+  await client.renegotiate({ interactionId: 'int_epoch_3', handshakeEpoch: 3 });
+  assert.equal(client.handshakeEpoch, 5);
+  assert.equal(signalingOut.length, signalingCountBeforeStale);
+
   client.close();
 });
 
@@ -8665,5 +8684,461 @@ test('AssistantCaptionSyncScheduler enforces monotonic release order, turn isola
       /case 'transcript\.input':[\s\S]{0,450}if \(clearCompletedPrevAssistant\)[\s\S]{0,120}clearAssistantCaptionSync\(\);/,
       'transcript.input must call clearAssistantCaptionSync() when clearCompletedPrevAssistant is true',
     );
+  }
+});
+
+test('hasActiveLiveVoiceTakeoverResources and stopSilentlyForTakeover tear down retry-backoff supervisors, silent-mode trackers, and prewarm refs', async () => {
+  const { hasActiveLiveVoiceTakeoverResources } = await import(
+    '../src/managed-agent/useLiveDuplexVoice'
+  );
+  const { LiveTransportSupervisor, WebSocketReadinessTracker } = await import(
+    '../src/managed-agent/live-transport-supervisor'
+  );
+
+  const idleRefs = {
+    ws: null,
+    webrtcClient: null,
+    fallbackCtx: null,
+    mediaStream: null,
+    transportSupervisor: null,
+    wsReadiness: null,
+    pendingFallbackSink: null,
+    prewarmedMic: null,
+    preUnlockedAudioCtx: null,
+  };
+
+  // 1. Idle / already-in-error state keeps all refs null -> early return
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(idleRefs),
+    false,
+    'Idle tab with all refs null must not trigger takeover teardown',
+  );
+
+  // 2. Each individual active/startup/supervisor ref triggers takeover teardown
+  const refKeys = Object.keys(idleRefs) as Array<keyof typeof idleRefs>;
+  for (const key of refKeys) {
+    assert.equal(
+      hasActiveLiveVoiceTakeoverResources({ ...idleRefs, [key]: {} }),
+      true,
+      `Takeover predicate must return true when ${key} is active`,
+    );
+  }
+
+  // 3. Silent-mode / pre-media retry backoff: ws/webrtc/fallbackCtx/mediaStream are all null,
+  //    while transportSupervisor holds an armed retry timer and wsReadiness is retrying.
+  let retryDueCalls = 0;
+  let scheduleRetryCalls = 0;
+  const supervisor = new LiveTransportSupervisor({
+    epoch: 1,
+    retryBaseDelayMs: 40,
+    retryMaxDelayMs: 40,
+    retryJitterRatio: 0,
+    onScheduleRetry: () => {
+      scheduleRetryCalls += 1;
+    },
+    onRetryDue: () => {
+      retryDueCalls += 1;
+    },
+  });
+  const wsReadiness = new WebSocketReadinessTracker();
+  const attempt = wsReadiness.beginAttempt();
+  const outcome = supervisor.handleWebSocketDisconnect({
+    code: 1011,
+    reason: 'Transient silent-mode disconnect',
+  });
+  assert.equal(outcome, 'retrying');
+  assert.equal(scheduleRetryCalls, 1);
+  wsReadiness.markRetrying(attempt);
+
+  const backoffRefs: {
+    ws: unknown;
+    webrtcClient: unknown;
+    fallbackCtx: unknown;
+    mediaStream: unknown;
+    transportSupervisor: typeof supervisor | null;
+    wsReadiness: typeof wsReadiness | null;
+    pendingFallbackSink: unknown;
+    prewarmedMic: unknown;
+    preUnlockedAudioCtx: unknown;
+  } = {
+    ...idleRefs,
+    transportSupervisor: supervisor,
+    wsReadiness,
+  };
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    true,
+    'Silent-mode retry backoff with null wsRef must still trigger takeover teardown',
+  );
+
+  // Simulate stopSilentlyForTakeover -> releaseAllResources disposing supervisor & readiness tracker
+  backoffRefs.transportSupervisor?.dispose();
+  backoffRefs.transportSupervisor = null;
+  backoffRefs.wsReadiness?.markTerminalFailure();
+  backoffRefs.wsReadiness = null;
+
+  assert.equal(supervisor.isDisposed, true, 'Takeover must dispose LiveTransportSupervisor');
+  assert.equal(
+    wsReadiness.currentState,
+    'failed',
+    'Takeover must mark WebSocketReadinessTracker as failed',
+  );
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources(backoffRefs),
+    false,
+    'Repeated takeover broadcasts must be idempotent once refs are cleared',
+  );
+
+  // Wait past the 40ms retry timer to confirm no stale retry fires and reclaims Live Voice
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    retryDueCalls,
+    0,
+    'Disposing LiveTransportSupervisor on takeover must cancel pending retry timer',
+  );
+
+  // 4. Prewarm state (prewarmedMic + preUnlockedAudioCtx) triggers takeover teardown
+  assert.equal(
+    hasActiveLiveVoiceTakeoverResources({
+      ...idleRefs,
+      prewarmedMic: { cancelled: false },
+      preUnlockedAudioCtx: { state: 'running' },
+    }),
+    true,
+    'Prewarmed mic and pre-unlocked AudioContext must trigger takeover teardown',
+  );
+
+  // 5. Verify stopSilentlyForTakeover in useLiveDuplexVoice.ts checks all 9 refs via the predicate
+  //    and closes unclaimed preUnlockedAudioCtxRef before releaseAllResources({ playStopChime: false }).
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const source = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/useLiveDuplexVoice.ts'),
+    'utf8',
+  );
+  const takeoverStart = source.indexOf('const stopSilentlyForTakeover = useCallback(');
+  assert.notEqual(takeoverStart, -1, 'stopSilentlyForTakeover must exist in useLiveDuplexVoice.ts');
+  const takeoverEnd = source.indexOf('const liveVoiceTabIdRef', takeoverStart);
+  assert.notEqual(takeoverEnd, -1);
+  const takeoverBlock = source.slice(takeoverStart, takeoverEnd);
+
+  assert.match(
+    takeoverBlock,
+    /!hasActiveLiveVoiceTakeoverResources\(\{/,
+    'stopSilentlyForTakeover must guard via hasActiveLiveVoiceTakeoverResources',
+  );
+  for (const refExpr of [
+    'wsRef.current',
+    'webrtcClientRef.current',
+    'fallbackCtxRef.current',
+    'mediaStreamRef.current',
+    'transportSupervisorRef.current',
+    'wsReadinessRef.current',
+    'pendingFallbackSinkRef.current',
+    'prewarmedMicRef.current',
+    'preUnlockedAudioCtxRef.current',
+  ]) {
+    assert.ok(
+      takeoverBlock.includes(refExpr),
+      `stopSilentlyForTakeover must inspect ${refExpr}`,
+    );
+  }
+  const closeIdx = takeoverBlock.indexOf('closeAudioContextTracked(unclaimedCtx)');
+  const releaseIdx = takeoverBlock.indexOf('releaseAllResources({ playStopChime: false })');
+  assert.ok(
+    closeIdx !== -1 && releaseIdx !== -1 && closeIdx < releaseIdx,
+    'stopSilentlyForTakeover must close unclaimed preUnlockedAudioCtxRef before releaseAllResources',
+  );
+  assert.match(
+    takeoverBlock,
+    /preUnlockedAudioCtxRef\.current\s*=\s*null;/,
+    'stopSilentlyForTakeover must clear preUnlockedAudioCtxRef.current before closing',
+  );
+});
+
+test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/session URLs, and bootstrap sessionId=null via LiveControlStateReconciler', async () => {
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { I18nProvider } = await import('../src/i18n');
+  const { setPreferredLiveVoice } = await import('../src/managed-agent/live-subtitle-style');
+  const { dismissSpatialDeliverable, getSpatialDeliverables } = await import(
+    '../src/managed-agent/spatial-deliverable-store'
+  );
+
+  const clearDeliverables = () => {
+    for (const d of getSpatialDeliverables()) {
+      dismissSpatialDeliverable(d.outputId);
+    }
+  };
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  const prevWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
+  const prevRtcPeerConnection = (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection;
+  const prevCancelAnimationFrame = (globalThis as { cancelAnimationFrame?: unknown })
+    .cancelAnimationFrame;
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+
+  const activeHooks: Array<{ stop: () => void }> = [];
+  clearDeliverables();
+  setPreferredLiveVoice('Zephyr');
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 2_500): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  class FakeWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readonly CONNECTING = 0;
+    readonly OPEN = 1;
+    readonly CLOSING = 2;
+    readonly CLOSED = 3;
+
+    url: string;
+    readyState = FakeWebSocket.CONNECTING;
+    binaryType = 'blob';
+    bufferedAmount = 0;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    sent: string[] = [];
+
+    constructor(url: string) {
+      this.url = url;
+      sockets.push(this);
+    }
+
+    send(data: unknown): void {
+      if (typeof data === 'string') {
+        this.sent.push(data);
+      }
+    }
+
+    close(): void {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+
+    simulateOpen(): void {
+      this.readyState = FakeWebSocket.OPEN;
+      this.onopen?.();
+    }
+
+    simulateJsonMessage(payload: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+    }
+
+    simulateClose(code: number, reason = ''): void {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.({ code, reason } as CloseEvent);
+    }
+  }
+
+  let sockets: FakeWebSocket[] = [];
+  const storage = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storage.set(k, v);
+    },
+    removeItem: (k: string) => {
+      storage.delete(k);
+    },
+  };
+
+  try {
+    (globalThis as { WebSocket?: unknown }).WebSocket = FakeWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = undefined;
+    (globalThis as { document?: unknown }).document = {
+      hidden: false,
+      body: { appendChild: () => undefined },
+      createElement: () => ({
+        autoplay: false,
+        playsInline: false,
+        muted: false,
+        volume: 1,
+        srcObject: null,
+        style: {},
+        setAttribute: () => undefined,
+        play: () => Promise.resolve(),
+        pause: () => undefined,
+        remove: () => undefined,
+      }),
+    };
+    const fakeCancelRaf = () => undefined;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = fakeCancelRaf;
+    (globalThis as { window?: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:17788', search: '?liveTransport=websocket' },
+      localStorage: fakeLocalStorage,
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: fakeCancelRaf,
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(() => undefined),
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        },
+      },
+    });
+
+    // 1. live.output uses msg.sessionId when present, or confirmed session after session.switched (not stale initial prop),
+    //    and reconnect URL picks up server-confirmed voice change
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function Harness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_initial', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(Harness)));
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start();
+      assert.equal(sockets.length, 1);
+      const firstUrl = new URL(sockets[0]!.url);
+      assert.equal(firstUrl.searchParams.get('sessionId'), 'msess_initial');
+      assert.equal(firstUrl.searchParams.get('voice'), 'Zephyr');
+
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.ready',
+        transport: 'websocket',
+        sessionId: 'msess_initial',
+        voice: 'Zephyr',
+      });
+
+      // Hub switches bound session and voice mid-call
+      sockets[0]!.simulateJsonMessage({
+        type: 'session.switched',
+        sessionId: 'msess_confirmed_active',
+      });
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.voice.changed',
+        voice: 'Aoede',
+      });
+
+      // Explicit msg.sessionId wins for live.output
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_explicit_sess',
+        sessionId: 'msess_explicit_from_hub',
+        kind: 'hi0-ui',
+        title: 'Explicit Session Card',
+        text: '```hi0-ui\n{"title":"Explicit","blocks":[]}\n```',
+        status: 'completed',
+        final: true,
+      });
+      const explicitCard = getSpatialDeliverables().find((d) => d.outputId === 'out_explicit_sess');
+      assert.ok(explicitCard);
+      assert.equal(
+        explicitCard.sessionId,
+        'msess_explicit_from_hub',
+        'live.output with explicit msg.sessionId must attach to msg.sessionId',
+      );
+
+      // Omitted msg.sessionId falls back to reconciler confirmed session (not initial closed-over sessionId)
+      sockets[0]!.simulateJsonMessage({
+        type: 'live.output',
+        outputId: 'out_confirmed_sess',
+        kind: 'hi0-ui',
+        title: 'Confirmed Session Card',
+        text: '```hi0-ui\n{"title":"Confirmed","blocks":[]}\n```',
+        status: 'completed',
+        final: true,
+      });
+      const confirmedCard = getSpatialDeliverables().find(
+        (d) => d.outputId === 'out_confirmed_sess',
+      );
+      assert.ok(confirmedCard);
+      assert.equal(
+        confirmedCard.sessionId,
+        'msess_confirmed_active',
+        'live.output without msg.sessionId must fall back to reconciler confirmed session',
+      );
+
+      // Abnormal close triggers reconnect -> URL must reflect latest desired voice ('Aoede')
+      sockets[0]!.simulateClose(1011, 'Transient drop');
+      await waitFor(() => sockets.length === 2, 2_500);
+      const retryUrl = new URL(sockets[1]!.url);
+      assert.equal(
+        retryUrl.searchParams.get('voice'),
+        'Aoede',
+        'Reconnect URL must use latest voice from reconciler',
+      );
+      hook.stop();
+    }
+
+    // 2. Bootstrap mode keeps sessionId absent/null on initial connect and reconnect
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function BootstrapHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_background', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(BootstrapHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const bootUrl = new URL(sockets[0]!.url);
+      assert.equal(
+        bootUrl.searchParams.get('sessionId'),
+        null,
+        'Bootstrap connect URL must preserve sessionId=null',
+      );
+      sockets[0]!.simulateOpen();
+      const sentSwitchDuringBoot = sockets[0]!.sent.some((raw) => raw.includes('"session.switch"'));
+      assert.equal(
+        sentSwitchDuringBoot,
+        false,
+        'Bootstrap mode must not emit session.switch on open',
+      );
+      hook.stop();
+    }
+  } finally {
+    for (const h of activeHooks) {
+      try {
+        h.stop();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    clearDeliverables();
+    setPreferredLiveVoice('Zephyr');
+    (globalThis as { window?: unknown }).window = prevWindow;
+    if (prevNavigator !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: prevNavigator,
+      });
+    }
+    (globalThis as { WebSocket?: unknown }).WebSocket = prevWebSocket;
+    (globalThis as { RTCPeerConnection?: unknown }).RTCPeerConnection = prevRtcPeerConnection;
+    (globalThis as { document?: unknown }).document = prevDocument;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame =
+      prevCancelAnimationFrame;
   }
 });

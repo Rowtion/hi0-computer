@@ -7,7 +7,11 @@ import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { MAX_TOOL_RESULT_BYTES, type FxToolResult } from '@hi0/managed-agent';
 import { InputArbiter } from '../src/arbiter.js';
-import { CodeModeDispatcher } from '../src/code-mode-bridge.js';
+import {
+  CODE_MODE_ALLOWED_RPC_TOOLS,
+  CodeModeDispatcher,
+  isAllowedCodeModeRpcMethod,
+} from '../src/code-mode-bridge.js';
 import { searchCodeModeRecipes } from '../src/code-mode-recipes.js';
 import { HI0_PYTHON_SDK_SOURCE } from '../src/code-mode-sdk.js';
 import { DeclaredOutputsStore } from '../src/declared-outputs.js';
@@ -3692,6 +3696,889 @@ test('CodeModeDispatcher tears down stalled startup on bootTimeoutMs and recover
   } finally {
     recoveringDispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CODE_MODE_ALLOWED_RPC_TOOLS allows __hi0_ui_batch__ and both Python and JS hi0.ui.batch() dispatch 1 RPC with step normalization and maxRpcCalls accounting', async () => {
+  assert.equal(CODE_MODE_ALLOWED_RPC_TOOLS.has('__hi0_ui_batch__'), true);
+  assert.equal(isAllowedCodeModeRpcMethod('__hi0_ui_batch__'), true);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-batch-rpc-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    // 1. Python hi0.ui.batch() reaches onRpcCall in 1 RPC call instead of ACTION_BLOCKED
+    const pyRpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const pyRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 1,
+      code: `
+res = hi0.ui.batch([
+    {"id": "s1", "action": "click", "ref": "@e1", "assertUrlContains": "example.com", "settleMs": 10},
+    {"action": "type", "params": {"text": "hello"}, "extra": "kept", "settle_ms": 5},
+], stop_on_error=False)
+hi0.result(res)
+`,
+      onRpcCall: async (req) => {
+        pyRpcLog.push({ method: req.method, params: req.params });
+        return {
+          id: req.id,
+          ok: true,
+          data: { ok: true, aborted: false, completedSteps: 2, totalSteps: 2, totalElapsedMs: 1, elapsed_ms: 0, steps: [] },
+        };
+      },
+    });
+    assert.equal(pyRes.ok, true, `Expected Python batch ok, got stderr: ${pyRes.stderrTail}`);
+    assert.equal(pyRes.rpcCount, 1);
+    assert.equal(pyRpcLog.length, 1);
+    assert.equal(pyRpcLog[0]!.method, '__hi0_ui_batch__');
+    assert.equal(pyRpcLog[0]!.params.stopOnError, false);
+    const pySteps = pyRpcLog[0]!.params.steps as Array<Record<string, unknown>>;
+    assert.equal(pySteps.length, 2);
+    assert.deepEqual(pySteps[0], {
+      action: 'click',
+      id: 's1',
+      assertUrlContains: 'example.com',
+      settleMs: 10,
+      params: { ref: '@e1' },
+    });
+    assert.deepEqual(pySteps[1], {
+      action: 'type',
+      settle_ms: 5,
+      params: { text: 'hello', extra: 'kept' },
+    });
+
+    // 2. JavaScript hi0.ui.batch() normalizes steps (including flat assertions, settleMs, extra keys, stop_on_error, non-array edge cases) and dispatches 1 RPC
+    const jsRpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const jsRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 3,
+      code: `
+const r1 = await hi0.ui.batch([
+  {
+    id: 'step-a',
+    action: 'click',
+    ref: '@btn1',
+    params: { ref: '@explicit', app: 'chromium' },
+    assertBefore: { urlIncludes: 'docs.example' },
+    assert_title_contains: 'Docs',
+    requireNoActiveDialog: true,
+    settleMs: 25,
+    extraFlat: 'folded',
+  },
+  {
+    action: 'type',
+    text: 'hello world',
+    assert_ref: '@input1',
+    settle_ms: 15,
+  },
+  null,
+  'ignored-primitive',
+], { stop_on_error: false });
+const rEmpty = await hi0.ui.batch('not-an-array', { stopOnError: false });
+const rNull = await hi0.ui.batch(null);
+return { r1, rEmpty, rNull };
+`,
+      onRpcCall: async (req) => {
+        jsRpcLog.push({ method: req.method, params: req.params });
+        const steps = Array.isArray(req.params.steps) ? req.params.steps : [];
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            ok: true,
+            aborted: false,
+            completedSteps: steps.length,
+            totalSteps: steps.length,
+            totalElapsedMs: 1,
+            elapsed_ms: 0,
+            steps: [],
+          },
+        };
+      },
+    });
+    assert.equal(jsRes.ok, true, `Expected JS batch ok, got stderr: ${jsRes.stderrTail}`);
+    assert.equal(jsRes.rpcCount, 3);
+    assert.deepEqual(
+      jsRpcLog.map((r) => r.method),
+      ['__hi0_ui_batch__', '__hi0_ui_batch__', '__hi0_ui_batch__'],
+    );
+    assert.equal(jsRpcLog[0]!.params.stopOnError, false);
+    const jsSteps = jsRpcLog[0]!.params.steps as Array<Record<string, unknown>>;
+    assert.equal(jsSteps.length, 2);
+    assert.deepEqual(jsSteps[0], {
+      action: 'click',
+      id: 'step-a',
+      assertBefore: { urlIncludes: 'docs.example' },
+      assert_title_contains: 'Docs',
+      requireNoActiveDialog: true,
+      settleMs: 25,
+      params: { ref: '@explicit', app: 'chromium', extraFlat: 'folded' },
+    });
+    assert.deepEqual(jsSteps[1], {
+      action: 'type',
+      assert_ref: '@input1',
+      settle_ms: 15,
+      params: { text: 'hello world' },
+    });
+    assert.deepEqual(jsRpcLog[1]!.params, { steps: [], stopOnError: false });
+    assert.deepEqual(jsRpcLog[2]!.params, { steps: [], stopOnError: true });
+
+    // 3. maxRpcCalls enforcement still applies to __hi0_ui_batch__ (1 slot per batch call)
+    const quotaRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      maxRpcCalls: 1,
+      code: `
+await hi0.ui.batch([{ action: 'click', ref: '@e1' }]);
+await hi0.ui.batch([{ action: 'click', ref: '@e2' }]);
+`,
+      onRpcCall: async (req) => ({
+        id: req.id,
+        ok: true,
+        data: { ok: true, aborted: false, completedSteps: 1, totalSteps: 1, totalElapsedMs: 0, elapsed_ms: 0, steps: [] },
+      }),
+    });
+    assert.equal(quotaRes.ok, false);
+    assert.match(quotaRes.stderrTail, /Exceeded maximum 1/);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('Hub __hi0_ui_batch__ executes up to 20 steps in 1 RPC for Python and JS, enforces assertBefore/stopOnError/HUMAN_IN_CONTROL, and reduces round-trips', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-batch-hub-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec);
+  try {
+    const executedTools: Array<{ tool: string; params: Record<string, unknown> }> = [];
+    let observeState: Record<string, unknown> = {
+      url: 'https://app.example.test/dashboard',
+      title: 'Dashboard',
+      nodes: [{ ref: '@btn1' }, { ref: '@btn2' }],
+      modalBlocking: false,
+    };
+    let failOnCallIndex: number | null = null;
+    let lockArbiterOnCallIndex: number | null = null;
+    let actionCallCount = 0;
+
+    const arbiter = new InputArbiter({ initialState: 'AGENT_CONTROL' });
+    const fakeMcpRuntime = {
+      executeTool: async (tool: string, params: Record<string, unknown>) => {
+        const blocked = arbiter.guardMcpTool(tool as 'ui_act');
+        if (blocked) {
+          return blocked;
+        }
+        if (tool === 'ui_observe') {
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: observeState,
+          };
+        }
+        if (tool === 'ui_act' || tool === 'ui_pointer' || tool === 'ui_type') {
+          actionCallCount += 1;
+          executedTools.push({ tool, params });
+          if (lockArbiterOnCallIndex === actionCallCount) {
+            arbiter.takeover('human', { locked: true });
+          }
+          if (failOnCallIndex === actionCallCount) {
+            return {
+              ok: false as const,
+              epoch: 0,
+              controlState: 'AGENT_CONTROL' as const,
+              error: { code: 'EXEC_FAILED' as const, message: `simulated_failure_at_${actionCallCount}` },
+            };
+          }
+          return {
+            ok: true as const,
+            epoch: 0,
+            controlState: 'AGENT_CONTROL' as const,
+            data: { executed: true, stepNum: actionCallCount },
+          };
+        }
+        return {
+          ok: true as const,
+          epoch: 0,
+          controlState: 'AGENT_CONTROL' as const,
+          data: {},
+        };
+      },
+    };
+
+    const osUsers = new OsUserManager();
+    const { runMcpTool } = createMcpActionRunner({
+      autoYieldOnAgentTask: false,
+      workspaceDir: tmp,
+      arbiter,
+      osUsers,
+      shellRuns: new ShellRunRegistry(),
+      declaredOutputs: new DeclaredOutputsStore({ getSpaceDir: () => tmp }),
+      outputOwners: new Map(),
+      activityLog: [],
+      activeCodeModeAborts: new Set(),
+      getMcpRuntime: () =>
+        fakeMcpRuntime as unknown as ReturnType<typeof import('../src/mcp-runtime.js').createMcpRuntime>,
+      getShadow: () => undefined,
+      getSessionTracker: () => null,
+      getCurrentSpaceState: () => ({ initialized: true, spaceDir: tmp, defaultSpaceDir: tmp, linkedFolders: [] }),
+      getEffectiveSpaceRoots: () => [],
+      getNetworkEgressPolicy: () => ({ mode: 'all', allowedDomains: [] }),
+      getOrCreateCodeModeDispatcher: () => dispatcher,
+      recordMcpClient: () => 'test-client',
+      listOutputsWithOwners: async () => [],
+      findLinkedFolderForHostPath: () => ({ approved: false }),
+      requestHostFolderLinkFromMcp: async () => ({ approved: false, reason: 'denied' }),
+      isFolderApprovalTakeoverActive: () => false,
+      setFolderApprovalTakeoverActive: () => {},
+      hasPendingFolderLinkRequests: () => false,
+      cancelAllPendingFolderLinkRequests: () => {},
+      getLastHumanClientId: () => 'human',
+      setLastHumanClientId: () => {},
+      clearExternalAgentIdleTimer: () => {},
+      incrementActiveExternalAgentTools: () => {},
+      decrementActiveExternalAgentTools: () => 0,
+      scheduleExternalAgentIdleYield: () => {},
+      nextSeq: () => 1,
+      makeStateEvent: () => ({
+        type: 'session.state',
+        seq: 1,
+        state: 'AGENT_CONTROL',
+        epoch: 0,
+        controllerClientId: null,
+        locked: false,
+      }),
+      broadcastControlEvent: () => {},
+      broadcastActivityEvent: () => {},
+    });
+
+    // 1. 20-step batch in JavaScript executes all 20 steps (not truncated at 12) in 1 RPC call
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const js20Start = performance.now();
+    const js20Res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+const steps = Array.from({ length: 20 }, (_, i) => ({
+  id: 'js_' + (i + 1),
+  action: i % 3 === 1 ? 'type' : 'click',
+  ...(i % 3 === 1 ? { text: 'v' + i } : { ref: '@btn1' }),
+}));
+return await hi0.ui.batch(steps);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-js20' },
+    );
+    const js20ElapsedMs = performance.now() - js20Start;
+    assert.equal(js20Res.ok, true, JSON.stringify(js20Res));
+    const js20Data = js20Res.data as {
+      rpcCount: number;
+      result: { ok: boolean; aborted: boolean; completedSteps: number; totalSteps: number; steps: unknown[] };
+    };
+    assert.equal(js20Data.rpcCount, 1, 'JS 20-step batch must consume only 1 RPC round-trip');
+    assert.equal(js20Data.result.ok, true);
+    assert.equal(js20Data.result.aborted, false);
+    assert.equal(js20Data.result.completedSteps, 20);
+    assert.equal(js20Data.result.totalSteps, 20);
+    assert.equal(js20Data.result.steps.length, 20);
+    assert.equal(executedTools.length, 20);
+
+    // 2. Compare against 20 serial JS hi0.ui.act() RPC calls on the same step count
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const jsSerialStart = performance.now();
+    const jsSerialRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+for (let i = 0; i < 20; i += 1) {
+  if (i % 3 === 1) {
+    await hi0.ui.type('v' + i);
+  } else {
+    await hi0.ui.click('@btn1');
+  }
+}
+return { completed: 20 };
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-serial20' },
+    );
+    const jsSerialElapsedMs = performance.now() - jsSerialStart;
+    assert.equal(jsSerialRes.ok, true, JSON.stringify(jsSerialRes));
+    const jsSerialData = jsSerialRes.data as { rpcCount: number };
+    assert.equal(jsSerialData.rpcCount, 20, 'Serial JS loop uses 20 RPC round-trips');
+    assert.ok(js20Data.rpcCount < jsSerialData.rpcCount);
+    assert.ok(Number.isFinite(js20ElapsedMs) && Number.isFinite(jsSerialElapsedMs));
+
+    // 3. 20-step batch in Python executes all 20 steps in 1 RPC call
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const py20Res = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+steps = [{"id": f"py_{i+1}", "action": "click", "ref": "@btn1"} for i in range(20)]
+hi0.result(hi0.ui.batch(steps))
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-py20' },
+    );
+    assert.equal(py20Res.ok, true, JSON.stringify(py20Res));
+    const py20Data = py20Res.data as {
+      rpcCount: number;
+      result: { ok: boolean; completedSteps: number; totalSteps: number };
+    };
+    assert.equal(py20Data.rpcCount, 1);
+    assert.equal(py20Data.result.ok, true);
+    assert.equal(py20Data.result.completedSteps, 20);
+    assert.equal(py20Data.result.totalSteps, 20);
+    assert.equal(executedTools.length, 20);
+
+    // 4. assertBefore fail-fast abort stops before executing the failing step
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const assertAbortRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { id: 'ok1', action: 'click', ref: '@btn1', assertBefore: { urlIncludes: 'dashboard', requireRefPresent: '@btn1' } },
+  { id: 'bad2', action: 'click', ref: '@missing', assert_ref: '@missing' },
+  { id: 'never3', action: 'click', ref: '@btn2' },
+]);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-assert' },
+    );
+    assert.equal(assertAbortRes.ok, true, JSON.stringify(assertAbortRes));
+    const assertAbortData = assertAbortRes.data as {
+      rpcCount: number;
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; abortReason?: string; completedSteps: number };
+    };
+    assert.equal(assertAbortData.rpcCount, 1);
+    assert.equal(assertAbortData.result.ok, false);
+    assert.equal(assertAbortData.result.aborted, true);
+    assert.equal(assertAbortData.result.abortedAtIndex, 1);
+    assert.match(assertAbortData.result.abortReason ?? '', /missing_ref:@missing/);
+    assert.equal(assertAbortData.result.completedSteps, 1);
+    assert.equal(executedTools.length, 1);
+
+    // 5. stopOnError: true aborts on step error, while stopOnError: false continues
+    executedTools.length = 0;
+    actionCallCount = 0;
+    failOnCallIndex = 2;
+    const stopTrueRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+], { stopOnError: true });
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-stop-true' },
+    );
+    assert.equal(stopTrueRes.ok, true, JSON.stringify(stopTrueRes));
+    const stopTrueData = stopTrueRes.data as {
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; completedSteps: number; steps: unknown[] };
+    };
+    assert.equal(stopTrueData.result.ok, false);
+    assert.equal(stopTrueData.result.aborted, true);
+    assert.equal(stopTrueData.result.abortedAtIndex, 1);
+    assert.equal(stopTrueData.result.completedSteps, 1);
+    assert.equal(stopTrueData.result.steps.length, 2);
+
+    executedTools.length = 0;
+    actionCallCount = 0;
+    failOnCallIndex = 2;
+    const stopFalseRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+], { stop_on_error: false });
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-stop-false' },
+    );
+    failOnCallIndex = null;
+    assert.equal(stopFalseRes.ok, true, JSON.stringify(stopFalseRes));
+    const stopFalseData = stopFalseRes.data as {
+      result: { ok: boolean; aborted: boolean; completedSteps: number; steps: unknown[] };
+    };
+    assert.equal(stopFalseData.result.ok, false);
+    assert.equal(stopFalseData.result.aborted, false);
+    assert.equal(stopFalseData.result.completedSteps, 2);
+    assert.equal(stopFalseData.result.steps.length, 3);
+
+    // 6. Mid-batch HUMAN_IN_CONTROL lock aborts cleanly on the next step
+    executedTools.length = 0;
+    actionCallCount = 0;
+    lockArbiterOnCallIndex = 1;
+    const midLockRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'javascript',
+        code: `
+return await hi0.ui.batch([
+  { action: 'click', ref: '@btn1' },
+  { action: 'click', ref: '@btn2' },
+  { action: 'click', ref: '@btn1' },
+]);
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-mid-lock' },
+    );
+    lockArbiterOnCallIndex = null;
+    assert.equal(midLockRes.ok, true, JSON.stringify(midLockRes));
+    const midLockData = midLockRes.data as {
+      result: { ok: boolean; aborted: boolean; abortedAtIndex?: number; completedSteps: number };
+    };
+    assert.equal(midLockData.result.ok, false);
+    assert.equal(midLockData.result.aborted, true);
+    assert.equal(midLockData.result.abortedAtIndex, 1);
+    assert.equal(midLockData.result.completedSteps, 1);
+    assert.equal(executedTools.length, 1);
+
+    // 7. Pre-batch HUMAN_IN_CONTROL lock blocks immediately at the hub guard before running any steps
+    executedTools.length = 0;
+    actionCallCount = 0;
+    const preLockRes = await runMcpTool(
+      'hi0_execute',
+      {
+        language: 'python',
+        code: `
+hi0.result(hi0.ui.batch([{"action": "click", "ref": "@btn1"}]))
+`,
+      },
+      { client: 'test', userId: 'admin', trustedInternalAdmin: true, sessionId: 'sess-batch-pre-lock' },
+    );
+    assert.equal(preLockRes.ok, false);
+    assert.equal(preLockRes.error?.code, 'HUMAN_IN_CONTROL');
+    assert.equal(executedTools.length, 0);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher uses one shared 0o600 rpc.sock and 0o700 runs/ dir, delivers zero-RPC results with zero rpc_reply frames, and enforces last-write-wins', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-shared-sock-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const stdinMessages: Array<Record<string, unknown>> = [];
+  const origWriteStdin = (dispatcher as unknown as {
+    writeStdin: (payload: Record<string, unknown>, onAsyncError?: (err: Error) => void) => boolean;
+  }).writeStdin.bind(dispatcher);
+  (dispatcher as unknown as {
+    writeStdin: (payload: Record<string, unknown>, onAsyncError?: (err: Error) => void) => boolean;
+  }).writeStdin = (payload, onAsyncError) => {
+    stdinMessages.push(payload);
+    return origWriteStdin(payload, onAsyncError);
+  };
+
+  try {
+    await dispatcher.warmup();
+
+    let rpcInvocations = 0;
+    const onRpcCall = async (req: { id: string; method: string; params: Record<string, unknown> }) => {
+      rpcInvocations += 1;
+      return { id: req.id, ok: true, data: {} };
+    };
+
+    // 1. Zero-RPC Python run with multiple hi0.result() calls (last write wins) + permission check
+    const pyRes = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import os, stat
+r1 = hi0.result({"step": 1})
+r2 = hi0.result({"step": 2, "sock": os.environ["HI0_RPC_SOCK"], "resultPath": os.environ["HI0_RESULT_PATH"], "tokenLen": len(os.environ.get("HI0_RUN_TOKEN", "")), "r1": r1, "resMode": oct(stat.S_IMODE(os.stat(os.environ["HI0_RESULT_PATH"]).st_mode))})
+assert r2 == {"recorded": True}
+`,
+      onRpcCall,
+    });
+    assert.equal(pyRes.ok, true, pyRes.stderrTail);
+    assert.equal(pyRes.rpcCount, 0);
+    assert.equal(rpcInvocations, 0);
+    const pyData = pyRes.result as {
+      step: number;
+      sock: string;
+      resultPath: string;
+      tokenLen: number;
+      r1: { recorded: boolean };
+      resMode: string;
+    };
+    assert.equal(pyData.step, 2);
+    assert.deepEqual(pyData.r1, { recorded: true });
+    assert.equal(pyData.tokenLen, 64);
+    assert.equal(existsSync(pyData.resultPath), false, 'Expected per-run result file to be unlinked after exit');
+
+    if (process.platform !== 'win32') {
+      assert.equal(pyData.resMode, '0o600');
+      const runsDir = dirname(pyData.resultPath);
+      const tplDir = dirname(runsDir);
+      assert.equal(basename(runsDir), 'runs');
+      assert.equal(pyData.sock, join(tplDir, 'rpc.sock'));
+      assert.equal(statSync(runsDir).mode & 0o777, 0o700);
+      assert.equal(statSync(pyData.sock).mode & 0o777, 0o600);
+    }
+
+    // 2. Zero-RPC JS run returning an object + multiple hi0.result() calls (last write wins)
+    const jsRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+const r1 = await hi0.result({ step: 'first' });
+return {
+  step: 'second',
+  r1,
+  sock: process.env.HI0_RPC_SOCK,
+  resultPath: process.env.HI0_RESULT_PATH,
+  tokenLen: (process.env.HI0_RUN_TOKEN || '').length,
+};
+`,
+      onRpcCall,
+    });
+    assert.equal(jsRes.ok, true, jsRes.stderrTail);
+    assert.equal(jsRes.rpcCount, 0);
+    assert.equal(rpcInvocations, 0);
+    const jsData = jsRes.result as {
+      step: string;
+      r1: { recorded: boolean };
+      sock: string;
+      resultPath: string;
+      tokenLen: number;
+    };
+    assert.equal(jsData.step, 'second');
+    assert.deepEqual(jsData.r1, { recorded: true });
+    assert.equal(jsData.sock, pyData.sock, 'Expected JS and Python runs to share the exact same rpc.sock');
+    assert.equal(jsData.tokenLen, 64);
+    assert.equal(existsSync(jsData.resultPath), false, 'Expected JS per-run result file to be unlinked after exit');
+
+    // 3. Zero rpc_reply frames were ever sent over Hub stdin for both zero-RPC runs
+    const rpcReplies = stdinMessages.filter((m) => m.type === 'rpc_reply');
+    assert.equal(rpcReplies.length, 0, `Expected 0 rpc_reply frames, got ${rpcReplies.length}`);
+
+    // 4. 20 sequential + concurrent runs all reuse the single shared socket
+    const batchResults = await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        dispatcher.execute({
+          language: i % 2 === 0 ? 'python' : 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          code:
+            i % 2 === 0
+              ? `import os\nhi0.result({"i": ${i}, "sock": os.environ["HI0_RPC_SOCK"]})`
+              : `return { i: ${i}, sock: process.env.HI0_RPC_SOCK };`,
+          onRpcCall,
+        }),
+      ),
+    );
+    for (let i = 0; i < batchResults.length; i += 1) {
+      assert.equal(batchResults[i].ok, true, batchResults[i].stderrTail);
+      assert.equal((batchResults[i].result as { i: number; sock: string }).i, i);
+      assert.equal((batchResults[i].result as { i: number; sock: string }).sock, pyData.sock);
+    }
+    assert.equal(stdinMessages.filter((m) => m.type === 'rpc_reply').length, 0);
+    assert.equal(dispatcher.stats().spawns, 1);
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher shared rpc.sock rejects missing, wrong, cross-run, malformed, and oversized frames and enforces SO_PEERCRED', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-rpc-sec-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  try {
+    await dispatcher.warmup();
+
+    // Run 1 stays alive while Run 2 probes the shared socket with invalid/cross-run tokens
+    const run1InfoFile = join(tmp, 'run1-info.json');
+    const run1ReleaseFile = join(tmp, 'run1-release.flag');
+    const run1Promise = dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import json, os, time
+with open(${JSON.stringify(run1InfoFile)}, "w", encoding="utf-8") as f:
+    json.dump({"runId": os.environ["HI0_RUN_ID"], "token": os.environ["HI0_RUN_TOKEN"], "sock": os.environ["HI0_RPC_SOCK"]}, f)
+deadline = time.time() + 10.0
+while time.time() < deadline and not os.path.exists(${JSON.stringify(run1ReleaseFile)}):
+    time.sleep(0.02)
+hi0.result({"run1": "done"})
+`,
+      onRpcCall: async (req) => {
+        rpcCalls.push({ method: req.method, params: req.params });
+        return { id: req.id, ok: true, data: { from: 'run1' } };
+      },
+    });
+
+    // Wait for Run 1 to publish its runId/token/sock
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(run1InfoFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(run1InfoFile), true, 'Expected run1 info file to exist');
+
+    // Run 2 tests invalid auth frames and cross-run spoofing directly against rpc.sock
+    const run2Res = await dispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      code: `
+import json, os, socket
+
+with open(${JSON.stringify(run1InfoFile)}, "r", encoding="utf-8") as f:
+    r1 = json.load(f)
+
+sock_path = os.environ["HI0_RPC_SOCK"]
+my_run_id = os.environ["HI0_RUN_ID"]
+my_token = os.environ["HI0_RUN_TOKEN"]
+
+def probe(raw_bytes):
+    if sock_path.startswith("tcp://"):
+        hp = sock_path[len("tcp://"):]
+        h, p = hp.rsplit(":", 1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.connect((h, int(p)))
+    else:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock_path)
+    s.settimeout(2.0)
+    try:
+        s.sendall(raw_bytes)
+        try:
+            data = s.recv(4096)
+            return {"closed": data == b"", "data": data.decode("utf-8", errors="replace")}
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return {"closed": True, "data": ""}
+    finally:
+        s.close()
+
+results = {
+    "missingToken": probe((json.dumps({"id": "bad1", "runId": my_run_id, "method": "app_list", "params": {}}) + "\\n").encode()),
+    "wrongToken": probe((json.dumps({"id": "bad2", "runId": my_run_id, "token": "0" * 64, "method": "app_list", "params": {}}) + "\\n").encode()),
+    "crossRunToken": probe((json.dumps({"id": "bad3", "runId": r1["runId"], "token": my_token, "method": "app_list", "params": {}}) + "\\n").encode()),
+    "exitedRun": probe((json.dumps({"id": "bad4", "runId": "cm_nonexistent_run", "token": my_token, "method": "app_list", "params": {}}) + "\\n").encode()),
+    "malformedJson": probe(b"{not-valid-json\\n"),
+    "oversized": probe(b"x" * (3_984_588 + 128) + b"\\n"),
+}
+
+# Verify legitimate RPC from Run 2 still succeeds cleanly on the same shared socket
+legit = hi0.app.list()
+hi0.result({"probes": results, "legit": legit})
+`,
+      onRpcCall: async (req) => {
+        rpcCalls.push({ method: req.method, params: req.params });
+        return { id: req.id, ok: true, data: { legit: true } };
+      },
+    });
+
+    writeFileSync(run1ReleaseFile, 'go', 'utf8');
+    const run1Res = await run1Promise;
+
+    assert.equal(run1Res.ok, true, run1Res.stderrTail);
+    assert.equal(run2Res.ok, true, run2Res.stderrTail);
+    const run2Data = run2Res.result as {
+      probes: Record<string, { closed: boolean; data: string }>;
+      legit: { legit: boolean };
+    };
+    for (const [label, probeRes] of Object.entries(run2Data.probes)) {
+      assert.equal(probeRes.closed, true, `Expected ${label} connection to be dropped/closed, got ${JSON.stringify(probeRes)}`);
+    }
+    assert.deepEqual(run2Data.legit, { legit: true });
+    // Only the single legitimate app_list RPC should ever have reached Hub onRpcCall
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].method, 'app_list');
+
+    // On Linux, also unit-verify _verify_peer_uid rejects a mismatched UID via SO_PEERCRED
+    if (process.platform === 'linux') {
+      const peerCredCheck = execFileSync(
+        PYTHON_BIN,
+        [
+          '-c',
+          `
+import os, socket, struct
+def verify(conn):
+    expected_uid = os.geteuid()
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    _pid, uid, _gid = struct.unpack("iII", creds)
+    return uid == expected_uid
+
+s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    assert verify(s1) is True
+finally:
+    s1.close(); s2.close()
+
+class FakeConn:
+    family = socket.AF_UNIX
+    def getsockopt(self, level, optname, buflen):
+        return struct.pack("iII", 99999, os.geteuid() + 1, os.getegid())
+
+assert verify(FakeConn()) is False
+print("ok")
+`,
+        ],
+        { encoding: 'utf8' },
+      ).trim();
+      assert.equal(peerCredCheck, 'ok');
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher local result file handles >48 KiB Hub spill, >3.8 MiB guest local spill, aborted runs, and HI0_RESULT_PATH unset fallback', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-cm-resfile-edge-'));
+  const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
+  const stdinMessages: Array<Record<string, unknown>> = [];
+  const origWriteStdin = (dispatcher as unknown as {
+    writeStdin: (payload: Record<string, unknown>, onAsyncError?: (err: Error) => void) => boolean;
+  }).writeStdin.bind(dispatcher);
+  (dispatcher as unknown as {
+    writeStdin: (payload: Record<string, unknown>, onAsyncError?: (err: Error) => void) => boolean;
+  }).writeStdin = (payload, onAsyncError) => {
+    stdinMessages.push(payload);
+    return origWriteStdin(payload, onAsyncError);
+  };
+
+  try {
+    await dispatcher.warmup();
+
+    // 1. Oversized > 48 KiB JS return payload spills on Hub via CODE_MODE_RESULT_PREFIX + pendingResultSpill with 0 rpc_reply frames
+    const hubSpillRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: wsDir,
+      workspaceDir: wsDir,
+      timeoutMs: 15_000,
+      code: `
+return { kind: 'hub_spill_js', blob: 'a'.repeat(80 * 1024) };
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(hubSpillRes.ok, true, hubSpillRes.stderrTail);
+    assert.equal(hubSpillRes.rpcCount, 0);
+    const hubSpillDesc = hubSpillRes.result as ToolResultSpillDescriptor;
+    assert.equal(hubSpillDesc.truncated, true);
+    assert.match(hubSpillDesc.spilledTo, /^\/workspace\/\.hi0\/tool-results\/cm_[^/]+\.json$/);
+    assert.equal(stdinMessages.filter((m) => m.type === 'rpc_reply').length, 0);
+
+    // 2. Oversized > 3.8 MiB guest local spill in Python via HI0_RESULT_PATH with 0 rpc_reply frames
+    const localSpillRes = await dispatcher.execute({
+      language: 'python',
+      cwd: wsDir,
+      workspaceDir: wsDir,
+      timeoutMs: 15_000,
+      code: `
+hi0.result({"kind": "guest_spill_py", "blob": "z" * (4 * 1024 * 1024)})
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(localSpillRes.ok, true, localSpillRes.stderrTail);
+    assert.equal(localSpillRes.rpcCount, 0);
+    const localSpillDesc = localSpillRes.result as ToolResultSpillDescriptor;
+    assert.equal(localSpillDesc.truncated, true);
+    assert.ok(localSpillDesc.totalBytes > 4 * 1024 * 1024);
+    assert.equal(stdinMessages.filter((m) => m.type === 'rpc_reply').length, 0);
+
+    // 3. Aborted run suppresses result delivery and cleans up per-run result file
+    const ac = new AbortController();
+    const abortedPathFile = join(wsDir, 'aborted-result-path.txt');
+    const abortedPromise = dispatcher.execute({
+      language: 'python',
+      cwd: wsDir,
+      workspaceDir: wsDir,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: `
+import os, time
+hi0.result({"shouldNotDeliver": True})
+with open(${JSON.stringify(abortedPathFile)}, "w", encoding="utf-8") as f:
+    f.write(os.environ["HI0_RESULT_PATH"])
+time.sleep(10)
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    const abortWaitDeadline = Date.now() + 5_000;
+    while (!existsSync(abortedPathFile) && Date.now() < abortWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(abortedPathFile), true);
+    const abortedResultPath = readFileSync(abortedPathFile, 'utf8').trim();
+    ac.abort();
+    const abortedRes = await abortedPromise;
+    assert.equal(abortedRes.aborted, true);
+    assert.equal(abortedRes.result, undefined);
+    // Give dispatcher finally a moment to unlink
+    const unlinkDeadline = Date.now() + 1_500;
+    while (existsSync(abortedResultPath) && Date.now() < unlinkDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(abortedResultPath), false, 'Expected aborted run result file to be cleaned up');
+
+    // 4. Fallback to __hi0_result__ RPC when HI0_RESULT_PATH is unset (both Python and JS)
+    const pyFallbackRes = await dispatcher.execute({
+      language: 'python',
+      cwd: wsDir,
+      workspaceDir: wsDir,
+      timeoutMs: 15_000,
+      code: `
+import os
+os.environ.pop("HI0_RESULT_PATH", None)
+ack = hi0.result({"fallback": "python"})
+assert ack == {"recorded": True}
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(pyFallbackRes.ok, true, pyFallbackRes.stderrTail);
+    assert.deepEqual(pyFallbackRes.result, { fallback: 'python' });
+    assert.equal(pyFallbackRes.rpcCount, 0);
+
+    const jsFallbackRes = await dispatcher.execute({
+      language: 'javascript',
+      cwd: wsDir,
+      workspaceDir: wsDir,
+      timeoutMs: 15_000,
+      code: `
+delete process.env.HI0_RESULT_PATH;
+return { fallback: 'javascript' };
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(jsFallbackRes.ok, true, jsFallbackRes.stderrTail);
+    assert.deepEqual(jsFallbackRes.result, { fallback: 'javascript' });
+    assert.equal(jsFallbackRes.rpcCount, 0);
+    assert.ok(
+      stdinMessages.filter((m) => m.type === 'rpc_reply').length >= 2,
+      'Expected fallback runs with HI0_RESULT_PATH unset to use __hi0_result__ RPC',
+    );
+  } finally {
+    dispatcher.close();
+    rmSync(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

@@ -8,5 +8,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
     "sync-libs": "node scripts/sync-libs.mjs"
+  },
+  "dependencies": {
+    "@hi0/protocol": "workspace:*"
   }
 }

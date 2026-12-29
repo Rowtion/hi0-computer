@@ -15,7 +15,9 @@ import {
   isAct0EngineCheckPending,
   resolveBootstrapCapsuleSubmitAction,
   resolveBootstrapEscapeAction,
+  resolveOnboardingExitAction,
   shouldDismissDockedMissions,
+  shouldPersistOnboardingCompletion,
   shouldPersistOnboardingOnPhaseChange,
   shouldTriggerDawnReveal,
   stripOnboardingQueryParam,
@@ -953,3 +955,191 @@ test('missing-key voice error toast preserves retry, bootstrap exit, and close b
   assert.ok(handlerSlice.includes("openOnboardingSetup('login')"));
 });
 
+test('abyss dock root scopes dark theme and bootstrap exit button uses canonical focus ring token', () => {
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
+
+  // Root .hi0-spirit-dock (`ref={rootRef}`) scopes dark theme during abyss and revealing phases
+  const rootDockIdx = dockSrc.indexOf('ref={rootRef}');
+  assert.ok(rootDockIdx >= 0);
+  const rootDockEndIdx = dockSrc.indexOf('>', rootDockIdx);
+  assert.ok(rootDockEndIdx > rootDockIdx);
+  const rootDockTag = dockSrc.slice(rootDockIdx, rootDockEndIdx);
+  assert.ok(rootDockTag.includes('className="hi0-spirit-dock"'));
+  assert.ok(rootDockTag.includes("data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}"));
+
+  // .hi0-spirit-bootstrap-exit:focus-visible uses canonical --hi0-focus-ring rather than undefined --hi0-accent-ring
+  const exitFocusIdx = stageCss.indexOf('.hi0-spirit-bootstrap-exit:focus-visible');
+  assert.ok(exitFocusIdx >= 0);
+  const exitFocusEndIdx = stageCss.indexOf('}', exitFocusIdx);
+  assert.ok(exitFocusEndIdx > exitFocusIdx);
+  const exitFocusRule = stageCss.slice(exitFocusIdx, exitFocusEndIdx + 1);
+  assert.ok(exitFocusRule.includes('var(--hi0-focus-ring)'));
+  assert.equal(exitFocusRule.includes('--hi0-accent-ring'), false);
+  assert.equal(stageCss.includes('--hi0-accent-ring'), false);
+});
+
+test('External MCP and BYOK onboarding exits block on unready checks/errors, route to abyss while provisioning, and complete when ready or reconfiguring', () => {
+  // 1. Blocked during idle, checking, need_container_cli, error, and needsReboot
+  const blockedCases = [
+    { label: 'idle', bootstrap: { phase: 'idle', ready: false }, isNeedEngine: false, isError: false },
+    { label: 'checking', bootstrap: { phase: 'checking', ready: false }, isNeedEngine: false, isError: false },
+    {
+      label: 'need_container_cli',
+      bootstrap: { phase: 'need_container_cli', ready: false },
+      isNeedEngine: true,
+      isError: false,
+    },
+    { label: 'error', bootstrap: { phase: 'error', ready: false }, isNeedEngine: false, isError: true },
+    {
+      label: 'needsReboot',
+      bootstrap: { phase: 'downloading', ready: false, needsReboot: true },
+      isNeedEngine: false,
+      isError: false,
+    },
+  ];
+  for (const c of blockedCases) {
+    const directWakeAllowed = canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: c.isNeedEngine,
+      isError: c.isError,
+      bootstrap: c.bootstrap,
+    });
+    assert.equal(directWakeAllowed, false, `expected directWakeAllowed=false during ${c.label}`);
+    assert.equal(
+      resolveOnboardingExitAction({
+        reconfigureMode: false,
+        directWakeAllowed,
+        isReady: false,
+        hasVoiceBootstrap: true,
+      }),
+      'block',
+      `expected onboarding exit to block during ${c.label}`,
+    );
+  }
+
+  // 2. Route to Act 1 abyss during active provisioning (downloading, verifying, importing, starting_engine, starting_vm)
+  for (const phase of ['starting_engine', 'downloading', 'verifying', 'importing', 'starting_vm']) {
+    const directWakeAllowed = canStartDirectWake({
+      reconfigureMode: false,
+      exiting: false,
+      isReady: false,
+      isNeedEngine: false,
+      isError: false,
+      bootstrap: { phase, ready: false, needsReboot: false },
+    });
+    assert.equal(directWakeAllowed, true, `expected directWakeAllowed=true during ${phase}`);
+    assert.equal(
+      resolveOnboardingExitAction({
+        reconfigureMode: false,
+        directWakeAllowed,
+        isReady: false,
+        hasVoiceBootstrap: true,
+      }),
+      'abyss',
+      `expected onboarding exit to enter abyss during ${phase}`,
+    );
+  }
+
+  // 3. Complete immediately when runtime is ready or reconfigureMode is true
+  assert.equal(
+    resolveOnboardingExitAction({
+      reconfigureMode: false,
+      directWakeAllowed: true,
+      isReady: true,
+      hasVoiceBootstrap: true,
+    }),
+    'complete',
+  );
+  assert.equal(
+    resolveOnboardingExitAction({
+      reconfigureMode: true,
+      directWakeAllowed: false,
+      isReady: false,
+      hasVoiceBootstrap: true,
+    }),
+    'complete',
+  );
+
+  // 4. App.tsx onComplete completion persistence guard
+  assert.equal(
+    shouldPersistOnboardingCompletion({
+      reconfigureMode: false,
+      waylandReady: false,
+      bootstrapRuntimeReady: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPersistOnboardingCompletion({
+      reconfigureMode: true,
+      waylandReady: false,
+      bootstrapRuntimeReady: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPersistOnboardingCompletion({
+      reconfigureMode: false,
+      waylandReady: true,
+      bootstrapRuntimeReady: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPersistOnboardingCompletion({
+      reconfigureMode: false,
+      waylandReady: false,
+      bootstrapRuntimeReady: true,
+    }),
+    true,
+  );
+
+  // 5. Source wiring across Hi0Onboarding, OnboardingModelSystemStep, and App.tsx
+  const onboardingSrc = readFileSync(resolve(SRC, 'onboarding/Hi0Onboarding.tsx'), 'utf8');
+  const modelSysSrc = readFileSync(resolve(SRC, 'onboarding/OnboardingModelSystemStep.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(SRC, 'App.tsx'), 'utf8');
+
+  const enterIdx = onboardingSrc.indexOf('const handleEnterDesktop = useCallback(');
+  assert.ok(enterIdx >= 0);
+  const enterSlice = onboardingSrc.slice(enterIdx, enterIdx + 700);
+  assert.ok(enterSlice.includes('resolveOnboardingExitAction('));
+  assert.ok(enterSlice.includes("if (exitAction === 'block') return;"));
+  assert.ok(enterSlice.includes("if (exitAction === 'abyss' && onStartVoiceBootstrap)"));
+  assert.ok(enterSlice.includes('onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true })'));
+
+  const extIdx = onboardingSrc.indexOf('const handleUseExternalAgentEnter = useCallback(');
+  assert.ok(extIdx >= 0);
+  const extSlice = onboardingSrc.slice(extIdx, extIdx + 650);
+  assert.ok(extSlice.includes('if (!reconfigureMode && !directWakeAllowed) return;'));
+  assert.ok(extSlice.includes("'/api/system/external-agent-access'"));
+  assert.ok(extSlice.includes('handleEnterDesktop();'));
+
+  const byoChoiceIdx = onboardingSrc.indexOf('data-choice="byo-agent"');
+  assert.ok(byoChoiceIdx >= 0);
+  const byoChoiceSlice = onboardingSrc.slice(byoChoiceIdx, byoChoiceIdx + 220);
+  assert.ok(byoChoiceSlice.includes('wizardExitBlocked'));
+
+  const modelStepIdx = onboardingSrc.indexOf('<OnboardingModelSystemStep');
+  assert.ok(modelStepIdx >= 0);
+  const modelStepSlice = onboardingSrc.slice(modelStepIdx, modelStepIdx + 480);
+  assert.ok(modelStepSlice.includes('finishDisabled={exiting || wakingToAbyss || wizardExitBlocked}'));
+  assert.ok(modelStepSlice.includes('onFinish={handleEnterDesktop}'));
+  assert.ok(modelSysSrc.includes('disabled={submitting || finishDisabled}'));
+
+  const footerCtaIdx = onboardingSrc.indexOf('className="hi0-os-ob__cta"');
+  assert.ok(footerCtaIdx >= 0);
+  const footerSlice = onboardingSrc.slice(footerCtaIdx, footerCtaIdx + 1200);
+  assert.ok(footerSlice.includes('footerExitBlocked'));
+  assert.ok(footerSlice.includes('wizardExitBlocked'));
+
+  const onCompleteIdx = appSrc.indexOf('onComplete={() => {');
+  assert.ok(onCompleteIdx >= 0);
+  const onCompleteSlice = appSrc.slice(onCompleteIdx, onCompleteIdx + 750);
+  const guardIdx = onCompleteSlice.indexOf('shouldPersistOnboardingCompletion(');
+  const doneIdx = onCompleteSlice.indexOf("localStorage.setItem('hi0.onboarding.v1.done', 'true')");
+  const postIdx = onCompleteSlice.indexOf("'/api/space/voice-bootstrap/complete'");
+  assert.ok(guardIdx >= 0 && doneIdx > guardIdx && postIdx > doneIdx);
+});

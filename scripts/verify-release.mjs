@@ -62,6 +62,178 @@ function resolveWinArch() {
 const WIN_ARCH = resolveWinArch();
 const MANIFEST_URL =
   process.env.HI0_RUNTIME_MANIFEST_URL || 'https://dl.hi0.dev/runtime/v1/manifest.json';
+const RELEASE_MANIFEST_URL =
+  process.env.HI0_RELEASE_MANIFEST_URL || 'https://dl.hi0.dev/releases/latest.json';
+
+function parsePublicKeyList(rawInput) {
+  if (!rawInput) return [];
+  const rawList = typeof rawInput === 'string' ? [rawInput] : rawInput;
+  const out = [];
+  for (const entry of rawList) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const normalized =
+      trimmed.includes('BEGIN PUBLIC KEY') && trimmed.includes('\\n')
+        ? trimmed.replace(/\\n/g, '\n')
+        : trimmed;
+    const pemRe = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
+    let matchedPem = false;
+    let m;
+    while ((m = pemRe.exec(normalized)) !== null) {
+      matchedPem = true;
+      out.push(m[0].trim());
+    }
+    const remainder = matchedPem ? normalized.replace(pemRe, '') : normalized;
+    for (const part of remainder.split(',')) {
+      const key = part.trim();
+      if (key) out.push(key);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+async function loadHubUpdateVerificationHelpers() {
+  const checkerMod = await import(
+    pathToFileURL(join(ROOT, 'packages/wland-hub/dist/update-checker.js')).href
+  );
+  const sigMod = await import(
+    pathToFileURL(join(ROOT, 'packages/wland-hub/dist/update-signature.js')).href
+  );
+  return {
+    defaultPublicKeys: Array.isArray(checkerMod.DEFAULT_UPDATE_PUBLIC_KEYS)
+      ? checkerMod.DEFAULT_UPDATE_PUBLIC_KEYS
+      : [],
+    verifyReleaseManifestSignature: sigMod.verifyReleaseManifestSignature,
+  };
+}
+
+export async function verifyRemoteRuntimeManifest({
+  manifestUrl = MANIFEST_URL,
+  fetchImpl = fetch,
+} = {}) {
+  const res = await fetchImpl(manifestUrl, { cache: 'no-store' });
+  assert.equal(res.status, 200, `Manifest returned HTTP ${res.status}`);
+  const manifest = await res.json();
+  const platformMap =
+    manifest.platforms && typeof manifest.platforms === 'object'
+      ? manifest.platforms
+      : manifest.images && typeof manifest.images === 'object'
+        ? manifest.images
+        : {};
+  assert.ok(
+    platformMap['linux/amd64:wsl-vhdx'] && typeof platformMap['linux/amd64:wsl-vhdx'] === 'object',
+    `Runtime manifest at ${manifestUrl} is missing required platform entry 'linux/amd64:wsl-vhdx'`,
+  );
+  const entries = Object.entries(platformMap);
+  assert.ok(entries.length >= 2, `Expected >= 2 runtime images in manifest, got ${entries.length}`);
+
+  const checked = [];
+  for (const [key, img] of entries) {
+    assert.ok(
+      img && typeof img === 'object' && typeof img.url === 'string' && img.url.startsWith('https://'),
+      `Invalid image URL for ${key}`,
+    );
+    const head = await fetchImpl(img.url, { method: 'HEAD', cache: 'no-store' });
+    assert.equal(head.status, 200, `HEAD ${img.url} returned ${head.status}`);
+    const contentLen = Number(head.headers.get('content-length') || 0);
+    const expectedBytes =
+      typeof img.sizeBytes === 'number'
+        ? img.sizeBytes
+        : typeof img.bytes === 'number'
+          ? img.bytes
+          : 0;
+    if (expectedBytes > 0) {
+      assert.equal(contentLen, expectedBytes, `Content-Length mismatch for ${img.url}`);
+    }
+    checked.push(
+      `${img.arch || key}:${img.format || 'oci'} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`,
+    );
+  }
+  return `v${manifest.version || '?'} · ${checked.join(', ')}`;
+}
+
+export async function verifyRemoteReleaseManifest({
+  manifestUrl = RELEASE_MANIFEST_URL,
+  fetchImpl = fetch,
+  publicKeys,
+  requirePublicKey = process.env.HI0_REQUIRE_UPDATE_PUBLIC_KEY === '1',
+} = {}) {
+  const res = await fetchImpl(manifestUrl, { cache: 'no-store' });
+  assert.equal(res.status, 200, `Release manifest returned HTTP ${res.status}`);
+  const manifest = await res.json();
+
+  const manifestVersion = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+  assert.ok(manifestVersion.length > 0, `Release manifest at ${manifestUrl} is missing version`);
+
+  const signature = typeof manifest?.signature === 'string' ? manifest.signature.trim() : '';
+  const signatureAlg =
+    typeof manifest?.signatureAlg === 'string' ? manifest.signatureAlg.trim().toLowerCase() : '';
+  assert.ok(signature.length > 0, `Release manifest at ${manifestUrl} is missing Ed25519 signature`);
+  assert.equal(
+    signatureAlg,
+    'ed25519',
+    `Release manifest at ${manifestUrl} must specify signatureAlg 'ed25519' (got '${signatureAlg || 'missing'}')`,
+  );
+  assert.equal(
+    Buffer.from(signature, 'base64').length,
+    64,
+    `Release manifest at ${manifestUrl} has invalid Ed25519 signature length`,
+  );
+
+  const { defaultPublicKeys, verifyReleaseManifestSignature } =
+    await loadHubUpdateVerificationHelpers();
+  const candidateKeys =
+    publicKeys !== undefined
+      ? parsePublicKeyList(publicKeys)
+      : parsePublicKeyList([...defaultPublicKeys, process.env.HI0_UPDATE_PUBLIC_KEY || '']);
+
+  let sigSummary = 'ed25519 signature present (no pinned key in local build)';
+  if (candidateKeys.length > 0) {
+    let matched = false;
+    let lastReason = 'verification failed';
+    for (const key of candidateKeys) {
+      const verification = verifyReleaseManifestSignature(manifest, key);
+      if (verification.valid) {
+        matched = true;
+        break;
+      }
+      if (verification.reason) lastReason = verification.reason;
+    }
+    assert.ok(
+      matched,
+      `Release manifest at ${manifestUrl} failed Ed25519 signature verification: ${lastReason}`,
+    );
+    sigSummary = `ed25519 verified (${candidateKeys.length} key${candidateKeys.length === 1 ? '' : 's'})`;
+  } else if (requirePublicKey) {
+    throw new Error(
+      'Ed25519 signature verification requires at least one pinned DEFAULT_UPDATE_PUBLIC_KEYS entry or HI0_UPDATE_PUBLIC_KEY',
+    );
+  }
+
+  const platforms =
+    manifest.platforms && typeof manifest.platforms === 'object' ? manifest.platforms : {};
+  const entries = Object.entries(platforms);
+  assert.ok(entries.length >= 1, `Release manifest at ${manifestUrl} has no platform entries`);
+
+  const checked = [];
+  for (const [platformKey, entry] of entries) {
+    assert.ok(
+      entry && typeof entry === 'object' && typeof entry.url === 'string' && entry.url.startsWith('https://'),
+      `Invalid download URL for platform ${platformKey}`,
+    );
+    const head = await fetchImpl(entry.url, { method: 'HEAD', cache: 'no-store' });
+    assert.equal(head.status, 200, `HEAD ${entry.url} (${platformKey}) returned ${head.status}`);
+    const contentLen = Number(head.headers.get('content-length') || 0);
+    const expectedBytes = typeof entry.sizeBytes === 'number' ? entry.sizeBytes : 0;
+    if (expectedBytes > 0) {
+      assert.equal(contentLen, expectedBytes, `Content-Length mismatch for ${entry.url}`);
+    }
+    checked.push(`${platformKey} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`);
+  }
+
+  return `v${manifestVersion} · ${sigSummary} · ${checked.join(', ')}`;
+}
 
 const results = [];
 
@@ -98,6 +270,7 @@ async function runCheck(name, fn) {
   }
 }
 
+async function main() {
 console.log('\nHi0 Computer · Layer 1 Release Verification\n');
 
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
@@ -356,40 +529,15 @@ if (
   );
 }
 
-// 3. Remote runtime image manifest & multi-arch HEAD check
+// 3. Remote runtime image manifest & release manifest checks
 if (!OFFLINE) {
-  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.dev)', async () => {
-    const res = await fetch(MANIFEST_URL, { cache: 'no-store' });
-    assert.equal(res.status, 200, `Manifest returned HTTP ${res.status}`);
-    const manifest = await res.json();
-    const platformMap =
-      manifest.platforms && typeof manifest.platforms === 'object'
-        ? manifest.platforms
-        : manifest.images && typeof manifest.images === 'object'
-          ? manifest.images
-          : {};
-    const images = Object.values(platformMap);
-    assert.ok(images.length >= 2, `Expected >= 2 runtime images in manifest, got ${images.length}`);
+  await runCheck('Remote runtime manifest & R2 artifacts (dl.hi0.dev)', async () =>
+    verifyRemoteRuntimeManifest({ manifestUrl: MANIFEST_URL }),
+  );
 
-    const checked = [];
-    for (const img of images) {
-      assert.ok(typeof img.url === 'string' && img.url.startsWith('https://'), 'Invalid image URL');
-      const head = await fetch(img.url, { method: 'HEAD' });
-      assert.equal(head.status, 200, `HEAD ${img.url} returned ${head.status}`);
-      const contentLen = Number(head.headers.get('content-length') || 0);
-      const expectedBytes =
-        typeof img.sizeBytes === 'number'
-          ? img.sizeBytes
-          : typeof img.bytes === 'number'
-            ? img.bytes
-            : 0;
-      if (expectedBytes > 0) {
-        assert.equal(contentLen, expectedBytes, `Content-Length mismatch for ${img.url}`);
-      }
-      checked.push(`${img.arch || 'unknown'}:${img.format || 'oci'} (${(contentLen / (1024 * 1024)).toFixed(1)} MB)`);
-    }
-    return `v${manifest.version || '?'} · ${checked.join(', ')}`;
-  });
+  await runCheck('Remote release manifest & Ed25519 signature (dl.hi0.dev)', async () =>
+    verifyRemoteReleaseManifest({ manifestUrl: RELEASE_MANIFEST_URL }),
+  );
 }
 
 // 4. Isolated live Hub contract verification on port: 0
@@ -576,4 +724,12 @@ if (failed.length === 0) {
   console.log('  [ ] Quitting Hi0 shows clean dark "Hi0 Computer 未启动" offline screen in MCP sidebar\n');
 } else {
   process.exitCode = 1;
+}
+}
+
+const isDirectRun =
+  Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  await main();
 }

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
   getArtifactImportMapJson,
   isTranspilableArtifactScript,
   listArtifactLibs,
+  listVirtualEsmArtifactLibs,
   readArtifactLib,
   transformArtifactScript,
   wrapStandaloneReactArtifact,
@@ -83,6 +85,39 @@ test('offline artifact libraries resolve cleanly, guard traversal, and ship zero
   assert.match(threeAddonsShim, /export const RoundedBoxGeometry = __mod\.RoundedBoxGeometry;/);
 });
 
+test('listVirtualEsmArtifactLibs exposes all 14 canonical offline ESM shims and every shim resolves', () => {
+  const expectedShims = [
+    'esm-react.mjs',
+    'esm-react-dom.mjs',
+    'esm-lucide-react.mjs',
+    'esm-recharts.mjs',
+    'esm-papaparse.mjs',
+    'esm-lodash.mjs',
+    'esm-d3.mjs',
+    'esm-three.mjs',
+    'esm-three-addons.mjs',
+    'esm-katex.mjs',
+    'esm-chart.mjs',
+    'esm-mermaid.mjs',
+    'esm-pele.mjs',
+    'esm-marked.mjs',
+  ];
+
+  const shims = listVirtualEsmArtifactLibs();
+  assert.equal(shims.length, 14);
+  assert.deepEqual(shims, expectedShims);
+
+  for (const name of shims) {
+    const resolved = readArtifactLib(name);
+    assert.ok(resolved, `Expected virtual ESM shim ${name} to resolve via readArtifactLib()`);
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.contentType, 'text/javascript; charset=utf-8');
+    assert.equal(resolved.cacheable, true);
+    assert.ok(resolved.data.byteLength > 0, `Expected non-empty payload for ${name}`);
+    assert.match(resolved.data.toString('utf8'), /export default __mod;/);
+  }
+});
+
 test('server-side Sucrase TSX/JSX transpiler runs inside node:vm and rewrites bare imports', () => {
   assert.equal(isTranspilableArtifactScript('app.tsx'), true);
   assert.equal(isTranspilableArtifactScript('widget.jsx'), true);
@@ -120,4 +155,212 @@ export default function Counter({ initial = 1 }: Props) {
     assert.match(wrappedRes.html, /\/__hi0_libs\/tailwind\.js/);
     assert.match(wrappedRes.html, /createRoot/);
   }
+});
+
+test('reuses a single hardened vm.Context across repeated compiles and clears temporary globals', (t) => {
+  // Force a clean reset first so we can observe the newly created sandbox and context.
+  const resetRes = transformArtifactScript(
+    'ForceResetForSandboxInspection.tsx',
+    'export default function ( { return <div />; }',
+  );
+  assert.equal(resetRes.ok, false);
+
+  let capturedSandbox: Record<string, unknown> | null = null;
+  let capturedOptions: vm.CreateContextOptions | undefined;
+  const origCreateContext = vm.createContext.bind(vm);
+  const createContextSpy = t.mock.method(
+    vm,
+    'createContext',
+    (sandbox?: vm.Context, options?: vm.CreateContextOptions) => {
+      capturedSandbox = (sandbox ?? null) as Record<string, unknown> | null;
+      capturedOptions = options;
+      return origCreateContext(sandbox, options);
+    },
+  );
+
+  const first = transformArtifactScript(
+    'Repeated0.tsx',
+    'export default function Repeated0() { return <span>hello-0</span>; }',
+  );
+  assert.equal(first.ok, true);
+  assert.equal(createContextSpy.mock.callCount(), 1);
+  assert.ok(capturedSandbox);
+  assert.equal(Object.getPrototypeOf(capturedSandbox), null);
+  assert.deepEqual(capturedOptions, { codeGeneration: { strings: false, wasm: false } });
+  assert.equal(Object.isFrozen((capturedSandbox as Record<string, unknown>).Sucrase), true);
+  assert.equal('__src' in capturedSandbox, false);
+  assert.equal('__transforms' in capturedSandbox, false);
+
+  const samples = [
+    { file: 'Repeated1.tsx', src: 'const x: number = 1; export default () => <div>{x}</div>;' },
+    { file: 'Repeated2.jsx', src: 'export default function Card() { return <section>ok</section>; }' },
+    { file: 'Repeated3.ts', src: 'export function add(a: number, b: number): number { return a + b; }' },
+    { file: 'Repeated4.tsx', src: 'export default function Badge() { return <em>4</em>; }' },
+  ];
+  for (const sample of samples) {
+    const res = transformArtifactScript(sample.file, sample.src);
+    assert.equal(res.ok, true, `Expected ${sample.file} to compile`);
+  }
+
+  assert.equal(
+    createContextSpy.mock.callCount(),
+    1,
+    'Expected subsequent compiles to reuse the cached vm.Context',
+  );
+  assert.equal('__src' in capturedSandbox, false);
+  assert.equal('__transforms' in capturedSandbox, false);
+});
+
+test('resets cached vm.Context after syntax errors, timeouts, and invalid output and recovers cleanly', (t) => {
+  const createContextSpy = t.mock.method(vm, 'createContext');
+
+  // Ensure a warm context exists before testing failure recovery.
+  const warmup = transformArtifactScript(
+    'RecoveryWarmup.tsx',
+    'export default function Warmup() { return <div>warm</div>; }',
+  );
+  assert.equal(warmup.ok, true);
+  const countAfterWarmup = createContextSpy.mock.callCount();
+
+  // 1. Syntax error resets context; next valid compile recreates it and succeeds.
+  const syntaxErr = transformArtifactScript(
+    'Broken.tsx',
+    'export default function Broken( { return <div>; }',
+  );
+  assert.equal(syntaxErr.ok, false);
+  if (!syntaxErr.ok) {
+    assert.match(syntaxErr.error, /^JSX\/TSX compile error in Broken\.tsx:/);
+  }
+  const afterSyntax = transformArtifactScript(
+    'AfterSyntax.tsx',
+    'export default function AfterSyntax() { return <div>ok-after-syntax</div>; }',
+  );
+  assert.equal(afterSyntax.ok, true);
+  assert.equal(createContextSpy.mock.callCount(), countAfterWarmup + 1);
+
+  // 2. Timeout resets context; next valid compile recreates it and succeeds.
+  const countBeforeTimeout = createContextSpy.mock.callCount();
+  const origRunInContext = vm.Script.prototype.runInContext;
+  let shouldTimeout = true;
+  const timeoutSpy = t.mock.method(
+    vm.Script.prototype,
+    'runInContext',
+    function (this: vm.Script, context: vm.Context, options?: vm.RunningScriptOptions) {
+      if (shouldTimeout) {
+        shouldTimeout = false;
+        const err = new Error('Script execution timed out after 4000ms') as Error & {
+          code?: string;
+        };
+        err.code = 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+        throw err;
+      }
+      return origRunInContext.call(this, context, options);
+    },
+  );
+
+  const timedOut = transformArtifactScript(
+    'Slow.tsx',
+    'export default function Slow() { return <div>slow</div>; }',
+  );
+  assert.equal(timedOut.ok, false);
+  if (!timedOut.ok) {
+    assert.match(timedOut.error, /^JSX\/TSX compile error in Slow\.tsx:.*timed out/);
+  }
+  timeoutSpy.mock.restore();
+
+  const afterTimeout = transformArtifactScript(
+    'AfterTimeout.tsx',
+    'export default function AfterTimeout() { return <div>ok-after-timeout</div>; }',
+  );
+  assert.equal(afterTimeout.ok, true);
+  assert.equal(createContextSpy.mock.callCount(), countBeforeTimeout + 1);
+
+  // 3. Non-string / empty output resets context; next valid compile recreates it and succeeds.
+  const countBeforeEmpty = createContextSpy.mock.callCount();
+  let returnInvalid = true;
+  const invalidOutSpy = t.mock.method(
+    vm.Script.prototype,
+    'runInContext',
+    function (this: vm.Script, context: vm.Context, options?: vm.RunningScriptOptions) {
+      if (returnInvalid) {
+        returnInvalid = false;
+        return null;
+      }
+      return origRunInContext.call(this, context, options);
+    },
+  );
+
+  const emptyRes = transformArtifactScript(
+    'EmptyOut.tsx',
+    'export default function EmptyOut() { return <div>empty</div>; }',
+  );
+  assert.equal(emptyRes.ok, false);
+  if (!emptyRes.ok) {
+    assert.equal(emptyRes.error, 'JSX/TSX compiler returned empty output for EmptyOut.tsx.');
+  }
+  invalidOutSpy.mock.restore();
+
+  const afterEmpty = transformArtifactScript(
+    'AfterEmpty.tsx',
+    'export default function AfterEmpty() { return <div>ok-after-empty</div>; }',
+  );
+  assert.equal(afterEmpty.ok, true);
+  assert.equal(createContextSpy.mock.callCount(), countBeforeEmpty + 1);
+});
+
+test('evicts least-recently-used entries rather than FIFO across more than 256 cache entries', (t) => {
+  const JSX_CACHE_MAX_ENTRIES = 256;
+  const makeEntry = (i: number) => ({
+    file: `LruItem${i}.tsx`,
+    src: `export default function LruItem_${i}() { return <span>lru-entry-${i}</span>; }`,
+  });
+
+  // Warm the VM context before spying on runInContext so Sucrase bootstrap doesn't skew counts.
+  const warm = transformArtifactScript(
+    'LruWarmup.tsx',
+    'export default function LruWarmup() { return <div />; }',
+  );
+  assert.equal(warm.ok, true);
+
+  const runSpy = t.mock.method(vm.Script.prototype, 'runInContext');
+
+  // Fill the entire 256-entry cache with fresh entries (0..255).
+  for (let i = 0; i < JSX_CACHE_MAX_ENTRIES; i++) {
+    const entry = makeEntry(i);
+    const res = transformArtifactScript(entry.file, entry.src);
+    assert.equal(res.ok, true);
+  }
+  const callsAfterFill = runSpy.mock.callCount();
+  assert.equal(callsAfterFill, JSX_CACHE_MAX_ENTRIES);
+
+  // Touch entry 0 so LRU promotes it to most-recently-used (making entry 1 the oldest).
+  const entry0 = makeEntry(0);
+  const hit0 = transformArtifactScript(entry0.file, entry0.src);
+  assert.equal(hit0.ok, true);
+  assert.equal(runSpy.mock.callCount(), callsAfterFill, 'Entry 0 should be a cache hit');
+
+  // Insert entry 256, forcing eviction of 1 entry (must evict entry 1, not entry 0).
+  const entry256 = makeEntry(JSX_CACHE_MAX_ENTRIES);
+  const miss256 = transformArtifactScript(entry256.file, entry256.src);
+  assert.equal(miss256.ok, true);
+  assert.equal(runSpy.mock.callCount(), callsAfterFill + 1);
+
+  // Entry 0 must still be cached (hit -> no VM execution).
+  const hit0Again = transformArtifactScript(entry0.file, entry0.src);
+  assert.equal(hit0Again.ok, true);
+  assert.equal(
+    runSpy.mock.callCount(),
+    callsAfterFill + 1,
+    'Promoted entry 0 must remain cached after eviction',
+  );
+
+  // Entry 1 must have been evicted (miss -> triggers 1 VM execution).
+  const entry1 = makeEntry(1);
+  const miss1 = transformArtifactScript(entry1.file, entry1.src);
+  assert.equal(miss1.ok, true);
+  assert.equal(
+    runSpy.mock.callCount(),
+    callsAfterFill + 2,
+    'Unaccessed entry 1 must be evicted before promoted entry 0',
+  );
 });

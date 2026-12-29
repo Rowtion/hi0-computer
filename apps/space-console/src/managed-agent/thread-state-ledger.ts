@@ -60,13 +60,15 @@ export function reconcileOptimisticMessage(
     return existingMessages as LedgerManagedMessage[];
   }
   const trimmedIncoming = incoming.text.trim();
+  const incomingImageCount = incoming.imageCount ?? 0;
   const optimisticIdx =
     incoming.role === 'user' && !incoming.id.startsWith('local_')
       ? existingMessages.findIndex(
           (m) =>
             (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
             m.role === 'user' &&
-            m.text.trim() === trimmedIncoming,
+            m.text.trim() === trimmedIncoming &&
+            (m.imageCount ?? 0) === incomingImageCount,
         )
       : -1;
   if (optimisticIdx >= 0) {
@@ -96,7 +98,9 @@ function reconcileThreadSnapshot(
 
   // Carry forward `optimisticId` from previously-reconciled or pending local user messages
   const prevOptimisticByServerId = new Map<string, string>();
-  const prevLocalByTrimmedText = new Map<string, string>();
+  const prevLocalBySignature = new Map<string, string>();
+  const userMessageSig = (m: Pick<ManagedMessage, 'text' | 'imageCount'>): string =>
+    `${m.text.trim()}\u0000${m.imageCount ?? 0}`;
   for (const raw of prevDetail.messages as readonly LedgerManagedMessage[]) {
     if (raw.optimisticId) {
       prevOptimisticByServerId.set(raw.id, raw.optimisticId);
@@ -105,7 +109,7 @@ function reconcileThreadSnapshot(
       (raw.id.startsWith('local_user_') || raw.id.startsWith('local_steer_')) &&
       raw.role === 'user'
     ) {
-      prevLocalByTrimmedText.set(raw.text.trim(), raw.optimisticId ?? raw.id);
+      prevLocalBySignature.set(userMessageSig(raw), raw.optimisticId ?? raw.id);
     }
   }
 
@@ -114,7 +118,7 @@ function reconcileThreadSnapshot(
     .map((m) => {
       const carryId =
         prevOptimisticByServerId.get(m.id) ??
-        (m.role === 'user' ? prevLocalByTrimmedText.get(m.text.trim()) : undefined);
+        (m.role === 'user' ? prevLocalBySignature.get(userMessageSig(m)) : undefined);
       return carryId ? { ...m, optimisticId: carryId } : m;
     });
 
@@ -140,7 +144,10 @@ function reconcileThreadSnapshot(
       (m.id.startsWith('local_user_') || m.id.startsWith('local_steer_')) &&
       m.role === 'user' &&
       !normalizedServerMessages.some(
-        (sm) => sm.role === 'user' && sm.text.trim() === m.text.trim(),
+        (sm) =>
+          sm.role === 'user' &&
+          sm.text.trim() === m.text.trim() &&
+          (sm.imageCount ?? 0) === (m.imageCount ?? 0),
       ),
   );
 

@@ -13,10 +13,7 @@ interface AudioContextRefLike {
 
 function getAudioContextConstructor(): typeof AudioContext | undefined {
   if (typeof window === 'undefined') return undefined;
-  return (
-    window.AudioContext ??
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-  );
+  return window.AudioContext;
 }
 
 /**

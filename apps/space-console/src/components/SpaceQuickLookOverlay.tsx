@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderOpen,
   Layers,
+  Music,
   RotateCw,
   Trash2,
   X,
@@ -21,10 +22,12 @@ import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import {
+  AUDIO_EXTS,
   BINARY_OFFICE_EXTS,
   classifyWorkspaceFile,
   extractFileExtension,
   IMAGE_EXTS,
+  VIDEO_EXTS,
 } from '../lib/file-types';
 import { detectClientHostOs } from '../lib/host-platform';
 import { appendViewerTokenToUrl, hubFetch } from '../lib/hub-auth';
@@ -32,7 +35,7 @@ import { normalizeWorkspaceRel, toWorkspaceDisplayPath } from '../lib/outputs-mo
 import {
   formatByteSize,
   formatFullTimestamp,
-  parseDelimitedRows,
+  parseDelimitedRowsBounded,
 } from '../native-apps/activity-helpers';
 import { ManagedMarkdown } from '../managed-agent/ManagedMarkdown';
 import {
@@ -44,6 +47,7 @@ import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/ed
 import { Button, ChromeButton, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
 import { OverlayDragStrip } from './OverlayDragStrip';
 import {
+  copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
   openQuickLookExternalUrl,
   shouldIgnoreQuickLookArrowKey,
@@ -73,8 +77,10 @@ export interface SpaceQuickLookOverlayProps {
 const QL_ZOOM_SPRING = { type: 'spring' as const, visualDuration: 0.35, bounce: 0 };
 const QL_CHROME_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce: 0 };
 
-type QuickLookKind =
+export type QuickLookKind =
   | 'image'
+  | 'video'
+  | 'audio'
   | 'pdf'
   | 'html'
   | 'spreadsheet'
@@ -92,9 +98,11 @@ interface SpreadsheetSheetData {
   truncatedCols: boolean;
 }
 
-function resolveQuickLookKind(name: string): QuickLookKind {
+export function resolveQuickLookKind(name: string): QuickLookKind {
   const ext = extractFileExtension(name);
   if (IMAGE_EXTS.has(ext)) return 'image';
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.html' || ext === '.htm') return 'html';
   if (ext === '.xlsx' || ext === '.xlsm') return 'spreadsheet';
@@ -106,12 +114,14 @@ function resolveQuickLookKind(name: string): QuickLookKind {
 
 /**
  * Returns true when a file supports raw text content copying in Quick Look.
- * Binary files (images, PDFs, OOXML spreadsheets, archives, videos, etc.) return false.
+ * Binary files (images, video, audio, PDFs, OOXML spreadsheets, archives, etc.) return false.
  */
 export function isTextReadableQuickLookFile(name: string, kind?: QuickLookKind): boolean {
   const resolvedKind = kind ?? resolveQuickLookKind(name);
   if (
     resolvedKind === 'image' ||
+    resolvedKind === 'video' ||
+    resolvedKind === 'audio' ||
     resolvedKind === 'pdf' ||
     resolvedKind === 'spreadsheet'
   ) {
@@ -259,7 +269,10 @@ export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
       }}
       aria-label={dialogLabel}
       onEscapeKeyDown={(ev) => {
-        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK)) {
+        if (
+          hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK) ||
+          (typeof document !== 'undefined' && Boolean(document.fullscreenElement))
+        ) {
           ev.preventDefault();
         }
       }}
@@ -353,6 +366,7 @@ function SpaceQuickLookOverlayBody({
     status: 'loading',
   });
   const mediaImgRef = useRef<HTMLImageElement | null>(null);
+  const mediaElementRef = useRef<HTMLMediaElement | null>(null);
   const htmlIframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const browsableList = useMemo(
@@ -537,6 +551,8 @@ function SpaceQuickLookOverlayBody({
     if (!activeRel || !activeKind) return;
     if (
       activeKind === 'image' ||
+      activeKind === 'video' ||
+      activeKind === 'audio' ||
       activeKind === 'pdf' ||
       activeKind === 'html' ||
       activeKind === 'spreadsheet'
@@ -592,7 +608,12 @@ function SpaceQuickLookOverlayBody({
   const canStepNext =
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
-  useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, onClose);
+  useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      return false;
+    }
+    onClose();
+  });
 
   // Keyboard shortcuts: Left/Right arrows flip through deliverables (Esc & Tab containment handled by OverlayDialog)
   useEffect(() => {
@@ -652,7 +673,10 @@ function SpaceQuickLookOverlayBody({
     : '';
   const mediaStatus: 'loading' | 'loaded' | 'error' =
     activeMeta &&
-    (activeMeta.kind === 'image' || activeMeta.kind === 'pdf') &&
+    (activeMeta.kind === 'image' ||
+      activeMeta.kind === 'video' ||
+      activeMeta.kind === 'audio' ||
+      activeMeta.kind === 'pdf') &&
     mediaPreview.path === activeMeta.rel &&
     mediaPreview.retrySeq === docRetrySeq
       ? mediaPreview.status
@@ -667,6 +691,17 @@ function SpaceQuickLookOverlayBody({
           path: activeRel,
           retrySeq: docRetrySeq,
           status: img.naturalWidth > 0 ? 'loaded' : 'error',
+        });
+      }
+      return;
+    }
+    if (activeKind === 'video' || activeKind === 'audio') {
+      const media = mediaElementRef.current;
+      if (media && media.readyState >= 1) {
+        setMediaPreview({
+          path: activeRel,
+          retrySeq: docRetrySeq,
+          status: 'loaded',
         });
       }
       return;
@@ -743,7 +778,7 @@ function SpaceQuickLookOverlayBody({
   const csvSheet = useMemo<SpreadsheetSheetData | null>(() => {
     if (!activeMeta || activeMeta.kind !== 'data') return null;
     if (docState.path !== activeMeta.rel || !docState.text) return null;
-    const rows = parseDelimitedRows(
+    const { rows, totalRows, truncatedRows } = parseDelimitedRowsBounded(
       docState.text,
       extractFileExtension(activeMeta.name) === '.tsv' ? '\t' : ',',
       200,
@@ -752,9 +787,9 @@ function SpaceQuickLookOverlayBody({
     return {
       name: activeMeta.name,
       rows,
-      totalRows: rows.length,
+      totalRows,
       totalCols,
-      truncatedRows: false,
+      truncatedRows,
       truncatedCols: false,
     };
   }, [activeMeta, docState.path, docState.text]);
@@ -772,6 +807,8 @@ function SpaceQuickLookOverlayBody({
   const isDocKind = Boolean(
     activeMeta &&
       activeMeta.kind !== 'image' &&
+      activeMeta.kind !== 'video' &&
+      activeMeta.kind !== 'audio' &&
       activeMeta.kind !== 'pdf' &&
       activeMeta.kind !== 'html' &&
       activeMeta.kind !== 'spreadsheet',
@@ -1020,6 +1057,175 @@ function SpaceQuickLookOverlayBody({
                     />
                   </>
                 )
+              ) : activeMeta.kind === 'video' ? (
+                <m.div
+                  key={`video-${activeMeta.rel}`}
+                  className={
+                    mediaStatus === 'error'
+                      ? 'hi0-ql-card hi0-ql-card--media'
+                      : 'hi0-ql-card hi0-ql-card--video'
+                  }
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  {mediaStatus === 'error' ? (
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {mediaStatus === 'loading' ? (
+                        <div
+                          className="hi0-ql-empty-state hi0-ql-frame-loading"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          {t('quickLook.loading')}
+                        </div>
+                      ) : null}
+                      <video
+                        ref={(el) => {
+                          mediaElementRef.current = el;
+                        }}
+                        key={`${activeMeta.rel}-${docRetrySeq}`}
+                        src={mediaFileUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        aria-label={activeMeta.title}
+                        className="hi0-ql-video"
+                        data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                        onLoadedMetadata={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onCanPlay={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onError={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'error',
+                          })
+                        }
+                      />
+                    </>
+                  )}
+                </m.div>
+              ) : activeMeta.kind === 'audio' ? (
+                <m.div
+                  key={`audio-${activeMeta.rel}`}
+                  className="hi0-ql-card hi0-ql-card--audio"
+                  initial={stageInitial}
+                  animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+                  exit={stageInitial}
+                  transition={reducedMotion ? { duration: 0.12 } : QL_ZOOM_SPRING}
+                  onClick={(ev) => ev.stopPropagation()}
+                >
+                  {mediaStatus === 'error' ? (
+                    <div className="hi0-ql-empty-state">
+                      <span>{t('quickLook.loadFailed')}</span>
+                      <div className="hi0-ql-empty-actions">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setDocRetrySeq((s) => s + 1)}
+                        >
+                          <RotateCw size={13} aria-hidden="true" />
+                          <span>{t('quickLook.retry')}</span>
+                        </Button>
+                        <a
+                          href={downloadUrl}
+                          download={activeMeta.name}
+                          className="hi0-ql-tool-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>{t('quickLook.download')}</span>
+                        </a>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="hi0-ql-audio-card">
+                      <div className="hi0-ql-audio-icon" aria-hidden="true">
+                        <Music size={28} />
+                      </div>
+                      <div className="hi0-ql-audio-meta">
+                        <div className="hi0-ql-audio-title" title={activeMeta.name}>
+                          {activeMeta.title}
+                        </div>
+                        {mediaStatus === 'loading' ? (
+                          <div className="hi0-ql-audio-loading" role="status" aria-live="polite">
+                            {t('quickLook.loading')}
+                          </div>
+                        ) : null}
+                      </div>
+                      <audio
+                        ref={(el) => {
+                          mediaElementRef.current = el;
+                        }}
+                        key={`${activeMeta.rel}-${docRetrySeq}`}
+                        src={mediaFileUrl}
+                        controls
+                        preload="metadata"
+                        aria-label={activeMeta.title}
+                        className="hi0-ql-audio"
+                        data-loading={mediaStatus === 'loading' ? 'true' : undefined}
+                        onLoadedMetadata={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onCanPlay={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'loaded',
+                          })
+                        }
+                        onError={() =>
+                          setMediaPreview({
+                            path: activeMeta.rel,
+                            retrySeq: docRetrySeq,
+                            status: 'error',
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+                </m.div>
               ) : activeMeta.kind === 'pdf' ? (
                 <m.div
                   key={activeMeta.rel}
@@ -1271,7 +1477,17 @@ function SpaceQuickLookOverlayBody({
                   ) : docState.text === '' && docState.path === activeMeta.rel ? (
                     <div className="hi0-ql-empty-state">{t('quickLook.emptyFile')}</div>
                   ) : activeMeta.kind === 'data' && csvSheet ? (
-                    <SpreadsheetTableView sheet={csvSheet} />
+                    <SpreadsheetTableView
+                      sheet={csvSheet}
+                      truncatedLabel={
+                        csvSheet.truncatedRows || csvSheet.truncatedCols
+                          ? t('quickLook.sheetTruncated', {
+                              rows: csvSheet.rows.length,
+                              totalRows: csvSheet.totalRows,
+                            })
+                          : undefined
+                      }
+                    />
                   ) : (
                     <div className="hi0-ql-card__body">
                       {activeMeta.kind === 'markdown' && docState.text ? (
@@ -1357,7 +1573,7 @@ function SpaceQuickLookOverlayBody({
                     if (!activeMeta) return;
                     setCopyingContent(true);
                     try {
-                      let rawText: string | null =
+                      const cachedText: string | null =
                         docState.path === activeMeta.rel && docState.text !== null
                           ? docState.text
                           : activeMeta.kind === 'html' &&
@@ -1365,23 +1581,18 @@ function SpaceQuickLookOverlayBody({
                               htmlPreview.fallbackText !== null
                             ? htmlPreview.fallbackText
                             : null;
-                      if (rawText === null) {
-                        const res = await hubFetch(
-                          `/api/space/text?path=${encodeURIComponent(activeMeta.rel)}`,
-                        );
-                        const body = (await res.json().catch(() => null)) as {
-                          ok?: boolean;
-                          content?: string;
-                        } | null;
-                        if (res.ok && body?.ok && typeof body.content === 'string') {
-                          rawText = body.content;
-                        }
-                      }
-                      if (rawText !== null) {
-                        await copyContent(rawText);
-                      }
-                    } catch {
-                      // Non-fatal clipboard failure
+                      await copyQuickLookTextContent({
+                        relPath: activeMeta.rel,
+                        cachedText,
+                        fetchText: (url) => hubFetch(url),
+                        copyText: (text) => copyContent(text),
+                        onFetchFailed: (detail) => {
+                          notifyWarning(
+                            t('quickLook.copyFailed'),
+                            detail ?? activeMeta.displayPath,
+                          );
+                        },
+                      });
                     } finally {
                       setCopyingContent(false);
                     }

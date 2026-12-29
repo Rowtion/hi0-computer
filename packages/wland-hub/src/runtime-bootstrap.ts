@@ -2223,8 +2223,7 @@ export class RuntimeBootstrapManager {
 
     const manifestUrl = opts.manifestUrl?.trim() || this.defaultManifestUrl;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const combinedSignal =
-      typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeoutSignal]) : signal;
+    const combinedSignal = AbortSignal.any([signal, timeoutSignal]);
     const res = await this.fetchFn(manifestUrl, {
       headers: { Accept: 'application/json' },
       signal: combinedSignal,
