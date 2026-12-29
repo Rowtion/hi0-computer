@@ -1244,3 +1244,100 @@ test('ArtifactService.close() isolates errors across lanShare.close(), backend.s
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('Local preview, LAN share, and offline libs serve identical canonical MIME types including previously dropped extensions', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-mime-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+  const sessionHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+  const testFiles: ReadonlyArray<readonly [string, string, string]> = [
+    ['app.js', 'console.log("ok");', 'text/javascript; charset=utf-8'],
+    ['util.cjs', 'module.exports = {};', 'text/javascript; charset=utf-8'],
+    ['models/scene.gltf', '{"asset":{"version":"2.0"}}', 'model/gltf+json; charset=utf-8'],
+    ['shaders/vertex.vs', 'void main() {}', 'text/plain; charset=utf-8'],
+    ['shaders/fragment.fs', 'void main() {}', 'text/plain; charset=utf-8'],
+    ['data/report.csv', 'a,b\n1,2\n', 'text/csv; charset=utf-8'],
+    ['data/config.xml', '<root/>', 'application/xml; charset=utf-8'],
+    ['favicon.ico', 'ico-bytes', 'image/x-icon'],
+    ['audio/sfx.oga', 'oga-bytes', 'audio/ogg'],
+    ['audio/voice.m4a', 'm4a-bytes', 'audio/mp4'],
+    ['audio/chime.aac', 'aac-bytes', 'audio/mp4'],
+    ['audio/track.flac', 'flac-bytes', 'audio/flac'],
+  ];
+
+  try {
+    const pub = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'MIME Consistency Demo',
+        html: '<!doctype html><html><body><h1>MIME</h1></body></html>',
+        files: Object.fromEntries(testFiles.map(([path, content]) => [path, content])),
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(pub.ok, true);
+    const { id, url } = pub.data as { id: string; url: string };
+    const previewOrigin = new URL(url).origin;
+
+    // Verify local preview serves canonical Content-Type for every file
+    for (const [relPath, , expectedMime] of testFiles) {
+      const res = await fetch(`${previewOrigin}/a/${id}/${relPath}`);
+      assert.equal(res.status, 200, `local preview status for ${relPath}`);
+      assert.equal(
+        res.headers.get('content-type'),
+        expectedMime,
+        `local preview content-type for ${relPath}`,
+      );
+    }
+
+    // Verify offline library serving returns canonical Content-Type
+    const reactLibRes = await fetch(`${previewOrigin}/__hi0_libs/react.js`);
+    assert.equal(reactLibRes.status, 200);
+    assert.equal(reactLibRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
+
+    // Enable LAN share and verify LAN share serves identical Content-Type for every file
+    const lanOnRes = await fetch(`${hub.url}/api/artifacts/${id}/lan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(lanOnRes.status, 200);
+    const lanOnBody = (await lanOnRes.json()) as {
+      ok: boolean;
+      lan: { shared: boolean; port?: number; token?: string };
+    };
+    assert.equal(lanOnBody.ok, true);
+    if (lanOnBody.lan.shared && lanOnBody.lan.port && lanOnBody.lan.token) {
+      const lanBase = `http://127.0.0.1:${lanOnBody.lan.port}`;
+      const lanShell = await fetch(`${lanBase}/${lanOnBody.lan.token}/`);
+      assert.equal(lanShell.status, 200);
+      const shellHtml = await lanShell.text();
+      const pageSrcMatch = /src="(\/p\/[a-f0-9]+\/)"/.exec(shellHtml);
+      assert.ok(pageSrcMatch && pageSrcMatch[1], 'Expected /p/<pageKey>/ iframe in LAN shell');
+      const pageBase = `${lanBase}${pageSrcMatch[1]}`;
+
+      for (const [relPath, , expectedMime] of testFiles) {
+        const res = await fetch(`${pageBase}${relPath}`);
+        assert.equal(res.status, 200, `LAN share status for ${relPath}`);
+        assert.equal(
+          res.headers.get('content-type'),
+          expectedMime,
+          `LAN share content-type for ${relPath}`,
+        );
+      }
+
+      await fetch(`${hub.url}/api/artifacts/${id}/lan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...sessionHeaders },
+        body: JSON.stringify({ enabled: false }),
+      });
+    }
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

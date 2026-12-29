@@ -11,6 +11,8 @@
  * Strictly zero module-level request state, Web Crypto timing-safe comparisons, and structured JSON logs.
  */
 
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+
 export interface R2ObjectBodyLike {
   readonly key: string;
   readonly size: number;
@@ -181,34 +183,6 @@ const RESERVED_SLUGS = new Set([
 
 const RESERVED_SEGMENTS = new Set(['admin', 'api', 'auth', 'cloud', 'www', 'oauth', 'hi0']);
 
-const MIME_BY_EXT: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.cjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.txt': 'text/plain; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.wasm': 'application/wasm',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
-  '.csv': 'text/csv; charset=utf-8',
-};
-
 function logEvent(
   level: 'info' | 'warn' | 'error',
   event: string,
@@ -253,12 +227,7 @@ function escapeHtmlAttr(raw: string): string {
 }
 
 function guessContentType(path: string): string {
-  const dot = path.lastIndexOf('.');
-  if (dot >= 0) {
-    const ext = path.slice(dot).toLowerCase();
-    if (MIME_BY_EXT[ext]) return MIME_BY_EXT[ext]!;
-  }
-  return 'application/octet-stream';
+  return lookupArtifactMime(path);
 }
 
 function normalizeRelativeAssetPath(rawPath: string): string | null {

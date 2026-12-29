@@ -9,8 +9,8 @@ import {
 } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { extname } from 'node:path';
 import { pipeline } from 'node:stream';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { listenServerSafely } from '../emitter-lifecycle.js';
 import type { ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactCommentsManager } from './artifact-comments.js';
@@ -293,77 +293,6 @@ export function renderUrlQrSvg(text: string): string {
     }
   }
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#ffffff"/><path d="${paths.join('')}" fill="#111318"/></svg>`;
-}
-
-function lookupMime(pathStr: string): string {
-  switch (extname(pathStr).toLowerCase()) {
-    case '.html':
-    case '.htm':
-      return 'text/html; charset=utf-8';
-    case '.css':
-      return 'text/css; charset=utf-8';
-    case '.js':
-    case '.mjs':
-    case '.jsx':
-    case '.ts':
-    case '.tsx':
-      return 'text/javascript; charset=utf-8';
-    case '.json':
-    case '.map':
-      return 'application/json; charset=utf-8';
-    case '.wgsl':
-    case '.glsl':
-    case '.vert':
-    case '.frag':
-    case '.obj':
-    case '.mtl':
-    case '.txt':
-      return 'text/plain; charset=utf-8';
-    case '.md':
-      return 'text/markdown; charset=utf-8';
-    case '.glb':
-      return 'model/gltf-binary';
-    case '.gltf':
-      return 'model/gltf+json; charset=utf-8';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.avif':
-      return 'image/avif';
-    case '.gif':
-      return 'image/gif';
-    case '.woff':
-      return 'font/woff';
-    case '.woff2':
-      return 'font/woff2';
-    case '.ttf':
-      return 'font/ttf';
-    case '.otf':
-      return 'font/otf';
-    case '.wasm':
-      return 'application/wasm';
-    case '.mp4':
-      return 'video/mp4';
-    case '.webm':
-      return 'video/webm';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.wav':
-      return 'audio/wav';
-    case '.ogg':
-    case '.opus':
-      return 'audio/ogg';
-    case '.pdf':
-      return 'application/pdf';
-    default:
-      return 'application/octet-stream';
-  }
 }
 
 function escHtml(s: string): string {
@@ -664,7 +593,6 @@ export class ArtifactLanShareManager {
         'Content-Security-Policy':
           "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
       });
-
       if (rel === ARTIFACT_PAGE_FILE) {
         const rawHtml = await readFile(resolved.absPath, 'utf8');
         const injected = injectArtifactRuntime(rawHtml, {
@@ -687,14 +615,14 @@ export class ArtifactLanShareManager {
         const rawBuf = await readFile(resolved.absPath);
         const compiled = transformArtifactScript(rel, rawBuf.toString('utf8'));
         const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
-        const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupMime(rel);
+        const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupArtifactMime(rel);
         res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));
         if (method === 'HEAD') res.end();
         else res.end(outBuf);
         return;
       }
 
-      res.writeHead(200, buildLanPageHeaders(lookupMime(rel), resolved.size));
+      res.writeHead(200, buildLanPageHeaders(lookupArtifactMime(rel), resolved.size));
       if (method === 'HEAD') {
         res.end();
         return;

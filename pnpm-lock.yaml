@@ -108,7 +108,11 @@ importers:
         specifier: ^5.9.3
         version: 5.9.3
 
-  packages/share-worker: {}
+  packages/share-worker:
+    dependencies:
+      '@hi0/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/wland-hub:
     dependencies:

@@ -9,9 +9,10 @@
  */
 
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, extname, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..', '..');
@@ -28,13 +29,6 @@ if (!endpoint || !adminSecret) {
   process.exit(1);
 }
 
-const MIME_MAP = {
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.woff2': 'font/woff2',
-};
-
 async function main() {
   const entries = readdirSync(libsDir).sort();
   let uploaded = 0;
@@ -42,8 +36,7 @@ async function main() {
   for (const rawFile of entries) {
     const isGz = rawFile.endsWith('.gz');
     const logicalName = isGz ? rawFile.slice(0, -3) : rawFile;
-    const ext = extname(logicalName).toLowerCase();
-    const contentType = MIME_MAP[ext] || 'application/octet-stream';
+    const contentType = lookupArtifactMime(logicalName);
     const rawData = readFileSync(resolve(libsDir, rawFile));
     // Decompress local .gz assets before uploading to R2 so Cloudflare Edge can negotiate
     // Brotli/Gzip cleanly for every client without double-encoding issues.

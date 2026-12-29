@@ -632,3 +632,99 @@ test('share-worker derives MIME types strictly from allowlist, enforces CSP, and
     assert.equal(pathTxtRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
   }
 });
+
+test('share-worker serves canonical MIME types for JS, glTF, and previously dropped extensions while guarding explicit header overrides', async () => {
+  const worker = createShareWorkerHandler();
+  const env: ShareWorkerEnv = {
+    ARTIFACTS_BUCKET: createMemoryR2(),
+    SHARE_DB: createMemoryD1(),
+    SHARE_ROOT_DOMAIN: 'hi0.app',
+    HI0_HOME_URL: 'https://hi0.dev',
+    ADMIN_SECRET: 'super-secret-admin-key-1234',
+  };
+  const { ctx, flush } = createTestCtx();
+  const ownerKey = 'owner-secret-key-mime-0000000000000001';
+
+  const expectedAssets: ReadonlyArray<readonly [string, string, string]> = [
+    ['app.js', 'console.log("js");', 'text/javascript; charset=utf-8'],
+    ['helper.cjs', 'module.exports = 1;', 'text/javascript; charset=utf-8'],
+    ['models/scene.gltf', '{"asset":{"version":"2.0"}}', 'model/gltf+json; charset=utf-8'],
+    ['shaders/vertex.vs', 'void main() {}', 'text/plain; charset=utf-8'],
+    ['shaders/fragment.fs', 'void main() {}', 'text/plain; charset=utf-8'],
+    ['shaders/compute.wgsl', '@compute fn main() {}', 'text/plain; charset=utf-8'],
+    ['audio/track.flac', 'flac', 'audio/flac'],
+    ['audio/voice.m4a', 'm4a', 'audio/mp4'],
+    ['audio/chime.aac', 'aac', 'audio/mp4'],
+    ['audio/sfx.oga', 'oga', 'audio/ogg'],
+    ['video/clip.mp4', 'mp4', 'video/mp4'],
+    ['docs/data.xml', '<root/>', 'application/xml; charset=utf-8'],
+    ['docs/manual.pdf', '%PDF-1.7', 'application/pdf'],
+    ['fonts/mono.ttf', 'ttf', 'font/ttf'],
+    ['images/hero.avif', 'avif', 'image/avif'],
+  ];
+
+  const pubRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_mime_001',
+        slug: 'mime-parity-demo',
+        title: 'MIME Parity Demo',
+        files: [
+          { path: 'index.html', data: '<!doctype html><html><body>ok</body></html>' },
+          ...expectedAssets.map(([path, data]) => ({ path, data })),
+          {
+            path: 'custom/override.bin',
+            data: 'custom',
+            contentType: 'application/vnd.hi0.custom',
+          },
+          {
+            path: 'custom/crlf-inject.js',
+            data: 'console.log("safe");',
+            contentType: 'text/plain\r\nX-Injected: 1',
+          },
+        ],
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(pubRes.status, 200);
+  await flush();
+
+  for (const [relPath, , expectedMime] of expectedAssets) {
+    const res = await worker.fetch(
+      new Request(`https://mime-parity-demo.hi0.app/${relPath}`),
+      env,
+      ctx,
+    );
+    assert.equal(res.status, 200, `public share status for ${relPath}`);
+    assert.equal(
+      res.headers.get('content-type'),
+      expectedMime,
+      `public share content-type for ${relPath}`,
+    );
+  }
+
+  // Explicit valid contentType override is preserved
+  const overrideRes = await worker.fetch(
+    new Request('https://mime-parity-demo.hi0.app/custom/override.bin'),
+    env,
+    ctx,
+  );
+  assert.equal(overrideRes.status, 200);
+  assert.equal(overrideRes.headers.get('content-type'), 'application/vnd.hi0.custom');
+
+  // Explicit contentType containing CR/LF is rejected and falls back to canonical lookupArtifactMime
+  const crlfRes = await worker.fetch(
+    new Request('https://mime-parity-demo.hi0.app/custom/crlf-inject.js'),
+    env,
+    ctx,
+  );
+  assert.equal(crlfRes.status, 200);
+  assert.equal(crlfRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
+});
