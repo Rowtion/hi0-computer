@@ -18,6 +18,20 @@ import type { WebRtcAudioPlaybackSink } from './live-audio-output';
 
 export const GEMINI_LIVE_WEBRTC_DATA_CHANNEL_LABEL = 'events';
 const GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES = 65_536;
+
+type WebRtcDataChannelSendStatus =
+  | 'sent'
+  | 'deferred_renegotiating'
+  | 'rejected_oversized'
+  | 'channel_closed'
+  | 'send_error';
+
+export interface WebRtcDataChannelSendResult {
+  status: WebRtcDataChannelSendStatus;
+  byteLength?: number;
+  maxBytes?: number;
+  error?: string;
+}
 /** Phase 1 timeout: Hub `POST /v1beta/interactions` + `POST :webrtc` SDP exchange. */
 const GEMINI_LIVE_WEBRTC_SIGNALING_TIMEOUT_MS = 8_000;
 /** Phase 2 timeout: ICE + DTLS + `"events"` SCTP DataChannel open AFTER `setRemoteDescription`. */
@@ -110,6 +124,7 @@ export class GeminiLiveWebRtcClient {
   private readyToListenTimer: ReturnType<typeof setTimeout> | null = null;
   private readyToListenNotified = false;
   private currentAttemptRenegotiated = false;
+  private renegotiating = false;
   private currentInteractionId = '';
   private pendingAnnouncePrompt: string | undefined;
   private currentAttemptOpened = false;
@@ -133,6 +148,10 @@ export class GeminiLiveWebRtcClient {
 
   get isOpen(): boolean {
     return !this.closed && this.currentAttemptOpened && this.dc?.readyState === 'open';
+  }
+
+  get isRenegotiating(): boolean {
+    return !this.closed && this.renegotiating;
   }
 
   get iceConnectionState(): string {
@@ -198,6 +217,7 @@ export class GeminiLiveWebRtcClient {
     if (targetEpoch !== undefined && targetEpoch < this.generation) {
       return;
     }
+    this.renegotiating = true;
     this.pendingAnnouncePrompt = params.announcePrompt;
     await this.beginNegotiation({
       interactionId: params.interactionId,
@@ -259,24 +279,49 @@ export class GeminiLiveWebRtcClient {
     this.handleAttemptFailure(`signaling_error:${error}`);
   }
 
+  private getNegotiatedMaxMessageSize(pc: RTCPeerConnection | null = this.pc): number | undefined {
+    const raw = pc?.sctp?.maxMessageSize;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.floor(raw);
+    }
+    return undefined;
+  }
+
   /** Sends a JSON client event (`function_result`, `input.video.append`, `input`) over the `"events"` DataChannel. */
-  sendEvent(payload: Record<string, unknown>): boolean {
-    if (this.closed || !this.dc || this.dc.readyState !== 'open') {
-      return false;
+  sendEvent(payload: Record<string, unknown>): WebRtcDataChannelSendResult {
+    if (this.closed) {
+      return { status: 'channel_closed' };
+    }
+    if (this.renegotiating) {
+      return { status: 'deferred_renegotiating' };
+    }
+    if (!this.dc || this.dc.readyState !== 'open') {
+      return { status: 'channel_closed' };
     }
     const serialized = JSON.stringify(payload);
-    const maxBytes =
-      typeof this.pc?.sctp?.maxMessageSize === 'number' && this.pc.sctp.maxMessageSize > 0
-        ? this.pc.sctp.maxMessageSize
-        : GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES;
-    if (new TextEncoder().encode(serialized).byteLength > maxBytes) {
-      return false;
+    const byteLength = new TextEncoder().encode(serialized).byteLength;
+    const maxBytes = this.getNegotiatedMaxMessageSize() ?? GEMINI_LIVE_WEBRTC_SCTP_MAX_BYTES;
+    if (byteLength > maxBytes) {
+      return {
+        status: 'rejected_oversized',
+        byteLength,
+        maxBytes,
+      };
     }
     try {
       this.dc.send(serialized);
-      return true;
-    } catch {
-      return false;
+      return {
+        status: 'sent',
+        byteLength,
+        maxBytes,
+      };
+    } catch (err) {
+      return {
+        status: 'send_error',
+        byteLength,
+        maxBytes,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -453,6 +498,7 @@ export class GeminiLiveWebRtcClient {
 
   private handleAttemptFailure(reason: string): void {
     if (this.closed) return;
+    this.renegotiating = false;
     this.teardownPeerConnectionOnly(false);
     if (!this.fallbackSignalled && this.opts.onFallbackNeeded) {
       this.fallbackSignalled = true;
@@ -475,6 +521,7 @@ export class GeminiLiveWebRtcClient {
         : 0;
     const myGen = Math.max(this.generation + 1, minEpoch);
     this.generation = myGen;
+    this.renegotiating = params.renegotiated;
     this.teardownPeerConnectionOnly(params.renegotiated);
     this.currentAttemptRenegotiated = params.renegotiated;
     if (params.interactionId) {
@@ -529,13 +576,16 @@ export class GeminiLiveWebRtcClient {
         this.dc = channel;
         if (this.currentAttemptOpened) return;
         this.currentAttemptOpened = true;
+        this.renegotiating = false;
         this.clearConnectTimer();
         const announcePrompt = this.pendingAnnouncePrompt;
         this.pendingAnnouncePrompt = undefined;
+        const maxMessageSize = this.getNegotiatedMaxMessageSize(pc);
         this.opts.sendSignaling({
           type: 'webrtc.connected',
           handshakeEpoch: myGen,
           interactionId: this.currentInteractionId,
+          ...(maxMessageSize !== undefined ? { maxMessageSize } : {}),
           ...(announcePrompt ? { announcePrompt } : {}),
         });
         this.opts.onDataChannelOpen?.({
@@ -757,6 +807,7 @@ export class GeminiLiveWebRtcClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.renegotiating = false;
     this.generation += 1;
     this.teardownPeerConnectionOnly(true);
   }

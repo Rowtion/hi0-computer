@@ -1944,9 +1944,21 @@ export function useLiveDuplexVoice(
               !Array.isArray(msg.payload)
             ) {
               const client = webrtcClientRef.current;
+              const payloadObj = msg.payload as Record<string, unknown>;
+              const eventType =
+                typeof payloadObj.event_type === 'string' ? payloadObj.event_type : 'unknown';
               dispatchWebRtcDataChannelSend({
                 sendEvent: (payload) => client.sendEvent(payload),
-                payload: msg.payload as Record<string, unknown>,
+                payload: payloadObj,
+                onDeferred: () => {
+                  sendClientAudioDiag('webrtc_dc_send_deferred', `event=${eventType}`);
+                },
+                onOversized: (result) => {
+                  sendClientAudioDiag(
+                    'webrtc_dc_send_oversized',
+                    `event=${eventType} bytes=${result.byteLength ?? 0} max=${result.maxBytes ?? 0}`,
+                  );
+                },
                 onFallback: (reason) => {
                   if (fallbackActivated || !supervisor.beginFallbackToWebSocket(reason)) {
                     return false;

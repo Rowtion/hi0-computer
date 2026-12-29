@@ -1383,6 +1383,7 @@ export async function runLiveClientSession(
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
       if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
+      visionStreamer?.stop();
       webrtcHandshakeEpoch += 1;
       const renegotiateEpoch = webrtcHandshakeEpoch;
       activeWebRtcInteractionId = payload.interactionId;
@@ -3678,6 +3679,12 @@ export async function runLiveClientSession(
       }
       const bridgeEpoch = webrtcHandshakeEpoch;
       const isRenegotiated = upstreamReadyLogged;
+      const negotiatedMaxMessageSize =
+        typeof parsed.maxMessageSize === 'number' &&
+        Number.isFinite(parsed.maxMessageSize) &&
+        parsed.maxMessageSize > 0
+          ? Math.floor(parsed.maxMessageSize)
+          : undefined;
       transport.attachWebRtcDataChannelBridge(
         (payload) => {
           if (
@@ -3698,6 +3705,9 @@ export async function runLiveClientSession(
         {
           emitReady: !isRenegotiated,
           ...(bridgeEpoch > 0 ? { handshakeEpoch: bridgeEpoch } : {}),
+          ...(negotiatedMaxMessageSize !== undefined
+            ? { maxMessageSize: negotiatedMaxMessageSize }
+            : {}),
         },
       );
       visionStreamer.start();

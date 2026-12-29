@@ -3793,11 +3793,12 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(restCalls[1]?.path, '/v1beta/interactions/int_live_webrtc_1:webrtc');
     assert.match(String(restCalls[1]?.body.offer_sdp ?? ''), /browser-offer/);
 
-    // Browser notifies DataChannel open -> Hub emits live.ready with transport='webrtc'
+    // Browser notifies DataChannel open with negotiated SCTP maxMessageSize -> Hub emits live.ready with transport='webrtc'
     webrtcWs.send(
       JSON.stringify({
         type: 'webrtc.connected',
         interactionId: 'int_live_webrtc_1',
+        maxMessageSize: 65_536,
       }),
     );
     await waitForCondition(
@@ -3808,6 +3809,38 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     const readyMsg = webrtcMsgs.find((m) => m.type === 'live.ready')!;
     assert.equal(readyMsg.transport, 'webrtc');
     assert.equal(readyMsg.model, 'gemini-live-1');
+
+    // Routine interaction.requires_reconnection pauses hub WebRTC emission and emits webrtc.renegotiate,
+    // then webrtc.connected reattaches the bridge cleanly without fallback or duplicate live.ready.
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.dc_event',
+        event: {
+          event_type: 'interaction.requires_reconnection',
+        },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        webrtcMsgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_1',
+        ),
+      2_000,
+      'webrtc.renegotiate on interaction.requires_reconnection',
+    );
+    webrtcWs.send(
+      JSON.stringify({
+        type: 'webrtc.connected',
+        interactionId: 'int_live_webrtc_1',
+        maxMessageSize: 65_536,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      webrtcMsgs.filter((m) => m.type === 'live.ready').length,
+      1,
+      'Renegotiated webrtc.connected must not emit duplicate live.ready',
+    );
 
     // DataChannel transcript + function_call -> Hub executes local tool & relays function_result via webrtc.dc_send
     webrtcWs.send(
@@ -3878,11 +3911,16 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
       }),
     );
     await waitForCondition(
-      () => webrtcMsgs.some((m) => m.type === 'webrtc.renegotiate'),
+      () =>
+        webrtcMsgs.some(
+          (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_2',
+        ),
       2_000,
       'webrtc.renegotiate on voice.switch',
     );
-    const renegotiateMsg = webrtcMsgs.find((m) => m.type === 'webrtc.renegotiate')!;
+    const renegotiateMsg = webrtcMsgs.find(
+      (m) => m.type === 'webrtc.renegotiate' && m.interactionId === 'int_live_webrtc_2',
+    )!;
     assert.equal(renegotiateMsg.interactionId, 'int_live_webrtc_2');
     assert.equal(renegotiateMsg.voice, 'Puck');
     webrtcWs.close();

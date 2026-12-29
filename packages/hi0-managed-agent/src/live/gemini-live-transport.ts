@@ -81,6 +81,173 @@ const DEFAULT_RECONNECT_BASE_DELAY_MS = 250;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 4_000;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
 const WS_OPEN_STATE = 1;
+/** Safe default WebRTC SCTP ceiling below 65,536 bytes until browser reports negotiated `pc.sctp.maxMessageSize`. */
+const DEFAULT_WEBRTC_SCTP_MAX_BYTES = 63_488;
+const MIN_WEBRTC_SCTP_MAX_BYTES = 1_024;
+const MAX_WEBRTC_RENEGOTIATION_QUEUE_ITEMS = 32;
+const MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES = 256 * 1024;
+const TRUNCATED_TEXT_SUFFIX = '... [truncated]';
+
+function safeUtf16Prefix(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (maxUnits >= text.length) return text;
+  let end = maxUnits;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, Math.max(0, end));
+}
+
+function measureJsonUtf8Bytes(payload: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8');
+}
+
+function compactOversizedFunctionResult(
+  payload: Record<string, unknown>,
+  maxBytes: number,
+): Record<string, unknown> | null {
+  const originalResult =
+    typeof payload.result === 'string'
+      ? payload.result
+      : JSON.stringify(payload.result ?? {});
+  const originalBytes = Buffer.byteLength(originalResult, 'utf8');
+
+  let parsedOk: boolean | undefined;
+  let parsedError: string | undefined;
+  try {
+    const parsed = JSON.parse(originalResult) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.ok === 'boolean') {
+        parsedOk = rec.ok;
+      }
+      if (typeof rec.error === 'string' && rec.error.trim()) {
+        parsedError = safeUtf16Prefix(rec.error.trim(), 240);
+      }
+    }
+  } catch {
+    // Original result was not a JSON object; preserve raw prefix in `summary` below.
+  }
+
+  const buildCandidate = (summaryText: string, includeMeta: boolean): Record<string, unknown> => {
+    const compactBody: Record<string, unknown> = includeMeta
+      ? {
+          ...(parsedOk !== undefined ? { ok: parsedOk } : {}),
+          ...(parsedError !== undefined ? { error: parsedError } : {}),
+          truncated: true,
+          originalBytes,
+          summary: summaryText,
+        }
+      : {
+          truncated: true,
+          originalBytes,
+          ...(summaryText ? { summary: summaryText } : {}),
+        };
+    return {
+      ...payload,
+      result: JSON.stringify(compactBody),
+    };
+  };
+
+  let includeMeta = true;
+  if (measureJsonUtf8Bytes(buildCandidate('', true)) > maxBytes) {
+    includeMeta = false;
+    const minimalWithBytes = buildCandidate('', false);
+    if (measureJsonUtf8Bytes(minimalWithBytes) > maxBytes) {
+      const bareMinimal: Record<string, unknown> = {
+        ...payload,
+        result: JSON.stringify({ truncated: true }),
+      };
+      return measureJsonUtf8Bytes(bareMinimal) <= maxBytes ? bareMinimal : null;
+    }
+  }
+
+  let lo = 0;
+  let hi = originalResult.length;
+  let best = buildCandidate('', includeMeta);
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = buildCandidate(safeUtf16Prefix(originalResult, mid), includeMeta);
+    if (measureJsonUtf8Bytes(candidate) <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function truncateOversizedMidSessionInput(
+  payload: Record<string, unknown>,
+  maxBytes: number,
+): Record<string, unknown> | null {
+  const rawContent = Array.isArray(payload.content) ? payload.content : [];
+  const textParts: string[] = [];
+  for (const item of rawContent) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      (item as Record<string, unknown>).type === 'text' &&
+      typeof (item as Record<string, unknown>).text === 'string'
+    ) {
+      textParts.push((item as Record<string, unknown>).text as string);
+    }
+  }
+  const combined = textParts.join('\n');
+  const buildCandidate = (prefixUnits: number, suffix: string): Record<string, unknown> => ({
+    ...payload,
+    content: [{ type: 'text', text: `${safeUtf16Prefix(combined, prefixUnits)}${suffix}` }],
+  });
+
+  if (measureJsonUtf8Bytes(buildCandidate(0, TRUNCATED_TEXT_SUFFIX)) > maxBytes) {
+    const minimal = buildCandidate(0, '');
+    return measureJsonUtf8Bytes(minimal) <= maxBytes ? minimal : null;
+  }
+
+  let lo = 0;
+  let hi = combined.length;
+  let best = buildCandidate(0, TRUNCATED_TEXT_SUFFIX);
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = buildCandidate(mid, TRUNCATED_TEXT_SUFFIX);
+    if (measureJsonUtf8Bytes(candidate) <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function budgetWebRtcPayload(
+  payload: Record<string, unknown>,
+  maxBytes: number,
+): { payload: Record<string, unknown>; byteLength: number } | null {
+  const safeMax = Math.max(MIN_WEBRTC_SCTP_MAX_BYTES, Math.floor(maxBytes));
+  const initialBytes = measureJsonUtf8Bytes(payload);
+  if (initialBytes <= safeMax) {
+    return { payload, byteLength: initialBytes };
+  }
+  const eventType = typeof payload.event_type === 'string' ? payload.event_type : '';
+  if (eventType === 'input.video.append') {
+    return null;
+  }
+  if (eventType === 'function_result') {
+    const compacted = compactOversizedFunctionResult(payload, safeMax);
+    if (!compacted) return null;
+    return { payload: compacted, byteLength: measureJsonUtf8Bytes(compacted) };
+  }
+  if (eventType === 'input') {
+    const truncated = truncateOversizedMidSessionInput(payload, safeMax);
+    if (!truncated) return null;
+    return { payload: truncated, byteLength: measureJsonUtf8Bytes(truncated) };
+  }
+  return null;
+}
 
 const INVALID_API_KEY_ERROR_RE = /invalid[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key/i;
 const UNAUTHORIZED_ERROR_RE =
@@ -388,6 +555,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
   private activeMode: GeminiLiveWireProtocolMode = 'interactions_live';
   private activeTransportKind: 'websocket' | 'webrtc' = 'websocket';
   private externalEventSender: ((payload: Record<string, unknown>) => boolean) | null = null;
+  private webrtcMaxMessageBytes = DEFAULT_WEBRTC_SCTP_MAX_BYTES;
+  private readonly pendingWebRtcEvents: Array<{
+    payload: Record<string, unknown>;
+    byteLength: number;
+    interactionId: string | null;
+  }> = [];
+  private pendingWebRtcEventBytes = 0;
   private activeModel: LiveVoiceEngineMode;
   private interactionId: string | null = null;
   private lifecycleState: GeminiLiveTransportLifecycleState = 'idle';
@@ -1008,7 +1182,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
    */
   attachWebRtcDataChannelBridge(
     sendJson: (payload: Record<string, unknown>) => boolean,
-    options?: { emitReady?: boolean; handshakeEpoch?: number },
+    options?: { emitReady?: boolean; handshakeEpoch?: number; maxMessageSize?: number },
   ): void {
     if (this.isTearingDown()) {
       return;
@@ -1032,11 +1206,23 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.closedEventEmitted = false;
     this.activeTransportKind = 'webrtc';
     this.activeMode = 'interactions_live';
+    if (
+      typeof options?.maxMessageSize === 'number' &&
+      Number.isFinite(options.maxMessageSize) &&
+      options.maxMessageSize > 0
+    ) {
+      this.webrtcMaxMessageBytes = Math.max(
+        MIN_WEBRTC_SCTP_MAX_BYTES,
+        Math.floor(options.maxMessageSize),
+      );
+    }
     this.externalEventSender = sendJson;
     if (bridgeEpoch !== null) {
       this.attachedWebRtcBridgeEpoch = bridgeEpoch;
     }
     this.lifecycleState = 'connected';
+
+    this.flushWebRtcRenegotiationQueue(sendJson);
 
     if (options?.emitReady !== false && this.attachedOptions?.sessionId) {
       this.emit({
@@ -1055,11 +1241,87 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.webrtcHandshakeEpoch += 1;
     this.attachedWebRtcBridgeEpoch = null;
     this.externalEventSender = null;
+    this.webrtcMaxMessageBytes = DEFAULT_WEBRTC_SCTP_MAX_BYTES;
+    this.clearWebRtcRenegotiationQueue();
     this.activeTransportKind = 'websocket';
     if (!this.isTearingDown()) {
       this.lifecycleState = 'idle';
     }
     this.transcripts.clear();
+  }
+
+  private clearWebRtcRenegotiationQueue(): void {
+    this.pendingWebRtcEvents.length = 0;
+    this.pendingWebRtcEventBytes = 0;
+  }
+
+  private isWebRtcRenegotiatingState(): boolean {
+    return (
+      this.activeTransportKind === 'webrtc' &&
+      !this.externalEventSender &&
+      (this.lifecycleState === 'connecting' || this.lifecycleState === 'reconnecting')
+    );
+  }
+
+  private enqueueWebRtcRenegotiationEvent(
+    payload: Record<string, unknown>,
+    interactionId: string | null = this.interactionId,
+  ): boolean {
+    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
+    if (!budgeted || budgeted.byteLength > MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES) {
+      return false;
+    }
+    while (
+      this.pendingWebRtcEvents.length >= MAX_WEBRTC_RENEGOTIATION_QUEUE_ITEMS ||
+      this.pendingWebRtcEventBytes + budgeted.byteLength > MAX_WEBRTC_RENEGOTIATION_QUEUE_BYTES
+    ) {
+      const evicted = this.pendingWebRtcEvents.shift();
+      if (!evicted) break;
+      this.pendingWebRtcEventBytes = Math.max(0, this.pendingWebRtcEventBytes - evicted.byteLength);
+    }
+    this.pendingWebRtcEvents.push({
+      payload: budgeted.payload,
+      byteLength: budgeted.byteLength,
+      interactionId,
+    });
+    this.pendingWebRtcEventBytes += budgeted.byteLength;
+    return true;
+  }
+
+  private emitBudgetedWebRtcPayload(
+    payload: Record<string, unknown>,
+    sender: (p: Record<string, unknown>) => boolean = this.externalEventSender!,
+  ): boolean {
+    const budgeted = budgetWebRtcPayload(payload, this.webrtcMaxMessageBytes);
+    if (!budgeted) {
+      return false;
+    }
+    return sender(budgeted.payload);
+  }
+
+  private flushWebRtcRenegotiationQueue(
+    sender: (payload: Record<string, unknown>) => boolean,
+  ): void {
+    if (this.pendingWebRtcEvents.length === 0) return;
+    const queued = this.pendingWebRtcEvents.splice(0, this.pendingWebRtcEvents.length);
+    this.pendingWebRtcEventBytes = 0;
+    for (const item of queued) {
+      if (
+        this.isTearingDown() ||
+        this.activeTransportKind !== 'webrtc' ||
+        this.externalEventSender !== sender
+      ) {
+        return;
+      }
+      if (item.interactionId && this.interactionId && item.interactionId !== this.interactionId) {
+        continue;
+      }
+      try {
+        this.emitBudgetedWebRtcPayload(item.payload, sender);
+      } catch {
+        // Ignore send races on DataChannel close
+      }
+    }
   }
 
   /** Feeds a JSON event received on the browser's `"events"` RTCDataChannel into the unified handler. */
@@ -1789,8 +2051,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const mimeType = frame.mimeType?.trim() || 'image/jpeg';
     try {
       if (this.activeTransportKind === 'webrtc') {
-        if (!this.externalEventSender) return false;
-        return this.externalEventSender({
+        if (!this.externalEventSender || !this.isConnectedState()) return false;
+        return this.emitBudgetedWebRtcPayload({
           event_type: 'input.video.append',
           mime_type: mimeType,
           data: cleanBase64,
@@ -1819,7 +2081,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
    * Returns `false` on `gemini-live-duplex-1` where mid-session `input` frames are unsupported.
    */
   sendMidSessionInput(text: string, mode: LiveMidSessionInputMode = 'queue'): boolean {
-    if (!this.capabilities.supportsMidSessionInput || this.isTearingDown() || !this.connected) {
+    if (!this.capabilities.supportsMidSessionInput || this.isTearingDown()) {
       return false;
     }
     const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
@@ -1831,15 +2093,22 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       mode,
     };
 
-    this.hasSessionActivity = true;
     try {
       if (this.activeTransportKind === 'webrtc') {
-        if (!this.externalEventSender) return false;
-        return this.externalEventSender(payload);
-      }
-      if (!this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+        if (this.isConnectedState() && this.externalEventSender) {
+          this.hasSessionActivity = true;
+          return this.emitBudgetedWebRtcPayload(payload);
+        }
+        if (this.isWebRtcRenegotiatingState()) {
+          this.hasSessionActivity = true;
+          return this.enqueueWebRtcRenegotiationEvent(payload);
+        }
         return false;
       }
+      if (!this.connected || !this.ws || this.ws.readyState !== WS_OPEN_STATE) {
+        return false;
+      }
+      this.hasSessionActivity = true;
       this.ws.send(JSON.stringify(payload));
       return true;
     } catch {
@@ -2325,7 +2594,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     const sessionId = this.attachedOptions?.sessionId ?? '';
     const callTransportKind = this.activeTransportKind;
     const callSocket = this.ws;
-    const callExternalSender = this.externalEventSender;
+    const callInteractionId = this.interactionId;
     const startedAt = Date.now();
     const callState = { abort: new AbortController(), cancelled: false };
     this.activeToolCalls.set(callId, callState);
@@ -2387,23 +2656,29 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
 
       if (callTransportKind === 'webrtc') {
         if (
-          !this.isConnectedState() ||
+          this.isTearingDown() ||
           this.activeTransportKind !== 'webrtc' ||
-          !this.externalEventSender ||
-          this.externalEventSender !== callExternalSender
+          (callInteractionId && this.interactionId && this.interactionId !== callInteractionId)
         ) {
           return;
         }
-        try {
-          this.externalEventSender({
-            event_type: 'function_result',
-            call_id: callId,
-            name,
-            is_error: isError,
-            result: serialized,
-          });
-        } catch {
-          // Ignore send races on DataChannel close
+        const functionResultPayload: Record<string, unknown> = {
+          event_type: 'function_result',
+          call_id: callId,
+          name,
+          is_error: isError,
+          result: serialized,
+        };
+        if (this.isConnectedState() && this.externalEventSender) {
+          try {
+            this.emitBudgetedWebRtcPayload(functionResultPayload);
+          } catch {
+            // Ignore send races on DataChannel close
+          }
+          return;
+        }
+        if (this.isWebRtcRenegotiatingState()) {
+          this.enqueueWebRtcRenegotiationEvent(functionResultPayload, callInteractionId);
         }
         return;
       }
@@ -3072,6 +3347,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
               voiceName: target.voiceName,
             };
             this.externalEventSender = null;
+            this.clearWebRtcRenegotiationQueue();
             this.lifecycleState = 'connecting';
             lastOk = true;
             const queued = this.pendingVoiceSwitch as {
@@ -3608,6 +3884,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     this.activeWebRtcAbortController = null;
     this.cleanupSocketOnly();
     this.clearPreConnectAudioQueue();
+    this.clearWebRtcRenegotiationQueue();
     this.externalEventSender = null;
     this.lifecycleState = 'closed';
 
@@ -3909,6 +4186,8 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
     this.activeToolCalls.clear();
     this.clearPreConnectAudioQueue();
+    this.clearWebRtcRenegotiationQueue();
+    this.webrtcMaxMessageBytes = DEFAULT_WEBRTC_SCTP_MAX_BYTES;
     this.transcripts.clear();
     this.pendingToolSystemUpdates.length = 0;
     this.activeVisualOutput = null;
