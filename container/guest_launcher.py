@@ -2843,6 +2843,7 @@ def set_clipboard(
                 timeout=timeout,
             )
             if clear_proc.returncode == 0:
+                _invalidate_clipboard_cache()
                 return {"ok": True, "bytes": 0, "cleared": True}
             return {
                 "ok": False,
@@ -2870,6 +2871,7 @@ def set_clipboard(
                 proc.stdin.close()
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
+        _invalidate_clipboard_cache()
         res: dict[str, object] = {"ok": True, "bytes": len(raw_bytes)}
         if mime_type:
             res["mimeType"] = mime_type
@@ -3068,6 +3070,222 @@ def _get_cached_dev_ports() -> list[dict]:
     return _copy_dev_ports(snapshot)
 
 
+_CLIPBOARD_CACHE_TTL_SEC = 0.2
+_CLIPBOARD_CACHE_LOCK = threading.Lock()
+_CLIPBOARD_CACHE_COND = threading.Condition(_CLIPBOARD_CACHE_LOCK)
+_CLIPBOARD_CACHE_GENERATION = 0
+
+
+class _ClipboardSnapshot:
+    __slots__ = (
+        "accept_image",
+        "body",
+        "content_type",
+        "error",
+        "etag",
+        "kind",
+        "sha256",
+    )
+
+    def __init__(
+        self,
+        *,
+        kind: str,
+        accept_image: bool,
+        content_type: str,
+        body: bytes,
+        sha256: str | None = None,
+        etag: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.kind = kind
+        self.accept_image = accept_image
+        self.content_type = content_type
+        self.body = body
+        self.sha256 = sha256
+        self.etag = etag
+        self.error = error
+
+
+class _ClipboardFlight:
+    __slots__ = ("accept_image", "done", "error", "generation", "snapshot")
+
+    def __init__(self, accept_image: bool, generation: int) -> None:
+        self.accept_image = accept_image
+        self.generation = generation
+        self.done = False
+        self.snapshot: _ClipboardSnapshot | None = None
+        self.error: BaseException | None = None
+
+
+_CLIPBOARD_CACHE: tuple[float, _ClipboardSnapshot] | None = None
+_CLIPBOARD_INFLIGHT: _ClipboardFlight | None = None
+
+
+def _invalidate_clipboard_cache() -> None:
+    """Immediately invalidate the short-TTL clipboard snapshot cache."""
+    global _CLIPBOARD_CACHE, _CLIPBOARD_CACHE_GENERATION
+    with _CLIPBOARD_CACHE_COND:
+        _CLIPBOARD_CACHE = None
+        _CLIPBOARD_CACHE_GENERATION += 1
+
+
+def _if_none_match_matches(header_value: str | None, etag: str | None) -> bool:
+    if not header_value or not etag:
+        return False
+    for raw_tag in header_value.split(","):
+        tag = raw_tag.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+def _read_clipboard_snapshot_uncached(accept_image: bool) -> _ClipboardSnapshot:
+    import hashlib
+
+    env = _gui_env()
+    if accept_image:
+        types_rc, types_raw, types_exceeded = _run_bounded_stdout(
+            ["wl-paste", "--list-types"],
+            env=env,
+            max_bytes=MAX_CLIPBOARD_TYPES_BYTES,
+            timeout=2.5,
+        )
+        if types_rc == 0 and not types_exceeded:
+            offered_types = {
+                line.strip().lower()
+                for line in types_raw.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            }
+            if "image/png" in offered_types:
+                img_rc, png_bytes, img_exceeded = _run_bounded_stdout(
+                    ["wl-paste", "--no-newline", "--type", "image/png"],
+                    env=env,
+                    max_bytes=MAX_CLIPBOARD_IMAGE_BYTES,
+                    timeout=4.0,
+                )
+                if img_exceeded or len(png_bytes) > MAX_CLIPBOARD_IMAGE_BYTES:
+                    return _ClipboardSnapshot(
+                        kind="too_large",
+                        accept_image=accept_image,
+                        content_type="application/json",
+                        body=b"",
+                        error="Guest clipboard image exceeds 16 MiB limit",
+                    )
+                if img_rc == 0 and png_bytes and _is_valid_png(png_bytes):
+                    digest = hashlib.sha256(png_bytes).hexdigest()
+                    return _ClipboardSnapshot(
+                        kind="image",
+                        accept_image=accept_image,
+                        content_type="image/png",
+                        body=png_bytes,
+                        sha256=digest,
+                        etag=f'"image/png:{digest}"',
+                    )
+
+    text_rc, text_raw, text_exceeded = _run_bounded_stdout(
+        ["wl-paste", "--no-newline"],
+        env=env,
+        max_bytes=MAX_CLIPBOARD_TEXT_BYTES,
+        timeout=2.5,
+    )
+    if text_exceeded or len(text_raw) > MAX_CLIPBOARD_TEXT_BYTES:
+        return _ClipboardSnapshot(
+            kind="too_large",
+            accept_image=accept_image,
+            content_type="application/json",
+            body=b"",
+            error="Guest clipboard payload exceeds 1 MiB limit",
+        )
+    text = text_raw.decode("utf-8", errors="replace") if text_rc == 0 else ""
+    text_bytes = text.encode("utf-8")
+    if len(text_bytes) > MAX_CLIPBOARD_TEXT_BYTES:
+        return _ClipboardSnapshot(
+            kind="too_large",
+            accept_image=accept_image,
+            content_type="application/json",
+            body=b"",
+            error="Guest clipboard payload exceeds 1 MiB limit",
+        )
+    text_digest: str | None = (
+        hashlib.sha256(text_bytes).hexdigest() if text_bytes else None
+    )
+    etag = f'"text/plain:{text_digest}"' if text_digest else None
+    json_bytes = json.dumps({"ok": True, "text": text}).encode("utf-8")
+    return _ClipboardSnapshot(
+        kind="text",
+        accept_image=accept_image,
+        content_type="application/json",
+        body=json_bytes,
+        sha256=text_digest,
+        etag=etag,
+    )
+
+
+def _snapshot_satisfies_accept(
+    snapshot: _ClipboardSnapshot, accept_image: bool
+) -> bool:
+    if snapshot.accept_image == accept_image:
+        return True
+    return snapshot.accept_image and snapshot.kind != "image"
+
+
+def _get_cached_clipboard_snapshot(accept_image: bool) -> _ClipboardSnapshot:
+    """Coalesce concurrent clipboard reads and cache a single snapshot briefly."""
+    global _CLIPBOARD_CACHE, _CLIPBOARD_INFLIGHT
+    while True:
+        with _CLIPBOARD_CACHE_COND:
+            now = time.monotonic()
+            if (
+                _CLIPBOARD_CACHE is not None
+                and now - _CLIPBOARD_CACHE[0] < _CLIPBOARD_CACHE_TTL_SEC
+                and _snapshot_satisfies_accept(_CLIPBOARD_CACHE[1], accept_image)
+            ):
+                return _CLIPBOARD_CACHE[1]
+            flight = _CLIPBOARD_INFLIGHT
+            if flight is not None:
+                while not flight.done:
+                    _CLIPBOARD_CACHE_COND.wait()
+                if flight.error is not None:
+                    raise flight.error
+                if flight.snapshot is not None and _snapshot_satisfies_accept(
+                    flight.snapshot, accept_image
+                ):
+                    return flight.snapshot
+                continue
+            flight = _ClipboardFlight(accept_image, _CLIPBOARD_CACHE_GENERATION)
+            _CLIPBOARD_INFLIGHT = flight
+            break
+
+    try:
+        snapshot = _read_clipboard_snapshot_uncached(accept_image)
+    except BaseException as err:
+        with _CLIPBOARD_CACHE_COND:
+            flight.error = err
+            flight.done = True
+            if _CLIPBOARD_INFLIGHT is flight:
+                _CLIPBOARD_INFLIGHT = None
+            _CLIPBOARD_CACHE_COND.notify_all()
+        raise
+
+    completed_at = time.monotonic()
+    with _CLIPBOARD_CACHE_COND:
+        flight.snapshot = snapshot
+        flight.done = True
+        if _CLIPBOARD_CACHE_GENERATION == flight.generation:
+            _CLIPBOARD_CACHE = (completed_at, snapshot)
+        if _CLIPBOARD_INFLIGHT is flight:
+            _CLIPBOARD_INFLIGHT = None
+        _CLIPBOARD_CACHE_COND.notify_all()
+    return snapshot
+
+
 class Handler(LiteHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_SOCKET_TIMEOUT_SEC
@@ -3155,6 +3373,73 @@ class Handler(LiteHTTPRequestHandler):
         except OSError:
             self.close_connection = True
 
+    def _send_not_modified(
+        self,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(304)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+        except OSError:
+            self.close_connection = True
+
+    def _handle_clipboard_read(self) -> None:
+        import subprocess
+
+        clipboard_base_headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        try:
+            accept_image = _accepts_png(self.headers.get("Accept"))
+            snapshot = _get_cached_clipboard_snapshot(accept_image)
+            if snapshot.kind == "too_large":
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": snapshot.error
+                        or "Guest clipboard payload exceeds size limit",
+                    },
+                    extra_headers=clipboard_base_headers,
+                )
+                return
+            extra_headers = dict(clipboard_base_headers)
+            if snapshot.sha256:
+                extra_headers["X-Hi0-Clipboard-Sha256"] = snapshot.sha256
+            if snapshot.etag:
+                extra_headers["ETag"] = snapshot.etag
+            if _if_none_match_matches(self.headers.get("If-None-Match"), snapshot.etag):
+                self._send_not_modified(extra_headers=extra_headers)
+                return
+            self._send_bytes(
+                200,
+                snapshot.content_type,
+                snapshot.body,
+                extra_headers=extra_headers,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            self._send_json(
+                200,
+                {"ok": True, "text": "", "note": str(err)},
+                extra_headers=clipboard_base_headers,
+            )
+
+    def do_HEAD(self) -> None:
+        if not self._authorize_request():
+            return
+        path = self.path.partition("?")[0]
+        if path == "/clipboard":
+            self._handle_clipboard_read()
+            return
+        self._send_json(404, {"ok": False, "error": "Not found"})
+
     def do_GET(self) -> None:
         if not self._authorize_request():
             return
@@ -3235,107 +3520,7 @@ class Handler(LiteHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
         if path == "/clipboard":
-            import hashlib
-            import subprocess
-
-            clipboard_base_headers = {
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-            }
-            try:
-                env = _gui_env()
-                if _accepts_png(self.headers.get("Accept")):
-                    types_rc, types_raw, types_exceeded = _run_bounded_stdout(
-                        ["wl-paste", "--list-types"],
-                        env=env,
-                        max_bytes=MAX_CLIPBOARD_TYPES_BYTES,
-                        timeout=2.5,
-                    )
-                    if types_rc == 0 and not types_exceeded:
-                        offered_types = {
-                            line.strip().lower()
-                            for line in types_raw.decode(
-                                "utf-8", errors="replace"
-                            ).splitlines()
-                            if line.strip()
-                        }
-                        if "image/png" in offered_types:
-                            img_rc, png_bytes, img_exceeded = _run_bounded_stdout(
-                                ["wl-paste", "--no-newline", "--type", "image/png"],
-                                env=env,
-                                max_bytes=MAX_CLIPBOARD_IMAGE_BYTES,
-                                timeout=4.0,
-                            )
-                            if (
-                                img_exceeded
-                                or len(png_bytes) > MAX_CLIPBOARD_IMAGE_BYTES
-                            ):
-                                self._send_json(
-                                    413,
-                                    {
-                                        "ok": False,
-                                        "error": "Guest clipboard image exceeds 16 MiB limit",
-                                    },
-                                    extra_headers=clipboard_base_headers,
-                                )
-                                return
-                            if img_rc == 0 and png_bytes and _is_valid_png(png_bytes):
-                                digest = hashlib.sha256(png_bytes).hexdigest()
-                                self._send_bytes(
-                                    200,
-                                    "image/png",
-                                    png_bytes,
-                                    extra_headers={
-                                        **clipboard_base_headers,
-                                        "X-Hi0-Clipboard-Sha256": digest,
-                                    },
-                                )
-                                return
-
-                text_rc, text_raw, text_exceeded = _run_bounded_stdout(
-                    ["wl-paste", "--no-newline"],
-                    env=env,
-                    max_bytes=MAX_CLIPBOARD_TEXT_BYTES,
-                    timeout=2.5,
-                )
-                if text_exceeded or len(text_raw) > MAX_CLIPBOARD_TEXT_BYTES:
-                    self._send_json(
-                        413,
-                        {
-                            "ok": False,
-                            "error": "Guest clipboard payload exceeds 1 MiB limit",
-                        },
-                        extra_headers=clipboard_base_headers,
-                    )
-                    return
-                text = (
-                    text_raw.decode("utf-8", errors="replace") if text_rc == 0 else ""
-                )
-                text_bytes = text.encode("utf-8")
-                if len(text_bytes) > MAX_CLIPBOARD_TEXT_BYTES:
-                    self._send_json(
-                        413,
-                        {
-                            "ok": False,
-                            "error": "Guest clipboard payload exceeds 1 MiB limit",
-                        },
-                        extra_headers=clipboard_base_headers,
-                    )
-                    return
-                extra_headers = dict(clipboard_base_headers)
-                if text_bytes:
-                    extra_headers["X-Hi0-Clipboard-Sha256"] = hashlib.sha256(
-                        text_bytes
-                    ).hexdigest()
-                self._send_json(
-                    200, {"ok": True, "text": text}, extra_headers=extra_headers
-                )
-            except (OSError, subprocess.SubprocessError) as err:
-                self._send_json(
-                    200,
-                    {"ok": True, "text": "", "note": str(err)},
-                    extra_headers=clipboard_base_headers,
-                )
+            self._handle_clipboard_read()
             return
         if path == "/system/status":
             try:
@@ -3429,6 +3614,7 @@ class Handler(LiteHTTPRequestHandler):
                 return
             try:
                 res = set_clipboard(raw_body, mime_type="image/png")
+                _invalidate_clipboard_cache()
                 self._send_json(200 if res.get("ok") else 500, res)
             except (OSError, ValueError, RuntimeError) as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
@@ -3545,6 +3731,7 @@ class Handler(LiteHTTPRequestHandler):
                 return
             try:
                 res = set_clipboard(text)
+                _invalidate_clipboard_cache()
                 self._send_json(200 if res.get("ok") else 500, res)
             except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
