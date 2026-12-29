@@ -487,12 +487,6 @@
   justify-content: center;
 }
 
-.hi0-artlib-hover-btn--danger:hover {
-  background: var(--md-sys-color-error-container);
-  color: var(--md-sys-color-on-error-container);
-  border-color: transparent;
-}
-
 .hi0-artlib-card__info {
   display: flex;
   align-items: flex-start;
@@ -561,11 +555,6 @@
 
 .hi0-artlib-globe-btn[data-copied='true'] {
   color: var(--hi0-success);
-}
-
-.hi0-artlib-globe-btn--danger:hover {
-  background: var(--hi0-danger-soft);
-  color: var(--md-sys-color-error);
 }
 
 /* ── List View ── */

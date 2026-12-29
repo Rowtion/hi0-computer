@@ -177,7 +177,7 @@ test('MacScrollArea and sticky scroll containers declare WCAG C43 scroll-padding
 
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
   assert.match(consoleCss, /\[data-overlayscrollbars-viewport\]/);
-  assert.match(consoleCss, /--hi0-scroll-padding-end:\s*\d+px/);
+  assert.match(consoleCss, /scroll-padding-block-end:\s*var\(--hi0-scroll-padding-end,\s*0px\)/);
 
   const activityCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
   assert.match(activityCss, /scroll-padding-block-end:\s*var\(--hi0-sheet-scroll-pad-end,\s*0px\)/);
@@ -357,7 +357,6 @@ function TestHarness() {
               {surface === 'timeline' && (
                 <div id="timeline-host" style={{ width: 380, background: '#090b0f', padding: 10, borderRadius: 12 }}>
                   <MacScrollArea
-                    className="hi0-island__timeline-scroll"
                     scrollPaddingBlockEnd="var(--hi0-scroll-padding-end, 56px)"
                     style={{ maxHeight: 240 }}
                   >
@@ -587,12 +586,12 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     );
     await checkManagedTraversal('ManagedSessionDetailView expanded multi-line composer');
 
-    // ── Surface 2: ActivityTimeline inside MacScrollArea (.hi0-island__timeline-scroll + .hi0-hier__footer)
+    // ── Surface 2: ActivityTimeline inside MacScrollArea (#timeline-host + .hi0-hier__footer)
     await cdp.eval(`document.getElementById('switch-timeline').click()`);
     const timelineReady = await waitFor(
       () =>
         cdp!.eval<boolean>(
-          `Boolean(document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]') && document.querySelector('.hi0-hier__phase-btn'))`,
+          `Boolean(document.querySelector('#timeline-host [data-overlayscrollbars-viewport]') && document.querySelector('.hi0-hier__phase-btn'))`,
         ),
       Boolean,
     );
@@ -603,7 +602,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     const timelineMetrics = await waitFor(
       () =>
         cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; settled: boolean }>(`(() => {
-          const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+          const vp = document.querySelector('#timeline-host [data-overlayscrollbars-viewport]');
           const wrap = document.querySelector('.hi0-hier__l4-wrap');
           const rows = Array.from(document.querySelectorAll('.hi0-hier__l4-row'));
           const copyCount = document.querySelectorAll('.hi0-hier__copy-btn').length;
@@ -633,7 +632,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     assert.ok(timelineMetrics.padEnd >= 52, `MacScrollArea viewport scroll-padding-block-end must be >= 52px, got ${timelineMetrics.padEnd}`);
 
     await cdp.eval(`(() => {
-      const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+      const vp = document.querySelector('#timeline-host [data-overlayscrollbars-viewport]');
       vp.scrollTop = 0;
       document.querySelector('.hi0-hier__phase-btn')?.focus();
     })()`);
@@ -747,7 +746,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     const negTimelineReady = await waitFor(
       () =>
         cdp!.eval<boolean>(
-          `Boolean(document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]') && document.querySelector('.hi0-hier__phase-btn'))`,
+          `Boolean(document.querySelector('#timeline-host [data-overlayscrollbars-viewport]') && document.querySelector('.hi0-hier__phase-btn'))`,
         ),
       Boolean,
     );
@@ -756,7 +755,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
     const negTimelineMetrics = await waitFor(
       () =>
         cdp!.eval<{ padEnd: number; copyCount: number; fileCount: number; overflows: boolean; hasFooter: boolean; settled: boolean }>(`(() => {
-          const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+          const vp = document.querySelector('#timeline-host [data-overlayscrollbars-viewport]');
           const wrap = document.querySelector('.hi0-hier__l4-wrap');
           const rows = Array.from(document.querySelectorAll('.hi0-hier__l4-row'));
           const footer = document.querySelector('.hi0-hier__footer');
@@ -789,7 +788,7 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       'ActivityTimeline negative control must settle and overflow with sticky footer mounted',
     );
     const timelineNegativeOverlap = await cdp.eval<number>(`(() => {
-      const vp = document.querySelector('.hi0-island__timeline-scroll [data-overlayscrollbars-viewport]');
+      const vp = document.querySelector('#timeline-host [data-overlayscrollbars-viewport]');
       const footer = document.querySelector('.hi0-hier__footer');
       const btns = Array.from(document.querySelectorAll('.hi0-hier__copy-btn, .hi0-hier__l4-file'));
       vp.style.setProperty('scroll-padding-block-end', '0px', 'important');

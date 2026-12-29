@@ -234,11 +234,7 @@ function buildFixtureHtml(): string {
     </div>
 
     <div class="hi0-di-anchor" data-handoff-active="false">
-      <div class="hi0-di-cluster">
-        <div class="hi0-di-row">
-          <div class="hi0-di-shell" style="width: 520px; height: 157px; border-radius: 26px;"></div>
-        </div>
-      </div>
+      <div class="hi0-di-needs-you" style="width: 520px; height: 157px; border-radius: 26px;"></div>
     </div>
 
     <div class="hi0-di-toast-tray" data-offset="none" style="transition: none;">
@@ -292,7 +288,7 @@ test(
           winControls: Rect;
           dragStrip: Rect;
           diAnchor: Rect;
-          diShell: Rect;
+          diNeedsYou: Rect;
           handoffCluster: Rect;
           handoffBar: Rect;
           fsExitZone: Rect;
@@ -316,7 +312,7 @@ test(
             winControls: toRect(document.querySelector('.hi0-shell-win-controls')),
             dragStrip: toRect(document.querySelector('.hi0-shell-drag-strip')),
             diAnchor: toRect(document.querySelector('.hi0-di-anchor')),
-            diShell: toRect(document.querySelector('.hi0-di-shell')),
+            diNeedsYou: toRect(document.querySelector('.hi0-di-needs-you')),
             handoffCluster: toRect(document.querySelector('.hi0-handoff-cluster')),
             handoffBar: toRect(document.querySelector('.hi0-handoff-bar')),
             fsExitZone: toRect(document.querySelector('.hi0-fs-exit-zone')),
@@ -340,8 +336,8 @@ test(
       assert.equal(winState.dragStrip.height, 36);
 
       // Zero overlap between .hi0-shell-win-controls and all three overlays
-      assert.equal(winState.diShell.top, 42);
-      assert.equal(rectsOverlap(winState.winControls, winState.diShell), false, 'Expanded .hi0-di-shell must not overlap .hi0-shell-win-controls');
+      assert.equal(winState.diNeedsYou.top, 42);
+      assert.equal(rectsOverlap(winState.winControls, winState.diNeedsYou), false, 'Expanded .hi0-di-needs-you must not overlap .hi0-shell-win-controls');
       assert.equal(winState.handoffCluster.top, 42);
       assert.equal(rectsOverlap(winState.winControls, winState.handoffCluster), false, '.hi0-handoff-cluster must not overlap .hi0-shell-win-controls');
       assert.equal(winState.fsExitZone.top, 36);
@@ -384,19 +380,19 @@ test(
       })()`);
 
       const handoffState = await measure();
-      assert.equal(handoffState.diShell.top, 94);
+      assert.equal(handoffState.diNeedsYou.top, 94);
       assert.equal(handoffState.toastTray.top, 108);
       assert.ok(
         handoffState.handoffBar.height > 40,
         `Expected 2-line wrapped handoff bar at 640px (height > 40px), got ${handoffState.handoffBar.height}`,
       );
-      assert.equal(rectsOverlap(handoffState.winControls, handoffState.diShell), false, 'Handoff-active .hi0-di-shell must not overlap .hi0-shell-win-controls');
+      assert.equal(rectsOverlap(handoffState.winControls, handoffState.diNeedsYou), false, 'Handoff-active .hi0-di-needs-you must not overlap .hi0-shell-win-controls');
       assert.equal(rectsOverlap(handoffState.winControls, handoffState.fsExitZone), false, 'Collapsed .hi0-fs-exit-zone must not overlap .hi0-shell-win-controls');
       assert.equal(rectsOverlap(handoffState.winControls, handoffState.toastTray), false, 'Handoff-offset .hi0-di-toast-tray must not overlap .hi0-shell-win-controls');
       assert.equal(
-        rectsOverlap(handoffState.handoffCluster, handoffState.diShell),
+        rectsOverlap(handoffState.handoffCluster, handoffState.diNeedsYou),
         false,
-        `2-line wrapped .hi0-handoff-cluster (bottom=${handoffState.handoffCluster.bottom}) must not collide with .hi0-di-anchor[data-handoff-active='true'] (top=${handoffState.diShell.top})`,
+        `2-line wrapped .hi0-handoff-cluster (bottom=${handoffState.handoffCluster.bottom}) must not collide with .hi0-di-anchor[data-handoff-active='true'] (top=${handoffState.diNeedsYou.top})`,
       );
       assert.equal(
         rectsOverlap(handoffState.handoffCluster, handoffState.toastTray),
@@ -413,7 +409,7 @@ test(
       const nonWinState = await measure();
       assert.equal(nonWinState.captionHeight, '0px');
       assert.equal(nonWinState.captionWidth, '0px');
-      assert.equal(nonWinState.diShell.top, 18);
+      assert.equal(nonWinState.diNeedsYou.top, 18);
       assert.equal(nonWinState.handoffCluster.top, 12);
       assert.equal(nonWinState.fsExitZone.top, 0);
       assert.equal(nonWinState.toastTray.top, 18);
@@ -428,7 +424,7 @@ test(
         document.querySelector('.hi0-di-toast-tray').setAttribute('data-offset', 'handoff');
       })()`);
       const nonWinHandoffState = await measure();
-      assert.equal(nonWinHandoffState.diShell.top, 64);
+      assert.equal(nonWinHandoffState.diNeedsYou.top, 64);
       assert.equal(nonWinHandoffState.toastTray.top, 72);
     } finally {
       cleanup();
