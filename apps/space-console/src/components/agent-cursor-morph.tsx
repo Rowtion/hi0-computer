@@ -4,6 +4,10 @@ import type { LiveActivityHighlight } from '../types/activity';
 export type AgentCursorMorphMode = 'static' | 'os-morph' | 'anchor-badge' | 'hybrid';
 
 export type AgentCursorStyleFamily =
+  | 'figma-tag'
+  | 'aero-prism'
+  | 'orb-companion'
+  | 'coral-precision'
   | 'bibata-drop'
   | 'volantes-aero'
   | 'hi0-spirit'
@@ -109,6 +113,150 @@ function renderStylizedPointer(
   const obsidian = 'color-mix(in srgb, var(--md-sys-color-shadow) 92%, var(--hi0-ink-strong))';
 
   switch (family) {
+    case 'figma-tag':
+      /* Curated #1: Figma Multiplayer-grade crisp vector arrow with razor paint-order outer halo */
+      return (
+        <svg
+          className="hi0-agent-cursor__arrow hi0-cursor-glyph hi0-cursor-glyph--arrow hi0-cursor-glyph--figma"
+          width="22"
+          height="22"
+          viewBox="0 0 22 22"
+          fill="none"
+        >
+          <path
+            className="hi0-cursor-glyph__body"
+            d="M3.2 2.4L17.4 10.1C18.0 10.42 17.86 11.34 17.18 11.48L11.22 12.66C10.65 12.78 10.18 13.2 9.98 13.75L7.95 19.2C7.7 19.86 6.75 19.78 6.62 19.08L3.2 2.4Z"
+            fill={primary}
+            stroke="var(--hi0-accent-on)"
+            strokeWidth="2.2"
+            paintOrder="stroke fill"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+
+    case 'aero-prism':
+      /* Curated #2: Antigravity-inspired dual-facet sculptural prism wing with specular upper bevel */
+      return (
+        <svg
+          className="hi0-agent-cursor__arrow hi0-cursor-glyph hi0-cursor-glyph--arrow hi0-cursor-glyph--prism"
+          width="23"
+          height="23"
+          viewBox="0 0 23 23"
+          fill="none"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="3" y1="2" x2="18" y2="20" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor={secondary} />
+              <stop offset="52%" stopColor={primary} />
+              <stop offset="100%" stopColor={deep} />
+            </linearGradient>
+          </defs>
+          <path
+            className="hi0-cursor-glyph__body"
+            d="M3.0 2.2L18.4 9.75C19.05 10.07 18.92 11.02 18.22 11.18L11.6 12.65L8.25 19.65C7.92 20.32 6.94 20.18 6.8 19.44L3.0 2.2Z"
+            fill={`url(#${gradId})`}
+            stroke="var(--hi0-accent-on)"
+            strokeWidth="2.2"
+            paintOrder="stroke fill"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M3.7 3.0L17.4 10.25L11.05 11.65L3.7 3.0Z"
+            fill="var(--hi0-accent-on)"
+            fillOpacity="0.34"
+          />
+          <circle cx="14.9" cy="15.8" r="1.55" fill={secondary} stroke="var(--hi0-accent-on)" strokeWidth="1.2" paintOrder="stroke fill" />
+        </svg>
+      );
+
+    case 'orb-companion':
+      /* Curated #3: Signature Hi0 Spirit Companion — micro precision tip + trailing obsidian twin-eye Spirit Orb */
+      return (
+        <svg
+          className="hi0-agent-cursor__arrow hi0-cursor-glyph hi0-cursor-glyph--arrow hi0-cursor-glyph--companion"
+          width="26"
+          height="26"
+          viewBox="0 0 26 26"
+          fill="none"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="4" y1="3" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor={secondary} />
+              <stop offset="100%" stopColor={primary} />
+            </linearGradient>
+          </defs>
+          {/* Razor precision tip anchored cleanly at (3,2.5) */}
+          <path
+            d="M3.0 2.5L11.2 6.6L6.8 10.6L3.0 2.5Z"
+            fill={primary}
+            stroke="var(--hi0-accent-on)"
+            strokeWidth="2.0"
+            paintOrder="stroke fill"
+            strokeLinejoin="round"
+          />
+          {/* Trailing miniature Hi0 Spirit Orb with vivid electric halo & twin luminous eyes */}
+          <circle
+            className="hi0-cursor-glyph__body"
+            cx="14.2"
+            cy="15.0"
+            r="6.6"
+            fill={obsidian}
+            stroke={`url(#${gradId})`}
+            strokeWidth="2.6"
+            paintOrder="stroke fill"
+          />
+          <circle
+            cx="14.2"
+            cy="15.0"
+            r="7.9"
+            stroke="var(--hi0-accent-on)"
+            strokeOpacity="0.92"
+            strokeWidth="1.2"
+          />
+          <ellipse cx="12.3" cy="14.8" rx="1.05" ry="1.7" fill="var(--hi0-accent-on)" />
+          <ellipse cx="16.1" cy="14.8" rx="1.05" ry="1.7" fill="var(--hi0-accent-on)" />
+        </svg>
+      );
+
+    case 'coral-precision':
+      /* Curated #4: High-contrast sculpted warm teardrop dart with crisp outer halo — pops over blue/white apps & 2048 */
+      return (
+        <svg
+          className="hi0-agent-cursor__arrow hi0-cursor-glyph hi0-cursor-glyph--arrow hi0-cursor-glyph--coral"
+          width="22"
+          height="22"
+          viewBox="0 0 22 22"
+          fill="none"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="3" y1="2" x2="17" y2="19" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor={secondary} />
+              <stop offset="55%" stopColor={primary} />
+              <stop offset="100%" stopColor={deep} />
+            </linearGradient>
+          </defs>
+          <path
+            className="hi0-cursor-glyph__body"
+            d="M3.5 2.7C3.42 2.0 4.18 1.56 4.8 1.94L16.9 9.55C17.88 10.16 17.64 11.62 16.52 11.94L12.1 13.18C11.42 13.38 10.88 13.9 10.64 14.56L8.95 19.05C8.5 20.22 6.84 20.06 6.62 18.82L3.5 2.7Z"
+            fill={`url(#${gradId})`}
+            stroke="var(--hi0-accent-on)"
+            strokeWidth="2.3"
+            paintOrder="stroke fill"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+          <path
+            d="M5.4 4.8L12.4 9.2"
+            stroke="var(--hi0-accent-on)"
+            strokeOpacity="0.42"
+            strokeWidth="1.25"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+
     case 'bibata-drop':
       /* Bibata Modern inspired: lush G2-continuous rounded teardrop with soft inner crescent sheen */
       return (
@@ -131,7 +279,8 @@ function renderStylizedPointer(
             d="M4.2 3.1C4.2 2.25 5.08 1.78 5.82 2.22L18.1 9.85C19.35 10.62 19.08 12.48 17.68 12.92L13.15 14.32C12.35 14.56 11.72 15.18 11.42 15.96L9.75 20.18C9.2 21.56 7.2 21.38 6.86 19.92L4.2 3.1Z"
             fill={`url(#${gradId})`}
             stroke="var(--hi0-accent-on)"
-            strokeWidth="2.8"
+            strokeWidth="2.4"
+            paintOrder="stroke fill"
             strokeLinejoin="round"
             strokeLinecap="round"
           />
@@ -166,7 +315,8 @@ function renderStylizedPointer(
             d="M3.2 2.2L19.4 10.5C20.05 10.84 19.92 11.82 19.2 11.96L12.75 13.2C11.75 13.4 10.95 14.18 10.74 15.18L9.32 21.1C9.15 21.82 8.18 21.96 7.82 21.3L3.2 2.2Z"
             fill={`url(#${gradId})`}
             stroke="var(--hi0-accent-on)"
-            strokeWidth="2.7"
+            strokeWidth="2.4"
+            paintOrder="stroke fill"
             strokeLinejoin="round"
           />
           {/* Aerodynamic upper wing bevel facet */}

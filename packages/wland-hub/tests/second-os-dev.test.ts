@@ -22,19 +22,25 @@ test('parsePortlessHost and isValidDevPort validate portless subdomains and rese
   assert.deepEqual(parsePortlessHost('5173.hi0.localhost:1108'), {
     label: '5173',
     directPort: 5173,
+    hostPort: 1108,
   });
   assert.deepEqual(parsePortlessHost('my-app.hi0.localhost'), {
     label: 'my-app',
     directPort: null,
+    hostPort: null,
   });
   assert.deepEqual(parsePortlessHost('48080.hi0.localhost:1108'), {
     label: '48080',
     directPort: null,
+    hostPort: 1108,
   });
   assert.deepEqual(parsePortlessHost('48082.hi0.localhost:18789'), {
     label: '48082',
     directPort: null,
+    hostPort: 18789,
   });
+  assert.equal(parsePortlessHost('5173.hi0.localhost:abc'), null);
+  assert.equal(parsePortlessHost('5173.hi0.localhost:99999'), null);
   assert.equal(parsePortlessHost('127.0.0.1:1108'), null);
   assert.equal(parsePortlessHost('localhost:1108'), null);
   assert.equal(parsePortlessHost('a.b.hi0.localhost'), null);
@@ -51,6 +57,7 @@ test('parsePortlessHost and isValidDevPort validate portless subdomains and rese
     assert.deepEqual(parsePortlessHost('49382.hi0.localhost:18789'), {
       label: '49382',
       directPort: null,
+      hostPort: 18789,
     });
   } finally {
     if (prevAudioPort === undefined) {

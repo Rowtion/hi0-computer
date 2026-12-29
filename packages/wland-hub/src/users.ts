@@ -153,6 +153,29 @@ function inferTrustLevel(perms: OsUserPermissions, role: OsUserRole): OsUserTrus
   return !perms.desktopControl && !perms.shellExec ? 'readonly' : 'collaborator';
 }
 
+const RESERVED_SYSTEM_USER_IDS = new Set([
+  'admin',
+  'administrator',
+  'hi0-admin',
+  'hi0-builtin',
+  'root',
+  'system',
+  'superuser',
+]);
+
+/**
+ * Guard reserved OS/identity slugs against external registration or namespace collision
+ * (defense-in-depth inspired by CVE-2026-160675).
+ */
+export function isReservedSystemUserId(raw: string | undefined): boolean {
+  const clean = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return Boolean(clean) && RESERVED_SYSTEM_USER_IDS.has(clean);
+}
+
 export function normalizeUserIdentity(raw: string): { id: string; displayName: string; color: string } {
   const trimmed = (raw || '').trim();
   if (!trimmed || /^mcp-(http|stdio)$/i.test(trimmed)) {
@@ -431,14 +454,13 @@ export class OsUserManager {
   resolveExisting(rawIdentity: string): OsUser | null {
     const clean = (rawIdentity || '').trim();
     if (!clean) return null;
-    const lowerClean = clean.toLowerCase();
-    if (lowerClean === 'admin' || lowerClean === 'hi0-builtin') return null;
+    if (isReservedSystemUserId(clean)) return null;
     const normalized = normalizeUserIdentity(clean);
-    if (normalized.id === 'admin') return null;
+    if (isReservedSystemUserId(normalized.id)) return null;
     const direct = this.users.get(clean);
-    if (direct && direct.id !== 'admin') return this.get(direct.id);
+    if (direct && !isReservedSystemUserId(direct.id)) return this.get(direct.id);
     const matched = this.users.get(normalized.id);
-    return matched && matched.id !== 'admin' ? this.get(matched.id) : null;
+    return matched && !isReservedSystemUserId(matched.id) ? this.get(matched.id) : null;
   }
 
   resolveByToken(rawToken: string): OsUser | null {
@@ -477,9 +499,12 @@ export class OsUserManager {
 
   create(input: CreateOsUserInput): OsUser {
     const rawName = (input.displayName ?? input.name ?? '').trim();
+    if (isReservedSystemUserId(input.id) || isReservedSystemUserId(rawName)) {
+      throw new Error('Cannot create or overwrite reserved system user');
+    }
     const normalized = normalizeUserIdentity(input.id || rawName);
-    if (normalized.id === 'admin') {
-      throw new Error('Cannot create or overwrite built-in admin user');
+    if (isReservedSystemUserId(normalized.id)) {
+      throw new Error('Cannot create or overwrite reserved system user');
     }
     const requestedReadonly =
       typeof input.readonly === 'boolean'
@@ -556,13 +581,12 @@ export class OsUserManager {
 
   resolveOrCreate(rawIdentity: string, source: 'mcp-host' | 'manual' = 'mcp-host'): OsUser {
     const clean = (rawIdentity || '').trim();
-    const lowerClean = clean.toLowerCase();
-    if (lowerClean === 'admin' || lowerClean === 'hi0-builtin') {
-      throw new Error('Cannot resolve or create built-in admin user');
+    if (isReservedSystemUserId(clean)) {
+      throw new Error('Cannot resolve or create reserved system user');
     }
     const normalized = normalizeUserIdentity(clean);
-    if (normalized.id === 'admin') {
-      throw new Error('Cannot resolve or create built-in admin user');
+    if (isReservedSystemUserId(normalized.id)) {
+      throw new Error('Cannot resolve or create reserved system user');
     }
     const existing = this.users.get(normalized.id);
     if (existing) {

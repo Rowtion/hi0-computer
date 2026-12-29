@@ -34,9 +34,6 @@
     "apps/space-console/src/agent-island/motion-primitives.css": {
       "hardcodedColors": 5
     },
-    "apps/space-console/src/components/AgentPointerOverlay.tsx": {
-      "tsxColors": 2
-    },
     "apps/space-console/src/components/AppErrorBoundary.tsx": {
       "rawButtons": 4,
       "tsxColors": 22
@@ -85,8 +82,8 @@
       "pixelRadii": 2
     },
     "apps/space-console/src/console.css": {
-      "hardcodedColors": 175,
-      "pixelRadii": 39
+      "hardcodedColors": 174,
+      "pixelRadii": 38
     },
     "apps/space-console/src/managed-agent/DesktopWidgetLayer.tsx": {
       "rawButtons": 5,
