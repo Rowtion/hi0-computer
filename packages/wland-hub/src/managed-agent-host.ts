@@ -422,7 +422,10 @@ export interface ManagedAgentBackend {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot?(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot?(
+    sessionId: string,
+    filename: string,
+  ): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -811,7 +814,7 @@ export interface ManagedAgentHost {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot(sessionId: string, filename: string): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -1564,7 +1567,7 @@ function createDefaultInMemoryBackend(
                 ? (out as FxToolResult).images!
                 : null;
             if (rawImages) {
-              const savedShots = ensureScreenshotStore().saveStepScreenshots(
+              const savedShots = await ensureScreenshotStore().saveStepScreenshots(
                 rec.id,
                 callId,
                 rawImages,
@@ -2376,7 +2379,7 @@ function createDefaultInMemoryBackend(
         }
       }
       sessions.delete(sessionId);
-      lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
+      await lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
       if (activeSessionId === sessionId) {
         const nextLatest = Array.from(sessions.values()).sort(
           (a, b) => b.updatedAt - a.updatedAt,
@@ -2385,8 +2388,8 @@ function createDefaultInMemoryBackend(
       }
       return true;
     },
-    readStepScreenshot(sessionId, filename) {
-      return lazyScreenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await lazyScreenshotStore?.readStepScreenshot(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, askOptions) {
       const rec = sessions.get(sessionId);
@@ -5221,8 +5224,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);
     },
-    readStepScreenshot(sessionId, filename) {
-      return backend.readStepScreenshot?.(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await backend.readStepScreenshot?.(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, options) {
       return await backend.askSession(sessionId, question, options);
