@@ -32,7 +32,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: Detect relevant Windows paths
         id: filter
@@ -57,17 +57,29 @@ jobs:
             exit 1
           fi
 
-          changed_files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}...HEAD")"
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            changed_files="$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)"
+          else
+            git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+            changed_files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}" HEAD)"
+          fi
+
           run_windows_tests="false"
           run_windows_installer="false"
 
           if [[ -n "${changed_files}" ]]; then
             while IFS= read -r file; do
+              [[ -z "${file}" ]] && continue
               case "${file}" in
-                packages/*|apps/space-console/*|apps/win-shell/*|apps/win-installer/*|scripts/build-win.ps1|scripts/e2e-win-smoke.ps1|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|.node-version|.github/workflows/build-windows.yml)
+                packages/*|apps/space-console/*|scripts/*.ps1|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|.node-version|.github/workflows/build-windows.yml)
                   run_windows_tests="true"
+                  echo "Matched Windows test path: ${file}"
+                  ;;
+              esac
+              case "${file}" in
+                apps/win-shell/*|apps/win-installer/*|scripts/build-win.ps1|scripts/e2e-win-smoke.ps1|scripts/verify-win-bundle.mjs|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.node-version|.github/workflows/build-windows.yml)
                   run_windows_installer="true"
-                  echo "Matched Windows CI path: ${file}"
+                  echo "Matched Windows installer path: ${file}"
                   ;;
               esac
             done <<< "${changed_files}"
