@@ -29,6 +29,8 @@ export interface ParsedPortlessHost {
   label: string;
   /** Numeric guest port when label is digits, else null (resolved via alias / suggestedName). */
   directPort: number | null;
+  /** Parsed HTTP Host port when present (e.g. hubPort), else null. */
+  hostPort?: number | null;
 }
 
 const PORTLESS_SUFFIX = '.hi0.localhost';
@@ -68,21 +70,29 @@ export function isValidDevPort(port: number, extraReservedPorts?: Iterable<numbe
 export function parsePortlessHost(hostHeader: string | undefined): ParsedPortlessHost | null {
   if (!hostHeader) return null;
   const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed) return null;
-  // Strip optional :port
-  const hostname = trimmed.startsWith('[')
-    ? trimmed
-    : trimmed.includes(':')
-      ? trimmed.slice(0, trimmed.lastIndexOf(':'))
-      : trimmed;
+  if (!trimmed || /[\s@/\\?#]/.test(trimmed) || trimmed.startsWith('[')) return null;
+  // Strictly parse optional :port (reject multi-colon / non-numeric / out-of-range ports)
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (firstColon !== lastColon) return null;
+  let hostname = trimmed;
+  let hostPort: number | null = null;
+  if (firstColon >= 0) {
+    hostname = trimmed.slice(0, firstColon);
+    const portStr = trimmed.slice(firstColon + 1);
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const parsedPort = Number(portStr);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
+    hostPort = parsedPort;
+  }
   if (!hostname.endsWith(PORTLESS_SUFFIX)) return null;
   const label = hostname.slice(0, -PORTLESS_SUFFIX.length);
   if (!label || label.includes('.') || !VALID_ALIAS_RE.test(label)) return null;
   if (/^\d+$/.test(label)) {
     const num = Number(label);
-    return { label, directPort: isValidDevPort(num) ? num : null };
+    return { label, directPort: isValidDevPort(num) ? num : null, hostPort };
   }
-  return { label, directPort: null };
+  return { label, directPort: null, hostPort };
 }
 
 /**
@@ -666,7 +676,7 @@ export class DevPortProxyManager {
     });
   }
 
-  private isAllowedPortlessOrigin(originHeader: string | undefined, expectedHost: string | undefined): boolean {
+  private isAllowedPortlessOrigin(originHeader: string | undefined, _expectedHost: string | undefined): boolean {
     if (!originHeader) return true;
     if (originHeader === 'null') return false;
     try {
@@ -681,12 +691,17 @@ export class DevPortProxyManager {
       if (!Number.isInteger(originPort) || (hubPort > 0 && originPort !== hubPort)) {
         return false;
       }
-      const originHost = parsedOrigin.hostname.toLowerCase();
-      if (expectedHost) {
-        const expectedHostname = expectedHost.split(':')[0].toLowerCase();
-        if (originHost === expectedHostname) return true;
+      // Explicit loopback / `.hi0.localhost` allowlist ONLY — never trust `Origin == Host`
+      // (defeats DNS rebinding attacks such as CVE-2026-160695).
+      const originHost = parsedOrigin.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '::1') {
+        return true;
       }
-      return originHost.endsWith('.hi0.localhost') || originHost === 'localhost' || originHost === '127.0.0.1';
+      if (originHost.endsWith(PORTLESS_SUFFIX)) {
+        const label = originHost.slice(0, -PORTLESS_SUFFIX.length);
+        return Boolean(label) && !label.includes('.') && VALID_ALIAS_RE.test(label);
+      }
+      return false;
     } catch {
       return false;
     }

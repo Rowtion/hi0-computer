@@ -4025,12 +4025,26 @@ export function App() {
   const companionSide: 'left' | 'right' =
     desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right';
 
+  const mainRunningTaskForStrip = useMemo(() => {
+    if (!companionSession) return null;
+    if (
+      companionSession.status === 'running' ||
+      companionSession.status === 'waiting_human' ||
+      companionSession.status === 'waiting_question'
+    ) {
+      return companionSession;
+    }
+    return null;
+  }, [companionSession]);
+
   const workspaceStripVisible =
     !embedMode &&
     voiceBootstrapPhase === 'inactive' &&
     !setupModalOpen &&
     !onboardingChecking &&
-    (openTaskDesktops.length > 0 || mergedExternalDesktops.length > 0);
+    (openTaskDesktops.length > 0 ||
+      mergedExternalDesktops.length > 0 ||
+      mainRunningTaskForStrip !== null);
 
   // Guaranteed Deliverables-First Auto-Open fallback:
   // 1) When the active Task Desktop transitions from running -> idle, refresh Artifacts immediately.
@@ -4573,6 +4587,7 @@ export function App() {
                   activeDesktopId={activeDesktopId}
                   taskDesktops={openTaskDesktops}
                   externalDesktops={mergedExternalDesktops}
+                  mainRunningTask={mainRunningTaskForStrip}
                   artifactSessionIds={artifactSessionIds}
                   artifactTitlesBySessionId={artifactTitlesBySessionId}
                   artifactThumbUrlsBySessionId={artifactThumbUrlsBySessionId}

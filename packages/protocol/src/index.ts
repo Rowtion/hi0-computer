@@ -64,7 +64,15 @@ export interface WindowDescriptor {
   channels: ChannelKind[];
 }
 
-export type ActivityHighlightKind = 'element' | 'click' | 'drag' | 'stroke' | 'move';
+export type ActivityHighlightKind =
+  | 'element'
+  | 'click'
+  | 'drag'
+  | 'stroke'
+  | 'move'
+  | 'scroll'
+  | 'type'
+  | 'inspect';
 
 export interface ActivityHighlightPoint {
   x: number;
@@ -86,6 +94,12 @@ export interface ActivityHighlight {
   to?: ActivityHighlightPoint;
   points?: ActivityHighlightPoint[];
   durationMs?: number;
+  /** Optional semantic element ref (e.g. `@e0:s1:n4`) for spatial aiming frame chip */
+  refLabel?: string;
+  /** Optional scroll wheel delta in logical pixels (positive = down, negative = up) */
+  deltaY?: number;
+  /** Optional non-secret keyboard shortcut / key echo label (never typed text/passwords) */
+  keyLabel?: string;
 }
 
 export interface ActivitySummaryI18n {

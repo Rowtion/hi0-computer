@@ -2,10 +2,66 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { LiveActivityHighlight } from '../types/activity';
 import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
+import {
+  CHROMA_PALETTES,
+  ChromaticRingGlyph,
+  type ChromaticRingState,
+} from './ChromaticRingGlyph';
 import type {
   AgentCursorMorphMode,
   AgentCursorStyleFamily,
 } from './agent-cursor-morph';
+
+const SALTLAKE_PALETTE = CHROMA_PALETTES.saltlake;
+
+/**
+ * Maps real Computer Use protocol highlights (`tool`, `kind`, `windowKey`, `summaryI18n`)
+ * onto the 8 seamless Australian Salt Lake ChromaticRingGlyph cursor states.
+ */
+export function resolveSaltLakeCursorState(
+  highlight: LiveActivityHighlight,
+): ChromaticRingState {
+  const tool = (highlight.tool ?? '').trim().toLowerCase();
+  const kind = highlight.kind ?? 'element';
+  const i18nKey = (highlight.summaryI18n?.key ?? '').toLowerCase();
+
+  if (
+    tool === 'human_takeover' ||
+    tool === 'waiting_human' ||
+    i18nKey.includes('takeover') ||
+    i18nKey.includes('waiting_human')
+  ) {
+    return 'takeover';
+  }
+  if (kind === 'scroll') return 'scroll';
+  if (kind === 'drag' || kind === 'stroke') return 'drag';
+  if (kind === 'type' || tool === 'ui_type' || tool === 'type') return 'type';
+  if (
+    kind === 'inspect' ||
+    tool === 'ui_observe' ||
+    tool === 'ui_screenshot' ||
+    tool === 'hi0_screenshot' ||
+    tool === 'read_page' ||
+    tool === 'inspect'
+  ) {
+    return 'inspect';
+  }
+  if (
+    tool === 'hi0_search' ||
+    tool === 'ui_wait' ||
+    tool === 'thinking' ||
+    tool === 'hi0_execute' ||
+    tool === 'shell_exec' ||
+    tool === 'workspace_files' ||
+    (highlight.windowKey === 'stage' && kind === 'move')
+  ) {
+    return 'wait';
+  }
+  if (kind === 'click' || kind === 'element' || tool === 'ui_act') {
+    return 'click';
+  }
+  return 'pointer';
+}
 
 type AgentCursorMorphModule = typeof import('./agent-cursor-morph');
 let cachedMorphModule: AgentCursorMorphModule | null = null;
@@ -193,7 +249,13 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
   const winW = Math.max(1, win.width);
   const winH = Math.max(1, win.height);
   const kind = highlight.kind ?? 'element';
-  const accentColor = highlight.userColor || 'var(--hi0-accent)';
+  const rawUserColor = (highlight.userColor || '').trim();
+  const useSaltLakePalette =
+    cursorMorphMode === 'static' &&
+    (!rawUserColor || highlight.userId === 'hi0-builtin');
+  const accentColor = useSaltLakePalette
+    ? SALTLAKE_PALETTE.accent
+    : rawUserColor || 'var(--hi0-accent)';
   const { t, locale } = useI18n();
   const agentName = highlight.userDisplayName || t('activity.defaultAgentName');
 
@@ -459,9 +521,9 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
   const rippleXPct = clamp((rippleLocal.x / winW) * 100, 0, 100);
   const rippleYPct = clamp((rippleLocal.y / winH) * 100, 0, 100);
 
-  // Element bounding box (only for semantic element actions like ui_act)
+  // Element aiming frame (for semantic element & type actions with concrete bounds)
   const elemBox =
-    kind === 'element'
+    (kind === 'element' || (kind === 'type' && highlight.width > 8 && highlight.height > 8))
       ? {
           left: clamp(((highlight.x - winX) / winW) * 100, 0, 98),
           top: clamp(((highlight.y - winY) / winH) * 100, 0, 98),
@@ -481,6 +543,35 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
       : localizedSummary;
   }, [highlight, locale]);
 
+  const saltLakeState = useMemo(
+    () => resolveSaltLakeCursorState(highlight),
+    [highlight],
+  );
+  const saltLakeHotspot: 'tip' | 'center' =
+    saltLakeState === 'pointer' || saltLakeState === 'click' ? 'tip' : 'center';
+  const [clickPulse, setClickPulse] = useState(0);
+  useEffect(() => {
+    if (saltLakeState === 'click') {
+      setClickPulse((prev) => prev + 1);
+    }
+  }, [gestureKey, saltLakeState]);
+
+  const scrollDeltaBadge = useMemo(() => {
+    if (typeof highlight.deltaY !== 'number' || !Number.isFinite(highlight.deltaY) || highlight.deltaY === 0) {
+      return null;
+    }
+    const px = Math.round(highlight.deltaY);
+    return px > 0 ? `+${px}px` : `${px}px`;
+  }, [highlight.deltaY]);
+  const keyBadge = useMemo(() => {
+    const k = highlight.keyLabel?.trim();
+    return k ? k.slice(0, 20) : null;
+  }, [highlight.keyLabel]);
+  const refBadge = useMemo(() => {
+    const r = highlight.refLabel?.trim();
+    return r ? r.slice(0, 20) : null;
+  }, [highlight.refLabel]);
+
   const taskIntent = useMemo(
     () =>
       cursorMorphMode === 'static' || !morphMod
@@ -498,13 +589,23 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
   return (
     <div
       className="hi0-agent-pointer-layer"
-      style={{ '--hi0-agent-ptr-color': accentColor } as React.CSSProperties}
+      style={
+        {
+          '--hi0-agent-ptr-color': accentColor,
+          '--hi0-saltlake-c0': SALTLAKE_PALETTE.colors[0],
+          '--hi0-saltlake-c1': SALTLAKE_PALETTE.colors[1],
+          '--hi0-saltlake-c2': SALTLAKE_PALETTE.colors[2],
+          '--hi0-saltlake-c3': SALTLAKE_PALETTE.colors[3],
+          '--hi0-saltlake-halo': SALTLAKE_PALETTE.halo,
+        } as React.CSSProperties
+      }
       aria-hidden="true"
     >
-      {/* 1. Semantic element highlight box (ui_act) */}
+      {/* 1. Semantic element aiming frame (4-color Salt Lake corner brackets + optional @e ref chip) */}
       {elemBox ? (
         <div
           className="hi0-action-highlight"
+          data-saltlake="true"
           style={{
             left: `${elemBox.left}%`,
             top: `${elemBox.top}%`,
@@ -512,7 +613,13 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
             height: `${elemBox.height}%`,
             borderColor: accentColor,
           }}
-        />
+        >
+          <span className="hi0-action-highlight__corner hi0-action-highlight__corner--tl" />
+          <span className="hi0-action-highlight__corner hi0-action-highlight__corner--tr" />
+          <span className="hi0-action-highlight__corner hi0-action-highlight__corner--br" />
+          <span className="hi0-action-highlight__corner hi0-action-highlight__corner--bl" />
+          {refBadge ? <span className="hi0-action-highlight__ref">{refBadge}</span> : null}
+        </div>
       ) : null}
 
       {/* 2. SVG trajectory layer for drag & freehand stroke (exact window-local coordinate space) */}
@@ -524,7 +631,7 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
         >
           {showDragTrail && dragFromLocal ? (
             <>
-              {/* Soft glow trail */}
+              {/* Subtle architectural under-glow */}
               <line
                 ref={dragGlowLineRef}
                 x1={dragFromLocal.x}
@@ -532,11 +639,12 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
                 x2={renderCursorLocal.x}
                 y2={renderCursorLocal.y}
                 stroke={accentColor}
-                strokeOpacity="0.24"
-                strokeWidth="6"
+                strokeOpacity="0.16"
+                strokeWidth="4"
                 strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
               />
-              {/* Crisp dashed directional guide */}
+              {/* Crisp 1.5px architectural drag hairline */}
               <line
                 ref={dragGuideLineRef}
                 x1={dragFromLocal.x}
@@ -544,35 +652,36 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
                 x2={renderCursorLocal.x}
                 y2={renderCursorLocal.y}
                 stroke={accentColor}
-                strokeOpacity="0.88"
-                strokeWidth="2.2"
-                strokeDasharray="6 5"
+                strokeOpacity="0.9"
+                strokeWidth="1.6"
+                strokeDasharray="5 4"
                 strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
               />
-              {/* Start anchor halo + dot */}
+              {/* Start anchor halo + crisp salt-ivory dot */}
               <circle
                 cx={dragFromLocal.x}
                 cy={dragFromLocal.y}
-                r="6.5"
+                r="5.5"
                 fill={accentColor}
-                fillOpacity="0.18"
+                fillOpacity="0.16"
               />
               <circle
                 cx={dragFromLocal.x}
                 cy={dragFromLocal.y}
-                r="3.2"
-                fill="#ffffff"
+                r="3"
+                fill={SALTLAKE_PALETTE.halo}
                 stroke={accentColor}
-                strokeWidth="2"
+                strokeWidth="1.75"
               />
               {/* Release anchor dot at end */}
               {dragDone && dragToLocal ? (
                 <circle
                   cx={dragToLocal.x}
                   cy={dragToLocal.y}
-                  r="4"
+                  r="3.5"
                   fill={accentColor}
-                  fillOpacity="0.85"
+                  fillOpacity="0.88"
                 />
               ) : null}
             </>
@@ -585,8 +694,8 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
                 points={strokePathStr}
                 fill="none"
                 stroke={accentColor}
-                strokeOpacity="0.22"
-                strokeWidth="8"
+                strokeOpacity="0.18"
+                strokeWidth="6"
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 strokeDasharray={hasStrokeLength ? strokePolyline.totalLength : undefined}
@@ -598,7 +707,7 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
                 fill="none"
                 stroke={accentColor}
                 strokeOpacity="0.9"
-                strokeWidth="2.6"
+                strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 strokeDasharray={hasStrokeLength ? strokePolyline.totalLength : undefined}
@@ -621,13 +730,14 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
         />
       ) : null}
 
-      {/* 4. Multiplayer-style Agent Cursor + Edge-Aware Pill */}
+      {/* 4. Multiplayer-style Australian Salt Lake 8-State Agent Cursor + Edge-Aware Pill */}
       <div
         ref={cursorRef}
         className="hi0-agent-cursor"
         data-animated={isAnimatedGesture}
         data-ambient={highlight.windowKey === 'stage' ? 'true' : undefined}
         data-dragging={isActivelyDragging}
+        data-saltlake-state={cursorMorphMode === 'static' ? saltLakeState : undefined}
         data-morph-mode={cursorMorphMode !== 'static' ? cursorMorphMode : undefined}
         data-style-family={cursorMorphMode !== 'static' ? cursorStyleFamily : undefined}
         data-task-intent={taskIntent ?? undefined}
@@ -637,21 +747,18 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
         }}
       >
         {cursorMorphMode === 'static' || !taskIntent || !morphMod ? (
-          <svg
-            className="hi0-agent-cursor__arrow"
-            width="20"
-            height="22"
-            viewBox="0 0 20 22"
-            fill="none"
+          <span
+            className="hi0-agent-cursor__saltlake"
+            data-hotspot={saltLakeHotspot}
+            data-state={saltLakeState}
           >
-            <path
-              d="M2.2 1.8L17.4 11.4L10.3 12.7L7.3 19.6L2.2 1.8Z"
-              fill={accentColor}
-              stroke="#ffffff"
-              strokeWidth="1.65"
-              strokeLinejoin="round"
+            <ChromaticRingGlyph
+              state={saltLakeState}
+              palette="saltlake"
+              size={34}
+              burstSeq={clickPulse}
             />
-          </svg>
+          </span>
         ) : isBeaconOnly ? null : (
           <morphMod.AgentCursorHead
             mode={cursorMorphMode}
@@ -679,6 +786,12 @@ export const AgentPointerOverlay = memo(function AgentPointerOverlay({
               </span>
               <span className="hi0-agent-cursor__summary">{shortSummary}</span>
             </>
+          ) : null}
+          {scrollDeltaBadge ? (
+            <span className="hi0-agent-cursor__telemetry">{scrollDeltaBadge}</span>
+          ) : null}
+          {keyBadge ? (
+            <kbd className="hi0-agent-cursor__key">{keyBadge}</kbd>
           ) : null}
         </span>
       </div>
