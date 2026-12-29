@@ -8215,6 +8215,74 @@ test('useLiveDuplexVoice Hub frame protocol sequences: retry on abnormal live.cl
       assert.equal(env.sockets.length, 1, 'Fatal live.error must schedule 0 retries');
     }
 
+    // 5b. Legacy live.error (code: 'missing_api_key') followed by close 4400 -> normalized fatal teardown & settings redirect
+    {
+      const env = setupHarness({ configured: false });
+      const startPromise = env.hook.start();
+      assert.equal(env.sockets.length, 1);
+      env.sockets[0]!.simulateOpen();
+
+      env.sockets[0]!.simulateJsonMessage({
+        type: 'live.error',
+        code: 'missing_api_key',
+        error: 'Configure your Google Gemini API key in Settings before starting Live Voice.',
+      });
+      assert.equal(
+        env.sockets[0]!.closedWith.length,
+        1,
+        'Legacy missing_api_key must tear down immediately via releaseAllResources()',
+      );
+      assert.equal(env.sockets[0]!.onclose, null, 'Legacy missing_api_key must detach nextWs.onclose');
+      assert.equal(
+        env.getOpenSettingsCalls(),
+        1,
+        'Legacy missing_api_key with configured=false must invoke onOpenAgentSettings once',
+      );
+
+      env.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startPromise;
+      assert.equal(env.mic.isStopped(), true, 'Legacy missing_api_key must stop microphone tracks');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(env.sockets.length, 1, 'Legacy missing_api_key must schedule 0 retries');
+      assert.equal(
+        env.getOpenSettingsCalls(),
+        1,
+        'Subsequent 4400 close must not double-invoke onOpenAgentSettings',
+      );
+    }
+
+    // 5c. Direct WebSocket close 4400 without prior fatal live.error -> invokes onOpenAgentSettings only when configured=false
+    {
+      const envUnconfigured = setupHarness({ configured: false });
+      const startPromise = envUnconfigured.hook.start();
+      assert.equal(envUnconfigured.sockets.length, 1);
+      envUnconfigured.sockets[0]!.simulateOpen();
+
+      envUnconfigured.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startPromise;
+      assert.equal(
+        envUnconfigured.getOpenSettingsCalls(),
+        1,
+        'Direct close 4400 with configured=false must invoke onOpenAgentSettings',
+      );
+      assert.equal(envUnconfigured.mic.isStopped(), true, 'Direct close 4400 must stop microphone tracks');
+      await new Promise((r) => setTimeout(r, 900));
+      assert.equal(envUnconfigured.sockets.length, 1, 'Direct close 4400 must schedule 0 retries');
+
+      const envConfigured = setupHarness({ configured: true });
+      const startConfiguredPromise = envConfigured.hook.start();
+      assert.equal(envConfigured.sockets.length, 1);
+      envConfigured.sockets[0]!.simulateOpen();
+
+      envConfigured.sockets[0]!.simulateClose(4400, 'Google Gemini API key not configured');
+      await startConfiguredPromise;
+      assert.equal(
+        envConfigured.getOpenSettingsCalls(),
+        0,
+        'Direct close 4400 with configured=true must not auto-open settings',
+      );
+    }
+
     // 6. Verify hook source passes stored lastLiveErrorRef code/reason into handleWebSocketDisconnect
     //    and clears it on live.ready and releaseAllResources().
     {

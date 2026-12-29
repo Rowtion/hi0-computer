@@ -213,6 +213,7 @@ test('LiveTransportSupervisor retries abnormal WebSocket closes with bounded bac
   assert.equal(isNormalWebSocketCloseCode(1000), true);
   assert.equal(isNormalWebSocketCloseCode(1006), false);
   assert.equal(isFatalLiveErrorCode('gemini_api_key_required'), true);
+  assert.equal(isFatalLiveErrorCode('missing_api_key'), true);
   assert.equal(isFatalLiveErrorCode('transient_upstream_reset'), false);
 
   const scheduled: Array<{ attempt: number; delayMs: number }> = [];
@@ -268,12 +269,32 @@ test('LiveTransportSupervisor retries abnormal WebSocket closes with bounded bac
     'normal_close',
   );
 
-  // 4. Fatal live.error (gemini_api_key_required) skips retries
+  // 4. Fatal live.error (gemini_api_key_required & legacy missing_api_key) skips retries
   supervisor.markFatalError('gemini_api_key_required');
   assert.equal(
     supervisor.handleWebSocketDisconnect({ code: 4400, reason: 'Gemini API key required' }),
     'fatal',
   );
+
+  const legacyMissingKeyRetries: number[] = [];
+  const legacySupervisor = new LiveTransportSupervisor({
+    epoch: 4,
+    maxRetries: 3,
+    retryBaseDelayMs: 25,
+    retryJitterRatio: 0,
+    onScheduleRetry: (info) => legacyMissingKeyRetries.push(info.attempt),
+  });
+  legacySupervisor.markFatalError('missing_api_key');
+  assert.equal(
+    legacySupervisor.handleWebSocketDisconnect({ code: 1011, reason: 'Missing API key' }),
+    'fatal',
+  );
+  assert.deepEqual(
+    legacyMissingKeyRetries,
+    [],
+    'Legacy missing_api_key fatal error must not schedule retries',
+  );
+  legacySupervisor.dispose();
 
   // 5. Disposed supervisor never fires orphan retries
   const orphanFires: number[] = [];
