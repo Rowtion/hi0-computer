@@ -13,6 +13,21 @@ import styles from "./dialog.module.css";
 /** Mirrors the open state so the content can stay mounted while it animates out, and retarget mid-flight if it is reopened or closed early. */
 const OpenContext = createContext<boolean | null>(null);
 
+/** Exposes the mounted DialogContent surface element so nested portals (e.g. DropdownMenu.Portal) stay inside the modal focus and aria-hidden boundary. */
+const DialogPortalContainerContext = createContext<HTMLElement | null>(null);
+
+/** Exposes the active modal OverlayDialog's in-dialog DOM container so child popovers can portal inside DialogPrimitive.Content. */
+const OverlayDialogPortalContext = createContext<HTMLElement | null>(null);
+
+export function useDialogPortalContainer(): HTMLElement | null {
+  return useContext(DialogPortalContainerContext) ?? useContext(OverlayDialogPortalContext);
+}
+
+/** Returns the active OverlayDialog's DialogPrimitive.Content element when mounted inside an OverlayDialog, or null otherwise. */
+export function useOverlayDialogPortalContainer(): HTMLElement | null {
+  return useContext(OverlayDialogPortalContext) ?? useContext(DialogPortalContainerContext);
+}
+
 export function Dialog({ open: openProp, defaultOpen = false, onOpenChange, ...props }: ComponentPropsWithoutRef<typeof DialogPrimitive.Root>) {
   const [uncontrolled, setUncontrolled] = useState(defaultOpen);
   const open = openProp ?? uncontrolled;
@@ -66,15 +81,44 @@ export function DialogContent({
   className,
   closeLabel = "Close dialog",
   onOpenAutoFocus,
+  onCloseAutoFocus,
   onPointerDownOutside,
   ...props
 }: DialogContentProps) {
   const open = useContext(OpenContext);
   const reduced = useReducedMotion();
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   // When the open state last changed. Radix waits for the click before treating a press as outside, and a press on the trigger
   // while the dialog leaves reopens it first, so that press must not close it again.
   const change = useRef({ open, at: 0 });
-  useLayoutEffect(() => { change.current = { open, at: performance.now() }; }, [open]);
+  const wasOpenRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    change.current = { open, at: performance.now() };
+    if (open && !wasOpenRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
+    }
+    wasOpenRef.current = Boolean(open);
+  }, [open]);
+  const closeAutoFocus: DialogContentProps["onCloseAutoFocus"] = event => {
+    onCloseAutoFocus?.(event);
+    if (event.defaultPrevented) return;
+    const target =
+      previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null;
+    previousFocusRef.current = null;
+    if (target) {
+      event.preventDefault();
+      target.focus({ preventScroll: true });
+    }
+  };
   const pressOutside: DialogContentProps["onPointerDownOutside"] = event => {
     const target = (event.detail?.originalEvent?.target ?? event.target) as Element | null;
     if (target?.closest?.(".hi0-overlay-drag-strip")) {
@@ -136,7 +180,11 @@ export function DialogContent({
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
       {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-      <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>{inner}</DialogPrimitive.Content>
+      <DialogPrimitive.Content {...props} ref={setPortalContainer} onOpenAutoFocus={openAutoFocus} onCloseAutoFocus={closeAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>
+        <DialogPortalContainerContext.Provider value={portalContainer}>
+          {inner}
+        </DialogPortalContainerContext.Provider>
+      </DialogPrimitive.Content>
     </>,
   );
   const isFullscreen = layout === "fullscreen";
@@ -146,15 +194,18 @@ export function DialogContent({
       <>
         {showOverlay ? <DialogPrimitive.Overlay asChild forceMount><m.div className={overlayClasses} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: reduced ? fade : leave }} transition={reduced ? fade : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}/></DialogPrimitive.Overlay> : null}
         {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-        <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
+        <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onCloseAutoFocus={closeAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
+            ref={setPortalContainer}
             className={classes}
             initial={reduced || isFullscreen ? { opacity: 0 } : { opacity: 0, y: 8, scale: .96 }}
             animate={isFullscreen ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
             exit={reduced || isFullscreen ? { opacity: 0, transition: fade } : { opacity: 0, y: 4, scale: .98, transition: leave }}
             transition={reduced || isFullscreen ? fade : { default: motionTokens.spring.smooth, opacity: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.enter] } }}
           >
-            {inner}
+            <DialogPortalContainerContext.Provider value={portalContainer}>
+              {inner}
+            </DialogPortalContainerContext.Provider>
           </m.div>
         </DialogPrimitive.Content>
       </>,
@@ -202,6 +253,7 @@ export function OverlayDialog({
   const change = useRef({ open, at: 0 });
   const wasOpenRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     change.current = { open, at: performance.now() };
@@ -240,24 +292,27 @@ export function OverlayDialog({
   };
 
   const content = (
-    <DialogPrimitive.Content
-      {...props}
-      aria-modal={modal ? true : undefined}
-      onOpenAutoFocus={onOpenAutoFocus}
-      onCloseAutoFocus={handleCloseAutoFocus}
-      onPointerDownOutside={handlePointerDownOutside}
-      asChild={asChild}
-      forceMount={forceMount}
-    >
-      {children}
-    </DialogPrimitive.Content>
+    <OverlayDialogPortalContext.Provider value={portalContainer}>
+      <DialogPrimitive.Content
+        {...props}
+        ref={setPortalContainer}
+        aria-modal={modal ? true : undefined}
+        onOpenAutoFocus={onOpenAutoFocus}
+        onCloseAutoFocus={handleCloseAutoFocus}
+        onPointerDownOutside={handlePointerDownOutside}
+        asChild={asChild}
+        forceMount={forceMount}
+      >
+        {children}
+      </DialogPrimitive.Content>
+    </OverlayDialogPortalContext.Provider>
   );
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={modal}>
       <AnimatePresence>
         {open ? (
-          typeof document === "undefined" ? (
+          typeof document === "undefined" || !document.body ? (
             content
           ) : (
             <DialogPrimitive.Portal key="overlay-dialog" container={container} forceMount={forceMount}>

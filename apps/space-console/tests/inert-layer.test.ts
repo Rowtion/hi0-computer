@@ -565,3 +565,284 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
   assert.match(stageCss, /\.hi0-spirit-orb-cluster:focus-within\s+\.hi0-spirit-orb-kbd-trigger/);
   assert.match(stageCss, /\.hi0-spirit-orb-kbd-trigger:focus-visible/);
 });
+
+test('Hi0ShellRail applies InertLayer attributes when receded, disables surface pointer-events in CSS, and ejects trapped focus', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { Hi0ShellRail } = await import('../src/managed-agent/Hi0ShellRail');
+  const { syncInertSubtree } = await import('../src/ui/a11y-primitives');
+
+  const railProps = {
+    visible: true,
+    artifactsLibraryOpen: false,
+    onToggleArtifactsLibrary: () => undefined,
+    onToggleLaunchpad: () => undefined,
+    onOpenControlCenter: () => undefined,
+  };
+
+  const recededRailHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0ShellRail, { ...railProps, receded: true }),
+    ),
+  );
+  assert.match(
+    recededRailHtml,
+    /<nav\b[^>]*class="hi0-m3-rail"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+
+  const activeRailHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(Hi0ShellRail, { ...railProps, receded: false }),
+    ),
+  );
+  assert.match(activeRailHtml, /<nav\b[^>]*class="hi0-m3-rail"/);
+  assert.doesNotMatch(activeRailHtml, /<nav\b[^>]*class="hi0-m3-rail"[^>]*\binert\b/);
+  assert.doesNotMatch(activeRailHtml, /<nav\b[^>]*class="hi0-m3-rail"[^>]*aria-hidden="true"/);
+
+  const railCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-shell-rail.css'),
+    'utf8',
+  );
+  assert.match(
+    railCss,
+    /\.hi0-m3-rail\[data-receded='true'\]\s+\.hi0-m3-rail__surface\s*\{[^}]*pointer-events:\s*none;/,
+  );
+
+  // DOM focus ejection: receding rail ejects focus from rail button to #hi0-main-content before setting inert
+  const { doc, makeEl, events } = createFakeDom();
+  const mainEl = makeEl('main', { id: 'hi0-main-content', tabIndex: '-1' });
+  const navEl = makeEl('nav', { id: 'hi0-shell-rail', parent: mainEl });
+  const destBtn = makeEl('button', { id: 'rail-dest-btn', parent: navEl });
+
+  destBtn.focus();
+  events.length = 0;
+
+  syncInertSubtree(navEl as unknown as HTMLElement, true);
+  assert.equal(navEl.inert, true);
+  assert.equal(navEl.getAttribute('aria-hidden'), 'true');
+  assert.equal(doc.activeElement, mainEl);
+  assert.deepEqual(events, ['focus:hi0-main-content', 'setAttribute:inert:hi0-shell-rail']);
+
+  syncInertSubtree(navEl as unknown as HTMLElement, false);
+  assert.equal(navEl.inert, false);
+  assert.equal(navEl.hasAttribute('inert'), false);
+  assert.equal(navEl.getAttribute('aria-hidden'), null);
+});
+
+test('DesktopWindowsCard applies InertLayer attributes when receded and ejects trapped focus', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DesktopWindowsCard } = await import('../src/components/DesktopWindowsCard');
+  const { syncInertSubtree } = await import('../src/ui/a11y-primitives');
+
+  const cardProps = {
+    visible: true,
+    items: [
+      {
+        id: 'win_1',
+        kind: 'browser-tab' as const,
+        title: 'Docs Tab',
+        url: 'https://example.com/docs',
+        appId: 'browser',
+      },
+      {
+        id: 'win_2',
+        kind: 'deliverable' as const,
+        title: 'Summary Report',
+        appId: 'deliverable',
+      },
+    ],
+    onRestoreItem: () => undefined,
+    onCloseItem: () => undefined,
+  };
+
+  const recededCardHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(DesktopWindowsCard, { ...cardProps, receded: true }),
+    ),
+  );
+  assert.match(
+    recededCardHtml,
+    /<aside\b[^>]*class="hi0-desktop-windows-card"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+
+  const activeCardHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(DesktopWindowsCard, { ...cardProps, receded: false }),
+    ),
+  );
+  assert.match(activeCardHtml, /<aside\b[^>]*class="hi0-desktop-windows-card"/);
+  assert.doesNotMatch(
+    activeCardHtml,
+    /<aside\b[^>]*class="hi0-desktop-windows-card"[^>]*\binert\b/,
+  );
+  assert.doesNotMatch(
+    activeCardHtml,
+    /<aside\b[^>]*class="hi0-desktop-windows-card"[^>]*aria-hidden="true"/,
+  );
+
+  // DOM focus ejection: receding card ejects focus from restore/close button before setting inert
+  const { doc, makeEl, events } = createFakeDom();
+  const mainEl = makeEl('main', { id: 'hi0-main-content', tabIndex: '-1' });
+  const asideEl = makeEl('aside', { id: 'desktop-windows-card', parent: mainEl });
+  const restoreBtn = makeEl('button', { id: 'restore-window-btn', parent: asideEl });
+
+  restoreBtn.focus();
+  events.length = 0;
+
+  syncInertSubtree(asideEl as unknown as HTMLElement, true);
+  assert.equal(asideEl.inert, true);
+  assert.equal(asideEl.getAttribute('aria-hidden'), 'true');
+  assert.equal(doc.activeElement, mainEl);
+  assert.deepEqual(events, ['focus:hi0-main-content', 'setAttribute:inert:desktop-windows-card']);
+
+  syncInertSubtree(asideEl as unknown as HTMLElement, false);
+  assert.equal(asideEl.inert, false);
+  assert.equal(asideEl.hasAttribute('inert'), false);
+  assert.equal(asideEl.getAttribute('aria-hidden'), null);
+});
+
+test('RightCompanionDrawer applies InertLayer attributes when closed and ejects trapped focus to handle or workspace landmark', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { RightCompanionDrawer } = await import('../src/managed-agent/RightCompanionDrawer');
+  const { syncInertSubtree } = await import('../src/ui/a11y-primitives');
+
+  const drawerProps = {
+    visible: true,
+    configured: true,
+    session: null,
+    streaming: null,
+    onOpenChange: () => undefined,
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+  };
+
+  const closedDrawerHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(RightCompanionDrawer, { ...drawerProps, open: false }),
+    ),
+  );
+  assert.match(closedDrawerHtml, /<button\b[^>]*class="hi0-companion-handle"/);
+  assert.doesNotMatch(closedDrawerHtml, /class="hi0-companion-handle"[^>]*\binert\b/);
+  assert.match(
+    closedDrawerHtml,
+    /<aside\b[^>]*class="hi0-companion-sheet"[^>]*data-open="false"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+  assert.match(closedDrawerHtml, /class="hi0-companion-sheet__close"/);
+
+  const openDrawerHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(RightCompanionDrawer, { ...drawerProps, open: true }),
+    ),
+  );
+  assert.match(
+    openDrawerHtml,
+    /<aside\b[^>]*class="hi0-companion-sheet"[^>]*data-open="true"/,
+  );
+  assert.doesNotMatch(openDrawerHtml, /<aside\b[^>]*class="hi0-companion-sheet"[^>]*\binert\b/);
+  assert.doesNotMatch(
+    openDrawerHtml,
+    /<aside\b[^>]*class="hi0-companion-sheet"[^>]*aria-hidden="true"/,
+  );
+
+  // DOM focus ejection with internal handle fallback
+  {
+    const { doc, makeEl, events } = createFakeDom();
+    const mainEl = makeEl('main', { id: 'hi0-main-content', tabIndex: '-1' });
+    const handleBtn = makeEl('button', { id: 'companion-handle', parent: mainEl });
+    const sheetEl = makeEl('aside', { id: 'companion-sheet', parent: mainEl });
+    const closeBtn = makeEl('button', { id: 'companion-close', parent: sheetEl });
+
+    closeBtn.focus();
+    events.length = 0;
+
+    syncInertSubtree(
+      sheetEl as unknown as HTMLElement,
+      true,
+      handleBtn as unknown as HTMLElement,
+    );
+    assert.equal(sheetEl.inert, true);
+    assert.equal(sheetEl.getAttribute('aria-hidden'), 'true');
+    assert.equal(doc.activeElement, handleBtn);
+    assert.deepEqual(events, ['focus:companion-handle', 'setAttribute:inert:companion-sheet']);
+  }
+
+  // DOM focus ejection without internal handle (hideHandle=true falls back to #hi0-main-content)
+  {
+    const { doc, makeEl, events } = createFakeDom();
+    const mainEl = makeEl('main', { id: 'hi0-main-content', tabIndex: '-1' });
+    const sheetEl = makeEl('aside', { id: 'companion-sheet', parent: mainEl });
+    const closeBtn = makeEl('button', { id: 'companion-close', parent: sheetEl });
+
+    closeBtn.focus();
+    events.length = 0;
+
+    syncInertSubtree(sheetEl as unknown as HTMLElement, true);
+    assert.equal(sheetEl.inert, true);
+    assert.equal(sheetEl.getAttribute('aria-hidden'), 'true');
+    assert.equal(doc.activeElement, mainEl);
+    assert.deepEqual(events, ['focus:hi0-main-content', 'setAttribute:inert:companion-sheet']);
+  }
+});
+
+test('Hi0WorkspaceStrip applies InertLayer attributes when receded and clears them when active', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const taskDesktops = [
+    {
+      id: 'task_inert_1',
+      agentId: 'default',
+      title: 'Workspace Task',
+      status: 'running' as const,
+      provider: 'gemini' as const,
+      model: 'gemini-3-pro',
+      createdAt: 1_766_000_000_000,
+      updatedAt: 1_766_000_001_000,
+      sessionKind: 'task' as const,
+      desktopSlot: 1,
+    },
+  ];
+
+  const recededHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: true,
+      activeDesktopId: 'task_inert_1',
+      taskDesktops,
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(
+    recededHtml,
+    /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: false,
+      activeDesktopId: 'task_inert_1',
+      taskDesktops,
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"/);
+  assert.doesNotMatch(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*\binert\b/);
+  assert.doesNotMatch(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*aria-hidden="true"/);
+});

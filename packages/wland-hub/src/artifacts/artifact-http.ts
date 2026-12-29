@@ -1,17 +1,19 @@
 import { createReadStream, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname } from 'node:path';
+import { posix } from 'node:path';
 import { pipeline } from 'node:stream';
+import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
 import { ArtifactDbError, type ArtifactDbBatchOp, type ArtifactDbManager, type ArtifactDbQuery, type ArtifactDbTxReadCheck } from './artifact-db.js';
 import { isTranspilableArtifactScript, transformArtifactScript } from './artifact-jsx.js';
 import {
-  ARTIFACT_CONTENT_SIGNAL,
   ARTIFACT_REFERENCE_ALIAS,
   ARTIFACT_REFERENCE_FILE,
   acceptsMarkdown,
   injectAgentReferenceMetadataIntoHtml,
+  sendArtifactMarkdownResponse,
   type ResolvedAgentReference,
 } from './artifact-reference.js';
 import { injectArtifactRuntime } from './artifact-runtime-client.js';
@@ -21,6 +23,7 @@ import {
   cleanArtifactRelPath,
   isValidArtifactId,
   type ArtifactBackendCapabilityConfig,
+  type ArtifactFileSpec,
   type ArtifactStore,
 } from './artifact-store.js';
 
@@ -58,94 +61,101 @@ const MAX_UPLOAD_BODY = 22 * 1024 * 1024;
 const MAX_SAMPLE_CALLS_PER_MINUTE = 30;
 const MAX_PUBLISH_CALLS_PER_MINUTE = 30;
 
-function lookupStaticMime(filePath: string): string {
-  switch (extname(filePath).toLowerCase()) {
-    case '.html':
-    case '.htm':
-      return 'text/html; charset=utf-8';
-    case '.css':
-      return 'text/css; charset=utf-8';
-    case '.js':
-    case '.mjs':
-    case '.jsx':
-    case '.ts':
-    case '.tsx':
-      return 'text/javascript; charset=utf-8';
-    case '.json':
-    case '.map':
-      return 'application/json; charset=utf-8';
-    case '.wgsl':
-    case '.glsl':
-    case '.vert':
-    case '.frag':
-    case '.vs':
-    case '.fs':
-    case '.obj':
-    case '.mtl':
-    case '.txt':
-      return 'text/plain; charset=utf-8';
-    case '.md':
-      return 'text/markdown; charset=utf-8';
-    case '.csv':
-      return 'text/csv; charset=utf-8';
-    case '.xml':
-      return 'application/xml; charset=utf-8';
-    case '.glb':
-      return 'model/gltf-binary';
-    case '.gltf':
-      return 'model/gltf+json; charset=utf-8';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.webp':
-      return 'image/webp';
-    case '.avif':
-      return 'image/avif';
-    case '.gif':
-      return 'image/gif';
-    case '.ico':
-      return 'image/x-icon';
-    case '.woff':
-      return 'font/woff';
-    case '.woff2':
-      return 'font/woff2';
-    case '.ttf':
-      return 'font/ttf';
-    case '.otf':
-      return 'font/otf';
-    case '.wasm':
-      return 'application/wasm';
-    case '.pdf':
-      return 'application/pdf';
-    case '.mp4':
-      return 'video/mp4';
-    case '.webm':
-      return 'video/webm';
-    case '.mp3':
-      return 'audio/mpeg';
-    case '.wav':
-      return 'audio/wav';
-    case '.ogg':
-    case '.oga':
-    case '.opus':
-      return 'audio/ogg';
-    case '.m4a':
-    case '.aac':
-      return 'audio/mp4';
-    case '.flac':
-      return 'audio/flac';
-    case '.bin':
-    case '.hdr':
-    case '.exr':
-    case '.ktx2':
-    case '.dds':
-    default:
-      return 'application/octet-stream';
+const BACKEND_RUNTIME_EXTENSIONS = new Set([
+  '.py',
+  '.pyw',
+  '.pyc',
+  '.pyo',
+  '.pth',
+  '.so',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.node',
+  '.sh',
+]);
+
+const BACKEND_RUNTIME_BASENAMES = new Set(['package.json']);
+
+function isProtectedBackendPublishPath(cleanPath: string, canonicalBackendEntry: string): boolean {
+  const cleanLower = cleanPath.toLowerCase();
+  const entryLower = canonicalBackendEntry.toLowerCase();
+  if (cleanLower === entryLower) return true;
+
+  const entryDir = posix.dirname(entryLower);
+  if (entryDir !== '.' && (cleanLower === entryDir || cleanLower.startsWith(`${entryDir}/`))) {
+    return true;
   }
+
+  const base = posix.basename(cleanLower);
+  if (BACKEND_RUNTIME_BASENAMES.has(base)) return true;
+
+  const ext = posix.extname(base);
+  if (ext && BACKEND_RUNTIME_EXTENSIONS.has(ext)) return true;
+
+  return false;
+}
+
+function sanitizeSelfPublishFileSpec(
+  rawSpec: unknown,
+): { ok: true; spec: ArtifactFileSpec } | { ok: false; error: string } {
+  if (rawSpec === null) {
+    return { ok: true, spec: null };
+  }
+  if (typeof rawSpec === 'string') {
+    return { ok: true, spec: rawSpec };
+  }
+  if (typeof rawSpec !== 'object' || Array.isArray(rawSpec)) {
+    return {
+      ok: false,
+      error: 'Self-publish file values must be a string, { text }, { content }, { delete: true }, or null.',
+    };
+  }
+
+  const rec = rawSpec as Record<string, unknown>;
+  const keys = Object.keys(rec);
+
+  if (keys.length === 1 && keys[0] === 'delete' && rec.delete === true) {
+    return { ok: true, spec: { delete: true } };
+  }
+  if (keys.length === 1 && keys[0] === 'text' && typeof rec.text === 'string') {
+    return { ok: true, spec: { text: rec.text } };
+  }
+  if (
+    typeof rec.content === 'string' &&
+    keys.every((k) => k === 'content' || k === 'ifMatch') &&
+    (rec.ifMatch === undefined || rec.ifMatch === null || typeof rec.ifMatch === 'string')
+  ) {
+    return {
+      ok: true,
+      spec:
+        rec.ifMatch !== undefined
+          ? { content: rec.content, ifMatch: rec.ifMatch }
+          : { content: rec.content },
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Self-publish file values must be a string, { text }, { content }, { delete: true }, or null.',
+  };
+}
+
+function normalizeBaseMimeType(mimeType: string): string {
+  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
+}
+
+function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
+  const base = normalizeBaseMimeType(mimeType);
+  return (
+    base === 'image/svg+xml' ||
+    base === 'application/xml' ||
+    base === 'application/xhtml+xml' ||
+    base === 'text/xml'
+  );
 }
 
 function sendJsonResponse(
@@ -322,7 +332,17 @@ export class ArtifactHttpController {
       return true;
     }
 
-    this.handleArtifactFile(req, res, url, parsedRef, subPath || ARTIFACT_PAGE_FILE);
+    void this.handleArtifactFile(req, res, url, parsedRef, subPath || ARTIFACT_PAGE_FILE).catch((err) => {
+      if (!res.headersSent) {
+        sendJsonResponse(res, 500, {
+          ok: false,
+          code: 'upstream_error',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
+      }
+    });
     return true;
   }
 
@@ -408,32 +428,26 @@ export class ArtifactHttpController {
     ref: { id: string; version?: number },
     resolved: ResolvedAgentReference,
   ): void {
-    const buf = Buffer.from(resolved.markdown, 'utf8');
-    res.writeHead(200, {
-      'Content-Type': 'text/markdown; charset=utf-8',
-      'Content-Length': String(buf.byteLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'X-Markdown-Tokens': String(resolved.tokens),
-      'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-      'X-Hi0-Agent-Reference': resolved.explicit ? 'authored' : 'synthesized',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${resolved.version}-md"`,
+    sendArtifactMarkdownResponse(res, method, resolved, {
+      cacheControl: ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+      vary: 'Accept, Sec-Fetch-Mode',
+      corsOrigin: '*',
+      etag: `"${ref.id}-v${resolved.version}-md"`,
+      securityHeaders: {
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+      },
     });
-    if (method === 'HEAD') res.end();
-    else res.end(buf);
   }
 
-  private handleArtifactFile(
+  private async handleArtifactFile(
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
     ref: { id: string; version?: number },
     relPath: string,
-  ): void {
+  ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
       sendJsonResponse(res, 405, { ok: false, error: 'Method not allowed' });
@@ -457,9 +471,9 @@ export class ArtifactHttpController {
       return;
     }
 
-    const read = this.deps.store.readVersionFile(ref.id, ref.version, relPath);
-    if (!read.ok) {
-      sendJsonResponse(res, 404, { ok: false, error: read.error });
+    const resolved = await this.deps.store.resolveVersionFileAsync(ref.id, ref.version, relPath);
+    if (!resolved.ok) {
+      sendJsonResponse(res, 404, { ok: false, error: resolved.error });
       return;
     }
 
@@ -469,19 +483,40 @@ export class ArtifactHttpController {
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
     const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
 
+    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
+    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
+
     const isHtml =
       relPath === ARTIFACT_PAGE_FILE ||
       lowerRel.endsWith('.html') ||
       lowerRel.endsWith('.htm');
 
-    let payloadBuf = read.data;
-    let contentType = lookupStaticMime(relPath);
+    const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+        'Content-Length': String(contentLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
+        'Vary': 'Accept, Sec-Fetch-Mode',
+        'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'ETag': `"${ref.id}-v${resolved.version.n}"`,
+      };
+      if (isActiveXmlOrSvgMimeType(contentType)) {
+        headers['Content-Security-Policy'] =
+          `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+      } else if (extraAncestors.length > 0) {
+        headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
+      }
+      return headers;
+    };
 
     if (isHtml) {
-      let htmlOut = read.data.toString('utf8');
+      let htmlOut = await readFile(resolved.absPath, 'utf8');
       // Embed Dual-Surface discovery link + non-executable Markdown reference on the entry page
       if (relPath === ARTIFACT_PAGE_FILE && this.deps.getAgentReference) {
-        const resolvedRef = this.deps.getAgentReference(ref.id, read.version.n);
+        const resolvedRef = this.deps.getAgentReference(ref.id, resolved.version.n);
         if (resolvedRef) {
           htmlOut = injectAgentReferenceMetadataIntoHtml(htmlOut, {
             referenceMd: resolvedRef.markdown,
@@ -499,24 +534,34 @@ export class ArtifactHttpController {
         const apiBase = `/a/${ref.version ? `${ref.id}@${ref.version}` : ref.id}/_api`;
         htmlOut = injectArtifactRuntime(htmlOut, {
           artifactId: ref.id,
-          version: read.version.n,
+          version: resolved.version.n,
           apiBase,
           pageToken: this.deps.store.mintPageToken(ref.id),
-          capabilities: read.version.capabilities ?? {},
+          capabilities: resolved.version.capabilities ?? {},
           theme: effectiveTheme,
         });
       }
-      payloadBuf = Buffer.from(htmlOut, 'utf8');
-      contentType = 'text/html; charset=utf-8';
-    } else if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
-      const cacheKey = `${ref.id}@${read.version.n}:${relPath}`;
-      const cachedJs = this.transpiledScriptCache.get(cacheKey);
-      if (cachedJs) {
+      const payloadBuf = Buffer.from(htmlOut, 'utf8');
+      const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
+      headers['Content-Security-Policy'] =
+        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
+      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+
+      res.writeHead(200, headers);
+      if (method === 'HEAD') res.end();
+      else res.end(payloadBuf);
+      return;
+    }
+
+    if (isTranspilableArtifactScript(relPath) && url.searchParams.get('raw') !== '1') {
+      const cacheKey = `${ref.id}@${resolved.version.n}:${relPath}`;
+      let payloadBuf = this.transpiledScriptCache.get(cacheKey);
+      if (payloadBuf) {
         this.transpiledScriptCache.delete(cacheKey);
-        this.transpiledScriptCache.set(cacheKey, cachedJs);
-        payloadBuf = cachedJs;
+        this.transpiledScriptCache.set(cacheKey, payloadBuf);
       } else {
-        const compiled = transformArtifactScript(relPath, read.data.toString('utf8'));
+        const sourceText = await readFile(resolved.absPath, 'utf8');
+        const compiled = transformArtifactScript(relPath, sourceText);
         if (!compiled.ok) {
           sendJsonResponse(res, 422, { ok: false, error: compiled.error });
           return;
@@ -528,32 +573,24 @@ export class ArtifactHttpController {
         }
         this.transpiledScriptCache.set(cacheKey, payloadBuf);
       }
-      contentType = 'text/javascript; charset=utf-8';
+      const headers = buildHeaders('text/javascript; charset=utf-8', payloadBuf.byteLength);
+      res.writeHead(200, headers);
+      if (method === 'HEAD') res.end();
+      else res.end(payloadBuf);
+      return;
     }
 
-    const headers: Record<string, string> = {
-      'Content-Type': contentType,
-      'Content-Length': String(payloadBuf.byteLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${read.version.n}"`,
-    };
-
-    if (isHtml) {
-      const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
-      const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
-      headers['Content-Security-Policy'] =
-        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
-      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
-    }
-
+    const headers = buildHeaders(lookupArtifactMime(relPath), resolved.size);
     res.writeHead(200, headers);
-    if (method === 'HEAD') res.end();
-    else res.end(payloadBuf);
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+    pipeline(createReadStream(resolved.absPath), res, (err) => {
+      if (err && !res.destroyed) {
+        res.destroy();
+      }
+    });
   }
 
   private async handleApi(
@@ -564,7 +601,7 @@ export class ArtifactHttpController {
     apiPath: string,
   ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const meta = this.deps.store.get(ref.id);
+    const meta = await this.deps.store.getAsync(ref.id);
     const ver = meta ? this.deps.store.getVersion(meta, ref.version) : null;
     if (!meta || !ver) {
       sendJsonResponse(res, 404, { ok: false, code: 'revoked', error: 'Artifact not found' });
@@ -801,36 +838,93 @@ export class ArtifactHttpController {
         return;
       }
       try {
-        // Security: page self-publish cannot overwrite declared backend entry script!
-        const backendEntry =
-          caps.backend && typeof caps.backend === 'object'
-            ? (caps.backend as ArtifactBackendCapabilityConfig).entry
-            : null;
-        const normalizedBackendEntry = backendEntry
-          ? cleanArtifactRelPath(backendEntry, true)?.toLowerCase() ?? null
+        // Security: canonicalize self-publish file paths, reject unsafe file specs,
+        // and block backend script / runtime module modifications when caps.backend is enabled.
+        const hasBackend = Boolean(caps.backend && typeof caps.backend === 'object');
+        const rawBackendEntry = hasBackend
+          ? (caps.backend as ArtifactBackendCapabilityConfig).entry
           : null;
-        if (normalizedBackendEntry && body.files && typeof body.files === 'object') {
-          for (const k of Object.keys(body.files as Record<string, unknown>)) {
-            const cleanKey = cleanArtifactRelPath(k, true)?.toLowerCase() ?? null;
-            if (!cleanKey || cleanKey === normalizedBackendEntry) {
-              sendJsonResponse(res, 403, {
+        const canonicalBackendEntry =
+          typeof rawBackendEntry === 'string' ? cleanArtifactRelPath(rawBackendEntry) : null;
+
+        let sanitizedFiles: Record<string, ArtifactFileSpec> | undefined;
+        if (body.files !== undefined) {
+          if (!body.files || typeof body.files !== 'object' || Array.isArray(body.files)) {
+            sendJsonResponse(res, 400, {
+              ok: false,
+              code: 'invalid_content',
+              error: 'files must be a JSON object mapping relative paths to file contents.',
+            });
+            return;
+          }
+          if (hasBackend && !canonicalBackendEntry) {
+            sendJsonResponse(res, 403, {
+              ok: false,
+              code: 'not_granted',
+              error: 'Page cannot modify files when backend capability configuration is invalid.',
+            });
+            return;
+          }
+
+          sanitizedFiles = Object.create(null) as Record<string, ArtifactFileSpec>;
+          const seenLower = new Set<string>();
+          for (const [rawKey, rawSpec] of Object.entries(body.files as Record<string, unknown>)) {
+            if (rawKey === '__proto__' || rawKey === 'constructor' || rawKey === 'prototype') {
+              sendJsonResponse(res, 400, {
                 ok: false,
-                code: 'not_granted',
-                error: 'Page cannot modify its own backend handler script.',
+                code: 'invalid_content',
+                error: `Invalid file key: "${rawKey}".`,
               });
               return;
             }
+            const allowIndex = rawKey.trim().toLowerCase() === ARTIFACT_PAGE_FILE;
+            const cleanKey = cleanArtifactRelPath(rawKey, allowIndex);
+            if (!cleanKey) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: `Invalid file path: "${rawKey}".`,
+              });
+              return;
+            }
+            if (canonicalBackendEntry && isProtectedBackendPublishPath(cleanKey, canonicalBackendEntry)) {
+              sendJsonResponse(res, 403, {
+                ok: false,
+                code: 'not_granted',
+                error: 'Page cannot modify its own backend handler script or runtime files.',
+              });
+              return;
+            }
+            const cleanLower = cleanKey.toLowerCase();
+            if (seenLower.has(cleanLower)) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: `Duplicate or case-colliding file path: "${rawKey}".`,
+              });
+              return;
+            }
+            seenLower.add(cleanLower);
+
+            const checkedSpec = sanitizeSelfPublishFileSpec(rawSpec);
+            if (!checkedSpec.ok) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: checkedSpec.error,
+              });
+              return;
+            }
+            sanitizedFiles[cleanKey] = checkedSpec.spec;
           }
         }
-        const pub = this.deps.store.publish({
+        const pub = await this.deps.store.publishAsync({
           id: ref.id,
           baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
-          files:
-            body.files && typeof body.files === 'object'
-              ? (body.files as Record<string, string>)
-              : undefined,
+          files: sanitizedFiles,
           agent: 'page',
+          allowExternalRefs: false,
           label: 'Saved from page',
         });
         this.notifyVersionPublished(ref.id, pub.version.n);

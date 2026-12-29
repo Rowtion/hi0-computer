@@ -31,6 +31,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  InertLayer,
   OverlayDialog,
   StatusBadge,
   ToggleButton,
@@ -45,6 +46,7 @@ import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
+import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
   IntelligentUiActionProvider,
@@ -73,7 +75,7 @@ import {
   buildAuthenticatedArtifactThumbUrl,
   getArtifactsListSnapshot,
   notifyArtifactsChanged,
-  useArtifactsList,
+  useArtifactsListState,
 } from './artifacts/artifacts-list-store';
 import { useDesktopCustomization } from './managed-agent/useDesktopCustomization';
 import {
@@ -135,6 +137,7 @@ import { classifyWorkspaceFile, isImageFile } from './lib/file-types';
 import type { OnboardingSetupStep, ThemePreference } from './onboarding/Hi0Onboarding';
 import {
   evaluateAbyssBootstrapPoll,
+  shouldPersistOnboardingCompletion,
   shouldPersistOnboardingOnPhaseChange,
   stripOnboardingQueryParam,
   type VoiceBootstrapPhase,
@@ -686,17 +689,31 @@ export function App() {
     if (quickLookPath) setQuickLookMounted(true);
   }, [quickLookPath]);
 
-  const artifactsList = useArtifactsList();
+  const artifactsListState = useArtifactsListState();
+  const artifactsList = artifactsListState.items;
   const [activeArtifactWorkbench, setActiveArtifactWorkbench] = useState<{
     artifactId: string;
     title?: string;
     previewUrl?: string | null;
   } | null>(null);
+  const [artifactWorkbenchMounted, setArtifactWorkbenchMounted] = useState(false);
+  const artifactWorkbenchReturnFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (activeArtifactWorkbench) setArtifactWorkbenchMounted(true);
+  }, [activeArtifactWorkbench]);
 
   const openArtifactWorkbench = useCallback(
     (artifactId: string, meta?: { title?: string; previewUrl?: string | null }) => {
       const cleanId = artifactId.trim();
       if (!cleanId) return;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      artifactWorkbenchReturnFocusRef.current =
+        activeEl instanceof HTMLElement &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement
+          ? activeEl
+          : null;
       wlandRef.current?.input.blur();
       setLauncherOpen(false);
       setSearchQuery('');
@@ -842,7 +859,18 @@ export function App() {
   const [activeDesktopId, setActiveDesktopId] = useState<'home' | string>('home');
   const [desktopViewMode, setDesktopViewMode] = useState<'artifact' | 'stage'>('artifact');
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
+  const [artifactsLibraryMounted, setArtifactsLibraryMounted] = useState(false);
+
+  useEffect(() => {
+    if (artifactsLibraryOpen) setArtifactsLibraryMounted(true);
+  }, [artifactsLibraryOpen]);
   const [companionDrawerOpen, setCompanionDrawerOpen] = useState(false);
+  const [companionDrawerMounted, setCompanionDrawerMounted] = useState(false);
+  useEffect(() => {
+    if (companionDrawerOpen) {
+      setCompanionDrawerMounted(true);
+    }
+  }, [companionDrawerOpen]);
   const [imFocusInputSeq, setImFocusInputSeq] = useState(0);
   const [imPrefillDraft, setImPrefillDraft] = useState<{ text: string; seq: number } | null>(null);
   const autoOpenedArtifactVersionKeysRef = useRef<Set<string>>(new Set());
@@ -1109,6 +1137,7 @@ export function App() {
   const [resuming, setResuming] = useState(false);
   const [onboardingDefaultDir, setOnboardingDefaultDir] = useState<string | null>(null);
   const [spaceInitialized, setSpaceInitialized] = useState(false);
+  const spaceInitializedRef = useRef(false);
   const [desktopRevealing, setDesktopRevealing] = useState(false);
   const autoConnectPromptedRef = useRef(false);
 
@@ -1284,6 +1313,7 @@ export function App() {
       if (cancelled || !data?.ok) return;
       if (data.spaceDir) setHubWorkspaceDir(data.spaceDir);
       const initialized = Boolean(data.initialized);
+      spaceInitializedRef.current = initialized;
       setSpaceInitialized(initialized);
       if (!initialized) {
         setOnboardingDefaultDir(data.defaultSpaceDir || data.spaceDir);
@@ -3266,7 +3296,7 @@ export function App() {
   );
 
   const filteredLauncherApps = useMemo(() => {
-    const base = filterLauncherApps(apps, 'all', searchQuery);
+    const base = filterLauncherApps(apps, searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
     const settingsTitle = t('catalog.app.settings');
@@ -3333,6 +3363,23 @@ export function App() {
     setOsOnboardingOpen(true);
     void refreshStatus();
   }, [refreshStatus, setOsOnboardingOpen]);
+
+  const handleOpenAgentSettingsFromOrb = useCallback(() => {
+    if (voiceBootstrapPhaseRef.current !== 'inactive') {
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+        onboardingWakeExitTimerRef.current = null;
+      }
+      spiritOrbDockRef.current?.stopBootstrapVoice();
+      voiceBootstrapPhaseRef.current = 'inactive';
+      setVoiceBootstrapPhase('inactive');
+    }
+    if (managedAgent.configured) {
+      openSettingsAt('agent');
+    } else {
+      openOnboardingSetup('login');
+    }
+  }, [managedAgent.configured, openOnboardingSetup, openSettingsAt]);
 
   // Track real runtime readiness while in Act 1 (`abyss`) via pushed `/ws/control` readiness
   // events (with `/api/system/bootstrap` HTTP polling as fallback when disconnected) so
@@ -3492,6 +3539,7 @@ export function App() {
 
   const handleStartVoiceBootstrap = useCallback(
     (opts: { runtimeReady: boolean; silent?: boolean; skipLiveVoice?: boolean }) => {
+      if (!spaceInitializedRef.current) return;
       const readyNow = Boolean(opts.runtimeReady || waylandReady);
       setVoiceBootstrapRuntime({ ready: readyNow, percent: readyNow ? 100 : 12 });
       setOnboardingStepReq((prev) => ({ ...prev, reconfigure: false }));
@@ -3515,6 +3563,7 @@ export function App() {
       onboardingWakeExitTimerRef.current = window.setTimeout(
         () => {
           onboardingWakeExitTimerRef.current = null;
+          if (!spaceInitializedRef.current) return;
           setOsOnboardingOpen(false);
           setOnboardingDefaultDir(null);
         },
@@ -4019,12 +4068,33 @@ export function App() {
   const companionSide: 'left' | 'right' =
     desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right';
 
+  const mainRunningTaskForStrip = useMemo(() => {
+    if (!companionSession) return null;
+    if (
+      companionSession.status === 'running' ||
+      companionSession.status === 'waiting_human' ||
+      companionSession.status === 'waiting_question'
+    ) {
+      return companionSession;
+    }
+    return null;
+  }, [companionSession]);
+
   const workspaceStripVisible =
     !embedMode &&
     voiceBootstrapPhase === 'inactive' &&
     !setupModalOpen &&
     !onboardingChecking &&
-    (openTaskDesktops.length > 0 || mergedExternalDesktops.length > 0);
+    (openTaskDesktops.length > 0 ||
+      mergedExternalDesktops.length > 0 ||
+      mainRunningTaskForStrip !== null);
+
+  const workspaceStripReceded =
+    settingsOpen ||
+    launcherOpen ||
+    activityFullscreenOpen ||
+    Boolean(quickLookPath) ||
+    Boolean(fullscreenWindow);
 
   // Guaranteed Deliverables-First Auto-Open fallback:
   // 1) When the active Task Desktop transitions from running -> idle, refresh Artifacts immediately.
@@ -4155,6 +4225,13 @@ export function App() {
     if (embedMode || setupModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
+      if (
+        shouldYieldGlobalShortcut(ev, {
+          modalActive: settingsOpen || launcherOpen || artifactsLibraryOpen || setupModalOpen,
+        })
+      ) {
+        return;
+      }
       const key = ev.key.toLowerCase();
       if (key === 'l' && !ev.shiftKey) {
         ev.preventDefault();
@@ -4187,7 +4264,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedMode, handleSelectDesktop, openTaskDesktops, setupModalOpen]);
+  }, [
+    artifactsLibraryOpen,
+    embedMode,
+    handleSelectDesktop,
+    launcherOpen,
+    openTaskDesktops,
+    settingsOpen,
+    setupModalOpen,
+  ]);
 
   const { announce } = useLiveAnnouncer();
   const fallbackActivityPillVisible =
@@ -4529,7 +4614,7 @@ export function App() {
       }
       onContextMenu={handleDesktopContextMenu}
     >
-      {!setupModalOpen ? (
+      {!setupModalOpen && !onboardingChecking ? (
         <a
           href="#hi0-main-content"
           className="hi0-skip-link"
@@ -4540,22 +4625,26 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
-      <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+      {!onboardingChecking ? (
+        <>
+          <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
+          <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+        </>
+      ) : null}
 
       <div
-        id={setupModalOpen ? undefined : 'hi0-main-content'}
-        role={setupModalOpen ? undefined : 'main'}
+        id={setupModalOpen || onboardingChecking ? undefined : 'hi0-main-content'}
+        role={setupModalOpen || onboardingChecking ? undefined : 'main'}
         className="hi0-desktop-main"
-        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
-        tabIndex={setupModalOpen ? undefined : -1}
-        aria-hidden={setupModalOpen || undefined}
-        inert={setupModalOpen ? true : undefined}
+        aria-label={setupModalOpen || onboardingChecking ? undefined : 'Hi0 Computer workspace'}
+        tabIndex={setupModalOpen || onboardingChecking ? undefined : -1}
+        aria-hidden={setupModalOpen || onboardingChecking || undefined}
+        inert={setupModalOpen || onboardingChecking ? true : undefined}
       >
-        {!setupModalOpen ? (
+        {!setupModalOpen && !onboardingChecking ? (
           <VisuallyHidden as="h1">{t('shell.desktopHeading')}</VisuallyHidden>
         ) : null}
-        {!setupModalOpen && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
+        {!setupModalOpen && !onboardingChecking && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
 
         {/* Layer 0.5: Hi0 Material Design 3 Navigation Rail, Companion Sheet & Artifacts Library */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
@@ -4564,9 +4653,11 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0WorkspaceStrip
                   visible={workspaceStripVisible}
+                  receded={workspaceStripReceded}
                   activeDesktopId={activeDesktopId}
                   taskDesktops={openTaskDesktops}
                   externalDesktops={mergedExternalDesktops}
+                  mainRunningTask={mainRunningTaskForStrip}
                   artifactSessionIds={artifactSessionIds}
                   artifactTitlesBySessionId={artifactTitlesBySessionId}
                   artifactThumbUrlsBySessionId={artifactThumbUrlsBySessionId}
@@ -4577,7 +4668,7 @@ export function App() {
                   onCloseTaskDesktop={handleCloseTaskDesktop}
                   onCancelTask={(sid) => void managedActions.cancel(sid)}
                   onAnswerQuestion={(requestId, answers, action, sid) =>
-                    void managedActions.answerQuestion(requestId, answers, action, sid)
+                    managedActions.answerQuestion(requestId, answers, action, sid)
                   }
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
@@ -4608,11 +4699,16 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {artifactsLibraryOpen ? (
+            {artifactsLibraryMounted || artifactsLibraryOpen ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
-                  artifacts={artifactsList}
+                  artifacts={artifactsListState.items}
+                  status={artifactsListState.status}
+                  error={artifactsListState.error}
+                  onRetry={() => void artifactsListState.retry()}
+                  companionOpen={companionDrawerOpen}
+                  companionSide={companionSide}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
                   onCreateNew={() => openTextVenue()}
@@ -4637,7 +4733,7 @@ export function App() {
               </ChromeButton>
             ) : null}
 
-            {companionDrawerOpen ? (
+            {companionDrawerOpen || companionDrawerMounted ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <RightCompanionDrawer
                   visible={!embedMode && voiceBootstrapPhase === 'inactive'}
@@ -4651,6 +4747,7 @@ export function App() {
                   artifactsBySessionId={imArtifactsBySessionId}
                   sending={managedAgent.sending}
                   lastError={managedAgent.lastError}
+                  onDismissError={() => managedActions.clearError()}
                   onOpenChange={setCompanionDrawerOpen}
                   onOpenLinkedArtifact={(artifactId, meta) => {
                     openArtifactWorkbench(artifactId, meta);
@@ -4700,7 +4797,8 @@ export function App() {
                   receded={
                     activityFullscreenOpen ||
                     launcherOpen ||
-                    Boolean(fullscreenWindow)
+                    Boolean(fullscreenWindow) ||
+                    Boolean(activeArtifactWorkbench)
                   }
                   items={browserCanvasSummary.stageItems}
                   onRestoreItem={(item) => browserCanvasSummary.restoreStageItem(item)}
@@ -4714,11 +4812,13 @@ export function App() {
                 <DesktopWidgetLayer
                   widgets={desktopCustom.widgets}
                   receded={
+                    companionDrawerOpen ||
                     browserCanvasSummary.stageVisible ||
                     browserCanvasSummary.overviewActive ||
                     activityFullscreenOpen ||
                     launcherOpen ||
                     Boolean(fullscreenWindow) ||
+                    Boolean(activeArtifactWorkbench) ||
                     windows.some((w) => !w.minimized && w.maximized)
                   }
                   waylandReady={waylandReady}
@@ -4769,6 +4869,7 @@ export function App() {
         ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
+      <InertLayer active={Boolean(activeArtifactWorkbench)} style={{ display: 'contents' }}>
       <WlandStage
         waylandReady={waylandReady}
         vmLifecycleState={hubStatus.vmLifecycleState}
@@ -4811,6 +4912,7 @@ export function App() {
         onWindowsChange={handleStageWindowsChange}
         spiritOrbVoiceActive={liveVoiceActive}
       />
+      </InertLayer>
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
 
@@ -5536,14 +5638,16 @@ export function App() {
         resetKey={activeArtifactWorkbench?.artifactId ?? ''}
         onClose={() => setActiveArtifactWorkbench(null)}
       >
-        {activeArtifactWorkbench ? (
+        {artifactWorkbenchMounted || Boolean(activeArtifactWorkbench) ? (
           <Suspense fallback={<ModalSuspenseFallback />}>
             <ArtifactWorkbenchOverlay
-              artifactId={activeArtifactWorkbench.artifactId}
-              initialTitle={activeArtifactWorkbench.title}
-              initialPreviewUrl={activeArtifactWorkbench.previewUrl}
+              open={Boolean(activeArtifactWorkbench)}
+              artifactId={activeArtifactWorkbench?.artifactId ?? null}
+              initialTitle={activeArtifactWorkbench?.title}
+              initialPreviewUrl={activeArtifactWorkbench?.previewUrl}
               companionOpen={companionDrawerOpen}
               topStripVisible={workspaceStripVisible}
+              returnFocusRef={artifactWorkbenchReturnFocusRef}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
                   ? {
@@ -5582,11 +5686,16 @@ export function App() {
                 setNativeApps((prev) =>
                   prev.activity.open ? { ...prev, activity: { ...prev.activity, open: false } } : prev,
                 );
-                const fullPath = relPath.startsWith('/') ? relPath : `/workspace/${relPath}`;
+                const relativeFile = relPath.replace(/^\/?workspace\//, '').replace(/^\/+/, '');
+                const cleanTitle = title.trim();
+                const targetLabel =
+                  cleanTitle && relativeFile && cleanTitle !== relativeFile
+                    ? `${cleanTitle} (${relativeFile})`
+                    : cleanTitle || relativeFile;
                 const prompt =
                   locale === 'en'
-                    ? `Build an interactive offline dashboard Artifact from \`${fullPath}\` (${title}) using \`hi0_artifact_publish\` and verify it with \`hi0_artifact_check\`.`
-                    : `基于 \`${fullPath}\`（${title}）用 \`hi0_artifact_publish\` 发布一个可交互的离线探索看板 Artifact，并用 \`hi0_artifact_check\` 做真浏览器视觉验收。`;
+                    ? `Turn ${targetLabel} into an interactive dashboard artifact.`
+                    : `请把 ${targetLabel} 做成一个可交互的数据看板作品。`;
                 void managedActions.sendPrompt(prompt);
               }}
             />
@@ -5697,6 +5806,8 @@ export function App() {
         </SurfaceErrorBoundary>
       ) : null}
 
+      {onboardingChecking ? <ModalSuspenseFallback variant="fullscreen" /> : null}
+
       {setupModalOpen ? (
         <SurfaceErrorBoundary
           surfaceName={t('onboarding.os.cardTitle')}
@@ -5710,7 +5821,7 @@ export function App() {
             void managedActions.refreshStatus();
           }}
         >
-          <Suspense fallback={<ModalSuspenseFallback />}>
+          <Suspense fallback={<ModalSuspenseFallback variant="fullscreen" />}>
             <Hi0Onboarding
               open
               workspaceDir={workspaceDir}
@@ -5720,6 +5831,7 @@ export function App() {
               initialStep={onboardingStepReq.step}
               stepSeq={onboardingStepReq.seq}
               onSpaceInitialized={(dir) => {
+                spaceInitializedRef.current = true;
                 setSpaceInitialized(true);
                 setOsOnboardingOpen(true);
                 setOnboardingDefaultDir(null);
@@ -5732,16 +5844,10 @@ export function App() {
                 return managedActions.refreshStatus();
               }}
               onComplete={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (shouldPersistOnboardingCompletion({ reconfigureMode: onboardingStepReq.reconfigure, waylandReady, bootstrapRuntimeReady: voiceBootstrapRuntime.ready })) {
+                  try { localStorage.setItem('hi0.onboarding.v1.done', 'true'); } catch { /* Ignore */ }
+                  void hubFetch('/api/space/voice-bootstrap/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completedAt: new Date().toISOString() }) }).catch(() => null);
                 }
-                void hubFetch('/api/space/voice-bootstrap/complete', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ completedAt: new Date().toISOString() }),
-                }).catch(() => null);
                 if (typeof window !== 'undefined') {
                   const cleaned = stripOnboardingQueryParam(window.location.href);
                   if (cleaned) {
@@ -5769,10 +5875,18 @@ export function App() {
               onStartVoiceBootstrap={handleStartVoiceBootstrap}
               onHeroOrbSlotChange={setOnboardingHeroSlot}
               onStartVoiceSession={() => {
-                try {
-                  localStorage.setItem('hi0.onboarding.v1.done', 'true');
-                } catch {
-                  // Ignore
+                if (
+                  shouldPersistOnboardingCompletion({
+                    reconfigureMode: onboardingStepReq.reconfigure,
+                    waylandReady,
+                    bootstrapRuntimeReady: voiceBootstrapRuntime.ready,
+                  })
+                ) {
+                  try {
+                    localStorage.setItem('hi0.onboarding.v1.done', 'true');
+                  } catch {
+                    // Ignore
+                  }
                 }
                 setDesktopRevealing(true);
                 window.setTimeout(() => setDesktopRevealing(false), 640);
@@ -5953,9 +6067,7 @@ export function App() {
           }
           setCompanionDrawerOpen(true);
         }}
-        onOpenAgentSettings={() =>
-          managedAgent.configured ? openSettingsAt('agent') : openOnboardingSetup('login')
-        }
+        onOpenAgentSettings={handleOpenAgentSettingsFromOrb}
         onOpenSystemSettings={() => setSettingsOpen(true)}
       />
     </SurfaceErrorBoundary>

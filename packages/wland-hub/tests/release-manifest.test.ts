@@ -387,45 +387,329 @@ test('pin-update-keys.mjs pins valid Ed25519 keys (including rotation lists and 
   }
 });
 
-test('release workflow gates macOS and Windows packaging behind Ubuntu verify-workspace job', () => {
-  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+test('release and CI workflows share reusable verify-gates workflow and package-macos caches SwiftPM artifacts', () => {
+  const releaseWorkflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+  const ciWorkflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const verifyGatesWorkflow = readFileSync(join(ROOT, '.github/workflows/verify-gates.yml'), 'utf8');
 
-  const verifyMatch = workflow.match(/^  verify-workspace:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
-  assert.ok(verifyMatch, 'expected verify-workspace job in release.yml');
-  const verifyJob = verifyMatch[1];
-  assert.match(verifyJob, /^\s+needs:\s*\[validate\]/m);
-  assert.match(verifyJob, /^\s+runs-on:\s*ubuntu-latest/m);
-  assert.match(verifyJob, /^\s+timeout-minutes:\s*20/m);
-  assert.match(verifyJob, /run:\s*pnpm install --frozen-lockfile/);
-  assert.match(verifyJob, /run:\s*pnpm build/);
-  assert.match(verifyJob, /run:\s*pnpm typecheck:only/);
-  assert.match(verifyJob, /run:\s*pnpm design:check/);
-  assert.match(verifyJob, /run:\s*pnpm deadcode:check/);
-  assert.match(verifyJob, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
-  assert.match(verifyJob, /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
-  assert.match(verifyJob, /run:\s*pnpm -r test/);
+  assert.match(verifyGatesWorkflow, /^on:\r?\n  workflow_call:/m);
+  assert.match(verifyGatesWorkflow, /^permissions:\r?\n  contents: read/m);
 
-  const macMatch = workflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  const lintInfraMatch = verifyGatesWorkflow.match(/^  lint-infra:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(lintInfraMatch, 'expected lint-infra job in verify-gates.yml');
+  assert.match(lintInfraMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(lintInfraMatch[1], /shellcheck --/);
+  assert.match(lintInfraMatch[1], /hadolint container\/Containerfile/);
+  assert.match(lintInfraMatch[1], /actionlint -shellcheck/);
+
+  const staticChecksMatch = verifyGatesWorkflow.match(/^  static-checks:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(staticChecksMatch, 'expected static-checks job in verify-gates.yml');
+  assert.match(staticChecksMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm install --frozen-lockfile/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm build/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm typecheck:only/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm verify:release --offline/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm design:check/);
+  assert.match(staticChecksMatch[1], /run:\s*pnpm deadcode:check/);
+  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 check container/);
+  assert.match(staticChecksMatch[1], /uvx ruff==0\.17\.6 format --check container/);
+  assert.match(staticChecksMatch[1], /uvx mypy==2\.4\.1 container/);
+  assert.match(staticChecksMatch[1], /unittest discover -s container\/tests -v/);
+
+  const verifyLinuxMatch = verifyGatesWorkflow.match(/^  verify-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(verifyLinuxMatch, 'expected verify-linux job in verify-gates.yml');
+  assert.match(verifyLinuxMatch[1], /^\s+runs-on:\s*ubuntu-latest/m);
+  assert.match(verifyLinuxMatch[1], /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0 \|\| true/);
+  assert.match(verifyLinuxMatch[1], /HI0_WLAND_TEST_CONCURRENCY:\s*['"]2['"]/);
+  assert.match(verifyLinuxMatch[1], /run:\s*pnpm -r test/);
+
+  const releaseVerifyMatch = releaseWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(releaseVerifyMatch, 'expected verify-gates job in release.yml');
+  assert.match(releaseVerifyMatch[1], /^\s+needs:\s*\[validate\]/m);
+  assert.match(releaseVerifyMatch[1], /^\s+uses:\s*\.\/\.github\/workflows\/verify-gates\.yml/m);
+  assert.doesNotMatch(releaseVerifyMatch[1], /^\s+secrets:/m);
+
+  const macMatch = releaseWorkflow.match(/^  package-macos:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(macMatch, 'expected package-macos job in release.yml');
-  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(macMatch[1], /^\s+needs:\s*\[validate,\s*verify-gates\]/m);
   assert.doesNotMatch(macMatch[1], /pnpm typecheck:only/);
+  const cacheIdx = macMatch[1].indexOf('uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9');
+  const swiftTestIdx = macMatch[1].indexOf('swift test --package-path apps/mac-shell');
+  assert.ok(cacheIdx > 0 && swiftTestIdx > cacheIdx, 'expected SwiftPM actions/cache step before swift test in package-macos');
+  assert.match(macMatch[1], /path:\s*apps\/mac-shell\/\.build/);
 
-  const winMatch = workflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  const winMatch = releaseWorkflow.match(/^  package-windows:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(winMatch, 'expected package-windows job in release.yml');
-  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(winMatch[1], /^\s+needs:\s*\[validate,\s*verify-gates\]/m);
 
-  const linuxMatch = workflow.match(/^  package-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  const linuxMatch = releaseWorkflow.match(/^  package-linux:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
   assert.ok(linuxMatch, 'expected package-linux job in release.yml');
-  assert.match(linuxMatch[1], /^\s+needs:\s*\[validate,\s*verify-workspace\]/m);
+  assert.match(linuxMatch[1], /^\s+needs:\s*\[validate,\s*verify-gates\]/m);
   assert.match(linuxMatch[1], /ubuntu-24\.04/);
   assert.match(linuxMatch[1], /ubuntu-24\.04-arm/);
   assert.match(linuxMatch[1], /Verify pinned Ed25519 update public key in Linux bundle/);
-  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.AppImage/);
-  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.AppImage/);
-  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.deb/);
-  assert.match(workflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.deb/);
-  assert.match(workflow, /release-assets\/Hi0-\*\.AppImage/);
-  assert.match(workflow, /release-assets\/Hi0-\*\.deb/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.AppImage/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.AppImage/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-x64\.deb/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\$\{RELEASE_VERSION\}-linux-arm64\.deb/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\*\.AppImage/);
+  assert.match(releaseWorkflow, /release-assets\/Hi0-\*\.deb/);
+
+  const ciVerifyMatch = ciWorkflow.match(/^  verify-gates:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(ciVerifyMatch, 'expected verify-gates job in ci.yml');
+  assert.match(ciVerifyMatch[1], /^\s+uses:\s*\.\/\.github\/workflows\/verify-gates\.yml/m);
+  assert.doesNotMatch(ciVerifyMatch[1], /^\s+secrets:/m);
+
+  const ciGateMatch = ciWorkflow.match(/^  ci-gate:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+  assert.ok(ciGateMatch, 'expected ci-gate job in ci.yml');
+  assert.match(ciGateMatch[1], /^\s+name:\s*CI Gate/m);
+  assert.match(ciGateMatch[1], /^\s+needs:\s*\[changes,\s*verify-gates,\s*verify-macos-native\]/m);
+  assert.match(ciGateMatch[1], /VERIFY_GATES_RESULT:\s*\$\{\{\s*needs\.verify-gates\.result\s*\}\}/);
+});
+
+test('release workflow publishes installers before signed latest.json to dl.hi0.dev R2 with release environment and live verification', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/release.yml'), 'utf8');
+
+  // prepare-manifest passes --download-base-url for stable non-draft releases
+  assert.match(workflow, /IS_PRERELEASE:\s*\$\{\{\s*needs\.validate\.outputs\.prerelease\s*\}\}/);
+  assert.match(workflow, /IS_DRAFT:\s*\$\{\{\s*needs\.validate\.outputs\.is_draft\s*\}\}/);
+  assert.match(
+    workflow,
+    /if \[\[ "\$IS_PRERELEASE" != "true" && "\$IS_DRAFT" != "true" \]\]; then\s+MANIFEST_ARGS\+=\(--download-base-url "https:\/\/dl\.hi0\.dev\/releases\/\$\{RELEASE_TAG\}"\)/,
+  );
+
+  // publish-release scoped to release environment
+  const publishJobMatch = workflow.match(
+    /^  publish-release:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(publishJobMatch, 'expected publish-release job in release.yml');
+  const publishJob = publishJobMatch[1];
+  assert.match(publishJob, /^\s+environment:\s*release$/m);
+  assert.match(publishJob, /R2_ACCOUNT_ID:\s*\$\{\{\s*secrets\.R2_ACCOUNT_ID\s*\}\}/);
+  assert.match(publishJob, /R2_BUCKET:\s*\$\{\{\s*secrets\.R2_BUCKET\s*\}\}/);
+  assert.match(publishJob, /AWS_ACCESS_KEY_ID:\s*\$\{\{\s*secrets\.R2_ACCESS_KEY_ID\s*\}\}/);
+  assert.match(publishJob, /AWS_SECRET_ACCESS_KEY:\s*\$\{\{\s*secrets\.R2_SECRET_ACCESS_KEY\s*\}\}/);
+
+  // Versioned assets uploaded with immutable cache header before latest.json with short cache header
+  const versionedUploadIdx = publishJob.indexOf(
+    'aws s3 cp "$asset" "s3://${R2_BUCKET}/releases/${RELEASE_TAG}/${file_name}"',
+  );
+  const latestUploadIdx = publishJob.indexOf(
+    'aws s3 cp "release-assets/latest.json" "s3://${R2_BUCKET}/releases/latest.json"',
+  );
+  const liveVerifyIdx = publishJob.indexOf(
+    'Verify live dl.hi0.dev latest.json signature and asset URLs',
+  );
+  assert.ok(
+    versionedUploadIdx > 0 && latestUploadIdx > versionedUploadIdx && liveVerifyIdx > latestUploadIdx,
+    'expected versioned R2 uploads before latest.json upload and live verification',
+  );
+  assert.match(publishJob, /release-assets\/Hi0-"\$\{RELEASE_VERSION\}"-linux-\*\.AppImage/);
+  assert.match(publishJob, /release-assets\/Hi0-"\$\{RELEASE_VERSION\}"-linux-\*\.deb/);
+  assert.match(publishJob, /--cache-control "public, max-age=31536000, immutable"/);
+  assert.match(publishJob, /--cache-control "public, max-age=60, must-revalidate"/);
+  assert.match(
+    publishJob,
+    /if:\s*needs\.validate\.outputs\.prerelease != 'true' && needs\.validate\.outputs\.is_draft != 'true'/,
+  );
+  assert.match(publishJob, /fetch\(manifestUrl,\s*\{\s*cache:\s*"no-store"\s*\}\)/);
+  assert.match(publishJob, /verifyReleaseManifestSignature\(manifest,\s*key\)/);
+  assert.match(publishJob, /DEFAULT_UPDATE_PUBLIC_KEYS/);
+});
+
+test('build-windows workflow publishes runtime VHDX and merged manifest to dl.hi0.dev R2 while preserving linux/arm64:oci', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/build-windows.yml'), 'utf8');
+
+  const publishRuntimeMatch = workflow.match(
+    /^  publish-runtime-amd64:\r?\n([\s\S]*?)(?=\r?\n  [a-zA-Z0-9_-]+:|(?![\s\S]))/m,
+  );
+  assert.ok(publishRuntimeMatch, 'expected publish-runtime-amd64 job in build-windows.yml');
+  const publishRuntimeJob = publishRuntimeMatch[1];
+
+  assert.match(publishRuntimeJob, /^\s+environment:\s*release$/m);
+  assert.match(publishRuntimeJob, /R2_ACCOUNT_ID:\s*\$\{\{\s*secrets\.R2_ACCOUNT_ID\s*\}\}/);
+  assert.match(publishRuntimeJob, /R2_BUCKET:\s*\$\{\{\s*secrets\.R2_BUCKET\s*\}\}/);
+  assert.match(publishRuntimeJob, /AWS_ACCESS_KEY_ID:\s*\$\{\{\s*secrets\.R2_ACCESS_KEY_ID\s*\}\}/);
+  assert.match(
+    publishRuntimeJob,
+    /AWS_SECRET_ACCESS_KEY:\s*\$\{\{\s*secrets\.R2_SECRET_ACCESS_KEY\s*\}\}/,
+  );
+  assert.match(publishRuntimeJob, /"linux\/arm64:oci"/);
+  assert.match(publishRuntimeJob, /"linux\/amd64:wsl-vhdx"/);
+
+  const archiveUploadIdx = publishRuntimeJob.indexOf(
+    'aws s3 cp "$asset" "s3://${R2_BUCKET}/runtime/v1/${file_name}"',
+  );
+  const manifestUploadIdx = publishRuntimeJob.indexOf(
+    'aws s3 cp "release-assets/manifest.json" "s3://${R2_BUCKET}/runtime/v1/manifest.json"',
+  );
+  const liveVerifyIdx = publishRuntimeJob.indexOf(
+    'Verify live dl.hi0.dev runtime manifest and assets',
+  );
+  assert.ok(
+    archiveUploadIdx > 0 && manifestUploadIdx > archiveUploadIdx && liveVerifyIdx > manifestUploadIdx,
+    'expected runtime binary uploads before manifest.json upload and live verification',
+  );
+  assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.vhdx\.zst/);
+  assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64-rootfs\.tar\.zst/);
+  assert.match(publishRuntimeJob, /hi0-runtime-v1-amd64\.tar\.zst/);
+  assert.match(publishRuntimeJob, /--cache-control "public, max-age=31536000, immutable"/);
+  assert.match(publishRuntimeJob, /--cache-control "public, max-age=60, must-revalidate"/);
+});
+
+test('verify-release.mjs remote helpers enforce linux/amd64:wsl-vhdx and Ed25519 release manifest signatures', async () => {
+  const verifyScriptPath = join(ROOT, 'scripts/verify-release.mjs');
+  const verifyMod = await import(pathToFileURL(verifyScriptPath).href);
+  const genMod = await import(pathToFileURL(SCRIPT_PATH).href);
+
+  // 1. Runtime manifest missing linux/amd64:wsl-vhdx must fail
+  const missingVhdxFetch = (async (url: string | URL) => {
+    if (String(url).endsWith('/manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: '1.1.0',
+          platforms: {
+            'linux/arm64:oci': {
+              arch: 'arm64',
+              format: 'oci',
+              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst',
+              sizeBytes: 100,
+            },
+            'linux/amd64:oci': {
+              arch: 'amd64',
+              format: 'oci',
+              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.tar.zst',
+              sizeBytes: 200,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(null, { status: 200, headers: { 'Content-Length': '100' } });
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(
+    () =>
+      verifyMod.verifyRemoteRuntimeManifest({
+        manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
+        fetchImpl: missingVhdxFetch,
+      }),
+    /linux\/amd64:wsl-vhdx/,
+  );
+
+  // 2. Runtime manifest with linux/amd64:wsl-vhdx and matching HEAD responses passes
+  const validRuntimeFetch = (async (url: string | URL, init?: RequestInit) => {
+    const u = String(url);
+    if (u.endsWith('/manifest.json')) {
+      return new Response(
+        JSON.stringify({
+          version: '1.1.0',
+          platforms: {
+            'linux/arm64:oci': {
+              arch: 'arm64',
+              format: 'oci',
+              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-arm64.tar.zst',
+              sizeBytes: 100,
+            },
+            'linux/amd64:wsl-vhdx': {
+              arch: 'amd64',
+              format: 'wsl-vhdx',
+              url: 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v1-amd64.vhdx.zst',
+              sizeBytes: 300,
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    assert.equal(init?.method, 'HEAD');
+    const len = u.includes('vhdx') ? '300' : '100';
+    return new Response(null, { status: 200, headers: { 'Content-Length': len } });
+  }) as unknown as typeof fetch;
+
+  const runtimeSummary = await verifyMod.verifyRemoteRuntimeManifest({
+    manifestUrl: 'https://dl.hi0.dev/runtime/v1/manifest.json',
+    fetchImpl: validRuntimeFetch,
+  });
+  assert.match(runtimeSummary, /wsl-vhdx/);
+
+  // 3. Release manifest without signature fails, and valid Ed25519-signed manifest passes
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-verify-remote-release-'));
+  try {
+    const dmgBuf = Buffer.from('remote-dmg-bytes');
+    const exeBuf = Buffer.from('remote-exe-bytes');
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0.dmg'), dmgBuf);
+    writeFileSync(join(tmpDir, 'Hi0-0.4.0-win-x64-setup.exe'), exeBuf);
+
+    const kp = generateUpdateSigningKeyPair();
+    const otherKp = generateUpdateSigningKeyPair();
+    const signedRes = await genMod.generateReleaseArtifacts({
+      assetsDir: tmpDir,
+      outDir: tmpDir,
+      version: '0.4.0',
+      tag: 'v0.4.0',
+      downloadBaseUrl: 'https://dl.hi0.dev/releases/v0.4.0',
+      privateKey: kp.privateKeyPem,
+      publicKey: kp.publicKeyBase64,
+      requireSignature: true,
+    });
+
+    const unsignedManifest = { ...signedRes.manifest };
+    delete unsignedManifest.signature;
+    delete unsignedManifest.signatureAlg;
+
+    const unsignedFetch = (async () =>
+      new Response(JSON.stringify(unsignedManifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        verifyMod.verifyRemoteReleaseManifest({
+          manifestUrl: 'https://dl.hi0.dev/releases/latest.json',
+          fetchImpl: unsignedFetch,
+          publicKeys: [kp.publicKeyBase64],
+        }),
+      /missing Ed25519 signature/i,
+    );
+
+    const signedFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith('/latest.json')) {
+        return new Response(JSON.stringify(signedRes.manifest), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      assert.equal(init?.method, 'HEAD');
+      const len = u.endsWith('.dmg') ? String(dmgBuf.byteLength) : String(exeBuf.byteLength);
+      return new Response(null, { status: 200, headers: { 'Content-Length': len } });
+    }) as unknown as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        verifyMod.verifyRemoteReleaseManifest({
+          manifestUrl: 'https://dl.hi0.dev/releases/latest.json',
+          fetchImpl: signedFetch,
+          publicKeys: [otherKp.publicKeyBase64],
+        }),
+      /failed Ed25519 signature verification/i,
+    );
+
+    const releaseSummary = await verifyMod.verifyRemoteReleaseManifest({
+      manifestUrl: 'https://dl.hi0.dev/releases/latest.json',
+      fetchImpl: signedFetch,
+      publicKeys: [kp.publicKeyBase64],
+    });
+    assert.match(releaseSummary, /v0\.4\.0/);
+    assert.match(releaseSummary, /ed25519 verified/);
+    assert.match(releaseSummary, /darwin-arm64/);
+    assert.match(releaseSummary, /win32-x64/);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('generateReleaseArtifacts emits signed Linux x64 and arm64 AppImage entries and checksums .deb assets', async () => {

@@ -15,6 +15,29 @@ export function hasModernGoogleStackModels(
   );
 }
 
+export function resolveSupportsModernGoogleStack(options: {
+  isGemini: boolean;
+  savedBrainSupportsFullGoogleStack?: boolean;
+  discoveredLive?: readonly Pick<ManagedModelInfo, 'id'>[];
+  savedModelInfos?: readonly Pick<ManagedModelInfo, 'id'>[];
+  savedModels?: readonly string[];
+}): boolean {
+  if (!options.isGemini) return false;
+  if (options.savedBrainSupportsFullGoogleStack !== undefined) {
+    return options.savedBrainSupportsFullGoogleStack;
+  }
+  if (options.discoveredLive && options.discoveredLive.length > 0) {
+    return hasModernGoogleStackModels(options.discoveredLive);
+  }
+  if (options.savedModelInfos && options.savedModelInfos.length > 0) {
+    return hasModernGoogleStackModels(options.savedModelInfos);
+  }
+  if (options.savedModels && options.savedModels.length > 0) {
+    return hasModernGoogleStackModels(options.savedModels.map((id) => ({ id })));
+  }
+  return true;
+}
+
 function scorePublicGeminiChatModel(id: string): number {
   const lower = id.toLowerCase();
   if (/^gemini-3(?:\.\d+)?-pro\b/.test(lower)) return 0;

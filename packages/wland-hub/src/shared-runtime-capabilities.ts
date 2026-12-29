@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   buildGroundedFallbackHi0UiDocument,
@@ -14,10 +15,11 @@ import {
   isNativeGoogleGeminiUrl,
   normalizeHi0UiDocument,
   parseTimerScheduleInput,
+  resolveAuxiliaryGeminiModels,
   sanitizeInteractiveHtmlApp,
   shouldAutoGroundDashboardGoal,
+  StreamingHi0UiFenceExtractor,
   stripVoiceChatbotButtons,
-  wrapCanonicalHi0UiMarkdownFence,
   type CoreSharedCapabilitiesDeps,
   type ForgetUserProfileResult,
   type GeminiLiveBrowserActionInput,
@@ -42,7 +44,7 @@ import type {
   LiveReflexActuators,
   LiveReflexHostBrowserLike,
 } from './managed-live-reflex.js';
-import { redactSecretText } from './redaction.js';
+import { redactSecretText, StreamingSecretRedactor } from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import { resolveSafeSpacePath } from './space-config.js';
 
@@ -112,6 +114,9 @@ export class Hi0TimerManager {
   private readonly now: () => number;
   private readonly timers = new Map<string, PersistedHi0Timer>();
   private readonly handles = new Map<string, ReturnType<typeof setTimeout>>();
+  private persistInFlight: Promise<void> | null = null;
+  private persistDirty = false;
+  private persistSeq = 0;
 
   constructor(options: Hi0TimerManagerOptions = {}) {
     this.persistPath = options.persistPath;
@@ -168,16 +173,44 @@ export class Hi0TimerManager {
 
   private persist(): void {
     if (!this.persistPath) return;
+    this.persistDirty = true;
+    if (this.persistInFlight) return;
+    this.persistInFlight = this.drainPersistQueue();
+  }
+
+  private async drainPersistQueue(): Promise<void> {
     try {
-      const parent = dirname(this.persistPath);
-      if (!existsSync(parent)) {
-        mkdirSync(parent, { recursive: true });
+      while (this.persistDirty) {
+        this.persistDirty = false;
+        const persistPath = this.persistPath;
+        if (!persistPath) break;
+        const payload = JSON.stringify([...this.timers.values()], null, 2);
+        const parent = dirname(persistPath);
+        this.persistSeq += 1;
+        const tmp = `${persistPath}.${process.pid}.${Date.now()}.${this.persistSeq}.tmp`;
+        try {
+          await fsPromises.mkdir(parent, { recursive: true });
+          await fsPromises.writeFile(tmp, payload, 'utf8');
+          await fsPromises.rename(tmp, persistPath);
+        } catch {
+          try {
+            await fsPromises.rm(tmp, { force: true });
+          } catch {
+            // Ignore temp cleanup failure
+          }
+        }
       }
-      const tmp = `${this.persistPath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify([...this.timers.values()], null, 2), 'utf8');
-      renameSync(tmp, this.persistPath);
-    } catch {
-      // Non-fatal persistence failure
+    } finally {
+      this.persistInFlight = null;
+      if (this.persistDirty) {
+        this.persistInFlight = this.drainPersistQueue();
+      }
+    }
+  }
+
+  async flushPersist(): Promise<void> {
+    while (this.persistInFlight) {
+      await this.persistInFlight;
     }
   }
 
@@ -395,7 +428,7 @@ export function resolveCleanSearchSourceDomain(rawUrl: string, title?: string): 
 export interface SilentWebSearchDeps {
   resolveGeminiCredentials?: (
     sessionId: string,
-  ) => { apiKey: string; baseUrl?: string } | null | undefined;
+  ) => { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] } | null | undefined;
   getVerifiedLocation?: () => string | null | undefined;
   fetchImpl?: typeof fetch;
   /** Optional overall search deadline in ms (defaults to 6,000 ms). */
@@ -491,17 +524,39 @@ export function createVerifiedLocationResolver(
 
 interface GeminiSearchCandidateConfig {
   readonly model: string;
-  readonly thinkingLevel: 'MINIMAL' | 'LOW';
+  readonly thinkingLevel?: 'MINIMAL' | 'LOW';
   readonly timeoutMs: number;
 }
 
-const GEMINI_SEARCH_CANDIDATES: readonly GeminiSearchCandidateConfig[] = [
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: 'MINIMAL', timeoutMs: 4_800 },
-  { model: 'gemini-helium', thinkingLevel: 'LOW', timeoutMs: 5_500 },
-];
+const MAX_CACHED_SEARCH_KEYS = 8;
+const cachedGeminiSearchModelByKey = new Map<string, string>();
 
-let cachedGeminiSearchModel: string | null = null;
+function setCachedGeminiSearchModel(cacheKey: string, model: string): void {
+  cachedGeminiSearchModelByKey.delete(cacheKey);
+  cachedGeminiSearchModelByKey.set(cacheKey, model);
+  while (cachedGeminiSearchModelByKey.size > MAX_CACHED_SEARCH_KEYS) {
+    const oldest = cachedGeminiSearchModelByKey.keys().next().value;
+    if (oldest === undefined) break;
+    cachedGeminiSearchModelByKey.delete(oldest);
+  }
+}
+
+function buildGeminiSearchCandidates(
+  discoveredModels?: readonly string[],
+): GeminiSearchCandidateConfig[] {
+  const resolved = resolveAuxiliaryGeminiModels({
+    role: 'web_search',
+    discoveredModels,
+  });
+  return resolved.candidates.map((candidate) => ({
+    model: candidate.model,
+    ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+      ? { thinkingLevel: candidate.thinkingLevel }
+      : {}),
+    timeoutMs:
+      candidate.model === 'gemini-helium' || /-pro\b/i.test(candidate.model) ? 5_500 : 4_800,
+  }));
+}
 
 function decodeHtmlEntities(raw: string): string {
   return raw
@@ -613,7 +668,7 @@ function isFatalGeminiSearchStatus(status: number): boolean {
 async function tryGeminiGoogleSearch(
   query: string,
   maxResults: number,
-  creds: { apiKey: string; baseUrl?: string },
+  creds: { apiKey: string; baseUrl?: string; discoveredModels?: readonly string[] },
   fetchFn: typeof fetch,
   verifiedLocation: string | null | undefined,
   options: TryGeminiGoogleSearchOptions,
@@ -628,15 +683,18 @@ async function tryGeminiGoogleSearch(
     return null;
   }
 
-  const cachedCandidate = cachedGeminiSearchModel
-    ? GEMINI_SEARCH_CANDIDATES.find((c) => c.model === cachedGeminiSearchModel) ?? null
+  const resolvedCandidates = buildGeminiSearchCandidates(creds.discoveredModels);
+  const searchCacheKey = creds.apiKey.trim();
+  const cachedModel = cachedGeminiSearchModelByKey.get(searchCacheKey) ?? null;
+  const cachedCandidate = cachedModel
+    ? resolvedCandidates.find((c) => c.model === cachedModel) ?? null
     : null;
   const orderedCandidates = cachedCandidate
     ? [
         cachedCandidate,
-        ...GEMINI_SEARCH_CANDIDATES.filter((c) => c.model !== cachedCandidate.model),
+        ...resolvedCandidates.filter((c) => c.model !== cachedCandidate.model),
       ]
-    : [...GEMINI_SEARCH_CANDIDATES];
+    : [...resolvedCandidates];
 
   const nowInfo = formatCurrentLocalTimeInfo();
   const prompt = [
@@ -665,8 +723,11 @@ async function tryGeminiGoogleSearch(
     };
 
     const evictIfCached = (model: string) => {
-      if (!options.parentSignal?.aborted && cachedGeminiSearchModel === model) {
-        cachedGeminiSearchModel = null;
+      if (
+        !options.parentSignal?.aborted &&
+        cachedGeminiSearchModelByKey.get(searchCacheKey) === model
+      ) {
+        cachedGeminiSearchModelByKey.delete(searchCacheKey);
       }
     };
 
@@ -676,7 +737,7 @@ async function tryGeminiGoogleSearch(
       clearHedgeTimer();
       groupAbort.signal.removeEventListener('abort', onGroupAbort);
       if (result) {
-        cachedGeminiSearchModel = result.model;
+        setCachedGeminiSearchModel(searchCacheKey, result.model);
         groupAbort.controller.abort(new DOMException('Gemini search winner found', 'AbortError'));
       } else if (cachedCandidate && startedCachedModel) {
         evictIfCached(cachedCandidate.model);
@@ -717,7 +778,9 @@ async function tryGeminiGoogleSearch(
               generationConfig: {
                 temperature: 0.1,
                 maxOutputTokens: 1024,
-                thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+                ...(candidate.thinkingLevel
+                  ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                  : {}),
               },
             }),
             signal: attemptAbort.signal,
@@ -2089,10 +2152,8 @@ export function createHubSharedCapabilities(
           if (effectiveCode) {
             try {
               const parent = dirname(absPath);
-              if (!existsSync(parent)) {
-                mkdirSync(parent, { recursive: true });
-              }
-              writeFileSync(absPath, effectiveCode, 'utf8');
+              await fsPromises.mkdir(parent, { recursive: true });
+              await fsPromises.writeFile(absPath, effectiveCode, 'utf8');
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
               return {
@@ -2101,13 +2162,13 @@ export function createHubSharedCapabilities(
               };
             }
           } else {
-            if (!existsSync(absPath)) {
-              return { ok: false, error: `Script file not found: ${rawScriptPath}` };
-            }
             try {
-              effectiveCode = readFileSync(absPath, 'utf8').trim();
+              effectiveCode = (await fsPromises.readFile(absPath, 'utf8')).trim();
               savedScriptPath = `/workspace/${rel}`;
             } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                return { ok: false, error: `Script file not found: ${rawScriptPath}` };
+              }
               return {
                 ok: false,
                 error: redactSecretText(err instanceof Error ? err.message : String(err)),
@@ -2309,7 +2370,7 @@ export function createHubSharedCapabilities(
           for (const rec of recentSearches.slice(-3)) {
             if (rec.answer) {
               searchFactSections.push(
-                `[Verified Web Lookup: "${redactSecretText(rec.query).slice(0, 120)}"]\n${redactSecretText(rec.answer).slice(0, 1400)}`,
+                `[Verified Web Lookup: "${redactSecretText(rec.query).slice(0, 120)}"]\n${rec.answer.slice(0, 1400)}`,
               );
             }
             for (const src of rec.sources.slice(0, 5)) {
@@ -2323,7 +2384,7 @@ export function createHubSharedCapabilities(
                 ...(src.snippet
                   ? { textPreview: redactSecretText(src.snippet).slice(0, 420) }
                   : rec.answer
-                    ? { textPreview: redactSecretText(rec.answer).slice(0, 420) }
+                    ? { textPreview: rec.answer.slice(0, 420) }
                     : {}),
               });
             }
@@ -2509,47 +2570,60 @@ export function createHubSharedCapabilities(
           }
 
           let lastFencedText = '';
+          let pendingDelta = '';
           let lastEmitMs = 0;
           let finalFencedText = '';
+          const fenceExtractor = new StreamingHi0UiFenceExtractor();
+          const streamRedactor = new StreamingSecretRedactor();
+          const emitStreamingDelta = (deltaChunk: string, nowMs: number) => {
+            if (!deltaChunk) return;
+            lastEmitMs = nowMs;
+            lastFencedText += deltaChunk;
+            broadcast({
+              sessionId: ctx.sessionId,
+              outputId,
+              kind: 'hi0-ui',
+              ...(cleanTitle ? { title: cleanTitle } : {}),
+              status: 'streaming',
+              delta: deltaChunk,
+              // Omit redundant full `text` on incremental append chunks to avoid O(N^2) WS bandwidth;
+              // the client store concatenates `delta`, and `final: true` carries canonical `text`.
+              ...(cardSources.length > 0 ? { sources: cardSources } : {}),
+              final: false,
+              timestamp: nowMs,
+              source: 'text-agent',
+            });
+          };
           try {
             const synthRes = await synthesize(ctx.sessionId, {
               ...synthReq,
               kind: 'dashboard',
               outputId,
               signal: synthAbort.signal,
-              onDelta: (_delta, accumulated) => {
+              onDelta: (rawDelta) => {
                 if (synthAbort.signal.aborted) return;
+                const fencedDelta = fenceExtractor.push(rawDelta);
+                if (fencedDelta) {
+                  const safeDelta = streamRedactor.push(fencedDelta);
+                  if (safeDelta) {
+                    pendingDelta += safeDelta;
+                  }
+                }
                 const nowMs = Date.now();
-                if (nowMs - lastEmitMs < 110) return;
-                const fenced = redactSecretText(
-                  wrapCanonicalHi0UiMarkdownFence(accumulated, false),
-                );
-                if (!fenced || fenced === lastFencedText) return;
-                lastEmitMs = nowMs;
-                const isAppendDelta = fenced.startsWith(lastFencedText);
-                const deltaChunk = isAppendDelta
-                  ? fenced.slice(lastFencedText.length)
-                  : fenced;
-                lastFencedText = fenced;
-                broadcast({
-                  sessionId: ctx.sessionId,
-                  outputId,
-                  kind: 'hi0-ui',
-                  ...(cleanTitle ? { title: cleanTitle } : {}),
-                  status: 'streaming',
-                  delta: deltaChunk,
-                  // Omit redundant full `text` on incremental append chunks to avoid O(N^2) WS bandwidth;
-                  // the client store concatenates `delta`, and `final: true` carries canonical `text`.
-                  ...(isAppendDelta ? {} : { text: fenced }),
-                  ...(cardSources.length > 0 ? { sources: cardSources } : {}),
-                  final: false,
-                  timestamp: nowMs,
-                  source: 'text-agent',
-                });
+                if (!pendingDelta || nowMs - lastEmitMs < 110) return;
+                const deltaChunk = pendingDelta;
+                pendingDelta = '';
+                emitStreamingDelta(deltaChunk, nowMs);
               },
             });
             if (synthAbort.signal.aborted) {
               return { ok: false, aborted: true, outputId };
+            }
+            const flushedDelta = streamRedactor.flush();
+            const trailingDelta = pendingDelta + flushedDelta;
+            pendingDelta = '';
+            if (trailingDelta) {
+              emitStreamingDelta(trailingDelta, Date.now());
             }
             const { jsonBody } = extractRawHi0UiJsonFromStream(synthRes.rawText);
             if (jsonBody) {

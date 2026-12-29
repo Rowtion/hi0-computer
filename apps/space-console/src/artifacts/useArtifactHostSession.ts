@@ -1,16 +1,21 @@
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { subscribeDocumentTheme } from '../lib/use-document-theme';
 import {
   buildArtifactVersionPreviewUrl,
   getArtifactDetail,
   getCurrentConsoleTheme,
   postAnnotateModeToArtifactIframe,
   postThemeToArtifactIframe,
+  restoreArtifactVersion,
   type ArtifactCommentAnchor,
   type ArtifactDetailResponse,
   type ArtifactLanShareState,
   type ArtifactViewportPreset,
 } from './artifact-api';
+import { notifyArtifactsChanged } from './artifacts-list-store';
 import type { ArtifactInspectorTab } from './ArtifactInspectorDrawer';
+
+export type ArtifactDetailStatus = 'loading' | 'ready' | 'not_found' | 'error';
 
 export interface UseArtifactHostSessionOptions {
   artifactId: string | null;
@@ -28,6 +33,10 @@ export function useArtifactHostSession({
   onEscapeFromIframe,
 }: UseArtifactHostSessionOptions) {
   const [detail, setDetail] = useState<ArtifactDetailResponse | null>(null);
+  const [detailStatus, setDetailStatus] = useState<ArtifactDetailStatus>(
+    artifactId ? 'loading' : 'ready',
+  );
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [viewport, setViewportState] = useState<ArtifactViewportPreset>('full');
   const [hasExplicitViewport, setHasExplicitViewport] = useState(false);
@@ -42,25 +51,66 @@ export function useArtifactHostSession({
   const [pendingAnchor, setPendingAnchor] = useState<ArtifactCommentAnchor | null>(null);
   const [lanDialogOpen, setLanDialogOpen] = useState(false);
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const [restoringVersion, setRestoringVersion] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const restoringRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
 
   const setViewport = useCallback((next: ArtifactViewportPreset) => {
     setHasExplicitViewport(true);
     setViewportState(next);
   }, []);
 
-  const refreshDetail = useCallback(async () => {
-    if (!artifactId) {
-      setDetail(null);
-      return;
-    }
-    const res = await getArtifactDetail(artifactId, selectedVersion ?? undefined);
-    if (res) {
-      setDetail(res);
-      setLanState(res.lan);
-    }
-  }, [artifactId, selectedVersion]);
+  const refreshDetail = useCallback(
+    async (versionOverride?: number | null) => {
+      const seq = ++requestSeqRef.current;
+      if (!artifactId) {
+        setDetail(null);
+        setLanState(null);
+        setDetailStatus('ready');
+        setDetailError(null);
+        return;
+      }
+      setDetailStatus('loading');
+      setDetailError(null);
+      const targetVer = versionOverride !== undefined ? versionOverride : selectedVersion;
+      const res = await getArtifactDetail(artifactId, targetVer ?? undefined);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (res.ok) {
+        setDetail(res.data);
+        setLanState(res.data.lan);
+        setDetailStatus('ready');
+        setDetailError(null);
+        return;
+      }
+      if (res.kind === 'not_found') {
+        setDetail(null);
+        setLanState(null);
+        setDetailStatus('not_found');
+        setDetailError(res.error);
+        return;
+      }
+      setDetailStatus('error');
+      setDetailError(res.error);
+    },
+    [artifactId, selectedVersion],
+  );
 
   useEffect(() => {
+    requestSeqRef.current += 1;
+    setDetail(null);
+    setLanState(null);
+    setDetailStatus(artifactId ? 'loading' : 'ready');
+    setDetailError(null);
     setSelectedVersion(null);
     setViewportState('full');
     setHasExplicitViewport(false);
@@ -69,7 +119,14 @@ export function useArtifactHostSession({
     setAnnotateMode(false);
     setPendingAnchor(null);
     setLanDialogOpen(false);
+    setRestoringVersion(false);
+    setRestoreError(null);
+    restoringRef.current = false;
   }, [artifactId]);
+
+  useEffect(() => {
+    setRestoreError(null);
+  }, [selectedVersion]);
 
   useEffect(() => {
     void refreshDetail();
@@ -80,12 +137,7 @@ export function useArtifactHostSession({
     if (!artifactId || typeof document === 'undefined') return;
     const sync = () => postThemeToArtifactIframe(iframeRef.current, getCurrentConsoleTheme());
     sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
+    return subscribeDocumentTheme(sync);
   }, [artifactId, iframeRef]);
 
   // Synchronize DOM annotation mode into the sandboxed Artifact iframe
@@ -150,6 +202,8 @@ export function useArtifactHostSession({
   const versions = detail?.artifact.versions ?? [];
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isViewingHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const effectivePreviewUrl = artifactId
     ? buildArtifactVersionPreviewUrl(
         detail?.previewUrl ?? basePreviewUrl ?? null,
@@ -158,12 +212,50 @@ export function useArtifactHostSession({
       )
     : (basePreviewUrl ?? null);
 
+  const restoreVersion = useCallback(
+    async (version?: number): Promise<boolean> => {
+      if (!artifactId || restoringRef.current) return false;
+      const target = version ?? selectedVersion;
+      if (typeof target !== 'number' || !Number.isInteger(target) || target <= 0) {
+        return false;
+      }
+      restoringRef.current = true;
+      setRestoringVersion(true);
+      setRestoreError(null);
+      try {
+        const res = await restoreArtifactVersion(artifactId, target);
+        if (!res.ok) {
+          setRestoreError(res.error);
+          return false;
+        }
+        setSelectedVersion(null);
+        await refreshDetail(null);
+        notifyArtifactsChanged();
+        return true;
+      } catch (err) {
+        setRestoreError((err as Error).message || 'Failed to restore version.');
+        return false;
+      } finally {
+        restoringRef.current = false;
+        setRestoringVersion(false);
+      }
+    },
+    [artifactId, refreshDetail, selectedVersion],
+  );
+
   return {
     detail,
+    detailStatus,
+    detailError,
     versions,
+    latestVersion,
     activeVersion,
     selectedVersion,
     setSelectedVersion,
+    isViewingHistoricalVersion,
+    restoringVersion,
+    restoreError,
+    restoreVersion,
     viewport,
     setViewport,
     hasExplicitViewport,

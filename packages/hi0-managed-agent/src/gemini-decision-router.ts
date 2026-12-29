@@ -202,16 +202,44 @@ const FAST_PATH_TRIVIAL_PROMPT_RE =
   /^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|晚安|谢谢(?:你|啦|了)?|感谢|多谢|好的|好哒|好滴|收到|明白|知道了|没问题|再见|拜拜|在吗|在么|ping|hi|hello|hey|hi\s+there|hello\s+there|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|thanks?(?:\s+you)?|thx|ty|ok|okay|got\s+it|sounds\s+good|sure|bye|goodbye|see\s+you)[\s!！?？.。,，~～]*$/i;
 
 export const GEMINI_PUBLIC_FALLBACK_MODEL = 'gemini-2.5-pro';
+const GEMINI_PUBLIC_FAST_FALLBACK_MODEL = 'gemini-2.5-flash';
 
 const MODERN_GOOGLE_STACK_RE = /^(?:gemini-helium|gemini-4-[a-z0-9-]+)\b/i;
+const GEMINI_3_FAMILY_RE = /^gemini-3(?:\.|-|\b)/i;
 const EXCLUDED_PUBLIC_GEMINI_MODEL_RE =
   /(?:-tts\b|embedding|imagen|veo|-live\b|^gemini-aqa\b|robotics|lyria|genie|nano-banana|native-audio|computer-use)/i;
+
+export type GeminiAuxiliaryRole =
+  | 'voice_grounding'
+  | 'web_search'
+  | 'compaction'
+  | 'ui_synthesis';
+
+export interface GeminiAuxiliaryModelCandidate {
+  readonly model: string;
+  readonly supportsThinkingLevel: boolean;
+  readonly thinkingLevel?: 'MINIMAL' | 'LOW';
+  readonly isInternalGoogleStack: boolean;
+}
+
+export interface ResolvedAuxiliaryGeminiModels {
+  readonly role: GeminiAuxiliaryRole;
+  readonly useInternalGoogleStack: boolean;
+  readonly primary: GeminiAuxiliaryModelCandidate;
+  readonly candidates: readonly GeminiAuxiliaryModelCandidate[];
+  readonly fallbackOnNotFound?: GeminiAuxiliaryModelCandidate;
+}
 
 export function hasModernGoogleStackModels(discoveredModels?: readonly string[]): boolean {
   if (!discoveredModels || discoveredModels.length === 0) {
     return false;
   }
   return discoveredModels.some((id) => MODERN_GOOGLE_STACK_RE.test(id.trim()));
+}
+
+function supportsGeminiThinkingLevel(model: string): boolean {
+  const clean = model.trim();
+  return MODERN_GOOGLE_STACK_RE.test(clean) || GEMINI_3_FAMILY_RE.test(clean);
 }
 
 function scorePublicGeminiChatModel(id: string): number {
@@ -225,6 +253,196 @@ function scorePublicGeminiChatModel(id: string): number {
   if (/^gemini-2\.5\b/.test(lower)) return 13;
   if (/^gemini-2\.0\b/.test(lower)) return 20;
   return 30;
+}
+
+function scorePublicGeminiFastModel(id: string, preferFlashLiteFirst: boolean): number {
+  const lower = id.toLowerCase();
+  if (/^gemini-3(?:\.\d+)?-flash-lite\b/.test(lower)) return preferFlashLiteFirst ? 0 : 1;
+  if (/^gemini-3(?:\.\d+)?-flash(?!-lite)\b/.test(lower)) return preferFlashLiteFirst ? 1 : 0;
+  if (/^gemini-2\.5-flash(?!-lite)\b/.test(lower)) return 10;
+  if (/^gemini-2\.5-flash-lite\b/.test(lower)) return 11;
+  if (/^gemini-3(?:\.\d+)?-pro\b/.test(lower)) return 15;
+  if (/^gemini-2\.5-pro\b/.test(lower)) return 16;
+  if (/^gemini-3\b|^gemini-3\./.test(lower)) return 18;
+  if (/^gemini-2\.5\b/.test(lower)) return 19;
+  if (/^gemini-2\.0-flash\b/.test(lower)) return 20;
+  if (/^gemini-2\.0\b/.test(lower)) return 21;
+  return 30;
+}
+
+function buildAuxiliaryCandidate(
+  model: string,
+  preferredThinkingLevel: 'MINIMAL' | 'LOW',
+): GeminiAuxiliaryModelCandidate {
+  const clean = model.trim();
+  const isInternalGoogleStack = MODERN_GOOGLE_STACK_RE.test(clean);
+  const supportsThinkingLevel = supportsGeminiThinkingLevel(clean);
+  return {
+    model: clean,
+    supportsThinkingLevel,
+    ...(supportsThinkingLevel ? { thinkingLevel: preferredThinkingLevel } : {}),
+    isInternalGoogleStack,
+  };
+}
+
+function listRankedPublicGeminiModels(
+  cleanDiscovered: readonly string[],
+  role: GeminiAuxiliaryRole,
+): string[] {
+  const seen = new Set<string>();
+  const unique: Array<{ id: string; idx: number }> = [];
+  for (let idx = 0; idx < cleanDiscovered.length; idx += 1) {
+    const id = cleanDiscovered[idx]!;
+    if (!/^gemini-/i.test(id) || EXCLUDED_PUBLIC_GEMINI_MODEL_RE.test(id)) {
+      continue;
+    }
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ id, idx });
+  }
+  unique.sort((a, b) => {
+    const scoreA =
+      role === 'ui_synthesis'
+        ? scorePublicGeminiChatModel(a.id)
+        : scorePublicGeminiFastModel(a.id, role === 'web_search');
+    const scoreB =
+      role === 'ui_synthesis'
+        ? scorePublicGeminiChatModel(b.id)
+        : scorePublicGeminiFastModel(b.id, role === 'web_search');
+    const diff = scoreA - scoreB;
+    return diff !== 0 ? diff : a.idx - b.idx;
+  });
+  return unique.map((item) => item.id);
+}
+
+/**
+ * Shared role-aware Gemini model resolver for auxiliary Hub workloads (`voice_grounding`,
+ * `web_search`, `compaction`, `ui_synthesis`).
+ *
+ * - Preserves internal Google-stack model priority and `thinkingLevel` settings whenever
+ *   `hasModernGoogleStackModels(discoveredModels)` is `true`.
+ * - Selects discovered public Gemini models with compatible request capabilities (omitting
+ *   `thinkingLevel` for Gemini 2.5/2.0) when `discoveredModels` contains only public models.
+ * - Provides safe public fallback candidates when `discoveredModels` is empty or stale.
+ */
+export function resolveAuxiliaryGeminiModels(input: {
+  role: GeminiAuxiliaryRole;
+  discoveredModels?: readonly string[];
+}): ResolvedAuxiliaryGeminiModels {
+  const { role } = input;
+  const preferredThinking: 'MINIMAL' | 'LOW' =
+    role === 'voice_grounding' || role === 'web_search' ? 'MINIMAL' : 'LOW';
+  const publicDefaultModel =
+    role === 'ui_synthesis' ? GEMINI_PUBLIC_FALLBACK_MODEL : GEMINI_PUBLIC_FAST_FALLBACK_MODEL;
+  const publicDefaultCandidate = buildAuxiliaryCandidate(publicDefaultModel, preferredThinking);
+
+  const cleanDiscovered = (input.discoveredModels ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0 && !isGoogleAutoModelAlias(id));
+
+  if (hasModernGoogleStackModels(cleanDiscovered)) {
+    let candidates: GeminiAuxiliaryModelCandidate[];
+    switch (role) {
+      case 'voice_grounding':
+        candidates = [buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'MINIMAL')];
+        break;
+      case 'web_search':
+        candidates = [
+          buildAuxiliaryCandidate('gemini-3.5-flash-lite', 'MINIMAL'),
+          buildAuxiliaryCandidate('gemini-3.1-flash-lite', 'MINIMAL'),
+          buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'LOW'),
+        ];
+        break;
+      case 'compaction':
+        candidates = [buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'LOW')];
+        break;
+      case 'ui_synthesis':
+        candidates = [buildAuxiliaryCandidate(GOOGLE_ROUTED_DEEP_MODEL, 'LOW')];
+        break;
+    }
+    return {
+      role,
+      useInternalGoogleStack: true,
+      primary: candidates[0]!,
+      candidates,
+      fallbackOnNotFound: publicDefaultCandidate,
+    };
+  }
+
+  if (cleanDiscovered.length > 0) {
+    const ranked = listRankedPublicGeminiModels(cleanDiscovered, role);
+    const selectedModels = ranked.length > 0 ? ranked.slice(0, 3) : [publicDefaultModel];
+    const candidates = selectedModels.map((model) =>
+      buildAuxiliaryCandidate(model, preferredThinking),
+    );
+    const primary = candidates[0]!;
+    const fallbackCandidate =
+      candidates.find((c) => c.model.toLowerCase() !== primary.model.toLowerCase()) ??
+      (primary.model.toLowerCase() !== publicDefaultCandidate.model.toLowerCase()
+        ? publicDefaultCandidate
+        : undefined);
+    return {
+      role,
+      useInternalGoogleStack: false,
+      primary,
+      candidates,
+      ...(fallbackCandidate ? { fallbackOnNotFound: fallbackCandidate } : {}),
+    };
+  }
+
+  // Empty / unknown discoveredModels (e.g. env-only GEMINI_API_KEY / GOOGLE_API_KEY):
+  // - ui_synthesis returns a static provider config directly, so default straight to the safe
+  //   public model (`gemini-2.5-pro`).
+  // - Call-site roles keep internal primary priority for compatibility with env-configured
+  //   Google-stack keys while providing a bounded public 404 fallback (`gemini-2.5-flash`).
+  switch (role) {
+    case 'voice_grounding': {
+      const primary = buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'MINIMAL');
+      return {
+        role,
+        useInternalGoogleStack: false,
+        primary,
+        candidates: [primary, publicDefaultCandidate],
+        fallbackOnNotFound: publicDefaultCandidate,
+      };
+    }
+    case 'web_search': {
+      const candidates = [
+        buildAuxiliaryCandidate('gemini-3.5-flash-lite', 'MINIMAL'),
+        buildAuxiliaryCandidate('gemini-3.1-flash-lite', 'MINIMAL'),
+        buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'LOW'),
+        publicDefaultCandidate,
+      ];
+      return {
+        role,
+        useInternalGoogleStack: false,
+        primary: candidates[0]!,
+        candidates,
+        fallbackOnNotFound: publicDefaultCandidate,
+      };
+    }
+    case 'compaction': {
+      const primary = buildAuxiliaryCandidate(GOOGLE_ROUTED_FAST_MODEL, 'LOW');
+      return {
+        role,
+        useInternalGoogleStack: false,
+        primary,
+        candidates: [primary, publicDefaultCandidate],
+        fallbackOnNotFound: publicDefaultCandidate,
+      };
+    }
+    case 'ui_synthesis': {
+      const secondary = buildAuxiliaryCandidate(GEMINI_PUBLIC_FAST_FALLBACK_MODEL, 'LOW');
+      return {
+        role,
+        useInternalGoogleStack: false,
+        primary: publicDefaultCandidate,
+        candidates: [publicDefaultCandidate, secondary],
+        fallbackOnNotFound: secondary,
+      };
+    }
+  }
 }
 
 export function resolveBestGeminiModelFromDiscovered(

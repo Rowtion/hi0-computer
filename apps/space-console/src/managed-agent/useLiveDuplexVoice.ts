@@ -23,10 +23,12 @@ import {
 } from './live-mic-capture';
 import {
   dispatchWebRtcDataChannelSend,
+  getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
   WebSocketReadinessTracker,
 } from './live-transport-supervisor';
+import { LiveControlStateReconciler } from './live-control-state-reconciler';
 import {
   getPreferredLiveVoice,
   normalizeClientLiveVoiceId,
@@ -84,6 +86,7 @@ import {
   accumulateAssistantTranscriptOutput,
   ActiveDeliverableContextSync,
   applyLiveOutputUpdate,
+  AssistantCaptionSyncScheduler,
   attachAudioContextResumeGuard,
   attachMicDisconnectRecovery,
   buildActiveDeliverableContextPayload,
@@ -110,6 +113,7 @@ import {
   VOICE_ERROR_CODE_TO_KEY,
   WEBRTC_REMOTE_SPEECH_HANGOVER_MS,
   WEBRTC_REMOTE_SPEECH_RMS_THRESHOLD,
+  type AssistantCaptionSyncEntry,
   type AssistantTranscriptAccumulatorState,
   type GracefulHangupState,
   type LiveVoiceDesktopSpawnedInfo,
@@ -144,13 +148,36 @@ export {
   type UseLiveDuplexVoiceResult,
 };
 
+export function hasActiveLiveVoiceTakeoverResources(refs: {
+  ws: unknown;
+  webrtcClient: unknown;
+  fallbackCtx: unknown;
+  mediaStream: unknown;
+  transportSupervisor: unknown;
+  wsReadiness: unknown;
+  pendingFallbackSink: unknown;
+  prewarmedMic: unknown;
+  preUnlockedAudioCtx: unknown;
+}): boolean {
+  return Boolean(
+    refs.ws ||
+      refs.webrtcClient ||
+      refs.fallbackCtx ||
+      refs.mediaStream ||
+      refs.transportSupervisor ||
+      refs.wsReadiness ||
+      refs.pendingFallbackSink ||
+      refs.prewarmedMic ||
+      refs.preUnlockedAudioCtx,
+  );
+}
+
 export function useLiveDuplexVoice(
   options: UseLiveDuplexVoiceOptions,
 ): UseLiveDuplexVoiceResult {
   const { sessionId, configured, onOpenAgentSettings, onDesktopSpawned } = options;
   const onDesktopSpawnedRef = useRef(onDesktopSpawned);
   onDesktopSpawnedRef.current = onDesktopSpawned;
-  const serverBoundSessionIdRef = useRef<string | null>(null);
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
@@ -180,6 +207,15 @@ export function useLiveDuplexVoice(
     experimentalDuplexEnabled,
   );
   const preferredVoice = usePreferredLiveVoice();
+  const controlReconcilerRef = useRef<LiveControlStateReconciler<Hi0ClientVoiceId> | null>(null);
+  if (!controlReconcilerRef.current) {
+    controlReconcilerRef.current = new LiveControlStateReconciler<Hi0ClientVoiceId>({
+      sessionId,
+      voice: preferredVoice,
+    });
+  }
+  controlReconcilerRef.current.setDesiredSessionId(sessionId);
+  controlReconcilerRef.current.setDesiredVoice(preferredVoice);
   const subtitleStyle = useLiveSubtitleStyle();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -297,143 +333,64 @@ export function useLiveDuplexVoice(
   // Audio-synced assistant subtitle release gate: holds pre-voice transcript tokens until the
   // first voiced PCM frame begins playing, and aligns subsequent deltas to real speaker playout
   // latency (`sink.getEstimatedPlayoutLatencyMs()`) so captions never jump ahead of speech.
-  const assistantCaptionSyncRef = useRef<{
-    queryId: string;
-    voicedSeen: boolean;
-    lastVoicedAtMs: number;
-    staged: Array<{
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }>;
-    fallbackTimer: ReturnType<typeof setTimeout> | null;
-    timers: Set<ReturnType<typeof setTimeout>>;
-  }>({
-    queryId: '',
-    voicedSeen: false,
-    lastVoicedAtMs: 0,
-    staged: [],
-    fallbackTimer: null,
-    timers: new Set(),
-  });
+  const assistantCaptionSyncRef = useRef<AssistantCaptionSyncScheduler | null>(null);
+  if (!assistantCaptionSyncRef.current) {
+    assistantCaptionSyncRef.current = new AssistantCaptionSyncScheduler({
+      onRelease: (entry) => {
+        if (!mountedRef.current) return;
+        transcriptBatcherRef.current?.enqueueOutput({
+          assistantText: entry.assistantText,
+          captionText: entry.captionText,
+          isFinal: entry.isFinal,
+          updatedAt: Date.now(),
+        });
+      },
+    });
+  }
   const clearAssistantCaptionSync = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    for (const timer of sync.timers) {
-      clearTimeout(timer);
-    }
-    sync.timers.clear();
-    sync.staged.length = 0;
-    sync.queryId = '';
-    sync.voicedSeen = false;
+    assistantCaptionSyncRef.current?.clear();
   }, []);
-  const releaseAssistantCaptionEntry = useCallback(
-    (entry: {
-      assistantText?: string;
-      captionText?: string;
-      isFinal: boolean;
-      updatedAt: number;
-    }) => {
-      if (!mountedRef.current) return;
-      transcriptBatcherRef.current?.enqueueOutput({
-        assistantText: entry.assistantText,
-        captionText: entry.captionText,
-        isFinal: entry.isFinal,
-        updatedAt: Date.now(),
+  const scheduleSyncedAssistantCaption = useCallback(
+    (queryId: string, entry: AssistantCaptionSyncEntry) => {
+      const sink = fallbackSinkRef.current;
+      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
+      const immediate = silentModeRef.current || !sink || sink.currentVolume <= 0.001;
+      assistantCaptionSyncRef.current?.schedule(queryId, entry, {
+        immediate,
+        estimatedPlayoutLatencyMs: immediate ? 0 : sink.getEstimatedPlayoutLatencyMs(),
       });
     },
     [],
   );
-  const scheduleSyncedAssistantCaption = useCallback(
-    (
-      queryId: string,
-      entry: {
-        assistantText?: string;
-        captionText?: string;
-        isFinal: boolean;
-        updatedAt: number;
-      },
-    ) => {
-      const sink = fallbackSinkRef.current;
-      // Silent/muted mode or direct WebRTC RTP: emit immediately without WS audio-queue staging.
-      if (silentModeRef.current || !sink || sink.currentVolume <= 0.001) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const sync = assistantCaptionSyncRef.current;
-      if (sync.queryId !== queryId) {
-        if (sync.fallbackTimer) {
-          clearTimeout(sync.fallbackTimer);
-          sync.fallbackTimer = null;
-        }
-        sync.staged.length = 0;
-        sync.queryId = queryId;
-        // Consider audio already voiced for this queryId if voiced PCM arrived in the last 350ms
-        sync.voicedSeen = Date.now() - sync.lastVoicedAtMs <= 350;
-      }
-      if (!sync.voicedSeen) {
-        sync.staged.push(entry);
-        if (!sync.fallbackTimer) {
-          sync.fallbackTimer = setTimeout(() => {
-            sync.fallbackTimer = null;
-            if (!mountedRef.current || sync.staged.length === 0) return;
-            sync.voicedSeen = true;
-            const queued = sync.staged.splice(0, sync.staged.length);
-            for (const item of queued) {
-              releaseAssistantCaptionEntry(item);
-            }
-          }, 1_450);
-        }
-        return;
-      }
-      const delayMs = Math.max(0, Math.min(1_200, sink.getEstimatedPlayoutLatencyMs()));
-      if (delayMs <= 20) {
-        releaseAssistantCaptionEntry(entry);
-        return;
-      }
-      const timer = setTimeout(() => {
-        sync.timers.delete(timer);
-        releaseAssistantCaptionEntry(entry);
-      }, delayMs);
-      sync.timers.add(timer);
-    },
-    [releaseAssistantCaptionEntry],
-  );
   const notifyVoicedOutputAudioArrived = useCallback(() => {
-    const sync = assistantCaptionSyncRef.current;
-    sync.lastVoicedAtMs = Date.now();
-    if (sync.voicedSeen) return;
-    sync.voicedSeen = true;
-    if (sync.fallbackTimer) {
-      clearTimeout(sync.fallbackTimer);
-      sync.fallbackTimer = null;
-    }
-    if (sync.staged.length === 0) return;
     const sink = fallbackSinkRef.current;
-    const baseDelayMs = sink
-      ? Math.max(0, Math.min(900, sink.getEstimatedPlayoutLatencyMs()))
-      : 0;
-    const queued = sync.staged.splice(0, sync.staged.length);
-    const lastEntry = queued[queued.length - 1];
-    if (!lastEntry) return;
-    if (baseDelayMs <= 20) {
-      releaseAssistantCaptionEntry(lastEntry);
-      return;
-    }
-    const timer = setTimeout(() => {
-      sync.timers.delete(timer);
-      releaseAssistantCaptionEntry(lastEntry);
-    }, baseDelayMs);
-    sync.timers.add(timer);
-  }, [releaseAssistantCaptionEntry]);
-  const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
+    assistantCaptionSyncRef.current?.notifyVoicedAudio(
+      sink ? sink.getEstimatedPlayoutLatencyMs() : 0,
+    );
+  }, []);
   const [silentMode, setSilentMode] = useState(false);
   const silentModeRef = useRef(false);
   const bootstrapActiveRef = useRef(false);
+
+  const reconcileControlState = useCallback(() => {
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    controlReconcilerRef.current?.reconcile(
+      {
+        socketOpen: true,
+        bootstrapActive: bootstrapActiveRef.current,
+      },
+      (cmd) => {
+        if (wsRef.current !== sock || sock.readyState !== WebSocket.OPEN) return false;
+        try {
+          sock.send(JSON.stringify(cmd));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    );
+  }, []);
   const [bootstrapSignal, setBootstrapSignal] = useState<LiveVoiceBootstrapSignal>({
     identitySavedAt: null,
     dawnAppliedAt: null,
@@ -798,9 +755,7 @@ export function useLiveDuplexVoice(
       const silent = Boolean(opts?.silent);
       triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
       if (silent || typeof window === 'undefined') return;
-      const AudioCtxCtor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtxCtor = window.AudioContext;
       if (AudioCtxCtor) {
         try {
           let ctx = preUnlockedAudioCtxRef.current;
@@ -979,7 +934,6 @@ export function useLiveDuplexVoice(
       if (wsRef.current) {
         const sock = wsRef.current;
         wsRef.current = null;
-        serverBoundSessionIdRef.current = null;
         appContextSyncRef.current?.reset();
         try {
           sock.onopen = null;
@@ -993,6 +947,7 @@ export function useLiveDuplexVoice(
           // Ignore
         }
       }
+      controlReconcilerRef.current?.resetConnection();
 
       if (fallbackCtxRef.current) {
         const ctx = fallbackCtxRef.current;
@@ -1056,8 +1011,25 @@ export function useLiveDuplexVoice(
   }, [releaseAllResources, voiceLevelChannel]);
 
   const stopSilentlyForTakeover = useCallback(() => {
-    if (!wsRef.current && !webrtcClientRef.current && !fallbackCtxRef.current && !mediaStreamRef.current) {
+    if (
+      !hasActiveLiveVoiceTakeoverResources({
+        ws: wsRef.current,
+        webrtcClient: webrtcClientRef.current,
+        fallbackCtx: fallbackCtxRef.current,
+        mediaStream: mediaStreamRef.current,
+        transportSupervisor: transportSupervisorRef.current,
+        wsReadiness: wsReadinessRef.current,
+        pendingFallbackSink: pendingFallbackSinkRef.current,
+        prewarmedMic: prewarmedMicRef.current,
+        preUnlockedAudioCtx: preUnlockedAudioCtxRef.current,
+      })
+    ) {
       return;
+    }
+    const unclaimedCtx = preUnlockedAudioCtxRef.current;
+    preUnlockedAudioCtxRef.current = null;
+    if (unclaimedCtx && unclaimedCtx.state !== 'closed') {
+      closeAudioContextTracked(unclaimedCtx);
     }
     releaseAllResources({ playStopChime: false });
     abortUnfinishedSpatialDeliverable();
@@ -1074,7 +1046,7 @@ export function useLiveDuplexVoice(
     setActiveTransport(null);
     playbackBlockedRef.current = false;
     setPlaybackBlocked(false);
-  }, [releaseAllResources, voiceLevelChannel]);
+  }, [closeAudioContextTracked, preUnlockedAudioCtxRef, releaseAllResources, voiceLevelChannel]);
 
   const liveVoiceTabIdRef = useRef<string>(
     `lv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1344,11 +1316,7 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      const AudioCtxCtor =
-        typeof window !== 'undefined'
-          ? (window.AudioContext ??
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
-          : undefined;
+      const AudioCtxCtor = typeof window !== 'undefined' ? window.AudioContext : undefined;
 
       // Synchronously unlock WebAudio inside the initiating user-gesture click stack before any await
       // so Safari/WebKit/Chromium autoplay policies never stall first-boot voice playback.
@@ -1393,7 +1361,7 @@ export function useLiveDuplexVoice(
 
       // Open Hub Live control/signaling WebSocket immediately at t=0ms in parallel with mic wake
       const initialVoice = getPreferredLiveVoice();
-      serverConfirmedVoiceRef.current = initialVoice;
+      controlReconcilerRef.current?.setDesiredVoice(initialVoice);
       const reportTerminalTransportError = (code: string, message: string) => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         releaseAllResources();
@@ -1877,9 +1845,12 @@ export function useLiveDuplexVoice(
 
         upstreamReadyRef.current = false;
         const stillInBootstrap = bootstrapActiveRef.current;
+        const connectParams = controlReconcilerRef.current!.beginConnection({
+          bootstrapActive: stillInBootstrap,
+        });
         const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
-          sessionId: stillInBootstrap ? null : sessionId,
-          voice: serverConfirmedVoiceRef.current,
+          sessionId: connectParams.sessionId,
+          voice: connectParams.voice ?? getPreferredLiveVoice(),
           model: targetModel,
           binary: true,
           transport: transportForAttempt,
@@ -1928,6 +1899,7 @@ export function useLiveDuplexVoice(
           }
           appContextSyncRef.current?.reset();
           sendActiveDeliverableContext();
+          reconcileControlState();
         };
 
         nextWs.onmessage = (ev: MessageEvent) => {
@@ -1972,9 +1944,13 @@ export function useLiveDuplexVoice(
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
               const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
               if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
+                const shouldSyncPreference = controlReconcilerRef.current?.confirmVoice(normVoice, {
+                  serverInitiated: false,
+                });
+                if (shouldSyncPreference) {
+                  setPreferredLiveVoice(normVoice);
+                }
               }
-              setPreferredLiveVoice(msg.voice.trim());
             }
             if (answerSdp) {
               void webrtcClientRef.current.handleAnswer({
@@ -2004,9 +1980,21 @@ export function useLiveDuplexVoice(
               !Array.isArray(msg.payload)
             ) {
               const client = webrtcClientRef.current;
+              const payloadObj = msg.payload as Record<string, unknown>;
+              const eventType =
+                typeof payloadObj.event_type === 'string' ? payloadObj.event_type : 'unknown';
               dispatchWebRtcDataChannelSend({
                 sendEvent: (payload) => client.sendEvent(payload),
-                payload: msg.payload as Record<string, unknown>,
+                payload: payloadObj,
+                onDeferred: () => {
+                  sendClientAudioDiag('webrtc_dc_send_deferred', `event=${eventType}`);
+                },
+                onOversized: (result) => {
+                  sendClientAudioDiag(
+                    'webrtc_dc_send_oversized',
+                    `event=${eventType} bytes=${result.byteLength ?? 0} max=${result.maxBytes ?? 0}`,
+                  );
+                },
                 onFallback: (reason) => {
                   if (fallbackActivated || !supervisor.beginFallbackToWebSocket(reason)) {
                     return false;
@@ -2023,6 +2011,18 @@ export function useLiveDuplexVoice(
           }
           case 'webrtc.renegotiate': {
             if (transportModeRef.current !== 'webrtc' || !webrtcClientRef.current) return;
+            const handshakeEpoch =
+              typeof msg.handshakeEpoch === 'number' &&
+              Number.isInteger(msg.handshakeEpoch) &&
+              msg.handshakeEpoch > 0
+                ? msg.handshakeEpoch
+                : undefined;
+            if (
+              handshakeEpoch !== undefined &&
+              handshakeEpoch < webrtcClientRef.current.handshakeEpoch
+            ) {
+              return;
+            }
             const interactionId =
               typeof msg.interactionId === 'string' ? msg.interactionId.trim() : '';
             const announcePrompt =
@@ -2030,6 +2030,7 @@ export function useLiveDuplexVoice(
             if (interactionId) {
               void webrtcClientRef.current.renegotiate({
                 interactionId,
+                ...(handshakeEpoch !== undefined ? { handshakeEpoch } : {}),
                 ...(announcePrompt ? { announcePrompt } : {}),
               });
             }
@@ -2039,9 +2040,18 @@ export function useLiveDuplexVoice(
             lastLiveErrorRef.current = null;
             upstreamReadyRef.current = true;
             supervisor.markLiveReady();
-            if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
-              serverBoundSessionIdRef.current = msg.sessionId.trim();
-            }
+            const readySessionId =
+              typeof msg.sessionId === 'string' && msg.sessionId.trim()
+                ? msg.sessionId.trim()
+                : null;
+            const readyVoice =
+              typeof msg.voice === 'string' && msg.voice.trim()
+                ? normalizeClientLiveVoiceId(msg.voice.trim())
+                : null;
+            const readyConfirm = controlReconcilerRef.current?.confirmLiveReady({
+              sessionId: readySessionId,
+              voice: readyVoice,
+            });
             const confirmedTransport: LiveVoiceTransportMode =
               msg.transport === 'webrtc' ? 'webrtc' : 'websocket';
             setActiveTransport(confirmedTransport);
@@ -2062,13 +2072,10 @@ export function useLiveDuplexVoice(
             if (typeof msg.model === 'string') {
               setActiveModel(msg.model);
             }
-            if (typeof msg.voice === 'string' && msg.voice.trim()) {
-              const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
-              if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
-              }
-              setPreferredLiveVoice(msg.voice.trim());
+            if (readyVoice && readyConfirm?.shouldSyncVoicePreference) {
+              setPreferredLiveVoice(readyVoice);
             }
+            reconcileControlState();
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
             if (
               bootstrapAudioReadySentEpochRef.current !== myEpoch &&
@@ -2169,6 +2176,7 @@ export function useLiveDuplexVoice(
             if (cleanFull) {
               clearCompletedPrevAssistant = assistantTurnFinalRef.current;
               if (clearCompletedPrevAssistant) {
+                clearAssistantCaptionSync();
                 assistantTurnFinalRef.current = false;
                 assistantTranscriptStateRef.current = {
                   queryId: '',
@@ -2259,9 +2267,14 @@ export function useLiveDuplexVoice(
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
               const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
               if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
+                const shouldSyncPreference = controlReconcilerRef.current?.confirmVoice(normVoice, {
+                  serverInitiated: true,
+                });
+                if (shouldSyncPreference) {
+                  setPreferredLiveVoice(normVoice);
+                }
+                reconcileControlState();
               }
-              setPreferredLiveVoice(msg.voice.trim());
             }
             return;
           }
@@ -2382,7 +2395,7 @@ export function useLiveDuplexVoice(
               ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
               ...(outputSources.length > 0 ? { sources: outputSources } : {}),
               final: isFinal,
-              sessionId,
+              sessionId: controlReconcilerRef.current?.resolveDeliverableSessionId(msg.sessionId) ?? null,
               savedOutputPath,
               updatedAt: now,
             });
@@ -2474,7 +2487,11 @@ export function useLiveDuplexVoice(
             return;
           }
           case 'live.error': {
-            const code = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const rawCode = typeof msg.code === 'string' ? msg.code : 'live_error';
+            const code =
+              rawCode.trim().toLowerCase() === 'missing_api_key'
+                ? 'gemini_api_key_required'
+                : rawCode;
             const errText =
               typeof msg.error === 'string' && msg.error
                 ? msg.error
@@ -2519,7 +2536,7 @@ export function useLiveDuplexVoice(
           case 'session.switched': {
             const switchedId = typeof msg.sessionId === 'string' ? msg.sessionId.trim() : '';
             if (switchedId) {
-              serverBoundSessionIdRef.current = switchedId;
+              controlReconcilerRef.current?.confirmSessionSwitched(switchedId);
             }
             return;
           }
@@ -2575,9 +2592,12 @@ export function useLiveDuplexVoice(
           }
           if (outcome === 'fatal') {
             reportTerminalTransportError(
-              ev.code === 4400 ? 'gemini_api_key_required' : 'live_error',
+              getFatalLiveErrorCodeForCloseCode(ev.code) ?? lastLiveError?.code ?? 'live_error',
               closeReason,
             );
+            if (ev.code === 4400 && !configured) {
+              onOpenAgentSettings?.();
+            }
             return;
           }
           releaseAllResources();
@@ -2947,8 +2967,8 @@ export function useLiveDuplexVoice(
       sampleCurrentSpeakerRms,
       scheduleSyncedAssistantCaption,
       sendActiveDeliverableContext,
+      reconcileControlState,
       sendClientAudioDiag,
-      sessionId,
       status,
       teardownWebRtcPrimaryOnly,
       updateAssistantCaption,
@@ -3004,39 +3024,19 @@ export function useLiveDuplexVoice(
     void start();
   }, [start, status, stop]);
 
-  // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call
+  // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call.
+  // Non-OPEN changes remain in the reconciler and replay automatically on socket open / live.ready.
   useEffect(() => {
-    const sock = wsRef.current;
-    if (!sock || sock.readyState !== WebSocket.OPEN) return;
-    if (preferredVoice === serverConfirmedVoiceRef.current) return;
-    serverConfirmedVoiceRef.current = preferredVoice;
-    try {
-      sock.send(
-        JSON.stringify({
-          type: 'voice.switch',
-          voice: preferredVoice,
-          announce: true,
-        }),
-      );
-    } catch {
-      // Ignore send race
-    }
-  }, [preferredVoice]);
+    controlReconcilerRef.current?.setDesiredVoice(preferredVoice);
+    reconcileControlState();
+  }, [preferredVoice, reconcileControlState]);
 
   // Keep active Live Voice target session synchronized ONLY when switching to a genuinely
   // different session than the one already bound on the server (avoids destructive state resets).
   useEffect(() => {
-    const sock = wsRef.current;
-    const cleanId = sessionId?.trim() ?? '';
-    if (!cleanId || !sock || sock.readyState !== WebSocket.OPEN) return;
-    if (serverBoundSessionIdRef.current === cleanId) return;
-    try {
-      sock.send(JSON.stringify({ type: 'session.switch', sessionId: cleanId }));
-      serverBoundSessionIdRef.current = cleanId;
-    } catch {
-      // Ignore send race
-    }
-  }, [sessionId]);
+    controlReconcilerRef.current?.setDesiredSessionId(sessionId);
+    reconcileControlState();
+  }, [sessionId, reconcileControlState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -3144,23 +3144,27 @@ export function useLiveDuplexVoice(
     [],
   );
 
-  const completeBootstrap = useCallback((opts?: { userTranscript?: string }) => {
-    bootstrapActiveRef.current = false;
-    const sock = wsRef.current;
-    if (sock && sock.readyState === WebSocket.OPEN) {
-      const cleanTranscript = opts?.userTranscript?.trim();
-      try {
-        sock.send(
-          JSON.stringify({
-            type: 'bootstrap.complete',
-            ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
-          }),
-        );
-      } catch {
-        // Ignore send race
+  const completeBootstrap = useCallback(
+    (opts?: { userTranscript?: string }) => {
+      bootstrapActiveRef.current = false;
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        const cleanTranscript = opts?.userTranscript?.trim();
+        try {
+          sock.send(
+            JSON.stringify({
+              type: 'bootstrap.complete',
+              ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
+            }),
+          );
+        } catch {
+          // Ignore send race
+        }
       }
-    }
-  }, []);
+      reconcileControlState();
+    },
+    [reconcileControlState],
+  );
 
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';

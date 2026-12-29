@@ -13,6 +13,7 @@ import {
   CODE_MODE_DISPATCHER_PY,
   CODE_MODE_EXIT_PREFIX,
   CODE_MODE_READY_PREFIX,
+  CODE_MODE_RESULT_PREFIX,
   CODE_MODE_RPC_PREFIX,
   CODE_MODE_STDERR_PREFIX,
   CODE_MODE_STDOUT_PREFIX,
@@ -161,6 +162,7 @@ export const CODE_MODE_ALLOWED_RPC_TOOLS = new Set<string>([
   '__hi0_dev_port_unexpose__',
   '__hi0_oauth_callback__',
   '__hi0_desktop_customize__',
+  '__hi0_ui_batch__',
 ]);
 
 export function isAllowedCodeModeRpcMethod(
@@ -178,7 +180,8 @@ export function isAllowedCodeModeRpcMethod(
   | '__hi0_dev_port_expose__'
   | '__hi0_dev_port_unexpose__'
   | '__hi0_oauth_callback__'
-  | '__hi0_desktop_customize__' {
+  | '__hi0_desktop_customize__'
+  | '__hi0_ui_batch__' {
   return CODE_MODE_ALLOWED_RPC_TOOLS.has(method);
 }
 
@@ -219,6 +222,7 @@ interface DispatcherRunState {
 export class CodeModeDispatcher {
   private readonly buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec;
   private readonly idleTimeoutMs: number;
+  private readonly bootTimeoutMs: number;
   private child: ChildProcess | null = null;
   private readyPromise: Promise<void> | null = null;
   private resolveReady: (() => void) | null = null;
@@ -228,6 +232,7 @@ export class CodeModeDispatcher {
   private stdoutDecoder = new StringDecoder('utf8');
   private stderrDecoder = new StringDecoder('utf8');
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private bootTimer: ReturnType<typeof setTimeout> | null = null;
   private runs = new Map<string, DispatcherRunState>();
   private nextRunSeq = 0;
   private spawnCount = 0;
@@ -236,10 +241,11 @@ export class CodeModeDispatcher {
 
   constructor(
     buildSpawnSpec: (runnerPyCode: string, cwd: string) => GuestExecSpec,
-    opts?: { idleTimeoutMs?: number },
+    opts?: { idleTimeoutMs?: number; bootTimeoutMs?: number },
   ) {
     this.buildSpawnSpec = buildSpawnSpec;
     this.idleTimeoutMs = opts?.idleTimeoutMs ?? 30 * 60_000;
+    this.bootTimeoutMs = opts?.bootTimeoutMs ?? 12_000;
   }
 
   stats(): { spawns: number; executions: number; alive: boolean } {
@@ -254,6 +260,13 @@ export class CodeModeDispatcher {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
+    }
+  }
+
+  private clearBootTimer(): void {
+    if (this.bootTimer) {
+      clearTimeout(this.bootTimer);
+      this.bootTimer = null;
     }
   }
 
@@ -324,6 +337,7 @@ export class CodeModeDispatcher {
 
   private teardownChild(reason: string): void {
     this.clearIdleTimer();
+    this.clearBootTimer();
     const child = this.child;
     this.child = null;
     this.lineBuf = '';
@@ -396,6 +410,26 @@ export class CodeModeDispatcher {
       return;
     }
 
+    if (headSample.startsWith(CODE_MODE_RESULT_PREFIX)) {
+      const runIdMatch = headSample.match(/"runId"\s*:\s*"([^"\\]+)"/);
+      const runId =
+        runIdMatch?.[1] ??
+        (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
+      const run = runId ? this.runs.get(runId) : undefined;
+      if (run && !run.settled) {
+        run.hasOutput = true;
+        const note = '\n[hi0.result payload exceeded 4 MiB transport frame cap and was dropped]\n';
+        run.stderrTail = appendTail(run.stderrTail, note);
+        run.scriptResult = {
+          error: 'PAYLOAD_TOO_LARGE',
+          message:
+            'hi0.result payload exceeded 4 MiB transport limit; write large payloads directly to /workspace or /projects.',
+        };
+        run.hasResult = true;
+      }
+      return;
+    }
+
     if (
       headSample.startsWith(CODE_MODE_STDOUT_PREFIX) ||
       headSample.startsWith(CODE_MODE_STDERR_PREFIX)
@@ -461,6 +495,79 @@ export class CodeModeDispatcher {
     }
   }
 
+  private recordScriptResult(
+    run: DispatcherRunState,
+    val: unknown,
+    sendReply?: (resp: CodeModeRpcResponse) => void,
+    reqId?: string,
+  ): void {
+    const serialized = JSON.stringify(val ?? null) ?? 'null';
+    const byteLen = Buffer.byteLength(serialized, 'utf8');
+    const spillWorkspaceDir = run.options.workspaceDir || run.options.cwd;
+
+    if (isToolResultSpillDescriptor(val) && byteLen <= TOOL_RESULT_INLINE_MAX_BYTES) {
+      run.scriptResult = val;
+      run.hasResult = true;
+      if (spillWorkspaceDir) {
+        scheduleToolResultSpillPrune(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR));
+      }
+      if (sendReply && reqId) {
+        sendReply({ id: reqId, ok: true, data: { recorded: true } });
+      }
+      return;
+    }
+    if (byteLen > TOOL_RESULT_INLINE_MAX_BYTES) {
+      const spillPromise = spillJsonPayloadToWorkspace(serialized, {
+        workspaceDir: spillWorkspaceDir,
+        runId: run.runId,
+        totalBytes: byteLen,
+      })
+        .then((descriptor) => {
+          if (!run.settled) {
+            run.scriptResult = descriptor;
+            run.hasResult = true;
+            if (sendReply && reqId) {
+              sendReply({ id: reqId, ok: true, data: { recorded: true } });
+            }
+          }
+        })
+        .catch((err) => {
+          if (!run.settled) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (sendReply && reqId) {
+              sendReply({
+                id: reqId,
+                ok: false,
+                error: {
+                  code: 'EXEC_FAILED',
+                  message: msg,
+                },
+              });
+            } else {
+              run.stderrTail = appendTail(
+                run.stderrTail,
+                `\n[hi0.result spill failed: ${msg}]\n`,
+              );
+              run.scriptResult = { error: 'RESULT_SPILL_FAILED', message: msg };
+              run.hasResult = true;
+            }
+          }
+        })
+        .finally(() => {
+          if (run.pendingResultSpill === spillPromise) {
+            run.pendingResultSpill = null;
+          }
+        });
+      run.pendingResultSpill = spillPromise;
+      return;
+    }
+    run.scriptResult = val;
+    run.hasResult = true;
+    if (sendReply && reqId) {
+      sendReply({ id: reqId, ok: true, data: { recorded: true } });
+    }
+  }
+
   private handleFramedLine(line: string): void {
     if (line.startsWith(CODE_MODE_READY_PREFIX)) {
       const res = this.resolveReady;
@@ -503,6 +610,23 @@ export class CodeModeDispatcher {
       } catch {
         // Ignore malformed frame
       }
+      return;
+    }
+
+    if (line.startsWith(CODE_MODE_RESULT_PREFIX)) {
+      let obj: { runId?: string; value?: unknown };
+      try {
+        obj = parseStrictControlJson<{ runId?: string; value?: unknown }>(
+          line.slice(CODE_MODE_RESULT_PREFIX.length),
+          { requireObject: true },
+        );
+      } catch {
+        return;
+      }
+      const run = obj.runId ? this.runs.get(obj.runId) : undefined;
+      if (!run || run.settled || run.aborted || run.timedOut) return;
+      run.hasOutput = true;
+      this.recordScriptResult(run, obj.value);
       return;
     }
 
@@ -552,56 +676,7 @@ export class CodeModeDispatcher {
       };
 
       if (req.method === '__hi0_result__') {
-        const val = req.params?.value;
-        const serialized = JSON.stringify(val ?? null) ?? 'null';
-        const byteLen = Buffer.byteLength(serialized, 'utf8');
-        const spillWorkspaceDir = run.options.workspaceDir || run.options.cwd;
-
-        if (isToolResultSpillDescriptor(val) && byteLen <= TOOL_RESULT_INLINE_MAX_BYTES) {
-          run.scriptResult = val;
-          run.hasResult = true;
-          if (spillWorkspaceDir) {
-            scheduleToolResultSpillPrune(join(spillWorkspaceDir, TOOL_RESULTS_REL_DIR));
-          }
-          sendReply({ id: req.id, ok: true, data: { recorded: true } });
-          return;
-        }
-        if (byteLen > TOOL_RESULT_INLINE_MAX_BYTES) {
-          const spillPromise = spillJsonPayloadToWorkspace(serialized, {
-            workspaceDir: spillWorkspaceDir,
-            runId: run.runId,
-            totalBytes: byteLen,
-          })
-            .then((descriptor) => {
-              if (!run.settled) {
-                run.scriptResult = descriptor;
-                run.hasResult = true;
-                sendReply({ id: req.id, ok: true, data: { recorded: true } });
-              }
-            })
-            .catch((err) => {
-              if (!run.settled) {
-                sendReply({
-                  id: req.id,
-                  ok: false,
-                  error: {
-                    code: 'EXEC_FAILED',
-                    message: err instanceof Error ? err.message : String(err),
-                  },
-                });
-              }
-            })
-            .finally(() => {
-              if (run.pendingResultSpill === spillPromise) {
-                run.pendingResultSpill = null;
-              }
-            });
-          run.pendingResultSpill = spillPromise;
-          return;
-        }
-        run.scriptResult = val;
-        run.hasResult = true;
-        sendReply({ id: req.id, ok: true, data: { recorded: true } });
+        this.recordScriptResult(run, req.params?.value, sendReply, req.id);
         return;
       }
 
@@ -754,22 +829,28 @@ export class CodeModeDispatcher {
     this.spawnCount += 1;
 
     const readyPromise = new Promise<void>((resolve, reject) => {
-      this.resolveReady = resolve;
-      this.rejectReady = reject;
+      this.clearBootTimer();
       const bootTimer = setTimeout(() => {
-        if (this.rejectReady === reject) {
+        if (this.child === child && this.bootTimer === bootTimer && Boolean(this.rejectReady)) {
           this.teardownChild('Code Mode dispatcher timed out during startup');
         }
-      }, 12_000);
+      }, this.bootTimeoutMs);
+      this.bootTimer = bootTimer;
       bootTimer.unref();
       const origResolve = resolve;
       this.resolveReady = () => {
         clearTimeout(bootTimer);
+        if (this.bootTimer === bootTimer) {
+          this.bootTimer = null;
+        }
         origResolve();
       };
       const origReject = reject;
       this.rejectReady = (err: Error) => {
         clearTimeout(bootTimer);
+        if (this.bootTimer === bootTimer) {
+          this.bootTimer = null;
+        }
         origReject(err);
       };
     });
@@ -815,6 +896,7 @@ export class CodeModeDispatcher {
       this.lineBuf = '';
       this.discardingOversizedLine = false;
       this.child = null;
+      this.clearBootTimer();
       const rej = this.rejectReady;
       this.readyPromise = null;
       this.resolveReady = null;

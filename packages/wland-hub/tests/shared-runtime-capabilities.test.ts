@@ -1062,4 +1062,322 @@ describe('Hub shared runtime capabilities', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('synthesize_intelligent_ui redacts secrets split across deltas and matches canonical final output', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-ui-stream-redact-'));
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const secretPart1 = 'sk-proj-abcdefghijkl';
+    const secretPart2 = 'mnopqrstuvwxyz123456';
+    const fullDocObj = {
+      version: 1,
+      id: 'secret-split-card',
+      title: 'API Key Audit',
+      root: {
+        type: 'stack',
+        children: [
+          {
+            type: 'hero-stat',
+            icon: 'shield',
+            value: `key=${secretPart1}${secretPart2}`,
+            label: 'Token Status',
+          },
+        ],
+      },
+    };
+    const fullRawJson = JSON.stringify(fullDocObj);
+    const splitIndex = fullRawJson.indexOf(secretPart2);
+    assert.ok(splitIndex > 0);
+    const delta1 = `\`\`\`hi0-ui\n${fullRawJson.slice(0, splitIndex)}`;
+    const delta2 = `${fullRawJson.slice(splitIndex)}\n\`\`\``;
+
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      getCurrentTheme: () => 'dark',
+      broadcastSpatialDeliverable: (payload) => {
+        broadcasts.push(payload as unknown as Record<string, unknown>);
+      },
+      synthesizeIntelligentUi: async (sessionId, opts) => {
+        await opts.onDelta?.(delta1, delta1);
+        await new Promise((r) => setTimeout(r, 125));
+        await opts.onDelta?.(delta2, delta1 + delta2);
+        return {
+          ok: true,
+          outputId: opts.outputId ?? 'iui_secret_split',
+          sessionId,
+          mode: 'dashboard',
+          rawText: delta1 + delta2,
+          durationMs: 130,
+          model: 'mock-frontier',
+        };
+      },
+    });
+
+    try {
+      const res = await bundle.registry.execute(
+        'synthesize_intelligent_ui',
+        { goal: 'Show API key audit status', title: 'API Key Audit' },
+        { surface: 'text_worker', sessionId: 'sess_ui_secret_split' },
+      );
+      assert.equal(res.ok, true);
+
+      const streamingFrames = broadcasts.filter((b) => b.status === 'streaming');
+      assert.ok(streamingFrames.length >= 1, 'Expected at least one streaming broadcast');
+      for (const frame of broadcasts) {
+        const deltaStr = String(frame.delta ?? '');
+        const textStr = String(frame.text ?? '');
+        assert.doesNotMatch(deltaStr, /sk-proj-abcdef/);
+        assert.doesNotMatch(deltaStr, /mnopqrstuvwxyz123456/);
+        assert.doesNotMatch(textStr, /sk-proj-abcdef/);
+        assert.doesNotMatch(textStr, /mnopqrstuvwxyz123456/);
+      }
+
+      const finalFrame = broadcasts[broadcasts.length - 1];
+      assert.equal(finalFrame?.status, 'completed');
+      const finalText = String(finalFrame?.text ?? '');
+      assert.match(finalText, /^```hi0-ui\n/);
+      assert.match(finalText, /"value": "key=\[(?:redacted|REDACTED)\]"/);
+      assert.match(finalText, /\n```$/);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes runSilentQuickWebSearch directly to discovered public Flash without thinkingLevel and falls back on 404 when discoveredModels is empty', async () => {
+    const publicRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const publicFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes(':generateContent')) {
+        publicRequests.push({
+          url: u,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { parts: [{ text: 'Tokyo is 18°C and sunny.' }] },
+                groundingMetadata: {
+                  groundingChunks: [{ web: { title: 'JMA', uri: 'https://jma.go.jp/tokyo' } }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const pubRes = await runSilentQuickWebSearch(
+      { query: 'Tokyo weather', maxResults: 3 },
+      { surface: 'live_voice', sessionId: 's_pub_search' },
+      {
+        resolveGeminiCredentials: () => ({
+          apiKey: 'AIzaSyPublicSearchKey',
+          discoveredModels: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
+        }),
+        fetchImpl: publicFetch,
+      },
+    );
+    assert.equal(pubRes.ok, true);
+    assert.equal(pubRes.engine, 'gemini_google_search');
+    assert.equal(pubRes.model, 'gemini-2.5-flash');
+    assert.equal(publicRequests.length, 1);
+    assert.match(publicRequests[0]!.url, /\/models\/gemini-2\.5-flash:generateContent$/);
+    assert.equal(
+      (publicRequests[0]!.body.generationConfig as Record<string, unknown> | undefined)
+        ?.thinkingConfig,
+      undefined,
+    );
+
+    // Internal Google-stack discoveredModels preserves gemini-3.5-flash-lite + MINIMAL
+    const internalRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const internalFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes(':generateContent')) {
+        internalRequests.push({
+          url: u,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Internal grounded answer.' }] } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const internalRes = await runSilentQuickWebSearch(
+      { query: 'internal stack query' },
+      { surface: 'live_voice', sessionId: 's_int_search' },
+      {
+        resolveGeminiCredentials: () => ({
+          apiKey: 'AIzaSyInternalSearchKey',
+          discoveredModels: ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon'],
+        }),
+        fetchImpl: internalFetch,
+      },
+    );
+    assert.equal(internalRes.ok, true);
+    assert.equal(internalRes.model, 'gemini-3.5-flash-lite');
+    assert.deepEqual(
+      (internalRequests[0]!.body.generationConfig as Record<string, unknown> | undefined)
+        ?.thinkingConfig,
+      { thinkingLevel: 'MINIMAL' },
+    );
+
+    // Empty discoveredModels (env-only public key): internal models 404, falls back to gemini-2.5-flash
+    const envModelsTried: string[] = [];
+    const envFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      const m = u.match(/\/models\/([^/:]+):generateContent/);
+      if (m?.[1]) {
+        envModelsTried.push(m[1]);
+        if (m[1] === 'gemini-2.5-flash') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          assert.equal(
+            (body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
+            undefined,
+          );
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Fallback public Flash answer.' }] } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{"error":{"code":404,"message":"not found"}}', { status: 404 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const envRes = await runSilentQuickWebSearch(
+      { query: 'env key fallback query' },
+      { surface: 'live_voice', sessionId: 's_env_search' },
+      {
+        resolveGeminiCredentials: () => ({ apiKey: 'AIzaSyEnvOnlySearchKey' }),
+        fetchImpl: envFetch,
+        timeoutMs: 2_000,
+        ddgFallbackDelayMs: 1_500,
+      },
+    );
+    assert.equal(envRes.ok, true);
+    assert.equal(envRes.engine, 'gemini_google_search');
+    assert.equal(envRes.model, 'gemini-2.5-flash');
+    assert.ok(envModelsTried.includes('gemini-2.5-flash'));
+  });
+
+  it('Hi0TimerManager serializes overlapping async persist() writes and restores cleanly after flushPersist()', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-timers-async-'));
+    const persistPath = join(dir, 'nested', 'hi0-timers.json');
+    const manager = new Hi0TimerManager({
+      persistPath,
+      enableOsNotification: false,
+    });
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const res = manager.execute({
+          action: 'set',
+          label: `timer-${i}`,
+          durationSeconds: 600 + i,
+        });
+        assert.equal(res.ok, true);
+        ids.push((res.timer as { id: string }).id);
+      }
+      // Cancel odd timers rapidly while async writes are in flight
+      for (let i = 1; i < ids.length; i += 2) {
+        const cancelled = manager.execute({ action: 'cancel', timerId: ids[i] });
+        assert.equal(cancelled.ok, true);
+      }
+      await manager.flushPersist();
+
+      const restored = new Hi0TimerManager({
+        persistPath,
+        enableOsNotification: false,
+      });
+      try {
+        const listed = restored.execute({ action: 'list' }) as {
+          ok: boolean;
+          count: number;
+          timers: Array<{ label: string }>;
+        };
+        assert.equal(listed.ok, true);
+        assert.equal(listed.count, 5);
+        assert.deepEqual(
+          listed.timers.map((t) => t.label),
+          ['timer-0', 'timer-2', 'timer-4', 'timer-6', 'timer-8'],
+        );
+      } finally {
+        restored.dispose();
+      }
+    } finally {
+      manager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('browser_script saves, reads, and reports missing scriptPath asynchronously', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-browser-script-async-'));
+    const executedCodes: string[] = [];
+    const bundle = createHubSharedCapabilities({
+      dataDir: dir,
+      getWorkspaceDir: () => dir,
+      resolveGeminiCredentials: () => null,
+      getPlaybackVolume: () => 1,
+      setPlaybackVolume: () => undefined,
+      recallHistory: () => [],
+      rememberPreference: () => ({ ok: true }),
+      enableOsNotification: false,
+      getHostBrowser: () =>
+        ({
+          isEnabled: () => true,
+          isRunning: () => true,
+          getActiveTabId: () => 'tab_1',
+          runBrowserScript: async (opts: { code: string }) => {
+            executedCodes.push(opts.code);
+            return { ok: true, result: { ran: true } };
+          },
+        }) as never,
+    });
+    try {
+      const missingRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/missing.js' },
+        { surface: 'text_worker', sessionId: 'sess_script_missing' },
+      );
+      assert.equal(missingRes.ok, false);
+      assert.match(String(missingRes.error), /Script file not found/);
+
+      const saveRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/demo.js', code: 'return 42;' },
+        { surface: 'text_worker', sessionId: 'sess_script_save' },
+      );
+      assert.equal(saveRes.ok, true);
+      assert.equal(saveRes.scriptPath, '/workspace/scripts/demo.js');
+
+      const readRes = await bundle.registry.execute(
+        'browser_script',
+        { scriptPath: '/workspace/scripts/demo.js' },
+        { surface: 'text_worker', sessionId: 'sess_script_read' },
+      );
+      assert.equal(readRes.ok, true);
+      assert.equal(readRes.scriptPath, '/workspace/scripts/demo.js');
+      assert.deepEqual(executedCodes, ['return 42;', 'return 42;']);
+    } finally {
+      bundle.timerManager.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

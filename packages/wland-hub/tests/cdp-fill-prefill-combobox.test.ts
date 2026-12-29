@@ -7,7 +7,7 @@ import {
   PAGE_SUMMARY_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
 } from '../src/runtime/cdp-dom-engine.js';
-import { buildCheckSecretAndClearActiveFieldExpr } from '../src/ui-commitment-guard.js';
+import { CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION } from '../src/ui-commitment-guard.js';
 
 interface FakeInputOpts {
   tagName?: string;
@@ -141,7 +141,7 @@ test('SCROLL_REF_INTO_VIEW_EXPRESSION classifies combobox capability, secret sta
   assert.equal(offscreenRes?.inViewport, true);
 });
 
-test('buildCheckSecretAndClearActiveFieldExpr atomically clears unprotected fields and blocks secrets without mutation', () => {
+test('CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION atomically clears unprotected fields and blocks secrets without mutation', () => {
   const runExpr = (activeElement: Record<string, unknown> | null) => {
     const fakeDocument = { activeElement };
     class FakeEvent {
@@ -152,7 +152,7 @@ test('buildCheckSecretAndClearActiveFieldExpr atomically clears unprotected fiel
         this.bubbles = Boolean(init?.bubbles);
       }
     }
-    return new Function('document', 'Event', `return (${buildCheckSecretAndClearActiveFieldExpr()});`)(
+    return new Function('document', 'Event', `return (${CHECK_SECRET_AND_CLEAR_ACTIVE_FIELD_EXPRESSION})();`)(
       fakeDocument,
       FakeEvent,
     ) as { protected: boolean; kind?: string };

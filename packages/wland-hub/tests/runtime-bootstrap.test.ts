@@ -1134,6 +1134,286 @@ test('RuntimeBootstrapManager aborts AbortSignal passed to ensureSystemStarted a
   }
 });
 
+test('RuntimeBootstrapManager serializes concurrent forceRetry calls so the latest retry wins and at most one run executes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-concurrent-retry-'));
+  const payload = Buffer.from('hi0-concurrent-retry-archive-payload', 'utf8');
+  const sha256 = createHash('sha256').update(payload).digest('hex');
+
+  try {
+    const requestedManifests: string[] = [];
+    let loadCallCount = 0;
+    let activeLoads = 0;
+    let maxConcurrentLoads = 0;
+    let firstLoadSignal: AbortSignal | undefined;
+    let loadEnteredResolve!: () => void;
+    const loadEnteredPromise = new Promise<void>((resolve) => {
+      loadEnteredResolve = resolve;
+    });
+
+    const fetchFn: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/manifest.json')) {
+        requestedManifests.push(url);
+        const archiveUrl = url.replace(/\/manifest\.json$/, '/hi0-runtime-v1-arm64.tar');
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'arm64',
+            version: '1.0.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'none',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/hi0-runtime-v1-arm64.tar')) {
+        return new Response(payload, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/x-tar',
+            'Content-Length': String(payload.byteLength),
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return false;
+      },
+      async loadImageArchive(_tarPath, signal) {
+        loadCallCount += 1;
+        activeLoads += 1;
+        maxConcurrentLoads = Math.max(maxConcurrentLoads, activeLoads);
+        try {
+          if (loadCallCount === 1) {
+            firstLoadSignal = signal;
+            loadEnteredResolve();
+            await new Promise<void>((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            });
+          } else {
+            await new Promise<void>((resolve) => setTimeout(resolve, 15));
+          }
+        } finally {
+          activeLoads -= 1;
+        }
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/initial/manifest.json',
+      fetchFn,
+      checkRemoteFreshness: false,
+    });
+
+    const firstRun = mgr.start();
+    await loadEnteredPromise;
+    assert.ok(firstLoadSignal);
+    assert.equal(firstLoadSignal.aborted, false);
+
+    // Fire two concurrent forceRetry calls with different manifestUrl options
+    const retryA = mgr.start({
+      forceRetry: true,
+      manifestUrl: 'https://dl.hi0.dev/runtime/retry-a/manifest.json',
+    });
+    const retryB = mgr.start({
+      forceRetry: true,
+      manifestUrl: 'https://dl.hi0.dev/runtime/retry-b/manifest.json',
+    });
+
+    const [, , snapB] = await Promise.all([firstRun, retryA, retryB]);
+    assert.equal(firstLoadSignal.aborted, true, 'initial in-flight run must be aborted');
+    assert.equal(maxConcurrentLoads, 1, 'at most one run may execute loadImageArchive concurrently');
+    assert.equal(loadCallCount, 2, 'superseded retryA must be coalesced without launching a run');
+    assert.equal(
+      requestedManifests.includes('https://dl.hi0.dev/runtime/retry-a/manifest.json'),
+      false,
+      'superseded retryA options must not be used',
+    );
+    assert.equal(
+      requestedManifests.includes('https://dl.hi0.dev/runtime/retry-b/manifest.json'),
+      true,
+      'latest retryB options must win',
+    );
+    assert.equal(snapB.phase, 'ready');
+    assert.equal(mgr.getSnapshot().phase, 'ready');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager deduplicates concurrent start() calls arriving while backgroundUpdatePromise is settling', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-concurrent-bg-'));
+  try {
+    let firstBgSignal: AbortSignal | undefined;
+    let bgStartedResolve!: () => void;
+    const bgStartedPromise = new Promise<void>((resolve) => {
+      bgStartedResolve = resolve;
+    });
+
+    let ensureRunningCount = 0;
+    let activeRuns = 0;
+    let maxConcurrentRuns = 0;
+
+    const fetchFn: typeof fetch = async (_input, init) => {
+      const signal = init?.signal ?? undefined;
+      if (!firstBgSignal) {
+        firstBgSignal = signal;
+        bgStartedResolve();
+      }
+      await new Promise<void>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('aborted'));
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+      return new Response('', { status: 500 });
+    };
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        ensureRunningCount += 1;
+        activeRuns += 1;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        try {
+          await new Promise<void>((resolve) => setTimeout(resolve, 15));
+          return { vmRunning: true, waylandReady: true };
+        } finally {
+          activeRuns -= 1;
+        }
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl: 'https://dl.hi0.dev/runtime/bg/manifest.json',
+      fetchFn,
+      checkRemoteFreshness: true,
+    });
+
+    const initialSnap = await mgr.start();
+    assert.equal(initialSnap.phase, 'ready');
+    await bgStartedPromise;
+    assert.ok(firstBgSignal);
+    assert.equal(firstBgSignal.aborted, false);
+
+    // Simulate VM dropping to error while backgroundUpdatePromise is still pending
+    mgr.reconcileVmStatus({ vmRunning: false, waylandReady: false });
+    assert.equal(mgr.getSnapshot().phase, 'error');
+
+    // Two concurrent start() calls should cancel the background update and share a single run()
+    const [snap1, snap2] = await Promise.all([mgr.start(), mgr.start()]);
+    assert.equal(firstBgSignal.aborted, true, 'background update must be cancelled before starting');
+    assert.equal(maxConcurrentRuns, 1, 'concurrent start() calls during background update must not overlap');
+    assert.equal(ensureRunningCount, 2, 'only one restart run should execute after initial start');
+    assert.equal(snap1.phase, 'ready');
+    assert.equal(snap2.phase, 'ready');
+
+    mgr.cancel();
+    await mgr.waitForBackgroundUpdate();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager resetToIdle() cancels a pending forceRetry waiting on an in-flight run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-reset-pending-retry-'));
+  try {
+    let ensureSystemStartedCount = 0;
+    let firstRunEnteredResolve!: () => void;
+    const firstRunEnteredPromise = new Promise<void>((resolve) => {
+      firstRunEnteredResolve = resolve;
+    });
+    let releaseFirstRunResolve!: () => void;
+    const releaseFirstRunPromise = new Promise<void>((resolve) => {
+      releaseFirstRunResolve = resolve;
+    });
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      guestArch: 'arm64',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted(signal) {
+        ensureSystemStartedCount += 1;
+        if (ensureSystemStartedCount === 1) {
+          firstRunEnteredResolve();
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) {
+              resolve();
+              return;
+            }
+            signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          // Simulate async teardown before the first run settles
+          await releaseFirstRunPromise;
+          throw new Error('aborted');
+        }
+      },
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      checkRemoteFreshness: false,
+    });
+
+    const firstRun = mgr.start();
+    await firstRunEnteredPromise;
+
+    // Start forceRetry (aborts firstRun and awaits its teardown)
+    const pendingRetry = mgr.start({ forceRetry: true });
+    // Call resetToIdle() while forceRetry is still waiting for firstRun to settle
+    const resetSnap = mgr.resetToIdle();
+    assert.equal(resetSnap.phase, 'idle');
+
+    // Now allow firstRun to finish settling
+    releaseFirstRunResolve();
+
+    const [retrySnap] = await Promise.all([pendingRetry, firstRun]);
+    assert.equal(ensureSystemStartedCount, 1, 'pending forceRetry must not launch a new run after resetToIdle()');
+    assert.equal(retrySnap.phase, 'idle');
+    assert.equal(mgr.getSnapshot().phase, 'idle');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DockerVmDriver sets supportsGzipArchive=true and streams verified .tar.gz via stdin without creating uncompressed .tar on disk, and keeps -i for uncompressed .tar', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-docker-gz-'));
   try {
@@ -3684,11 +3964,10 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
   }
 });
 
-test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on archive read streams', () => {
+test('runtime-bootstrap.ts and archive-stream.ts configure 1 MB highWaterMark on archive read streams', () => {
   const bootstrapSrc = readFileSync(resolve(import.meta.dirname, '../src/runtime-bootstrap.ts'), 'utf8');
-  const vmDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-driver.ts'), 'utf8');
+  const archiveStreamSrc = readFileSync(resolve(import.meta.dirname, '../src/archive-stream.ts'), 'utf8');
   const wslDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/wsl-vm-driver.ts'), 'utf8');
-  const dockerDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/docker-vm-driver.ts'), 'utf8');
 
   const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
   assert.equal(
@@ -3697,14 +3976,9 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     `Expected all 3 gzip decompression createReadStream calls in runtime-bootstrap.ts to set 1 MB highWaterMark, found ${bootstrapMatches.length}`,
   );
   assert.match(
-    vmDriverSrc,
-    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
-  );
-  assert.match(
-    dockerDriverSrc,
-    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected DockerVmDriver.loadImageArchive to set 1 MB highWaterMark',
+    archiveStreamSrc,
+    /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected archive-stream.ts streamCompressedArchiveToChildStdin to set 1 MB highWaterMark',
   );
 
   // Verify createZstdDecompressorStream and all createGunzip call sites pass 1 MiB chunkSize
@@ -3715,9 +3989,9 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     'Expected createZstdDecompressorStream to configure 1 MiB chunkSize',
   );
   assert.match(
-    vmDriverSrc,
+    archiveStreamSrc,
     /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected vm-driver.ts createGunzip to pass 1 MiB chunkSize',
+    'Expected archive-stream.ts createGunzip to pass 1 MiB chunkSize',
   );
   assert.match(
     wslDriverSrc,
@@ -3728,11 +4002,6 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     bootstrapSrc,
     /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
     'Expected runtime-bootstrap.ts createGunzip to pass 1 MiB chunkSize',
-  );
-  assert.match(
-    dockerDriverSrc,
-    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected docker-vm-driver.ts createGunzip to pass 1 MiB chunkSize',
   );
 });
 
@@ -4248,3 +4517,500 @@ test('runBackgroundFreshnessCheck tracks parallel Range chunk progress to auto-r
     rmSync(dirStall, { recursive: true, force: true });
   }
 });
+
+test('RuntimeBootstrapManager.readStagedUpdateState defaults missing or invalid failedImportAttempts to 0', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-staged-parse-'));
+  try {
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {},
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+    const mgr = new RuntimeBootstrapManager({ driver, cacheDir: dir });
+    const metaPath = join(dir, STAGED_RUNTIME_UPDATE_FILENAME);
+    const baseRecord = {
+      image: 'hi0-runtime:v1',
+      arch: 'amd64',
+      format: 'wsl-rootfs',
+      version: '1.2.0',
+      sha256: 'a'.repeat(64),
+      archiveFilename: 'hi0-runtime_v1-amd64.staged.tar.gz',
+      sizeBytes: 1234,
+      compression: 'gzip',
+      stagedAt: new Date().toISOString(),
+    };
+
+    // Missing field -> 0
+    writeFileSync(metaPath, JSON.stringify(baseRecord), 'utf8');
+    assert.equal(mgr.readStagedUpdateState()?.failedImportAttempts, 0);
+
+    // Invalid values -> 0
+    for (const invalid of [-1, 0, 1.5, '2', null, true]) {
+      writeFileSync(metaPath, JSON.stringify({ ...baseRecord, failedImportAttempts: invalid }), 'utf8');
+      assert.equal(
+        mgr.readStagedUpdateState()?.failedImportAttempts,
+        0,
+        `expected invalid failedImportAttempts=${String(invalid)} to default to 0`,
+      );
+    }
+
+    // Valid positive integer -> preserved
+    writeFileSync(metaPath, JSON.stringify({ ...baseRecord, failedImportAttempts: 1 }), 'utf8');
+    assert.equal(mgr.readStagedUpdateState()?.failedImportAttempts, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager caps staged import retries, falls back to local image, and skips re-staging failed digest until a newer digest arrives', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-staged-cap-'));
+  try {
+    const payloadA = gzipSync(Buffer.from('broken-staged-archive-v2-'.repeat(256), 'utf8'));
+    const shaA = createHash('sha256').update(payloadA).digest('hex');
+    const payloadB = gzipSync(Buffer.from('fixed-staged-archive-v3-'.repeat(256), 'utf8'));
+    const shaB = createHash('sha256').update(payloadB).digest('hex');
+
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrlA = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v2.tar.gz';
+    const archiveUrlB = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v3.tar.gz';
+
+    let activeVersion: 'v2' | 'v3' = 'v2';
+    let manifestFetchCount = 0;
+    let archiveAFetchCount = 0;
+    let archiveBFetchCount = 0;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        manifestFetchCount += 1;
+        const isV2 = activeVersion === 'v2';
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: isV2 ? '1.2.0' : '1.3.0',
+            url: isV2 ? archiveUrlA : archiveUrlB,
+            sizeBytes: isV2 ? payloadA.byteLength : payloadB.byteLength,
+            sha256: isV2 ? shaA : shaB,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrlA) {
+        archiveAFetchCount += 1;
+        return new Response(payloadA, {
+          status: 200,
+          headers: { 'Content-Length': String(payloadA.byteLength) },
+        });
+      }
+      if (url === archiveUrlB) {
+        archiveBFetchCount += 1;
+        return new Response(payloadB, {
+          status: 200,
+          headers: { 'Content-Length': String(payloadB.byteLength) },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importAttempts = 0;
+    let ensureRunningCount = 0;
+    let resetCount = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {
+        importAttempts += 1;
+        throw new Error('persistent WSL2 import failure');
+      },
+      async ensureRunning() {
+        ensureRunningCount += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+      async reset() {
+        resetCount += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    // Seed installed v1 image and pre-stage v2 archive
+    const stagedFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+    const stagedPath = join(dir, stagedFilename);
+    const stagedMetaPath = join(dir, STAGED_RUNTIME_UPDATE_FILENAME);
+    writeFileSync(
+      join(dir, RUNTIME_IMAGE_STATE_FILENAME),
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.1.0',
+        sha256: '0'.repeat(64),
+        importedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    writeFileSync(stagedPath, payloadA);
+    writeFileSync(
+      stagedMetaPath,
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.2.0',
+        sha256: shaA,
+        archiveFilename: stagedFilename,
+        sizeBytes: payloadA.byteLength,
+        compression: 'gzip',
+        stagedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      checkRemoteFreshness: true,
+    });
+
+    // Attempt 1: fails import -> preserves staged files for 1 retry and records failedImportAttempts: 1
+    const snap1 = await mgr.start();
+    assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.errorCode, 'IMPORT_FAILED');
+    assert.equal(snap1.canRetry, true);
+    assert.equal(importAttempts, 1);
+    assert.equal(ensureRunningCount, 0);
+    assert.equal(existsSync(stagedPath), true);
+    assert.equal(existsSync(stagedMetaPath), true);
+    assert.equal(mgr.readStagedUpdateState()?.failedImportAttempts, 1);
+
+    // Attempt 2: fails import again -> hits retry cap, clears staged files, boots local image
+    const snap2 = await mgr.start({ forceRetry: true });
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(snap2.ready, true);
+    assert.equal(snap2.errorCode, null);
+    assert.equal(snap2.stagedUpdateReady, false);
+    assert.equal(snap2.stagedUpdateVersion, null);
+    assert.equal(snap2.stagedUpdateSha256, null);
+    assert.equal(importAttempts, 2);
+    assert.equal(ensureRunningCount, 1);
+    assert.equal(resetCount, 0);
+    assert.equal(existsSync(stagedPath), false, 'staged archive must be cleared after retry cap');
+    assert.equal(existsSync(stagedMetaPath), false, 'staged metadata must be cleared after retry cap');
+
+    // Post-boot background freshness check sees same failing digest shaA -> skips re-staging
+    await mgr.waitForBackgroundUpdate();
+    assert.ok(manifestFetchCount >= 1, 'background freshness check should inspect remote manifest');
+    assert.equal(archiveAFetchCount, 0, 'failed digest must not be re-downloaded or re-staged');
+    assert.equal(existsSync(stagedPath), false);
+    assert.equal(existsSync(stagedMetaPath), false);
+    assert.equal(mgr.getSnapshot().backgroundUpdateStatus, 'idle');
+    assert.equal(mgr.getSnapshot().stagedUpdateReady, false);
+
+    // When a newer manifest with a different digest (shaB) is published, it stages normally
+    activeVersion = 'v3';
+    const snap3 = await mgr.start({ forceRetry: true });
+    assert.equal(snap3.phase, 'ready');
+    await mgr.waitForBackgroundUpdate();
+    assert.equal(archiveBFetchCount, 1, 'newer digest must be downloaded and staged normally');
+    assert.equal(existsSync(stagedPath), true);
+    assert.equal(mgr.readStagedUpdateState()?.sha256, shaB);
+    assert.equal(mgr.getSnapshot().backgroundUpdateStatus, 'staged');
+    assert.equal(mgr.getSnapshot().stagedUpdateReady, true);
+    assert.equal(mgr.getSnapshot().stagedUpdateSha256, shaB);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager enforces staged import retry cap across relaunches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-staged-relaunch-'));
+  try {
+    const payload = gzipSync(Buffer.from('broken-relaunch-archive-'.repeat(256), 'utf8'));
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+    const manifestUrl = 'https://dl.hi0.dev/runtime/v1/manifest.json';
+    const archiveUrl = 'https://dl.hi0.dev/runtime/v1/hi0-runtime-v2.tar.gz';
+
+    let archiveFetchCount = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === manifestUrl) {
+        return new Response(
+          JSON.stringify({
+            image: 'hi0-runtime:v1',
+            arch: 'amd64',
+            format: 'wsl-rootfs',
+            version: '1.2.0',
+            url: archiveUrl,
+            sizeBytes: payload.byteLength,
+            sha256,
+            compression: 'gzip',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === archiveUrl) {
+        archiveFetchCount += 1;
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Length': String(payload.byteLength) },
+        });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    let importAttempts = 0;
+    let ensureRunningCount = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {
+        importAttempts += 1;
+        throw new Error('deterministic import error across relaunch');
+      },
+      async ensureRunning() {
+        ensureRunningCount += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const stagedFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+    const stagedPath = join(dir, stagedFilename);
+    const stagedMetaPath = join(dir, STAGED_RUNTIME_UPDATE_FILENAME);
+    writeFileSync(stagedPath, payload);
+    writeFileSync(
+      stagedMetaPath,
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.2.0',
+        sha256,
+        archiveFilename: stagedFilename,
+        sizeBytes: payload.byteLength,
+        compression: 'gzip',
+        stagedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    // Launch 1: fails once -> persists failedImportAttempts: 1
+    const mgr1 = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      checkRemoteFreshness: true,
+    });
+    const snap1 = await mgr1.start();
+    assert.equal(snap1.phase, 'error');
+    assert.equal(snap1.errorCode, 'IMPORT_FAILED');
+    assert.equal(mgr1.readStagedUpdateState()?.failedImportAttempts, 1);
+
+    // Relaunch 2 (fresh manager instance): reads persisted failedImportAttempts: 1,
+    // fails once more -> clears staged files, boots local image, and skips re-staging
+    const mgr2 = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      manifestUrl,
+      fetchFn: fakeFetch,
+      checkRemoteFreshness: true,
+    });
+    const snap2 = await mgr2.start();
+    assert.equal(snap2.phase, 'ready');
+    assert.equal(snap2.ready, true);
+    assert.equal(importAttempts, 2);
+    assert.equal(ensureRunningCount, 1);
+    assert.equal(existsSync(stagedPath), false);
+    assert.equal(existsSync(stagedMetaPath), false);
+
+    await mgr2.waitForBackgroundUpdate();
+    assert.equal(archiveFetchCount, 0, 'relaunch fallback must skip re-staging the failed digest');
+    assert.equal(existsSync(stagedMetaPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager falls back immediately if persisting failedImportAttempts fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-staged-persist-fail-'));
+  try {
+    const payload = gzipSync(Buffer.from('persist-fail-archive-'.repeat(256), 'utf8'));
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    let ensureRunningCount = 0;
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive() {
+        throw new Error('import error');
+      },
+      async ensureRunning() {
+        ensureRunningCount += 1;
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const stagedFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+    const stagedPath = join(dir, stagedFilename);
+    const stagedMetaPath = join(dir, STAGED_RUNTIME_UPDATE_FILENAME);
+    writeFileSync(stagedPath, payload);
+    writeFileSync(
+      stagedMetaPath,
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.2.0',
+        sha256,
+        archiveFilename: stagedFilename,
+        sizeBytes: payload.byteLength,
+        compression: 'gzip',
+        stagedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      checkRemoteFreshness: false,
+    });
+    (mgr as unknown as { writeStagedUpdateState: () => void }).writeStagedUpdateState = () => {
+      throw new Error('EACCES: read-only filesystem');
+    };
+
+    const snap = await mgr.start();
+    assert.equal(snap.phase, 'ready');
+    assert.equal(snap.ready, true);
+    assert.equal(ensureRunningCount, 1);
+    assert.equal(existsSync(stagedPath), false);
+    assert.equal(existsSync(stagedMetaPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RuntimeBootstrapManager does not count an aborted staged import as a failed attempt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-staged-abort-'));
+  try {
+    const payload = gzipSync(Buffer.from('abort-staged-archive-'.repeat(256), 'utf8'));
+    const sha256 = createHash('sha256').update(payload).digest('hex');
+
+    let notifyImportStarted!: () => void;
+    const importStarted = new Promise<void>((resolveStarted) => {
+      notifyImportStarted = resolveStarted;
+    });
+
+    const driver: RuntimeBootstrapDriver = {
+      image: 'hi0-runtime:v1',
+      runtime: 'wsl2',
+      guestArch: 'amd64',
+      imageFormat: 'wsl-rootfs',
+      supportsGzipArchive: true,
+      async checkContainerCli() {
+        return true;
+      },
+      async ensureSystemStarted() {},
+      async hasImage() {
+        return true;
+      },
+      async loadImageArchive(_tarPath, signal) {
+        notifyImportStarted();
+        await new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+        });
+      },
+      async ensureRunning() {
+        return { vmRunning: true, waylandReady: true };
+      },
+    };
+
+    const stagedFilename = 'hi0-runtime_v1-amd64.staged.tar.gz';
+    const stagedPath = join(dir, stagedFilename);
+    const stagedMetaPath = join(dir, STAGED_RUNTIME_UPDATE_FILENAME);
+    writeFileSync(stagedPath, payload);
+    writeFileSync(
+      stagedMetaPath,
+      JSON.stringify({
+        image: 'hi0-runtime:v1',
+        arch: 'amd64',
+        format: 'wsl-rootfs',
+        version: '1.2.0',
+        sha256,
+        archiveFilename: stagedFilename,
+        sizeBytes: payload.byteLength,
+        compression: 'gzip',
+        stagedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const mgr = new RuntimeBootstrapManager({
+      driver,
+      cacheDir: dir,
+      checkRemoteFreshness: false,
+    });
+
+    const startPromise = mgr.start();
+    await importStarted;
+    mgr.cancel();
+    await startPromise;
+
+    assert.equal(existsSync(stagedPath), true, 'aborted import must keep staged archive on disk');
+    assert.equal(existsSync(stagedMetaPath), true, 'aborted import must keep staged metadata on disk');
+    assert.equal(
+      mgr.readStagedUpdateState()?.failedImportAttempts,
+      0,
+      'aborted import must not increment failedImportAttempts',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

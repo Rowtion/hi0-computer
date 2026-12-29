@@ -25,6 +25,7 @@ import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
 import { useI18n, type MessageKey } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { ChromeButton, DropdownMenu, InertLayer } from '../ui';
 import { getRegisteredHi0UiRenderers } from './hi0-ui-compiler-registry';
 import type { Hi0UiHostActionHandlers } from './intelligent-ui-actions';
@@ -112,13 +113,6 @@ export function buildSandboxedHtmlDoc(rawHtml: string, isDarkTone: boolean): str
   </style></head><body>${safeBody}</body></html>`;
 }
 
-function readDocumentTheme(): 'light' | 'dark' {
-  return typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'dark'
-    ? 'dark'
-    : 'light';
-}
-
 export function DesktopWidgetLayer({
   widgets,
   receded = false,
@@ -142,7 +136,7 @@ export function DesktopWidgetLayer({
   const { t, locale } = useI18n();
   const [now, setNow] = useState(() => new Date());
   const [slotPickerWidgetId, setSlotPickerWidgetId] = useState<string | null>(null);
-  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() => readDocumentTheme());
+  const docTheme = useDocumentTheme();
   const artifactsList = useArtifactsList();
   const [artifactPreviewById, setArtifactPreviewById] = useState<Record<string, string>>({});
 
@@ -160,10 +154,11 @@ export function DesktopWidgetLayer({
     void import('../artifacts/artifact-api').then(({ getArtifactDetail }) => {
       if (cancelled) return;
       for (const id of missingIds) {
-        void getArtifactDetail(id).then((detail) => {
-          if (!cancelled && detail?.previewUrl) {
+        void getArtifactDetail(id).then((res) => {
+          if (!cancelled && res.ok && res.data.previewUrl) {
+            const previewUrl = res.data.previewUrl;
             setArtifactPreviewById((prev) =>
-              prev[id] === detail.previewUrl ? prev : { ...prev, [id]: detail.previewUrl! },
+              prev[id] === previewUrl ? prev : { ...prev, [id]: previewUrl },
             );
           }
         });
@@ -173,18 +168,6 @@ export function DesktopWidgetLayer({
       cancelled = true;
     };
   }, [artifactPreviewById, artifactsList, widgets]);
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () => setDocTheme(readDocumentTheme());
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
 
   const hasClock = useMemo(() => widgets.some((w) => w.kind === 'clock-card'), [widgets]);
 

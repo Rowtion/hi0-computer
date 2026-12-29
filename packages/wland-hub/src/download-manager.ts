@@ -9,6 +9,11 @@ import fsPromises, { open as fsOpen, writeFile as fsWriteFile } from 'node:fs/pr
 import { isIP } from 'node:net';
 import { dirname } from 'node:path';
 import { Readable } from 'node:stream';
+import {
+  hasBlockedLocalHostnameSuffix,
+  isDeniedIpAddress,
+  normalizeNetworkHostname,
+} from './network-blocklist.js';
 import { proxyFetch } from './proxy-fetch.js';
 
 const RETRYABLE_FS_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
@@ -25,57 +30,17 @@ class RedirectValidationError extends Error {
   }
 }
 
-function isDisallowedIpv4(host: string): boolean {
-  const parts = host.split('.');
-  if (parts.length !== 4) return true;
-  const octets = parts.map((p) => Number(p));
-  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b, c] = octets as [number, number, number, number];
-  if (a === 0) return true; // 0.0.0.0/8 unspecified
-  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
-  return false;
-}
-
-function isDisallowedIpv6(rawHost: string): boolean {
-  const normalized = rawHost.toLowerCase().split('%')[0] ?? '';
-  if (!normalized || normalized === '::' || normalized === '::1') return true;
-  // IPv4-mapped IPv6 in dotted form: ::ffff:127.0.0.1
-  const dottedMapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (dottedMapped?.[1]) {
-    return isDisallowedIpv4(dottedMapped[1]);
-  }
-  // IPv4-mapped IPv6 in WHATWG URL normalized hex-pair form: ::ffff:7f00:1
-  const hexMapped = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hexMapped?.[1] && hexMapped[2]) {
-    const hi = Number.parseInt(hexMapped[1], 16);
-    const lo = Number.parseInt(hexMapped[2], 16);
-    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isDisallowedIpv4(ipv4);
-  }
-  const firstSegment = normalized.split(':')[0] ?? '';
-  if (firstSegment.length > 0) {
-    const firstWord = Number.parseInt(firstSegment, 16);
-    if (!Number.isNaN(firstWord)) {
-      if ((firstWord & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
-      if ((firstWord & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-      if ((firstWord & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    }
-  }
-  return false;
-}
-
 /**
  * Default fail-closed redirect policy used when callers omit `validateRedirectUrl`:
- * requires HTTPS without embedded credentials and blocks loopback, private, link-local,
- * unspecified, multicast, and internal/local hosts.
+ * requires HTTPS without embedded credentials, rejects single-label hostnames
+ * (covering `localhost`, `ip6-localhost`, `ip6-loopback`), and delegates IP and
+ * reserved local-suffix checks to `network-blocklist.ts`.
+ *
+ * Intentionally aligned with `egress-proxy.ts` and `host-browser-manager.ts` so
+ * redirects also block all `::ffff:0:0/96` IPv4-mapped IPv6 addresses, the
+ * previously omitted reserved IPv4/IPv6 ranges (`168.63.129.16`, `192.0.2.0/24`,
+ * `198.51.100.0/24`, `203.0.113.0/24`, `64:ff9b::/96`, `64:ff9b:1::/48`,
+ * `100::/64`, `2001::/32`, `2002::/16`), and `.lan`, `.home`, `.corp`, `.intranet`.
  */
 function isSafeDefaultRedirectUrl(nextUrl: string): boolean {
   let parsed: URL;
@@ -87,21 +52,18 @@ function isSafeDefaultRedirectUrl(nextUrl: string): boolean {
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
 
-  const rawHost = parsed.hostname.toLowerCase();
-  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const host = normalizeNetworkHostname(parsed.hostname);
   if (!host) return false;
 
-  const ipVersion = isIP(host);
-  if (ipVersion === 4) return !isDisallowedIpv4(host);
-  if (ipVersion === 6) return !isDisallowedIpv6(host);
+  if (isIP(host) !== 0) {
+    return !isDeniedIpAddress(host);
+  }
 
   if (
     host === 'localhost' ||
     host === 'ip6-localhost' ||
     host === 'ip6-loopback' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
+    hasBlockedLocalHostnameSuffix(host) ||
     !host.includes('.')
   ) {
     return false;
