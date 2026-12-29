@@ -955,7 +955,11 @@ export abstract class BaseHttpGuestVmDriver {
   private engineDiagnosticsCache: { value: EngineDiagnostics; expiresAt: number } | null = null;
   private pendingEngineDiagnostics: Promise<EngineDiagnostics> | null = null;
   private systemStartedCache: { expiresAt: number } | null = null;
-  private pendingSystemStarted: Promise<void> | null = null;
+  private pendingSystemStarted: {
+    promise: Promise<void>;
+    controller: AbortController;
+    activeWaiters: number;
+  } | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
   protected probeCacheGeneration = 0;
   protected engineProbeCacheGeneration = 0;
@@ -1581,67 +1585,125 @@ export abstract class BaseHttpGuestVmDriver {
     return job;
   }
 
+  private static createAbortError(signal: AbortSignal): Error {
+    return signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('The operation was aborted'), {
+          name: 'AbortError',
+          code: 'ABORT_ERR',
+        });
+  }
+
+  private waitForPendingSystemStarted(
+    pending: {
+      promise: Promise<void>;
+      controller: AbortController;
+      activeWaiters: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    pending.activeWaiters += 1;
+    let settled = false;
+
+    const releaseWaiter = (aborted: boolean, abortReason?: unknown) => {
+      if (settled) return;
+      settled = true;
+      pending.activeWaiters -= 1;
+      if (aborted && pending.activeWaiters === 0) {
+        if (this.pendingSystemStarted === pending) {
+          this.pendingSystemStarted = null;
+        }
+        if (!pending.controller.signal.aborted) {
+          pending.controller.abort(abortReason);
+        }
+      }
+    };
+
+    return new Promise<void>((resolvePromise, rejectPromise) => {
+      const onAbort = () => {
+        if (settled) return;
+        const err = BaseHttpGuestVmDriver.createAbortError(signal!);
+        releaseWaiter(true, signal!.reason);
+        rejectPromise(err);
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      pending.promise.then(
+        () => {
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          if (settled) return;
+          releaseWaiter(false);
+          resolvePromise();
+        },
+        (err) => {
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          if (settled) return;
+          releaseWaiter(false);
+          rejectPromise(err);
+        },
+      );
+    });
+  }
+
   async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('The operation was aborted'), {
-            name: 'AbortError',
-            code: 'ABORT_ERR',
-          });
+      throw BaseHttpGuestVmDriver.createAbortError(signal);
     }
     if (this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt)) {
       return;
     }
-    if (this.pendingSystemStarted) {
-      if (!signal) {
-        return this.pendingSystemStarted;
-      }
-      return await new Promise<void>((resolvePromise, rejectPromise) => {
-        const onAbort = () => {
-          rejectPromise(
-            signal.reason instanceof Error
-              ? signal.reason
-              : Object.assign(new Error('The operation was aborted'), {
-                  name: 'AbortError',
-                  code: 'ABORT_ERR',
-                }),
-          );
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.pendingSystemStarted!.then(
-          () => {
-            signal.removeEventListener('abort', onAbort);
-            resolvePromise();
-          },
-          (err) => {
-            signal.removeEventListener('abort', onAbort);
-            rejectPromise(err);
-          },
-        );
-      });
+    let pending = this.pendingSystemStarted;
+    if (!pending) {
+      const engineGen = this.engineProbeCacheGeneration;
+      const controller = new AbortController();
+      const jobState: {
+        promise: Promise<void>;
+        controller: AbortController;
+        activeWaiters: number;
+      } = {
+        promise: Promise.resolve(),
+        controller,
+        activeWaiters: 0,
+      };
+      const promise = this.ensureSystemStartedUncached(controller.signal)
+        .then(() => {
+          if (
+            !controller.signal.aborted &&
+            this.engineProbeCacheGeneration === engineGen &&
+            this.probeCacheTtlMs > 0
+          ) {
+            this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
+          }
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && this.engineProbeCacheGeneration === engineGen) {
+            this.invalidateProbeCache();
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this.pendingSystemStarted === jobState) {
+            this.pendingSystemStarted = null;
+          }
+        });
+      promise.catch(() => {});
+      jobState.promise = promise;
+      this.pendingSystemStarted = jobState;
+      pending = jobState;
     }
-    const engineGen = this.engineProbeCacheGeneration;
-    const job = this.ensureSystemStartedUncached(signal)
-      .then(() => {
-        if (this.engineProbeCacheGeneration === engineGen && this.probeCacheTtlMs > 0) {
-          this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
-        }
-      })
-      .catch((err) => {
-        if (this.engineProbeCacheGeneration === engineGen) {
-          this.invalidateProbeCache();
-        }
-        throw err;
-      })
-      .finally(() => {
-        if (this.pendingSystemStarted === job) {
-          this.pendingSystemStarted = null;
-        }
-      });
-    this.pendingSystemStarted = job;
-    return job;
+    return this.waitForPendingSystemStarted(pending, signal);
   }
 
   async setLinkedFolders(
