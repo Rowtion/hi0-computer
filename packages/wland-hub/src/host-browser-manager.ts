@@ -89,6 +89,7 @@ export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
 export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
+const STOP_CDP_TEARDOWN_BUDGET_MS = 150;
 
 interface ScreencastWorkerReply extends WorkerReplyBase {
   empty?: boolean;
@@ -946,6 +947,11 @@ export interface HostBrowserManagerOptions {
   /** Optional pinned Chrome for Testing installer used before falling back to system Chrome/Edge. */
   cftInstaller?: CftInstallerLike | null;
   launchImpl?: typeof launchHostBrowser;
+  /** Optional WebSocket factory override for deterministic CDP connection lifecycle tests. */
+  webSocketFactory?: (
+    wsUrl: string,
+    options: { handshakeTimeout: number; perMessageDeflate: boolean },
+  ) => WebSocket;
   /** Optional worker factory override for deterministic screencast worker lifecycle tests. */
   screencastWorkerFactory?: (workerUrl: URL) => Worker;
 }
@@ -1060,6 +1066,10 @@ export class HostBrowserManager {
   private lastLaunchFailed = false;
   private readonly cftInstaller: CftInstallerLike | null;
   private readonly launchImpl: typeof launchHostBrowser;
+  private readonly webSocketFactory: (
+    wsUrl: string,
+    options: { handshakeTimeout: number; perMessageDeflate: boolean },
+  ) => WebSocket;
 
   private viewport: HostBrowserViewport;
   private readonly pendingDownloads = new Map<string, string>();
@@ -1069,6 +1079,9 @@ export class HostBrowserManager {
   private ws: WebSocket | null = null;
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
+  private disconnectCleanupPromise: Promise<void> | null = null;
+  private lifecycleGeneration = 0;
+  private pendingStopGraceMs: number | undefined = undefined;
   private profileSwitchQueue: Promise<void> = Promise.resolve();
   private nextCmdId = 1;
   private readonly pending = new Map<number, PendingCdpRequest>();
@@ -1187,6 +1200,8 @@ export class HostBrowserManager {
     this.colorScheme = options.initialColorScheme ?? null;
     this.cftInstaller = options.cftInstaller ?? null;
     this.launchImpl = options.launchImpl ?? launchHostBrowser;
+    this.webSocketFactory =
+      options.webSocketFactory ?? ((wsUrl, wsOptions) => new WebSocket(wsUrl, wsOptions));
     this.viewport = {
       width: clampViewportDimension(options.viewport?.width ?? 1280, 100, 4096, 1280),
       height: clampViewportDimension(options.viewport?.height ?? 800, 100, 4096, 800),
@@ -1366,7 +1381,7 @@ export class HostBrowserManager {
       if (this.startPromise) {
         await this.startPromise.catch(() => undefined);
       }
-      if (this.browser || this.ws || this.stopPromise) {
+      if (this.browser || this.ws || this.stopPromise || this.disconnectCleanupPromise) {
         await this.stop();
       }
 
@@ -1398,7 +1413,7 @@ export class HostBrowserManager {
         if (this.startPromise) {
           await this.startPromise.catch(() => undefined);
         }
-        if (this.browser || this.ws || this.stopPromise) {
+        if (this.browser || this.ws || this.stopPromise || this.disconnectCleanupPromise) {
           await this.stop();
         }
         await reapOrphanedHostBrowser(this.profileDir, { platform: this.platform }).catch(
@@ -1882,9 +1897,15 @@ export class HostBrowserManager {
    */
   async ensureStarted(): Promise<void> {
     if (this.isRunning()) return;
-    if (this.stopPromise) {
-      await this.stopPromise;
+    while (this.stopPromise || this.disconnectCleanupPromise) {
+      if (this.stopPromise) {
+        await this.stopPromise;
+      }
+      if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise;
+      }
     }
+    if (this.isRunning()) return;
     if (this.startPromise) {
       return this.startPromise;
     }
@@ -1894,7 +1915,30 @@ export class HostBrowserManager {
     return this.startPromise;
   }
 
+  private assertStartGeneration(generation: number): void {
+    if (this.lifecycleGeneration !== generation) {
+      throw new Error('Host browser stopped during startup');
+    }
+  }
+
+  private trackDisconnectCleanup(staleBrowser: LaunchedHostBrowser): void {
+    const prev = this.disconnectCleanupPromise;
+    const cleanup = (async () => {
+      if (prev) {
+        await prev.catch(() => undefined);
+      }
+      await staleBrowser.stop().catch(() => undefined);
+    })();
+    const tracked = cleanup.finally(() => {
+      if (this.disconnectCleanupPromise === tracked) {
+        this.disconnectCleanupPromise = null;
+      }
+    });
+    this.disconnectCleanupPromise = tracked;
+  }
+
   private async doStart(): Promise<void> {
+    const generation = this.lifecycleGeneration;
     let binary: HostBrowserBinary | null = null;
     if (
       !this.explicitBinary &&
@@ -1903,6 +1947,7 @@ export class HostBrowserManager {
       this.env.HI0_HOST_BROWSER_PREFER_SYSTEM !== '1'
     ) {
       const cftSnap = await this.cftInstaller.ensureInstalled().catch(() => null);
+      this.assertStartGeneration(generation);
       if (cftSnap?.phase === 'ready' && cftSnap.binaryPath) {
         binary = {
           path: cftSnap.binaryPath,
@@ -1919,6 +1964,7 @@ export class HostBrowserManager {
       throw new Error('Host browser binary is unavailable or disabled');
     }
     const egressBrowserPort = await this.resolveEgressBrowserPort();
+    this.assertStartGeneration(generation);
 
     const launched = await this.launchImpl({
       profileDir: this.profileDir,
@@ -1933,33 +1979,51 @@ export class HostBrowserManager {
       extraArgs: this.extraLaunchArgs,
     });
 
+    if (this.lifecycleGeneration !== generation) {
+      await launched.stop(this.pendingStopGraceMs).catch(() => undefined);
+      throw new Error('Host browser stopped during startup');
+    }
+
     this.browser = launched;
     launched.onExit(() => {
       if (this.browser === launched) {
+        this.browser = null;
         this.cleanupDisconnectedState();
       }
     });
 
+    let ws: WebSocket | null = null;
+    let launchedStoppedByDisconnect = false;
     try {
-      const ws = await this.connectWebSocket(launched.wsUrl);
+      ws = await this.connectWebSocket(launched.wsUrl);
+      this.assertStartGeneration(generation);
       this.ws = ws;
-      ws.on('message', (data) => this.handleWsMessage(data));
-      ws.on('close', () => {
-        if (this.ws === ws) {
+      const connectedWs = ws;
+      connectedWs.on('message', (data) => this.handleWsMessage(data));
+      connectedWs.on('close', () => {
+        if (this.ws === connectedWs) {
+          const staleBrowser = this.browser === launched ? launched : null;
+          this.browser = null;
           this.cleanupDisconnectedState();
+          if (staleBrowser) {
+            launchedStoppedByDisconnect = true;
+            this.trackDisconnectCleanup(staleBrowser);
+          }
         }
       });
-      ws.on('error', () => {
+      connectedWs.on('error', () => {
         // Error is followed by close; prevent unhandled EventEmitter error
       });
 
       // 1. Restrict browser downloads strictly to symlink-verified workspace downloadsDir (fail-closed -> deny)
       await this.applyDownloadBehavior();
+      this.assertStartGeneration(generation);
 
       // 1b. Query browser version to normalize `HeadlessChrome/` -> `Chrome/` UA while preserving UA-CH metadata
       const verInfo = (await this.sendRaw('Browser.getVersion', {}, undefined, 5_000).catch(
         () => undefined,
       )) as { userAgent?: unknown; product?: unknown } | undefined;
+      this.assertStartGeneration(generation);
       this.normalizedUaOverride =
         typeof verInfo?.userAgent === 'string'
           ? buildNormalizedUserAgentOverride({
@@ -1973,6 +2037,7 @@ export class HostBrowserManager {
 
       // 2. Discover targets so tab lifecycle stays synchronized
       await this.sendRaw('Target.setDiscoverTargets', { discover: true });
+      this.assertStartGeneration(generation);
 
       // 3. Auto-attach ALL current & future targets paused on start so security fences
       //    are installed BEFORE any page/iframe/worker executes or loads resources
@@ -1981,9 +2046,11 @@ export class HostBrowserManager {
         waitForDebuggerOnStart: true,
         flatten: true,
       });
+      this.assertStartGeneration(generation);
 
       // Ensure at least the initial page target is attached & fenced
       await this.ensureInitialTargetsAttached();
+      this.assertStartGeneration(generation);
 
       if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
         const firstTab = this.tabs.keys().next().value as string | undefined;
@@ -1993,31 +2060,65 @@ export class HostBrowserManager {
       // If any frame subscribers connected before lazy start, kick off screencast now
       if (this.frameSubscribers.size > 0 && this.activeTabId) {
         await this.syncScreencast();
+        this.assertStartGeneration(generation);
       }
       this.touchActivity();
       this.emitState();
     } catch (err) {
-      await this.stop().catch(() => undefined);
+      if (ws) {
+        if (this.ws === ws) {
+          this.browser = null;
+          this.cleanupDisconnectedState();
+        }
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      } else if (this.browser === launched) {
+        this.browser = null;
+        this.cleanupDisconnectedState();
+      }
+      if (!launchedStoppedByDisconnect) {
+        await launched.stop(this.pendingStopGraceMs).catch(() => undefined);
+      } else if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise.catch(() => undefined);
+      }
       throw err;
     }
   }
 
   private connectWebSocket(wsUrl: string): Promise<WebSocket> {
     return new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(wsUrl, {
+      const ws = this.webSocketFactory(wsUrl, {
         handshakeTimeout: Math.min(10_000, this.startupTimeoutMs),
         perMessageDeflate: false,
       });
-      const onOpen = () => {
+      const cleanup = () => {
+        ws.off('open', onOpen);
         ws.off('error', onError);
+        ws.off('close', onClose);
+      };
+      const onOpen = () => {
+        cleanup();
         resolve(ws);
       };
       const onError = (err: Error) => {
-        ws.off('open', onOpen);
+        cleanup();
+        ws.on('error', () => undefined);
         reject(new Error(`CDP WebSocket connection failed (${wsUrl}): ${err.message}`));
+      };
+      const onClose = (code: number, reason: Buffer) => {
+        cleanup();
+        ws.on('error', () => undefined);
+        const reasonText = reason?.length ? ` (${reason.toString('utf8')})` : '';
+        reject(
+          new Error(`CDP WebSocket closed before open (${wsUrl}): code=${code}${reasonText}`),
+        );
       };
       ws.once('open', onOpen);
       ws.once('error', onError);
+      ws.once('close', onClose);
     });
   }
 
@@ -2854,6 +2955,13 @@ export class HostBrowserManager {
   }
 
   async stop(graceMs?: number): Promise<void> {
+    this.lifecycleGeneration += 1;
+    if (typeof graceMs === 'number' && Number.isFinite(graceMs)) {
+      this.pendingStopGraceMs =
+        this.pendingStopGraceMs === undefined
+          ? graceMs
+          : Math.min(this.pendingStopGraceMs, graceMs);
+    }
     this.clearIdleTimer();
     this.clearDeferredScreencastAck();
     this.clearScreencastRestartTimer();
@@ -2861,17 +2969,37 @@ export class HostBrowserManager {
     this.screencastWorkerPool.shutdown();
     if (this.stopPromise) return this.stopPromise;
     this.stopPromise = (async () => {
+      if (this.startPromise) {
+        await this.startPromise.catch(() => undefined);
+      }
+
       const ws = this.ws;
       const browser = this.browser;
+      // Clear this.browser before best-effort CDP teardown so an immediate server-side
+      // WebSocket close during Browser.close does not trigger a duplicate stop().
+      this.browser = null;
 
-      // Best-effort graceful stop of screencast & browser before terminating process group
+      // Best-effort graceful stop of screencast & browser within a short shared budget
+      // so browser.stop() always runs well before Hub shutdown's 500ms step timeout.
       if (ws && ws.readyState === WebSocket.OPEN) {
+        const cdpTeardownDeadline = Date.now() + STOP_CDP_TEARDOWN_BUDGET_MS;
         if (this.screencastSessionId) {
-          await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, 1_000).catch(
-            () => undefined,
-          );
+          const remainingMs = cdpTeardownDeadline - Date.now();
+          if (remainingMs > 0) {
+            await this.sendRaw('Page.stopScreencast', {}, this.screencastSessionId, remainingMs).catch(
+              () => undefined,
+            );
+          }
         }
-        await this.sendRaw('Browser.close', {}, undefined, 1_500).catch(() => undefined);
+        const remainingMs = cdpTeardownDeadline - Date.now();
+        if (remainingMs > 0) {
+          await this.sendRaw('Browser.close', {}, undefined, remainingMs).catch(() => undefined);
+        }
+      }
+
+      this.cleanupDisconnectedState();
+
+      if (ws) {
         try {
           ws.close();
         } catch {
@@ -2879,14 +3007,15 @@ export class HostBrowserManager {
         }
       }
 
-      this.browser = null;
-      this.cleanupDisconnectedState();
-
       if (browser) {
-        await browser.stop(graceMs).catch(() => undefined);
+        await browser.stop(this.pendingStopGraceMs ?? graceMs).catch(() => undefined);
+      }
+      if (this.disconnectCleanupPromise) {
+        await this.disconnectCleanupPromise.catch(() => undefined);
       }
     })().finally(() => {
       this.stopPromise = null;
+      this.pendingStopGraceMs = undefined;
     });
     return this.stopPromise;
   }
