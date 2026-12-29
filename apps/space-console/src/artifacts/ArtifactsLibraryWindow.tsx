@@ -4,7 +4,7 @@ import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, ChromeButton, Input } from '../ui';
+import { Button, ChromeButton, Input, Tabs } from '../ui';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
@@ -121,6 +121,189 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
 
   if (!open) return null;
 
+  const libraryBodyContent =
+    filtered.length === 0 ? (
+      <div className="hi0-artlib-empty">
+        {artifacts.length === 0
+          ? t('artifactsLibrary.empty' as never)
+          : t('artifactsLibrary.emptyFiltered' as never)}
+      </div>
+    ) : view === 'grid' ? (
+      <div className="hi0-artlib-grid">
+        {filtered.map((item) => {
+          const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
+          const publicUrl = item.publicShare?.url ?? null;
+          const isCopied = copiedId === item.id;
+          const copyLinkLabel = t('artifactsLibrary.copyLinkAria' as never, {
+            title: item.title,
+          });
+          return (
+            <article key={item.id} className="hi0-artlib-card">
+              <div className="hi0-artlib-thumb-shell">
+                <ChromeButton
+                  className="hi0-artlib-thumb-btn"
+                  aria-label={t('artifactsLibrary.openDesktopAria' as never, {
+                    title: item.title,
+                  })}
+                  onClick={() => {
+                    onClose();
+                    onOpenArtifact(item);
+                  }}
+                >
+                  <div className="hi0-artlib-thumb">
+                    {thumbUrl ? (
+                      <img src={thumbUrl} alt={item.title} loading="lazy" />
+                    ) : (
+                      <div className="hi0-artlib-thumb__fallback">
+                        <Layers size={22} strokeWidth={1.5} aria-hidden="true" />
+                      </div>
+                    )}
+                  </div>
+                </ChromeButton>
+
+                <div className="hi0-artlib-hover-actions">
+                  <ChromeButton
+                    className="hi0-artlib-hover-btn hi0-artlib-hover-btn--danger"
+                    disabled={deletingId === item.id}
+                    aria-label={t('artifactsLibrary.deleteAria' as never, {
+                      title: item.title,
+                    })}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void handleDeleteArtifact(item.id);
+                    }}
+                  >
+                    <Trash2 size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </ChromeButton>
+                </div>
+              </div>
+
+              <div className="hi0-artlib-card__info">
+                <div className="hi0-artlib-card__text">
+                  <ChromeButton
+                    className="hi0-artlib-card__title-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenArtifact(item);
+                    }}
+                  >
+                    <span className="hi0-artlib-card__title">{item.title}</span>
+                  </ChromeButton>
+                  <span className="hi0-artlib-card__time">
+                    {formatOpenedRelative(item.updatedAt, locale)}
+                  </span>
+                </div>
+
+                {publicUrl ? (
+                  <ChromeButton
+                    className="hi0-artlib-globe-btn"
+                    data-copied={isCopied ? 'true' : undefined}
+                    aria-label={copyLinkLabel}
+                    title={
+                      isCopied
+                        ? t('artifactsLibrary.copied' as never)
+                        : copyLinkLabel
+                    }
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void copyTextToClipboard(publicUrl).then(() => {
+                        setCopiedId(item.id);
+                        window.setTimeout(() => {
+                          setCopiedId((cur) => (cur === item.id ? null : cur));
+                        }, 1500);
+                      });
+                    }}
+                  >
+                    {isCopied ? (
+                      <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                    ) : (
+                      <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
+                    )}
+                  </ChromeButton>
+                ) : null}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    ) : (
+      <div className="hi0-artlib-list">
+        {filtered.map((item) => {
+          const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
+          const publicUrl = item.publicShare?.url ?? null;
+          const isCopied = copiedId === item.id;
+          const copyLinkLabel = t('artifactsLibrary.copyLinkAria' as never, {
+            title: item.title,
+          });
+          return (
+            <div key={item.id} className="hi0-artlib-list-row">
+              <ChromeButton
+                className="hi0-artlib-list-row__main"
+                aria-label={t('artifactsLibrary.openDesktopAria' as never, {
+                  title: item.title,
+                })}
+                onClick={() => {
+                  onClose();
+                  onOpenArtifact(item);
+                }}
+              >
+                <div className="hi0-artlib-list-thumb">
+                  {thumbUrl ? (
+                    <img src={thumbUrl} alt={item.title} loading="lazy" />
+                  ) : (
+                    <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
+                  )}
+                </div>
+                <span className="hi0-artlib-list-title">{item.title}</span>
+                <span className="hi0-artlib-card__time">
+                  {formatOpenedRelative(item.updatedAt, locale)}
+                </span>
+              </ChromeButton>
+
+              <div className="hi0-artlib-list-actions">
+                {publicUrl ? (
+                  <ChromeButton
+                    className="hi0-artlib-globe-btn"
+                    data-copied={isCopied ? 'true' : undefined}
+                    aria-label={copyLinkLabel}
+                    title={
+                      isCopied
+                        ? t('artifactsLibrary.copied' as never)
+                        : copyLinkLabel
+                    }
+                    onClick={() => {
+                      void copyTextToClipboard(publicUrl).then(() => {
+                        setCopiedId(item.id);
+                        window.setTimeout(() => {
+                          setCopiedId((cur) => (cur === item.id ? null : cur));
+                        }, 1500);
+                      });
+                    }}
+                  >
+                    {isCopied ? (
+                      <Check size={14} strokeWidth={2.2} aria-hidden="true" />
+                    ) : (
+                      <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
+                    )}
+                  </ChromeButton>
+                ) : null}
+                <ChromeButton
+                  className="hi0-artlib-globe-btn hi0-artlib-globe-btn--danger"
+                  disabled={deletingId === item.id}
+                  aria-label={t('artifactsLibrary.deleteAria' as never, {
+                    title: item.title,
+                  })}
+                  onClick={() => void handleDeleteArtifact(item.id)}
+                >
+                  <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
+                </ChromeButton>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+
   return (
     <div
       className="hi0-artlib-backdrop"
@@ -129,11 +312,16 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
-      <section
-        className="hi0-artlib-window"
-        aria-label={t('artifactsLibrary.editorialTitle' as never)}
-        onClick={(ev) => ev.stopPropagation()}
+      <Tabs.Root
+        asChild
+        value={tab}
+        onValueChange={(next) => setTab(next as LibraryTab)}
       >
+        <section
+          className="hi0-artlib-window"
+          aria-label={t('artifactsLibrary.editorialTitle' as never)}
+          onClick={(ev) => ev.stopPropagation()}
+        >
         <header className="hi0-artlib-header">
           <h2 className="hi0-artlib-title">
             {t('artifactsLibrary.editorialTitle' as never)}
@@ -180,9 +368,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         </header>
 
         <div className="hi0-artlib-subbar">
-          <div
+          <Tabs.List
             className="hi0-artlib-tabs"
-            role="tablist"
             aria-label={t('artifactsLibrary.title' as never)}
           >
             {(
@@ -192,18 +379,15 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                 ['shared', t('artifactsLibrary.filterShared' as never)],
               ] as const
             ).map(([key, label]) => (
-              <ChromeButton
+              <Tabs.Trigger
                 key={key}
-                role="tab"
-                aria-selected={tab === key}
+                value={key}
                 className="hi0-artlib-tab"
-                data-active={tab === key ? 'true' : undefined}
-                onClick={() => setTab(key)}
               >
                 {label}
-              </ChromeButton>
+              </Tabs.Trigger>
             ))}
-          </div>
+          </Tabs.List>
 
           <div className="hi0-artlib-controls">
             <div className="hi0-artlib-view-toggle" role="group" aria-label={t('artifactsLibrary.viewModeAria' as never)}>
@@ -243,182 +427,14 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           </div>
         </div>
 
-        <div className="hi0-artlib-body-wrap">
-          <div className="hi0-artlib-body">
-            {filtered.length === 0 ? (
-              <div className="hi0-artlib-empty">
-                {artifacts.length === 0
-                  ? t('artifactsLibrary.empty' as never)
-                  : t('artifactsLibrary.emptyFiltered' as never)}
-              </div>
-            ) : view === 'grid' ? (
-              <div className="hi0-artlib-grid">
-                {filtered.map((item) => {
-                  const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
-                  const publicUrl = item.publicShare?.url ?? null;
-                  const isCopied = copiedId === item.id;
-                  return (
-                    <article key={item.id} className="hi0-artlib-card">
-                      <div className="hi0-artlib-thumb-shell">
-                        <ChromeButton
-                          className="hi0-artlib-thumb-btn"
-                          aria-label={t('artifactsLibrary.openDesktopAria' as never, {
-                            title: item.title,
-                          })}
-                          onClick={() => {
-                            onClose();
-                            onOpenArtifact(item);
-                          }}
-                        >
-                          <div className="hi0-artlib-thumb">
-                            {thumbUrl ? (
-                              <img src={thumbUrl} alt={item.title} loading="lazy" />
-                            ) : (
-                              <div className="hi0-artlib-thumb__fallback">
-                                <Layers size={22} strokeWidth={1.5} aria-hidden="true" />
-                              </div>
-                            )}
-                          </div>
-                        </ChromeButton>
-
-                        <div className="hi0-artlib-hover-actions">
-                          <ChromeButton
-                            className="hi0-artlib-hover-btn hi0-artlib-hover-btn--danger"
-                            disabled={deletingId === item.id}
-                            aria-label={t('artifactsLibrary.deleteAria' as never, {
-                              title: item.title,
-                            })}
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              void handleDeleteArtifact(item.id);
-                            }}
-                          >
-                            <Trash2 size={13} strokeWidth={1.9} aria-hidden="true" />
-                          </ChromeButton>
-                        </div>
-                      </div>
-
-                      <div className="hi0-artlib-card__info">
-                        <div className="hi0-artlib-card__text">
-                          <ChromeButton
-                            className="hi0-artlib-card__title-btn"
-                            onClick={() => {
-                              onClose();
-                              onOpenArtifact(item);
-                            }}
-                          >
-                            <span className="hi0-artlib-card__title">{item.title}</span>
-                          </ChromeButton>
-                          <span className="hi0-artlib-card__time">
-                            {formatOpenedRelative(item.updatedAt, locale)}
-                          </span>
-                        </div>
-
-                        {publicUrl ? (
-                          <ChromeButton
-                            className="hi0-artlib-globe-btn"
-                            data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
-                            title={
-                              isCopied
-                                ? t('artifactsLibrary.copied' as never)
-                                : t('artifactsLibrary.copyLinkAria' as never)
-                            }
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
-                            }}
-                          >
-                            {isCopied ? (
-                              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                            ) : (
-                              <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
-                            )}
-                          </ChromeButton>
-                        ) : null}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="hi0-artlib-list">
-                {filtered.map((item) => {
-                  const thumbUrl = buildAuthenticatedArtifactThumbUrl(item);
-                  const publicUrl = item.publicShare?.url ?? null;
-                  const isCopied = copiedId === item.id;
-                  return (
-                    <div key={item.id} className="hi0-artlib-list-row">
-                      <ChromeButton
-                        className="hi0-artlib-list-row__main"
-                        aria-label={t('artifactsLibrary.openDesktopAria' as never, {
-                          title: item.title,
-                        })}
-                        onClick={() => {
-                          onClose();
-                          onOpenArtifact(item);
-                        }}
-                      >
-                        <div className="hi0-artlib-list-thumb">
-                          {thumbUrl ? (
-                            <img src={thumbUrl} alt={item.title} loading="lazy" />
-                          ) : (
-                            <Layers size={15} strokeWidth={1.6} aria-hidden="true" />
-                          )}
-                        </div>
-                        <span className="hi0-artlib-list-title">{item.title}</span>
-                        <span className="hi0-artlib-card__time">
-                          {formatOpenedRelative(item.updatedAt, locale)}
-                        </span>
-                      </ChromeButton>
-
-                      <div className="hi0-artlib-list-actions">
-                        {publicUrl ? (
-                          <ChromeButton
-                            className="hi0-artlib-globe-btn"
-                            data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
-                            onClick={() => {
-                              void copyTextToClipboard(publicUrl).then(() => {
-                                setCopiedId(item.id);
-                                window.setTimeout(() => {
-                                  setCopiedId((cur) => (cur === item.id ? null : cur));
-                                }, 1500);
-                              });
-                            }}
-                          >
-                            {isCopied ? (
-                              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
-                            ) : (
-                              <Globe size={14} strokeWidth={1.8} aria-hidden="true" />
-                            )}
-                          </ChromeButton>
-                        ) : null}
-                        <ChromeButton
-                          className="hi0-artlib-globe-btn hi0-artlib-globe-btn--danger"
-                          disabled={deletingId === item.id}
-                          aria-label={t('artifactsLibrary.deleteAria' as never, {
-                            title: item.title,
-                          })}
-                          onClick={() => void handleDeleteArtifact(item.id)}
-                        >
-                          <Trash2 size={14} strokeWidth={1.8} aria-hidden="true" />
-                        </ChromeButton>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-          <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
-        </div>
-      </section>
+        {(['all', 'recent', 'shared'] as const).map((tabKey) => (
+          <Tabs.Content key={tabKey} value={tabKey} className="hi0-artlib-body-wrap">
+            <div className="hi0-artlib-body">{libraryBodyContent}</div>
+            <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
+          </Tabs.Content>
+        ))}
+        </section>
+      </Tabs.Root>
     </div>
   );
 });

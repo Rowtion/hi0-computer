@@ -1,9 +1,10 @@
 "use client";
 
 import { isValidElement, useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import type { ButtonHTMLAttributes, ReactNode, Ref, RefObject } from "react";
+import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode, Ref, RefObject } from "react";
 import { AnimatePresence, animate, m, useIsPresent, useMotionValue, useReducedMotion } from "motion/react";
 import type { TargetAndTransition, Variants } from "motion/react";
+import { Slot as SlotPrimitive } from "radix-ui";
 import { motionTokens } from "../motion-tokens";
 import styles from "./button.module.css";
 
@@ -18,6 +19,7 @@ type BaseButtonProps = Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   "onDrag" | "onDragEnd" | "onDragStart" | "onAnimationStart"
 > & {
+  asChild?: boolean;
   variant?: ButtonVariant;
   active?: boolean;
   loading?: boolean;
@@ -105,6 +107,7 @@ function LabelPhase({ children, icon, reduced, ref }: { children: ReactNode; ico
 }
 
 export function Button({
+  asChild = false,
   className,
   variant = "primary",
   size = "md",
@@ -132,6 +135,27 @@ export function Button({
   const anchorsLayer = (popup !== undefined && popup !== false && popup !== "false") || props.role === "combobox" || (props as Record<string, unknown>)["data-state"] !== undefined;
   const inert = disabled || loading || props["aria-disabled"] === true || props["aria-disabled"] === "true";
   const classes = [styles.button, styles[variant], styles[size], iconOnly || size === "icon" ? styles.iconOnly : "", className].filter(Boolean).join(" ");
+
+  if (asChild) {
+    const slotProps = props as HTMLAttributes<HTMLElement>;
+    return (
+      <SlotPrimitive.Root
+        ref={setRefs as Ref<HTMLElement>}
+        className={classes}
+        aria-busy={loading || undefined}
+        data-active={active !== undefined ? (active ? "true" : "false") : undefined}
+        {...slotProps}
+        aria-disabled={disabled || loading || props["aria-disabled"] || undefined}
+        onClick={
+          inert
+            ? (event) => event.preventDefault()
+            : (onClick as HTMLAttributes<HTMLElement>["onClick"])
+        }
+      >
+        {children}
+      </SlotPrimitive.Root>
+    );
+  }
 
   return (
     <m.button

@@ -14,7 +14,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Badge, Button, ChromeButton, Select, Textarea } from '../ui';
+import { Badge, Button, ChromeButton, Select, Tabs, Textarea } from '../ui';
 import {
   createArtifactComment,
   deleteArtifactComment,
@@ -211,68 +211,47 @@ export function ArtifactInspectorDrawer({
   };
 
   return (
-    <aside
-      className="hi0-art-drawer"
-      data-overlay={overlayMode ? 'true' : undefined}
-      aria-label={t('artifact.inspect')}
+    <Tabs.Root
+      asChild
+      value={tab}
+      onValueChange={(next) => setTab(next as ArtifactInspectorTab)}
     >
-      <div className="hi0-art-drawer__head">
-        <div className="hi0-art-drawer__tabs" role="tablist">
+      <aside
+        className="hi0-art-drawer"
+        data-overlay={overlayMode ? 'true' : undefined}
+        aria-label={t('artifact.inspect')}
+      >
+        <div className="hi0-art-drawer__head">
+          <Tabs.List className="hi0-art-drawer__tabs" aria-label={t('artifact.inspect')}>
+            <Tabs.Trigger value="source" className="hi0-art-drawer__tab">
+              <Code2 size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.source')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="diff" className="hi0-art-drawer__tab">
+              <GitCompare size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.diff')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="comments" className="hi0-art-drawer__tab">
+              <MessageSquare size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.comments')}</span>
+            </Tabs.Trigger>
+            <Tabs.Trigger value="db" className="hi0-art-drawer__tab">
+              <Database size={13} aria-hidden="true" />
+              <span>{t('artifact.tabs.db')}</span>
+            </Tabs.Trigger>
+          </Tabs.List>
+
           <ChromeButton
-            role="tab"
-            aria-selected={tab === 'source'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'source' ? 'true' : 'false'}
-            onClick={() => setTab('source')}
+            className="hi0-art-vp-btn"
+            aria-label={t('artifact.closeInspector')}
+            title={t('artifact.closeInspector')}
+            onClick={onClose}
           >
-            <Code2 size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.source')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'diff'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'diff' ? 'true' : 'false'}
-            onClick={() => setTab('diff')}
-          >
-            <GitCompare size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.diff')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'comments'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'comments' ? 'true' : 'false'}
-            onClick={() => setTab('comments')}
-          >
-            <MessageSquare size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.comments')}</span>
-          </ChromeButton>
-          <ChromeButton
-            role="tab"
-            aria-selected={tab === 'db'}
-            className="hi0-art-drawer__tab"
-            data-active={tab === 'db' ? 'true' : 'false'}
-            onClick={() => setTab('db')}
-          >
-            <Database size={13} aria-hidden="true" />
-            <span>{t('artifact.tabs.db')}</span>
+            <X size={14} aria-hidden="true" />
           </ChromeButton>
         </div>
 
-        <ChromeButton
-          className="hi0-art-vp-btn"
-          aria-label={t('artifact.closeInspector')}
-          title={t('artifact.closeInspector')}
-          onClick={onClose}
-        >
-          <X size={14} aria-hidden="true" />
-        </ChromeButton>
-      </div>
-
-      <div className="hi0-art-drawer__body">
-        {tab === 'source' ? (
-          <>
+        <Tabs.Content value="source" className="hi0-art-drawer__body">
             <div className="hi0-art-code-bar">
               <Select
                 label={t('artifact.tabs.source')}
@@ -303,11 +282,10 @@ export function ArtifactInspectorDrawer({
             ) : (
               <div className="hi0-art-empty-hint">{t('artifact.source.empty')}</div>
             )}
-          </>
-        ) : null}
+        </Tabs.Content>
 
-        {tab === 'diff' ? (
-          versions.length < 2 ? (
+        <Tabs.Content value="diff" className="hi0-art-drawer__body">
+          {versions.length < 2 ? (
             <div className="hi0-art-empty-hint">{t('artifact.diff.needTwo')}</div>
           ) : (
             <>
@@ -389,11 +367,10 @@ export function ArtifactInspectorDrawer({
                   ))
               )}
             </>
-          )
-        ) : null}
+          )}
+        </Tabs.Content>
 
-        {tab === 'comments' ? (
-          <>
+        <Tabs.Content value="comments" className="hi0-art-drawer__body">
             {pendingAnchor ? (
               <div className="hi0-art-anchor-pill">
                 <span>
@@ -498,11 +475,9 @@ export function ArtifactInspectorDrawer({
                 </div>
               ))
             )}
-          </>
-        ) : null}
+        </Tabs.Content>
 
-        {tab === 'db' ? (
-          <>
+        <Tabs.Content value="db" className="hi0-art-drawer__body">
             <div className="hi0-art-code-bar">
               <span className="hi0-art-empty-hint">
                 {t('artifact.db.docsCount', { count: dbDocs.length })}
@@ -550,19 +525,21 @@ export function ArtifactInspectorDrawer({
                             <Button
                               size="sm"
                               variant="ghost"
+                              aria-label={t('artifact.db.editDocAria', { path: doc.path })}
                               onClick={() => {
                                 setEditingDocPath(doc.path);
                                 setEditingDocJson(JSON.stringify(doc.data, null, 2));
                                 setDbError(null);
                               }}
                             >
-                              {t('artifact.tabs.source')}
+                              {t('artifact.db.editDoc')}
                             </Button>
                           )}
                           <Button
                             size="sm"
                             variant="ghost"
-                            aria-label={t('artifact.comments.delete')}
+                            aria-label={t('artifact.db.deleteDocAria', { path: doc.path })}
+                            title={t('artifact.db.deleteDocAria', { path: doc.path })}
                             onClick={async () => {
                               await deleteArtifactDbDoc(artifactId, doc.path);
                               await loadDb();
@@ -590,9 +567,8 @@ export function ArtifactInspectorDrawer({
                 })}
               </div>
             )}
-          </>
-        ) : null}
-      </div>
-    </aside>
+        </Tabs.Content>
+      </aside>
+    </Tabs.Root>
   );
 }

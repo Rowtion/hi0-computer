@@ -79,7 +79,7 @@ test('Plan B Architecture: Artifacts open in Human-First ArtifactWorkbenchOverla
 
   // 3. Version pill opens a real dedicated version switcher popover
   assert.match(toolbarSrc, /hi0-art-version-popover/);
-  assert.match(toolbarSrc, /role="menuitemradio"/);
+  assert.match(toolbarSrc, /DropdownMenu\.RadioItem/);
 
   // 4. Annotate runtime blocks click/mousedown propagation and clears hoverBox on resize/pointerup
   assert.match(runtimeSrc, /addEventListener\("click"/);

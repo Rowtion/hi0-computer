@@ -768,7 +768,7 @@
   "artifactsLibrary.empty": "No artifacts yet. Tell Hi0 what you want to create.",
   "artifactsLibrary.emptyFiltered": "No matching artifacts.",
   "artifactsLibrary.sharedBadge": "Live",
-  "artifactsLibrary.copyLinkAria": "Copy share link",
+  "artifactsLibrary.copyLinkAria": "Copy share link for {{title}}",
   "artifactsLibrary.copied": "Copied",
   "artifactsLibrary.openDesktopAria": "Open {{title}}",
   "companionDrawer.aria": "Hi0 conversation",
