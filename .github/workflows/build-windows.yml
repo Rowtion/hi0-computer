@@ -507,8 +507,9 @@ jobs:
   publish-runtime-amd64:
     name: Publish Linux amd64 Runtime Release Assets
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [build-runtime-amd64]
-    if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image
+    if: github.event_name == 'workflow_dispatch' && inputs.build_runtime_image && github.ref == 'refs/heads/main'
     permissions:
       contents: write
       id-token: write
