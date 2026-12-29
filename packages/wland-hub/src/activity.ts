@@ -705,6 +705,59 @@ export function diffWorkspaceTree(
   return changed.slice(0, 24).map((item) => item.path);
 }
 
+/**
+ * Normalizes a raw tool target path into a canonical `/workspace/out/...` or
+ * `/workspace/downloads/...` path for targeted `stat` checks, or returns `null`
+ * if the path is invalid, escapes `/workspace`, or falls outside `out`/`downloads`.
+ */
+export function normalizeWorkspaceOutputPath(
+  rawPath: string,
+  options?: { defaultOutPrefix?: boolean },
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+
+  const slashed = trimmed.replace(/\\/g, '/');
+  let rel: string;
+  if (slashed.startsWith('/workspace/')) {
+    rel = slashed.slice('/workspace/'.length);
+  } else if (slashed === '/workspace' || slashed.startsWith('/')) {
+    return null;
+  } else {
+    const stripped = slashed.replace(/^(?:\.\/)+/, '');
+    if (!stripped) return null;
+    rel = options?.defaultOutPrefix ? `out/${stripped}` : stripped;
+  }
+
+  const rawSegments = rel.split('/');
+  if (rawSegments.some((seg) => seg === '..')) return null;
+
+  const normalized = posix.normalize(`/workspace/${rel}`).replace(/\/+$/, '');
+  if (!normalized.startsWith('/workspace/out/') && !normalized.startsWith('/workspace/downloads/')) {
+    return null;
+  }
+  return normalized;
+}
+
+/**
+ * Performs a single targeted `stat` call for a normalized `/workspace/out/...`
+ * or `/workspace/downloads/...` path, returning the normalized path if it exists.
+ */
+export async function statWorkspaceTargetPath(
+  workspaceDir: string | undefined,
+  normalizedWorkspacePath: string,
+): Promise<string | null> {
+  if (!workspaceDir) return null;
+  const rel = normalizedWorkspacePath.slice('/workspace/'.length);
+  if (!rel) return null;
+  try {
+    await stat(join(workspaceDir, rel));
+    return normalizedWorkspacePath;
+  } catch {
+    return null;
+  }
+}
+
 const WEB_EXTS = new Set(['.html', '.htm', '.svg']);
 
 export function resolveWorkspaceOpenTarget(

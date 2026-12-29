@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { proxyFetch } from './proxy-fetch.js';
 import { verifyReleaseManifestSignature } from './update-signature.js';
 
-const require = createRequire(import.meta.url);
-const pkg = require('../package.json') as { version?: string };
+const pkg = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+) as { version?: string };
 
 export const CURRENT_HI0_VERSION =
   (process.env.HI0_APP_VERSION ?? pkg.version ?? '0.4.0').trim();
@@ -479,16 +479,6 @@ export async function checkForHi0Update(options: {
       ? options.requestTimeoutMs
       : DEFAULT_REQUEST_TIMEOUT_MS;
 
-  const withRequestTimeout = async <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
-    try {
-      return await run(controller.signal);
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
-
   try {
     let raw: unknown = null;
     let lastHttpStatus: number | null = null;
@@ -496,29 +486,21 @@ export async function checkForHi0Update(options: {
 
     for (const manifestUrl of manifestUrls) {
       try {
-        const manifestAttempt = await withRequestTimeout(async (signal) => {
-          const mRes = await fetchFn(manifestUrl, {
-            headers: {
-              Accept: 'application/json',
-              'User-Agent': `Hi0-Computer/${currentVersion}`,
-            },
-            signal,
-          });
-          if (!mRes.ok) {
-            return { ok: false as const, status: mRes.status };
-          }
-          const mJson = (await mRes.json()) as unknown;
-          return { ok: true as const, json: mJson };
+        const mRes = await fetchFn(manifestUrl, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': `Hi0-Computer/${currentVersion}`,
+          },
+          signal: AbortSignal.timeout(requestTimeoutMs),
         });
-
-        if (!manifestAttempt.ok) {
-          lastHttpStatus = manifestAttempt.status;
+        if (!mRes.ok) {
+          lastHttpStatus = mRes.status;
           lastManifestAborted = false;
           continue;
         }
 
         lastManifestAborted = false;
-        const mJson = manifestAttempt.json;
+        const mJson = (await mRes.json()) as unknown;
         if (mJson && typeof mJson === 'object' && !Array.isArray(mJson)) {
           const manifestObj = mJson as Hi0ReleaseManifest;
           let signatureVerified = false;
@@ -646,7 +628,8 @@ export async function checkForHi0Update(options: {
           break;
         }
       } catch (err) {
-        lastManifestAborted = (err as Error)?.name === 'AbortError';
+        const errName = (err as Error)?.name;
+        lastManifestAborted = errName === 'AbortError' || errName === 'TimeoutError';
         // Move to next manifest candidate or GitHub Releases API fallback (when allowed)
       }
     }
@@ -673,21 +656,14 @@ export async function checkForHi0Update(options: {
             : `Release manifest unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ''}; unsigned GitHub Releases API fallback is disallowed`,
         };
       }
-      const apiAttempt = await withRequestTimeout(async (signal) => {
-        const res = await fetchFn(apiUrl, {
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': `Hi0-Computer/${currentVersion}`,
-          },
-          signal,
-        });
-        if (!res.ok) {
-          return { ok: false as const, status: res.status };
-        }
-        const json = (await res.json()) as unknown;
-        return { ok: true as const, json };
+      const res = await fetchFn(apiUrl, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': `Hi0-Computer/${currentVersion}`,
+        },
+        signal: AbortSignal.timeout(requestTimeoutMs),
       });
-      if (!apiAttempt.ok) {
+      if (!res.ok) {
         return {
           ok: false,
           currentVersion,
@@ -702,10 +678,10 @@ export async function checkForHi0Update(options: {
           publishedAt: null,
           notes: null,
           checkedAt: now,
-          error: `GitHub API HTTP ${apiAttempt.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
+          error: `GitHub API HTTP ${res.status}${lastHttpStatus ? ` (manifest HTTP ${lastHttpStatus})` : ''}`,
         };
       }
-      raw = apiAttempt.json;
+      raw = (await res.json()) as unknown;
     }
 
     const list: GithubReleaseItem[] = Array.isArray(raw) ? raw : [];
@@ -782,6 +758,7 @@ export async function checkForHi0Update(options: {
     }
     return result;
   } catch (err) {
+    const errName = (err as Error)?.name;
     return {
       ok: false,
       currentVersion,
@@ -796,7 +773,10 @@ export async function checkForHi0Update(options: {
       publishedAt: null,
       notes: null,
       checkedAt: now,
-      error: (err as Error)?.name === 'AbortError' ? 'Timeout' : (err as Error)?.message || 'Network error',
+      error:
+        errName === 'AbortError' || errName === 'TimeoutError'
+          ? 'Timeout'
+          : (err as Error)?.message || 'Network error',
     };
   }
 }

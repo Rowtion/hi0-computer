@@ -202,10 +202,6 @@ export async function validateGeminiApiKey(
   const endpoint = base.endsWith('/v1beta') ? `${base}/models` : `${base}/v1beta/models`;
   const timeoutMs = Math.max(1000, options.timeoutMs ?? VALIDATION_TIMEOUT_MS);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
-
   try {
     const res = await fetchFn(endpoint, {
       method: 'GET',
@@ -213,7 +209,7 @@ export async function validateGeminiApiKey(
         Accept: 'application/json',
         'x-goog-api-key': apiKey,
       },
-      signal: controller.signal,
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: 'manual',
     });
     const latencyMs = Math.max(1, Date.now() - startedAt);
@@ -287,7 +283,10 @@ export async function validateGeminiApiKey(
   } catch (err) {
     const latencyMs = Math.max(1, Date.now() - startedAt);
     const isAbort =
-      err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'));
+      err instanceof Error &&
+      (err.name === 'AbortError' ||
+        err.name === 'TimeoutError' ||
+        err.message.includes('aborted'));
     return {
       ok: false,
       code: 'NETWORK_ERROR',
@@ -297,8 +296,6 @@ export async function validateGeminiApiKey(
         : 'Unable to reach the Gemini API. Check your internet connection or proxy settings and retry.',
       latencyMs,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 

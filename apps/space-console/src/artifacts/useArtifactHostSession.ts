@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { subscribeDocumentTheme } from '../lib/use-document-theme';
 import {
   buildArtifactVersionPreviewUrl,
   getArtifactDetail,
@@ -85,12 +86,7 @@ export function useArtifactHostSession({
     if (!artifactId || typeof document === 'undefined') return;
     const sync = () => postThemeToArtifactIframe(iframeRef.current, getCurrentConsoleTheme());
     sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
+    return subscribeDocumentTheme(sync);
   }, [artifactId, iframeRef]);
 
   // Synchronize DOM annotation mode into the sandboxed Artifact iframe

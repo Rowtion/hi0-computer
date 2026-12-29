@@ -1476,6 +1476,7 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     host: '127.0.0.1',
     baseDataDir,
     workspaceDir: space1,
+    closeStepTimeoutMs: 5_000,
     allowLoopbackEgressForTest: true,
     egressProxyLookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
   });
@@ -1540,10 +1541,14 @@ test('POST /api/space/select updates HostBrowser downloadsDir while idle, runnin
     assert.equal(existsSync(join(space1, 'downloads', 'second-space.txt')), false);
     assert.equal(existsSync(join(space2, 'downloads', 'second-space.txt')), false);
   } finally {
-    await realHub.close();
-    dlServer.close();
-    if (existsSync(tmpRoot)) {
-      rmSync(tmpRoot, { recursive: true, force: true });
+    try {
+      await realHub.close();
+    } finally {
+      dlServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => dlServer.close(() => resolve()));
+      if (existsSync(tmpRoot)) {
+        rmSync(tmpRoot, { recursive: true, force: true });
+      }
     }
   }
 });
