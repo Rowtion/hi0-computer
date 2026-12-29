@@ -951,5 +951,27 @@ test('missing-key voice error toast preserves retry, bootstrap exit, and close b
   assert.ok(handlerSlice.includes("setVoiceBootstrapPhase('inactive')"));
   assert.ok(handlerSlice.includes("openSettingsAt('agent')"));
   assert.ok(handlerSlice.includes("openOnboardingSetup('login')"));
+test('abyss dock root scopes dark theme and bootstrap exit button uses canonical focus ring token', () => {
+  const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
+  const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');
+
+  // Root .hi0-spirit-dock (`ref={rootRef}`) scopes dark theme during abyss and revealing phases
+  const rootDockIdx = dockSrc.indexOf('ref={rootRef}');
+  assert.ok(rootDockIdx >= 0);
+  const rootDockEndIdx = dockSrc.indexOf('>', rootDockIdx);
+  assert.ok(rootDockEndIdx > rootDockIdx);
+  const rootDockTag = dockSrc.slice(rootDockIdx, rootDockEndIdx);
+  assert.ok(rootDockTag.includes('className="hi0-spirit-dock"'));
+  assert.ok(rootDockTag.includes("data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}"));
+
+  // .hi0-spirit-bootstrap-exit:focus-visible uses canonical --hi0-focus-ring rather than undefined --hi0-accent-ring
+  const exitFocusIdx = stageCss.indexOf('.hi0-spirit-bootstrap-exit:focus-visible');
+  assert.ok(exitFocusIdx >= 0);
+  const exitFocusEndIdx = stageCss.indexOf('}', exitFocusIdx);
+  assert.ok(exitFocusEndIdx > exitFocusIdx);
+  const exitFocusRule = stageCss.slice(exitFocusIdx, exitFocusEndIdx + 1);
+  assert.ok(exitFocusRule.includes('var(--hi0-focus-ring)'));
+  assert.equal(exitFocusRule.includes('--hi0-accent-ring'), false);
+  assert.equal(stageCss.includes('--hi0-accent-ring'), false);
 });
 

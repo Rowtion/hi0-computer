@@ -3192,6 +3192,7 @@ export function SpiritOrbDock({
         data-above-overlay={aboveOverlay ? 'true' : undefined}
         data-onboarding-hero={isOnboardingHero ? 'true' : undefined}
         data-bootstrap-phase={bootstrapPhase !== 'inactive' ? bootstrapPhase : undefined}
+        data-hi0-theme={isAbyssOrRevealing ? 'dark' : undefined}
         data-configured={configured ? 'true' : 'false'}
         data-edge={effectiveRail.edge}
         data-anchor={safePoint.anchor}

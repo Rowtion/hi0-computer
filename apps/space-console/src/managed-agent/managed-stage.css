@@ -1098,7 +1098,7 @@
   color: var(--hi0-ink-strong);
   background: var(--hi0-control-hover);
   border-color: var(--hi0-border);
-  outline: 2px solid var(--hi0-accent-ring);
+  outline: 2px solid var(--hi0-focus-ring);
   outline-offset: 2px;
 }
 
