@@ -1045,7 +1045,13 @@ test('AppleContainerVmDriver forwards AbortSignal on ensureSystemStarted and loa
     await vm.ensureSystemStarted(controller1.signal);
     assert.equal(seenCalls.length, 1);
     assert.deepEqual(seenCalls[0]!.args, ['system', 'status']);
-    assert.equal(seenCalls[0]!.signal, controller1.signal);
+    assert.ok(seenCalls[0]!.signal instanceof AbortSignal, 'ensureSystemStarted must forward an AbortSignal');
+    assert.equal(seenCalls[0]!.signal!.aborted, false);
+    assert.notEqual(
+      seenCalls[0]!.signal,
+      controller1.signal,
+      'ensureSystemStarted must isolate caller AbortSignal behind a shared controller',
+    );
 
     const controller2 = new AbortController();
     await vm.loadImageArchive('/tmp/test.tar', controller2.signal);
@@ -1058,6 +1064,175 @@ test('AppleContainerVmDriver forwards AbortSignal on ensureSystemStarted and loa
     await assert.rejects(() => vm.ensureSystemStarted(abortedController.signal));
     await assert.rejects(() => vm.loadImageArchive('/tmp/test.tar', abortedController.signal));
     assert.equal(seenCalls.length, 2, 'Pre-aborted signal must not spawn CLI commands');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.ensureSystemStarted isolates initiating caller abort when a non-aborting caller waits', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-abort-isolate-'));
+  try {
+    let forwardedSignal: AbortSignal | undefined;
+    let resolveStatus!: (value: string) => void;
+    let statusCalls = 0;
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 5_000,
+      execContainer: async (args, _timeoutMs, signal) => {
+        assert.deepEqual(args, ['system', 'status']);
+        statusCalls += 1;
+        forwardedSignal = signal;
+        return await new Promise<string>((resolve, reject) => {
+          resolveStatus = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR' })),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const initiatorController = new AbortController();
+    const initiatorPromise = vm.ensureSystemStarted(initiatorController.signal);
+    const waiterPromise = vm.ensureSystemStarted();
+
+    assert.equal(statusCalls, 1);
+    assert.ok(forwardedSignal instanceof AbortSignal);
+
+    initiatorController.abort();
+    await assert.rejects(
+      () => initiatorPromise,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+
+    assert.equal(
+      forwardedSignal.aborted,
+      false,
+      'Aborting the initiating caller must not cancel the shared startup while another caller waits',
+    );
+
+    resolveStatus('');
+    await waiterPromise;
+    assert.equal(vm.isEngineKnownActive(), true, 'Successful shared startup should populate probe cache');
+    assert.equal(statusCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.ensureSystemStarted keeps startup alive when only the first of two cancellable callers aborts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-abort-two-callers-'));
+  try {
+    let forwardedSignal: AbortSignal | undefined;
+    let resolveStatus!: (value: string) => void;
+    let statusCalls = 0;
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 5_000,
+      execContainer: async (args, _timeoutMs, signal) => {
+        assert.deepEqual(args, ['system', 'status']);
+        statusCalls += 1;
+        forwardedSignal = signal;
+        return await new Promise<string>((resolve, reject) => {
+          resolveStatus = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR' })),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const controller1 = new AbortController();
+    const controller2 = new AbortController();
+    const caller1 = vm.ensureSystemStarted(controller1.signal);
+    const caller2 = vm.ensureSystemStarted(controller2.signal);
+
+    assert.equal(statusCalls, 1);
+    assert.ok(forwardedSignal instanceof AbortSignal);
+
+    controller1.abort();
+    await assert.rejects(
+      () => caller1,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+    assert.equal(forwardedSignal.aborted, false, 'Second cancellable caller must keep shared startup alive');
+
+    resolveStatus('');
+    await caller2;
+    assert.equal(vm.isEngineKnownActive(), true);
+    assert.equal(statusCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver.ensureSystemStarted aborts underlying CLI when the sole caller aborts and allows immediate retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-abort-sole-'));
+  try {
+    const forwardedSignals: Array<AbortSignal | undefined> = [];
+    let abortEventCount = 0;
+    let rejectFirstOnAbort!: (err: Error) => void;
+
+    const vm = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      probeCacheTtlMs: 5_000,
+      execContainer: async (args, _timeoutMs, signal) => {
+        assert.deepEqual(args, ['system', 'status']);
+        forwardedSignals.push(signal);
+        if (forwardedSignals.length === 1) {
+          return await new Promise<string>((_resolve, reject) => {
+            rejectFirstOnAbort = reject;
+            signal?.addEventListener(
+              'abort',
+              () => {
+                abortEventCount += 1;
+              },
+              { once: true },
+            );
+          });
+        }
+        return '';
+      },
+    });
+
+    const soleController = new AbortController();
+    const solePromise = vm.ensureSystemStarted(soleController.signal);
+    assert.equal(forwardedSignals.length, 1);
+    assert.ok(forwardedSignals[0] instanceof AbortSignal);
+    assert.equal(forwardedSignals[0]!.aborted, false);
+
+    soleController.abort();
+    await assert.rejects(
+      () => solePromise,
+      (err: unknown) => {
+        const e = err as { name?: string; code?: string };
+        return e.name === 'AbortError' || e.code === 'ABORT_ERR';
+      },
+    );
+    assert.equal(forwardedSignals[0]!.aborted, true, 'Aborting the sole caller must abort the underlying CLI signal');
+    assert.equal(abortEventCount, 1);
+
+    // Immediate retry (like forceRetry) must start a fresh job rather than attaching to the dying one
+    const retryPromise = vm.ensureSystemStarted();
+    assert.equal(forwardedSignals.length, 2, 'Immediate retry must launch a fresh startup job');
+    await retryPromise;
+    assert.equal(vm.isEngineKnownActive(), true);
+
+    // Late rejection from the abandoned first job must not invalidate the fresh retry's cache
+    rejectFirstOnAbort(Object.assign(new Error('Aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(vm.isEngineKnownActive(), true, 'Abandoned job rejection must not invalidate retry probe cache');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

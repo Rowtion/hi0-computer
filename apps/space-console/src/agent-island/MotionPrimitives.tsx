@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { AnimatePresence, m, useReducedMotion } from 'motion/react';
+import { subscribeDocumentTheme } from '../lib/use-document-theme';
 import './motion-primitives.css';
 
 export type PixelStatusVariant = 'ring' | 'scan' | 'ripple' | 'pulse' | 'breathe';
@@ -140,14 +141,10 @@ export function PixelStatusMatrix({
     };
     let cachedFillColor = resolveFillColor();
 
-    let themeObserver: MutationObserver | null = null;
-    if (color.startsWith('var(') && typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
-      themeObserver = new MutationObserver(() => {
+    let unsubscribeTheme: (() => void) | null = null;
+    if (color.startsWith('var(')) {
+      unsubscribeTheme = subscribeDocumentTheme(() => {
         cachedFillColor = resolveFillColor();
-      });
-      themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-theme', 'data-hi0-theme'],
       });
     }
 
@@ -183,7 +180,7 @@ export function PixelStatusMatrix({
       }
       drawGrid(trail);
       return () => {
-        themeObserver?.disconnect();
+        unsubscribeTheme?.();
       };
     }
 
@@ -205,7 +202,7 @@ export function PixelStatusMatrix({
     rafId = requestAnimationFrame(tick);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
-      themeObserver?.disconnect();
+      unsubscribeTheme?.();
     };
   }, [active, color, reducedMotion, size, variant]);
 

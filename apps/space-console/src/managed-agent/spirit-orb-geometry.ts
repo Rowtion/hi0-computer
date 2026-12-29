@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from 'react';
+
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
 export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
@@ -18,6 +20,64 @@ export const SPIRIT_ORB_MAGNETIC_ANCHORS: readonly SpiritOrbAnchor[] = [
   'bottom-center',
   'bottom-right',
 ] as const;
+
+export type SpiritOrbAnchorMessageKey =
+  | 'managed.orb.anchor.topLeft'
+  | 'managed.orb.anchor.topCenter'
+  | 'managed.orb.anchor.topRight'
+  | 'managed.orb.anchor.bottomLeft'
+  | 'managed.orb.anchor.bottomCenter'
+  | 'managed.orb.anchor.bottomRight';
+
+export const SPIRIT_ORB_ANCHOR_LABEL_KEYS: Record<SpiritOrbAnchor, SpiritOrbAnchorMessageKey> = {
+  'top-left': 'managed.orb.anchor.topLeft',
+  'top-center': 'managed.orb.anchor.topCenter',
+  'top-right': 'managed.orb.anchor.topRight',
+  'bottom-left': 'managed.orb.anchor.bottomLeft',
+  'bottom-center': 'managed.orb.anchor.bottomCenter',
+  'bottom-right': 'managed.orb.anchor.bottomRight',
+};
+
+const SPIRIT_ORB_ANCHOR_GRID: readonly (readonly SpiritOrbAnchor[])[] = [
+  ['top-left', 'top-center', 'top-right'],
+  ['bottom-left', 'bottom-center', 'bottom-right'],
+];
+
+/**
+ * Resolves the next magnetic dock anchor when navigating the 2x3 anchor grid with arrow keys.
+ * Wraps horizontally within the active row and vertically between top and bottom rows.
+ * Returns `null` for non-arrow keys.
+ */
+export function resolveNextMagneticAnchorForArrowKey(
+  current: SpiritOrbAnchor,
+  key: string,
+): SpiritOrbAnchor | null {
+  let row = 1;
+  let col = 1;
+  for (let r = 0; r < SPIRIT_ORB_ANCHOR_GRID.length; r += 1) {
+    const c = SPIRIT_ORB_ANCHOR_GRID[r]!.indexOf(current);
+    if (c !== -1) {
+      row = r;
+      col = c;
+      break;
+    }
+  }
+  const rowCount = SPIRIT_ORB_ANCHOR_GRID.length;
+  const colCount = SPIRIT_ORB_ANCHOR_GRID[0]!.length;
+
+  switch (key) {
+    case 'ArrowLeft':
+      return SPIRIT_ORB_ANCHOR_GRID[row]![(col + colCount - 1) % colCount]!;
+    case 'ArrowRight':
+      return SPIRIT_ORB_ANCHOR_GRID[row]![(col + 1) % colCount]!;
+    case 'ArrowUp':
+      return SPIRIT_ORB_ANCHOR_GRID[(row + rowCount - 1) % rowCount]![col]!;
+    case 'ArrowDown':
+      return SPIRIT_ORB_ANCHOR_GRID[(row + 1) % rowCount]![col]!;
+    default:
+      return null;
+  }
+}
 
 export interface SpiritOrbRailPosition {
   edge: SpiritOrbEdge;
@@ -456,9 +516,79 @@ export function formatCompactElapsedClock(elapsedSeconds: number): string {
   return `${mins}:${secs}`;
 }
 
+const persistedRailListeners = new Set<() => void>();
+let cachedRailSnapshot: SpiritOrbRailPosition = { ...DEFAULT_ORB_RAIL };
+let inMemoryRailFallback: SpiritOrbRailPosition | null = null;
+let storageWriteFailed = false;
+let windowStorageListenerAttached = false;
+
+function notifyPersistedRailListeners(): void {
+  for (const listener of persistedRailListeners) {
+    listener();
+  }
+}
+
+function handleWindowRailStorageEvent(event: StorageEvent): void {
+  if (
+    event.key !== null &&
+    event.key !== RAIL_STORAGE_KEY &&
+    event.key !== LEGACY_ANCHOR_STORAGE_KEY
+  ) {
+    return;
+  }
+  storageWriteFailed = false;
+  notifyPersistedRailListeners();
+}
+
+function subscribePersistedOrbRail(listener: () => void): () => void {
+  persistedRailListeners.add(listener);
+  if (
+    !windowStorageListenerAttached &&
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener('storage', handleWindowRailStorageEvent);
+    windowStorageListenerAttached = true;
+  }
+  return () => {
+    persistedRailListeners.delete(listener);
+    if (
+      persistedRailListeners.size === 0 &&
+      windowStorageListenerAttached &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('storage', handleWindowRailStorageEvent);
+      windowStorageListenerAttached = false;
+    }
+  };
+}
+
+function getPersistedOrbRailSnapshot(): SpiritOrbRailPosition {
+  const next = readPersistedRail();
+  if (cachedRailSnapshot.edge === next.edge && cachedRailSnapshot.ratio === next.ratio) {
+    return cachedRailSnapshot;
+  }
+  cachedRailSnapshot = next;
+  return cachedRailSnapshot;
+}
+
+export function usePersistedOrbRail(): SpiritOrbRailPosition {
+  return useSyncExternalStore(
+    subscribePersistedOrbRail,
+    getPersistedOrbRailSnapshot,
+    () => DEFAULT_ORB_RAIL,
+  );
+}
+
 export function readPersistedRail(): SpiritOrbRailPosition {
   try {
-    if (typeof localStorage === 'undefined') return { ...DEFAULT_ORB_RAIL };
+    if (typeof localStorage === 'undefined') {
+      return inMemoryRailFallback ? { ...inMemoryRailFallback } : { ...DEFAULT_ORB_RAIL };
+    }
+    if (storageWriteFailed && inMemoryRailFallback) {
+      return { ...inMemoryRailFallback };
+    }
     const storedAnchor = localStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY);
     if (
       storedAnchor &&
@@ -488,21 +618,32 @@ export function readPersistedRail(): SpiritOrbRailPosition {
       }
     }
   } catch {
-    // Ignore storage errors
+    if (inMemoryRailFallback) {
+      return { ...inMemoryRailFallback };
+    }
   }
   return { ...DEFAULT_ORB_RAIL };
 }
 
 export function writePersistedRail(rail: SpiritOrbRailPosition, anchor?: SpiritOrbAnchor): void {
+  const normalizedRail: SpiritOrbRailPosition = {
+    edge: rail.edge,
+    ratio: Number.isFinite(rail.ratio) ? clampNum(rail.ratio, 0, 1) : 0.5,
+  };
+  inMemoryRailFallback = anchor ? anchorToRailPosition(anchor) : normalizedRail;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(RAIL_STORAGE_KEY, JSON.stringify(rail));
+      localStorage.setItem(RAIL_STORAGE_KEY, JSON.stringify(normalizedRail));
       if (anchor) {
         localStorage.setItem(LEGACY_ANCHOR_STORAGE_KEY, anchor);
+      } else {
+        localStorage.removeItem(LEGACY_ANCHOR_STORAGE_KEY);
       }
+      storageWriteFailed = false;
     }
   } catch {
-    // Ignore storage errors
+    storageWriteFailed = true;
   }
+  notifyPersistedRailListeners();
 }
 

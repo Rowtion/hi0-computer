@@ -40,6 +40,7 @@ import {
   Tabs,
   VisuallyHidden,
 } from '../ui';
+import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   collapseExecutionFlowSteps,
   resolveLiveTaskPhaseLabel,
@@ -146,7 +147,7 @@ export interface Hi0WorkspaceStripProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
     sessionId?: string,
-  ) => void;
+  ) => void | Promise<unknown>;
   onNewTask?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
 }
@@ -740,35 +741,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
               {resolvedFlowTask?.pendingQuestion ? (
                 <div className="hi0-execution-popover__question">
-                  <p className="hi0-execution-popover__question-text">
-                    {resolvedFlowTask.pendingQuestion.questions?.[0]?.question ||
-                      t('workspaceStrip.needsInputFallback' as never)}
-                  </p>
-                  {resolvedFlowTask.pendingQuestion.questions?.[0]?.options?.length ? (
-                    <div className="hi0-execution-popover__question-options">
-                      {resolvedFlowTask.pendingQuestion.questions[0].options
-                        .slice(0, 3)
-                        .map((opt) => (
-                          <Button
-                            key={opt.label}
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              const q = resolvedFlowTask.pendingQuestion?.questions?.[0];
-                              if (!resolvedFlowTask.pendingQuestion || !q) return;
-                              onAnswerQuestion?.(
-                                resolvedFlowTask.pendingQuestion.requestId,
-                                { [q.id]: opt.label },
-                                'answered',
-                                resolvedFlowTask.id,
-                              );
-                            }}
-                          >
-                            {opt.label}
-                          </Button>
-                        ))}
-                    </div>
-                  ) : null}
+                  <ManagedQuestionCard
+                    key={resolvedFlowTask.pendingQuestion.requestId}
+                    inline
+                    request={resolvedFlowTask.pendingQuestion}
+                    onAnswer={(requestId, answers) =>
+                      onAnswerQuestion?.(requestId, answers, 'answered', resolvedFlowTask.id)
+                    }
+                    onDecline={(requestId) =>
+                      onAnswerQuestion?.(requestId, {}, 'declined', resolvedFlowTask.id)
+                    }
+                  />
                 </div>
               ) : null}
 
@@ -916,7 +899,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             if (ev.target === ev.currentTarget) setOverviewOpen(false);
           }}
         >
-          <OverlayDragStrip />
+          <OverlayDragStrip zIndex={4576} />
           <div
             className="hi0-mission-band"
             onClick={(ev) => ev.stopPropagation()}

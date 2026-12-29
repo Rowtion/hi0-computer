@@ -3118,7 +3118,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
           return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
         }
       : undefined,
-    openGuestTunnel: (guestPort) => devPortProxy.openTunnel(guestPort),
+    openGuestTunnel: (guestPort, timeoutMs) => devPortProxy.openTunnel(guestPort, timeoutMs),
     isContainerOnline: () => Boolean(options.vm && options.vm.getCachedVmRunning?.() !== false),
     onBroadcastSpatialArtifact: (payload) => {
       const isZhUi = systemPreferences.language !== 'en';
@@ -3239,8 +3239,10 @@ export async function createHubServer(options: HubServerOptions = {}) {
     },
     getSessionTracker: () => sessionTracker,
     getCurrentSpaceState: () => currentSpaceState, getEffectiveSpaceRoots, listOutputsWithOwners,
+    outputOwners,
     recordMcpClient, getLastHumanClientId, setLastHumanClientId, settleExternalAgentIdle, runMcpTool,
     nextSeq: () => { seq += 1; return seq; }, makeStateEvent, broadcastControlEvent, broadcastActivityEvent,
+    hasActivitySubscribers: () => activityClients.size > 0,
     issueFilePreviewUrl: (spaceDir, relPath) => workspacePreview.issueFilePreviewUrl(spaceDir, relPath),
     broadcastSpatialDeliverable: (payload) => {
       seq += 1;
