@@ -77,10 +77,13 @@ import {
   computeNiriStripLayout,
   computeSpatialCanvasLayout,
   computeSpotlightCanvasLayout,
+  formatBodyScreenTransform,
+  formatCardScreenTransform,
   isCameraAtFitAll,
   matchBrowserTabBySourceUrl,
   panSpatialCamera,
   resolveOptimalSafeInsetsForObstacle,
+  seedSpatialCardEnterTransitions,
   SPATIAL_NIRI_STRIP_GAP,
   SPATIAL_NIRI_STRIP_HEADER_HEIGHT,
   SPATIAL_WINDOW_BASE_HEADER_HEIGHT,
@@ -90,6 +93,7 @@ import {
   type SpatialCanvasCamera,
   type SpatialCanvasLayout,
   type SpatialCardDimensions,
+  type SpatialFrameSnapshot,
   type SpatialSafeInsets,
   type SpatialWindowPlacement,
 } from './spatial-browser-canvas';
@@ -396,28 +400,6 @@ function isImeConfirmKey(ev: React.KeyboardEvent): boolean {
   return ev.nativeEvent.isComposing || ev.keyCode === 229;
 }
 
-function formatCardScreenTransform(
-  card: SpatialWindowPlacement,
-  camera: SpatialCanvasCamera,
-): string {
-  const cScale = card.cardScale ?? 1;
-  const sx = camera.translateX + card.x * camera.scale;
-  const sy = camera.translateY + card.y * camera.scale;
-  const s = camera.scale * cScale;
-  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
-}
-
-function formatBodyScreenTransform(
-  card: SpatialWindowPlacement,
-  camera: SpatialCanvasCamera,
-): string {
-  const cScale = card.cardScale ?? 1;
-  const sx = camera.translateX + card.x * camera.scale;
-  const sy = camera.translateY + card.bodyY * camera.scale;
-  const s = camera.scale * cScale;
-  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
-}
-
 function NiriColumnPreview({
   tab,
   tabLabel,
@@ -666,11 +648,7 @@ export function Hi0BrowserWindow({
   const prevFocusedStripCardIdRef = useRef<string | null>(null);
   const prevProjectedWaylandKeysRef = useRef<Set<string>>(new Set());
   const prevProjectedCameraRef = useRef<SpatialCanvasCamera | null>(null);
-  const prevFrameSnapshotRef = useRef<{
-    camera: SpatialCanvasCamera;
-    cardsById: Map<string, SpatialWindowPlacement>;
-    activeTabId: string | null;
-  } | null>(null);
+  const prevFrameSnapshotRef = useRef<SpatialFrameSnapshot | null>(null);
   const stripWheelCooldownUntilRef = useRef<number>(0);
   const knownDeliverableIdsRef = useRef<Set<string>>(
     new Set(effectiveDeliverables.map((item) => item.outputId)),
@@ -1690,44 +1668,16 @@ export function Hi0BrowserWindow({
     const prev = prevFrameSnapshotRef.current;
     const worldEl = canvasWorldRef.current;
     if (prev && !isCanvasPanning && worldEl && totalCanvasCards >= 2) {
-      for (const card of spatialLayout.cards) {
-        if (prev.cardsById.has(card.tabId)) continue;
-        const cardEl = Array.from(
-          worldEl.querySelectorAll<HTMLElement>('[data-spatial-card-id]'),
-        ).find((node) => node.dataset.spatialCardId === card.tabId);
-        if (!cardEl) continue;
-        const enterTransform = formatCardScreenTransform(card, prev.camera);
-        const targetTransform = formatCardScreenTransform(card, activeCamera);
-        if (enterTransform !== targetTransform) {
-          cardEl.style.transition = 'none';
-          cardEl.style.transform = enterTransform;
-          void cardEl.offsetWidth;
-          cardEl.style.transition = '';
-          cardEl.style.transform = targetTransform;
-        }
-      }
-
-      const slotEl = viewportRef.current;
-      if (
-        slotEl &&
-        activeTab &&
-        activeSpatialCard &&
-        prev.activeTabId !== activeTab.id &&
-        !(effectiveLayout === 'overview' && isActiveTabMaskedSerp)
-      ) {
-        const prevTabCard = prev.cardsById.get(activeTab.id);
-        const enterTransform = prevTabCard
-          ? formatBodyScreenTransform(prevTabCard, prev.camera)
-          : formatBodyScreenTransform(activeSpatialCard, prev.camera);
-        const targetTransform = formatBodyScreenTransform(activeSpatialCard, activeCamera);
-        if (enterTransform !== targetTransform) {
-          slotEl.style.transition = 'none';
-          slotEl.style.transform = enterTransform;
-          void slotEl.offsetWidth;
-          slotEl.style.transition = '';
-          slotEl.style.transform = targetTransform;
-        }
-      }
+      seedSpatialCardEnterTransitions({
+        worldEl,
+        slotEl: viewportRef.current,
+        prev,
+        cards: spatialLayout.cards,
+        activeCamera,
+        activeTabId: activeTab?.id ?? null,
+        activeSpatialCard,
+        skipSlotTransition: effectiveLayout === 'overview' && isActiveTabMaskedSerp,
+      });
     }
 
     prevFrameSnapshotRef.current = {
