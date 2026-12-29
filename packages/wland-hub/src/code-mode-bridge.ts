@@ -410,6 +410,26 @@ export class CodeModeDispatcher {
       return;
     }
 
+    if (headSample.startsWith(CODE_MODE_RESULT_PREFIX)) {
+      const runIdMatch = headSample.match(/"runId"\s*:\s*"([^"\\]+)"/);
+      const runId =
+        runIdMatch?.[1] ??
+        (this.runs.size === 1 ? this.runs.keys().next().value : undefined);
+      const run = runId ? this.runs.get(runId) : undefined;
+      if (run && !run.settled) {
+        run.hasOutput = true;
+        const note = '\n[hi0.result payload exceeded 4 MiB transport frame cap and was dropped]\n';
+        run.stderrTail = appendTail(run.stderrTail, note);
+        run.scriptResult = {
+          error: 'PAYLOAD_TOO_LARGE',
+          message:
+            'hi0.result payload exceeded 4 MiB transport limit; write large payloads directly to /workspace or /projects.',
+        };
+        run.hasResult = true;
+      }
+      return;
+    }
+
     if (
       headSample.startsWith(CODE_MODE_STDOUT_PREFIX) ||
       headSample.startsWith(CODE_MODE_STDERR_PREFIX)
@@ -512,15 +532,25 @@ export class CodeModeDispatcher {
           }
         })
         .catch((err) => {
-          if (!run.settled && sendReply && reqId) {
-            sendReply({
-              id: reqId,
-              ok: false,
-              error: {
-                code: 'EXEC_FAILED',
-                message: err instanceof Error ? err.message : String(err),
-              },
-            });
+          if (!run.settled) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (sendReply && reqId) {
+              sendReply({
+                id: reqId,
+                ok: false,
+                error: {
+                  code: 'EXEC_FAILED',
+                  message: msg,
+                },
+              });
+            } else {
+              run.stderrTail = appendTail(
+                run.stderrTail,
+                `\n[hi0.result spill failed: ${msg}]\n`,
+              );
+              run.scriptResult = { error: 'RESULT_SPILL_FAILED', message: msg };
+              run.hasResult = true;
+            }
           }
         })
         .finally(() => {

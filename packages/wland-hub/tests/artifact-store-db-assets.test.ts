@@ -7,6 +7,8 @@ import test from 'node:test';
 import { ArtifactAssetManager, sanitizeUploadedSvg } from '../src/artifacts/artifact-assets.js';
 import { ArtifactCommentsManager } from '../src/artifacts/artifact-comments.js';
 import { ArtifactDbManager, ArtifactDbError } from '../src/artifacts/artifact-db.js';
+import { createArtifactHubRouteHandler } from '../src/artifacts/artifact-hub-routes.js';
+import { ArtifactService } from '../src/artifacts/artifact-service.js';
 import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
 
 test('ArtifactStore creates immutable versions, hard-link dedups files, enforces baseVersion & applies incremental edits', () => {
@@ -661,6 +663,93 @@ test('ArtifactDbManager JSON1 pushdown preserves operator, nested path, type sep
   }
 });
 
+test('ArtifactStore.restoreVersion creates a non-destructive head, preserves files & metadata, clears thumbnail, and is idempotent on latest', () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-restore-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
+
+    const v1 = store.publish({
+      title: 'Sales Dashboard v1',
+      tsx: `import React from 'react';
+export default function App() {
+  return <div><h1>Sales v1</h1></div>;
+}`,
+      files: { 'metrics.json': JSON.stringify({ revenue: 100 }) },
+      capabilities: { db: {}, downloads: true },
+      reference: '# Sales Dashboard v1\n\nOverview of v1 metrics.',
+      agent: 'claude-code',
+      label: 'Initial build',
+    });
+    const id = v1.artifact.id;
+    assert.equal(v1.version.n, 1);
+    assert.equal(v1.version.tsxSource, 'App.tsx');
+    assert.equal(v1.version.hasReference, true);
+
+    const v2 = store.publish({
+      id,
+      title: 'Sales Dashboard v2',
+      html: '<!doctype html><html><body><h1>Broken rewrite</h1></body></html>',
+      files: { 'metrics.json': null, 'App.tsx': null },
+      capabilities: null,
+      reference: null,
+      label: 'Rewrite',
+    });
+    assert.equal(v2.version.n, 2);
+    assert.equal(v2.version.tsxSource, undefined);
+    assert.equal(v2.version.hasReference, undefined);
+    assert.equal(v2.version.capabilities, undefined);
+
+    // Seed a cached thumbnail that must be cleared on non-destructive restore
+    store.writeThumbnail(id, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+    assert.equal(store.hasThumbnail(id), true);
+
+    // Restore v1 -> creates v3 non-destructively
+    const restored = store.restoreVersion(id, 1, { agent: 'user' });
+    assert.equal(restored.version.n, 3);
+    assert.equal(restored.artifact.versions.length, 3);
+    assert.equal(restored.artifact.title, 'Sales Dashboard v1');
+    assert.equal(restored.version.title, 'Sales Dashboard v1');
+    assert.equal(restored.version.label, 'Restored from v1');
+    assert.equal(restored.version.agent, 'user');
+    assert.equal(restored.version.tsxSource, 'App.tsx');
+    assert.equal(restored.version.hasReference, true);
+    assert.deepEqual(restored.version.capabilities, v1.version.capabilities);
+    assert.deepEqual(restored.version.capabilities, { db: {}, downloads: {} });
+    assert.equal(store.hasThumbnail(id), false);
+
+    // Restored v3 files match v1 content and v2 remains intact
+    const v3App = store.readVersionFile(id, 3, 'App.tsx');
+    const v3Metrics = store.readVersionFile(id, 3, 'metrics.json');
+    const v2Html = store.readVersionFile(id, 2, 'index.html');
+    assert.equal(v3App.ok, true);
+    assert.equal(v3Metrics.ok, true);
+    assert.equal(v2Html.ok, true);
+    if (v3App.ok && v3Metrics.ok && v2Html.ok) {
+      assert.match(v3App.data.toString('utf8'), /Sales v1/);
+      assert.equal(v3Metrics.data.toString('utf8'), JSON.stringify({ revenue: 100 }));
+      assert.match(v2Html.data.toString('utf8'), /Broken rewrite/);
+    }
+
+    // Restoring already-latest version (v3) is idempotent and does not create v4
+    const noop = store.restoreVersion(id, 3);
+    assert.equal(noop.version.n, 3);
+    assert.equal(noop.artifact.versions.length, 3);
+    assert.equal(store.get(id)?.versions.length, 3);
+
+    // Missing version and missing artifact throw not_found
+    assert.throws(
+      () => store.restoreVersion(id, 99),
+      (err) => err instanceof ArtifactStoreError && err.code === 'not_found',
+    );
+    assert.throws(
+      () => store.restoreVersion('aaaaaaaaaaaaaaaaaaaaaaaaaa', 1),
+      (err) => err instanceof ArtifactStoreError && err.code === 'not_found',
+    );
+  } finally {
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
+
 test('ArtifactDbManager parses only returned page rows, uses bounded adaptive expression indexes, and stays consistent across writes', () => {
   const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-db-perf-'));
   const store = new ArtifactStore({ getSpaceDir: () => spaceDir });
@@ -795,6 +884,104 @@ test('ArtifactDbManager parses only returned page rows, uses bounded adaptive ex
     assert.equal(db.stats(id).docs, 0);
   } finally {
     db.closeAll();
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/artifacts/<id>/restore enforces canControl, validates input, returns 404 on missing version, and notifies preview clients', async () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-restore-route-'));
+  const service = new ArtifactService({
+    getSpaceDir: () => spaceDir,
+    getPreviewOrigin: () => 'http://127.0.0.1:41999',
+    getTheme: () => 'dark',
+  });
+
+  try {
+    const v1 = await service.publish({
+      title: 'Route Test',
+      html: '<!doctype html><html><body><h1>v1</h1></body></html>',
+      openOnStage: false,
+    });
+    const id = v1.artifact.id;
+    await service.publish({
+      id,
+      html: '<!doctype html><html><body><h1>v2</h1></body></html>',
+      openOnStage: false,
+    });
+
+    const stoppedIds: string[] = [];
+    const notified: Array<{ id: string; version: number }> = [];
+    const origStop = service.backend.stopArtifact.bind(service.backend);
+    service.backend.stopArtifact = async (artId: string) => {
+      stoppedIds.push(artId);
+      return origStop(artId);
+    };
+    const origNotify = service.http.notifyVersionPublished.bind(service.http);
+    service.http.notifyVersionPublished = (artId: string, ver: number) => {
+      notified.push({ id: artId, version: ver });
+      return origNotify(artId, ver);
+    };
+
+    const callRoute = async (
+      pathname: string,
+      body: Record<string, unknown>,
+      canControl = true,
+    ): Promise<{ status: number; payload: Record<string, unknown> }> => {
+      let status = 0;
+      let payload: Record<string, unknown> = {};
+      const handler = createArtifactHubRouteHandler({
+        service,
+        readJsonBody: async () => body,
+        sendJson: (_res, code, data) => {
+          status = code;
+          payload = data as Record<string, unknown>;
+        },
+      });
+      const handled = await handler(
+        { method: 'POST' } as never,
+        {} as never,
+        new URL(`http://127.0.0.1:41999${pathname}`),
+        canControl,
+      );
+      assert.equal(handled, true);
+      return { status, payload };
+    };
+
+    // Read-only viewer -> 403
+    const forbidden = await callRoute(`/api/artifacts/${id}/restore`, { version: 1 }, false);
+    assert.equal(forbidden.status, 403);
+    assert.equal(forbidden.payload.ok, false);
+
+    // Invalid version payload -> 400
+    const badVer = await callRoute(`/api/artifacts/${id}/restore`, { version: 0 }, true);
+    assert.equal(badVer.status, 400);
+    const floatVer = await callRoute(`/api/artifacts/${id}/restore`, { version: 1.5 }, true);
+    assert.equal(floatVer.status, 400);
+
+    // Missing version -> 404
+    const missingVer = await callRoute(`/api/artifacts/${id}/restore`, { version: 42 }, true);
+    assert.equal(missingVer.status, 404);
+
+    // Missing artifact -> 404
+    const missingArt = await callRoute('/api/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaa/restore', { version: 1 }, true);
+    assert.equal(missingArt.status, 404);
+
+    // Valid restore of v1 -> 200, creates v3, stops backend & notifies preview clients
+    const ok = await callRoute(`/api/artifacts/${id}/restore`, { version: 1 }, true);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.payload.ok, true);
+    assert.equal((ok.payload.version as { n: number }).n, 3);
+    assert.deepEqual(stoppedIds, [id]);
+    assert.deepEqual(notified, [{ id, version: 3 }]);
+
+    // Idempotent restore of latest (v3) -> 200 without creating v4 or churning backend
+    const idempotent = await callRoute(`/api/artifacts/${id}/restore`, { version: 3 }, true);
+    assert.equal(idempotent.status, 200);
+    assert.equal((idempotent.payload.version as { n: number }).n, 3);
+    assert.equal(stoppedIds.length, 1);
+    assert.equal(notified.length, 1);
+  } finally {
+    service.db.closeAll();
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
