@@ -167,8 +167,8 @@ import {
   ORB_TOP_ISLAND_EXCLUSION_HALF_PX,
   ORB_TOP_LEFT_TRIGGER_INSET_PX,
   ORB_TOP_RIGHT_CONTROLS_INSET_PX,
-  readPersistedRail,
   resolveMagneticAnchorPoints,
+  resolveNextMagneticAnchorForArrowKey,
   resolveOrbPrimaryAction,
   resolveRailForMagneticAnchor,
   resolveSafeRailPoint,
@@ -177,7 +177,9 @@ import {
   shouldOrbClickToggleVoice,
   snapPointToMagneticAnchor,
   snapPointToSafeEdgeRail,
+  SPIRIT_ORB_ANCHOR_LABEL_KEYS,
   SPIRIT_ORB_MAGNETIC_ANCHORS,
+  usePersistedOrbRail,
   writePersistedRail,
   type MagneticAnchorTarget,
   type ManagedActivityMessageKey,
@@ -437,7 +439,7 @@ export function SpiritOrbDock({
     [onStageChange],
   );
 
-  const [rail, setRail] = useState<SpiritOrbRailPosition>(() => readPersistedRail());
+  const rail = usePersistedOrbRail();
   const [viewport, setViewport] = useState<ViewportSize>(() => getViewportSize());
   const [orbHovered, setOrbHovered] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -2456,7 +2458,6 @@ export function SpiritOrbDock({
     const snapped = snapPointToMagneticAnchor(dropX, dropY, currentVp, {
       topIslandVisible: topBannerVisible,
     });
-    setRail(snapped.rail);
     writePersistedRail(snapped.rail, snapped.anchor);
     setDragOffset(null);
   };
@@ -2494,6 +2495,32 @@ export function SpiritOrbDock({
 
   const { announce } = useLiveAnnouncer();
   const lastAnnouncedSidecarKeyRef = useRef<string | null>(null);
+
+  const handleOrbKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    if (isAbyssOrRevealing || isOnboardingHero || isBootstrapActive || stage !== 'orb') return;
+    const currentAnchor = resolveSafeRailPoint(effectiveRail, viewport, {
+      topIslandVisible: false,
+    }).anchor;
+    const nextAnchor = resolveNextMagneticAnchorForArrowKey(currentAnchor, ev.key);
+    if (!nextAnchor) return;
+    ev.preventDefault();
+    const currentVp = getViewportSize();
+    setViewport(currentVp);
+    const nextTarget = resolveRailForMagneticAnchor(nextAnchor, currentVp, {
+      topIslandVisible: topBannerVisible,
+    });
+    writePersistedRail(nextTarget.rail, nextTarget.anchor);
+    announce(
+      t('managed.orb.positionMovedAnnouncement', {
+        position: t(SPIRIT_ORB_ANCHOR_LABEL_KEYS[nextTarget.anchor]),
+      }),
+      {
+        politeness: 'polite',
+        dedupeKey: `spirit-orb:anchor:${nextTarget.anchor}`,
+      },
+    );
+  };
 
   useEffect(() => {
     if (!showOverheadSidecarCard || !latestSidecar) {
@@ -3737,6 +3764,7 @@ export function SpiritOrbDock({
                   onPointerMove={handleOrbPointerMove}
                   onPointerUp={handleOrbPointerUp}
                   onPointerCancel={handleOrbPointerCancel}
+                  onKeyDown={handleOrbKeyDown}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb
