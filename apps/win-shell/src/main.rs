@@ -1020,120 +1020,26 @@ fn frameless_topbar_html(s: &ShellStrings) -> String {
     )
 }
 
-fn boot_html(locale: &str, is_dark: bool) -> String {
-    let s = ShellStrings::for_locale(locale);
-    let starting = escape_html(s.boot_starting);
-    let topbar = frameless_topbar_html(&s);
+fn shell_page_html(
+    locale: &str,
+    is_dark: bool,
+    s: &ShellStrings,
+    user_select_none: bool,
+    page_css: &str,
+    body_html: &str,
+) -> String {
+    let safe_locale = escape_html(locale);
+    let topbar = frameless_topbar_html(s);
     let theme_attr = if is_dark { "dark" } else { "light" };
     let initial_bg = if is_dark { "#05070A" } else { "#F9F9FA" };
+    let user_select_rule = if user_select_none {
+        "\n    user-select: none;"
+    } else {
+        ""
+    };
     format!(
         r#"<!doctype html>
-<html lang="{locale}" data-theme="{theme_attr}" style="color-scheme:{theme_attr};background:{initial_bg};">
-<head>
-<meta charset="utf-8" />
-<style>
-  *, *::before, *::after {{ box-sizing: border-box; }}
-  :root {{
-    color-scheme: light;
-    --bg: #F9F9FA;
-    --card: #FFFFFF;
-    --ink-strong: #111318;
-    --ink: #1C1F26;
-    --sub: #525866;
-    --muted: #616775;
-    --border: rgba(17, 19, 24, 0.085);
-    --rim: rgba(255, 255, 255, 0.92);
-    --ctrl-hover: #EAEAEF;
-    --accent: #1868C4;
-    --accent-focus: #1868C4;
-    --spinner-track: #D8D8DF;
-  }}
-  :root[data-theme="dark"] {{
-    color-scheme: dark;
-    --bg: #05070A;
-    --card: #0B0E13;
-    --ink-strong: #FFFFFF;
-    --ink: #EAF0F7;
-    --sub: #92A2B4;
-    --muted: #77879A;
-    --border: rgba(196, 226, 248, 0.08);
-    --rim: rgba(196, 226, 248, 0.14);
-    --ctrl-hover: #181F2B;
-    --accent: #3888F0;
-    --accent-focus: #58A0F8;
-    --spinner-track: #222936;
-  }}
-  html, body {{
-    height: 100%; margin: 0; display: grid; place-items: center;
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-    background: var(--bg); color: var(--ink);
-    user-select: none;
-  }}
-  {FRAMELESS_TOPBAR_CSS}
-  .boot {{
-    display: flex; flex-direction: column; align-items: center; gap: 14px;
-    text-align: center;
-  }}
-  .mark {{
-    width: 60px; height: 60px; border-radius: 16px;
-    background: var(--card); border: 1px solid var(--border);
-    box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
-    display: flex; align-items: center; justify-content: center;
-    color: var(--ink-strong);
-  }}
-  .title {{
-    margin: 0; font-size: 18px; font-weight: 600;
-    letter-spacing: -0.01em; color: var(--ink-strong);
-  }}
-  .status {{
-    display: inline-flex; align-items: center; gap: 8px;
-    font-size: 13px; color: var(--sub);
-  }}
-  .spinner {{
-    width: 14px; height: 14px; border-radius: 9999px;
-    border: 2px solid var(--spinner-track);
-    border-top-color: var(--accent);
-    animation: hi0Spin 0.85s linear infinite;
-  }}
-  @keyframes hi0Spin {{ to {{ transform: rotate(360deg); }} }}
-  @media (prefers-reduced-motion: reduce) {{
-    .spinner {{ animation: none; border-color: var(--accent); opacity: 0.65; }}
-  }}
-</style>
-</head>
-<body>
-  {topbar}
-  <main class="boot" role="status" aria-live="polite">
-    <div class="mark">{HI0_MARK_SVG}</div>
-    <h1 class="title">Hi0 Computer</h1>
-    <div class="status">
-      <span class="spinner" aria-hidden="true"></span>
-      <span>{starting}</span>
-    </div>
-  </main>
-  {FRAMELESS_TOPBAR_SCRIPT}
-</body>
-</html>"#
-    )
-}
-
-fn escape_html(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn startup_error_html(locale: &str, is_dark: bool, title: &str, detail: &str) -> String {
-    let s = ShellStrings::for_locale(locale);
-    let safe_title = escape_html(title);
-    let safe_detail = escape_html(detail);
-    let topbar = frameless_topbar_html(&s);
-    let theme_attr = if is_dark { "dark" } else { "light" };
-    let initial_bg = if is_dark { "#05070A" } else { "#F9F9FA" };
-    format!(
-        r#"<!doctype html>
-<html lang="{locale}" data-theme="{theme_attr}" style="color-scheme:{theme_attr};background:{initial_bg};">
+<html lang="{safe_locale}" data-theme="{theme_attr}" style="color-scheme:{theme_attr};background:{initial_bg};">
 <head>
 <meta charset="utf-8" />
 <style>
@@ -1152,6 +1058,7 @@ fn startup_error_html(locale: &str, is_dark: bool, title: &str, detail: &str) ->
     --accent: #1868C4;
     --accent-hover: #1459AC;
     --accent-focus: #1868C4;
+    --spinner-track: #D8D8DF;
   }}
   :root[data-theme="dark"] {{
     color-scheme: dark;
@@ -1164,48 +1071,112 @@ fn startup_error_html(locale: &str, is_dark: bool, title: &str, detail: &str) ->
     --border: rgba(196, 226, 248, 0.08);
     --rim: rgba(196, 226, 248, 0.14);
     --ctrl-hover: #181F2B;
-    --accent: #2474DB;
-    --accent-hover: #3888F0;
+    --accent: #3888F0;
+    --accent-hover: #2474DB;
     --accent-focus: #58A0F8;
+    --spinner-track: #222936;
   }}
   html, body {{
     height: 100%; margin: 0; display: grid; place-items: center;
     font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-    background: var(--bg); color: var(--ink);
+    background: var(--bg); color: var(--ink);{user_select_rule}
   }}
   {FRAMELESS_TOPBAR_CSS}
-  .card {{
-    max-width: 440px; padding: 24px 28px; border-radius: 16px;
-    background: var(--card); border: 1px solid var(--border);
-    text-align: center;
-    box-shadow: inset 0 1px 0 var(--rim), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
-  }}
-  :root[data-theme="dark"] .card {{
-    box-shadow: inset 0 1px 0 var(--rim), 0 12px 34px rgba(0, 0, 0, 0.84);
-  }}
-  h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--ink-strong); }}
-  .detail {{ margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: var(--sub); word-break: break-word; }}
-  .retry-btn {{
-    appearance: none; border: 0; border-radius: 8px;
-    background: var(--accent); color: #FFFFFF; font-size: 13px; font-weight: 560;
-    height: 36px; padding: 0 20px; cursor: pointer;
-  }}
-  .retry-btn:hover {{ background: var(--accent-hover); }}
-  .retry-btn:focus-visible {{ outline: 2px solid var(--accent-focus); outline-offset: 2px; }}
+  {page_css}
 </style>
 </head>
 <body>
   {topbar}
-  <div class="card">
-    <h1>{safe_title}</h1>
-    <p class="detail">{safe_detail}</p>
-    <button type="button" class="retry-btn" onclick="window.ipc && window.ipc.postMessage(JSON.stringify({{type:'retry'}}))">{}</button>
-  </div>
+  {body_html}
   {FRAMELESS_TOPBAR_SCRIPT}
 </body>
-</html>"#,
-        escape_html(s.retry)
+</html>"#
     )
+}
+
+fn boot_html(locale: &str, is_dark: bool) -> String {
+    let s = ShellStrings::for_locale(locale);
+    let starting = escape_html(s.boot_starting);
+    let page_css = r#".boot {
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+    text-align: center;
+  }
+  .mark {
+    width: 60px; height: 60px; border-radius: 16px;
+    background: var(--card); border: 1px solid var(--border);
+    box-shadow: inset 0 1px 0 var(--rim), 0 1px 3px rgba(17, 19, 24, 0.04);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--ink-strong);
+  }
+  .title {
+    margin: 0; font-size: 18px; font-weight: 600;
+    letter-spacing: -0.01em; color: var(--ink-strong);
+  }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--sub);
+  }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 9999px;
+    border: 2px solid var(--spinner-track);
+    border-top-color: var(--accent);
+    animation: hi0Spin 0.85s linear infinite;
+  }
+  @keyframes hi0Spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner { animation: none; border-color: var(--accent); opacity: 0.65; }
+  }"#;
+    let body_html = format!(
+        r#"<main class="boot" role="status" aria-live="polite">
+    <div class="mark">{HI0_MARK_SVG}</div>
+    <h1 class="title">Hi0 Computer</h1>
+    <div class="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <span>{starting}</span>
+    </div>
+  </main>"#
+    );
+    shell_page_html(locale, is_dark, &s, true, page_css, &body_html)
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn startup_error_html(locale: &str, is_dark: bool, title: &str, detail: &str) -> String {
+    let s = ShellStrings::for_locale(locale);
+    let safe_title = escape_html(title);
+    let safe_detail = escape_html(detail);
+    let safe_retry = escape_html(s.retry);
+    let page_css = r#".card {
+    max-width: 440px; padding: 24px 28px; border-radius: 16px;
+    background: var(--card); border: 1px solid var(--border);
+    text-align: center;
+    box-shadow: inset 0 1px 0 var(--rim), 0 3px 8px rgba(17, 19, 24, 0.04), 0 22px 56px rgba(17, 19, 24, 0.068);
+  }
+  :root[data-theme="dark"] .card {
+    box-shadow: inset 0 1px 0 var(--rim), 0 12px 34px rgba(0, 0, 0, 0.84);
+  }
+  h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--ink-strong); }
+  .detail { margin: 0 0 20px; font-size: 13px; line-height: 1.55; color: var(--sub); word-break: break-word; }
+  .retry-btn {
+    appearance: none; border: 0; border-radius: 8px;
+    background: var(--accent); color: #FFFFFF; font-size: 13px; font-weight: 560;
+    height: 36px; padding: 0 20px; cursor: pointer;
+  }
+  .retry-btn:hover { background: var(--accent-hover); }
+  .retry-btn:focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 2px; }"#;
+    let body_html = format!(
+        r#"<div class="card">
+    <h1>{safe_title}</h1>
+    <p class="detail">{safe_detail}</p>
+    <button type="button" class="retry-btn" onclick="window.ipc && window.ipc.postMessage(JSON.stringify({{type:'retry'}}))">{safe_retry}</button>
+  </div>"#
+    );
+    shell_page_html(locale, is_dark, &s, false, page_css, &body_html)
 }
 
 fn load_tray_icon() -> TrayIconImage {
@@ -4534,29 +4505,58 @@ mod tests {
         let boot = boot_html("zh-Hans", false);
         assert!(boot.contains("#F9F9FA") && boot.contains("#05070A"));
         assert!(boot.contains(r#"data-theme="light""#));
+        assert!(boot.contains("box-sizing: border-box;"));
+        assert!(boot.contains("--accent: #3888F0;"));
+        assert!(boot.contains("--accent-hover:"));
+        assert!(boot.contains("--spinner-track:"));
         assert!(!boot.contains("#000000"));
         assert!(!boot.contains("backdrop-filter"));
         assert!(boot.contains("Hi0 Computer"));
         assert!(boot.contains("hi0-shell-topbar"));
         assert!(boot.contains("hi0-win-min"));
         assert!(boot.contains("hi0-win-close"));
+        assert!(boot.contains("send('drag')"));
+        assert!(boot.contains("send('zoom')"));
+        assert!(boot.contains("send('minimize')"));
+        assert!(boot.contains("send('close')"));
+        assert_eq!(boot.matches("user-select: none;").count(), 2);
         assert!(boot.contains("正在启动本地服务"));
+        assert!(boot.contains(r#"aria-label="最小化""#));
+        assert!(boot.contains(r#"aria-label="关闭""#));
 
         let boot_dark = boot_html("en", true);
         assert!(boot_dark.contains(r#"data-theme="dark""#));
         assert!(boot_dark.contains("color-scheme:dark;background:#05070A;"));
+        assert!(boot_dark.contains("--accent: #3888F0;"));
+        assert!(boot_dark.contains("Starting local service…"));
+        assert!(boot_dark.contains(r#"aria-label="Minimize""#));
+        assert!(boot_dark.contains(r#"aria-label="Close""#));
 
-        let err = startup_error_html("en", false, "Err", "Detail");
+        let err = startup_error_html("en", false, "Err <script>", "Detail & \"quote\"");
         assert!(err.contains("#F9F9FA") && err.contains("#0B0E13"));
         assert!(err.contains(r#"data-theme="light""#));
+        assert!(err.contains("box-sizing: border-box;"));
+        assert!(err.contains("--accent: #3888F0;"));
+        assert!(err.contains("--accent-hover:"));
+        assert!(err.contains("--spinner-track:"));
         assert!(!err.contains("#F2F5F9") && !err.contains("#0F1A26"));
         assert!(err.contains("hi0-shell-topbar"));
         assert!(err.contains("hi0-win-min"));
         assert!(err.contains("hi0-win-close"));
+        assert!(err.contains("send('drag')"));
+        assert!(err.contains("send('zoom')"));
+        assert!(err.contains("type:'retry'"));
+        // Error page text remains selectable (only .topbar sets user-select: none).
+        assert_eq!(err.matches("user-select: none;").count(), 1);
+        assert!(err.contains("<h1>Err &lt;script&gt;</h1>"));
+        assert!(err.contains(r#"<p class="detail">Detail &amp; &quot;quote&quot;</p>"#));
+        assert!(err.contains(">Retry</button>"));
 
-        let err_dark = startup_error_html("en", true, "Err", "Detail");
+        let err_dark = startup_error_html("zh-Hans", true, "Err", "Detail");
         assert!(err_dark.contains(r#"data-theme="dark""#));
         assert!(err_dark.contains("color-scheme:dark;background:#05070A;"));
+        assert!(err_dark.contains("--accent: #3888F0;"));
+        assert!(err_dark.contains(">重试启动</button>"));
 
         // Bridge parity & early theme bootstrap assertions
         assert!(NATIVE_BRIDGE_INIT_SCRIPT.contains("platform: 'windows'"));
