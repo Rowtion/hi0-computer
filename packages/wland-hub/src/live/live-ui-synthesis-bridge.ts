@@ -1519,16 +1519,28 @@ export class LiveUiSynthesisBridge {
     return savedPath ? { savedOutputPath: savedPath } : {};
   }
 
-  reset(): void {
+  reset(preserveSessionId?: string): void {
     const hadActive = this.activeSyntheses.size > 0;
     this.clearOutputStreamTimer();
     this.streamedOutputState = null;
     this.discoveredSourcesByUrl.clear();
     this.discoveredPageSummariesByUrl.clear();
-    this.lastDeterministicMissionAt = 0;
-    this.lastDeterministicMissionOutputId = '';
-    this.abortAllSyntheses({ emitTerminal: true });
-    if (hadActive) {
+    let preservedMatchingSynthesis = false;
+    for (const [id, entry] of Array.from(this.activeSyntheses.entries())) {
+      if (preserveSessionId && entry.sessionId === preserveSessionId) {
+        preservedMatchingSynthesis = true;
+        continue;
+      }
+      this.abortSynthesisById(id, { emitTerminal: true });
+    }
+    const keepDeterministicMissionWindow =
+      Boolean(preserveSessionId) &&
+      (preservedMatchingSynthesis || this.isWithinDeterministicMissionWindow());
+    if (!keepDeterministicMissionWindow) {
+      this.lastDeterministicMissionAt = 0;
+      this.lastDeterministicMissionOutputId = '';
+    }
+    if (hadActive && this.activeSyntheses.size === 0) {
       this.deps.emitLiveActivity('idle');
     }
   }
