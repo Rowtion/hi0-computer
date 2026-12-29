@@ -15,7 +15,7 @@ import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { useI18n } from '../i18n';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import './hi0-browser.css';
 import './desktop-windows-card.css';
 
@@ -300,7 +300,9 @@ export function DesktopWindowsCard({
   const deckHeight = isFanned ? fannedDeckHeight : collapsedDeckHeight;
 
   return (
-    <aside
+    <InertLayer
+      as="aside"
+      active={Boolean(receded)}
       className="hi0-desktop-windows-card"
       data-fanned={isFanned ? 'true' : 'false'}
       data-stacked={visibleItems.length >= 2 ? 'true' : 'false'}
@@ -382,6 +384,6 @@ export function DesktopWindowsCard({
           );
         })}
       </ul>
-    </aside>
+    </InertLayer>
   );
 }

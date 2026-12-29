@@ -1,9 +1,9 @@
 import { Layers, X } from 'lucide-react';
-import { m, useReducedMotion } from 'motion/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
+import { useCallback, useEffect, useId, useRef, useState, type Ref, type RefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer, OverlayDialog } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -27,7 +27,8 @@ import { useArtifactHostSession } from './useArtifactHostSession';
 import './artifact-shell.css';
 
 export interface ArtifactWorkbenchOverlayProps {
-  artifactId: string;
+  open?: boolean;
+  artifactId: string | null;
   initialTitle?: string;
   initialPreviewUrl?: string | null;
   companionOpen?: boolean;
@@ -36,6 +37,7 @@ export interface ArtifactWorkbenchOverlayProps {
     hasStage: boolean;
     onShowStage: () => void;
   };
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 }
 
@@ -46,7 +48,60 @@ const WORKBENCH_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce
  * while keeping the Spirit Orb & Composer (z-index 4260) and Hi0ShellRail
  * live, unobstructed, and interactive at all times.
  */
-export function ArtifactWorkbenchOverlay({
+export function ArtifactWorkbenchOverlay(props: ArtifactWorkbenchOverlayProps) {
+  const titleId = useId();
+  const isOpen = Boolean((props.open ?? true) && props.artifactId);
+
+  return (
+    <OverlayDialog
+      open={isOpen}
+      modal={false}
+      asChild
+      aria-labelledby={titleId}
+      returnFocusRef={props.returnFocusRef}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) props.onClose();
+      }}
+      onCloseAutoFocus={(ev) => {
+        if (props.returnFocusRef?.current && props.returnFocusRef.current.isConnected) {
+          ev.preventDefault();
+          props.returnFocusRef.current.focus({ preventScroll: true });
+        }
+      }}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
+          ev.preventDefault();
+        }
+      }}
+      onPointerDownOutside={(ev) => {
+        ev.preventDefault();
+      }}
+      onInteractOutside={(ev) => {
+        ev.preventDefault();
+      }}
+    >
+      {isOpen && props.artifactId ? (
+        <ArtifactWorkbenchOverlayBody
+          key={props.artifactId}
+          {...props}
+          artifactId={props.artifactId}
+          titleId={titleId}
+        />
+      ) : null}
+    </OverlayDialog>
+  );
+}
+
+type ArtifactWorkbenchOverlayBodyProps = Omit<ArtifactWorkbenchOverlayProps, 'artifactId' | 'open' | 'returnFocusRef'> & {
+  artifactId: string;
+  titleId: string;
+  ref?: Ref<HTMLDivElement>;
+} & Omit<
+    HTMLMotionProps<'div'>,
+    keyof ArtifactWorkbenchOverlayProps | 'titleId' | 'children' | 'ref'
+  >;
+
+function ArtifactWorkbenchOverlayBody({
   artifactId,
   initialTitle,
   initialPreviewUrl = null,
@@ -54,12 +109,17 @@ export function ArtifactWorkbenchOverlay({
   topStripVisible = false,
   stageToggle,
   onClose,
-}: ArtifactWorkbenchOverlayProps) {
+  titleId,
+  ref,
+  ...dialogProps
+}: ArtifactWorkbenchOverlayBodyProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const reducedMotion = useReducedMotion() ?? false;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const [stageSplitEl, setStageSplitEl] = useState<HTMLDivElement | null>(null);
+  const inspectorTriggerRef = useRef<HTMLElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState<number>(1200);
   const desktopCustom = useDesktopCustomization();
   const desktopWidget = desktopCustom.widgets.find(
@@ -175,18 +235,20 @@ export function ArtifactWorkbenchOverlay({
 
   return (
     <m.div
+      ref={ref}
+      {...dialogProps}
       className="hi0-art-workbench-backdrop"
       data-artifact-workbench="true"
       data-artifact-id={artifactId}
       data-companion-open={companionOpen ? 'true' : undefined}
       data-top-strip-visible={topStripVisible ? 'true' : undefined}
-      role="region"
-      aria-label={title}
+      tabIndex={-1}
       initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.16 }}
       onClick={(ev) => {
+        dialogProps.onClick?.(ev);
         if (ev.target !== ev.currentTarget) return;
         // Never dismiss the Workbench when clicking inside the bottom Spirit Orb rail
         // or the top-left OS safe corner.
@@ -217,7 +279,7 @@ export function ArtifactWorkbenchOverlay({
             <span className="hi0-art-workbench-bar__icon" aria-hidden="true">
               <Layers size={14} strokeWidth={1.9} />
             </span>
-            <h2 className="hi0-art-workbench-bar__title" title={title}>
+            <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
               {title}
             </h2>
             {stageToggle?.hasStage ? (
@@ -252,6 +314,7 @@ export function ArtifactWorkbenchOverlay({
               onSelectViewport={session.setViewport}
               inspectorOpen={session.inspectorOpen}
               onToggleInspector={() => session.setInspectorOpen((v) => !v)}
+              inspectorTriggerRef={inspectorTriggerRef}
               onOpenInspectorTab={(tab) => {
                 session.setInspectorTab(tab);
                 session.setInspectorOpen(true);
@@ -301,8 +364,11 @@ export function ArtifactWorkbenchOverlay({
         </header>
 
         <div ref={bodyRef} className="hi0-art-workbench-body">
-          <div className="hi0-art-stage-split hi0-art-stage-split--workbench">
-            <div className="hi0-art-viewport-canvas">
+          <div ref={setStageSplitEl} className="hi0-art-stage-split hi0-art-stage-split--workbench">
+            <InertLayer
+              active={session.inspectorOpen && useOverlayInspector}
+              className="hi0-art-viewport-canvas"
+            >
               {previewUrl ? (
                 <div className="hi0-art-viewport-frame-wrap">
                   <iframe
@@ -321,20 +387,21 @@ export function ArtifactWorkbenchOverlay({
               ) : (
                 <div className="hi0-art-viewer__empty">{t('artifact.loading')}</div>
               )}
-            </div>
+            </InertLayer>
 
-            {session.inspectorOpen ? (
-              <ArtifactInspectorDrawer
-                artifactId={artifactId}
-                activeVersion={session.activeVersion}
-                versions={session.versions}
-                initialTab={session.inspectorTab}
-                pendingAnchor={session.pendingAnchor}
-                onClearPendingAnchor={() => session.setPendingAnchor(null)}
-                overlayMode={useOverlayInspector}
-                onClose={() => session.setInspectorOpen(false)}
-              />
-            ) : null}
+            <ArtifactInspectorDrawer
+              open={session.inspectorOpen}
+              artifactId={artifactId}
+              activeVersion={session.activeVersion}
+              versions={session.versions}
+              initialTab={session.inspectorTab}
+              pendingAnchor={session.pendingAnchor}
+              onClearPendingAnchor={() => session.setPendingAnchor(null)}
+              overlayMode={useOverlayInspector}
+              overlayContainer={stageSplitEl}
+              returnFocusRef={inspectorTriggerRef}
+              onClose={() => session.setInspectorOpen(false)}
+            />
           </div>
         </div>
       </m.section>

@@ -27,6 +27,7 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const inspectorTriggerRef = useRef<HTMLElement | null>(null);
   const session = useArtifactHostSession({
     artifactId,
     iframeRef,
@@ -74,6 +75,7 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
             onSelectViewport={session.setViewport}
             inspectorOpen={session.inspectorOpen}
             onToggleInspector={() => session.setInspectorOpen((v) => !v)}
+            inspectorTriggerRef={inspectorTriggerRef}
             onOpenInspectorTab={handleOpenInspectorTab}
             annotateMode={session.annotateMode}
             onToggleAnnotate={() => session.setAnnotateMode((v) => !v)}
@@ -138,17 +140,17 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
               </div>
             </div>
 
-            {session.inspectorOpen ? (
-              <ArtifactInspectorDrawer
-                artifactId={artifactId}
-                activeVersion={session.activeVersion}
-                versions={session.versions}
-                initialTab={session.inspectorTab}
-                pendingAnchor={session.pendingAnchor}
-                onClearPendingAnchor={() => session.setPendingAnchor(null)}
-                onClose={() => session.setInspectorOpen(false)}
-              />
-            ) : null}
+            <ArtifactInspectorDrawer
+              open={session.inspectorOpen}
+              artifactId={artifactId}
+              activeVersion={session.activeVersion}
+              versions={session.versions}
+              initialTab={session.inspectorTab}
+              pendingAnchor={session.pendingAnchor}
+              onClearPendingAnchor={() => session.setPendingAnchor(null)}
+              returnFocusRef={inspectorTriggerRef}
+              onClose={() => session.setInspectorOpen(false)}
+            />
           </div>
         ) : (
           <div className="hi0-art-viewer__empty">

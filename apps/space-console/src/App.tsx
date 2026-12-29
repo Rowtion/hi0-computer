@@ -31,6 +31,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  InertLayer,
   OverlayDialog,
   StatusBadge,
   ToggleButton,
@@ -692,11 +693,24 @@ export function App() {
     title?: string;
     previewUrl?: string | null;
   } | null>(null);
+  const [artifactWorkbenchMounted, setArtifactWorkbenchMounted] = useState(false);
+  const artifactWorkbenchReturnFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (activeArtifactWorkbench) setArtifactWorkbenchMounted(true);
+  }, [activeArtifactWorkbench]);
 
   const openArtifactWorkbench = useCallback(
     (artifactId: string, meta?: { title?: string; previewUrl?: string | null }) => {
       const cleanId = artifactId.trim();
       if (!cleanId) return;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      artifactWorkbenchReturnFocusRef.current =
+        activeEl instanceof HTMLElement &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement
+          ? activeEl
+          : null;
       wlandRef.current?.input.blur();
       setLauncherOpen(false);
       setSearchQuery('');
@@ -842,6 +856,11 @@ export function App() {
   const [activeDesktopId, setActiveDesktopId] = useState<'home' | string>('home');
   const [desktopViewMode, setDesktopViewMode] = useState<'artifact' | 'stage'>('artifact');
   const [artifactsLibraryOpen, setArtifactsLibraryOpen] = useState(false);
+  const [artifactsLibraryMounted, setArtifactsLibraryMounted] = useState(false);
+
+  useEffect(() => {
+    if (artifactsLibraryOpen) setArtifactsLibraryMounted(true);
+  }, [artifactsLibraryOpen]);
   const [companionDrawerOpen, setCompanionDrawerOpen] = useState(false);
   const [imFocusInputSeq, setImFocusInputSeq] = useState(0);
   const [imPrefillDraft, setImPrefillDraft] = useState<{ text: string; seq: number } | null>(null);
@@ -4608,7 +4627,7 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {artifactsLibraryOpen ? (
+            {artifactsLibraryMounted || artifactsLibraryOpen ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
@@ -4700,7 +4719,8 @@ export function App() {
                   receded={
                     activityFullscreenOpen ||
                     launcherOpen ||
-                    Boolean(fullscreenWindow)
+                    Boolean(fullscreenWindow) ||
+                    Boolean(activeArtifactWorkbench)
                   }
                   items={browserCanvasSummary.stageItems}
                   onRestoreItem={(item) => browserCanvasSummary.restoreStageItem(item)}
@@ -4719,6 +4739,7 @@ export function App() {
                     activityFullscreenOpen ||
                     launcherOpen ||
                     Boolean(fullscreenWindow) ||
+                    Boolean(activeArtifactWorkbench) ||
                     windows.some((w) => !w.minimized && w.maximized)
                   }
                   waylandReady={waylandReady}
@@ -4769,6 +4790,7 @@ export function App() {
         ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
+      <InertLayer active={Boolean(activeArtifactWorkbench)} style={{ display: 'contents' }}>
       <WlandStage
         waylandReady={waylandReady}
         vmLifecycleState={hubStatus.vmLifecycleState}
@@ -4811,6 +4833,7 @@ export function App() {
         onWindowsChange={handleStageWindowsChange}
         spiritOrbVoiceActive={liveVoiceActive}
       />
+      </InertLayer>
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
 
@@ -5536,14 +5559,16 @@ export function App() {
         resetKey={activeArtifactWorkbench?.artifactId ?? ''}
         onClose={() => setActiveArtifactWorkbench(null)}
       >
-        {activeArtifactWorkbench ? (
+        {artifactWorkbenchMounted || Boolean(activeArtifactWorkbench) ? (
           <Suspense fallback={<ModalSuspenseFallback />}>
             <ArtifactWorkbenchOverlay
-              artifactId={activeArtifactWorkbench.artifactId}
-              initialTitle={activeArtifactWorkbench.title}
-              initialPreviewUrl={activeArtifactWorkbench.previewUrl}
+              open={Boolean(activeArtifactWorkbench)}
+              artifactId={activeArtifactWorkbench?.artifactId ?? null}
+              initialTitle={activeArtifactWorkbench?.title}
+              initialPreviewUrl={activeArtifactWorkbench?.previewUrl}
               companionOpen={companionDrawerOpen}
               topStripVisible={workspaceStripVisible}
+              returnFocusRef={artifactWorkbenchReturnFocusRef}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
                   ? {

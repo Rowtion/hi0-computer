@@ -19,7 +19,7 @@ import {
   Tablet,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
@@ -45,6 +45,7 @@ export interface ArtifactToolbarExtrasProps {
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onOpenInspectorTab?: (tab: ArtifactInspectorTab) => void;
+  inspectorTriggerRef?: MutableRefObject<HTMLElement | null>;
   annotateMode: boolean;
   onToggleAnnotate: () => void;
   lanShared?: boolean;
@@ -71,6 +72,7 @@ export function ArtifactToolbarExtras({
   inspectorOpen,
   onToggleInspector,
   onOpenInspectorTab,
+  inspectorTriggerRef,
   annotateMode,
   onToggleAnnotate,
   lanShared = false,
@@ -94,6 +96,8 @@ export function ArtifactToolbarExtras({
   const { copied: agentRefCopied, copy: copyAgentRef } = useCopyFeedback(1800);
   const cachedAgentRef = useRef<{ key: string; markdown: string } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const versionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
   const refCacheKey = `${artifactId}@${activeVersion}`;
@@ -129,8 +133,10 @@ export function ArtifactToolbarExtras({
     menuOpen || versionMenuOpen,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2,
     () => {
+      const returnTarget = versionMenuOpen ? versionTriggerRef.current : menuTriggerRef.current;
       setMenuOpen(false);
       setVersionMenuOpen(false);
+      returnTarget?.focus({ preventScroll: true });
       return true;
     },
   );
@@ -149,7 +155,12 @@ export function ArtifactToolbarExtras({
     };
   }, [menuOpen, versionMenuOpen]);
 
-  const openInspector = (tab: ArtifactInspectorTab) => {
+  const openInspector = (tab: ArtifactInspectorTab, source: 'menu' | 'version' = 'menu') => {
+    const triggerEl = source === 'version' ? versionTriggerRef.current : menuTriggerRef.current;
+    if (inspectorTriggerRef) {
+      inspectorTriggerRef.current = triggerEl;
+    }
+    triggerEl?.focus({ preventScroll: true });
     if (onOpenInspectorTab) {
       onOpenInspectorTab(tab);
     } else if (!inspectorOpen) {
@@ -174,6 +185,7 @@ export function ArtifactToolbarExtras({
       {versions.length > 1 ? (
         <div className="hi0-art-menu-wrap">
           <ChromeButton
+            ref={versionTriggerRef}
             className="hi0-art-version-pill tabular-nums"
             data-open={versionMenuOpen ? 'true' : 'false'}
             title={t('artifact.versions')}
@@ -231,7 +243,7 @@ export function ArtifactToolbarExtras({
                   className="hi0-art-menu-item"
                   onClick={() => {
                     setVersionMenuOpen(false);
-                    openInspector('diff');
+                    openInspector('diff', 'version');
                   }}
                 >
                   <GitCompare size={14} aria-hidden="true" />
@@ -283,6 +295,7 @@ export function ArtifactToolbarExtras({
 
       <div className="hi0-art-menu-wrap">
         <ChromeButton
+          ref={menuTriggerRef}
           className="hi0-art-menu-trigger"
           data-open={menuOpen ? 'true' : 'false'}
           aria-label={t('artifact.more')}
@@ -334,6 +347,7 @@ export function ArtifactToolbarExtras({
                 data-active={lanShared ? 'true' : 'false'}
                 onClick={() => {
                   setMenuOpen(false);
+                  menuTriggerRef.current?.focus({ preventScroll: true });
                   onOpenLanShare();
                 }}
               >

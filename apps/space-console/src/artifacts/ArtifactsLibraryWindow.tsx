@@ -1,10 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { Check, Globe, Layers, LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
-import { Button, ChromeButton, Input } from '../ui';
+import { Button, ChromeButton, Input, OverlayDialog } from '../ui';
 import {
   buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
@@ -19,6 +19,7 @@ export interface ArtifactsLibraryWindowProps {
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
   onCreateNew?: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 type LibraryTab = 'all' | 'recent' | 'shared';
@@ -57,8 +58,10 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   onClose,
   onOpenArtifact,
   onCreateNew,
+  returnFocusRef,
 }: ArtifactsLibraryWindowProps) {
   const { t, locale } = useI18n();
+  const titleId = useId();
   const [tab, setTab] = useState<LibraryTab>('all');
   const [view, setView] = useState<LibraryView>('grid');
   const [query, setQuery] = useState('');
@@ -119,28 +122,40 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     return visibleItems;
   }, [artifacts, query, tab]);
 
-  if (!open) return null;
-
   return (
-    <div
-      className="hi0-artlib-backdrop"
-      data-artifacts-library="true"
-      onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onClose();
+    <OverlayDialog
+      open={open}
+      modal={true}
+      asChild
+      aria-labelledby={titleId}
+      returnFocusRef={returnFocusRef}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+      onEscapeKeyDown={(ev) => {
+        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.LAUNCHER)) {
+          ev.preventDefault();
+        }
       }}
     >
-      <section
-        className="hi0-artlib-window"
-        aria-label={t('artifactsLibrary.editorialTitle' as never)}
-        onClick={(ev) => ev.stopPropagation()}
+      <div
+        className="hi0-artlib-backdrop"
+        data-artifacts-library="true"
+        onClick={(ev) => {
+          if (ev.target === ev.currentTarget) onClose();
+        }}
       >
-        <header className="hi0-artlib-header">
-          <h2 className="hi0-artlib-title">
-            {t('artifactsLibrary.editorialTitle' as never)}
-          </h2>
+        <section
+          className="hi0-artlib-window"
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          <header className="hi0-artlib-header">
+            <h2 id={titleId} className="hi0-artlib-title">
+              {t('artifactsLibrary.editorialTitle' as never)}
+            </h2>
 
-          <div className="hi0-artlib-header__right">
-            <div ref={searchWrapRef} className="hi0-artlib-search">
+            <div className="hi0-artlib-header__right">
+              <div ref={searchWrapRef} className="hi0-artlib-search hi0-focus-ring-within">
               <Search
                 size={14}
                 strokeWidth={1.9}
@@ -418,7 +433,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           </div>
           <div className="hi0-artlib-bottom-fade" aria-hidden="true" />
         </div>
-      </section>
-    </div>
+        </section>
+      </div>
+    </OverlayDialog>
   );
 });

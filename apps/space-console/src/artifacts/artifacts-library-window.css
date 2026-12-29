@@ -115,8 +115,6 @@
   border-radius: var(--md-sys-shape-corner-full);
   background: transparent;
   color: var(--md-sys-color-on-surface);
-  box-shadow: none;
-  outline: none;
 }
 
 .hi0-artlib-search__kbd {
