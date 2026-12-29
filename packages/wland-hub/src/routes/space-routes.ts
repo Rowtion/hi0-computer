@@ -39,7 +39,16 @@ import {
   type SpaceConfigManager,
   type SpaceState,
 } from '../space-config.js';
-import { normalizeSpaceRelPath, readSafeSpaceText } from '../space-fs.js';
+import {
+  createSafeSpaceDirectory,
+  deleteSafeSpaceEntry,
+  isProtectedSpaceMetaPath,
+  isReadOnlyLinkedFolderPath,
+  listSafeSpaceDirectory,
+  moveSafeSpaceEntry,
+  normalizeSpaceRelPath,
+  readSafeSpaceText,
+} from '../space-fs.js';
 import { readSafeSpaceSpreadsheet } from '../spreadsheet-preview.js';
 import type { VmStatus } from '../vm-driver.js';
 
@@ -138,6 +147,22 @@ function extractUploadFilename(req: IncomingMessage, url: URL): string {
   const headerRaw =
     (typeof req.headers['x-hi0-filename'] === 'string' ? req.headers['x-hi0-filename'] : '') ||
     (typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : '');
+  const trimmed = headerRaw.trim();
+  if (!trimmed) return '';
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+function extractUploadTargetDir(req: IncomingMessage, url: URL): string | undefined {
+  if (url.searchParams.has('dir')) {
+    return (url.searchParams.get('dir') ?? '').trim();
+  }
+  const headerRaw =
+    typeof req.headers['x-hi0-target-dir'] === 'string' ? req.headers['x-hi0-target-dir'] : undefined;
+  if (headerRaw === undefined) return undefined;
   const trimmed = headerRaw.trim();
   if (!trimmed) return '';
   try {
@@ -1113,6 +1138,26 @@ export function createSpaceRouteHandler(deps: {
         return true;
       }
 
+      const targetDir = extractUploadTargetDir(req, url);
+      if (targetDir !== undefined) {
+        if (isReadOnlyLinkedFolderPath(targetDir, deps.getEffectiveSpaceRoots())) {
+          deps.sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN_UPLOAD_TARGET',
+            error: 'Cannot upload file into read-only linked folder',
+          });
+          return true;
+        }
+        if (isProtectedSpaceMetaPath(targetDir)) {
+          deps.sendJson(res, 403, {
+            ok: false,
+            code: 'FORBIDDEN_UPLOAD_TARGET',
+            error: 'Cannot upload into internal Space metadata',
+          });
+          return true;
+        }
+      }
+
       const maxBytes = resolveConfiguredMaxUploadBytes(deps.maxUploadBytes);
       const declaredLength = Number(req.headers['content-length']);
       if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
@@ -1138,6 +1183,7 @@ export function createSpaceRouteHandler(deps: {
           spaceDir: spaceRoot,
           rawFilename,
           stream: req,
+          ...(targetDir !== undefined ? { targetDir } : {}),
           maxBytes,
         });
         deps.sendJson(res, 200, {
@@ -1179,6 +1225,132 @@ export function createSpaceRouteHandler(deps: {
           ok: false,
           error: (err as Error).message || 'Upload failed',
         });
+      }
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/space/fs/list') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      const rawPath = url.searchParams.get('path') ?? '';
+      const result = listSafeSpaceDirectory(spaceRoot, rawPath, deps.getEffectiveSpaceRoots());
+      if (!result.ok) {
+        deps.sendJson(res, result.status, result);
+        return true;
+      }
+      deps.sendJson(res, 200, result);
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/fs/mkdir') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      try {
+        const body = await deps.readJsonBody(req);
+        let rawTarget = typeof body.path === 'string' ? body.path.trim() : '';
+        if (!rawTarget && typeof body.name === 'string') {
+          const name = body.name.trim();
+          const parent = typeof body.parent === 'string' ? body.parent.trim() : '';
+          if (name.includes('/') || name.includes('\\')) {
+            deps.sendJson(res, 400, {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: 'Folder name cannot contain path separators',
+            });
+            return true;
+          }
+          rawTarget = parent ? `${parent.replace(/\/+$/, '')}/${name}` : name;
+        }
+        const result = createSafeSpaceDirectory(spaceRoot, rawTarget, deps.getEffectiveSpaceRoots());
+        if (!result.ok) {
+          deps.sendJson(res, result.status, result);
+          return true;
+        }
+        deps.sendJson(res, 200, {
+          ok: true,
+          ...result.entry,
+          entry: result.entry,
+        });
+      } catch (err) {
+        deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/space/fs/move') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      try {
+        const body = await deps.readJsonBody(req);
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        const to = typeof body.to === 'string' ? body.to.trim() : '';
+        const result = moveSafeSpaceEntry(spaceRoot, from, to, deps.getEffectiveSpaceRoots());
+        if (!result.ok) {
+          deps.sendJson(res, result.status, result);
+          return true;
+        }
+        deps.sendJson(res, 200, result);
+      } catch (err) {
+        deps.sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/space/fs') {
+      const spaceRoot = currentSpaceState.spaceDir || deps.workspaceDir || '';
+      if (!spaceRoot) {
+        deps.sendJson(res, 404, { ok: false, error: 'Space directory is not configured' });
+        return true;
+      }
+      try {
+        let rawPath = url.searchParams.get('path') ?? '';
+        const recursiveParam = url.searchParams.get('recursive');
+        let recursive = recursiveParam === '1' || recursiveParam === 'true';
+        if (!rawPath.trim()) {
+          const body = await deps.readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+          if (typeof body.path === 'string') {
+            rawPath = body.path;
+          }
+          if (typeof body.recursive === 'boolean') {
+            recursive = body.recursive;
+          }
+        }
+        if (!rawPath.trim()) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            code: 'BAD_REQUEST',
+            error: 'path query parameter is required',
+          });
+          return true;
+        }
+        const result = deleteSafeSpaceEntry(
+          spaceRoot,
+          rawPath,
+          deps.getEffectiveSpaceRoots(),
+          recursive,
+        );
+        if (!result.ok) {
+          deps.sendJson(res, result.status, result);
+          return true;
+        }
+        const removedFromRegistry = deps.declaredOutputs?.remove(result.path) ?? false;
+        const recentOutputs = await deps.broadcastOutputsSnapshot?.();
+        deps.sendJson(res, 200, {
+          ...result,
+          removedFromRegistry,
+          ...(recentOutputs ? { recentOutputs } : {}),
+        });
+      } catch (err) {
+        deps.sendJson(res, 403, { ok: false, error: (err as Error).message });
       }
       return true;
     }

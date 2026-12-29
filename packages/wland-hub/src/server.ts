@@ -275,6 +275,7 @@ export function isAllowedViewerApiRoute(
     isRead &&
     (pathname === '/api/space' ||
       pathname === '/api/space/files' ||
+      pathname === '/api/space/fs/list' ||
       pathname === '/api/space/file' ||
       pathname === '/api/space/text' ||
       pathname === '/api/space/thumb')
@@ -284,7 +285,13 @@ export function isAllowedViewerApiRoute(
   if (m === 'POST' && pathname === '/api/space/preview-url') {
     return true;
   }
-  if (m === 'POST' && pathname === '/api/space/upload') {
+  if (
+    (m === 'POST' &&
+      (pathname === '/api/space/upload' ||
+        pathname === '/api/space/fs/mkdir' ||
+        pathname === '/api/space/fs/move')) ||
+    (m === 'DELETE' && pathname === '/api/space/fs')
+  ) {
     return canControl;
   }
   if (isRead && /^\/api\/apps\/[^/]+\/icon$/.test(pathname)) {

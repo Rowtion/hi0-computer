@@ -328,7 +328,7 @@ export function isSensitiveHostRoot(
   return forbiddenPrefixes.some((prefix) => isPathEqualOrInside(resolvedPath, prefix, platform));
 }
 
-function assertSafeSharedAncestors(
+export function assertSafeSharedAncestors(
   rootReal: string,
   parentDir: string,
   createParents: boolean,
@@ -524,7 +524,8 @@ export interface SpaceUploadStreamResult {
 }
 
 /**
- * Stream an uploaded file safely and atomically into `<spaceDir>/input/<filename>`.
+ * Stream an uploaded file safely and atomically into `<spaceDir>/<targetDir>/<filename>`
+ * (defaulting to `<spaceDir>/input/<filename>` when `targetDir` is omitted).
  * Enforces ancestor confinement, symlink rejection (`lstatSync` + `O_NOFOLLOW`),
  * streaming byte-cap abort without unbounded buffering, and non-clobbering numeric
  * collision suffixes (`report-2.csv`, `report-3.csv`, ...).
@@ -533,6 +534,7 @@ export async function safeStreamWriteSpaceUpload(options: {
   spaceDir: string;
   rawFilename: string;
   stream: Readable;
+  targetDir?: string;
   maxBytes?: number;
   mode?: number;
 }): Promise<SpaceUploadStreamResult> {
@@ -541,17 +543,32 @@ export async function safeStreamWriteSpaceUpload(options: {
       ? Math.floor(options.maxBytes)
       : DEFAULT_MAX_SPACE_UPLOAD_BYTES;
 
-  const { rootReal, full: inputDir } = resolveSharedTargetPath(options.spaceDir, 'input');
-  if (
-    !isPathEqualOrInside(inputDir, rootReal) ||
-    normalizeComparablePath(inputDir) === normalizeComparablePath(rootReal)
-  ) {
+  let uploadRelDir = 'input';
+  if (options.targetDir !== undefined) {
+    const rawDir = options.targetDir.replace(/\\/g, '/').trim();
+    const withoutPrefix = rawDir.replace(/^\/workspace\/?/, '').replace(/^\/+/, '').replace(/\/+$/, '');
+    const rawSegments = withoutPrefix.split('/').filter((seg) => seg.length > 0 && seg !== '.');
+    if (rawSegments.some((seg) => seg === '..')) {
+      throw Object.assign(new Error('Upload target directory escapes Space root'), { code: 'EACCES' });
+    }
+    const cleanDir = rawSegments.join('/');
+    if (cleanDir === '.hi0' || cleanDir.startsWith('.hi0/')) {
+      throw Object.assign(new Error('Cannot upload into internal Space metadata'), { code: 'EACCES' });
+    }
+    uploadRelDir = cleanDir;
+  }
+
+  const { rootReal, full: uploadDir } = resolveSharedTargetPath(
+    options.spaceDir,
+    uploadRelDir || '.',
+  );
+  if (!isPathEqualOrInside(uploadDir, rootReal)) {
     throw Object.assign(new Error('Target path escapes shared root directory'), { code: 'EACCES' });
   }
-  assertSafeSharedAncestors(rootReal, inputDir, true);
+  assertSafeSharedAncestors(rootReal, uploadDir, true);
 
   const sanitized = sanitizeUploadFilename(options.rawFilename);
-  const initialCandidate = join(inputDir, sanitized);
+  const initialCandidate = join(uploadDir, sanitized);
   try {
     const lst = lstatSync(initialCandidate);
     if (lst.isSymbolicLink()) {
@@ -566,7 +583,7 @@ export async function safeStreamWriteSpaceUpload(options: {
   }
 
   const tmpPath = join(
-    inputDir,
+    uploadDir,
     `.${sanitized}.hi0tmp.${process.pid}.${randomBytes(6).toString('hex')}`,
   );
   const createFlags =
@@ -642,14 +659,15 @@ export async function safeStreamWriteSpaceUpload(options: {
     });
 
     closeFdSafe();
-    assertSafeSharedAncestors(rootReal, inputDir, false);
+    assertSafeSharedAncestors(rootReal, uploadDir, false);
 
     const dotIdx = sanitized.lastIndexOf('.');
     const stem = dotIdx > 0 ? sanitized.slice(0, dotIdx) : sanitized;
     const ext = dotIdx > 0 ? sanitized.slice(dotIdx) : '';
 
     let finalName = sanitized;
-    let finalPath = join(inputDir, finalName);
+    let finalPath = join(uploadDir, finalName);
+    const displayDir = uploadRelDir ? `/workspace/${uploadRelDir}` : '/workspace';
     for (let suffix = 2; suffix <= 10_000; suffix += 1) {
       let exists = false;
       try {
@@ -668,27 +686,28 @@ export async function safeStreamWriteSpaceUpload(options: {
       }
       if (!exists) break;
       finalName = `${stem}-${suffix}${ext}`;
-      finalPath = join(inputDir, finalName);
+      finalPath = join(uploadDir, finalName);
       if (suffix === 10_000) {
-        throw Object.assign(new Error('Too many filename collisions in /workspace/input'), {
+        throw Object.assign(new Error(`Too many filename collisions in ${displayDir}`), {
           code: 'EEXIST',
         });
       }
     }
 
     if (
-      !isPathEqualOrInside(finalPath, inputDir) ||
-      normalizeComparablePath(dirname(finalPath)) !== normalizeComparablePath(inputDir)
+      !isPathEqualOrInside(finalPath, uploadDir) ||
+      normalizeComparablePath(dirname(finalPath)) !== normalizeComparablePath(uploadDir)
     ) {
-      throw Object.assign(new Error('Upload target escapes /workspace/input'), { code: 'EACCES' });
+      throw Object.assign(new Error(`Upload target escapes ${displayDir}`), { code: 'EACCES' });
     }
 
     renameSync(tmpPath, finalPath);
 
+    const finalRelPath = uploadRelDir ? `${uploadRelDir}/${finalName}` : finalName;
     return {
       name: finalName,
-      relPath: `input/${finalName}`,
-      path: `/workspace/input/${finalName}`,
+      relPath: finalRelPath,
+      path: `/workspace/${finalRelPath}`,
       size: totalBytes,
     };
   } catch (err) {

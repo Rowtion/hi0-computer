@@ -562,3 +562,188 @@ test('parseXlsxBuffer preserves currency, grouping, percentage, and fixed-decima
     ['-$5,000', '€42.00', '1,000', '-9,876.54', '100%', '5%', '50%', '1000.50', '0.125', '1000'],
   ]);
 });
+
+test('HTTP /api/space/fs/{list,mkdir,move} and DELETE /api/space/fs enforce confinement, symlinks, .hi0, and read-only linked folders', async () => {
+  const { existsSync, symlinkSync } = await import('node:fs');
+  const { isAllowedViewerApiRoute } = await import('../src/server.ts');
+
+  assert.equal(isAllowedViewerApiRoute('GET', '/api/space/fs/list', false), true);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/space/fs/mkdir', false), false);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/space/fs/mkdir', true), true);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/space/fs/move', false), false);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/space/fs/move', true), true);
+  assert.equal(isAllowedViewerApiRoute('DELETE', '/api/space/fs', false), false);
+  assert.equal(isAllowedViewerApiRoute('DELETE', '/api/space/fs', true), true);
+
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-space-fs-crud-'));
+  const baseDataDir = join(tmp, 'data');
+  const spaceDir = join(tmp, 'space');
+  const outsideDir = join(tmp, 'outside');
+  const roLinkedHostDir = join(tmp, 'ro-linked');
+  mkdirSync(spaceDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(roLinkedHostDir, { recursive: true });
+  writeFileSync(join(outsideDir, 'secret.txt'), 'secret', 'utf8');
+  writeFileSync(join(roLinkedHostDir, 'readonly.txt'), 'locked', 'utf8');
+
+  const spaceConfig = new SpaceConfigManager(baseDataDir);
+  spaceConfig.selectSpace(spaceDir);
+  spaceConfig.addLinkedFolder(roLinkedHostDir, { name: 'ro-docs', readOnly: true });
+
+  mkdirSync(join(spaceDir, '.hi0'), { recursive: true });
+  writeFileSync(join(spaceDir, '.hi0', 'meta.json'), '{}', 'utf8');
+  mkdirSync(join(spaceDir, 'data', 'q4-analysis'), { recursive: true });
+  writeFileSync(join(spaceDir, 'data', 'q4-analysis', 'revenue.csv'), 'a,b\n1,2\n', 'utf8');
+  symlinkSync(outsideDir, join(spaceDir, 'escape-dir-link'));
+  symlinkSync(join(outsideDir, 'secret.txt'), join(spaceDir, 'escape-file-link'));
+
+  const sessionToken = 's'.repeat(40);
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir,
+    spaceConfig,
+    workspaceDir: spaceDir,
+    sessionToken,
+    hostBrowser: null,
+  });
+
+  try {
+    const authHeaders = { 'X-Hi0-Session-Token': sessionToken };
+    const jsonHeaders = { ...authHeaders, 'Content-Type': 'application/json' };
+
+    // 1. List root excludes .hi0 and symlinks
+    const rootListRes = await fetch(`${hub.url}/api/space/fs/list`, { headers: authHeaders });
+    assert.equal(rootListRes.status, 200);
+    const rootListJson = (await rootListRes.json()) as {
+      ok: boolean;
+      path: string;
+      displayPath: string;
+      entries: Array<{ name: string; relPath: string; isDirectory: boolean }>;
+    };
+    assert.equal(rootListJson.ok, true);
+    assert.equal(rootListJson.path, '');
+    assert.equal(rootListJson.displayPath, '/workspace');
+    assert.ok(rootListJson.entries.some((e) => e.name === 'data' && e.isDirectory));
+    assert.equal(rootListJson.entries.some((e) => e.name === '.hi0'), false);
+    assert.equal(rootListJson.entries.some((e) => e.name.includes('escape')), false);
+
+    // 2. List nested folder
+    const nestedRes = await fetch(
+      `${hub.url}/api/space/fs/list?path=${encodeURIComponent('data/q4-analysis')}`,
+      { headers: authHeaders },
+    );
+    assert.equal(nestedRes.status, 200);
+    const nestedJson = (await nestedRes.json()) as {
+      ok: boolean;
+      entries: Array<{ name: string; relPath: string; size: number; isDirectory: boolean }>;
+    };
+    assert.equal(nestedJson.entries.length, 1);
+    assert.equal(nestedJson.entries[0]?.name, 'revenue.csv');
+    assert.equal(nestedJson.entries[0]?.isDirectory, false);
+    assert.ok((nestedJson.entries[0]?.size ?? 0) > 0);
+
+    // 3. List rejects .., .hi0, and direct symlink with 403
+    for (const forbidden of ['../outside', 'data/../../outside', '.hi0', '.hi0/meta.json', 'escape-dir-link']) {
+      const res = await fetch(
+        `${hub.url}/api/space/fs/list?path=${encodeURIComponent(forbidden)}`,
+        { headers: authHeaders },
+      );
+      assert.equal(res.status, 403, `Expected 403 for list path=${forbidden}`);
+    }
+
+    // 4. mkdir creates folder and rejects duplicates (409) & forbidden paths (403)
+    const mkdirRes = await fetch(`${hub.url}/api/space/fs/mkdir`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ parent: 'data/q4-analysis', name: 'charts' }),
+    });
+    assert.equal(mkdirRes.status, 200);
+    assert.equal(existsSync(join(spaceDir, 'data', 'q4-analysis', 'charts')), true);
+
+    const dupMkdirRes = await fetch(`${hub.url}/api/space/fs/mkdir`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ parent: 'data/q4-analysis', name: 'charts' }),
+    });
+    assert.equal(dupMkdirRes.status, 409);
+
+    for (const payload of [
+      { path: '../pwn' },
+      { path: '.hi0/evil' },
+      { parent: 'escape-dir-link', name: 'evil' },
+      { path: 'projects/ro-docs/new-sub' },
+    ]) {
+      const badMkdir = await fetch(`${hub.url}/api/space/fs/mkdir`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badMkdir.status, 403, `Expected 403 for mkdir ${JSON.stringify(payload)}`);
+    }
+
+    // 5. move renames file and moves across folders, rejects overwrite (409) & forbidden paths (403)
+    const renameRes = await fetch(`${hub.url}/api/space/fs/move`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        from: 'data/q4-analysis/revenue.csv',
+        to: 'data/q4-analysis/revenue_summary.csv',
+      }),
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(existsSync(join(spaceDir, 'data', 'q4-analysis', 'revenue_summary.csv')), true);
+
+    for (const payload of [
+      { from: 'escape-file-link', to: 'stolen.txt' },
+      { from: '.hi0/meta.json', to: 'meta.json' },
+      { from: 'data/q4-analysis/revenue_summary.csv', to: '../escape.csv' },
+      { from: 'projects/ro-docs/readonly.txt', to: 'projects/ro-docs/renamed.txt' },
+    ]) {
+      const badMove = await fetch(`${hub.url}/api/space/fs/move`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badMove.status, 403, `Expected 403 for move ${JSON.stringify(payload)}`);
+    }
+
+    // 6. DELETE /api/space/fs requires recursive=1 for non-empty folder, blocks symlink subtrees & forbidden targets
+    const nonEmptyRes = await fetch(
+      `${hub.url}/api/space/fs?path=${encodeURIComponent('data/q4-analysis')}`,
+      { method: 'DELETE', headers: authHeaders },
+    );
+    assert.equal(nonEmptyRes.status, 409);
+    const nonEmptyJson = (await nonEmptyRes.json()) as { code: string; itemCount: number };
+    assert.equal(nonEmptyJson.code, 'DIR_NOT_EMPTY');
+    assert.equal(nonEmptyJson.itemCount, 2);
+
+    // Folder containing a symlink must fail recursive delete with 403 without deleting outside target
+    mkdirSync(join(spaceDir, 'dir-with-sym'), { recursive: true });
+    symlinkSync(join(outsideDir, 'secret.txt'), join(spaceDir, 'dir-with-sym', 'link.txt'));
+    const symTreeDel = await fetch(
+      `${hub.url}/api/space/fs?path=${encodeURIComponent('dir-with-sym')}&recursive=1`,
+      { method: 'DELETE', headers: authHeaders },
+    );
+    assert.equal(symTreeDel.status, 403);
+    assert.equal(existsSync(join(outsideDir, 'secret.txt')), true);
+
+    for (const forbidden of ['../outside', '.hi0', '.hi0/meta.json', 'escape-file-link', 'projects/ro-docs/readonly.txt']) {
+      const badDel = await fetch(
+        `${hub.url}/api/space/fs?path=${encodeURIComponent(forbidden)}&recursive=1`,
+        { method: 'DELETE', headers: authHeaders },
+      );
+      assert.equal(badDel.status, 403, `Expected 403 for DELETE path=${forbidden}`);
+    }
+
+    // Recursive delete succeeds on clean non-empty folder
+    const recDelRes = await fetch(
+      `${hub.url}/api/space/fs?path=${encodeURIComponent('data/q4-analysis')}&recursive=1`,
+      { method: 'DELETE', headers: authHeaders },
+    );
+    assert.equal(recDelRes.status, 200);
+    assert.equal(existsSync(join(spaceDir, 'data', 'q4-analysis')), false);
+  } finally {
+    await hub.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

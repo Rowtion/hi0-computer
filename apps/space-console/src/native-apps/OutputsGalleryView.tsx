@@ -4,12 +4,14 @@ import {
   CheckSquare,
   Download,
   FolderOutput,
+  FolderPlus,
   Layers,
   Pin,
   Plus,
   RotateCcw,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { OutputFileIcon } from '../components/OutputFileIcon';
@@ -39,25 +41,35 @@ import {
   type OutputsGalleryFilterState,
   type OutputTimeRange,
 } from '../lib/outputs-model';
+import type { SpaceUploadProgress } from '../lib/space-upload';
+import type { WorkspaceFsEntry } from '../lib/workspace-fs';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import {
   Button,
   Dialog,
   DialogContent,
   EmptyState,
+  Input,
+  SegmentedControl,
   Select,
   Tabs,
   ToggleButton,
   useLiveAnnouncer,
 } from '../ui';
 import { formatByteSize, formatFullTimestamp } from './activity-helpers';
+import { WorkspaceFilesView } from './WorkspaceFilesView';
 import './outputs-gallery.css';
+
+export type OutputsGalleryMode = 'deliverables' | 'workspace';
 
 export interface OutputsGalleryViewProps {
   outputs: readonly LiveWorkspaceOutput[];
   searchFocusSignal?: number;
   defaultFilters?: Partial<OutputsGalleryFilterState>;
   defaultSelectionMode?: boolean;
+  defaultMode?: OutputsGalleryMode;
+  defaultWorkspaceDir?: string;
+  initialWorkspaceEntries?: readonly WorkspaceFsEntry[];
   onOpenOutput: (
     path: string,
     siblings?: LiveWorkspaceOutput[],
@@ -96,12 +108,22 @@ export function OutputsGalleryView({
   searchFocusSignal = 0,
   defaultFilters,
   defaultSelectionMode = false,
+  defaultMode = 'deliverables',
+  defaultWorkspaceDir = '',
+  initialWorkspaceEntries,
   onOpenOutput,
   onCreateSession,
 }: OutputsGalleryViewProps) {
   const { t, tp } = useI18n();
   const { announce } = useLiveAnnouncer();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const workspaceSearchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [mode, setMode] = useState<OutputsGalleryMode>(defaultMode);
+  const [workspaceSearch, setWorkspaceSearch] = useState('');
+  const [newFolderSignal, setNewFolderSignal] = useState(0);
+  const [uploadSignal, setUploadSignal] = useState(0);
+  const [uploadProgress, setUploadProgress] = useState<SpaceUploadProgress | null>(null);
 
   const [filters, setFilters] = useState<OutputsGalleryFilterState>(() => ({
     ...DEFAULT_OUTPUTS_GALLERY_FILTERS,
@@ -116,10 +138,12 @@ export function OutputsGalleryView({
   useEffect(() => {
     if (!searchFocusSignal) return;
     window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+      const target =
+        mode === 'workspace' ? workspaceSearchInputRef.current : searchInputRef.current;
+      target?.focus();
+      target?.select();
     });
-  }, [searchFocusSignal]);
+  }, [mode, searchFocusSignal]);
 
   const ownerFallback = t('outputs.ownerFallback');
   const artifacts = useArtifactsList();
@@ -323,31 +347,90 @@ export function OutputsGalleryView({
         setFilters((prev) => ({ ...prev, category: next as OutputCategoryFilter }))
       }
       className="hi0-og-shell"
-      data-selection-mode={selectionMode ? 'true' : 'false'}
+      data-view-mode={mode}
+      data-selection-mode={mode === 'deliverables' && selectionMode ? 'true' : 'false'}
     >
       <div className="hi0-og-controls">
         <div className="hi0-og-controls__row">
-          <Tabs.List className="hi0-og-categories" aria-label={t('apps.files')}>
-            {CATEGORY_ORDER.map((cat) => {
-              const count = categoryCounts[cat];
-              const active = filters.category === cat;
-              if (cat !== 'all' && count === 0 && !active) return null;
-              return (
-                <Tabs.Trigger
-                  key={cat}
-                  value={cat}
-                  className="hi0-og-cat-pill"
-                  data-category={cat}
-                  data-active={active ? 'true' : 'false'}
-                >
-                  <span>{categoryLabel(cat)}</span>
-                  <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
-                </Tabs.Trigger>
-              );
-            })}
-          </Tabs.List>
+          <div className="hi0-og-mode-group">
+            <SegmentedControl
+              className="hi0-og-mode-switch"
+              label={t('outputs.mode.label')}
+              value={mode}
+              onValueChange={(next) => setMode(next as OutputsGalleryMode)}
+              options={[
+                { value: 'deliverables', label: t('outputs.mode.deliverables') },
+                { value: 'workspace', label: t('outputs.mode.workspaceFiles') },
+              ]}
+            />
 
-          <div className="hi0-og-filters">
+            {mode === 'deliverables' ? (
+              <Tabs.List className="hi0-og-categories" aria-label={t('apps.files')}>
+                {CATEGORY_ORDER.map((cat) => {
+                  const count = categoryCounts[cat];
+                  const active = filters.category === cat;
+                  if (cat !== 'all' && count === 0 && !active) return null;
+                  return (
+                    <Tabs.Trigger
+                      key={cat}
+                      value={cat}
+                      className="hi0-og-cat-pill"
+                      data-category={cat}
+                      data-active={active ? 'true' : 'false'}
+                    >
+                      <span>{categoryLabel(cat)}</span>
+                      <span className="hi0-og-cat-pill__count tabular-nums">{count}</span>
+                    </Tabs.Trigger>
+                  );
+                })}
+              </Tabs.List>
+            ) : null}
+          </div>
+
+          {mode === 'workspace' ? (
+            <div className="hi0-wf-toolbar-actions">
+              <div className="hi0-wf-search-wrap">
+                <Search size={13} className="hi0-wf-search-icon" aria-hidden="true" />
+                <Input
+                  ref={workspaceSearchInputRef}
+                  type="search"
+                  hideLabel
+                  label={t('outputs.workspace.searchLabel')}
+                  placeholder={t('outputs.workspace.searchPlaceholder')}
+                  className="hi0-wf-search-input"
+                  value={workspaceSearch}
+                  onChange={(ev) => setWorkspaceSearch(ev.target.value)}
+                />
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-action="workspace-new-folder"
+                onClick={() => setNewFolderSignal((n) => n + 1)}
+              >
+                <FolderPlus size={14} aria-hidden="true" />
+                <span>{t('outputs.workspace.newFolder')}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                data-action="workspace-upload-here"
+                loading={Boolean(uploadProgress)}
+                onClick={() => setUploadSignal((n) => n + 1)}
+              >
+                <Upload size={14} aria-hidden="true" />
+                <span>
+                  {uploadProgress
+                    ? t('outputs.workspace.uploading', {
+                        completed: Math.min(uploadProgress.completed + 1, uploadProgress.total),
+                        total: uploadProgress.total,
+                      })
+                    : t('outputs.workspace.uploadHere')}
+                </span>
+              </Button>
+            </div>
+          ) : (
+            <div className="hi0-og-filters">
             <div className="hi0-og-search">
               <Search size={13} className="hi0-og-search__icon" aria-hidden="true" />
               <input
@@ -468,9 +551,10 @@ export function OutputsGalleryView({
               </span>
             </button>
           </div>
+          )}
         </div>
 
-        {selectionMode ? (
+        {mode === 'deliverables' && selectionMode ? (
           <div className="hi0-og-bulk-bar" role="region" aria-label={t('outputs.gallery.selectMode')}>
             <div className="hi0-og-bulk-bar__left">
               <span className="hi0-og-bulk-bar__count tabular-nums">
@@ -528,6 +612,19 @@ export function OutputsGalleryView({
         ) : null}
       </div>
 
+      {mode === 'workspace' ? (
+        <WorkspaceFilesView
+          searchQuery={workspaceSearch}
+          onSearchQueryChange={setWorkspaceSearch}
+          searchFocusSignal={searchFocusSignal}
+          initialDir={defaultWorkspaceDir}
+          initialEntries={initialWorkspaceEntries}
+          onOpenOutput={onOpenOutput}
+          newFolderSignal={newFolderSignal}
+          uploadSignal={uploadSignal}
+          onUploadProgressChange={setUploadProgress}
+        />
+      ) : (
       <Tabs.Content value={filters.category} className="hi0-og-scroll">
         {totalNonDir === 0 ? (
           <div className="hi0-og-empty">
@@ -693,6 +790,7 @@ export function OutputsGalleryView({
           </div>
         )}
       </Tabs.Content>
+      )}
 
       <Dialog
         open={bulkDeleteOpen}

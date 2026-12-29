@@ -422,3 +422,103 @@ test('Hi0ActivityApp renders OutputsGalleryView when initialGalleryView is true 
   assert.doesNotMatch(defaultHtml, /data-action="toggle-selection-mode"/);
 });
 
+test('workspace-fs helpers build breadcrumbs, validate names, and sort folders before files', async () => {
+  const {
+    buildWorkspaceBreadcrumbs,
+    sortAndFilterWorkspaceEntries,
+    validateWorkspaceEntryName,
+  } = await import('../src/lib/workspace-fs');
+
+  assert.deepEqual(buildWorkspaceBreadcrumbs(''), [{ label: '/workspace', relPath: '' }]);
+  assert.deepEqual(buildWorkspaceBreadcrumbs('/workspace/data/q4-analysis/'), [
+    { label: '/workspace', relPath: '' },
+    { label: 'data', relPath: 'data' },
+    { label: 'q4-analysis', relPath: 'data/q4-analysis' },
+  ]);
+
+  assert.equal(validateWorkspaceEntryName(''), 'empty');
+  assert.equal(validateWorkspaceEntryName('.hi0'), 'reserved');
+  assert.equal(validateWorkspaceEntryName('../escape'), 'invalid_chars');
+  assert.equal(validateWorkspaceEntryName('a/b'), 'invalid_chars');
+  assert.equal(validateWorkspaceEntryName('data/renamed.csv', { allowRelativePath: true }), null);
+  assert.equal(validateWorkspaceEntryName('data/.hi0/x', { allowRelativePath: true }), 'reserved');
+  assert.equal(validateWorkspaceEntryName('charts'), null);
+
+  const entries = [
+    { name: 'z_report.pdf', relPath: 'z_report.pdf', path: '/workspace/z_report.pdf', isDirectory: false, size: 100, mtimeMs: 10 },
+    { name: 'charts', relPath: 'charts', path: '/workspace/charts', isDirectory: true, size: 0, mtimeMs: 5 },
+    { name: 'a_data.csv', relPath: 'a_data.csv', path: '/workspace/a_data.csv', isDirectory: false, size: 500, mtimeMs: 20 },
+  ];
+  assert.deepEqual(
+    sortAndFilterWorkspaceEntries(entries, '', 'name', 'asc').map((e) => e.name),
+    ['charts', 'a_data.csv', 'z_report.pdf'],
+  );
+  assert.deepEqual(
+    sortAndFilterWorkspaceEntries(entries, '', 'size', 'desc').map((e) => e.name),
+    ['charts', 'a_data.csv', 'z_report.pdf'],
+  );
+  assert.deepEqual(
+    sortAndFilterWorkspaceEntries(entries, 'csv', 'name', 'asc').map((e) => e.name),
+    ['a_data.csv'],
+  );
+});
+
+test('OutputsGalleryView renders Deliverables/Workspace Files toggle and WorkspaceFilesView breadcrumbs and table', async () => {
+  const { I18nProvider, setLocale } = await import('../src/i18n');
+  const { OutputsGalleryView } = await import('../src/native-apps/OutputsGalleryView');
+  await setLocale('en', { persist: false, syncStorage: false });
+
+  const deliverablesHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OutputsGalleryView, {
+        outputs: SAMPLE_OUTPUTS,
+        onOpenOutput: () => undefined,
+      }),
+    ),
+  );
+  assert.match(deliverablesHtml, /Deliverables/);
+  assert.match(deliverablesHtml, /Workspace Files/);
+  assert.match(deliverablesHtml, /data-view-mode="deliverables"/);
+
+  const workspaceHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(OutputsGalleryView, {
+        outputs: SAMPLE_OUTPUTS,
+        defaultMode: 'workspace',
+        defaultWorkspaceDir: 'data/q4-analysis',
+        initialWorkspaceEntries: [
+          {
+            name: 'charts',
+            relPath: 'data/q4-analysis/charts',
+            path: '/workspace/data/q4-analysis/charts',
+            isDirectory: true,
+            size: 0,
+            mtimeMs: TODAY_LATE_MS,
+          },
+          {
+            name: 'revenue_summary.csv',
+            relPath: 'data/q4-analysis/revenue_summary.csv',
+            path: '/workspace/data/q4-analysis/revenue_summary.csv',
+            isDirectory: false,
+            size: 1843200,
+            mtimeMs: TODAY_LATE_MS,
+          },
+        ],
+        onOpenOutput: () => undefined,
+      }),
+    ),
+  );
+  assert.match(workspaceHtml, /data-view-mode="workspace"/);
+  assert.match(workspaceHtml, /\/workspace/);
+  assert.match(workspaceHtml, /q4-analysis/);
+  assert.match(workspaceHtml, /New Folder/);
+  assert.match(workspaceHtml, /Upload Here/);
+  assert.match(workspaceHtml, /charts/);
+  assert.match(workspaceHtml, /revenue_summary\.csv/);
+  assert.match(workspaceHtml, /Drag and drop files anywhere to upload to \/workspace\/data\/q4-analysis/);
+});
+

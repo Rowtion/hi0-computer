@@ -76,3 +76,33 @@ test('uploadSpaceFile sends raw binary octet-stream with viewer token and handle
     setMcpViewerTokenForTest(null);
   }
 });
+
+test('uploadSpaceFile passes dir query param and X-Hi0-Target-Dir header only when targetDir is provided', async () => {
+  const calls: Array<{ url: string; headers: Headers }> = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), headers: new Headers(init?.headers) });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        name: 'chart.csv',
+        relPath: 'data/q4/chart.csv',
+        path: '/workspace/data/q4/chart.csv',
+        size: 5,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  const file = new File(['hello'], 'chart.csv', { type: 'text/csv' });
+  const targeted = await uploadSpaceFile(file, {
+    fetchImpl: mockFetch,
+    targetDir: 'data/q4',
+  });
+  assert.equal(targeted.ok, true);
+  assert.equal(calls[0]?.url, '/api/space/upload?filename=chart.csv&dir=data%2Fq4');
+  assert.equal(calls[0]?.headers.get('X-Hi0-Target-Dir'), 'data%2Fq4');
+
+  await uploadSpaceFiles([file], { fetchImpl: mockFetch });
+  assert.equal(calls[1]?.url, '/api/space/upload?filename=chart.csv');
+  assert.equal(calls[1]?.headers.get('X-Hi0-Target-Dir'), null);
+});

@@ -43,20 +43,38 @@ export function formatUploadLimit(maxBytes: number): string {
   return `${maxBytes} bytes`;
 }
 
+export interface UploadSpaceFileOptions {
+  fetchImpl?: typeof fetch;
+  /** Optional workspace-relative target directory (e.g. `data/q4-analysis` or `''` for `/workspace`). Defaults to `/workspace/input` when omitted. */
+  targetDir?: string;
+}
+
 export async function uploadSpaceFile(
   file: File,
-  fetchImpl: typeof fetch = globalThis.fetch,
+  fetchImplOrOptions: typeof fetch | UploadSpaceFileOptions = globalThis.fetch,
 ): Promise<{ ok: true; file: SpaceUploadedFile } | { ok: false; failure: SpaceUploadFailure }> {
+  const fetchImpl =
+    typeof fetchImplOrOptions === 'function'
+      ? fetchImplOrOptions
+      : (fetchImplOrOptions?.fetchImpl ?? globalThis.fetch);
+  const targetDir =
+    typeof fetchImplOrOptions === 'function' ? undefined : fetchImplOrOptions?.targetDir;
   const filename = file.name?.trim() || 'upload';
   try {
+    const query = new URLSearchParams({ filename });
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/octet-stream',
+      'X-Hi0-Filename': encodeURIComponent(filename),
+    };
+    if (targetDir !== undefined) {
+      query.set('dir', targetDir);
+      headers['X-Hi0-Target-Dir'] = encodeURIComponent(targetDir);
+    }
     const res = await hubFetch(
-      `/api/space/upload?filename=${encodeURIComponent(filename)}`,
+      `/api/space/upload?${query.toString()}`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Hi0-Filename': encodeURIComponent(filename),
-        },
+        headers,
         body: file,
         timeoutMs: 60_000,
       },
@@ -122,6 +140,7 @@ export async function uploadSpaceFile(
 export async function uploadSpaceFiles(
   files: FileList | readonly File[],
   options?: {
+    targetDir?: string;
     onProgress?: (progress: SpaceUploadProgress) => void;
     fetchImpl?: typeof fetch;
   },
@@ -138,7 +157,10 @@ export async function uploadSpaceFiles(
       total: list.length,
       currentFile: file.name || 'upload',
     });
-    const result = await uploadSpaceFile(file, options?.fetchImpl);
+    const result = await uploadSpaceFile(file, {
+      fetchImpl: options?.fetchImpl,
+      targetDir: options?.targetDir,
+    });
     if (result.ok) {
       uploaded.push(result.file);
     } else {

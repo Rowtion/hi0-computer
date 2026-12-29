@@ -254,3 +254,83 @@ test(
     }
   }),
 );
+
+test(
+  'POST /api/space/upload supports optional dir query param and X-Hi0-Target-Dir header while rejecting unsafe targets',
+  withTempDir(async (dir) => {
+    const baseDataDir = join(dir, 'app-support');
+    const spaceDir = join(dir, 'my-space');
+    const roLinkedDir = join(dir, 'ro-linked');
+    const outsideDir = join(dir, 'outside');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(roLinkedDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const spaceConfig = new SpaceConfigManager(baseDataDir);
+    spaceConfig.selectSpace(spaceDir);
+    spaceConfig.addLinkedFolder(roLinkedDir, { name: 'ro-data', readOnly: true });
+    symlinkSync(outsideDir, join(spaceDir, 'sym-dir'));
+
+    const sessionToken = 'b'.repeat(40);
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir,
+      spaceConfig,
+      workspaceDir: spaceDir,
+      sessionToken,
+      hostBrowser: null,
+    });
+
+    try {
+      const baseUrl = `http://127.0.0.1:${hub.port}`;
+      const authHeaders = {
+        'X-Hi0-Session-Token': sessionToken,
+        'Content-Type': 'application/octet-stream',
+      };
+
+      // 1. Targeted upload via dir query param
+      const qRes = await fetch(
+        `${baseUrl}/api/space/upload?filename=sales.csv&dir=${encodeURIComponent('data/q4-analysis')}`,
+        { method: 'POST', headers: authHeaders, body: Buffer.from('a,b\n1,2\n') },
+      );
+      assert.equal(qRes.status, 200);
+      const qJson = (await qRes.json()) as { relPath: string; path: string };
+      assert.equal(qJson.relPath, 'data/q4-analysis/sales.csv');
+      assert.equal(qJson.path, '/workspace/data/q4-analysis/sales.csv');
+      assert.equal(readFileSync(join(spaceDir, 'data', 'q4-analysis', 'sales.csv'), 'utf8'), 'a,b\n1,2\n');
+
+      // 2. Targeted upload via X-Hi0-Target-Dir header
+      const hRes = await fetch(`${baseUrl}/api/space/upload?filename=notes.md`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'X-Hi0-Target-Dir': encodeURIComponent('reports/2026') },
+        body: Buffer.from('# Notes'),
+      });
+      assert.equal(hRes.status, 200);
+      const hJson = (await hRes.json()) as { relPath: string; path: string };
+      assert.equal(hJson.relPath, 'reports/2026/notes.md');
+      assert.equal(hJson.path, '/workspace/reports/2026/notes.md');
+
+      // 3. Explicit empty dir uploads to /workspace root
+      const rootRes = await fetch(`${baseUrl}/api/space/upload?filename=root.txt&dir=`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: Buffer.from('root-file'),
+      });
+      assert.equal(rootRes.status, 200);
+      const rootJson = (await rootRes.json()) as { relPath: string; path: string };
+      assert.equal(rootJson.relPath, 'root.txt');
+      assert.equal(rootJson.path, '/workspace/root.txt');
+
+      // 4. Reject .., .hi0, symlink dir, and read-only linked folder with 403
+      for (const badDir of ['../outside', '.hi0', '.hi0/sub', 'sym-dir', 'projects/ro-data']) {
+        const res = await fetch(
+          `${baseUrl}/api/space/upload?filename=bad.txt&dir=${encodeURIComponent(badDir)}`,
+          { method: 'POST', headers: authHeaders, body: Buffer.from('nope') },
+        );
+        assert.equal(res.status, 403, `Expected 403 for upload dir=${badDir}`);
+      }
+    } finally {
+      await hub.close();
+    }
+  }),
+);
