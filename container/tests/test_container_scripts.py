@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import io
 import json
 import os
 import re
@@ -1363,6 +1365,477 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, 1)
                 mock_run.assert_not_called()
+
+    def test_boot_setup_routes_all_subprocesses_through_bounded_helper_and_logs_timeouts(
+        self,
+    ) -> None:
+        with open(BOOT_SETUP_PY, encoding="utf-8") as f:
+            boot_text = f.read()
+
+        # Every subprocess.run call in boot_setup.py must go through _run_bounded
+        self.assertEqual(boot_text.count("subprocess.run("), 1)
+        self.assertIn("def _run_bounded(", boot_text)
+
+        # 1. Direct _run_bounded timeout logs command, context, and duration to stderr
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                boot_setup.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["mount", "/ws"], 6.0),
+            ) as mock_run,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc, timed_out = boot_setup._run_bounded(
+                ["mount", "/ws"],
+                timeout=6.0,
+                context="target=/ws",
+            )
+        self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
+        self.assertTrue(timed_out)
+        self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 6.0)
+        err_text = stderr_buf.getvalue()
+        self.assertIn("[hi0-boot]", err_text)
+        self.assertIn("6s", err_text)
+        self.assertIn("target=/ws", err_text)
+        self.assertIn("mount /ws", err_text)
+
+        # 2. _mount_drvfs_target: umount timeout returns 124 without running mount
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(os.path.realpath(tmp), "ws")
+            os.makedirs(target, exist_ok=True)
+            seen_cmds: list[list[str]] = []
+
+            def _umount_timeout(
+                cmd: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                seen_cmds.append(list(cmd))
+                self.assertIsNotNone(kwargs.get("timeout"))
+                raise subprocess.TimeoutExpired(cmd, float(kwargs["timeout"]))  # type: ignore[arg-type]
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_umount_timeout
+                ),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = boot_setup._mount_drvfs_target(
+                    r"C:\work\ws",
+                    target,
+                    read_only=False,
+                    mounted_targets={target},
+                )
+            self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
+            self.assertEqual([c[0] for c in seen_cmds], ["umount"])
+            self.assertIn("umount", stderr_buf.getvalue())
+
+            # 3. _mount_drvfs_target: primary mount timeout skips fallback mount
+            seen_cmds.clear()
+
+            def _primary_mount_timeout(
+                cmd: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                seen_cmds.append(list(cmd))
+                self.assertIsNotNone(kwargs.get("timeout"))
+                raise subprocess.TimeoutExpired(cmd, float(kwargs["timeout"]))  # type: ignore[arg-type]
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_primary_mount_timeout
+                ),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = boot_setup._mount_drvfs_target(
+                    r"C:\work\ws",
+                    target,
+                    read_only=False,
+                    mounted_targets=set(),
+                )
+            self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertEqual(seen_cmds[0][0], "mount")
+            self.assertIn("metadata,", seen_cmds[0][6])
+            self.assertIn("mount -t drvfs", stderr_buf.getvalue())
+
+        # 4. ensure_host_groups handles groupadd & usermod timeouts cleanly
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(os, "getgrouplist", return_value=[1000]),
+            mock.patch.object(
+                boot_setup.grp,
+                "getgrgid",
+                side_effect=[KeyError(2001), mock.Mock(gr_name="hi0host_2001")],
+            ),
+            mock.patch.object(
+                boot_setup.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(cmd, float(kw["timeout"]))
+                ),
+            ) as mock_run,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            added = boot_setup.ensure_host_groups([2001])
+        self.assertEqual(added, [])
+        self.assertEqual(mock_run.call_count, 2)
+        for call in mock_run.call_args_list:
+            self.assertEqual(
+                call.kwargs.get("timeout"), boot_setup._USER_GROUP_TIMEOUT_SEC
+            )
+        self.assertIn("groupadd", stderr_buf.getvalue())
+        self.assertIn("usermod", stderr_buf.getvalue())
+
+        # 5. _run_as_guiuser returns timeout exit code and logs diagnostic
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                boot_setup.shutil, "which", return_value="/usr/bin/setpriv"
+            ),
+            mock.patch.object(
+                boot_setup.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["setpriv"], 3.0),
+            ) as mock_run,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = boot_setup._run_as_guiuser(["/bin/true"])
+        self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
+        self.assertEqual(
+            mock_run.call_args.kwargs.get("timeout"), boot_setup._PROBE_TIMEOUT_SEC
+        )
+        self.assertIn("setpriv", stderr_buf.getvalue())
+
+        # 6. ensure_wsl_ldconfig returns False and logs diagnostic on timeout
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            wsl_lib = os.path.join(real_tmp, "wsl-lib")
+            conf_file = os.path.join(real_tmp, "hi0-wsl-gpu.conf")
+            cache_file = os.path.join(real_tmp, "ld.so.cache")
+            os.makedirs(wsl_lib, exist_ok=True)
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    boot_setup.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(["ldconfig"], 10.0),
+                ) as mock_run,
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                ran = boot_setup.ensure_wsl_ldconfig(
+                    wsl_lib=wsl_lib,
+                    conf_file=conf_file,
+                    cache_file=cache_file,
+                )
+            self.assertFalse(ran)
+            self.assertEqual(
+                mock_run.call_args.kwargs.get("timeout"),
+                boot_setup._LDCONFIG_TIMEOUT_SEC,
+            )
+            self.assertIn("ldconfig", stderr_buf.getvalue())
+
+        # 7. _ensure_hi0launcher_user bounds groupadd & useradd and logs timeouts
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                boot_setup.pwd, "getpwnam", side_effect=KeyError("hi0launcher")
+            ),
+            mock.patch.object(
+                boot_setup.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(cmd, float(kw["timeout"]))
+                ),
+            ) as mock_run,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            boot_setup._ensure_hi0launcher_user()
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertIn("groupadd", stderr_buf.getvalue())
+        self.assertIn("useradd", stderr_buf.getvalue())
+
+        # 8. setfacl timeout in align_workspace_groups_and_permissions does not abort boot
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                boot_setup, "_is_safe_dir", side_effect=[True, False, False]
+            ),
+            mock.patch.object(boot_setup, "ensure_host_groups"),
+            mock.patch.object(boot_setup, "_run_as_guiuser", return_value=1),
+            mock.patch.object(
+                boot_setup.shutil, "which", return_value="/usr/bin/setfacl"
+            ),
+            mock.patch.object(
+                os, "lstat", return_value=mock.Mock(st_gid=1000, st_mode=0o040755)
+            ),
+            mock.patch.object(os, "chmod"),
+            mock.patch.object(os, "geteuid", return_value=1000),
+            mock.patch.object(
+                boot_setup.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["setfacl"], 5.0),
+            ) as mock_run,
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            boot_setup.align_workspace_groups_and_permissions()
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertEqual(
+            mock_run.call_args.kwargs.get("timeout"), boot_setup._SETFACL_TIMEOUT_SEC
+        )
+        self.assertIn("setfacl", stderr_buf.getvalue())
+
+    def test_wsl_mounts_timeout_isolation_fatal_vs_non_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_tmp = os.path.realpath(tmp)
+            ws_dir = os.path.join(real_tmp, "workspace")
+            proj_dir = os.path.join(real_tmp, "projects")
+            mountinfo = os.path.join(real_tmp, "mountinfo")
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
+
+            projects_payload = json.dumps(
+                [
+                    {"winPath": r"C:\work\stalled", "mountName": "stalled"},
+                    {"winPath": r"C:\work\healthy", "mountName": "healthy"},
+                ]
+            ).encode("utf-8")
+            env = {
+                "HI0_WSL_MODE": "1",
+                "HI0_SHM_SIZE": "1g",
+                "HI0_MOUNT_WORKSPACE_WIN": r"C:\work\ws",
+                "HI0_MOUNT_PROJECTS_B64": base64.b64encode(projects_payload).decode(
+                    "ascii"
+                ),
+            }
+
+            # Case A: non-fatal project stalls on subprocess.TimeoutExpired -> skipped, /workspace succeeds
+            mounted_targets: list[str] = []
+
+            def _stalled_project_timeout(
+                cmd: list[str], **kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                self.assertIsNotNone(kwargs.get("timeout"))
+                if cmd[0] == "mount" and "/dev/shm" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, float(kwargs["timeout"]))  # type: ignore[arg-type]
+                if cmd[0] == "mount" and cmd[4].endswith("stalled"):
+                    raise subprocess.TimeoutExpired(cmd, float(kwargs["timeout"]))  # type: ignore[arg-type]
+                if cmd[0] == "mount":
+                    mounted_targets.append(cmd[4])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_stalled_project_timeout
+                ),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+
+            self.assertIn(ws_dir, mounted_targets)
+            self.assertIn(os.path.join(proj_dir, "healthy"), mounted_targets)
+            err_text = stderr_buf.getvalue()
+            self.assertIn("stalled", err_text)
+            self.assertIn("skipping timed-out non-fatal mount", err_text)
+
+            # Case B: non-fatal project worker hangs past mount_timeout -> pool returns promptly (wait=False)
+            release_worker = threading.Event()
+            try:
+
+                def _hung_project_worker(
+                    cmd: list[str], **_kwargs: object
+                ) -> subprocess.CompletedProcess[bytes]:
+                    if (
+                        cmd[0] == "mount"
+                        and len(cmd) > 4
+                        and cmd[4].endswith("stalled")
+                    ):
+                        release_worker.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                stderr_buf = io.StringIO()
+                start = time.monotonic()
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch.object(
+                        boot_setup.subprocess, "run", side_effect=_hung_project_worker
+                    ),
+                    contextlib.redirect_stderr(stderr_buf),
+                ):
+                    boot_setup.setup_wsl_mounts(
+                        mountinfo_path=mountinfo,
+                        workspace_dir=ws_dir,
+                        projects_dir=proj_dir,
+                        mount_timeout=0.15,
+                    )
+                elapsed = time.monotonic() - start
+                self.assertLess(
+                    elapsed,
+                    1.5,
+                    "setup_wsl_mounts must not block in executor.shutdown() on hung non-fatal mount",
+                )
+                self.assertIn("non-fatal, skipping", stderr_buf.getvalue())
+            finally:
+                release_worker.set()
+
+            # Case C: fatal /workspace mount stalls -> raises SystemExit(124) with diagnostic stderr
+            release_ws_worker = threading.Event()
+            try:
+
+                def _hung_ws_worker(
+                    cmd: list[str], **_kwargs: object
+                ) -> subprocess.CompletedProcess[bytes]:
+                    if cmd[0] == "mount" and len(cmd) > 4 and cmd[4] == ws_dir:
+                        release_ws_worker.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                stderr_buf = io.StringIO()
+                start = time.monotonic()
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch.object(
+                        boot_setup.subprocess, "run", side_effect=_hung_ws_worker
+                    ),
+                    contextlib.redirect_stderr(stderr_buf),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    boot_setup.setup_wsl_mounts(
+                        mountinfo_path=mountinfo,
+                        workspace_dir=ws_dir,
+                        projects_dir=proj_dir,
+                        mount_timeout=0.15,
+                    )
+                elapsed = time.monotonic() - start
+                self.assertEqual(ctx.exception.code, boot_setup._TIMEOUT_EXIT_CODE)
+                self.assertLess(elapsed, 1.5)
+                self.assertIn(ws_dir, stderr_buf.getvalue())
+                self.assertIn("fatal", stderr_buf.getvalue())
+            finally:
+                release_ws_worker.set()
+
+    def test_boot_setup_main_bounded_ldconfig_join_normal_and_system_exit(self) -> None:
+        # Case A: stalled ldconfig does not block normal main() exit and runs as daemon thread
+        release_ld = threading.Event()
+        observed_daemon: list[bool] = []
+        try:
+
+            def _stalled_ldconfig() -> bool:
+                observed_daemon.append(threading.current_thread().daemon)
+                release_ld.wait(timeout=5.0)
+                return True
+
+            stderr_buf = io.StringIO()
+            start = time.monotonic()
+            with (
+                mock.patch.object(
+                    boot_setup, "ensure_wsl_ldconfig", side_effect=_stalled_ldconfig
+                ),
+                mock.patch.object(boot_setup, "setup_wsl_mounts"),
+                mock.patch.object(boot_setup, "setup_filesystem"),
+                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+                mock.patch.object(boot_setup, "stage_launcher_token"),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                boot_setup.main(ldconfig_join_timeout=0.05)
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(observed_daemon, [True])
+            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
+        finally:
+            release_ld.set()
+
+        # Case B: stalled ldconfig does not block SystemExit propagation from setup_wsl_mounts
+        release_ld_exit = threading.Event()
+        try:
+
+            def _stalled_ldconfig_exit() -> bool:
+                release_ld_exit.wait(timeout=5.0)
+                return True
+
+            stderr_buf = io.StringIO()
+            start = time.monotonic()
+            with (
+                mock.patch.object(
+                    boot_setup,
+                    "ensure_wsl_ldconfig",
+                    side_effect=_stalled_ldconfig_exit,
+                ),
+                mock.patch.object(
+                    boot_setup, "setup_wsl_mounts", side_effect=SystemExit(124)
+                ),
+                mock.patch.object(boot_setup, "setup_filesystem"),
+                mock.patch.object(boot_setup, "align_workspace_groups_and_permissions"),
+                mock.patch.object(boot_setup, "detect_gpu_and_write_json"),
+                mock.patch.object(boot_setup, "stage_launcher_token"),
+                contextlib.redirect_stderr(stderr_buf),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                boot_setup.main(ldconfig_join_timeout=0.05)
+            elapsed = time.monotonic() - start
+            self.assertEqual(ctx.exception.code, 124)
+            self.assertLess(elapsed, 1.0)
+            self.assertIn("ldconfig thread still running", stderr_buf.getvalue())
+        finally:
+            release_ld_exit.set()
+
+    def test_entrypoint_outer_timeout_guards_boot_setup_main(self) -> None:
+        with open(ENTRYPOINT_SH, encoding="utf-8") as f:
+            ep_text = f.read()
+
+        self.assertIn("timeout -k 3 20 python3 -I -c", ep_text)
+        self.assertIn("[hi0-entrypoint] boot_setup.main() timed out after 20s", ep_text)
+        self.assertIn('exit "$_boot_setup_rc"', ep_text)
+
+        # Live shell test of the exact POSIX sh timeout wrapper pattern
+        timeout_script = """
+set -eu
+_boot_setup_rc=0
+timeout -k 1 0.2 sh -c 'sleep 5' || _boot_setup_rc=$?
+if [ "$_boot_setup_rc" -ne 0 ]; then
+  if [ "$_boot_setup_rc" -eq 124 ] || [ "$_boot_setup_rc" -eq 137 ]; then
+    printf '[hi0-entrypoint] boot_setup.main() timed out after 20s (exit %s)\\n' "$_boot_setup_rc" >&2
+  fi
+  exit "$_boot_setup_rc"
+fi
+"""
+        proc = subprocess.run(
+            ["sh", "-c", timeout_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 124)
+        self.assertIn("[hi0-entrypoint] boot_setup.main() timed out", proc.stderr)
+
+        # Non-timeout failure code is propagated unchanged without timeout message
+        fail_script = """
+set -eu
+_boot_setup_rc=0
+timeout -k 1 2 sh -c 'exit 32' || _boot_setup_rc=$?
+if [ "$_boot_setup_rc" -ne 0 ]; then
+  if [ "$_boot_setup_rc" -eq 124 ] || [ "$_boot_setup_rc" -eq 137 ]; then
+    printf '[hi0-entrypoint] boot_setup.main() timed out after 20s (exit %s)\\n' "$_boot_setup_rc" >&2
+  fi
+  exit "$_boot_setup_rc"
+fi
+"""
+        proc_fail = subprocess.run(
+            ["sh", "-c", fail_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc_fail.returncode, 32)
+        self.assertEqual(proc_fail.stderr, "")
 
 
 if __name__ == "__main__":
