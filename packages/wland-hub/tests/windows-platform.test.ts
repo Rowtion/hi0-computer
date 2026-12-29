@@ -2475,6 +2475,238 @@ test('WslVmDriver sets supportsZstdArchive=true, streams .tar.zst via wsl.exe --
   }
 });
 
+test('WslVmDriver.ensureGuestStartedUnlocked handles async ENOENT/EACCES spawn errors cleanly without uncaught exceptions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-spawn-err-'));
+  const uncaughtErrors: unknown[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaughtErrors.push(err);
+  const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    // 1. Real ChildProcess async ENOENT spawn failure
+    const enoentDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-enoent'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () =>
+        spawn(join(dir, 'nonexistent-wsl.exe'), ['--version'], {
+          stdio: ['pipe', 'ignore', 'pipe'],
+        }),
+    });
+    const enoentInternal = enoentDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    enoentInternal.fetchGuestHealth = async () => null;
+
+    await assert.rejects(
+      () => enoentInternal.ensureGuestStartedUnlocked(),
+      (err: unknown) =>
+        err instanceof Error && ((err as NodeJS.ErrnoException).code === 'ENOENT' || /ENOENT/i.test(err.message)),
+      'ensureGuestStartedUnlocked must reject with ENOENT when wsl.exe fails to spawn',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(enoentInternal.guestEntryProc, null, 'guestEntryProc must remain null after failed spawn');
+    assert.equal(enoentInternal.activeMappedPorts, null, 'activeMappedPorts must remain null after failed spawn');
+    assert.match(enoentInternal.lastEntryStderr, /ENOENT/i, 'lastEntryStderr must record spawn error message');
+    assert.equal(
+      existsSync(join(dir, 'data-enoent', 'vm-ports.json')),
+      false,
+      'persisted ports file must not be written when spawn fails',
+    );
+
+    // 2. Async EACCES spawn error on a stub with pid: undefined, plus post-spawn error cleanup
+    const emitLateErrorRef: { fn: ((err: Error) => void) | null } = { fn: null };
+    const eaccesDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-eacces'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () => {
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        setImmediate(() => {
+          const err = Object.assign(new Error('spawn wsl.exe EACCES'), { code: 'EACCES' });
+          fakeProc.emit('error', err);
+        });
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+    const eaccesInternal = eaccesDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    eaccesInternal.fetchGuestHealth = async () => null;
+
+    await assert.rejects(
+      () => eaccesInternal.ensureGuestStartedUnlocked(),
+      (err: unknown) => err instanceof Error && (err as NodeJS.ErrnoException).code === 'EACCES',
+      'ensureGuestStartedUnlocked must reject with EACCES on async child error',
+    );
+    assert.equal(eaccesInternal.guestEntryProc, null);
+    assert.equal(eaccesInternal.activeMappedPorts, null);
+    assert.match(eaccesInternal.lastEntryStderr, /EACCES/i);
+
+    // 3. Post-spawn error on a running child resets driver state without uncaughtException
+    const postSpawnDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-post-spawn'),
+      execWsl: async () => ({ stdout: '', stderr: '' }),
+      spawnWsl: () => {
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: 42424,
+          exitCode: null as number | null,
+          stdin: Object.assign(new EventEmitter(), { end: () => undefined }),
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        emitLateErrorRef.fn = (err: Error) => fakeProc.emit('error', err);
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+    const postSpawnInternal = postSpawnDriver as unknown as {
+      ensureGuestStartedUnlocked(): Promise<{ recreated: boolean }>;
+      fetchGuestHealth(): Promise<unknown>;
+      guestEntryProc: ChildProcess | null;
+      activeMappedPorts: unknown;
+      lastEntryStderr: string;
+    };
+    postSpawnInternal.fetchGuestHealth = async () => null;
+
+    const started = await postSpawnInternal.ensureGuestStartedUnlocked();
+    assert.equal(started.recreated, true);
+    assert.notEqual(postSpawnInternal.guestEntryProc, null);
+    assert.notEqual(postSpawnInternal.activeMappedPorts, null);
+
+    assert.ok(emitLateErrorRef.fn, 'post-spawn mock must expose error emitter');
+    emitLateErrorRef.fn(Object.assign(new Error('late wsl.exe EACCES'), { code: 'EACCES' }));
+    assert.equal(postSpawnInternal.guestEntryProc, null, 'late error must clear guestEntryProc');
+    assert.equal(postSpawnInternal.activeMappedPorts, null, 'late error must clear activeMappedPorts');
+    assert.match(postSpawnInternal.lastEntryStderr, /late wsl\.exe EACCES/i);
+
+    assert.equal(uncaughtErrors.length, 0, 'no uncaughtException may be emitted on WSL spawn errors');
+    assert.equal(unhandledRejections.length, 0, 'no unhandledRejection may be emitted on WSL spawn errors');
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('WslVmDriver.importStagedArchive (.tar.zst) handles async child ENOENT/EACCES spawn errors without hanging or unhandled rejections', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-wsl-zstd-spawn-err-'));
+  const uncaughtErrors: unknown[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUncaught = (err: unknown) => uncaughtErrors.push(err);
+  const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const rawTar = Buffer.from('fake-wsl2-zstd-rootfs-tar-'.repeat(2048), 'utf8');
+    const zstPath = join(dir, 'hi0-runtime-v1-amd64-rootfs.tar.zst');
+    writeFileSync(zstPath, zstdCompressSync(rawTar));
+
+    // 1. Real ChildProcess async ENOENT during .tar.zst streaming import
+    const enoentExecCalls: string[][] = [];
+    const enoentDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-zstd-enoent'),
+      execWsl: async (args) => {
+        enoentExecCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () =>
+        spawn(join(dir, 'nonexistent-wsl.exe'), ['--import'], {
+          stdio: ['pipe', 'ignore', 'pipe'],
+        }),
+    });
+
+    await assert.rejects(
+      () => enoentDriver.loadImageArchive(zstPath),
+      (err: unknown) =>
+        err instanceof Error && ((err as NodeJS.ErrnoException).code === 'ENOENT' || /ENOENT/i.test(err.message)),
+      'zstd import must reject cleanly with ENOENT when wsl.exe fails to spawn',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      enoentExecCalls.some((c) => c[0] === '--unregister'),
+      true,
+      'failed zstd import on ENOENT must unregister staged distro',
+    );
+
+    // 2. Async EACCES error during .tar.zst import with a paused/backpressured stdin must abort pipeline and reject cleanly
+    const { Writable } = await import('node:stream');
+    const eaccesExecCalls: string[][] = [];
+    const eaccesDriver = new WslVmDriver({
+      baseDataDir: join(dir, 'data-zstd-eacces'),
+      execWsl: async (args) => {
+        eaccesExecCalls.push(args);
+        if (args[0] === '--list' && args[1] === '--quiet') {
+          return { stdout: '', stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+      spawnWsl: () => {
+        // Stalled writable stdin that never invokes callback to verify pipeAbortController aborts pipeline
+        const stalledStdin = new Writable({
+          write(_chunk, _enc, _cb) {
+            // Intentionally stall until destroyed by AbortSignal
+          },
+        });
+        const fakeProc = Object.assign(new EventEmitter(), {
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          killed: false,
+          stdin: stalledStdin,
+          stdout: null,
+          stderr: new EventEmitter(),
+          kill: () => true,
+        });
+        setTimeout(() => {
+          fakeProc.emit('error', Object.assign(new Error('spawn wsl.exe EACCES'), { code: 'EACCES' }));
+        }, 20);
+        return fakeProc as unknown as ChildProcess;
+      },
+    });
+
+    await assert.rejects(
+      () => eaccesDriver.loadImageArchive(zstPath),
+      (err: unknown) => err instanceof Error && (err as NodeJS.ErrnoException).code === 'EACCES',
+      'zstd import must abort stalled pipeline and reject with EACCES',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      eaccesExecCalls.some((c) => c[0] === '--unregister'),
+      true,
+      'failed zstd import on EACCES must unregister staged distro',
+    );
+
+    assert.equal(uncaughtErrors.length, 0, 'no uncaughtException may be emitted during zstd import spawn failure');
+    assert.equal(
+      unhandledRejections.length,
+      0,
+      'no unhandledRejection may be emitted during zstd import spawn failure',
+    );
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUnhandled);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('RuntimeBootstrapManager prefers wsl-vhdx on modern WSL2, falls back to wsl-rootfs on legacy Win10 kernel or legacy manifest, and rejects tampered .vhdx.gz before decompression', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hi0-bs-vhdx-'));
   try {
