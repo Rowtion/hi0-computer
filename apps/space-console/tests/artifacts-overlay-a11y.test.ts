@@ -173,7 +173,7 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
   // 1. ArtifactsLibraryWindow: modal OverlayDialog, aria-labelledby, hasHigherEscapeLayer, hi0-focus-ring-within
   assert.match(librarySrc, /<OverlayDialog[\s\S]*?modal=\{true\}[\s\S]*?asChild/);
   assert.match(librarySrc, /aria-labelledby=\{titleId\}/);
-  assert.match(librarySrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.LAUNCHER\)/);
+  assert.match(librarySrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.ARTIFACTS_LIBRARY\)/);
   assert.match(librarySrc, /hi0-artlib-search hi0-focus-ring-within/);
   assert.doesNotMatch(
     libraryCss,
