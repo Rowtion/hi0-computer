@@ -1286,6 +1286,53 @@ export function createMcpActionRunner(deps: {
                         const res = await mcpRuntime.executeTool(toolName, payload, {
                           userId: osUser.id,
                           sessionId: meta?.sessionId,
+                          onHighlight: (rect) => {
+                            const { label: rectLabel, ...rectGeom } = rect;
+                            const hl = {
+                              ...rectGeom,
+                              space: 'viewport_logical' as const,
+                              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+                              ...(client ? { client } : {}),
+                            };
+                            entry.highlight = hl;
+                            const stepSummary = (rectLabel || `${step.action}`).trim().slice(0, 72);
+                            deps.onAgentCursor?.({
+                              x: hl.x,
+                              y: hl.y,
+                              width: hl.width,
+                              height: hl.height,
+                              kind: hl.kind,
+                              from: hl.from,
+                              to: hl.to,
+                              windowKey: hl.windowKey,
+                              agentName: osUser.displayName || client,
+                              agentColor: osUser.color,
+                              label: stepSummary,
+                              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+                              ...(client ? { client } : {}),
+                            });
+                            deps.broadcastControlEvent({
+                              type: 'action.intent',
+                              seq: deps.nextSeq(),
+                              epoch: deps.arbiter.getSnapshot().epoch,
+                              actionId,
+                              tier,
+                              tool: toolName,
+                              summary: stepSummary,
+                              highlight: hl,
+                            });
+                            deps.broadcastActivityEvent({
+                              type: 'activity.highlight',
+                              actionId,
+                              userId: osUser.id,
+                              userDisplayName: osUser.displayName,
+                              userColor: osUser.color,
+                              tier,
+                              tool: toolName,
+                              summary: stepSummary,
+                              highlight: hl,
+                            });
+                          },
                         });
                         return {
                           ok: res.ok,
