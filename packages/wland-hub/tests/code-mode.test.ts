@@ -3553,4 +3553,80 @@ test('CodeModeDispatcher recovers once from sync and async stdin EPIPE failures,
   }
 });
 
+test('CodeModeDispatcher tears down stalled startup on bootTimeoutMs and recovers on subsequent spawn', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-boot-timeout-'));
+  const stalledSpawnSpec = () => ({
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 30_000)'],
+    env: process.env,
+  });
+
+  // 1. Concurrent execute() calls waiting on a stalled child both fail cleanly with EXEC_FAILED
+  const stalledExecDispatcher = new CodeModeDispatcher(stalledSpawnSpec, { bootTimeoutMs: 150 });
+  try {
+    const [resA, resB] = await Promise.all([
+      stalledExecDispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: 'hi0.result({"caller": "a"})',
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      }),
+      stalledExecDispatcher.execute({
+        language: 'python',
+        cwd: tmp,
+        timeoutMs: 10_000,
+        code: 'hi0.result({"caller": "b"})',
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      }),
+    ]);
+
+    for (const res of [resA, resB]) {
+      assert.equal(res.ok, false);
+      assert.equal(res.error?.code, 'EXEC_FAILED');
+      assert.match(res.error?.message ?? '', /timed out during startup/);
+    }
+    assert.equal(stalledExecDispatcher.stats().spawns, 1);
+    assert.equal(stalledExecDispatcher.stats().alive, false);
+  } finally {
+    stalledExecDispatcher.close();
+  }
+
+  // 2. warmup() swallows the startup timeout without leaving a live child, and a later execute() recovers on a healthy spawn
+  let spawnAttempt = 0;
+  const recoveringDispatcher = new CodeModeDispatcher(
+    (runnerPyCode, cwd) => {
+      spawnAttempt += 1;
+      if (spawnAttempt === 1) {
+        return stalledSpawnSpec();
+      }
+      return localPythonSpawnSpec(runnerPyCode, cwd);
+    },
+    { bootTimeoutMs: 1_500, idleTimeoutMs: 60_000 },
+  );
+  try {
+    await assert.doesNotReject(async () => {
+      await recoveringDispatcher.warmup();
+    });
+    assert.equal(recoveringDispatcher.stats().spawns, 1);
+    assert.equal(recoveringDispatcher.stats().alive, false);
+
+    const recovered = await recoveringDispatcher.execute({
+      language: 'python',
+      cwd: tmp,
+      timeoutMs: 10_000,
+      code: 'hi0.result({"recovered": True})',
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(recovered.ok, true, `Expected recovery after startup timeout, got ${JSON.stringify(recovered)}`);
+    assert.deepEqual(recovered.result, { recovered: true });
+    assert.equal(recoveringDispatcher.stats().spawns, 2);
+    assert.equal(recoveringDispatcher.stats().alive, true);
+  } finally {
+    recoveringDispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+
 
