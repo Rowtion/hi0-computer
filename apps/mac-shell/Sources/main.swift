@@ -509,11 +509,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func makeWebViewConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
-        #if DEBUG
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        #else
-        config.preferences.setValue(false, forKey: "developerExtrasEnabled")
-        #endif
 
         let bridgeScript = """
         (function() {
@@ -639,6 +634,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             ? containerView.bounds
             : NSRect(x: 0, y: 0, width: 1360, height: 880)
         let fresh = FullBleedWebView(frame: frame, configuration: makeWebViewConfiguration())
+        #if DEBUG
+        fresh.isInspectable = true
+        #else
+        fresh.isInspectable = false
+        #endif
         fresh.navigationDelegate = self
         fresh.uiDelegate = self
         fresh.allowsBackForwardNavigationGestures = false
