@@ -4068,6 +4068,13 @@ export function App() {
       mergedExternalDesktops.length > 0 ||
       mainRunningTaskForStrip !== null);
 
+  const workspaceStripReceded =
+    settingsOpen ||
+    launcherOpen ||
+    activityFullscreenOpen ||
+    Boolean(quickLookPath) ||
+    Boolean(fullscreenWindow);
+
   // Guaranteed Deliverables-First Auto-Open fallback:
   // 1) When the active Task Desktop transitions from running -> idle, refresh Artifacts immediately.
   // 2) Whenever the active Task Desktop has a linked Artifact (not manually toggled to raw stage)
@@ -4610,6 +4617,7 @@ export function App() {
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0WorkspaceStrip
                   visible={workspaceStripVisible}
+                  receded={workspaceStripReceded}
                   activeDesktopId={activeDesktopId}
                   taskDesktops={openTaskDesktops}
                   externalDesktops={mergedExternalDesktops}

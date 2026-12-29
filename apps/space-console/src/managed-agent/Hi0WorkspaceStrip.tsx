@@ -27,7 +27,7 @@ import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/proto
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Button, ChromeButton } from '../ui';
+import { Button, ChromeButton, InertLayer } from '../ui';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   collapseExecutionFlowSteps,
@@ -116,6 +116,7 @@ function isRunningOrWaitingStatus(status: string | undefined): boolean {
 
 export interface Hi0WorkspaceStripProps {
   visible: boolean;
+  receded?: boolean;
   activeDesktopId: 'home' | string;
   taskDesktops: readonly ManagedSessionSummary[];
   externalDesktops: readonly ManagedDesktopDigestItem[];
@@ -152,6 +153,7 @@ export interface Hi0WorkspaceStripProps {
  */
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   visible,
+  receded = false,
   activeDesktopId,
   taskDesktops,
   externalDesktops,
@@ -171,7 +173,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 }: Hi0WorkspaceStripProps) {
   const { t } = useI18n();
   const translate = t as unknown as (key: string, params?: Record<string, string | number>) => string;
-  const hostRef = useRef<HTMLDivElement | null>(null);
+  const hostRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const [flowPopoverOpen, setFlowPopoverOpen] = useState(false);
@@ -244,9 +246,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [confirmCloseSessionId, flowPopoverOpen]);
 
+  // Dismiss open popovers, close confirmations, and Mission Control overview when receding behind a modal
+  useEffect(() => {
+    if (!receded) return;
+    setFlowPopoverOpen(false);
+    setConfirmCloseSessionId(null);
+    setOverviewOpen(false);
+  }, [receded]);
+
   // Ctrl+ArrowUp toggles macOS Mission Control Spaces Overview
   useEffect(() => {
-    if (!visible || !hasDynamicDesktops) return;
+    if (!visible || receded || !hasDynamicDesktops) return;
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === 'ArrowUp') {
         ev.preventDefault();
@@ -257,9 +267,12 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasDynamicDesktops, visible]);
+  }, [hasDynamicDesktops, receded, visible]);
 
-  useEscapeLayer(overviewOpen || flowPopoverOpen || Boolean(confirmCloseSessionId), ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
+  useEscapeLayer(
+    !receded && (overviewOpen || flowPopoverOpen || Boolean(confirmCloseSessionId)),
+    ESCAPE_LAYER_PRIORITY.LAUNCHER,
+    () => {
     if (confirmCloseSessionId) {
       setConfirmCloseSessionId(null);
       return true;
@@ -336,10 +349,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     ? taskDesktops.find((s) => s.id === confirmCloseSessionId) ?? null
     : null;
 
+  const effectiveConfirmTargetTask = !receded ? confirmTargetTask : null;
+  const effectiveFlowPopoverOpen = !receded && flowPopoverOpen;
+  const effectiveOverviewOpen = !receded && overviewOpen;
+
   const anyTopPopoverOpen = Boolean(
     visible &&
+      !receded &&
       hasDynamicDesktops &&
-      ((flowPopoverOpen && !confirmTargetTask) || confirmTargetTask || overviewOpen),
+      ((effectiveFlowPopoverOpen && !effectiveConfirmTargetTask) ||
+        effectiveConfirmTargetTask ||
+        effectiveOverviewOpen),
   );
 
   const onPopoverOpenChangeRef = useRef(onPopoverOpenChange);
@@ -393,10 +413,12 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
   return (
     <>
-      <div
+      <InertLayer
         ref={hostRef}
+        active={receded}
         className="hi0-workspace-strip-host"
         data-workspace-strip="true"
+        data-receded={receded ? 'true' : undefined}
         data-popover-open={anyTopPopoverOpen ? 'true' : undefined}
       >
         <div className="hi0-workspace-strip-shell">
@@ -616,7 +638,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
           </div>
 
           {/* Running-task close guard confirmation bar (calm matte surface) */}
-          {confirmTargetTask ? (
+          {effectiveConfirmTargetTask ? (
             <div
               className="hi0-workspace-confirm-popover"
               role="alertdialog"
@@ -624,7 +646,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             >
               <span className="hi0-workspace-confirm-popover__text">
                 {t('workspaceStrip.confirmCloseRunningBody' as never, {
-                  title: getTaskDisplayTitle(confirmTargetTask),
+                  title: getTaskDisplayTitle(effectiveConfirmTargetTask),
                 })}
               </span>
               <div className="hi0-workspace-confirm-popover__actions">
@@ -638,7 +660,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                 <Button
                   size="sm"
                   variant="danger"
-                  onClick={() => handleConfirmStopAndClose(confirmTargetTask.id)}
+                  onClick={() => handleConfirmStopAndClose(effectiveConfirmTargetTask.id)}
                 >
                   {t('workspaceStrip.stopAndClose' as never)}
                 </Button>
@@ -647,7 +669,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
           ) : null}
 
           {/* Option A: Calm Matte Execution Flow Popover (ZERO rainbow border!) */}
-          {flowPopoverOpen && !confirmTargetTask ? (
+          {effectiveFlowPopoverOpen && !effectiveConfirmTargetTask ? (
             <section
               className="hi0-execution-popover"
               data-execution-flow-popover="true"
@@ -790,10 +812,10 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
             </section>
           ) : null}
         </div>
-      </div>
+      </InertLayer>
 
       {/* macOS Mission Control Spaces Overview (`⊞` or `Ctrl+↑`) */}
-      {overviewOpen ? (
+      {effectiveOverviewOpen ? (
         <div
           className="hi0-mission-backdrop"
           data-mission-control="true"
