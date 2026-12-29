@@ -177,6 +177,57 @@ test('guardProxySocket logs once, destroys socket and linked peer, and absorbs r
   assert.equal(upstream.destroyed, true);
 });
 
+test('guardProxySocket destroys peer on errorless close by default and respects destroyPeerOnClose and dispose', async () => {
+  const client = new FakeDestroyableSocket();
+  const upstream = new FakeDestroyableSocket();
+  let onCloseCalls = 0;
+
+  const guard = guardProxySocket(
+    client,
+    { subsystem: 'egress-proxy', operation: 'connect.client-socket' },
+    {
+      peer: upstream,
+      onClose: () => {
+        onCloseCalls += 1;
+      },
+    },
+  );
+  assert.ok(guard);
+
+  const clientClosed = new Promise<void>((resolve) => client.once('close', () => resolve()));
+  client.destroy();
+  await clientClosed;
+  assert.equal(onCloseCalls, 1);
+  assert.equal(upstream.destroyed, true);
+
+  // destroyPeerOnClose: false preserves peer on errorless close
+  const reqStream = new FakeDestroyableSocket();
+  const upReqStream = new FakeDestroyableSocket();
+  guardProxySocket(
+    reqStream,
+    { subsystem: 'egress-proxy', operation: 'http-forward.client-request' },
+    { peer: upReqStream, destroyPeerOnClose: false },
+  );
+  const reqClosed = new Promise<void>((resolve) => reqStream.once('close', () => resolve()));
+  reqStream.destroy();
+  await reqClosed;
+  assert.equal(upReqStream.destroyed, false);
+
+  // dispose() detaches close listener so peer is not destroyed
+  const sockA = new FakeDestroyableSocket();
+  const sockB = new FakeDestroyableSocket();
+  const disposableGuard = guardProxySocket(
+    sockA,
+    { subsystem: 'egress-proxy', operation: 'connect.disposable' },
+    { peer: sockB },
+  );
+  disposableGuard.dispose();
+  const sockAClosed = new Promise<void>((resolve) => sockA.once('close', () => resolve()));
+  sockA.destroy();
+  await sockAClosed;
+  assert.equal(sockB.destroyed, false);
+});
+
 test('spawnDetachedSafely attaches error listener before unref and handles ENOENT/EACCES without crashing', async () => {
   const logs: string[] = [];
   const callOrder: string[] = [];
