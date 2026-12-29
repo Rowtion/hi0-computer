@@ -561,4 +561,205 @@ describe('LiveVisionStreamer — event-driven dirty gate, (targetId, seq) cache,
 
     streamer.stop();
   });
+
+  it('retries and delivers the same dirty sequence after a one-shot sendVideoFrame rejection without a new commit', async () => {
+    let frameData = makeRealJpeg(10);
+    const commitListeners = new Set<(seq: number) => void>();
+    const sentFrames: string[] = [];
+    let sendAttempts = 0;
+    let rejectNext = false;
+
+    const mockShadow = makeMockShadow({
+      getFrameData: () => frameData,
+      onCommit: (fn) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    });
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_retry_oneshot',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => mockShadow,
+      minIntervalMs: 25,
+      idleStandbyMs: 30_000,
+      sendVideoFrame: (frame) => {
+        sendAttempts += 1;
+        if (rejectNext) {
+          rejectNext = false;
+          return false;
+        }
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    streamer.start();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sendAttempts, 1);
+
+    const updatedFrame = makeRealJpeg(11);
+    frameData = updatedFrame;
+    rejectNext = true;
+    for (const fn of commitListeners) fn(2);
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(sendAttempts, 3, 'One-shot rejection must retry once and succeed without a new commit');
+    assert.equal(sentFrames.length, 2, 'Retried dirty sequence must be delivered upstream');
+    assert.equal(sentFrames[1], updatedFrame.toString('base64'));
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sendAttempts, 3, 'No additional retries should fire after dirty sequence is delivered');
+
+    streamer.stop();
+  });
+
+  it('stops retrying after the consecutive rejection cap and resumes on a newer commit', async () => {
+    let frameData = makeRealJpeg(12);
+    const commitListeners = new Set<(seq: number) => void>();
+    const sentFrames: string[] = [];
+    let sendAccepts = true;
+    let rejectedAttempts = 0;
+
+    const mockShadow = makeMockShadow({
+      getFrameData: () => frameData,
+      onCommit: (fn) => {
+        commitListeners.add(fn);
+        return () => commitListeners.delete(fn);
+      },
+    });
+
+    const streamer = new LiveVisionStreamer({
+      getSessionId: () => 'sess_retry_cap',
+      isConnected: () => true,
+      isCleanedUp: () => false,
+      getShadow: () => mockShadow,
+      minIntervalMs: 25,
+      idleStandbyMs: 30_000,
+      sendVideoFrame: (frame) => {
+        if (!sendAccepts) {
+          rejectedAttempts += 1;
+          return false;
+        }
+        sentFrames.push(frame.data);
+        return true;
+      },
+    });
+
+    streamer.start();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(sentFrames.length, 1);
+
+    // Sustained rejection on seq=2 -> 1 initial attempt + 5 exponential backoff retries (25+50+100+200+400 = 775ms)
+    sendAccepts = false;
+    frameData = makeRealJpeg(13);
+    for (const fn of commitListeners) fn(2);
+
+    const deadline = Date.now() + 1_500;
+    while (rejectedAttempts < 6 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(rejectedAttempts, 6, 'Expected 1 initial attempt plus 5 bounded backoff retries');
+
+    // Wait beyond what a 6th retry (800ms) would start to confirm retries have stopped
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(rejectedAttempts, 6, 'Retries must stop after hitting the consecutive rejection cap');
+    assert.equal(sentFrames.length, 1);
+
+    // Re-enable sends and emit a newer commit seq=3 -> must deliver immediately
+    sendAccepts = true;
+    const recoveredFrame = makeRealJpeg(14);
+    frameData = recoveredFrame;
+    for (const fn of commitListeners) fn(3);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sentFrames.length, 2, 'Newer commit after cap exhaustion must resume delivery');
+    assert.equal(sentFrames[1], recoveredFrame.toString('base64'));
+
+    streamer.stop();
+  });
+
+  it('cancels pending rejection retries on stop(), reset(), standby, and paused_privacy', async () => {
+    const runCancellationCase = async (
+      mode: 'stop' | 'reset' | 'standby' | 'paused_privacy',
+    ): Promise<void> => {
+      let nowMs = 10_000;
+      let frameData = makeRealJpeg(20);
+      const commitListeners = new Set<(seq: number) => void>();
+      const arbiter = new InputArbiter();
+      let rejectSends = false;
+      let rejectedAttempts = 0;
+
+      const mockShadow = makeMockShadow({
+        getFrameData: () => frameData,
+        onCommit: (fn) => {
+          commitListeners.add(fn);
+          return () => commitListeners.delete(fn);
+        },
+      });
+
+      const streamer = new LiveVisionStreamer({
+        getSessionId: () => `sess_cancel_${mode}`,
+        isConnected: () => true,
+        isCleanedUp: () => false,
+        arbiter,
+        getShadow: () => mockShadow,
+        now: () => nowMs,
+        minIntervalMs: 45,
+        idleStandbyMs: 1_000,
+        sendVideoFrame: () => {
+          if (rejectSends) {
+            rejectedAttempts += 1;
+            return false;
+          }
+          return true;
+        },
+      });
+
+      streamer.start();
+      await new Promise((r) => setTimeout(r, 20));
+
+      nowMs += 100;
+      rejectSends = true;
+      frameData = makeRealJpeg(21);
+      for (const fn of commitListeners) fn(2);
+
+      // Wait briefly for the initial rejected attempt to schedule the 45ms backoff timer
+      const waitFirst = Date.now() + 200;
+      while (rejectedAttempts < 1 && Date.now() < waitFirst) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(rejectedAttempts, 1, `Expected initial rejection before ${mode}`);
+
+      if (mode === 'stop') {
+        streamer.stop();
+      } else if (mode === 'reset') {
+        streamer.reset();
+      } else if (mode === 'standby') {
+        nowMs += 2_000;
+      } else if (mode === 'paused_privacy') {
+        arbiter.takeover('local-console', { locked: true });
+      }
+
+      await new Promise((r) => setTimeout(r, 110));
+      assert.equal(
+        rejectedAttempts,
+        1,
+        `Pending rejection retry must not fire after ${mode}`,
+      );
+      if (mode === 'standby') {
+        assert.equal(streamer.currentState, 'standby');
+      } else if (mode === 'paused_privacy') {
+        assert.equal(streamer.currentState, 'paused_privacy');
+      }
+
+      streamer.stop();
+    };
+
+    await runCancellationCase('stop');
+    await runCancellationCase('reset');
+    await runCancellationCase('standby');
+    await runCancellationCase('paused_privacy');
+  });
 });
