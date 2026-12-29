@@ -19,6 +19,7 @@ import {
 import { LiveBootstrapOrchestrator } from '../src/live/live-bootstrap-orchestrator.js';
 import {
   CONTRADICTORY_ACTION_REFUSAL_RE,
+  matchesContradictoryActionRefusal,
   queryHeliumToolSidecar,
 } from '../src/live/live-helium-sidecar.js';
 import { LiveImBridge } from '../src/live/live-im-bridge.js';
@@ -922,6 +923,13 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(
       CONTRADICTORY_ACTION_REFUSAL_RE.test('我无法直接更改主题，需要你自己打开设置'),
       true,
+    );
+    assert.equal(
+      matchesContradictoryActionRefusal(
+        '我 可以 帮 你打开 游戏 网页, 不过 我 没 办法 直接 操控 鼠标 玩 给 你 看.',
+      ),
+      true,
+      'Inter-CJK spaces in Gemini Live output transcripts must not bypass contradictory refusal interception',
     );
 
     let capturedUrl = '';

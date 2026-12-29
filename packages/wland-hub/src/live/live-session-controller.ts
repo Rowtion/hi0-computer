@@ -55,7 +55,7 @@ import {
 } from './live-action-arbiter.js';
 import { LiveBootstrapOrchestrator } from './live-bootstrap-orchestrator.js';
 import {
-  CONTRADICTORY_ACTION_REFUSAL_RE,
+  matchesContradictoryActionRefusal,
   queryHeliumToolSidecar,
 } from './live-helium-sidecar.js';
 import { LiveImBridge } from './live-im-bridge.js';
@@ -95,7 +95,7 @@ const STAGE_PRUNE_TARGETS_TIMEOUT_MS = 800;
 const STAGE_HYDRATION_TARGETS_TIMEOUT_MS = 1_000;
 const STAGE_HYDRATION_EVAL_TIMEOUT_MS = 1_500;
 const EXPLICIT_WORKER_STOP_WINDOW_MS = 15_000;
-const LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS = 5_500;
+const LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS = 12_000;
 const PENDING_INTERIM_DIRECTION_TTL_MS = 6_000;
 const AUTONOMOUS_PLAY_KEYS: readonly string[] = [
   'ArrowDown',
@@ -1291,10 +1291,19 @@ export async function runLiveClientSession(
       };
     },
     onToolCall: (telemetry) => {
+      // A late cloud `desktop_input` echo from a prior directional streak must never abort
+      // the Helium sidecar for a brand-new non-directional turn (e.g. "不对，重开一局").
+      const isLateDirectionalEcho =
+        telemetry.name === 'desktop_input' &&
+        lastDirectionalReflexAt > 0 &&
+        Date.now() - lastDirectionalReflexAt < LOCAL_KEY_REFLEX_DEDUPE_WINDOW_MS &&
+        lastDirectionalTurnSeq < currentUserTurnSeq;
       if (telemetry.status === 'started') {
-        inFlightVoiceToolCalls.add(telemetry.callId);
-        lastVoiceToolCallAt = Date.now();
-        abortActiveSidecar();
+        if (!isLateDirectionalEcho) {
+          inFlightVoiceToolCalls.add(telemetry.callId);
+          lastVoiceToolCallAt = Date.now();
+          abortActiveSidecar();
+        }
       } else {
         inFlightVoiceToolCalls.delete(telemetry.callId);
       }
@@ -3029,7 +3038,7 @@ export async function runLiveClientSession(
           if (
             lastLocalOrSidecarActionAt > 0 &&
             Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
-            CONTRADICTORY_ACTION_REFUSAL_RE.test(finalText)
+            matchesContradictoryActionRefusal(finalText)
           ) {
             muteNextReplyAudio = true;
             transport.interruptOutput();
@@ -3073,7 +3082,7 @@ export async function runLiveClientSession(
         if (
           lastLocalOrSidecarActionAt > 0 &&
           Date.now() - lastLocalOrSidecarActionAt < 7_000 &&
-          CONTRADICTORY_ACTION_REFUSAL_RE.test(state.accumulatedText)
+          matchesContradictoryActionRefusal(state.accumulatedText)
         ) {
           rollingOutputByQuery.delete(qid);
           suppressedRefusalQueryIds.add(qid);
