@@ -858,9 +858,16 @@ test('DesktopWidgetLayer observes data-theme switches for tone=auto custom-html 
     'utf8',
   );
 
-  assert.match(widgetLayerSrc, /new MutationObserver\(/);
-  assert.match(widgetLayerSrc, /attributeFilter:\s*\['data-theme'\]/);
-  assert.match(widgetLayerSrc, /obs\.disconnect\(\)/);
+  const themeHookSrc = readFileSync(
+    resolve(consoleRoot, 'src/lib/use-document-theme.ts'),
+    'utf8',
+  );
+
+  assert.match(widgetLayerSrc, /useDocumentTheme\(/);
+  assert.doesNotMatch(widgetLayerSrc, /new MutationObserver\(/);
+  assert.match(themeHookSrc, /new MutationObserver\(/);
+  assert.match(themeHookSrc, /attributeFilter:\s*\['data-theme',\s*'data-hi0-theme'\]/);
+  assert.match(themeHookSrc, /observer\.disconnect\(\)/);
 
   // SSR guard: rendering without document/MutationObserver succeeds and respects explicit tones
   const ssrHtml = renderToStaticMarkup(

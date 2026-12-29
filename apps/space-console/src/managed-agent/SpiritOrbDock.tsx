@@ -29,6 +29,7 @@ import type { ViewportObstacleBox } from '../components/spatial-browser-canvas';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { lazyWithReload } from '../lib/lazy-with-reload';
+import { useDocumentTheme } from '../lib/use-document-theme';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
@@ -585,27 +586,7 @@ export function SpiritOrbDock({
     }
   }, [bootstrapPhase, focusCapsuleInput, onOpenTextVenue, requestedStage, setStage]);
 
-  const [docTheme, setDocTheme] = useState<'light' | 'dark'>(() =>
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'dark'
-      ? 'dark'
-      : 'light',
-  );
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
-    const sync = () =>
-      setDocTheme(
-        document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
-      );
-    sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
-  }, []);
+  const docTheme = useDocumentTheme();
 
   const resolvedOrbStyle = useMemo(
     () => resolveThemeAwareOrbStyle(orbStyle ?? DEFAULT_ORB_STYLE, docTheme),
