@@ -647,7 +647,8 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
             self.send_header("Connection", "close")
         try:
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD" and data:
+                self.wfile.write(data)
         except OSError:
             self.close_connection = True
 

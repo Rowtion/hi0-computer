@@ -144,6 +144,171 @@ describe('pruneGoogleInteractionsInput (OpenClaw/Hermes-aligned wire pruner)', (
     const t1Res = res.items[3] as { result: { content: string } };
     assert.equal(t1Res.result.content, HARD_CLEARED_TOOL_RESULT_PLACEHOLDER);
   });
+
+  it('short-circuits policy.enabled === false and empty input without scanning or Object.entries', () => {
+    const raw = makeTurnItems(1, { toolOutputChars: 12_000, withImage: true });
+    const origEntries = Object.entries;
+    const origSlice = Array.prototype.slice;
+    let entriesCalls = 0;
+    let sliceCalls = 0;
+    Object.entries = ((...args: Parameters<typeof Object.entries>) => {
+      entriesCalls += 1;
+      return origEntries(...args);
+    }) as typeof Object.entries;
+    Array.prototype.slice = function (this: unknown[], ...args: Parameters<typeof origSlice>) {
+      if (this === raw) sliceCalls += 1;
+      return origSlice.apply(this, args);
+    };
+    try {
+      const disabled = pruneGoogleInteractionsInput(raw, { enabled: false });
+      assert.strictEqual(disabled.items, raw);
+      assert.equal(disabled.modified, false);
+      assert.equal(disabled.estimatedCharsBefore, 0);
+      assert.equal(disabled.estimatedCharsAfter, 0);
+
+      const empty: unknown[] = [];
+      const emptyRes = pruneGoogleInteractionsInput(empty);
+      assert.strictEqual(emptyRes.items, empty);
+      assert.equal(emptyRes.modified, false);
+      assert.equal(emptyRes.estimatedCharsBefore, 0);
+      assert.equal(emptyRes.estimatedCharsAfter, 0);
+    } finally {
+      Object.entries = origEntries;
+      Array.prototype.slice = origSlice;
+    }
+
+    assert.equal(entriesCalls, 0);
+    assert.equal(sliceCalls, 0);
+  });
+
+  it('avoids array cloning and Object.entries on unmodified short histories', () => {
+    const raw = [
+      ...makeTurnItems(1, { toolOutputChars: 8_000, withImage: true }),
+      ...makeTurnItems(2, { toolOutputChars: 8_000, withImage: true }),
+      ...makeTurnItems(3, { toolOutputChars: 8_000, withImage: true }),
+    ];
+    const origEntries = Object.entries;
+    const origSlice = Array.prototype.slice;
+    let entriesCalls = 0;
+    let sliceCalls = 0;
+    Object.entries = ((...args: Parameters<typeof Object.entries>) => {
+      entriesCalls += 1;
+      return origEntries(...args);
+    }) as typeof Object.entries;
+    Array.prototype.slice = function (this: unknown[], ...args: Parameters<typeof origSlice>) {
+      if (this === raw) sliceCalls += 1;
+      return origSlice.apply(this, args);
+    };
+    try {
+      const res = pruneGoogleInteractionsInput(raw, {
+        keepRecentTurns: 3,
+        maxRetainedScreenshots: 3,
+      });
+      assert.strictEqual(res.items, raw);
+      assert.equal(res.modified, false);
+      assert.equal(res.totalTurns, 3);
+      assert.equal(res.protectedTurnCount, 3);
+      assert.equal(res.strippedImages, 0);
+      assert.equal(res.foldedScreenshots, 0);
+    } finally {
+      Object.entries = origEntries;
+      Array.prototype.slice = origSlice;
+    }
+
+    assert.equal(entriesCalls, 0);
+    assert.equal(sliceCalls, 0);
+  });
+
+  it('makes zero Object.entries calls and preserves exact counters and char tracking across Pass 1, Pass 1b, Pass 2, and Pass 3', () => {
+    const bigShot = 'S'.repeat(8_000);
+    const turn1 = makeTurnItems(1, { toolOutputChars: 25_000, withImage: true, htmlArgChars: 10_000 });
+    const turn2 = makeTurnItems(2, { toolOutputChars: 25_000, withImage: true });
+    const turn3 = [
+      ...makeTurnItems(3, { toolOutputChars: 15_000, withImage: true }),
+      {
+        type: 'function_result',
+        call_id: 'shot_3a',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 3a', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+      {
+        type: 'function_result',
+        call_id: 'shot_3b',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 3b', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+    ];
+    const turn4 = [
+      ...makeTurnItems(4, { toolOutputChars: 15_000, withImage: true }),
+      {
+        type: 'function_result',
+        call_id: 'shot_4a',
+        name: 'hi0_screenshot',
+        result: { content: 'shot 4a', images: [{ mimeType: 'image/jpeg', data: bigShot }] },
+      },
+    ];
+    const raw = [...turn1, ...turn2, ...turn3, ...turn4];
+
+    const referenceEstimate = (value: unknown, depth = 0): number => {
+      if (depth > 8 || value === null || value === undefined) return 4;
+      if (typeof value === 'string') return value.length;
+      if (typeof value === 'number' || typeof value === 'boolean') return 8;
+      if (Array.isArray(value)) {
+        let sum = 2;
+        for (let i = 0; i < value.length; i += 1) {
+          sum += referenceEstimate(value[i], depth + 1) + 1;
+        }
+        return sum;
+      }
+      if (typeof value === 'object') {
+        let sum = 2;
+        for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+          sum += k.length + 3 + referenceEstimate(v, depth + 1);
+        }
+        return sum;
+      }
+      return 8;
+    };
+
+    const expectedBefore = referenceEstimate(raw);
+
+    const origEntries = Object.entries;
+    let entriesCalls = 0;
+    Object.entries = ((...args: Parameters<typeof Object.entries>) => {
+      entriesCalls += 1;
+      return origEntries(...args);
+    }) as typeof Object.entries;
+    let res;
+    try {
+      res = pruneGoogleInteractionsInput(raw, {
+        keepRecentTurns: 2,
+        maxRetainedScreenshots: 2,
+        softTrimThresholdChars: 15_000,
+        hardClearThresholdChars: 30_000,
+      });
+    } finally {
+      Object.entries = origEntries;
+    }
+
+    const expectedAfter = referenceEstimate(res.items);
+
+    assert.equal(entriesCalls, 0);
+    assert.equal(res.modified, true);
+    assert.equal(res.totalTurns, 4);
+    assert.equal(res.protectedTurnCount, 2);
+    assert.equal(res.strippedImages, 4);
+    assert.equal(res.foldedScreenshots, 3);
+    assert.equal(res.softTrimmedToolResults, 2);
+    assert.equal(res.softTrimmedCallArgs, 1);
+    assert.equal(res.hardClearedToolResults, 2);
+    assert.equal(res.estimatedCharsBefore, expectedBefore);
+    assert.equal(res.estimatedCharsAfter, expectedAfter);
+
+    // Direct user-uploaded images in protected turns (turn 3 & turn 4) remain untouched by reference
+    const tailOffset = turn1.length + turn2.length;
+    assert.strictEqual(res.items[tailOffset], raw[tailOffset]);
+    assert.strictEqual(res.items[tailOffset + turn3.length], raw[tailOffset + turn3.length]);
+  });
 });
 
 describe('classifyGoogleInteractionsError & onProviderError capture', () => {

@@ -1,8 +1,25 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
-import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
+import { ArtifactPublicShareError } from './artifact-public-share.js';
+import { sendArtifactMarkdownResponse } from './artifact-reference.js';
 import { isValidArtifactId } from './artifact-store.js';
+
+function classifyPublicShareErrorStatus(err: unknown): number {
+  if (err instanceof ArtifactPublicShareError) {
+    if (err.code === 'TIMEOUT') return 504;
+    if (err.code === 'UPSTREAM_TRANSPORT') return 502;
+    if (err.code === 'UPSTREAM_HTTP') {
+      if (err.upstreamStatus === 504) return 504;
+      if (err.upstreamStatus !== undefined && err.upstreamStatus >= 500) return 502;
+    }
+    return 400;
+  }
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return 504;
+  }
+  return 400;
+}
 
 export interface ArtifactHubRouteDeps {
   service: ArtifactService;
@@ -16,6 +33,37 @@ export interface ArtifactHubRouteDeps {
     instruction: string;
     anchor?: ArtifactCommentAnchor;
   }) => Promise<{ ok: boolean; sessionId?: string; message?: string; error?: string }>;
+}
+
+interface ArtifactListIncludeOptions {
+  stats: boolean;
+  versions: boolean;
+  shares: boolean;
+}
+
+function parseArtifactListIncludes(url: URL): ArtifactListIncludeOptions {
+  const opts: ArtifactListIncludeOptions = {
+    stats: false,
+    versions: false,
+    shares: false,
+  };
+  for (const raw of url.searchParams.getAll('include')) {
+    for (const part of raw.split(',')) {
+      const token = part.trim().toLowerCase();
+      if (token === 'all') {
+        opts.stats = true;
+        opts.versions = true;
+        opts.shares = true;
+      } else if (token === 'stats') {
+        opts.stats = true;
+      } else if (token === 'versions') {
+        opts.versions = true;
+      } else if (token === 'shares') {
+        opts.shares = true;
+      }
+    }
+  }
+  return opts;
 }
 
 /**
@@ -36,31 +84,28 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
     const method = (req.method ?? 'GET').toUpperCase();
     const { service, readJsonBody, sendJson } = deps;
 
-    // GET /api/artifacts — list all artifacts with preview URLs, storage stats, and LAN share status
+    // GET /api/artifacts — list artifacts with slim summary by default, plus opt-in ?include=stats,versions,shares|all
     if (pathname === '/api/artifacts' && method === 'GET') {
       const scopeRaw = url.searchParams.get('scope');
       const scope =
         scopeRaw === 'pinned' || scopeRaw === 'archived' ? scopeRaw : 'all';
+      const include = parseArtifactListIncludes(url);
       const list = service.list({
         scope,
         query: url.searchParams.get('query') ?? undefined,
         folder: url.searchParams.get('folder') ?? undefined,
       });
       const enriched = list.map((art) => {
+        const { versions, ...summaryMeta } = art;
         const latest = service.store.getLatestVersion(art);
-        const dbStats = service.db.stats(art.id);
-        const assetStats = service.assets.list(art.id).usage;
-        const lan = service.lanShare.getState(art.id);
-        const pubShare = service.publicShare.getState(art.id);
-        const comments = service.comments.list(art.id, { includeVisitors: true });
         const hasThumbnail = service.store.hasThumbnail(art.id);
         const latestVersion = latest?.n ?? 0;
         const thumbUrl =
           hasThumbnail || service.canCaptureThumbnail()
             ? `/api/artifacts/${encodeURIComponent(art.id)}/thumb?v=${latestVersion || 1}&t=${art.updatedAt}`
             : null;
-        return {
-          ...art,
+        const item: Record<string, unknown> = {
+          ...summaryMeta,
           latestVersion,
           capabilities: Object.keys(latest?.capabilities ?? {}),
           hasReference: Boolean(latest?.hasReference),
@@ -68,16 +113,32 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           referenceUrl: service.getReferenceUrl(art.id),
           hasThumbnail,
           thumbUrl,
-          dbDocs: dbStats.docs,
-          dbBytes: dbStats.bytes,
-          assetFiles: assetStats.files,
-          assetBytes: assetStats.bytes,
-          openComments: comments.filter((c) => !c.resolved).length,
-          lanShared: lan.shared,
-          lanUrl: lan.primaryUrl,
-          publicShared: pubShare.shared,
-          publicUrl: pubShare.url,
+          lanShared: false,
         };
+        if (include.versions) {
+          item.versions = versions;
+        }
+        if (include.stats) {
+          const dbStats = service.db.stats(art.id);
+          const assetStats = service.assets.list(art.id).usage;
+          const comments = service.comments.list(art.id, { includeVisitors: true });
+          item.dbDocs = dbStats.docs;
+          item.dbBytes = dbStats.bytes;
+          item.assetFiles = assetStats.files;
+          item.assetBytes = assetStats.bytes;
+          item.openComments = comments.filter((c) => !c.resolved).length;
+        }
+        if (include.shares) {
+          const lan = service.lanShare.getState(art.id);
+          const pubShare = service.publicShare.getState(art.id);
+          item.lanShared = lan.shared;
+          item.lanUrl = lan.primaryUrl;
+          item.publicShared = pubShare.shared;
+          item.publicUrl = pubShare.url;
+        } else {
+          item.lanShared = service.lanShare.isShared(art.id);
+        }
+        return item;
       });
       sendJson(res, 200, { ok: true, artifacts: enriched });
       return true;
@@ -180,8 +241,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         sendJson(res, 403, { ok: false, error: 'Forbidden' });
         return true;
       }
-      const deleted = await service.deleteArtifact(id);
-      sendJson(res, 200, { ok: true, deleted });
+      const result = await service.deleteArtifactWithStatus(id);
+      sendJson(res, 200, {
+        ok: true,
+        deleted: result.deleted,
+        publicShareTakedown: result.publicShareTakedown,
+        takedownQueued: result.publicShareTakedown === 'queued',
+        ...(result.pendingTakedown ? { pendingTakedown: result.pendingTakedown } : {}),
+      });
       return true;
     }
 
@@ -228,21 +295,14 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         });
         return true;
       }
-      const buf = Buffer.from(resolvedRef.markdown, 'utf8');
-      const headers: Record<string, string> = {
-        'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Length': String(buf.byteLength),
-        'X-Markdown-Tokens': String(resolvedRef.tokens),
-        'Content-Signal': ARTIFACT_CONTENT_SIGNAL,
-        'X-Hi0-Agent-Reference': resolvedRef.explicit ? 'authored' : 'synthesized',
-        'Cache-Control': 'no-store',
-      };
-      if (url.searchParams.get('download') === '1') {
-        headers['Content-Disposition'] =
-          `attachment; filename*=UTF-8''${encodeURIComponent(resolvedRef.filename)}`;
-      }
-      res.writeHead(200, headers);
-      res.end(method === 'HEAD' ? undefined : buf);
+      sendArtifactMarkdownResponse(res, method, resolvedRef, {
+        cacheControl: 'no-store',
+        ...(url.searchParams.get('download') === '1'
+          ? {
+              contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(resolvedRef.filename)}`,
+            }
+          : {}),
+      });
       return true;
     }
 
@@ -447,11 +507,25 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
             typeof body.slug === 'string' ? body.slug : '',
           );
         } else if (op === 'set_endpoint') {
+          if (
+            body.endpoint !== undefined &&
+            body.endpoint !== null &&
+            typeof body.endpoint !== 'string'
+          ) {
+            throw new Error('Invalid share server URL. Must start with https://.');
+          }
           service.publicShare.setConfiguredEndpoint(
             typeof body.endpoint === 'string' ? body.endpoint : null,
           );
           state = service.publicShare.getState(id);
         } else {
+          if (
+            body.endpoint !== undefined &&
+            body.endpoint !== null &&
+            typeof body.endpoint !== 'string'
+          ) {
+            throw new Error('Invalid share server URL. Must start with https://.');
+          }
           state = await service.publicShare.publish(id, {
             slug: typeof body.slug === 'string' ? body.slug : undefined,
             endpoint: typeof body.endpoint === 'string' ? body.endpoint : undefined,
@@ -460,7 +534,10 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         }
         sendJson(res, 200, { ok: true, publicShare: state });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
+        sendJson(res, classifyPublicShareErrorStatus(err), {
+          ok: false,
+          error: (err as Error).message,
+        });
       }
       return true;
     }

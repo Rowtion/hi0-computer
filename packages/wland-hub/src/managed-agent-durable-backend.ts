@@ -12,7 +12,7 @@ import {
   formatCompactionHandoffBlock,
   formatUserMemoryContextBlock,
   getManagedProviderPreset,
-  GOOGLE_ROUTED_FAST_MODEL,
+  hasModernGoogleStackModels,
   inferPrimarySpokenLanguage,
   isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
@@ -31,6 +31,7 @@ import {
   openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
+  resolveAuxiliaryGeminiModels,
   shouldProactivelyRotateEpoch,
   SqliteDurableWorld,
   syncExternalModelCatalog,
@@ -38,6 +39,7 @@ import {
   type FxToolContext,
   type FxToolResult,
   type ForgetUserProfileResult,
+  type GeminiAuxiliaryModelCandidate,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
@@ -669,6 +671,22 @@ export function createDurableManagedAgentBackend(
     const sanitizeNonLiveModel = (
       cfg: ManagedResolvedProviderConfig,
     ): ManagedResolvedProviderConfig => {
+      if (cfg.providerId === 'gemini') {
+        const isLiveModel = /\blive\b/i.test(cfg.model);
+        const hasPublicOnlyDiscovered =
+          Boolean(cfg.discoveredModels?.length) &&
+          !hasModernGoogleStackModels(cfg.discoveredModels);
+        const isStaleInternalModel =
+          hasPublicOnlyDiscovered && hasModernGoogleStackModels([cfg.model]);
+        if (isLiveModel || isStaleInternalModel) {
+          const resolved = resolveAuxiliaryGeminiModels({
+            role: 'ui_synthesis',
+            discoveredModels: cfg.discoveredModels,
+          });
+          return { ...cfg, model: resolved.primary.model };
+        }
+        return cfg;
+      }
       if (/\blive\b/i.test(cfg.model)) {
         const preset = getManagedProviderPreset(cfg.providerId);
         return { ...cfg, model: preset.defaultModel };
@@ -708,9 +726,12 @@ export function createDurableManagedAgentBackend(
       process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
     if (envGeminiKey) {
       const geminiPreset = getManagedProviderPreset('gemini');
+      const resolved = resolveAuxiliaryGeminiModels({
+        role: 'ui_synthesis',
+      });
       return {
         providerId: 'gemini',
-        model: geminiPreset.defaultModel,
+        model: resolved.primary.model,
         baseUrl: geminiPreset.defaultBaseUrl,
         effortMode: 'low',
         apiKey: envGeminiKey,
@@ -749,7 +770,7 @@ export function createDurableManagedAgentBackend(
     const sess = store.getSession(sessionId);
     const blueprint = sess ? store.getAgent(sess.agentId) : store.getAgent();
     const linked = factoryCtx.getLinkedProjectPaths?.() ?? [];
-    const fxCtx = overrideFxContext ?? store.getFxSessionContext(sessionId);
+    const fxCtx = overrideFxContext ?? store.getFxSessionMetadata(sessionId);
     const epochKey = fxCtx?.fxSessionId ?? sessionId;
     let cached = pinnedUserContextBySession.get(sessionId);
     if (!cached || cached.fxSessionId !== epochKey) {
@@ -800,29 +821,89 @@ export function createDurableManagedAgentBackend(
     if (cfg.providerId !== 'gemini' || !isNativeGoogleGeminiUrl(rawBaseUrl) || !cfg.apiKey?.trim()) {
       return null;
     }
-    const endpoint = rawBaseUrl.endsWith('/v1beta')
-      ? `${rawBaseUrl}/interactions`
-      : `${rawBaseUrl}/v1beta/interactions`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    timer.unref?.();
+    const restBase = rawBaseUrl.endsWith('/v1beta') ? rawBaseUrl : `${rawBaseUrl}/v1beta`;
+    const interactionsEndpoint = `${restBase}/interactions`;
+    const resolved = resolveAuxiliaryGeminiModels({
+      role: 'compaction',
+      discoveredModels: cfg.discoveredModels,
+    });
+    const signal = AbortSignal.timeout(8_000);
     const fetchFn = options.fetchImpl ?? globalThis.fetch;
-    try {
-      const res = await fetchFn(endpoint, {
+    const apiKey = cfg.apiKey.trim();
+
+    const tryGenerateContent = async (
+      candidate: GeminiAuxiliaryModelCandidate,
+    ): Promise<string | null> => {
+      const res = await fetchFn(
+        `${restBase}/models/${encodeURIComponent(candidate.model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: summaryPrompt }] }],
+            generationConfig: {
+              temperature: 0.2,
+              ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : {}),
+            },
+          }),
+          signal,
+        },
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
+      };
+      const text = (json.candidates?.[0]?.content?.parts ?? [])
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text!.trim())
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      return text || null;
+    };
+
+    const tryCandidate = async (
+      candidate: GeminiAuxiliaryModelCandidate,
+    ): Promise<{ summary: string | null; status?: number }> => {
+      const interactionBody: Record<string, unknown> = {
+        model: candidate.model,
+        store: false,
+        input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
+        ...(candidate.supportsThinkingLevel
+          ? {
+              generation_config: {
+                thinking_level: (candidate.thinkingLevel ?? 'LOW').toLowerCase(),
+              },
+            }
+          : {}),
+      };
+      const res = await fetchFn(interactionsEndpoint, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-goog-api-key': cfg.apiKey.trim(),
+          'x-goog-api-key': apiKey,
         },
-        body: JSON.stringify({
-          model: GOOGLE_ROUTED_FAST_MODEL,
-          store: false,
-          input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
-          generation_config: { thinking_level: 'low' },
-        }),
-        signal: controller.signal,
+        body: JSON.stringify(interactionBody),
+        signal,
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (
+          !candidate.isInternalGoogleStack &&
+          (res.status === 400 || res.status === 404 || res.status === 405 || res.status === 501) &&
+          !signal.aborted
+        ) {
+          const fallbackSummary = await tryGenerateContent(candidate);
+          return { summary: fallbackSummary, status: res.status };
+        }
+        return { summary: null, status: res.status };
+      }
       const json = (await res.json()) as {
         outputs?: Array<{ type?: string; text?: string; content?: Array<{ type?: string; text?: string }> }>;
       };
@@ -838,11 +919,26 @@ export function createDurableManagedAgentBackend(
           }
         }
       }
-      return parts.join('\n').trim() || null;
+      return { summary: parts.join('\n').trim() || null, status: res.status };
+    };
+
+    try {
+      const primaryAttempt = await tryCandidate(resolved.primary);
+      if (primaryAttempt.summary) {
+        return primaryAttempt.summary;
+      }
+      if (
+        primaryAttempt.status === 404 &&
+        resolved.fallbackOnNotFound &&
+        resolved.fallbackOnNotFound.model.toLowerCase() !== resolved.primary.model.toLowerCase() &&
+        !signal.aborted
+      ) {
+        const fallbackAttempt = await tryCandidate(resolved.fallbackOnNotFound);
+        return fallbackAttempt.summary;
+      }
+      return null;
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -866,7 +962,7 @@ export function createDurableManagedAgentBackend(
             : toolCtx?.sessionId;
         const callId = toolCtx?.executionId;
         if (ctxSessionId && callId) {
-          const saved = screenshotStore.saveStepScreenshots(
+          const saved = await screenshotStore.saveStepScreenshots(
             ctxSessionId,
             callId,
             (out as FxToolResult).images!,
@@ -883,6 +979,7 @@ export function createDurableManagedAgentBackend(
 
   fxDriver = new ManagedFxDriver({
     durability,
+    sqliteWorld: worldInstance,
     agentName: 'hi0-managed',
     tools: wrappedDriverTools,
     effortPolicy,
@@ -908,13 +1005,40 @@ export function createDurableManagedAgentBackend(
     resolveProviderConfig: resolveSessionProviderConfig,
     oauthCoordinator,
     onOAuthCredentialsRefreshed: persistRefreshedOAuth,
-    resolveFxSessionId: (sessionId) => store.getFxSessionContext(sessionId)?.fxSessionId ?? sessionId,
+    resolveFxSessionId: (sessionId) => store.getFxSessionMetadata(sessionId)?.fxSessionId ?? sessionId,
     saveFxSessionId: (sessionId, fxSessionId) => {
       store.setFxSessionId(sessionId, fxSessionId);
     },
     maybePrepareCleanEpoch: async (sessionId, reason, ctx) => {
       const fxCtx = store.getFxSessionContext(sessionId);
       if (!fxCtx) return null;
+
+      const priorStats = store.getPriorEpochMessageStats(
+        sessionId,
+        fxCtx.compactedThroughSeq,
+        ctx.currentMessageId,
+      );
+      if (!priorStats.hasPriorMessages) {
+        return { rotated: false };
+      }
+
+      if (reason === 'proactive') {
+        const priorUserTurns = Math.max(
+          0,
+          fxCtx.epochTurnCount - (priorStats.excludedIsUserMessage ? 1 : 0),
+        );
+        const lastPriorCreatedAt = priorStats.lastPriorCreatedAt ?? 0;
+        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
+        const decision = shouldProactivelyRotateEpoch({
+          epochTurnCount: priorUserTurns,
+          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
+          epochImageStepCount: fxCtx.epochImageStepCount,
+          idleMs,
+        });
+        if (!decision.rotate) {
+          return { rotated: false };
+        }
+      }
 
       const rawEpochMessages = store.listMessagesWithSeqAfter(
         sessionId,
@@ -928,24 +1052,12 @@ export function createDurableManagedAgentBackend(
         return { rotated: false };
       }
 
-      if (reason === 'proactive') {
-        const priorUserTurns = priorMessages.filter((entry) => entry.message.role === 'user').length;
-        const lastPriorCreatedAt = priorMessages[priorMessages.length - 1]!.message.createdAt;
-        const idleMs = Math.max(0, Date.now() - lastPriorCreatedAt);
-        const decision = shouldProactivelyRotateEpoch({
-          epochTurnCount: priorUserTurns,
-          lastTurnPromptTokens: fxCtx.lastTurnPromptTokens,
-          epochImageStepCount: fxCtx.epochImageStepCount,
-          idleMs,
-        });
-        if (!decision.rotate) {
-          return { rotated: false };
-        }
-      }
-
       const compactionMode =
         reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
       const latestPriorSeq = priorMessages[priorMessages.length - 1]!.seq;
+      if (compactionMode !== 'standard') {
+        preCompactor.invalidate(sessionId);
+      }
       let summaryResult =
         compactionMode === 'standard'
           ? (await preCompactor.takeReady(sessionId, latestPriorSeq)).result
@@ -969,6 +1081,7 @@ export function createDurableManagedAgentBackend(
         compactionSummary: summaryResult.summary,
         compactedThroughSeq: summaryResult.compactedThroughSeq,
       });
+      preCompactor.invalidate(sessionId);
       const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
       const refreshedInstructions = composeSessionInstructions(sessionId, {
         fxSessionId: nextFxSessionId,
@@ -1290,7 +1403,7 @@ export function createDurableManagedAgentBackend(
           ? targetProvider
           : undefined);
 
-      return store.updateProviderConfig({
+      const updated = store.updateProviderConfig({
         provider: targetProvider,
         ...(nextActive !== undefined ? { activeProvider: nextActive } : {}),
         ...(patch.label !== undefined ? { label: patch.label } : {}),
@@ -1303,6 +1416,18 @@ export function createDurableManagedAgentBackend(
         ...(patch.clearApiKey === true ? { clearApiKey: true } : {}),
         ...(patch.effortMode !== undefined ? { effortMode: patch.effortMode } : {}),
       });
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        return store.recordProviderProbe(targetProvider, {
+          models: patch.discoveredModels,
+          ...(patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? { modelInfos: patch.discoveredModelInfos }
+            : {}),
+          ...(typeof patch.latencyMs === 'number' && patch.latencyMs > 0
+            ? { latencyMs: patch.latencyMs }
+            : {}),
+        });
+      }
+      return updated;
     },
 
     async upsertCustomProfile(input) {
@@ -1390,6 +1515,8 @@ export function createDurableManagedAgentBackend(
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
         pinnedUserContextBySession.delete(sessionId);
+        preCompactor.invalidate(sessionId);
+        await screenshotStore?.deleteSessionScreenshots(sessionId);
         const released = turnState.releaseSession(sessionId);
         if (released.wasActive) {
           factoryCtx.onTurnFinished({
@@ -1401,10 +1528,13 @@ export function createDurableManagedAgentBackend(
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
       const deleted = store.deleteSession(sessionId);
+      await screenshotStore?.deleteSessionScreenshots(sessionId);
       existingSessionIds.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       if (released.wasActive) {
         factoryCtx.onTurnFinished({
           sessionId,
@@ -1414,8 +1544,8 @@ export function createDurableManagedAgentBackend(
       return deleted;
     },
 
-    readStepScreenshot(sessionId, filename) {
-      return screenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await screenshotStore?.readStepScreenshot(sessionId, filename)) ?? null;
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {
@@ -1719,6 +1849,9 @@ export function createDurableManagedAgentBackend(
             return {
               apiKey: sessCreds.apiKey.trim(),
               baseUrl: sessCreds.baseUrl,
+              ...(sessCreds.discoveredModels?.length
+                ? { discoveredModels: [...sessCreds.discoveredModels] }
+                : {}),
             };
           }
         }
@@ -1728,6 +1861,9 @@ export function createDurableManagedAgentBackend(
         return {
           apiKey: geminiCreds.apiKey.trim(),
           baseUrl: geminiCreds.baseUrl,
+          ...(geminiCreds.discoveredModels?.length
+            ? { discoveredModels: [...geminiCreds.discoveredModels] }
+            : {}),
         };
       }
       const pub = store.getPublicConfig();
@@ -1739,6 +1875,7 @@ export function createDurableManagedAgentBackend(
           return {
             apiKey: c.apiKey.trim(),
             baseUrl: c.baseUrl,
+            ...(c.discoveredModels?.length ? { discoveredModels: [...c.discoveredModels] } : {}),
           };
         }
       }

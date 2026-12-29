@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -333,5 +333,119 @@ test('Production bundle splits voice runtime, generative UI, and settings i18n i
         `Lazy chunk assets/${file} must not be preloaded in dist/index.html`,
       );
     }
+  }
+});
+
+function extractStaticChunkImports(code: string): string[] {
+  const imports: string[] = [];
+  const staticImportRe =
+    /\b(?:import|export)\s*(?:(?:\*\s*(?:as\s+[\w$]+\s+)?|\{[^}]*\}|[\w$]+(?:\s*,\s*(?:\*\s*as\s+[\w$]+|\{[^}]*\}))?)\s*from\s*)?['"]\.\/([^'"]+\.js)['"]/g;
+  for (const match of code.matchAll(staticImportRe)) {
+    if (match[1]) imports.push(match[1]);
+  }
+  return [...new Set(imports)];
+}
+
+let cachedBuildOutput: { stdout: string; stderr: string } | null = null;
+
+function runProductionBuild(): { stdout: string; stderr: string } {
+  if (cachedBuildOutput) return cachedBuildOutput;
+  const result = spawnSync('pnpm', ['build'], {
+    cwd: consoleRoot,
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+  });
+  assert.equal(
+    result.status,
+    0,
+    `pnpm build failed (exit ${result.status}):\n${result.stdout ?? ''}\n${result.stderr ?? ''}`,
+  );
+  cachedBuildOutput = {
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+  };
+  return cachedBuildOutput;
+}
+
+test('production build emits zero Circular chunk warnings and isolates managed-agent-orb from store and lazy routes', () => {
+  const { stdout, stderr } = runProductionBuild();
+  const combinedOutput = `${stdout}\n${stderr}`;
+  assert.doesNotMatch(
+    combinedOutput,
+    /Circular chunk:/i,
+    `Expected zero Rollup Circular chunk warnings during production build, got:\n${combinedOutput}`,
+  );
+
+  const jsAssets = readdirSync(distAssetsDir).filter((name) => name.endsWith('.js'));
+  const sharedCoreChunk = jsAssets.find((name) => name.startsWith('shared-core-'));
+  const storeChunk = jsAssets.find((name) => name.startsWith('managed-agent-store-'));
+  const orbChunk = jsAssets.find((name) => name.startsWith('managed-agent-orb-'));
+
+  assert.ok(sharedCoreChunk, 'Expected dedicated shared-core-*.js chunk');
+  assert.ok(storeChunk, 'Expected dedicated managed-agent-store-*.js chunk');
+  assert.ok(orbChunk, 'Expected dedicated managed-agent-orb-*.js chunk');
+
+  const sharedCoreImports = extractStaticChunkImports(
+    readFileSync(join(distAssetsDir, sharedCoreChunk), 'utf8'),
+  );
+  assert.equal(
+    sharedCoreImports.includes(storeChunk),
+    false,
+    `shared-core (${sharedCoreChunk}) must not statically import managed-agent-store (${storeChunk})`,
+  );
+  assert.equal(
+    sharedCoreImports.includes(orbChunk),
+    false,
+    `shared-core (${sharedCoreChunk}) must not statically import managed-agent-orb (${orbChunk})`,
+  );
+
+  const storeImports = extractStaticChunkImports(
+    readFileSync(join(distAssetsDir, storeChunk), 'utf8'),
+  );
+  assert.equal(
+    storeImports.includes(orbChunk),
+    false,
+    `managed-agent-store (${storeChunk}) must not statically import managed-agent-orb (${orbChunk})`,
+  );
+
+  const isolatedLazyRoutePrefixes = [
+    'SettingsModal-',
+    'Hi0Onboarding-',
+    'ConnectorsSettingsSection-',
+    'ArtifactInspectorDrawer-',
+    'ManagedMarkdown-',
+    'Hi0BrowserWindow-',
+    'StandaloneArtifactViewer-',
+    'Hi0ActivityApp-',
+  ];
+
+  for (const prefix of isolatedLazyRoutePrefixes) {
+    const matches = jsAssets.filter((name) => name.startsWith(prefix));
+    assert.ok(matches.length > 0, `Expected lazy route chunk matching ${prefix}*.js`);
+    for (const chunkName of matches) {
+      const staticImports = extractStaticChunkImports(
+        readFileSync(join(distAssetsDir, chunkName), 'utf8'),
+      );
+      assert.equal(
+        staticImports.includes(orbChunk),
+        false,
+        `Lazy route chunk ${chunkName} must not statically import managed-agent-orb (${orbChunk})`,
+      );
+    }
+  }
+
+  // Only direct orb consumers (the root entry chunk) should statically import managed-agent-orb.
+  const allOrbImporters = jsAssets.filter((chunkName) =>
+    extractStaticChunkImports(readFileSync(join(distAssetsDir, chunkName), 'utf8')).includes(
+      orbChunk,
+    ),
+  );
+  assert.ok(allOrbImporters.length > 0, 'Expected root entry chunk to import managed-agent-orb');
+  for (const importer of allOrbImporters) {
+    assert.match(
+      importer,
+      /^index-/,
+      `Unexpected non-entry chunk ${importer} statically importing managed-agent-orb (${orbChunk})`,
+    );
   }
 });

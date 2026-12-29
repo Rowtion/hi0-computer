@@ -79,6 +79,7 @@ import {
   isWaylandDisplayPaused,
   shouldConnectWaylandDisplay,
 } from './lib/display-lifecycle';
+import { detectNonUsKeymap } from './lib/keyboard-layout';
 import type { VmLifecycleState } from './stores/hub-status-store';
 import { lazyWithReload } from './lib/lazy-with-reload';
 
@@ -3296,16 +3297,16 @@ export const WlandStage = memo(function WlandStage({
         }
         onWlandReadyRef.current?.(wl);
         publish(wl);
-        // Auto-sync non-US browser keyboard layout via wland/keymaps (lazy chunk, zero impact on US/Safari)
-        void import('wland/keymaps')
-          .then(async ({ detectLayout, layoutKeymap }) => {
-            if (cancelled) return;
-            const detected = await detectLayout();
-            if (!cancelled && detected && detected !== 'us' && typeof wl.engine.setKeymap === 'function') {
-              wl.engine.setKeymap(layoutKeymap(detected));
-            }
-          })
-          .catch(() => {});
+        // Auto-sync non-US browser keyboard layout; pre-check avoids loading wland/keymaps on US QWERTY and Safari/Firefox.
+        if (!cancelled && typeof wl.engine.setKeymap === 'function') {
+          void detectNonUsKeymap()
+            .then((keymap) => {
+              if (!cancelled && keymap) {
+                wl.engine.setKeymap(keymap);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         scheduleReconnect();

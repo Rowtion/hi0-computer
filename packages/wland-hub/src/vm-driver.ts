@@ -3,15 +3,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
-  closeSync,
   constants as fsConstants,
-  createReadStream,
   existsSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
-  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -20,8 +16,13 @@ import {
 import * as fsp from 'node:fs/promises';
 import { cpus as osCpus, totalmem as osTotalmem } from 'node:os';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import * as zlib from 'node:zlib';
+import {
+  createAbortError,
+  createZstdDecompressorStream,
+  detectArchiveCompression,
+  streamCompressedArchiveToChildStdin,
+} from './archive-stream.js';
+export { createZstdDecompressorStream, detectArchiveCompression };
 import {
   buildHostToolEnv,
   execHostCommand,
@@ -440,6 +441,7 @@ const DEFAULT_MAX_VM_SNAPSHOTS = 10;
 const DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES = 10 * 1024 * 1024 * 1024;
 const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const VM_PAUSED_MARKER_FILENAME = '.vm-paused';
+const ACTIVE_IMAGE_OVERRIDE_FILENAME = '.active-image-override';
 
 export class VmLifecycleError extends Error {
   readonly code: string;
@@ -970,7 +972,11 @@ export abstract class BaseHttpGuestVmDriver {
   private engineDiagnosticsCache: { value: EngineDiagnostics; expiresAt: number } | null = null;
   private pendingEngineDiagnostics: Promise<EngineDiagnostics> | null = null;
   private systemStartedCache: { expiresAt: number } | null = null;
-  private pendingSystemStarted: Promise<void> | null = null;
+  private pendingSystemStarted: {
+    promise: Promise<void>;
+    controller: AbortController;
+    activeWaiters: number;
+  } | null = null;
   private vmRunningCache: { value: boolean; expiresAt: number } | null = null;
   protected probeCacheGeneration = 0;
   protected engineProbeCacheGeneration = 0;
@@ -1060,6 +1066,7 @@ export abstract class BaseHttpGuestVmDriver {
         ? Math.floor(options.maxSnapshotTotalBytes)
         : DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES;
     this.paused = this.readPausedMarker();
+    this.activeImageOverride = this.readActiveImageOverride();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
@@ -1092,7 +1099,7 @@ export abstract class BaseHttpGuestVmDriver {
     return join(this.getLauncherSecretDirPath(), 'token');
   }
 
-  protected writeLauncherSecretFile(): string {
+  protected ensureLauncherSecretDir(): string {
     const secretDir = this.getLauncherSecretDirPath();
     mkdirSync(secretDir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') {
@@ -1102,6 +1109,11 @@ export abstract class BaseHttpGuestVmDriver {
         // Non-fatal on filesystems that disallow chmod
       }
     }
+    return secretDir;
+  }
+
+  protected writeLauncherSecretFile(): string {
+    const secretDir = this.ensureLauncherSecretDir();
     const secretFile = this.getLauncherSecretFilePath();
     if (this.launcherToken) {
       writeFileSync(secretFile, `${this.launcherToken}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -1596,67 +1608,125 @@ export abstract class BaseHttpGuestVmDriver {
     return job;
   }
 
+  private static createAbortError(signal: AbortSignal): Error {
+    return signal.reason instanceof Error
+      ? signal.reason
+      : Object.assign(new Error('The operation was aborted'), {
+          name: 'AbortError',
+          code: 'ABORT_ERR',
+        });
+  }
+
+  private waitForPendingSystemStarted(
+    pending: {
+      promise: Promise<void>;
+      controller: AbortController;
+      activeWaiters: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    pending.activeWaiters += 1;
+    let settled = false;
+
+    const releaseWaiter = (aborted: boolean, abortReason?: unknown) => {
+      if (settled) return;
+      settled = true;
+      pending.activeWaiters -= 1;
+      if (aborted && pending.activeWaiters === 0) {
+        if (this.pendingSystemStarted === pending) {
+          this.pendingSystemStarted = null;
+        }
+        if (!pending.controller.signal.aborted) {
+          pending.controller.abort(abortReason);
+        }
+      }
+    };
+
+    return new Promise<void>((resolvePromise, rejectPromise) => {
+      const onAbort = () => {
+        if (settled) return;
+        const err = BaseHttpGuestVmDriver.createAbortError(signal!);
+        releaseWaiter(true, signal!.reason);
+        rejectPromise(err);
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      pending.promise.then(
+        () => {
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          if (settled) return;
+          releaseWaiter(false);
+          resolvePromise();
+        },
+        (err) => {
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+          if (settled) return;
+          releaseWaiter(false);
+          rejectPromise(err);
+        },
+      );
+    });
+  }
+
   async ensureSystemStarted(signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
     if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('The operation was aborted'), {
-            name: 'AbortError',
-            code: 'ABORT_ERR',
-          });
+      throw BaseHttpGuestVmDriver.createAbortError(signal);
     }
     if (this.systemStartedCache && this.isProbeCacheFresh(this.systemStartedCache.expiresAt)) {
       return;
     }
-    if (this.pendingSystemStarted) {
-      if (!signal) {
-        return this.pendingSystemStarted;
-      }
-      return await new Promise<void>((resolvePromise, rejectPromise) => {
-        const onAbort = () => {
-          rejectPromise(
-            signal.reason instanceof Error
-              ? signal.reason
-              : Object.assign(new Error('The operation was aborted'), {
-                  name: 'AbortError',
-                  code: 'ABORT_ERR',
-                }),
-          );
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.pendingSystemStarted!.then(
-          () => {
-            signal.removeEventListener('abort', onAbort);
-            resolvePromise();
-          },
-          (err) => {
-            signal.removeEventListener('abort', onAbort);
-            rejectPromise(err);
-          },
-        );
-      });
+    let pending = this.pendingSystemStarted;
+    if (!pending) {
+      const engineGen = this.engineProbeCacheGeneration;
+      const controller = new AbortController();
+      const jobState: {
+        promise: Promise<void>;
+        controller: AbortController;
+        activeWaiters: number;
+      } = {
+        promise: Promise.resolve(),
+        controller,
+        activeWaiters: 0,
+      };
+      const promise = this.ensureSystemStartedUncached(controller.signal)
+        .then(() => {
+          if (
+            !controller.signal.aborted &&
+            this.engineProbeCacheGeneration === engineGen &&
+            this.probeCacheTtlMs > 0
+          ) {
+            this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
+          }
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && this.engineProbeCacheGeneration === engineGen) {
+            this.invalidateProbeCache();
+          }
+          throw err;
+        })
+        .finally(() => {
+          if (this.pendingSystemStarted === jobState) {
+            this.pendingSystemStarted = null;
+          }
+        });
+      promise.catch(() => {});
+      jobState.promise = promise;
+      this.pendingSystemStarted = jobState;
+      pending = jobState;
     }
-    const engineGen = this.engineProbeCacheGeneration;
-    const job = this.ensureSystemStartedUncached(signal)
-      .then(() => {
-        if (this.engineProbeCacheGeneration === engineGen && this.probeCacheTtlMs > 0) {
-          this.systemStartedCache = { expiresAt: Date.now() + this.probeCacheTtlMs };
-        }
-      })
-      .catch((err) => {
-        if (this.engineProbeCacheGeneration === engineGen) {
-          this.invalidateProbeCache();
-        }
-        throw err;
-      })
-      .finally(() => {
-        if (this.pendingSystemStarted === job) {
-          this.pendingSystemStarted = null;
-        }
-      });
-    this.pendingSystemStarted = job;
-    return job;
+    return this.waitForPendingSystemStarted(pending, signal);
   }
 
   async setLinkedFolders(
@@ -1707,18 +1777,30 @@ export abstract class BaseHttpGuestVmDriver {
     });
   }
 
-  protected async fetchGuestHealth(): Promise<{
-    waylandReady: boolean;
-    firewallActive: boolean;
-    blockedCidrs: string[];
-    mountIds?: { apps?: string; workspace?: string };
-    resources?: RuntimeResources;
-    gpu?: GpuAccelerationStatus;
-    apps: GuestAppInfo[];
-    recentLaunchIssues?: LaunchCompatibilityIssue[];
-  } | null> {
+  private static parseGuestMountIds(
+    raw: unknown,
+  ): { apps?: string; workspace?: string } | undefined {
+    const rawMountIds = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    if (!rawMountIds) return undefined;
+    const mountIds: { apps?: string; workspace?: string } = {
+      ...(typeof rawMountIds.apps === 'string' && rawMountIds.apps.trim()
+        ? { apps: rawMountIds.apps.trim() }
+        : {}),
+      ...(typeof rawMountIds.workspace === 'string' && rawMountIds.workspace.trim()
+        ? { workspace: rawMountIds.workspace.trim() }
+        : {}),
+    };
+    return mountIds.apps || mountIds.workspace ? mountIds : undefined;
+  }
+
+  private async fetchGuestHealthJson(
+    view?: 'live' | 'ready' | 'mounts',
+  ): Promise<Record<string, unknown> | null> {
     try {
-      const res = await fetch(`http://127.0.0.1:${this.launcherPort}/health`, {
+      const url = view
+        ? `http://127.0.0.1:${this.launcherPort}/health?view=${view}`
+        : `http://127.0.0.1:${this.launcherPort}/health`;
+      const res = await fetch(url, {
         headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(4_000),
       });
@@ -1732,57 +1814,94 @@ export abstract class BaseHttpGuestVmDriver {
         return null;
       }
       this.legacyLauncherTokenMissing = false;
-      const body = (await res.json()) as {
-        ok?: boolean;
-        waylandReady?: boolean;
-        firewallActive?: boolean;
-        blockedCidrs?: unknown;
-        mountIds?: Record<string, unknown>;
-        resources?: RuntimeResources;
-        gpu?: GpuAccelerationStatus;
-        apps?: GuestAppInfo[];
-        recentLaunchIssues?: LaunchCompatibilityIssue[];
-      };
-      if (!body.ok) return null;
-      const rawMountIds = body.mountIds && typeof body.mountIds === 'object' ? body.mountIds : null;
-      const mountIds: { apps?: string; workspace?: string } | undefined = rawMountIds
-        ? {
-            ...(typeof rawMountIds.apps === 'string' && rawMountIds.apps.trim()
-              ? { apps: rawMountIds.apps.trim() }
-              : {}),
-            ...(typeof rawMountIds.workspace === 'string' && rawMountIds.workspace.trim()
-              ? { workspace: rawMountIds.workspace.trim() }
-              : {}),
-          }
-        : undefined;
-      return {
-        waylandReady: Boolean(body.waylandReady),
-        firewallActive: Boolean(body.firewallActive),
-        blockedCidrs: Array.isArray(body.blockedCidrs)
-          ? body.blockedCidrs.filter((c): c is string => typeof c === 'string' && c.length > 0)
-          : [],
-        ...(mountIds && (mountIds.apps || mountIds.workspace) ? { mountIds } : {}),
-        resources:
-          body.resources && typeof body.resources === 'object'
-            ? {
-                ...body.resources,
-                cpuCores:
-                  typeof body.resources.cpuCores === 'number' && body.resources.cpuCores > 0
-                    ? Math.min(body.resources.cpuCores, this.cpus)
-                    : this.cpus,
-              }
-            : undefined,
-        ...(body.gpu && typeof body.gpu === 'object' ? { gpu: body.gpu } : {}),
-        apps: Array.isArray(body.apps)
-          ? body.apps.filter((a) => (a as { kind?: string }).kind !== 'webapp')
-          : DEFAULT_APPS,
-        ...(Array.isArray(body.recentLaunchIssues) && body.recentLaunchIssues.length > 0
-          ? { recentLaunchIssues: body.recentLaunchIssues }
-          : {}),
-      };
+      const body = (await res.json()) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || !body.ok) return null;
+      return body;
     } catch {
       return null;
     }
+  }
+
+  protected async probeGuestLive(): Promise<boolean> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      return (await this.fetchGuestHealth()) !== null;
+    }
+    return (await this.fetchGuestHealthJson('live')) !== null;
+  }
+
+  protected async probeGuestReady(): Promise<{ waylandReady: boolean } | null> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      const health = await this.fetchGuestHealth();
+      return health ? { waylandReady: Boolean(health.waylandReady) } : null;
+    }
+    const body = await this.fetchGuestHealthJson('ready');
+    if (!body) return null;
+    return { waylandReady: Boolean(body.waylandReady) };
+  }
+
+  protected async fetchGuestMountIds(): Promise<{
+    mountIds?: { apps?: string; workspace?: string };
+  } | null> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      const health = await this.fetchGuestHealth();
+      if (!health) return null;
+      return health.mountIds ? { mountIds: health.mountIds } : {};
+    }
+    const body = await this.fetchGuestHealthJson('mounts');
+    if (!body) return null;
+    const mountIds = BaseHttpGuestVmDriver.parseGuestMountIds(body.mountIds);
+    return mountIds ? { mountIds } : {};
+  }
+
+  protected async fetchGuestHealth(): Promise<{
+    waylandReady: boolean;
+    firewallActive: boolean;
+    blockedCidrs: string[];
+    mountIds?: { apps?: string; workspace?: string };
+    resources?: RuntimeResources;
+    gpu?: GpuAccelerationStatus;
+    apps: GuestAppInfo[];
+    recentLaunchIssues?: LaunchCompatibilityIssue[];
+  } | null> {
+    const raw = await this.fetchGuestHealthJson();
+    if (!raw) return null;
+    const body = raw as {
+      ok?: boolean;
+      waylandReady?: boolean;
+      firewallActive?: boolean;
+      blockedCidrs?: unknown;
+      mountIds?: Record<string, unknown>;
+      resources?: RuntimeResources;
+      gpu?: GpuAccelerationStatus;
+      apps?: GuestAppInfo[];
+      recentLaunchIssues?: LaunchCompatibilityIssue[];
+    };
+    const mountIds = BaseHttpGuestVmDriver.parseGuestMountIds(body.mountIds);
+    return {
+      waylandReady: Boolean(body.waylandReady),
+      firewallActive: Boolean(body.firewallActive),
+      blockedCidrs: Array.isArray(body.blockedCidrs)
+        ? body.blockedCidrs.filter((c): c is string => typeof c === 'string' && c.length > 0)
+        : [],
+      ...(mountIds ? { mountIds } : {}),
+      resources:
+        body.resources && typeof body.resources === 'object'
+          ? {
+              ...body.resources,
+              cpuCores:
+                typeof body.resources.cpuCores === 'number' && body.resources.cpuCores > 0
+                  ? Math.min(body.resources.cpuCores, this.cpus)
+                  : this.cpus,
+            }
+          : undefined,
+      ...(body.gpu && typeof body.gpu === 'object' ? { gpu: body.gpu } : {}),
+      apps: Array.isArray(body.apps)
+        ? body.apps.filter((a) => (a as { kind?: string }).kind !== 'webapp')
+        : DEFAULT_APPS,
+      ...(Array.isArray(body.recentLaunchIssues) && body.recentLaunchIssues.length > 0
+        ? { recentLaunchIssues: body.recentLaunchIssues }
+        : {}),
+    };
   }
 
   invalidateStatusCache(): void {
@@ -2011,9 +2130,9 @@ export abstract class BaseHttpGuestVmDriver {
 
     try {
       while (Date.now() < deadline) {
-        const health = await this.fetchGuestHealth();
+        const readyProbe = await this.probeGuestReady();
         if (
-          !health &&
+          !readyProbe &&
           this.legacyLauncherTokenMissing &&
           !attemptedLegacyUpgrade &&
           !this.localMode
@@ -2030,61 +2149,64 @@ export abstract class BaseHttpGuestVmDriver {
             continue;
           }
         }
-        if (health?.waylandReady) {
-          if (!this.localMode) {
-            this.cleanupLauncherSecretFile();
-          }
-          let firewallActive = health.firewallActive;
-          let blockedCidrs = health.blockedCidrs;
-          if (!this.localMode) {
-            if (reusableVerifiedEgress && !activeFirewallPush) {
-              firewallActive = reusableVerifiedEgress.firewallActive;
-              if (
-                reusableVerifiedEgress.blockedCidrs &&
-                reusableVerifiedEgress.blockedCidrs.length > 0
-              ) {
-                blockedCidrs = reusableVerifiedEgress.blockedCidrs;
-              }
-            } else {
-              // Host-authoritative firewall push was started concurrently with health polling;
-              // await its completion before reporting ready (fail-closed if verification fails).
-              if (!activeFirewallPush) {
-                activeFirewallPush = this.startOverlappedFirewallPush(deadline);
-              }
-              activeFirewallPush.markWaylandReady();
-              const fwStatus = await activeFirewallPush.promise;
-              this.lastVerifiedEgressState = null;
-              if (fwStatus.ok) {
-                firewallActive = fwStatus.firewallActive;
-                if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
-                  blockedCidrs = fwStatus.blockedCidrs;
+        if (readyProbe?.waylandReady) {
+          const health = await this.fetchGuestHealth();
+          if (health) {
+            if (!this.localMode) {
+              this.cleanupLauncherSecretFile();
+            }
+            let firewallActive = health.firewallActive;
+            let blockedCidrs = health.blockedCidrs;
+            if (!this.localMode) {
+              if (reusableVerifiedEgress && !activeFirewallPush) {
+                firewallActive = reusableVerifiedEgress.firewallActive;
+                if (
+                  reusableVerifiedEgress.blockedCidrs &&
+                  reusableVerifiedEgress.blockedCidrs.length > 0
+                ) {
+                  blockedCidrs = reusableVerifiedEgress.blockedCidrs;
                 }
               } else {
-                firewallActive = false;
-                console.warn(
-                  `[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error || 'unknown error'}`,
-                );
+                // Host-authoritative firewall push was started concurrently with health polling;
+                // await its completion before reporting ready (fail-closed if verification fails).
+                if (!activeFirewallPush) {
+                  activeFirewallPush = this.startOverlappedFirewallPush(deadline);
+                }
+                activeFirewallPush.markWaylandReady();
+                const fwStatus = await activeFirewallPush.promise;
+                this.lastVerifiedEgressState = null;
+                if (fwStatus.ok) {
+                  firewallActive = fwStatus.firewallActive;
+                  if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+                    blockedCidrs = fwStatus.blockedCidrs;
+                  }
+                } else {
+                  firewallActive = false;
+                  console.warn(
+                    `[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error || 'unknown error'}`,
+                  );
+                }
               }
             }
+            this.setPausedState(false);
+            void this.warmupShellDispatcher({ keepAlive: false });
+            return this.recordCachedStatus({
+              runtime: this.runtime,
+              vmName: this.vmName,
+              image: this.image,
+              guestArch: this.guestArch,
+              vmRunning: true,
+              waylandReady: true,
+              lifecycleState: 'running',
+              firewallActive,
+              blockedCidrs,
+              ...(health.resources ? { resources: health.resources } : {}),
+              ...(health.gpu ? { gpu: health.gpu } : {}),
+              workspaceDir: this.workspaceDir,
+              linkedFolders: this.linkedFolders,
+              apps: health.apps,
+            });
           }
-          this.setPausedState(false);
-          void this.warmupShellDispatcher({ keepAlive: false });
-          return this.recordCachedStatus({
-            runtime: this.runtime,
-            vmName: this.vmName,
-            image: this.image,
-            guestArch: this.guestArch,
-            vmRunning: true,
-            waylandReady: true,
-            lifecycleState: 'running',
-            firewallActive,
-            blockedCidrs,
-            ...(health.resources ? { resources: health.resources } : {}),
-            ...(health.gpu ? { gpu: health.gpu } : {}),
-            workspaceDir: this.workspaceDir,
-            linkedFolders: this.linkedFolders,
-            apps: health.apps,
-          });
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
@@ -2949,12 +3071,9 @@ export abstract class BaseHttpGuestVmDriver {
     await this.setGuestClipboard(payload.text);
   }
 
-  async readAppIcon(
-    appId: string,
+  private async readAppIconViaExec(
+    cleanId: string,
   ): Promise<{ data: Buffer; contentType: string; ext: string } | null> {
-    const cleanId = appId.trim();
-    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleanId)) return null;
-
     try {
       const { stdout } = this.localMode
         ? await execHostCommand('python3', ['-c', APP_ICON_PY_SCRIPT, cleanId], {
@@ -2976,8 +3095,59 @@ export abstract class BaseHttpGuestVmDriver {
       const parsed = JSON.parse(trimmed) as { ext?: string; mime?: string; b64?: string };
       if (!parsed.b64 || !parsed.ext || !parsed.mime) return null;
       const data = Buffer.from(parsed.b64, 'base64');
-      if (data.length === 0) return null;
+      if (data.length === 0 || data.length > 512 * 1024) return null;
       return { data, contentType: parsed.mime, ext: parsed.ext };
+    } catch {
+      return null;
+    }
+  }
+
+  async readAppIcon(
+    appId: string,
+  ): Promise<{ data: Buffer; contentType: string; ext: string } | null> {
+    const cleanId = appId.trim();
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(cleanId) || cleanId.includes('..')) return null;
+
+    if (this.localMode) {
+      return this.readAppIconViaExec(cleanId);
+    }
+
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${this.launcherPort}/apps/${encodeURIComponent(cleanId)}/icon`,
+        {
+          method: 'GET',
+          headers: this.launcherHeaders(),
+          signal: AbortSignal.timeout(4_000),
+        },
+      );
+      if (res.status === 200) {
+        const contentType = (res.headers.get('content-type') ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const ext =
+          contentType === 'image/svg+xml'
+            ? 'svg'
+            : contentType === 'image/png'
+              ? 'png'
+              : contentType === 'image/webp'
+                ? 'webp'
+                : contentType === 'image/jpeg'
+                  ? 'jpg'
+                  : null;
+        if (!ext) return null;
+        const data = Buffer.from(await res.arrayBuffer());
+        if (data.length === 0 || data.length > 512 * 1024) return null;
+        return { data, contentType, ext };
+      }
+      if (res.status === 204) {
+        return null;
+      }
+      if (res.status === 404) {
+        return this.readAppIconViaExec(cleanId);
+      }
+      return null;
     } catch {
       return null;
     }
@@ -3243,7 +3413,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.invalidateProbeCache();
     try {
       this.setPausedState(false);
-      this.activeImageOverride = null;
+      this.setActiveImageOverride(null);
       await this.stopAndRemoveGuestUnlocked();
       return await this.ensureRunningUnlocked();
     } catch (err) {
@@ -3256,6 +3426,72 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected getPausedMarkerPath(): string {
     return join(this.baseDataDir, VM_PAUSED_MARKER_FILENAME);
+  }
+
+  protected getActiveImageOverridePath(): string {
+    return join(this.baseDataDir, ACTIVE_IMAGE_OVERRIDE_FILENAME);
+  }
+
+  protected getEffectiveImage(): string {
+    return this.activeImageOverride ?? this.image;
+  }
+
+  protected normalizeImageRef(ref: string): string {
+    return ref.trim().replace(/^localhost\//i, '').toLowerCase();
+  }
+
+  protected isActiveImageRef(imageRef: string): boolean {
+    if (!this.activeImageOverride) return false;
+    return this.normalizeImageRef(this.activeImageOverride) === this.normalizeImageRef(imageRef);
+  }
+
+  protected readActiveImageOverride(): string | null {
+    if (this.localMode) return null;
+    try {
+      const markerPath = this.getActiveImageOverridePath();
+      if (!existsSync(markerPath)) return null;
+      const raw = readFileSync(markerPath, 'utf8').trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { version?: unknown; image?: unknown };
+      if (parsed.version !== 1 || typeof parsed.image !== 'string') return null;
+      const image = parsed.image.trim();
+      return image ? image : null;
+    } catch {
+      return null;
+    }
+  }
+
+  protected setActiveImageOverride(imageRef: string | null): void {
+    const normalized = typeof imageRef === 'string' ? imageRef.trim() : '';
+    this.activeImageOverride = normalized || null;
+    if (this.localMode) return;
+    const markerPath = this.getActiveImageOverridePath();
+    try {
+      if (this.activeImageOverride) {
+        mkdirSync(this.baseDataDir, { recursive: true });
+        writeFileSync(
+          markerPath,
+          `${JSON.stringify({
+            version: 1,
+            vmName: this.vmName,
+            image: this.activeImageOverride,
+            updatedAt: new Date().toISOString(),
+          })}\n`,
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(markerPath, 0o600);
+          } catch {
+            // Non-fatal on filesystems that disallow chmod
+          }
+        }
+      } else {
+        rmSync(markerPath, { force: true });
+      }
+    } catch {
+      // Non-fatal in ephemeral or read-only test dirs
+    }
   }
 
   protected readPausedMarker(): boolean {
@@ -3796,25 +4032,22 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     if (candidates.length === 0) return [];
 
-    const normalizeRef = (ref: string): string =>
-      ref.trim().replace(/^localhost\//i, '').toLowerCase();
-
     const keepNormalized = new Set<string>();
     if (this.activeImageOverride) {
-      keepNormalized.add(normalizeRef(this.activeImageOverride));
+      keepNormalized.add(this.normalizeImageRef(this.activeImageOverride));
     }
     const snapshots = await this.listSnapshots();
     for (const manifest of snapshots) {
       if (manifest.artifactType !== 'oci-image') continue;
       if (manifest.artifactRef.startsWith('hi0-snapshot:')) {
-        keepNormalized.add(normalizeRef(manifest.artifactRef));
+        keepNormalized.add(this.normalizeImageRef(manifest.artifactRef));
       }
       keepNormalized.add(`hi0-snapshot:${manifest.id.toLowerCase()}`);
     }
 
     const removed: string[] = [];
     for (const ref of candidates) {
-      const normalized = normalizeRef(ref);
+      const normalized = this.normalizeImageRef(ref);
       if (!normalized.startsWith('hi0-snapshot:') && !normalized.startsWith('hi0-rollback:')) {
         continue;
       }
@@ -3843,7 +4076,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
 
   async inspectContainerState(opts?: { bypassCache?: boolean }): Promise<OciContainerState> {
     if (this.localMode) {
-      const running = (await this.fetchGuestHealth()) !== null;
+      const running = await this.probeGuestLive();
       return {
         exists: running,
         running,
@@ -3937,7 +4170,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       version: 1,
       runtime: this.runtime,
       vmName: this.vmName,
-      image: this.image,
+      image: this.getEffectiveImage(),
       cpus: this.cpus,
       memory: this.memory,
       shmSize: this.shmSize,
@@ -4093,8 +4326,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (already) {
-      const existingHealth = await this.fetchGuestHealth();
-      if (existingHealth === null) {
+      const existingMounts = await this.fetchGuestMountIds();
+      if (existingMounts === null) {
         already = false;
       } else {
         const mountChecks: Array<['apps' | 'workspace', string, string]> = [
@@ -4110,8 +4343,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
           try {
             const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
             if (!expectedId) continue;
-            // Fast path: verify mount ID directly from `/health` JSON without spawning `container exec cat`!
-            const healthId = existingHealth.mountIds?.[mountKey];
+            // Fast path: verify mount ID directly from `/health?view=mounts` JSON without spawning `container exec cat`!
+            const healthId = existingMounts.mountIds?.[mountKey];
             if (healthId !== undefined) {
               if (healthId !== expectedId) {
                 already = false;
@@ -4306,7 +4539,12 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
 
   protected async restartGuestUnlocked(): Promise<void> {
     this.clearCachedStatus();
-    if (this.hasPendingQuotaChange()) {
+    await this.refreshEgressProxyEndpoint();
+    const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
+    const hasConfigDrift =
+      persistedFingerprint !== null &&
+      persistedFingerprint !== this.computeContainerConfigFingerprint();
+    if (this.hasPendingQuotaChange() || hasConfigDrift) {
       await this.stopAndRemoveGuestUnlocked();
       await this.ensureGuestStartedUnlocked();
       return;
@@ -4463,59 +4701,6 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
   spawnContainer?: AppleContainerSpawnFn;
 }
 
-export function createZstdDecompressorStream(): NodeJS.ReadWriteStream {
-  const fn = (
-    zlib as unknown as {
-      createZstdDecompress?: (options?: { chunkSize?: number }) => NodeJS.ReadWriteStream;
-    }
-  ).createZstdDecompress;
-  if (typeof fn !== 'function') {
-    throw new Error('Native zstd streaming requires Node.js >= 22.15.0');
-  }
-  return fn({ chunkSize: 1024 * 1024 });
-}
-
-export function detectArchiveCompression(filePath: string): 'gzip' | 'zstd' | 'none' {
-  if (existsSync(filePath)) {
-    let fd: number | null = null;
-    try {
-      fd = openSync(filePath, 'r');
-      const header = Buffer.alloc(4);
-      const bytesRead = readSync(fd, header, 0, 4, 0);
-      if (bytesRead >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
-        return 'gzip';
-      }
-      if (
-        bytesRead >= 4 &&
-        header[0] === 0x28 &&
-        header[1] === 0xb5 &&
-        header[2] === 0x2f &&
-        header[3] === 0xfd
-      ) {
-        return 'zstd';
-      }
-      return 'none';
-    } catch {
-      // Fall back to filename heuristic below
-    } finally {
-      if (fd !== null) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore
-        }
-      }
-    }
-  }
-  if (/\.(?:tar\.zst|tzst|vhdx\.zst)(?:\.part)?$/i.test(filePath)) {
-    return 'zstd';
-  }
-  if (/\.(?:tar\.gz|tgz|vhdx\.gz)(?:\.part)?$/i.test(filePath)) {
-    return 'gzip';
-  }
-  return 'none';
-}
-
 export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   readonly runtime = 'apple-container' as const;
   readonly supportsGzipArchive = true as const;
@@ -4603,7 +4788,10 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return result;
   }
 
-  buildContainerRunArgs(imageOverride?: string): string[] {
+  private buildContainerCreationArgs(
+    subcommand: readonly string[],
+    imageOverride?: string,
+  ): string[] {
     const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
     const coreMountPaths: Array<[string, string]> = [
       ['workspaceDir', this.workspaceDir],
@@ -4622,8 +4810,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     }
 
     const args = [
-      'run',
-      '-d',
+      ...subcommand,
       '--name',
       this.vmName,
       '--cap-add',
@@ -4660,8 +4847,16 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         `type=virtiofs,source=${folder.hostPath},target=/projects/${folder.mountName}${folder.readOnly ? ',readonly' : ''}`,
       );
     }
-    args.push(imageOverride ?? this.activeImageOverride ?? this.image);
+    args.push(imageOverride ?? this.getEffectiveImage());
     return args;
+  }
+
+  buildContainerRunArgs(imageOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['run', '-d'], imageOverride);
+  }
+
+  buildContainerCreateArgs(imageOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['create'], imageOverride);
   }
 
   private getSnapshotImageRef(snapshotId: string): string {
@@ -4789,7 +4984,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
-      this.activeImageOverride = prevOverride;
+      this.setActiveImageOverride(prevOverride);
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
       this.invalidateContainerStateCache();
@@ -4815,7 +5010,19 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
             await removeRollbackImage();
           }
         } else {
-          await removeRollbackImage();
+          try {
+            if (this.launcherToken) {
+              this.ensureLauncherSecretDir();
+            }
+            const rollbackFingerprint = this.computeContainerConfigFingerprint();
+            await this.execContainerCli(this.buildContainerCreateArgs(rollbackImageRef), 60_000);
+            this.writePersistedContainerConfigFingerprint(rollbackFingerprint);
+            this.invalidateContainerStateCache();
+            await removeRollbackImage();
+          } catch {
+            this.clearPersistedContainerConfigFingerprint();
+            this.invalidateProbeCache();
+          }
         }
       }
     };
@@ -4824,9 +5031,11 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       await this.stopAndRemoveGuestUnlocked();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
+      await this.refreshEgressProxyEndpoint();
       this.activeImageOverride = imageRef;
       const createdFingerprint = this.computeContainerConfigFingerprint();
       await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
+      this.setActiveImageOverride(imageRef);
       this.writePersistedContainerConfigFingerprint(createdFingerprint);
       this.invalidateContainerStateCache();
     } catch (err) {
@@ -4869,7 +5078,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   }
 
   protected async removeSnapshotImageUnlocked(imageRef: string): Promise<void> {
-    if (this.activeImageOverride?.toLowerCase() === imageRef.toLowerCase()) {
+    if (this.isActiveImageRef(imageRef)) {
       return;
     }
     await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
@@ -4892,7 +5101,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         // Ignore cleanup errors
       }
     }
-    if (this.activeImageOverride !== imageRef) {
+    if (!this.isActiveImageRef(imageRef)) {
       try {
         await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
       } catch {
@@ -4930,15 +5139,8 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
   async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    const toAbortError = (reason: unknown): Error =>
-      reason instanceof Error
-        ? reason
-        : Object.assign(new Error('The operation was aborted'), {
-            name: 'AbortError',
-            code: 'ABORT_ERR',
-          });
     if (signal?.aborted) {
-      throw toAbortError(signal.reason);
+      throw createAbortError(signal.reason);
     }
     const compression = detectArchiveCompression(tarPath);
     if (compression === 'none') {
@@ -4948,91 +5150,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
 
     // Stream decompressed OCI tar bytes directly into `container image load` stdin
     // so compressed `.tar.gz` and `.tar.zst` archives never write a second uncompressed `.tar` file to disk.
-    const timeoutMs = 300_000;
-    const child = this.spawnContainerFn(['image', 'load'], this.env());
-    if (!child.stdin) {
-      child.kill('SIGKILL');
-      throw new Error('container image load process missing writable stdin');
-    }
-
-    let stderr = '';
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < 16_384) {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
+    await streamCompressedArchiveToChildStdin({
+      archivePath: tarPath,
+      compression,
+      spawnChild: () => this.spawnContainerFn(['image', 'load'], this.env()),
+      operationLabel: 'container image load',
+      timeoutMs: 300_000,
+      signal,
     });
-    // Drain stdout so the child process never blocks on a full pipe buffer
-    child.stdout?.resume();
-
-    let timedOut = false;
-    let aborted = false;
-    const pipeAbortController = new AbortController();
-    const timer = setTimeout(() => {
-      timedOut = true;
-      pipeAbortController.abort(new Error(`container image load timed out after ${timeoutMs}ms`));
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    }, timeoutMs);
-
-    const onAbort = () => {
-      aborted = true;
-      pipeAbortController.abort(signal?.reason);
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, rejectExit) => {
-        child.once('error', (err) => {
-          pipeAbortController.abort(err);
-          rejectExit(err);
-        });
-        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
-      },
-    );
-    // Prevent unhandledRejection if child emits 'error' before exitPromise is awaited
-    exitPromise.catch(() => undefined);
-
-    let pipeError: Error | null = null;
-    try {
-      await pipeline(
-        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
-        compression === 'zstd'
-          ? createZstdDecompressorStream()
-          : zlib.createGunzip({ chunkSize: 1024 * 1024 }),
-        child.stdin,
-        { signal: pipeAbortController.signal },
-      );
-    } catch (err) {
-      pipeError = err instanceof Error ? err : new Error(String(err));
-      if (child.exitCode === null && !child.killed) {
-        killProcessTree(child, process.platform, { graceMs: 200 });
-      }
-    }
-
-    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
-    try {
-      exitResult = await exitPromise;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    }
-
-    if (aborted || signal?.aborted) {
-      throw toAbortError(signal?.reason);
-    }
-    if (timedOut) {
-      throw new Error(`container image load timed out after ${timeoutMs}ms`);
-    }
-    if (exitResult.code !== 0) {
-      const detail =
-        stderr.trim() ||
-        pipeError?.message ||
-        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
-      throw new Error(`container image load failed: ${detail}`);
-    }
-    if (pipeError) {
-      throw pipeError;
-    }
   }
 
   protected async inspectContainerStateUncached(): Promise<OciContainerProbeResult> {

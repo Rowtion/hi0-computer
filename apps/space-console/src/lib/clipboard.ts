@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
+import { useLiveAnnouncer } from '../ui/live-announcer';
 import { useActionFeedback } from './action-feedback';
 
 export const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
@@ -189,16 +190,32 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function useCopyFeedback(durationMs = 1600): {
+type CopyFeedbackAnnounceMessage = string | (() => string | null | undefined);
+
+interface UseCopyFeedbackOptions {
+  announceMessage?: CopyFeedbackAnnounceMessage;
+}
+
+export function useCopyFeedback(
+  durationMs = 1600,
+  options?: CopyFeedbackAnnounceMessage | UseCopyFeedbackOptions,
+): {
   copied: boolean;
   copy: (text: string) => Promise<boolean>;
   reset: () => void;
 } {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
+  const { announce } = useLiveAnnouncer();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const announceMessage =
+    typeof options === 'string' || typeof options === 'function'
+      ? options
+      : options?.announceMessage;
+  const announceMessageRef = useRef<CopyFeedbackAnnounceMessage | undefined>(announceMessage);
+  announceMessageRef.current = announceMessage;
 
   const reset = useCallback(() => {
     if (timerRef.current !== null) {
@@ -229,6 +246,13 @@ export function useCopyFeedback(durationMs = 1600): {
         return false;
       }
       setCopied(true);
+      const rawMessage =
+        typeof announceMessageRef.current === 'function'
+          ? announceMessageRef.current()
+          : announceMessageRef.current;
+      if (rawMessage) {
+        announce(rawMessage, { politeness: 'polite' });
+      }
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current);
       }
@@ -240,7 +264,7 @@ export function useCopyFeedback(durationMs = 1600): {
       }, durationMs);
       return true;
     },
-    [durationMs, notifyWarning, t],
+    [announce, durationMs, notifyWarning, t],
   );
 
   return { copied, copy, reset };

@@ -36,6 +36,13 @@ class _AtspiWindow(Protocol):
     def get_child_count(self) -> int: ...
 
 
+class _InterfacesUnset:
+    """Sentinel distinguishing omitted interfaces from unavailable get_interfaces()."""
+
+
+_IFACES_UNSET = _InterfacesUnset()
+
+
 _ATSPI_REVERSE_DNS_TLDS = frozenset(
     {"org", "com", "net", "io", "app", "de", "uk", "md", "eu", "fr", "ch", "edu", "gov"}
 )
@@ -180,6 +187,50 @@ class AtspiBridge:
     DEFAULT_ACT_TIMEOUT_SEC = 5.0
     APP_COOLDOWN_SEC = 12.0
     APP_COOLDOWN_FAILURE_THRESHOLD = 2
+    _BATCH_CACHE_FLAG_NAMES: tuple[str, ...] = (
+        "PARENT",
+        "CHILDREN",
+        "NAME",
+        "DESCRIPTION",
+        "STATES",
+        "ROLE",
+        "INTERFACES",
+    )
+    _TEXT_BEARING_ROLES = frozenset(
+        {
+            "text",
+            "entry",
+            "search box",
+            "password text",
+            "document text",
+            "document web",
+            "paragraph",
+            "terminal",
+            "label",
+            "accel label",
+            "static",
+            "heading",
+            "status bar",
+            "caption",
+            "link",
+            "table cell",
+            "list item",
+            "tree item",
+            "combo box",
+            "spin button",
+            "push button",
+            "toggle button",
+            "menu button",
+            "menu item",
+            "check menu item",
+            "radio menu item",
+            "check box",
+            "radio button",
+            "page tab",
+            "column header",
+            "row header",
+        }
+    )
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -253,6 +304,81 @@ class AtspiBridge:
         if not self._lock.acquire(timeout=max(0.05, float(timeout_sec))):
             raise TimeoutError("AT-SPI2 bridge timed out waiting for hung D-Bus app")
 
+    @classmethod
+    def _batch_cache_mask(cls, atspi_mod: Any) -> Any:
+        cache_enum = getattr(atspi_mod, "Cache", None)
+        if cache_enum is None:
+            return None
+        mask: Any = None
+        for flag_name in cls._BATCH_CACHE_FLAG_NAMES:
+            flag = getattr(cache_enum, flag_name, None)
+            if flag is not None:
+                mask = flag if mask is None else (mask | flag)
+        if mask is None:
+            mask = getattr(cache_enum, "DEFAULT", None)
+        return mask
+
+    @staticmethod
+    def _clear_cache(atspi_mod: Any, acc: Any) -> None:
+        if acc is None:
+            return
+        accessible_cls = getattr(atspi_mod, "Accessible", None)
+        clear_fn = (
+            getattr(accessible_cls, "clear_cache", None)
+            if accessible_cls is not None
+            else None
+        )
+        try:
+            if callable(clear_fn):
+                clear_fn(acc)
+            elif callable(getattr(acc, "clear_cache", None)):
+                acc.clear_cache()
+        except _ATSPI_ERRORS:
+            pass
+
+    def _configure_batch_cache(
+        self, atspi_mod: Any, acc: Any, *, clear: bool = False
+    ) -> None:
+        if acc is None:
+            return
+        mask = self._batch_cache_mask(atspi_mod)
+        if mask is not None:
+            accessible_cls = getattr(atspi_mod, "Accessible", None)
+            set_mask_fn = (
+                getattr(accessible_cls, "set_cache_mask", None)
+                if accessible_cls is not None
+                else None
+            )
+            try:
+                if callable(set_mask_fn):
+                    set_mask_fn(acc, mask)
+                elif callable(getattr(acc, "set_cache_mask", None)):
+                    acc.set_cache_mask(mask)
+            except _ATSPI_ERRORS:
+                pass
+        if clear:
+            self._clear_cache(atspi_mod, acc)
+
+    @staticmethod
+    def _safe_interfaces(acc: Any) -> frozenset[str] | None:
+        getter = getattr(acc, "get_interfaces", None)
+        if not callable(getter):
+            return None
+        try:
+            raw = getter()
+        except _ATSPI_ERRORS:
+            return None
+        if raw is None or isinstance(raw, (str, bytes)):
+            return None
+        try:
+            return frozenset(
+                str(item).strip().lower().rsplit(".", 1)[-1]
+                for item in raw
+                if item is not None and str(item).strip()
+            )
+        except _ATSPI_ERRORS:
+            return None
+
     def _lib(self):
         if self._atspi is not None:
             return self._atspi
@@ -268,10 +394,29 @@ class AtspiBridge:
                 )
             except _ATSPI_ERRORS:
                 pass
+        try:
+            desktop = Atspi.get_desktop(0)
+            if desktop is not None:
+                self._configure_batch_cache(Atspi, desktop, clear=False)
+        except _ATSPI_ERRORS:
+            pass
         self._atspi = Atspi
         return Atspi
 
-    def _safe_rect(self, acc, coord_type) -> dict | None:
+    def _safe_rect(
+        self,
+        acc,
+        coord_type,
+        *,
+        interfaces: frozenset[str] | None | _InterfacesUnset = _IFACES_UNSET,
+    ) -> dict | None:
+        ifaces = (
+            self._safe_interfaces(acc)
+            if isinstance(interfaces, _InterfacesUnset)
+            else interfaces
+        )
+        if ifaces is not None and "component" not in ifaces:
+            return None
         try:
             Atspi = self._lib()
             comp = acc.get_component_iface()
@@ -285,7 +430,32 @@ class AtspiBridge:
         except _ATSPI_ERRORS:
             return None
 
-    def _safe_text(self, acc) -> str:
+    def _safe_text(
+        self,
+        acc,
+        *,
+        interfaces: frozenset[str] | None | _InterfacesUnset = _IFACES_UNSET,
+        role: str | None = None,
+    ) -> str:
+        ifaces = (
+            self._safe_interfaces(acc)
+            if isinstance(interfaces, _InterfacesUnset)
+            else interfaces
+        )
+        if ifaces is not None:
+            if "text" not in ifaces:
+                return ""
+        else:
+            resolved_role = role
+            if resolved_role is None:
+                role_getter = getattr(acc, "get_role_name", None)
+                if callable(role_getter):
+                    try:
+                        resolved_role = str(role_getter() or "")
+                    except _ATSPI_ERRORS:
+                        resolved_role = ""
+            if resolved_role and resolved_role.lower() not in self._TEXT_BEARING_ROLES:
+                return ""
         try:
             Atspi = self._lib()
             ti = acc.get_text_iface()
@@ -298,8 +468,20 @@ class AtspiBridge:
         except _ATSPI_ERRORS:
             return ""
 
-    def _safe_actions(self, acc) -> list[str]:
+    def _safe_actions(
+        self,
+        acc,
+        *,
+        interfaces: frozenset[str] | None | _InterfacesUnset = _IFACES_UNSET,
+    ) -> list[str]:
         out: list[str] = []
+        ifaces = (
+            self._safe_interfaces(acc)
+            if isinstance(interfaces, _InterfacesUnset)
+            else interfaces
+        )
+        if ifaces is not None and "action" not in ifaces:
+            return out
         try:
             Atspi = self._lib()
             ai = acc.get_action_iface()
@@ -446,8 +628,21 @@ class AtspiBridge:
                 continue
         return " ".join(parts).strip()
 
-    def _safe_value(self, acc, role: str = "") -> dict | None:
+    def _safe_value(
+        self,
+        acc,
+        role: str = "",
+        *,
+        interfaces: frozenset[str] | None | _InterfacesUnset = _IFACES_UNSET,
+    ) -> dict | None:
         if role not in ("spin button", "slider", "dial", "progress bar", "scroll bar"):
+            return None
+        ifaces = (
+            self._safe_interfaces(acc)
+            if isinstance(interfaces, _InterfacesUnset)
+            else interfaces
+        )
+        if ifaces is not None and "value" not in ifaces:
             return None
         try:
             Atspi = self._lib()
@@ -483,6 +678,7 @@ class AtspiBridge:
                 ) from err
             if desktop is None:
                 return []
+            self._configure_batch_cache(Atspi, desktop, clear=True)
             apps: list[dict] = []
             try:
                 app_count = int(desktop.get_child_count() or 0)
@@ -507,6 +703,7 @@ class AtspiBridge:
                     continue
                 if app is None:
                     continue
+                self._configure_batch_cache(Atspi, app, clear=True)
                 app_timed_out = False
                 try:
                     app_name = str(app.get_name() or "")
@@ -602,6 +799,7 @@ class AtspiBridge:
                     "windowBounds": None,
                     "nodes": [],
                 }
+            self._configure_batch_cache(Atspi, desktop, clear=True)
             needle = (app_filter or "").strip()
             title_needle = (window_title or "").strip()
             query_needle = (query or "").strip().lower()
@@ -615,6 +813,7 @@ class AtspiBridge:
             )
             truncated_reasons: set[str] = set()
             pinned_by_id: dict[int, Any] = {}
+            interfaces_cache: dict[int, frozenset[str] | None] = {}
             states_cache: dict[int, tuple[list[str], frozenset[str]]] = {}
             role_cache: dict[int, str] = {}
             name_cache: dict[int, str] = {}
@@ -627,6 +826,14 @@ class AtspiBridge:
                 acc_id = id(acc)
                 pinned_by_id.setdefault(acc_id, acc)
                 return acc_id
+
+            def _cached_interfaces(acc) -> frozenset[str] | None:
+                acc_id = _pin(acc)
+                if acc_id in interfaces_cache:
+                    return interfaces_cache[acc_id]
+                val = self._safe_interfaces(acc)
+                interfaces_cache[acc_id] = val
+                return val
 
             def _cached_states(acc) -> tuple[list[str], frozenset[str]]:
                 acc_id = _pin(acc)
@@ -662,12 +869,18 @@ class AtspiBridge:
                 name_cache[acc_id] = val
                 return val
 
-            def _cached_text(acc) -> str:
+            def _cached_text(acc, role: str | None = None) -> str:
                 acc_id = _pin(acc)
                 hit = text_cache.get(acc_id)
                 if hit is not None:
                     return hit
-                val = self._safe_text(acc)
+                ifaces = _cached_interfaces(acc)
+                resolved_role = (
+                    role
+                    if role is not None
+                    else (_cached_role(acc) if ifaces is None else None)
+                )
+                val = self._safe_text(acc, interfaces=ifaces, role=resolved_role)
                 text_cache[acc_id] = val
                 return val
 
@@ -675,7 +888,9 @@ class AtspiBridge:
                 acc_id = _pin(acc)
                 if acc_id in bounds_cache:
                     return bounds_cache[acc_id]
-                val = self._safe_rect(acc, Atspi.CoordType.WINDOW)
+                val = self._safe_rect(
+                    acc, Atspi.CoordType.WINDOW, interfaces=_cached_interfaces(acc)
+                )
                 bounds_cache[acc_id] = val
                 return val
 
@@ -762,6 +977,7 @@ class AtspiBridge:
                         self._record_app_timeout(self._app_cooldown_key(i, known_name))
                         break
                     if app is not None:
+                        self._configure_batch_cache(Atspi, app, clear=True)
                         desktop_apps.append((i, app))
                 desktop_apps_loaded = True
                 return desktop_apps
@@ -1214,7 +1430,9 @@ class AtspiBridge:
                         continue
 
                     try:
-                        actions = self._safe_actions(acc)
+                        actions = self._safe_actions(
+                            acc, interfaces=_cached_interfaces(acc)
+                        )
                         if (
                             not query_needle
                             and depth > 2
@@ -1248,7 +1466,7 @@ class AtspiBridge:
                             get_name=_cached_name,
                             get_text=_cached_text,
                         )
-                        text = _cached_text(acc)
+                        text = _cached_text(acc, role=role_low)
                         screen_bounds = None
                     except _ATSPI_ERRORS:
                         continue
@@ -1281,7 +1499,9 @@ class AtspiBridge:
                             desc = ""
                         if not name.strip() and desc.strip():
                             name = self._fallback_description_name(role, desc)
-                        val_info = self._safe_value(acc, role)
+                        val_info = self._safe_value(
+                            acc, role, interfaces=_cached_interfaces(acc)
+                        )
                         enriched_actions = list(actions)
                         if (
                             "editable" in state_set
@@ -1743,6 +1963,7 @@ class AtspiBridge:
                 ) from err
             if node is None:
                 raise AtspiBridgeError("AT-SPI desktop unavailable")
+            self._clear_cache(Atspi, node)
 
             for hop_i, idx in enumerate(path):
                 _check_deadline("path resolution")
@@ -1789,6 +2010,8 @@ class AtspiBridge:
                         "errorCode": "NODE_VANISHED",
                         "error": "AT-SPI child vanished",
                     }
+                if hop_i == 0:
+                    self._clear_cache(Atspi, node)
                 if hop_i == 0 and self._app_cooldowns and not resolved_app_name:
                     try:
                         resolved_app_name = str(node.get_name() or "")
