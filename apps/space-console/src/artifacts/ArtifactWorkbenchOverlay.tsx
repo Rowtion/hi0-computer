@@ -1,8 +1,9 @@
 import { Layers, X } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { dispatchEscape, ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, Input } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
@@ -78,29 +79,15 @@ export function ArtifactWorkbenchOverlay({
   );
   const desktopPinned = Boolean(desktopWidget);
 
-  const handleEscapeRequest = useCallback(() => {
-    if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
-      return false;
-    }
-    onClose();
-    return true;
-  }, [onClose]);
+  const handleEscapeFromIframe = useCallback(() => {
+    dispatchEscape();
+  }, []);
 
   const session = useArtifactHostSession({
     artifactId,
     basePreviewUrl: initialPreviewUrl,
     iframeRef,
-    onEscapeFromIframe: () => {
-      if (session.annotateMode) {
-        session.setAnnotateMode(false);
-        return;
-      }
-      if (session.inspectorOpen) {
-        session.setInspectorOpen(false);
-        return;
-      }
-      handleEscapeRequest();
-    },
+    onEscapeFromIframe: handleEscapeFromIframe,
   });
 
   useEscapeLayer(
@@ -318,6 +305,8 @@ export function ArtifactWorkbenchOverlay({
         onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4226} />
+
       <m.section
         className="hi0-art-workbench-shell"
         data-viewport={String(session.viewport)}
@@ -469,7 +458,9 @@ export function ArtifactWorkbenchOverlay({
                   />
                 </div>
               ) : (
-                <div className="hi0-art-viewer__empty">{t('artifact.loading')}</div>
+                <div className="hi0-art-viewer__empty" role="status" aria-live="polite">
+                  {t('artifact.loading')}
+                </div>
               )}
             </div>
 

@@ -99,8 +99,12 @@ export function ArtifactToolbarExtras({
   useI18nNamespace('artifacts');
   const [menuOpen, setMenuOpen] = useState(false);
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
-  const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600);
-  const { copied: agentRefCopied, copy: copyAgentRef } = useCopyFeedback(1800);
+  const { copied: linkCopied, copy: copyLink } = useCopyFeedback(1600, {
+    announceMessage: () => t('artifact.linkCopied'),
+  });
+  const { copied: agentRefCopied, copy: copyAgentRef } = useCopyFeedback(1800, {
+    announceMessage: () => t('artifact.copiedForAgent'),
+  });
   const cachedAgentRef = useRef<{ key: string; markdown: string } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;

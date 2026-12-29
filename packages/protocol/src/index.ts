@@ -561,3 +561,4 @@ export * from './desktop-customization.js';
 export * from './settings-routes.js';
 export * from './subtitle-style.js';
 export * from './strict-json.js';
+export * from './live-transcript-sanitizer.js';
