@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createReadStream, existsSync } from 'node:fs';
-import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
-import { execHostCommand, getDefaultGuestArch, killProcessTree } from './platform.js';
+import { existsSync } from 'node:fs';
+import {
+  createAbortError,
+  detectArchiveCompression,
+  streamCompressedArchiveToChildStdin,
+} from './archive-stream.js';
+import { execHostCommand, getDefaultGuestArch } from './platform.js';
 import {
   BaseOciContainerVmDriver,
-  createZstdDecompressorStream,
-  detectArchiveCompression,
   extractContainerCliErrorText,
   isContainerNotFoundError,
   VmLifecycleError,
@@ -362,15 +363,8 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
 
   async loadImageArchive(tarPath: string, signal?: AbortSignal): Promise<void> {
     if (this.localMode) return;
-    const toAbortError = (reason: unknown): Error =>
-      reason instanceof Error
-        ? reason
-        : Object.assign(new Error('The operation was aborted'), {
-            name: 'AbortError',
-            code: 'ABORT_ERR',
-          });
     if (signal?.aborted) {
-      throw toAbortError(signal.reason);
+      throw createAbortError(signal.reason);
     }
 
     const timeoutMs = this.imageLoadTimeoutMs;
@@ -382,83 +376,14 @@ export class DockerVmDriver extends BaseOciContainerVmDriver {
 
     // Stream decompressed OCI tar bytes directly into `docker load` / `podman load` stdin
     // so compressed `.tar.zst` and `.tar.gz` archives never write a second uncompressed `.tar` file to disk.
-    const child = this.spawnCliFn(['load'], this.env());
-    if (!child.stdin) {
-      child.kill('SIGKILL');
-      throw new Error(`${this.cliBin} load process missing writable stdin`);
-    }
-
-    let stderr = '';
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < 16_384) {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
+    await streamCompressedArchiveToChildStdin({
+      archivePath: tarPath,
+      compression,
+      spawnChild: () => this.spawnCliFn(['load'], this.env()),
+      operationLabel: `${this.cliBin} load`,
+      timeoutMs,
+      signal,
     });
-    // Drain stdout so the child process never blocks on a full pipe buffer
-    child.stdout?.resume();
-
-    let timedOut = false;
-    let aborted = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    }, timeoutMs);
-
-    const onAbort = () => {
-      aborted = true;
-      killProcessTree(child, process.platform, { graceMs: 200 });
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit, rejectExit) => {
-        child.once('error', rejectExit);
-        child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
-      },
-    );
-    exitPromise.catch(() => {});
-
-    let pipeError: Error | null = null;
-    try {
-      await pipeline(
-        createReadStream(tarPath, { highWaterMark: 1024 * 1024 }),
-        compression === 'zstd'
-          ? createZstdDecompressorStream()
-          : createGunzip({ chunkSize: 1024 * 1024 }),
-        child.stdin,
-        ...(signal ? [{ signal }] : []),
-      );
-    } catch (err) {
-      pipeError = err instanceof Error ? err : new Error(String(err));
-      if (child.exitCode === null && !child.killed) {
-        killProcessTree(child, process.platform, { graceMs: 200 });
-      }
-    }
-
-    let exitResult: { code: number | null; signal: NodeJS.Signals | null };
-    try {
-      exitResult = await exitPromise;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    }
-
-    if (aborted || signal?.aborted) {
-      throw toAbortError(signal?.reason);
-    }
-    if (timedOut) {
-      throw new Error(`${this.cliBin} load timed out after ${timeoutMs}ms`);
-    }
-    if (exitResult.code !== 0) {
-      const detail =
-        stderr.trim() ||
-        pipeError?.message ||
-        `exit code ${exitResult.code ?? exitResult.signal ?? 'unknown'}`;
-      throw new Error(`${this.cliBin} load failed: ${detail}`);
-    }
-    if (pipeError) {
-      throw pipeError;
-    }
   }
 
   protected override async pauseGuestUnlocked(): Promise<void> {

@@ -3684,11 +3684,10 @@ test('RuntimeBootstrapManager skips computeFileSha256 on fresh foreground and ba
   }
 });
 
-test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on archive read streams', () => {
+test('runtime-bootstrap.ts and archive-stream.ts configure 1 MB highWaterMark on archive read streams', () => {
   const bootstrapSrc = readFileSync(resolve(import.meta.dirname, '../src/runtime-bootstrap.ts'), 'utf8');
-  const vmDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/vm-driver.ts'), 'utf8');
+  const archiveStreamSrc = readFileSync(resolve(import.meta.dirname, '../src/archive-stream.ts'), 'utf8');
   const wslDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/wsl-vm-driver.ts'), 'utf8');
-  const dockerDriverSrc = readFileSync(resolve(import.meta.dirname, '../src/docker-vm-driver.ts'), 'utf8');
 
   const bootstrapMatches = bootstrapSrc.match(/createReadStream\([^)]+highWaterMark:\s*1024\s*\*\s*1024/g) ?? [];
   assert.equal(
@@ -3697,14 +3696,9 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     `Expected all 3 gzip decompression createReadStream calls in runtime-bootstrap.ts to set 1 MB highWaterMark, found ${bootstrapMatches.length}`,
   );
   assert.match(
-    vmDriverSrc,
-    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected AppleContainerVmDriver.loadImageArchive to set 1 MB highWaterMark',
-  );
-  assert.match(
-    dockerDriverSrc,
-    /createReadStream\(tarPath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected DockerVmDriver.loadImageArchive to set 1 MB highWaterMark',
+    archiveStreamSrc,
+    /createReadStream\(archivePath,\s*\{\s*highWaterMark:\s*1024\s*\*\s*1024\s*\}\)/,
+    'Expected archive-stream.ts streamCompressedArchiveToChildStdin to set 1 MB highWaterMark',
   );
 
   // Verify createZstdDecompressorStream and all createGunzip call sites pass 1 MiB chunkSize
@@ -3715,9 +3709,9 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     'Expected createZstdDecompressorStream to configure 1 MiB chunkSize',
   );
   assert.match(
-    vmDriverSrc,
+    archiveStreamSrc,
     /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected vm-driver.ts createGunzip to pass 1 MiB chunkSize',
+    'Expected archive-stream.ts createGunzip to pass 1 MiB chunkSize',
   );
   assert.match(
     wslDriverSrc,
@@ -3728,11 +3722,6 @@ test('runtime-bootstrap.ts and vm-driver.ts configure 1 MB highWaterMark on arch
     bootstrapSrc,
     /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
     'Expected runtime-bootstrap.ts createGunzip to pass 1 MiB chunkSize',
-  );
-  assert.match(
-    dockerDriverSrc,
-    /createGunzip\(\{\s*chunkSize:\s*1024\s*\*\s*1024\s*\}\)/,
-    'Expected docker-vm-driver.ts createGunzip to pass 1 MiB chunkSize',
   );
 });
 
