@@ -158,7 +158,7 @@ test('ArtifactsLibraryWindow exposes polite live region on empty state and toggl
   // Both grid and list copy-link buttons must toggle aria-label on isCopied
   const ariaLabelMatches =
     src.match(
-      /aria-label=\{\s*isCopied\s*\?\s*t\('artifactsLibrary\.copied' as never\)\s*:\s*t\('artifactsLibrary\.copyLinkAria' as never\)\s*\}/g,
+      /aria-label=\{\s*isCopied\s*\?\s*t\('artifactsLibrary\.copied' as never\)\s*:\s*(?:copyLinkLabel|t\('artifactsLibrary\.copyLinkAria' as never(?:,\s*\{[^}]*\})?\))\s*\}/g,
     ) ?? [];
   assert.equal(
     ariaLabelMatches.length,

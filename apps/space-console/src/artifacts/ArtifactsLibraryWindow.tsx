@@ -167,7 +167,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     return true;
   });
 
-  useEscapeLayer(open && openMenuId !== null, ESCAPE_LAYER_PRIORITY.LAUNCHER + 10, () => {
+  useEscapeLayer(open && openMenuId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 2, () => {
     setOpenMenuId(null);
     return true;
   });
@@ -178,7 +178,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     setEditingTitle('');
   }, []);
 
-  useEscapeLayer(open && editingId !== null, ESCAPE_LAYER_PRIORITY.LAUNCHER + 15, () => {
+  useEscapeLayer(open && editingId !== null, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY + 4, () => {
     cancelRename();
     return true;
   });

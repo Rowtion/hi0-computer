@@ -267,6 +267,30 @@ export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
 }
 
 export function patchArtifactArchivedLocally(id: string, archived: boolean): void {
+  const idx = storeSnapshot.items.findIndex((a) => a.id === id);
+  if (idx >= 0) {
+    const current = storeSnapshot.items[idx]!;
+    if (Boolean(current.archived) !== archived) {
+      const updated = { ...current, archived };
+      const next = storeSnapshot.items.slice();
+      next[idx] = updated;
+      storeSnapshot = { ...storeSnapshot, items: next };
+      if (archived) {
+        const archivedIdx = archivedSnapshot.findIndex((a) => a.id === id);
+        if (archivedIdx >= 0) {
+          const nextArch = archivedSnapshot.slice();
+          nextArch[archivedIdx] = updated;
+          archivedSnapshot = nextArch;
+        } else {
+          archivedSnapshot = [updated, ...archivedSnapshot];
+        }
+      } else if (archivedSnapshot.some((a) => a.id === id)) {
+        archivedSnapshot = archivedSnapshot.filter((a) => a.id !== id);
+      }
+      emit();
+    }
+    return;
+  }
   patchArtifactMetaLocally(id, { archived });
 }
 
