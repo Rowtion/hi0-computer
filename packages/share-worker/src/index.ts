@@ -587,8 +587,10 @@ export function createShareWorkerHandler() {
         });
       }
 
-      // 2. Shared global offline libraries (`/__hi0_libs/<name>` or `/a/_libs/<name>`)
+      // 2. Shared global offline libraries (`/__hi0_libs/<name>` or `/a/_libs/<name>` on non-subdomain hosts)
+      const incomingSubdomain = resolveIncomingSlugRoute(reqUrl, rootDomain);
       if (
+        !(incomingSubdomain?.kind === 'serve' && incomingSubdomain.isSubdomain) &&
         (reqUrl.pathname.startsWith('/__hi0_libs/') || reqUrl.pathname.startsWith('/a/_libs/')) &&
         (method === 'GET' || method === 'HEAD')
       ) {
