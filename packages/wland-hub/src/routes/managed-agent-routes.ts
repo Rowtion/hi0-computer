@@ -1539,7 +1539,7 @@ export function createManagedAgentRouteController(
         });
         return true;
       }
-      const media = host.readStepScreenshot(sessionId, filename);
+      const media = await host.readStepScreenshot(sessionId, filename);
       if (!media) {
         sendJson(res, 404, {
           ok: false,

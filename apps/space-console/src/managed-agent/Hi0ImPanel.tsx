@@ -12,6 +12,7 @@ import { ArrowUp, ArrowUpRight, Layers, Square, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { Button, ChromeButton, Textarea } from '../ui';
 import { ManagedMarkdown } from './ManagedMarkdown';
+import { ManagedQuestionCard } from './ManagedQuestionCard';
 import { MessageInlineEditor, MessageTurnActions } from './MessageBranchControls';
 import { resolveLiveTaskPhaseLabel } from './task-stage-phase';
 import type {
@@ -415,6 +416,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   const { t, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const prevQuestionIdRef = useRef<string>('');
 
   const messages = useMemo(() => {
     if (!session || !('messages' in session) || !Array.isArray(session.messages)) {
@@ -434,16 +436,19 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   const streamingText = streaming?.text?.trim() ?? '';
   const pendingQuestion = session?.pendingQuestion ?? null;
 
-  // Smoothly keep latest reply in view when messages or streaming text grow
-  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${streamingText.length}`;
+  // Smoothly keep latest reply or pending question in view when messages, streaming text, or prompts change
+  const pendingQuestionId = pendingQuestion?.requestId ?? '';
+  const messageTailKey = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${streamingText.length}:${pendingQuestionId}`;
   useEffect(() => {
+    const isNewQuestion = Boolean(pendingQuestionId) && pendingQuestionId !== prevQuestionIdRef.current;
+    prevQuestionIdRef.current = pendingQuestionId;
     const el = scrollRef.current;
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-    if (nearBottom || messages.length <= 4) {
+    if (nearBottom || messages.length <= 4 || isNewQuestion) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messageTailKey, messages.length]);
+  }, [messageTailKey, messages.length, pendingQuestionId]);
 
   const scrollToBottom = useCallback(() => {
     window.requestAnimationFrame(() => {
@@ -482,7 +487,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
               </Button>
             ) : null}
           </div>
-        ) : messages.length === 0 && !isMainRunning ? (
+        ) : messages.length === 0 && !isMainRunning && !pendingQuestion ? (
           <div className="hi0-im__empty">
             <p className="hi0-im__empty-title">{t('companionDrawer.emptyTitle' as never)}</p>
             <p className="hi0-im__empty-hint">{t('companionDrawer.emptyHint' as never)}</p>
@@ -641,35 +646,17 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
             })() : null}
 
             {pendingQuestion ? (
-              <div className="hi0-im__question">
-                <p className="hi0-im__question-text">
-                  {pendingQuestion.questions?.[0]?.question ||
-                    t('workspaceStrip.needsInputFallback' as never)}
-                </p>
-                {pendingQuestion.questions?.[0]?.options?.length ? (
-                  <div className="hi0-im__question-options">
-                    {pendingQuestion.questions[0].options.map((opt) => (
-                      <Button
-                        key={opt.label}
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => {
-                          const q = pendingQuestion.questions?.[0];
-                          if (!q) return;
-                          void onAnswerQuestion(
-                            pendingQuestion.requestId,
-                            { [q.id]: opt.label },
-                            'answered',
-                            session?.id ?? null,
-                          );
-                        }}
-                      >
-                        {opt.label}
-                      </Button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
+              <ManagedQuestionCard
+                key={pendingQuestion.requestId}
+                inline
+                request={pendingQuestion}
+                onAnswer={(requestId, answers) =>
+                  onAnswerQuestion(requestId, answers, 'answered', session?.id ?? null)
+                }
+                onDecline={(requestId) =>
+                  onAnswerQuestion(requestId, {}, 'declined', session?.id ?? null)
+                }
+              />
             ) : null}
 
             {lastError ? (

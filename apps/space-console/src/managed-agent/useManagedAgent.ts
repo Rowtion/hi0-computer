@@ -1163,20 +1163,27 @@ export async function createManagedSession(
   }
 }
 
-export async function renameManagedSession(
+async function patchManagedSession(
   id: string,
-  rawTitle: string,
+  body: Record<string, unknown>,
+  mergeSession: (
+    existing: ManagedSessionSummary | null,
+    serverSession: ManagedSessionSummary | null,
+  ) => ManagedSessionSummary | null,
   fetchImpl?: typeof fetch,
+  mergeDetail?: (
+    existingDetail: ManagedSessionDetail,
+    updated: ManagedSessionSummary,
+  ) => ManagedSessionDetail,
 ): Promise<ManagedSessionSummary | null> {
-  const title = rawTitle.replace(/\s+/g, ' ').trim();
-  if (!id || !title) return null;
+  if (!id) return null;
   try {
     const res = await hubFetch(
       `/api/managed/sessions/${encodeURIComponent(id)}`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title }),
+        body: JSON.stringify(body),
       },
       fetchImpl,
     );
@@ -1197,21 +1204,12 @@ export async function renameManagedSession(
           ? (data as ManagedSessionSummary)
           : null;
 
-    let resolved: ManagedSessionSummary | null = serverSession
-      ? { ...serverSession, title: serverSession.title?.trim() || title }
-      : null;
-
+    let resolved: ManagedSessionSummary | null = null;
     setSnapshot((prev) => {
       const existing =
         prev.sessions.find((s) => s.id === id) ??
         (prev.activeSession?.id === id ? prev.activeSession : null);
-      const updated: ManagedSessionSummary | null = resolved
-        ? existing
-          ? { ...existing, ...resolved }
-          : resolved
-        : existing
-          ? { ...existing, title }
-          : null;
+      const updated = mergeSession(existing, serverSession);
       if (!updated) return prev;
       resolved = updated;
       const existingDetail = prev.sessionDetails[id];
@@ -1222,11 +1220,13 @@ export async function renameManagedSession(
         sessionDetails: existingDetail
           ? {
               ...prev.sessionDetails,
-              [id]: {
-                ...existingDetail,
-                ...updated,
-                messages: existingDetail.messages,
-              },
+              [id]: mergeDetail
+                ? mergeDetail(existingDetail, updated)
+                : {
+                    ...existingDetail,
+                    ...updated,
+                    messages: existingDetail.messages,
+                  },
             }
           : prev.sessionDetails,
       };
@@ -1238,77 +1238,56 @@ export async function renameManagedSession(
   }
 }
 
+export async function renameManagedSession(
+  id: string,
+  rawTitle: string,
+  fetchImpl?: typeof fetch,
+): Promise<ManagedSessionSummary | null> {
+  const title = rawTitle.replace(/\s+/g, ' ').trim();
+  if (!id || !title) return null;
+  return patchManagedSession(
+    id,
+    { title },
+    (existing, serverSession) => {
+      const normalized = serverSession
+        ? { ...serverSession, title: serverSession.title?.trim() || title }
+        : null;
+      return normalized
+        ? existing
+          ? { ...existing, ...normalized }
+          : normalized
+        : existing
+          ? { ...existing, title }
+          : null;
+    },
+    fetchImpl,
+  );
+}
+
 async function updateManagedSessionBudget(
   id: string,
   budget: ManagedSessionBudget | null,
   fetchImpl?: typeof fetch,
 ): Promise<ManagedSessionSummary | null> {
-  if (!id) return null;
-  try {
-    const res = await hubFetch(
-      `/api/managed/sessions/${encodeURIComponent(id)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ budget }),
-      },
-      fetchImpl,
-    );
-    if (res.status === 401) {
-      requestMcpViewerTokenRefresh();
-      return null;
-    }
-    if (!res.ok) return null;
-    const data = (await res.json().catch(() => ({ ok: true }))) as
-      | { ok?: boolean; session?: ManagedSessionSummary | ManagedSessionDetail }
-      | ManagedSessionSummary;
-    if ('ok' in data && data.ok === false) return null;
-
-    const serverSession =
-      'session' in data && data.session
-        ? data.session
-        : 'id' in data && typeof data.id === 'string'
-          ? (data as ManagedSessionSummary)
-          : null;
-
-    let resolved: ManagedSessionSummary | null = serverSession;
-
-    setSnapshot((prev) => {
-      const existing =
-        prev.sessions.find((s) => s.id === id) ??
-        (prev.activeSession?.id === id ? prev.activeSession : null);
-      const updated: ManagedSessionSummary | null = serverSession
+  return patchManagedSession(
+    id,
+    { budget },
+    (existing, serverSession) =>
+      serverSession
         ? existing
           ? { ...existing, ...serverSession, budget: serverSession.budget }
           : serverSession
         : existing
           ? { ...existing, budget: budget ?? undefined }
-          : null;
-      if (!updated) return prev;
-      resolved = updated;
-      const existingDetail = prev.sessionDetails[id];
-      return {
-        ...prev,
-        sessions: upsertSessionSummary(prev.sessions, updated),
-        activeSession: prev.activeSession?.id === id ? updated : prev.activeSession,
-        sessionDetails: existingDetail
-          ? {
-              ...prev.sessionDetails,
-              [id]: {
-                ...existingDetail,
-                ...updated,
-                budget: updated.budget,
-                messages: existingDetail.messages,
-              },
-            }
-          : prev.sessionDetails,
-      };
-    });
-
-    return resolved;
-  } catch {
-    return null;
-  }
+          : null,
+    fetchImpl,
+    (existingDetail, updated) => ({
+      ...existingDetail,
+      ...updated,
+      budget: updated.budget,
+      messages: existingDetail.messages,
+    }),
+  );
 }
 
 export async function deleteManagedSession(
@@ -2704,6 +2683,63 @@ async function refreshManagedQueue(fetchImpl?: typeof fetch): Promise<void> {
   }
 }
 
+async function mutateManagedListItem<TItem, TPayload extends { ok?: boolean; error?: string }>(
+  url: string,
+  method: 'POST' | 'PATCH',
+  body: unknown,
+  extractItem: (data: TPayload) => TItem | undefined,
+  applyItem: (prev: ManagedAgentSnapshot, item: TItem) => Partial<ManagedAgentSnapshot>,
+  fetchImpl?: typeof fetch,
+): Promise<TItem | null> {
+  try {
+    const res = await hubFetch(
+      url,
+      {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      fetchImpl,
+    );
+    const data = (await res.json().catch(() => ({}))) as TPayload;
+    const item = extractItem(data);
+    if (!res.ok || data.ok === false || !item) {
+      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
+      return null;
+    }
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: null,
+      ...applyItem(prev, item),
+    }));
+    return item;
+  } catch (err) {
+    setSnapshot((prev) => ({
+      ...prev,
+      lastError: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+async function deleteManagedListItem(
+  url: string,
+  applyDelete: (prev: ManagedAgentSnapshot) => Partial<ManagedAgentSnapshot>,
+  fetchImpl?: typeof fetch,
+): Promise<boolean> {
+  try {
+    const res = await hubFetch(url, { method: 'DELETE' }, fetchImpl);
+    if (!res.ok) return false;
+    setSnapshot((prev) => ({
+      ...prev,
+      ...applyDelete(prev),
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function enqueueManagedTask(
   input: {
     title?: string;
@@ -2715,38 +2751,17 @@ async function enqueueManagedTask(
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedQueuedTask | null> {
-  try {
-    const res = await hubFetch(
-      '/api/managed/queue',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      task?: ManagedQueuedTask;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false || !data.task) {
-      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
-      return null;
-    }
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: null,
-      queuedTasks: upsertQueuedTaskList(prev.queuedTasks, data.task!),
-    }));
-    return data.task;
-  } catch (err) {
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
-    }));
-    return null;
-  }
+  return mutateManagedListItem<
+    ManagedQueuedTask,
+    { ok?: boolean; task?: ManagedQueuedTask; error?: string }
+  >(
+    '/api/managed/queue',
+    'POST',
+    input,
+    (data) => data.task,
+    (prev, task) => ({ queuedTasks: upsertQueuedTaskList(prev.queuedTasks, task) }),
+    fetchImpl,
+  );
 }
 
 async function updateManagedQueuedTask(
@@ -2760,59 +2775,28 @@ async function updateManagedQueuedTask(
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedQueuedTask | null> {
-  try {
-    const res = await hubFetch(
-      `/api/managed/queue/${encodeURIComponent(taskId)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      task?: ManagedQueuedTask;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false || !data.task) {
-      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
-      return null;
-    }
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: null,
-      queuedTasks: upsertQueuedTaskList(prev.queuedTasks, data.task!),
-    }));
-    return data.task;
-  } catch (err) {
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
-    }));
-    return null;
-  }
+  return mutateManagedListItem<
+    ManagedQueuedTask,
+    { ok?: boolean; task?: ManagedQueuedTask; error?: string }
+  >(
+    `/api/managed/queue/${encodeURIComponent(taskId)}`,
+    'PATCH',
+    patch,
+    (data) => data.task,
+    (prev, task) => ({ queuedTasks: upsertQueuedTaskList(prev.queuedTasks, task) }),
+    fetchImpl,
+  );
 }
 
 async function deleteManagedQueuedTask(
   taskId: string,
   fetchImpl?: typeof fetch,
 ): Promise<boolean> {
-  try {
-    const res = await hubFetch(
-      `/api/managed/queue/${encodeURIComponent(taskId)}`,
-      { method: 'DELETE' },
-      fetchImpl,
-    );
-    if (!res.ok) return false;
-    setSnapshot((prev) => ({
-      ...prev,
-      queuedTasks: prev.queuedTasks.filter((t) => t.id !== taskId),
-    }));
-    return true;
-  } catch {
-    return false;
-  }
+  return deleteManagedListItem(
+    `/api/managed/queue/${encodeURIComponent(taskId)}`,
+    (prev) => ({ queuedTasks: prev.queuedTasks.filter((t) => t.id !== taskId) }),
+    fetchImpl,
+  );
 }
 
 async function createManagedSchedule(
@@ -2829,38 +2813,17 @@ async function createManagedSchedule(
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedTaskSchedule | null> {
-  try {
-    const res = await hubFetch(
-      '/api/managed/schedules',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      schedule?: ManagedTaskSchedule;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false || !data.schedule) {
-      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
-      return null;
-    }
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: null,
-      schedules: upsertScheduleList(prev.schedules, data.schedule!),
-    }));
-    return data.schedule;
-  } catch (err) {
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
-    }));
-    return null;
-  }
+  return mutateManagedListItem<
+    ManagedTaskSchedule,
+    { ok?: boolean; schedule?: ManagedTaskSchedule; error?: string }
+  >(
+    '/api/managed/schedules',
+    'POST',
+    input,
+    (data) => data.schedule,
+    (prev, schedule) => ({ schedules: upsertScheduleList(prev.schedules, schedule) }),
+    fetchImpl,
+  );
 }
 
 async function updateManagedSchedule(
@@ -2878,59 +2841,28 @@ async function updateManagedSchedule(
   },
   fetchImpl?: typeof fetch,
 ): Promise<ManagedTaskSchedule | null> {
-  try {
-    const res = await hubFetch(
-      `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      },
-      fetchImpl,
-    );
-    const data = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      schedule?: ManagedTaskSchedule;
-      error?: string;
-    };
-    if (!res.ok || data.ok === false || !data.schedule) {
-      setSnapshot((prev) => ({ ...prev, lastError: data.error || `HTTP ${res.status}` }));
-      return null;
-    }
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: null,
-      schedules: upsertScheduleList(prev.schedules, data.schedule!),
-    }));
-    return data.schedule;
-  } catch (err) {
-    setSnapshot((prev) => ({
-      ...prev,
-      lastError: err instanceof Error ? err.message : String(err),
-    }));
-    return null;
-  }
+  return mutateManagedListItem<
+    ManagedTaskSchedule,
+    { ok?: boolean; schedule?: ManagedTaskSchedule; error?: string }
+  >(
+    `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
+    'PATCH',
+    patch,
+    (data) => data.schedule,
+    (prev, schedule) => ({ schedules: upsertScheduleList(prev.schedules, schedule) }),
+    fetchImpl,
+  );
 }
 
 async function deleteManagedSchedule(
   scheduleId: string,
   fetchImpl?: typeof fetch,
 ): Promise<boolean> {
-  try {
-    const res = await hubFetch(
-      `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
-      { method: 'DELETE' },
-      fetchImpl,
-    );
-    if (!res.ok) return false;
-    setSnapshot((prev) => ({
-      ...prev,
-      schedules: prev.schedules.filter((s) => s.id !== scheduleId),
-    }));
-    return true;
-  } catch {
-    return false;
-  }
+  return deleteManagedListItem(
+    `/api/managed/schedules/${encodeURIComponent(scheduleId)}`,
+    (prev) => ({ schedules: prev.schedules.filter((s) => s.id !== scheduleId) }),
+    fetchImpl,
+  );
 }
 
 async function refreshManagedDesktops(fetchImpl?: typeof fetch): Promise<void> {

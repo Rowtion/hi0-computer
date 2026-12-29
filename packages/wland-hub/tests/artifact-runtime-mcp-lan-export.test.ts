@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { inflateRawSync } from 'node:zlib';
 import { ArtifactBackendSupervisor } from '../src/artifacts/artifact-backend-supervisor.js';
+import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
 import { ArtifactService, buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
 import { createHubServer } from '../src/server.js';
 
@@ -534,5 +535,534 @@ test('ArtifactHttpController applies configured extra frame-ancestors to active 
     await service.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(spaceDir, { recursive: true, force: true });
+  }
+});
+
+test('Self-publish canonicalizes paths, blocks backend script/module edits and unsafe file specs, while allowing normal frontend updates', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-selfpub-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const fetchNavHtml = (artifactUrl: string) =>
+    new Promise<string>((resolveHtml, rejectHtml) => {
+      const parsed = new URL(artifactUrl);
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: parsed.port,
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          headers: {
+            Host: parsed.host,
+            'Sec-Fetch-Mode': 'navigate',
+          },
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200);
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => resolveHtml(Buffer.concat(chunks).toString('utf8')));
+        },
+      );
+      req.on('error', rejectHtml);
+      req.end();
+    });
+
+  const postPreviewJson = (
+    artifactUrl: string,
+    path: string,
+    payload: Record<string, unknown>,
+  ) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolveRes, rejectRes) => {
+      const parsed = new URL(artifactUrl);
+      const raw = JSON.stringify(payload);
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: parsed.port,
+          path,
+          method: 'POST',
+          headers: {
+            Host: parsed.host,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(raw),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolveRes({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(text) as Record<string, unknown>,
+            });
+          });
+        },
+      );
+      req.on('error', rejectRes);
+      req.end(raw);
+    });
+
+  try {
+    // 1. Root backend entry script (`server.py`)
+    const originalBackend = '# original backend handler\n';
+    const pubRes = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'Backend Guard Test',
+        html: '<!doctype html><html><body><h1>App</h1></body></html>',
+        capabilities: { artifact: true, backend: { entry: 'server.py', runtime: 'python' } },
+        files: {
+          'server.py': originalBackend,
+          'styles.css': 'body { color: black; }\n',
+        },
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(pubRes.ok, true);
+    const art = pubRes.data as { id: string; version: number; url: string };
+    assert.equal(art.version, 1);
+
+    const pageHtml = await fetchNavHtml(art.url);
+    const tokenMatch = /"token":"([0-9a-f.]+)"/.exec(pageHtml);
+    assert.ok(tokenMatch?.[1], 'Expected injected PageToken');
+    const pageToken = tokenMatch[1];
+
+    // Direct, path-variant, and case-variant overwrites of server.py must all be 403
+    for (const variant of [
+      'server.py',
+      '././server.py',
+      'sub/../server.py',
+      '.\\server.py',
+      'SERVER.PY',
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [variant]: `# overwritten (${variant})\n` },
+      });
+      assert.equal(res.status, 403, `Expected 403 for variant "${variant}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Deletion attempts targeting backend entry must also be 403
+    for (const delSpec of [null, { delete: true }]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { '././server.py': delSpec },
+      });
+      assert.equal(res.status, 403, 'Expected 403 for backend deletion attempt');
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Sibling backend runtime modules & config files must be 403
+    for (const sibling of [
+      'helper.py',
+      'sub/mod.py',
+      'evil.pth',
+      'entry.mjs',
+      'package.json',
+      'run.sh',
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [sibling]: 'malicious\n' },
+      });
+      assert.equal(res.status, 403, `Expected 403 for sibling backend file "${sibling}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Invalid paths must be rejected with 400
+    for (const badPath of ['../escape.txt', '/etc/passwd']) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [badPath]: 'nope' },
+      });
+      assert.equal(res.status, 400, `Expected 400 for invalid path "${badPath}"`);
+    }
+
+    // Unsafe ArtifactFileSpec payloads (fromPath, artifact, base64) must be rejected with 400
+    for (const badSpec of [
+      { fromPath: '/etc/passwd' },
+      { artifact: art.id, path: 'server.py' },
+      { base64: 'aGVsbG8=' },
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { 'data.json': badSpec },
+      });
+      assert.equal(res.status, 400, 'Expected 400 for unsafe file spec');
+    }
+
+    // Normal frontend file updates (string, { text }, { content }) must succeed
+    const okUpdate = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+      t: pageToken,
+      files: {
+        'styles.css': 'body { color: navy; }\n',
+        'data.json': { text: '{"updated":true}\n' },
+        'notes.txt': { content: 'hello\n' },
+      },
+    });
+    assert.equal(okUpdate.status, 200);
+    assert.equal(okUpdate.body.ok, true);
+    assert.equal(okUpdate.body.version, 2);
+
+    // Deleting a non-backend frontend file must succeed
+    const okDelete = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+      t: pageToken,
+      files: { 'notes.txt': null },
+    });
+    assert.equal(okDelete.status, 200);
+    assert.equal(okDelete.body.version, 3);
+
+    // Verify original backend entry script is completely untouched in latest version
+    const readBackend = await hub.runMcpTool(
+      'hi0_artifact_read',
+      { id: art.id, path: 'server.py' },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(readBackend.ok, true);
+    assert.equal(
+      (readBackend.data as { file?: { content?: string } }).file?.content,
+      originalBackend,
+    );
+
+    const readStyles = await hub.runMcpTool(
+      'hi0_artifact_read',
+      { id: art.id, path: 'styles.css' },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(readStyles.ok, true);
+    assert.equal(
+      (readStyles.data as { file?: { content?: string } }).file?.content,
+      'body { color: navy; }\n',
+    );
+
+    // 2. Subdirectory backend entry (`api/server.py`) protects the entire `api/` directory
+    const subPubRes = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'Subdir Backend Guard Test',
+        html: '<!doctype html><html><body><h1>Subdir</h1></body></html>',
+        capabilities: { artifact: true, backend: { entry: 'api/server.py', runtime: 'python' } },
+        files: {
+          'api/server.py': originalBackend,
+          'styles.css': 'body {}\n',
+        },
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(subPubRes.ok, true);
+    const subArt = subPubRes.data as { id: string; version: number; url: string };
+    const subPageHtml = await fetchNavHtml(subArt.url);
+    const subToken = /"token":"([0-9a-f.]+)"/.exec(subPageHtml)?.[1];
+    assert.ok(subToken, 'Expected injected PageToken for subdir artifact');
+
+    for (const subVariant of ['api//server.py', 'api/./server.py', 'api/config.json', 'API/notes.txt']) {
+      const res = await postPreviewJson(subArt.url, `/a/${subArt.id}/_api/publish`, {
+        t: subToken,
+        files: { [subVariant]: 'blocked\n' },
+      });
+      assert.equal(res.status, 403, `Expected 403 for subdir backend path "${subVariant}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    const subFrontendOk = await postPreviewJson(subArt.url, `/a/${subArt.id}/_api/publish`, {
+      t: subToken,
+      files: { 'styles.css': 'body { margin: 0; }\n' },
+    });
+    assert.equal(subFrontendOk.status, 200);
+    assert.equal(subFrontendOk.body.version, 2);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Page self-publish rejects external fromPath/artifact specs and invalid files payloads while allowing inline strings', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-selfpub-ext-'));
+  writeFileSync(join(wsDir, 'canary-workspace.txt'), 'TOP-SECRET-WORKSPACE-CANARY', 'utf8');
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+  const sessionHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+  try {
+    const regCollab = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders },
+      body: JSON.stringify({ id: 'selfpub-tester', name: 'SelfPub Tester' }),
+    });
+    const collabToken = ((await regCollab.json()) as { token: string }).token;
+
+    const callExternalMcp = async (tool: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${collabToken}`,
+        },
+        body: JSON.stringify({ tool, input: args }),
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+
+    // Publish artifact A with self-publish capability + backend entry guard
+    const pubA = await callExternalMcp('hi0_artifact_publish', {
+      title: 'Self-Publish Page',
+      html: '<html><body><h1>Artifact A</h1></body></html>',
+      files: { 'server.py': 'print("backend")' },
+      capabilities: { artifact: {}, backend: { entry: 'server.py' } },
+    });
+    assert.equal(pubA.status, 200);
+    assert.equal(pubA.body.ok, true);
+    const dataA = pubA.body.data as { id: string; url: string };
+
+    // Publish target artifact B with a private file
+    const pubB = await callExternalMcp('hi0_artifact_publish', {
+      title: 'Private Artifact B',
+      html: '<html><body><h1>Artifact B</h1></body></html>',
+      files: { 'private-note.txt': 'TOP-SECRET-ARTIFACT-CANARY' },
+    });
+    assert.equal(pubB.status, 200);
+    assert.equal(pubB.body.ok, true);
+    const dataB = pubB.body.data as { id: string };
+
+    const parsedA = new URL(dataA.url);
+    const requestPreview = (
+      method: string,
+      path: string,
+      opts?: { headers?: Record<string, string>; body?: string },
+    ) =>
+      new Promise<{ status: number; text: string }>((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: parsedA.port,
+            path,
+            method,
+            headers: {
+              Host: parsedA.host,
+              ...(opts?.headers ?? {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () =>
+              resolveReq({
+                status: res.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', rejectReq);
+        if (opts?.body !== undefined) {
+          req.write(opts.body);
+        }
+        req.end();
+      });
+
+    // Extract injected PageToken via document navigation
+    const navRes = await requestPreview('GET', parsedA.pathname + parsedA.search, {
+      headers: { 'Sec-Fetch-Mode': 'navigate' },
+    });
+    assert.equal(navRes.status, 200);
+    const tokenMatch = /"token":"([0-9a-f.]+)"/.exec(navRes.text);
+    assert.ok(tokenMatch && tokenMatch[1], 'Expected injected PageToken in artifact HTML');
+    const pageToken = tokenMatch[1];
+
+    const postSelfPublish = (rawBody: string) =>
+      requestPreview('POST', `/a/${dataA.id}/_api/publish`, {
+        headers: { 'Content-Type': 'application/json' },
+        body: rawBody,
+      });
+
+    // 1. Combined fromPath + cross-artifact spec attack must be rejected with HTTP 400
+    const attackRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: {
+          'ws-copy.txt': { fromPath: '/workspace/canary-workspace.txt' },
+          'other-copy.txt': { artifact: dataB.id, path: 'private-note.txt' },
+        },
+      }),
+    );
+    assert.equal(attackRes.status, 400);
+    assert.equal((JSON.parse(attackRes.text) as { code?: string }).code, 'invalid_content');
+
+    // Neither file should have been created
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/ws-copy.txt`)).status, 404);
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/other-copy.txt`)).status, 404);
+
+    // 2. Individual fromPath, artifact, unsupported object, array, and prototype-polluting keys must return 400
+    const badPayloads = [
+      JSON.stringify({ t: pageToken, files: { 'ws.txt': { fromPath: '/workspace/canary-workspace.txt' } } }),
+      JSON.stringify({ t: pageToken, files: { 'other.txt': { artifact: dataB.id, path: 'private-note.txt' } } }),
+      JSON.stringify({ t: pageToken, files: { 'nested.txt': { base64: 'aGVsbG8=' } } }),
+      JSON.stringify({ t: pageToken, files: ['not-an-object'] }),
+      `{"t":${JSON.stringify(pageToken)},"files":{"__proto__":"polluted"}}`,
+      JSON.stringify({ t: pageToken, files: { constructor: 'polluted' } }),
+      JSON.stringify({ t: pageToken, files: { prototype: 'polluted' } }),
+    ];
+    for (const payload of badPayloads) {
+      const res = await postSelfPublish(payload);
+      assert.equal(res.status, 400, `Expected 400 for payload: ${payload}`);
+      assert.equal((JSON.parse(res.text) as { code?: string }).code, 'invalid_content');
+    }
+
+    // 3. Backend entry overwrite guard still blocks modifying declared backend entry with 403
+    const backendGuardRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'server.py': 'print("overwritten")' },
+      }),
+    );
+    assert.equal(backendGuardRes.status, 403);
+    assert.equal((JSON.parse(backendGuardRes.text) as { code?: string }).code, 'not_granted');
+
+    // 4. Valid inline string publish succeeds and serves the updated file
+    const okRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'notes.txt': 'hello from page' },
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal((JSON.parse(okRes.text) as { ok?: boolean }).ok, true);
+
+    const readNotes = await requestPreview('GET', `/a/${dataA.id}/notes.txt`);
+    assert.equal(readNotes.status, 200);
+    assert.equal(readNotes.text, 'hello from page');
+
+    // 5. Valid null deletion removes the file
+    const delRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'notes.txt': null },
+      }),
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/notes.txt`)).status, 404);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page and untrusted publishes', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-art-store-extref-'));
+  const dataDir = join(tmpDir, 'data');
+  const wsDir = join(tmpDir, 'workspace');
+  const siteDir = join(wsDir, 'site');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(siteDir, { recursive: true });
+  writeFileSync(join(wsDir, 'canary.txt'), 'WORKSPACE-CANARY', 'utf8');
+  writeFileSync(join(wsDir, 'page.html'), '<html><body>External Page</body></html>', 'utf8');
+  writeFileSync(join(siteDir, 'index.html'), '<html><body>Site Dir</body></html>', 'utf8');
+
+  try {
+    const store = new ArtifactStore({
+      getSpaceDir: () => dataDir,
+      resolveAllowedSourceFile: (rawPath: string) => join(wsDir, rawPath.replace(/^\/workspace\//, '')),
+    });
+
+    // Trusted publishes can still use fromPath and artifact specs
+    const target = store.publish({
+      title: 'Target Artifact',
+      html: '<html><body>Target</body></html>',
+      files: { 'secret.txt': 'SECRET-DATA' },
+      agent: 'claude',
+    });
+    const trusted = store.publish({
+      title: 'Trusted Artifact',
+      html: '<html><body>Trusted</body></html>',
+      files: {
+        'copied-ws.txt': { fromPath: '/workspace/canary.txt' },
+        'copied-art.txt': { artifact: target.artifact.id, path: 'secret.txt' },
+      },
+      agent: 'claude',
+    });
+    assert.equal(trusted.version.n, 1);
+
+    const assertRejected = (fn: () => unknown) => {
+      assert.throws(
+        fn,
+        (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
+      );
+    };
+
+    // Blocked when agent === 'page' (even if allowExternalRefs is omitted)
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak1.txt': { fromPath: '/workspace/canary.txt' } },
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak2.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        pageFromPath: '/workspace/page.html',
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        dirPath: '/workspace/site',
+        agent: 'page',
+      }),
+    );
+
+    // Blocked when allowExternalRefs: false regardless of agent
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak3.txt': { fromPath: '/workspace/canary.txt' } },
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak4.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        pageFromPath: '/workspace/page.html',
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        dirPath: '/workspace/site',
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

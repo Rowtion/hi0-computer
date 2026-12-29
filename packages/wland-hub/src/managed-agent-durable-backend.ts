@@ -868,7 +868,7 @@ export function createDurableManagedAgentBackend(
             : toolCtx?.sessionId;
         const callId = toolCtx?.executionId;
         if (ctxSessionId && callId) {
-          const saved = screenshotStore.saveStepScreenshots(
+          const saved = await screenshotStore.saveStepScreenshots(
             ctxSessionId,
             callId,
             (out as FxToolResult).images!,
@@ -1422,6 +1422,7 @@ export function createDurableManagedAgentBackend(
         existingSessionIds.delete(sessionId);
         pinnedUserContextBySession.delete(sessionId);
         preCompactor.invalidate(sessionId);
+        await screenshotStore?.deleteSessionScreenshots(sessionId);
         const released = turnState.releaseSession(sessionId);
         if (released.wasActive) {
           factoryCtx.onTurnFinished({
@@ -1437,6 +1438,7 @@ export function createDurableManagedAgentBackend(
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
       const deleted = store.deleteSession(sessionId);
+      await screenshotStore?.deleteSessionScreenshots(sessionId);
       existingSessionIds.delete(sessionId);
       preCompactor.invalidate(sessionId);
       if (released.wasActive) {
@@ -1448,8 +1450,8 @@ export function createDurableManagedAgentBackend(
       return deleted;
     },
 
-    readStepScreenshot(sessionId, filename) {
-      return screenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await screenshotStore?.readStepScreenshot(sessionId, filename)) ?? null;
     },
 
     async askSession(sessionId, question, askOptions): Promise<ManagedAskResponse> {
