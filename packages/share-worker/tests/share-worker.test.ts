@@ -714,14 +714,14 @@ test('share-worker serves canonical MIME types for JS, glTF, and previously drop
     );
   }
 
-  // Explicit valid contentType override is preserved
+  // Caller-supplied contentType override is ignored in favor of canonical extension-derived MIME
   const overrideRes = await worker.fetch(
     new Request('https://mime-parity-demo.hi0.app/custom/override.bin'),
     env,
     ctx,
   );
   assert.equal(overrideRes.status, 200);
-  assert.equal(overrideRes.headers.get('content-type'), 'application/vnd.hi0.custom');
+  assert.equal(overrideRes.headers.get('content-type'), 'application/octet-stream');
 
   // Explicit contentType containing CR/LF is rejected and falls back to canonical lookupArtifactMime
   const crlfRes = await worker.fetch(
@@ -799,13 +799,14 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
     assert.match(await res.text(), /version: "v1"/);
   }
 
-  // 2. Slug-scoped routes (/s/<slug>/__hi0_libs/ and /s/<slug>/a/_libs/) serve row.libs_version (v2)
+  // 2. Slug-scoped routes (subdomain and fallback-host /s/<slug>/) serve row.libs_version (v2)
   // including percent-encoded library names
   for (const url of [
-    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts.mjs',
-    'https://hi0.app/s/charts-demo/a/_libs/esm-recharts.mjs',
-    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts%2Emjs',
-    'https://hi0.app/s/charts-demo/a/_libs/esm-recharts%2Emjs',
+    'https://charts-demo.hi0.app/__hi0_libs/esm-recharts.mjs',
+    'https://charts-demo.hi0.app/a/_libs/esm-recharts.mjs',
+    'https://charts-demo.hi0.app/__hi0_libs/esm-recharts%2Emjs',
+    'https://hi0-share.workers.dev/s/charts-demo/__hi0_libs/esm-recharts.mjs',
+    'https://hi0-share.workers.dev/s/charts-demo/a/_libs/esm-recharts%2Emjs',
   ]) {
     const res = await worker.fetch(new Request(url), env, ctx);
     assert.equal(res.status, 200, `Expected 200 for ${url}`);
@@ -820,7 +821,8 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
   // 3. HEAD requests return 200 with identical headers and empty body on both root and slug-scoped routes
   for (const url of [
     'https://hi0.app/__hi0_libs/esm-recharts.mjs',
-    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts.mjs',
+    'https://charts-demo.hi0.app/__hi0_libs/esm-recharts.mjs',
+    'https://hi0-share.workers.dev/s/charts-demo/__hi0_libs/esm-recharts.mjs',
   ]) {
     const headRes = await worker.fetch(new Request(url, { method: 'HEAD' }), env, ctx);
     assert.equal(headRes.status, 200, `Expected 200 HEAD for ${url}`);
@@ -835,8 +837,8 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
   for (const url of [
     'https://hi0.app/__hi0_libs/%E0%A4%A',
     'https://hi0.app/a/_libs/%ZZ',
-    'https://hi0.app/s/charts-demo/__hi0_libs/%E0%A4%A',
-    'https://hi0.app/s/charts-demo/a/_libs/%ZZ',
+    'https://charts-demo.hi0.app/__hi0_libs/%E0%A4%A',
+    'https://hi0-share.workers.dev/s/charts-demo/a/_libs/%ZZ',
   ]) {
     const badEncodingRes = await worker.fetch(new Request(url), env, ctx);
     assert.equal(badEncodingRes.status, 400, `Expected 400 for malformed encoding ${url}`);
@@ -847,8 +849,8 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
   for (const url of [
     'https://hi0.app/__hi0_libs/..%2Fsecret.js',
     'https://hi0.app/__hi0_libs/foo..bar.js',
-    'https://hi0.app/s/charts-demo/__hi0_libs/..%2Fsecret.js',
-    'https://hi0.app/s/charts-demo/a/_libs/foo..bar.js',
+    'https://charts-demo.hi0.app/__hi0_libs/..%2Fsecret.js',
+    'https://hi0-share.workers.dev/s/charts-demo/a/_libs/foo..bar.js',
   ]) {
     const traversalRes = await worker.fetch(new Request(url), env, ctx);
     assert.equal(traversalRes.status, 400, `Expected 400 for traversal ${url}`);
@@ -858,7 +860,8 @@ test('share-worker serves root and slug-scoped libraries consistently with decod
   // 6. Missing library returns HTTP 404 Library not found
   for (const url of [
     'https://hi0.app/__hi0_libs/does-not-exist.mjs',
-    'https://hi0.app/s/charts-demo/__hi0_libs/does-not-exist.mjs',
+    'https://charts-demo.hi0.app/__hi0_libs/does-not-exist.mjs',
+    'https://hi0-share.workers.dev/s/charts-demo/__hi0_libs/does-not-exist.mjs',
   ]) {
     const notFoundRes = await worker.fetch(new Request(url), env, ctx);
     assert.equal(notFoundRes.status, 404, `Expected 404 for ${url}`);
