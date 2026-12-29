@@ -41,7 +41,7 @@
     "win:portable": "pwsh -File scripts/build-win.ps1 -Arch x64 -SkipInstaller"
   },
   "devDependencies": {
-    "@types/node": "^22.14.0",
+    "@types/node": "^24.13.3",
     "knip": "^6.58.0",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3"
