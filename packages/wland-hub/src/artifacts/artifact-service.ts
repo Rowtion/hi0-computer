@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
+import type { Readable } from 'node:stream';
 import type { OffscreenPageVerificationResult } from '../deliverable-quality-gate.js';
 import { ArtifactAssetManager } from './artifact-assets.js';
 import { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
@@ -11,7 +12,13 @@ import {
 } from './artifact-check.js';
 import { ArtifactCommentsManager } from './artifact-comments.js';
 import { ArtifactDbManager } from './artifact-db.js';
-import { exportArtifactAsStandaloneHtml, exportArtifactAsZip } from './artifact-exporter.js';
+import {
+  exportArtifactAsStandaloneHtml,
+  exportArtifactAsStandaloneHtmlAsync,
+  exportArtifactAsZip,
+  exportArtifactAsZipAsync,
+  exportArtifactAsZipStream,
+} from './artifact-exporter.js';
 import { ArtifactHttpController, type ArtifactSampleRequest, type ArtifactSampleResult } from './artifact-http.js';
 import { ArtifactLanShareManager } from './artifact-lan-share.js';
 import { ArtifactPublicShareManager } from './artifact-public-share.js';
@@ -161,7 +168,7 @@ export class ArtifactService {
   }
 
   async publish(input: ServicePublishInput): Promise<ServicePublishResult> {
-    const result = this.store.publish(input);
+    const result = await this.store.publishAsync(input);
     // Recycle any running VM backend if version changed
     await this.backend.stopArtifact(result.artifact.id).catch(() => undefined);
     this.http.notifyVersionPublished(result.artifact.id, result.version.n);
@@ -300,8 +307,29 @@ export class ArtifactService {
     return exportArtifactAsZip(this.store, this.db, this.assets, id, versionNum);
   }
 
+  exportZipStream(
+    id: string,
+    versionNum?: number,
+  ): Promise<{ filename: string; stream: Readable }> {
+    return exportArtifactAsZipStream(this.store, this.db, this.assets, id, versionNum);
+  }
+
+  exportZipAsync(
+    id: string,
+    versionNum?: number,
+  ): Promise<{ filename: string; buffer: Buffer }> {
+    return exportArtifactAsZipAsync(this.store, this.db, this.assets, id, versionNum);
+  }
+
   exportHtml(id: string, versionNum?: number): { filename: string; html: string } {
     return exportArtifactAsStandaloneHtml(this.store, this.db, this.assets, id, versionNum);
+  }
+
+  exportHtmlAsync(
+    id: string,
+    versionNum?: number,
+  ): Promise<{ filename: string; html: string }> {
+    return exportArtifactAsStandaloneHtmlAsync(this.store, this.db, this.assets, id, versionNum);
   }
 
   async deleteArtifact(id: string): Promise<boolean> {

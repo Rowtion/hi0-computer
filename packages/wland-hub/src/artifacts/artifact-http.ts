@@ -1013,7 +1013,7 @@ export class ArtifactHttpController {
             sanitizedFiles[cleanKey] = checkedSpec.spec;
           }
         }
-        const pub = this.deps.store.publish({
+        const pub = await this.deps.store.publishAsync({
           id: ref.id,
           baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,

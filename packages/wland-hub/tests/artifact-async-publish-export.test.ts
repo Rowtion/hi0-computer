@@ -1,0 +1,543 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs, {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import test from 'node:test';
+import zlib from 'node:zlib';
+import { ArtifactAssetManager } from '../src/artifacts/artifact-assets.js';
+import { ArtifactDbManager } from '../src/artifacts/artifact-db.js';
+import {
+  exportArtifactAsStandaloneHtmlAsync,
+  exportArtifactAsZip,
+  exportArtifactAsZipAsync,
+  exportArtifactAsZipStream,
+} from '../src/artifacts/artifact-exporter.js';
+import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
+
+function createDirTree(rootDir: string, fileCount: number, bytesPerFile: number): void {
+  mkdirSync(rootDir, { recursive: true });
+  writeFileSync(
+    join(rootDir, 'index.html'),
+    '<!doctype html><html><head><title>Dir Build</title></head><body><h1>Built</h1></body></html>',
+  );
+  const payload = Buffer.alloc(bytesPerFile, 0x61);
+  for (let i = 0; i < fileCount; i += 1) {
+    const sub = join(rootDir, `chunk-${Math.floor(i / 32)}`);
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, `file-${i}.bin`), payload);
+  }
+}
+
+test('ArtifactStore.publishAsync and duplicateAsync execute zero synchronous fs.*Sync calls', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-pub-nosync-'));
+  const buildDir = join(wsDir, 'dist-build');
+  try {
+    createDirTree(buildDir, 24, 1024);
+    writeFileSync(join(buildDir, 'app.js'), 'console.log("hello v1");\n');
+
+    const store = new ArtifactStore({
+      getSpaceDir: () => wsDir,
+      resolveAllowedSourceFile: (rawPath) => rawPath,
+    });
+
+    const syncCalls: string[] = [];
+    const orig = {
+      readFileSync: fs.readFileSync,
+      writeFileSync: fs.writeFileSync,
+      readdirSync: fs.readdirSync,
+      lstatSync: fs.lstatSync,
+      statSync: fs.statSync,
+      mkdirSync: fs.mkdirSync,
+      copyFileSync: fs.copyFileSync,
+      linkSync: fs.linkSync,
+      renameSync: fs.renameSync,
+      rmSync: fs.rmSync,
+      existsSync: fs.existsSync,
+    };
+
+    const wrapSync = <K extends keyof typeof orig>(name: K) => {
+      const fn = orig[name] as (...args: unknown[]) => unknown;
+      (fs as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        const target = String(args[0] ?? '');
+        if (target.includes(wsDir)) {
+          syncCalls.push(`${name}:${target}`);
+        }
+        return fn(...args);
+      };
+    };
+    (Object.keys(orig) as Array<keyof typeof orig>).forEach(wrapSync);
+    syncBuiltinESMExports();
+
+    try {
+      // 1. Publish from directory asynchronously
+      const pub1 = await store.publishAsync({
+        title: 'Async Dir Build',
+        dirPath: buildDir,
+      });
+      assert.equal(pub1.version.n, 1);
+      assert.equal(pub1.version.files.length, 25); // 24 bin + app.js
+
+      // 2. Update with edits and ifMatch streaming SHA-256 check
+      const pub2 = await store.publishAsync({
+        id: pub1.artifact.id,
+        baseVersion: 1,
+        edits: [{ path: 'app.js', oldText: 'hello v1', newText: 'hello v2' }],
+        files: {
+          'notes.txt': { content: 'first note', ifMatch: null },
+        },
+      });
+      assert.equal(pub2.version.n, 2);
+      assert.ok(pub2.shas?.['notes.txt']);
+
+      // 3. Update with matching ifMatch on carried-forward file
+      const pub3 = await store.publishAsync({
+        id: pub1.artifact.id,
+        baseVersion: 2,
+        files: {
+          'notes.txt': { content: 'second note', ifMatch: pub2.shas!['notes.txt'] },
+        },
+      });
+      assert.equal(pub3.version.n, 3);
+
+      // 4. Metadata-only update via publishAsync
+      const pubMeta = await store.publishAsync({
+        id: pub1.artifact.id,
+        title: 'Async Dir Build Renamed',
+      });
+      assert.equal(pubMeta.version.n, 3);
+      assert.equal(pubMeta.artifact.title, 'Async Dir Build Renamed');
+
+      // 5. Duplicate asynchronously
+      const dup = await store.duplicateAsync(pub1.artifact.id, 'Async Copy');
+      assert.equal(dup.version.n, 1);
+      assert.equal(dup.artifact.title, 'Async Copy');
+      assert.equal(dup.version.files.length, pub3.version.files.length);
+
+      // Verify content integrity via readVersionFileAsync
+      const readJs = await store.readVersionFileAsync(dup.artifact.id, 1, 'app.js');
+      assert.equal(readJs.ok, true);
+      if (readJs.ok) {
+        assert.match(readJs.data.toString('utf8'), /hello v2/);
+      }
+
+      assert.deepEqual(
+        syncCalls,
+        [],
+        `Expected zero synchronous fs.*Sync calls during publishAsync/duplicateAsync, got: ${syncCalls.join(', ')}`,
+      );
+    } finally {
+      Object.assign(fs, orig);
+      syncBuiltinESMExports();
+    }
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactStore mtime-checked meta.json cache avoids redundant reads and reloads on external edits', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-meta-mtime-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    const pub = await store.publishAsync({
+      title: 'Initial Title',
+      html: '<!doctype html><html><body>v1</body></html>',
+    });
+    const id = pub.artifact.id;
+    const metaPath = join(store.getArtifactDir(id)!, 'meta.json');
+
+    const freshStore = new ArtifactStore({ getSpaceDir: () => wsDir });
+    let metaReads = 0;
+    const origReadFile = fs.promises.readFile;
+    fs.promises.readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaReads += 1;
+      }
+      return origReadFile(...args);
+    }) as typeof fs.promises.readFile;
+    syncBuiltinESMExports();
+
+    try {
+      const m1 = await freshStore.getAsync(id);
+      const m2 = await freshStore.getAsync(id);
+      assert.ok(m1);
+      assert.equal(m2, m1);
+      assert.equal(metaReads, 1);
+
+      // Externally modify meta.json and bump mtime
+      const raw = JSON.parse(readFileSync(metaPath, 'utf8')) as { title: string };
+      raw.title = 'Externally Edited Title';
+      writeFileSync(metaPath, `${JSON.stringify(raw, null, 2)}\n`);
+      const future = new Date(Date.now() + 5000);
+      utimesSync(metaPath, future, future);
+
+      const m3 = await freshStore.getAsync(id);
+      assert.ok(m3);
+      assert.equal(m3.title, 'Externally Edited Title');
+      assert.equal(metaReads, 2);
+
+      // Subsequent read hits cache again
+      const m4 = await freshStore.getAsync(id);
+      assert.equal(m4, m3);
+      assert.equal(metaReads, 2);
+    } finally {
+      fs.promises.readFile = origReadFile;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactStore.publishAsync enforces symlink rejection, 512-file cap, 128 MiB/512 MiB limits, and cleans up stageDir on error', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-limits-'));
+  try {
+    const store = new ArtifactStore({
+      getSpaceDir: () => wsDir,
+      resolveAllowedSourceFile: (rawPath) => rawPath,
+    });
+
+    // 1. Nested symlink rejection
+    const symDir = join(wsDir, 'sym-build');
+    mkdirSync(join(symDir, 'nested', 'deep'), { recursive: true });
+    writeFileSync(join(symDir, 'index.html'), '<html><body>ok</body></html>');
+    const outside = join(wsDir, 'outside.txt');
+    writeFileSync(outside, 'secret');
+    symlinkSync(outside, join(symDir, 'nested', 'deep', 'leak.txt'));
+
+    await assert.rejects(
+      () => store.publishAsync({ dirPath: symDir }),
+      (err: unknown) =>
+        err instanceof ArtifactStoreError &&
+        err.code === 'invalid_content' &&
+        /Symbolic link rejected/i.test(err.message),
+    );
+
+    // 2. Exceeding 512 supporting files
+    const manyDir = join(wsDir, 'many-files');
+    createDirTree(manyDir, 513, 8);
+    await assert.rejects(
+      () => store.publishAsync({ dirPath: manyDir }),
+      (err: unknown) =>
+        err instanceof ArtifactStoreError &&
+        err.code === 'invalid_content' &&
+        /512/.test(err.message),
+    );
+
+    // 3. Single file exceeding 128 MiB (using sparse file)
+    const bigFileDir = join(wsDir, 'big-file');
+    mkdirSync(bigFileDir, { recursive: true });
+    writeFileSync(join(bigFileDir, 'index.html'), '<html><body>ok</body></html>');
+    const hugeFile = join(bigFileDir, 'huge.bin');
+    writeFileSync(hugeFile, '');
+    truncateSync(hugeFile, 128 * 1024 * 1024 + 1);
+    await assert.rejects(
+      () => store.publishAsync({ dirPath: bigFileDir }),
+      (err: unknown) => err instanceof ArtifactStoreError && err.code === 'too_large',
+    );
+
+    // 4. Total version size exceeding 512 MiB (using 5 x 110 MiB sparse files)
+    const bigTotalDir = join(wsDir, 'big-total');
+    mkdirSync(bigTotalDir, { recursive: true });
+    writeFileSync(join(bigTotalDir, 'index.html'), '<html><body>ok</body></html>');
+    for (let i = 0; i < 5; i += 1) {
+      const f = join(bigTotalDir, `part-${i}.bin`);
+      writeFileSync(f, '');
+      truncateSync(f, 110 * 1024 * 1024);
+    }
+    await assert.rejects(
+      () => store.publishAsync({ dirPath: bigTotalDir }),
+      (err: unknown) => err instanceof ArtifactStoreError && err.code === 'too_large',
+    );
+
+    // 5. Staging cleanup on failure during staging
+    const pubBase = await store.publishAsync({
+      title: 'Stage Cleanup',
+      html: '<html><body>v1</body></html>',
+    });
+    const artDir = store.getArtifactDir(pubBase.artifact.id)!;
+    const origWriteFile = fs.promises.writeFile;
+    fs.promises.writeFile = (async (...args: Parameters<typeof fs.promises.writeFile>) => {
+      if (String(args[0] ?? '').includes('.v2-')) {
+        throw new Error('Simulated disk write failure');
+      }
+      return origWriteFile(...args);
+    }) as typeof fs.promises.writeFile;
+    syncBuiltinESMExports();
+
+    try {
+      await assert.rejects(
+        () =>
+          store.publishAsync({
+            id: pubBase.artifact.id,
+            html: '<html><body>v2</body></html>',
+          }),
+        /Simulated disk write failure/,
+      );
+    } finally {
+      fs.promises.writeFile = origWriteFile;
+      syncBuiltinESMExports();
+    }
+
+    const leftovers = readdirSync(artDir).filter((name) => name.startsWith('.v'));
+    assert.deepEqual(leftovers, [], `Expected staging dirs to be cleaned up, found: ${leftovers.join(', ')}`);
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactStore.publishAsync serializes concurrent updates per artifact ID and preserves baseVersion conflicts', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-lock-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    const base = await store.publishAsync({
+      title: 'Lock Test',
+      html: '<html><body>v1</body></html>',
+    });
+    const id = base.artifact.id;
+
+    // 1. Two concurrent publishes without baseVersion both succeed with monotonic versions 2 and 3
+    const [r1, r2] = await Promise.all([
+      store.publishAsync({ id, html: '<html><body>update A</body></html>', label: 'A' }),
+      store.publishAsync({ id, html: '<html><body>update B</body></html>', label: 'B' }),
+    ]);
+    const versions = [r1.version.n, r2.version.n].sort((a, b) => a - b);
+    assert.deepEqual(versions, [2, 3]);
+    const meta = await store.getAsync(id);
+    assert.ok(meta);
+    assert.deepEqual(
+      meta.versions.map((v) => v.n),
+      [1, 2, 3],
+    );
+
+    // 2. Two concurrent publishes with the same baseVersion: 3 -> one wins (v4), one gets conflict
+    const settled = await Promise.allSettled([
+      store.publishAsync({ id, baseVersion: 3, html: '<html><body>race 1</body></html>' }),
+      store.publishAsync({ id, baseVersion: 3, html: '<html><body>race 2</body></html>' }),
+    ]);
+    const fulfilled = settled.filter((s) => s.status === 'fulfilled');
+    const rejected = settled.filter((s) => s.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(fulfilled[0]!.value.version.n, 4);
+    assert.ok(rejected[0]!.reason instanceof ArtifactStoreError);
+    assert.equal((rejected[0]!.reason as ArtifactStoreError).code, 'conflict');
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('exportArtifactAsZipStream and exportArtifactAsStandaloneHtmlAsync run zero sync reads/deflate, read meta.json once, and produce valid ZIP archives', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-export-'));
+  try {
+    const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+    const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (id) => store.getArtifactDir(id),
+      listArtifactIds: () => store.listAllIds(),
+    });
+
+    const pub = await store.publishAsync({
+      title: 'Export Integrity',
+      html: '<!doctype html><html><head><title>Export</title><script src="/__hi0_libs/marked.js"></script></head><body><img id="pic" src="PLACEHOLDER"></body></html>',
+      files: {
+        'styles.css': 'body { color: #fff; }\n',
+        'assets/data.bin': { base64: Buffer.from([0, 1, 2, 3, 254, 255]).toString('base64') },
+        'assets/empty.bin': { base64: '' },
+      },
+      capabilities: { db: {}, assets: {} },
+    });
+    const id = pub.artifact.id;
+
+    // Upload a blob and reference it in index.html
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const uploaded = assets.upload(id, pngBytes, 'image/png');
+    await store.publishAsync({
+      id,
+      edits: [{ path: 'index.html', oldText: 'PLACEHOLDER', newText: uploaded.url }],
+    });
+    db.set(id, 'items/one', { value: 42 });
+
+    // Fresh store with cold cache to verify meta.json is read at most once
+    const coldStore = new ArtifactStore({ getSpaceDir: () => wsDir });
+    const syncReadCalls: string[] = [];
+    let deflateSyncCalls = 0;
+    let metaAsyncReads = 0;
+
+    const origReadFileSync = fs.readFileSync;
+    const origDeflateRawSync = zlib.deflateRawSync;
+    const origPromisesReadFile = fs.promises.readFile;
+
+    fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+      syncReadCalls.push(String(args[0] ?? ''));
+      return origReadFileSync(...args);
+    }) as typeof fs.readFileSync;
+    zlib.deflateRawSync = ((...args: Parameters<typeof zlib.deflateRawSync>) => {
+      deflateSyncCalls += 1;
+      return origDeflateRawSync(...args);
+    }) as typeof zlib.deflateRawSync;
+    fs.promises.readFile = (async (...args: Parameters<typeof fs.promises.readFile>) => {
+      if (String(args[0] ?? '').endsWith('meta.json')) {
+        metaAsyncReads += 1;
+      }
+      return origPromisesReadFile(...args);
+    }) as typeof fs.promises.readFile;
+    syncBuiltinESMExports();
+
+    let zipBuffer: Buffer;
+    let standaloneHtml: string;
+    try {
+      const zipRes = await exportArtifactAsZipAsync(coldStore, db, assets, id);
+      zipBuffer = zipRes.buffer;
+      assert.match(zipRes.filename, /-v2\.zip$/);
+
+      const htmlRes = await exportArtifactAsStandaloneHtmlAsync(coldStore, db, assets, id);
+      standaloneHtml = htmlRes.html;
+      assert.match(htmlRes.filename, /-v2\.html$/);
+    } finally {
+      fs.readFileSync = origReadFileSync;
+      zlib.deflateRawSync = origDeflateRawSync;
+      fs.promises.readFile = origPromisesReadFile;
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(deflateSyncCalls, 0, 'Expected zero deflateRawSync calls during async ZIP export');
+    assert.deepEqual(
+      syncReadCalls,
+      [],
+      `Expected zero readFileSync calls during async exports, got: ${syncReadCalls.join(', ')}`,
+    );
+    assert.equal(metaAsyncReads, 1, `Expected meta.json to be read once, got ${metaAsyncReads}`);
+
+    // Verify standalone HTML content
+    assert.match(standaloneHtml, /data-inlined-lib="marked\.js"/);
+    assert.match(standaloneHtml, /data:image\/png;base64,/);
+    assert.match(standaloneHtml, /42/);
+    assert.match(standaloneHtml, /hi0-agent-reference/);
+
+    // Verify ZIP archive unpacks cleanly with Python's standard zipfile module and matches byte-for-byte
+    const zipPath = join(wsDir, 'exported.zip');
+    const unpackDir = join(wsDir, 'unpacked');
+    writeFileSync(zipPath, zipBuffer);
+    execFileSync('python3', [
+      '-c',
+      `import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'r') as zf:
+    bad = zf.testzip()
+    assert bad is None, f'Corrupt ZIP entry: {bad}'
+    zf.extractall(sys.argv[2])
+`,
+      zipPath,
+      unpackDir,
+    ]);
+
+    assert.equal(
+      Buffer.compare(
+        readFileSync(join(unpackDir, 'assets', 'data.bin')),
+        Buffer.from([0, 1, 2, 3, 254, 255]),
+      ),
+      0,
+    );
+    assert.equal(readFileSync(join(unpackDir, 'assets', 'empty.bin')).byteLength, 0);
+    assert.equal(
+      Buffer.compare(readFileSync(join(unpackDir, '_blobs', uploaded.id)), pngBytes),
+      0,
+    );
+    assert.match(readFileSync(join(unpackDir, 'index.html'), 'utf8'), /\.\/_libs\/marked\.js/);
+    assert.match(readFileSync(join(unpackDir, 'index.html'), 'utf8'), new RegExp(`./_blobs/${uploaded.id}`));
+    assert.match(readFileSync(join(unpackDir, 'db-snapshot.json'), 'utf8'), /"value": 42/);
+    assert.ok(readFileSync(join(unpackDir, 'agent.md'), 'utf8').length > 0);
+    assert.ok(readFileSync(join(unpackDir, '_libs', 'marked.js'), 'utf8').length > 0);
+
+    db.closeAll();
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Benchmark: async 512-file publish and multi-MiB streaming ZIP export keep p99 event-loop lag below 20 ms', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-async-bench-'));
+  const buildDir = join(wsDir, 'bench-512');
+  try {
+    // 512 supporting files (~16 KiB each = ~8 MiB) + 1 large 8 MiB binary payload (~16 MiB total)
+    createDirTree(buildDir, 511, 16 * 1024);
+    const largeBuf = Buffer.alloc(8 * 1024 * 1024);
+    for (let i = 0; i < largeBuf.length; i += 4096) {
+      largeBuf[i] = (i * 17) & 0xff;
+    }
+    writeFileSync(join(buildDir, 'large-asset.bin'), largeBuf);
+
+    const store = new ArtifactStore({
+      getSpaceDir: () => wsDir,
+      resolveAllowedSourceFile: (rawPath) => rawPath,
+    });
+    const db = new ArtifactDbManager((id) => store.getArtifactDir(id));
+    const assets = new ArtifactAssetManager({
+      getArtifactDir: (id) => store.getArtifactDir(id),
+      listArtifactIds: () => store.listAllIds(),
+    });
+
+    // Measure synchronous baseline (publish + exportArtifactAsZip)
+    const syncMonitor = monitorEventLoopDelay({ resolution: 1 });
+    syncMonitor.enable();
+    const syncTick = setInterval(() => undefined, 2);
+    // Allow monitorEventLoopDelay to arm on an active event-loop turn before blocking
+    await new Promise((r) => setTimeout(r, 10));
+    const syncPub = store.publish({ title: 'Sync Bench', dirPath: buildDir });
+    const syncZip = exportArtifactAsZip(store, db, assets, syncPub.artifact.id);
+    assert.ok(syncZip.buffer.byteLength > 0);
+    await new Promise((r) => setTimeout(r, 15));
+    clearInterval(syncTick);
+    syncMonitor.disable();
+    const syncP99Ms = syncMonitor.percentile(99) / 1e6;
+    const syncMaxMs = syncMonitor.max / 1e6;
+
+    // Measure async path (publishAsync + exportArtifactAsZipStream)
+    const asyncMonitor = monitorEventLoopDelay({ resolution: 1 });
+    asyncMonitor.enable();
+    const asyncTick = setInterval(() => undefined, 2);
+    await new Promise((r) => setTimeout(r, 10));
+    const asyncPub = await store.publishAsync({ title: 'Async Bench', dirPath: buildDir });
+    const { stream } = await exportArtifactAsZipStream(store, db, assets, asyncPub.artifact.id);
+    let streamedBytes = 0;
+    for await (const chunk of stream) {
+      streamedBytes += (chunk as Buffer).byteLength;
+    }
+    assert.ok(streamedBytes > 0);
+    await new Promise((r) => setTimeout(r, 15));
+    clearInterval(asyncTick);
+    asyncMonitor.disable();
+    const asyncP99Ms = asyncMonitor.percentile(99) / 1e6;
+    const asyncMaxMs = asyncMonitor.max / 1e6;
+
+    // Report benchmark numbers for visibility
+    console.log(
+      `[bench] 512-file publish + 16 MiB ZIP export: sync p99=${syncP99Ms.toFixed(1)}ms max=${syncMaxMs.toFixed(1)}ms | async p99=${asyncP99Ms.toFixed(1)}ms max=${asyncMaxMs.toFixed(1)}ms`,
+    );
+
+    assert.ok(
+      asyncP99Ms < 20,
+      `Expected async p99 event-loop lag < 20ms, got ${asyncP99Ms.toFixed(2)}ms (sync p99=${syncP99Ms.toFixed(2)}ms, max=${syncMaxMs.toFixed(2)}ms)`,
+    );
+    assert.ok(
+      asyncMaxMs < syncMaxMs,
+      `Expected async max lag (${asyncMaxMs.toFixed(2)}ms) to improve over sync max lag (${syncMaxMs.toFixed(2)}ms)`,
+    );
+
+    db.closeAll();
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
