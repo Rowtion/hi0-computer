@@ -565,3 +565,54 @@ test('SpiritOrbDock wraps unrevealed satellite triggers in InertLayer and reveal
   assert.match(stageCss, /\.hi0-spirit-orb-cluster:focus-within\s+\.hi0-spirit-orb-kbd-trigger/);
   assert.match(stageCss, /\.hi0-spirit-orb-kbd-trigger:focus-visible/);
 });
+
+test('Hi0WorkspaceStrip applies InertLayer attributes when receded and clears them when active', async () => {
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const taskDesktops = [
+    {
+      id: 'task_inert_1',
+      agentId: 'default',
+      title: 'Workspace Task',
+      status: 'running' as const,
+      provider: 'gemini' as const,
+      model: 'gemini-3-pro',
+      createdAt: 1_766_000_000_000,
+      updatedAt: 1_766_000_001_000,
+      sessionKind: 'task' as const,
+      desktopSlot: 1,
+    },
+  ];
+
+  const recededHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: true,
+      activeDesktopId: 'task_inert_1',
+      taskDesktops,
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(
+    recededHtml,
+    /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*data-receded="true"[^>]*inert=""[^>]*aria-hidden="true"/,
+  );
+
+  const activeHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      receded: false,
+      activeDesktopId: 'task_inert_1',
+      taskDesktops,
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.match(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"/);
+  assert.doesNotMatch(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*\binert\b/);
+  assert.doesNotMatch(activeHtml, /<div\b[^>]*class="hi0-workspace-strip-host"[^>]*aria-hidden="true"/);
+});
