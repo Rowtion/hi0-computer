@@ -4068,7 +4068,17 @@ export function App() {
   const companionSide: 'left' | 'right' =
     desktopCustom.shellStyle.edge === 'right' ? 'left' : 'right';
 
-  const mainRunningTaskForStrip = companionSession ?? null;
+  const mainRunningTaskForStrip = useMemo(() => {
+    if (!companionSession) return null;
+    if (
+      companionSession.status === 'running' ||
+      companionSession.status === 'waiting_human' ||
+      companionSession.status === 'waiting_question'
+    ) {
+      return companionSession;
+    }
+    return null;
+  }, [companionSession]);
 
   const workspaceStripVisible =
     !embedMode &&
@@ -4650,6 +4660,8 @@ export function App() {
                   artifactThumbUrlsBySessionId={artifactThumbUrlsBySessionId}
                   streamingBySession={streamingBySessionForSidebar}
                   heartbeatsBySession={managedAgent.heartbeatsBySession}
+                  activityEntries={activityEntries}
+                  liveHierarchies={liveHierarchies}
                   wallpaperUrl={shownWallpaper?.url ?? null}
                   onSelectDesktop={handleSelectDesktop}
                   onCloseTaskDesktop={handleCloseTaskDesktop}
@@ -4657,6 +4669,8 @@ export function App() {
                   onAnswerQuestion={(requestId, answers, action, sid) =>
                     managedActions.answerQuestion(requestId, answers, action, sid)
                   }
+                  onOpenOutput={(path) => void handleOpenWorkspaceOutput(path)}
+                  onExpandActivity={() => openNativeApp('activity')}
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
                 />

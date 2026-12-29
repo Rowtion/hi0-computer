@@ -153,6 +153,75 @@ test('Hi0WorkspaceStrip renders serene idle Dynamic Island + left switcher orb o
   assert.match(idleHtml, /data-mission-control-trigger="true"/);
   assert.match(idleHtml, /data-execution-flow-trigger="true"/);
 
+  // Expanding the serene Dynamic Island on idle Home shows clean empty execution log (never fake chat summary)
+  const idleExpandedHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+      onExpandActivity: () => undefined,
+      initialFlowPopoverOpen: true,
+    }),
+  );
+  assert.match(idleExpandedHtml, /hi0-execution-popover__empty/);
+  assert.doesNotMatch(idleExpandedHtml, /data-terminal-summary="true"/);
+
+  // Expanding with real liveHierarchies renders the authentic 4-tier ActivityTimeline
+  const withTimelineHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      liveHierarchies: [
+        {
+          client: 'hi0-builtin',
+          userDisplayName: 'Hi0',
+          traceId: 'trace-auto-1',
+          traceTitle: 'Daily Brief Sync',
+          traceSource: 'declared',
+          turnId: 'turn-1',
+          turnIndex: 1,
+          turnTitle: 'Collecting morning updates',
+          turnStatus: 'running',
+          turnStartedAt: 1_766_000_000_000,
+          turnElapsedMs: 4_200,
+          activePhaseId: 'ph-1',
+          stepCount: 2,
+          phases: [
+            {
+              id: 'ph-1',
+              index: 0,
+              title: 'Scanning sources',
+              kind: 'browse',
+              groupKey: 'browse:0',
+              source: 'declared',
+              status: 'running',
+              startedAt: 1_766_000_000_000,
+              finishedAt: 1_766_000_004_200,
+              elapsedMs: 4_200,
+              stepCount: 2,
+              stepSeqs: [1, 2],
+              targets: [],
+              outputs: [],
+            },
+          ],
+        },
+      ],
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+      onExpandActivity: () => undefined,
+      initialFlowPopoverOpen: true,
+    }),
+  );
+  assert.match(withTimelineHtml, /hi0-hier/);
+  assert.match(withTimelineHtml, /Scanning sources/);
+
   const runningTask = makeTaskDesktop({
     id: 'task_run',
     title: '暗夜幸存者',

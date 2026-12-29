@@ -17,12 +17,14 @@ import {
   ChevronDown,
   Home,
   LayoutGrid,
+  Maximize2,
   Plus,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
 import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/protocol';
+import { ActivityTimeline } from '../agent-island/ActivityTimeline';
 import {
   MorphingLabel,
   PixelStatusMatrix,
@@ -30,11 +32,13 @@ import {
   resolvePixelVariantForPhase,
   type PixelStatusVariant,
 } from '../agent-island/MotionPrimitives';
+import { MacScrollArea } from '../components/MacScrollArea';
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
 import { useDocumentTheme } from '../lib/use-document-theme';
+import type { LiveActivityEntry, LiveActivityHierarchy } from '../types/activity';
 import { Button, ChromeButton, InertLayer } from '../ui';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -169,6 +173,9 @@ export interface Hi0WorkspaceStripProps {
   artifactThumbUrlsBySessionId?: ReadonlyMap<string, string>;
   streamingBySession?: Readonly<Record<string, ManagedStreamingTurnState | null | undefined>>;
   heartbeatsBySession?: Readonly<Record<string, ManagedTurnHeartbeat | null | undefined>>;
+  /** Real 4-tier live execution entries & hierarchies rendered via original ActivityTimeline. */
+  activityEntries?: readonly LiveActivityEntry[];
+  liveHierarchies?: readonly LiveActivityHierarchy[];
   wallpaperUrl?: string | null;
   onSelectDesktop: (desktopId: 'home' | string) => void;
   onCloseTaskDesktop: (sessionId: string) => void;
@@ -179,6 +186,8 @@ export interface Hi0WorkspaceStripProps {
     action?: 'answered' | 'declined',
     sessionId?: string,
   ) => void | Promise<unknown>;
+  onOpenOutput?: (path: string) => void;
+  onExpandActivity?: () => void;
   onNewTask?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
   initialFlowPopoverOpen?: boolean;
@@ -206,11 +215,15 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   artifactThumbUrlsBySessionId,
   streamingBySession,
   heartbeatsBySession,
+  activityEntries,
+  liveHierarchies,
   wallpaperUrl,
   onSelectDesktop,
   onCloseTaskDesktop,
   onCancelTask,
   onAnswerQuestion,
+  onOpenOutput,
+  onExpandActivity,
   onNewTask,
   onPopoverOpenChange,
   initialFlowPopoverOpen = false,
@@ -408,26 +421,46 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     resolvedFlowTask && isFlowActive
       ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
       : '';
+  const runningHierarchy = liveHierarchies?.find((h) => h.turnStatus === 'running') ?? null;
+  const runningHierarchyPhase = runningHierarchy
+    ? (runningHierarchy.phases.find((p) => p.id === runningHierarchy.activePhaseId) ??
+        runningHierarchy.phases[runningHierarchy.phases.length - 1] ??
+        null)
+    : null;
+  const runningHierarchyLabel =
+    runningHierarchyPhase?.title ||
+    runningHierarchy?.turnTitle ||
+    runningHierarchy?.traceTitle ||
+    null;
+  const isAnyWorking = Boolean(
+    isFlowActive || activeExternalDesktop?.status === 'running' || runningHierarchy,
+  );
   const isEmptyIdleHome =
-    !isFlowActive && taskDesktops.length === 0 && externalDesktops.length === 0;
+    !isAnyWorking && taskDesktops.length === 0 && externalDesktops.length === 0;
   const flowPillLabel = activeExternalDesktop
     ? activeExternalDesktop.status === 'running'
-      ? translate('workspaceStrip.runningLabel')
+      ? runningHierarchyLabel || translate('workspaceStrip.runningLabel')
       : translate('workspaceStrip.flowIdleLabel')
-    : isEmptyIdleHome
-      ? t('drawer.state.hi0Ready')
-      : flowStatus
-        ? isFlowActive
-          ? flowPhaseLabel
-          : flowStatus.shortLabel
-        : t('drawer.state.hi0Ready');
+    : isFlowActive
+      ? flowPhaseLabel
+      : runningHierarchyLabel
+        ? runningHierarchyLabel
+        : isEmptyIdleHome
+          ? t('drawer.state.hi0Ready')
+          : flowStatus
+            ? flowStatus.shortLabel
+            : t('drawer.state.hi0Ready');
   const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
   const flowSteps = isFlowActive
     ? collapseExecutionFlowSteps(flowStreaming?.tools ?? [], translate, 6)
     : [];
   const flowTerminalPreview =
-    resolvedFlowTask && !isFlowActive ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '') : '';
+    resolvedFlowTask && (flowStatus?.key === 'error' || flowStatus?.key === 'cancelled')
+      ? (resolvedFlowTask.lastMessagePreview?.trim() ?? '')
+      : '';
+  const hasRealTimeline = Boolean(liveHierarchies && liveHierarchies.length > 0);
+  const isErrorOrCancelled = flowStatus?.key === 'error' || flowStatus?.key === 'cancelled';
   const totalSpacesCount = 1 + taskDesktops.length + externalDesktops.length;
 
   // Compact desktop tag inside the Dynamic Island (e.g. "2048" or "Claude Code")
@@ -449,7 +482,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     ? 'alert'
     : resolvedFlowDotStatus === 'error'
       ? 'error'
-      : isFlowActive || activeExternalDesktop?.status === 'running'
+      : isAnyWorking
         ? 'working'
         : 'ready';
 
@@ -457,11 +490,13 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     !effectiveFlowPopoverOpen &&
     islandVisualState === 'ready';
 
-  const islandPixelVariant = resolveIslandPixelVariant(
-    flowStreaming,
-    resolvedFlowTask?.status ?? (activeExternalDesktop?.status === 'running' ? 'running' : null),
-  );
-  const showPixelMatrix = isFlowActive || activeExternalDesktop?.status === 'running';
+  const islandPixelVariant = runningHierarchyPhase
+    ? resolvePixelVariantForPhase(runningHierarchyPhase.kind)
+    : resolveIslandPixelVariant(
+        flowStreaming,
+        resolvedFlowTask?.status ?? (isAnyWorking ? 'running' : null),
+      );
+  const showPixelMatrix = isAnyWorking;
   const showInlineStop = Boolean(
     isFlowActive && !isWaitingHuman && !activeExternalDesktop && resolvedFlowTask && onCancelTask,
   );
@@ -605,7 +640,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                               <Bot size={13} strokeWidth={1.9} aria-hidden="true" />
                             )}
                           </span>
-                        ) : isFlowActive && !isWaitingHuman ? (
+                        ) : isAnyWorking && !isWaitingHuman ? (
                           <span
                             className="hi0-di-island__avatar"
                             data-working="true"
@@ -777,6 +812,20 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           </span>
                         ) : null}
 
+                        {onExpandActivity ? (
+                          <ChromeButton
+                            className="hi0-di-island__close-btn"
+                            aria-label={t('catalog.app.activity' as never)}
+                            title={t('catalog.app.activity' as never)}
+                            onClick={() => {
+                              setFlowPopoverOpen(false);
+                              onExpandActivity();
+                            }}
+                          >
+                            <Maximize2 size={12} strokeWidth={2.1} aria-hidden="true" />
+                          </ChromeButton>
+                        ) : null}
+
                         <ChromeButton
                           className="hi0-di-island__close-btn"
                           aria-label={t('common.close')}
@@ -795,7 +844,37 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       </div>
                     ) : null}
 
-                    {isFlowActive ? (
+                    {isErrorOrCancelled && flowStatus ? (
+                      <div className="hi0-execution-popover__summary" data-terminal-summary="true">
+                        <p className="hi0-execution-popover__summary-text">
+                          {flowStatus.terminalSummary}
+                        </p>
+                        {flowTerminalPreview ? (
+                          <p className="hi0-execution-popover__summary-preview">
+                            {flowTerminalPreview}
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : hasRealTimeline && liveHierarchies ? (
+                      <MacScrollArea
+                        className="hi0-di-island__timeline-scroll"
+                        onWheel={(ev) => ev.stopPropagation()}
+                      >
+                        <ActivityTimeline
+                          variant="compact"
+                          hierarchies={liveHierarchies}
+                          entries={activityEntries}
+                          onOpenRun={() => {
+                            setFlowPopoverOpen(false);
+                            onExpandActivity?.();
+                          }}
+                          onOpenOutput={(path) => {
+                            setFlowPopoverOpen(false);
+                            onOpenOutput?.(path);
+                          }}
+                        />
+                      </MacScrollArea>
+                    ) : isFlowActive ? (
                       <>
                         <p className="hi0-execution-popover__phase">{flowPhaseLabel}</p>
 
@@ -827,17 +906,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                           </ol>
                         ) : null}
                       </>
-                    ) : flowStatus ? (
-                      <div className="hi0-execution-popover__summary" data-terminal-summary="true">
-                        <p className="hi0-execution-popover__summary-text">
-                          {flowStatus.terminalSummary}
-                        </p>
-                        {flowTerminalPreview ? (
-                          <p className="hi0-execution-popover__summary-preview">
-                            {flowTerminalPreview}
-                          </p>
-                        ) : null}
-                      </div>
                     ) : (
                       <p className="hi0-execution-popover__empty">
                         {translate('workspaceStrip.flowEmptySteps')}

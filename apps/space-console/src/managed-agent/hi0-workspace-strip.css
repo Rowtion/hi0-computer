@@ -288,8 +288,8 @@
 /* True In-Place Expanded Morphed Card State */
 .hi0-workspace-strip[data-open='true'] {
   height: auto;
-  width: min(460px, calc(100vw - 148px));
-  max-width: min(460px, calc(100vw - 148px));
+  width: min(500px, calc(100vw - 120px));
+  max-width: min(500px, calc(100vw - 120px));
   border-radius: var(--md-sys-shape-corner-xl);
   opacity: 1;
 }
@@ -751,12 +751,15 @@
   flex-shrink: 0;
 }
 
+.hi0-di-island__timeline-scroll {
+  max-height: min(56vh, 420px);
+  overscroll-behavior: contain;
+}
+
 .hi0-execution-popover__empty {
   margin: 0;
-  padding: 8px 10px;
-  border-radius: var(--md-sys-shape-corner-md);
-  background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border-subtle);
+  padding: 18px 12px;
+  text-align: center;
   font-size: 12px;
   color: var(--hi0-ink-secondary);
 }
