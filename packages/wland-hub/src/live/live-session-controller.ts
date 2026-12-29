@@ -2160,6 +2160,8 @@ export async function runLiveClientSession(
 
   const resetSessionState = (): void => {
     rollingOutputByQuery.clear();
+    suppressedRefusalQueryIds.clear();
+    muteNextReplyAudio = false;
     latestUserSpeechTranscript = '';
     transcriptDeduper.reset();
     clearPartialDirectionTimer();
@@ -2723,6 +2725,8 @@ export async function runLiveClientSession(
     switch (ev.type) {
       case 'audio.ready': {
         upstreamReadyLogged = true;
+        muteNextReplyAudio = false;
+        suppressedRefusalQueryIds.clear();
         sendClientJson({
           type: 'live.ready',
           sessionId: activeSessionId,
@@ -3279,6 +3283,7 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.turn_idle': {
+        muteNextReplyAudio = false;
         sendClientJson({
           type: 'live.turn_idle',
           sessionId: activeSessionId,

@@ -10313,4 +10313,509 @@ describe('/api/managed/live authenticated loopback WebSocket bridge', () => {
     assert.equal(lastMsgB?.text, 'Check system status');
     wsB.close();
   });
+
+  it('clears muteNextReplyAudio on audio.turn_idle after muted text.input so subsequent system-triggered replies deliver transcript and audio', async () => {
+    const baseDir = makeTempDir('hub-mute-turn-idle');
+    const workspaceDir = makeTempDir('ws-mute-turn-idle');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_turn_idle',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteTurnIdleTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // 1. Send a muted text.input turn and verify its audio is suppressed while transcript arrives
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Silent status check', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Silent status check'),
+      2_000,
+      'muted text.input echoed',
+    );
+
+    const mutedAudio = Buffer.alloc(640, 0x11).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: mutedAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_muted_1', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_muted_1', text: 'Silent reply.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_muted_1' });
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle emitted after muted turn',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === mutedAudio),
+      false,
+      'audio.output during muted text.input turn must be dropped',
+    );
+
+    // 2. Subsequent system-triggered reply after live.turn_idle must deliver both transcript.output and audio.output
+    const alertAudio = Buffer.alloc(640, 0x22).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: alertAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_alert_2', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_alert_2', text: 'Background task finished.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_alert_2' });
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some((m) => m.type === 'audio.output' && m.data === alertAudio) &&
+        browserMsgs.some(
+          (m) =>
+            m.type === 'transcript.output' &&
+            m.final === true &&
+            String(m.text).includes('Background task finished.'),
+        ),
+      2_000,
+      'audio.output and transcript.output delivered after live.turn_idle',
+    );
+  });
+
+  it('clears muteNextReplyAudio on session.switch to another non-task session', async () => {
+    const baseDir = makeTempDir('hub-mute-switch');
+    const workspaceDir = makeTempDir('ws-mute-switch');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_switch',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteSwitchTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const sessionA = hub.managedAgentHost.createSession({ title: 'Session A', sessionKind: 'main' });
+    const sessionB = hub.managedAgentHost.createSession({ title: 'Session B', sessionKind: 'main' });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(
+      `ws://127.0.0.1:${hub.port}/api/managed/live?sessionId=${encodeURIComponent(sessionA.id)}`,
+      {
+        headers: {
+          Origin: `http://127.0.0.1:${hub.port}`,
+          Authorization: `Bearer ${hub.sessionToken}`,
+        },
+      },
+    );
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // Send muted text.input in session A without emitting audio.turn_idle
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Quiet note in A', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Quiet note in A'),
+      2_000,
+      'muted text.input echoed in session A',
+    );
+
+    // Switch to non-task session B -> resetSessionState() must clear muteNextReplyAudio
+    clientWs.send(JSON.stringify({ type: 'session.switch', sessionId: sessionB.id }));
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'session.switched' && m.sessionId === sessionB.id),
+      2_000,
+      'session.switched to session B',
+    );
+
+    const switchedAudio = Buffer.alloc(640, 0x33).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: switchedAudio });
+
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'audio.output' && m.sessionId === sessionB.id && m.data === switchedAudio,
+        ),
+      2_000,
+      'audio.output delivered immediately after session.switch',
+    );
+  });
+
+  it('keeps trailing refusal audio muted across audio.barge_in until audio.turn_idle, then resumes audio on the next turn', async () => {
+    const baseDir = makeTempDir('hub-mute-refusal');
+    const workspaceDir = makeTempDir('ws-mute-refusal');
+    let upstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: 'v1_mute_refusal',
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteRefusalTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(upstreamSock),
+      2_500,
+      'live.ready',
+    );
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      assert.ok(upstreamSock, 'upstreamSock must be connected');
+      upstreamSock.send(JSON.stringify(payload));
+    };
+
+    // 1. Trigger a Tier-0 local reflex ("open settings") so lastLocalOrSidecarActionAt is recorded
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_user_open', source: 'user' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_user_open', text: 'open settings' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_user_open' });
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) => m.type === 'transcript.input' && m.final === true && String(m.text).includes('open settings'),
+        ),
+      2_000,
+      'user reflex transcript received',
+    );
+    // Give the async Tier-0 actionArbiter.execute() microtask a tick to record onLocalActionReceipt
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 2. Upstream emits a contradictory refusal -> controller sets muteNextReplyAudio = true and calls interruptOutput() (emitting audio.barge_in)
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_refusal_1', source: 'model' });
+    sendUpstream({
+      event_type: 'output.transcript.delta',
+      transcript_id: 'tr_refusal_1',
+      text: "I can't open settings, please open settings yourself.",
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.barge_in'),
+      2_000,
+      'audio.barge_in emitted by refusal suppression',
+    );
+
+    // 3. Trailing refusal audio arriving AFTER audio.barge_in but BEFORE audio.turn_idle must still be dropped
+    const trailingRefusalAudio = Buffer.alloc(640, 0x44).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: trailingRefusalAudio });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_refusal_1' });
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle emitted after suppressed refusal turn',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === trailingRefusalAudio),
+      false,
+      'trailing refusal audio arriving before audio.turn_idle must be dropped even after audio.barge_in',
+    );
+
+    // 4. Next turn after audio.turn_idle must play audio normally
+    const nextTurnAudio = Buffer.alloc(640, 0x55).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: nextTurnAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === nextTurnAudio),
+      2_000,
+      'audio.output delivered on next turn after refusal turn_idle',
+    );
+  });
+
+  it('clears muteNextReplyAudio on upstream reconnect audio.ready while preserving persistent audio.mute_output across lifecycle boundaries', async () => {
+    const baseDir = makeTempDir('hub-mute-reconnect');
+    const workspaceDir = makeTempDir('ws-mute-reconnect');
+    let upstreamConnections = 0;
+    let activeUpstreamSock: WebSocket | null = null;
+
+    const upstreamHttp = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamHttp });
+    upstreamWss.on('connection', (sock) => {
+      upstreamConnections += 1;
+      activeUpstreamSock = sock;
+      sock.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (parsed.event_type === 'interaction.create') {
+          sock.send(
+            JSON.stringify({
+              interaction_id: `v1_mute_recon_${upstreamConnections}`,
+              event_type: 'interaction.created',
+            }),
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((r) => upstreamHttp.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamHttp.address() as AddressInfo).port;
+    closers.push(
+      () =>
+        new Promise<void>((r) => {
+          upstreamWss.close(() => upstreamHttp.close(() => r()));
+        }),
+    );
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      hostBrowser: null,
+    });
+    closers.push(() => hub.close());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyMuteReconnectTestKey_001',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const browserMsgs: Record<string, unknown>[] = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${hub.port}/api/managed/live`, {
+      headers: {
+        Origin: `http://127.0.0.1:${hub.port}`,
+        Authorization: `Bearer ${hub.sessionToken}`,
+      },
+    });
+    closers.push(async () => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+    clientWs.on('message', (raw) => {
+      browserMsgs.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.ready') && Boolean(activeUpstreamSock),
+      2_500,
+      'initial live.ready',
+    );
+    const getUpstream = (): WebSocket => {
+      assert.ok(activeUpstreamSock, 'activeUpstreamSock must be connected');
+      return activeUpstreamSock;
+    };
+    const sendUpstream = (payload: Record<string, unknown>): void => {
+      getUpstream().send(JSON.stringify(payload));
+    };
+
+    // 1. Set muteNextReplyAudio via muted text.input, then drop upstream socket to trigger reconnect -> audio.ready
+    clientWs.send(
+      JSON.stringify({ type: 'text.input', text: 'Muted before reconnect', muteReplyAudio: true }),
+    );
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'transcript.input' && m.text === 'Muted before reconnect'),
+      2_000,
+      'muted text.input echoed before reconnect',
+    );
+
+    getUpstream().close(1011, 'Transient upstream drop');
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 2,
+      3_000,
+      'second live.ready after upstream reconnect',
+    );
+
+    const postReconnectAudio = Buffer.alloc(640, 0x66).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: postReconnectAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === postReconnectAudio),
+      2_000,
+      'audio.output delivered after reconnect audio.ready cleared muteNextReplyAudio',
+    );
+
+    // 2. Enable persistent muteAudioOutput via audio.mute_output(muted: true) -> must remain blocked across turn_idle and reconnect
+    clientWs.send(JSON.stringify({ type: 'audio.mute_output', muted: true }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    sendUpstream({ event_type: 'interaction.status_update', status: 'idle' });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'live.turn_idle'),
+      2_000,
+      'live.turn_idle while persistently muted',
+    );
+
+    getUpstream().close(1011, 'Second transient drop while persistently muted');
+    await waitForCondition(
+      () => browserMsgs.filter((m) => m.type === 'live.ready').length >= 3,
+      3_000,
+      'third live.ready after reconnect while persistently muted',
+    );
+
+    const blockedPersistentAudio = Buffer.alloc(640, 0x77).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: blockedPersistentAudio });
+    sendUpstream({ event_type: 'output.transcript.start', transcript_id: 'tr_persist_1', source: 'model' });
+    sendUpstream({ event_type: 'output.transcript.delta', transcript_id: 'tr_persist_1', text: 'Muted while user muted output.' });
+    sendUpstream({ event_type: 'output.transcript.stop', transcript_id: 'tr_persist_1' });
+    await waitForCondition(
+      () =>
+        browserMsgs.some(
+          (m) =>
+            m.type === 'transcript.output' &&
+            m.final === true &&
+            String(m.text).includes('Muted while user muted output.'),
+        ),
+      2_000,
+      'transcript delivered while persistently muted',
+    );
+    assert.equal(
+      browserMsgs.some((m) => m.type === 'audio.output' && m.data === blockedPersistentAudio),
+      false,
+      'persistent audio.mute_output(muted: true) must still block audio.output after turn_idle and audio.ready',
+    );
+
+    // 3. Unmute via audio.mute_output(muted: false) -> audio.output resumes
+    clientWs.send(JSON.stringify({ type: 'audio.mute_output', muted: false }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    const unmutedAudio = Buffer.alloc(640, 0x88).toString('base64');
+    sendUpstream({ event_type: 'output.audio.append', data: unmutedAudio });
+    await waitForCondition(
+      () => browserMsgs.some((m) => m.type === 'audio.output' && m.data === unmutedAudio),
+      2_000,
+      'audio.output resumed after audio.mute_output(muted: false)',
+    );
+  });
 });
