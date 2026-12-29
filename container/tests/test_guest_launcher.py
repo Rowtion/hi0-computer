@@ -1993,6 +1993,52 @@ Exec={plain_bin} --foo %U
         self.assertFalse(hasattr(hi0_guest, "cdp_bridge"))
         self.assertFalse(hasattr(hi0_guest, "CdpPipeClient"))
 
+        expected_exports = {
+            "DEFAULT_THEMES_DIR",
+            "DEV_TUNNEL_IDLE_TIMEOUT_SEC",
+            "LOCAL_THEMES_DIR",
+            "PROC_NET_TCP_PATHS",
+            "_ATSPI_ERRORS",
+            "AtspiBridge",
+            "AtspiBridgeError",
+            "_atspi_app_matches",
+            "_atspi_title_matches",
+            "_is_allowed_dev_port",
+            "_map_inodes_to_processes",
+            "_parse_proc_net_listen_inodes",
+            "_relay_bidirectional_sockets",
+            "apply_theme",
+            "discover_dev_ports",
+            "launcher_attr",
+            "set_launcher_attr",
+        }
+        self.assertEqual(set(hi0_guest.__all__), expected_exports)
+        self.assertEqual(len(hi0_guest.__all__), len(expected_exports))
+        self.assertEqual(
+            set(hi0_guest.__all__),
+            set(hi0_guest._LAZY_EXPORTS) | {"launcher_attr", "set_launcher_attr"},
+        )
+        removed_private_helpers = (
+            "_ATSPI_ALIAS_GROUPS",
+            "_ATSPI_REVERSE_DNS_TLDS",
+            "_atspi_candidate_tokens",
+            "_normalize_atspi_title",
+            "_normalize_atspi_token",
+            "_strip_atspi_suffixes",
+            "_DEV_PORT_RESERVED",
+            "_parse_proc_net_bind_ip",
+            "_slugify_dev_alias",
+            "_copy_theme_asset",
+            "_discover_foot_ptys",
+            "_parse_foot_osc_palette",
+            "_resolve_theme_asset",
+            "_sync_foot_ptys_osc",
+            "_update_gtk_ini_dark",
+        )
+        for attr in removed_private_helpers:
+            self.assertNotIn(attr, hi0_guest.__all__)
+            self.assertFalse(hasattr(hi0_guest, attr))
+
     @staticmethod
     def _make_atspi_stubs():
         class FakeState:
