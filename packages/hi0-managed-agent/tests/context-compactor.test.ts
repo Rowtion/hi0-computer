@@ -4,6 +4,7 @@ import {
   buildStructuredCompactionSummary,
   formatCompactionHandoffBlock,
   shouldProactivelyRotateEpoch,
+  shouldScheduleBackgroundPreCompaction,
 } from '../src/context-compactor.js';
 import { ManagedSessionStore } from '../src/session-store.js';
 
@@ -61,6 +62,78 @@ describe('context-compactor (Hermes 7-section compaction & epoch rotation)', () 
         idleMs: 45 * 60_000,
       }),
       { rotate: true, reason: 'stale_images' },
+    );
+  });
+
+  it('schedules background pre-compaction ahead of visual tokens, text tokens, turn_count, and stale_images triggers', () => {
+    // Below all pre-compaction watermarks -> do not schedule
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 9,
+        lastTurnPromptTokens: 27_999,
+        epochImageStepCount: 3,
+      }),
+      { schedule: false },
+    );
+
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 9,
+        lastTurnPromptTokens: 83_999,
+        epochImageStepCount: 0,
+      }),
+      { schedule: false },
+    );
+
+    // Visual token watermark (28,000 default = 70% of 40,000)
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 2,
+        lastTurnPromptTokens: 28_000,
+        epochImageStepCount: 1,
+      }),
+      { schedule: true, reason: 'visual_prompt_tokens' },
+    );
+
+    // Text token watermark (84,000 default = 70% of 120,000)
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 3,
+        lastTurnPromptTokens: 84_000,
+        epochImageStepCount: 0,
+      }),
+      { schedule: true, reason: 'prompt_tokens' },
+    );
+
+    // Smaller context window (64K * 0.5 = 32K -> 70% = 22,400)
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 2,
+        lastTurnPromptTokens: 22_400,
+        epochImageStepCount: 0,
+        modelContextWindow: 64_000,
+      }),
+      { schedule: true, reason: 'prompt_tokens' },
+    );
+
+    // Approaching 12-turn rotation limit (at least 10 turns)
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 10,
+        lastTurnPromptTokens: 12_000,
+        epochImageStepCount: 0,
+      }),
+      { schedule: true, reason: 'turn_count' },
+    );
+
+    // Image step count reaching 4 prepares ahead of 30-minute stale_images trigger
+    assert.deepEqual(
+      shouldScheduleBackgroundPreCompaction({
+        epochTurnCount: 4,
+        lastTurnPromptTokens: 15_000,
+        epochImageStepCount: 4,
+      }),
+      { schedule: true, reason: 'stale_images' },
     );
   });
 

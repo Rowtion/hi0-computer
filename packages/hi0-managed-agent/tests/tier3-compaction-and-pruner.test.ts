@@ -250,6 +250,165 @@ test('Tier 3: BackgroundPreCompactor guards against in-flight invalidation, out-
   }
 });
 
+test('Tier 3: BackgroundPreCompactor coalesces in-flight jobs within budget, bounds slow misses, respects invalidate() during wait, and retains summaries past 30m idle', async () => {
+  const makeMsg = (sessionId: string, seq: number, text: string) => ({
+    seq,
+    message: {
+      id: `${sessionId}-m${seq}`,
+      sessionId,
+      role: (seq % 2 === 1 ? 'user' : 'assistant') as 'user' | 'assistant',
+      text,
+      createdAt: seq * 1_000,
+    },
+  });
+
+  // 1. Coalesces an in-flight job that completes within takeReadyTimeoutMs
+  {
+    const compactor = new BackgroundPreCompactor({
+      takeReadyTimeoutMs: 150,
+      guardTimeoutMs: 60,
+      staleGuardHook: async () => ({ stale: false }),
+    });
+    const expectedSummary =
+      '## Goal & Active Topics\n- Coalesced in-flight LLM continuity summary covering recent progress.';
+    void compactor.schedule('s-coalesce', {
+      mode: 'standard',
+      messages: [makeMsg('s-coalesce', 1, 'Turn 1'), makeMsg('s-coalesce', 2, 'Reply 1')],
+      llmSummarize: () =>
+        new Promise<string>((resolve) => {
+          setTimeout(() => resolve(expectedSummary), 30);
+        }),
+    });
+
+    assert.equal(compactor.hasReady('s-coalesce'), false);
+    const t0 = performance.now();
+    const outcome = await compactor.takeReady('s-coalesce', 2);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(outcome.hit, true);
+    assert.equal(outcome.result?.source, 'auxiliary_llm');
+    assert.equal(outcome.result?.summary, expectedSummary);
+    assert.ok(elapsedMs < 150, `Expected coalesced takeReady <150ms, took ${elapsedMs.toFixed(1)}ms`);
+  }
+
+  // 2. Returns a bounded miss when an in-flight job exceeds takeReadyTimeoutMs
+  {
+    const compactor = new BackgroundPreCompactor({
+      takeReadyTimeoutMs: 45,
+    });
+    let resolveSlow!: (summary: string) => void;
+    const slowJob = compactor.schedule('s-slow', {
+      mode: 'standard',
+      messages: [makeMsg('s-slow', 1, 'Turn 1'), makeMsg('s-slow', 2, 'Reply 1')],
+      llmSummarize: () =>
+        new Promise<string>((resolve) => {
+          resolveSlow = resolve;
+        }),
+    });
+
+    const t0 = performance.now();
+    const outcome = await compactor.takeReady('s-slow', 2);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(outcome.hit, false);
+    assert.equal(outcome.staleReason, 'inflight_timeout');
+    assert.ok(elapsedMs < 150, `Expected bounded miss <150ms, took ${elapsedMs.toFixed(1)}ms`);
+
+    // Clean up pending promise
+    resolveSlow('## Goal & Active Topics\n- Eventually finished after timeout.');
+    await slowJob;
+  }
+
+  // 3. Respects invalidate() called while takeReady is waiting on an in-flight job
+  {
+    const compactor = new BackgroundPreCompactor({
+      takeReadyTimeoutMs: 150,
+    });
+    let resolveInflight!: (summary: string) => void;
+    const job = compactor.schedule('s-inv-wait', {
+      mode: 'standard',
+      messages: [makeMsg('s-inv-wait', 1, 'Turn 1'), makeMsg('s-inv-wait', 2, 'Reply 1')],
+      llmSummarize: () =>
+        new Promise<string>((resolve) => {
+          resolveInflight = resolve;
+        }),
+    });
+
+    const takePromise = compactor.takeReady('s-inv-wait', 2);
+    setTimeout(() => {
+      compactor.invalidate('s-inv-wait');
+    }, 15);
+
+    const t0 = performance.now();
+    const outcome = await takePromise;
+    const elapsedMs = performance.now() - t0;
+    assert.equal(outcome.hit, false);
+    assert.equal(outcome.staleReason, 'invalidated');
+    assert.ok(
+      elapsedMs < 120,
+      `Expected invalidate() to unblock coalesced wait promptly, took ${elapsedMs.toFixed(1)}ms`,
+    );
+
+    // Resolving the invalidated job afterwards must not repopulate readyBySession
+    resolveInflight('## Goal & Active Topics\n- Superseded summary after invalidation.');
+    assert.equal(await job, null);
+    assert.equal(compactor.hasReady('s-inv-wait'), false);
+  }
+
+  // 4. Rejects an in-flight job immediately when its targetSeq lags behind currentLatestSeq by > maxSeqLag
+  {
+    const compactor = new BackgroundPreCompactor({
+      maxSeqLag: 2,
+      takeReadyTimeoutMs: 150,
+    });
+    let resolveLag!: (summary: string) => void;
+    const job = compactor.schedule('s-lag', {
+      mode: 'standard',
+      messages: [makeMsg('s-lag', 1, 'Turn 1'), makeMsg('s-lag', 2, 'Reply 1')],
+      llmSummarize: () =>
+        new Promise<string>((resolve) => {
+          resolveLag = resolve;
+        }),
+    });
+
+    const t0 = performance.now();
+    const outcome = await compactor.takeReady('s-lag', 6);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(outcome.hit, false);
+    assert.equal(outcome.staleReason, 'inflight_seq_lag_4');
+    assert.ok(elapsedMs < 50, `Expected immediate seq-lag miss, took ${elapsedMs.toFixed(1)}ms`);
+
+    resolveLag('## Goal & Active Topics\n- Lagging summary.');
+    await job;
+  }
+
+  // 5. Default retention exceeds the 30-minute stale_images idle window (60-minute default)
+  {
+    let clockMs = 1_000_000;
+    const compactor = new BackgroundPreCompactor({
+      now: () => clockMs,
+    });
+    await compactor.schedule('s-idle', {
+      mode: 'standard',
+      messages: [makeMsg('s-idle', 1, 'Inspect chart'), makeMsg('s-idle', 2, 'Done')],
+    });
+
+    // Advance 35 minutes (past 30-minute stale_images threshold, within 60-minute retention)
+    clockMs += 35 * 60 * 1_000;
+    const outcome = await compactor.takeReady('s-idle', 2);
+    assert.equal(outcome.hit, true);
+    assert.ok(outcome.result?.summary.includes('Inspect chart'));
+
+    // Schedule again and advance 61 minutes -> expires cleanly
+    await compactor.schedule('s-idle', {
+      mode: 'standard',
+      messages: [makeMsg('s-idle', 3, 'Another check'), makeMsg('s-idle', 4, 'Done 2')],
+    });
+    clockMs += 61 * 60 * 1_000;
+    const expired = await compactor.takeReady('s-idle', 4);
+    assert.equal(expired.hit, false);
+    assert.equal(expired.staleReason, 'expired_ttl');
+  }
+});
+
 test('Tier 3: google-context-pruner progressively folds older screenshots even inside recent turns', () => {
   const bigImg = 'A'.repeat(20_000);
   const items = [

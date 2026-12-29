@@ -28,6 +28,45 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+function makeGoogleInteractionsSseResponse(text = 'Done.'): Response {
+  const interId = `inter_${Math.random().toString(36).slice(2, 10)}`;
+  const events = [
+    {
+      event_type: 'interaction.created',
+      interaction: { id: interId, status: 'in_progress' },
+    },
+    {
+      event_type: 'step.start',
+      index: 0,
+      step: { type: 'model_output', content: [] },
+    },
+    {
+      event_type: 'step.delta',
+      index: 0,
+      delta: { type: 'text', text },
+    },
+    {
+      event_type: 'step.stop',
+      index: 0,
+    },
+    {
+      event_type: 'interaction.completed',
+      interaction: {
+        id: interId,
+        status: 'completed',
+        usage: { total_input_tokens: 200, total_output_tokens: 16, total_tokens: 216 },
+      },
+    },
+  ];
+  const sseBody = events
+    .map((ev) => `event: ${ev.event_type}\ndata: ${JSON.stringify(ev)}\n\n`)
+    .join('');
+  return new Response(sseBody, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
 function makeOpenAiSseFetch(replyText = 'Done.'): typeof fetch {
   return async () => {
     const sse = [
@@ -66,8 +105,8 @@ describe('Managed durable backend scalar context reads & proactive epoch rotatio
     const dbPath = join(dataDir, 'managed-agent.sqlite');
     const workspaceDir = makeTempDir('steady-ws');
 
-    // Seed a session with 10 prior turns (below the 12-turn proactive rotation threshold)
-    // and large ~8.5 KB tool_traces_json payloads on assistant rows.
+    // Seed a session with 6 prior turns (below the 10-turn pre-compaction & 12-turn rotation thresholds),
+    // 3 screenshot steps (below the 4-image pre-compaction threshold), and large ~8.5 KB tool_traces_json payloads.
     const seedStore = new ManagedSessionStore({ dbPath });
     const session = seedStore.createSession({ title: 'Visual Session' });
     const now = Date.now();
@@ -87,7 +126,7 @@ describe('Managed durable backend scalar context reads & proactive epoch rotatio
         toolTraces: [
           {
             callId: `call_${i}`,
-            toolName: 'hi0_screenshot',
+            toolName: i < 3 ? 'hi0_screenshot' : 'hi0_read_file',
             status: 'completed',
             startedAt: now - (19 - i * 2) * 1_000,
             outputPreview: bigPreview,
@@ -279,6 +318,316 @@ describe('Managed durable backend scalar context reads & proactive epoch rotatio
       assert.ok(ctx.compactionSummary && ctx.compactionSummary.length > 0);
       // Only Turn 13 (user + assistant) remains in the new epoch
       assert.equal(ctx.epochTurnCount, 1);
+    } finally {
+      verifyStore.close();
+    }
+  });
+
+  it('schedules background pre-compaction on turn.completed for 10+ turn sessions and hot-swaps cached LLM summary on 12-turn rotation without turn-start Gemini calls', async () => {
+    const dataDir = makeTempDir('precompact-12turn');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const workspaceDir = makeTempDir('precompact-12turn-ws');
+
+    // Seed 11 prior turns so completing turn 12 triggers background pre-compaction (epochTurnCount >= 10)
+    // and turn 13 triggers proactive turn_count rotation (priorUserTurns >= 12)
+    const seedStore = new ManagedSessionStore({ dbPath });
+    const session = seedStore.createSession({ title: '12-Turn Pre-Compaction' });
+    const now = Date.now();
+    for (let i = 0; i < 11; i += 1) {
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'user',
+        text: `Turn ${i + 1}`,
+        createdAt: now - (30 - i * 2) * 1_000,
+      });
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        text: `Reply ${i + 1}`,
+        createdAt: now - (29 - i * 2) * 1_000,
+      });
+    }
+    const initialFxId = seedStore.getFxSessionContext(session.id)!.fxSessionId;
+    seedStore.close();
+
+    const precomputedSummary =
+      '## Goal & Active Topics\n- Pre-compacted LLM handoff summary prepared after turn 12.';
+    let auxSummaryCalls = 0;
+    const geminiFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      if (bodyText.includes('Compress the conversation history below') || url.includes(':generateContent')) {
+        auxSummaryCalls += 1;
+        return new Response(
+          JSON.stringify({ outputs: [{ type: 'text', text: precomputedSummary }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return makeGoogleInteractionsSseResponse('Handled turn.');
+    };
+
+    const backend = createDurableManagedAgentBackend(
+      {
+        tools: [],
+        baseDataDir: dataDir,
+        getSpaceDir: () => workspaceDir,
+        onTurnStarted: () => {},
+        onTurnFinished: () => {},
+      },
+      { dbPath, fetchImpl: geminiFetch },
+    );
+    closers.push(() => backend.close());
+
+    await backend.updateProviderConfig({
+      activeProvider: 'gemini',
+      model: 'gemini-2.5-flash',
+      apiKey: 'AIzaSyTestPrecompact12Turn000000000',
+    });
+
+    let completedCount = 0;
+    const unsub = backend.subscribeEvents((ev) => {
+      if (ev.sessionId === session.id && ev.type === 'turn.completed') {
+        completedCount += 1;
+      }
+    });
+    closers.push(() => unsub());
+
+    // Turn 12 completes -> should schedule background pre-compaction via auxiliary LLM
+    await backend.submitInput(session.id, 'Turn 12 message');
+    await waitForCondition(() => completedCount === 1, 5_000, 'turn 12 completed');
+    await waitForCondition(() => auxSummaryCalls === 1, 5_000, 'background pre-compaction LLM call');
+    // Allow microtask chain to finish storing ready summary
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Turn 13 starts -> proactive turn_count rotation should hot-swap cached summary with zero new aux calls
+    const auxCallsBeforeTurn13 = auxSummaryCalls;
+    await backend.submitInput(session.id, 'Turn 13 triggers proactive rotation');
+    await waitForCondition(() => completedCount === 2, 5_000, 'turn 13 completed');
+
+    assert.equal(
+      auxSummaryCalls,
+      auxCallsBeforeTurn13,
+      'Turn 13 proactive rotation must hot-swap the cached summary without calling auxiliary Gemini on turn start',
+    );
+
+    const verifyStore = new ManagedSessionStore({ dbPath });
+    try {
+      const ctx = verifyStore.getFxSessionContext(session.id);
+      assert.ok(ctx);
+      assert.equal(ctx.compactionCount, 1);
+      assert.notEqual(ctx.fxSessionId, initialFxId);
+      assert.equal(ctx.compactionSummary, precomputedSummary);
+    } finally {
+      verifyStore.close();
+    }
+  });
+
+  it('schedules background pre-compaction for 4-image sessions and retains cached summary past 30 minutes of idle time', async () => {
+    const dataDir = makeTempDir('precompact-4img');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const workspaceDir = makeTempDir('precompact-4img-ws');
+
+    const baseNow = Date.now();
+    const seedStore = new ManagedSessionStore({ dbPath });
+    const session = seedStore.createSession({ title: '4-Image Idle Session' });
+    for (let i = 0; i < 4; i += 1) {
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'user',
+        text: `Visual step ${i + 1}`,
+        createdAt: baseNow - (20 - i * 2) * 1_000,
+      });
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        text: `Screenshot ${i + 1} captured`,
+        createdAt: baseNow - (19 - i * 2) * 1_000,
+        toolTraces: [
+          {
+            callId: `shot_${i + 1}`,
+            toolName: 'hi0_screenshot',
+            status: 'completed',
+            startedAt: baseNow - (19 - i * 2) * 1_000,
+          },
+        ],
+      });
+    }
+    const initialFxId = seedStore.getFxSessionContext(session.id)!.fxSessionId;
+    seedStore.close();
+
+    const precomputedVisualSummary =
+      '## Goal & Active Topics\n- Pre-compacted visual session summary retained past 30m idle window.';
+    let auxSummaryCalls = 0;
+    const geminiFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      if (bodyText.includes('Compress the conversation history below') || url.includes(':generateContent')) {
+        auxSummaryCalls += 1;
+        return new Response(
+          JSON.stringify({ outputs: [{ type: 'text', text: precomputedVisualSummary }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return makeGoogleInteractionsSseResponse('Visual reply.');
+    };
+
+    const backend = createDurableManagedAgentBackend(
+      {
+        tools: [],
+        baseDataDir: dataDir,
+        getSpaceDir: () => workspaceDir,
+        onTurnStarted: () => {},
+        onTurnFinished: () => {},
+      },
+      { dbPath, fetchImpl: geminiFetch },
+    );
+    closers.push(() => backend.close());
+
+    await backend.updateProviderConfig({
+      activeProvider: 'gemini',
+      model: 'gemini-2.5-flash',
+      apiKey: 'AIzaSyTestPrecompact4Img0000000000',
+    });
+
+    let completedCount = 0;
+    const unsub = backend.subscribeEvents((ev) => {
+      if (ev.sessionId === session.id && ev.type === 'turn.completed') {
+        completedCount += 1;
+      }
+    });
+    closers.push(() => unsub());
+
+    // Turn 5 completes with epochImageStepCount === 4 -> schedules background pre-compaction
+    await backend.submitInput(session.id, 'Summarize the 4 screenshots');
+    await waitForCondition(() => completedCount === 1, 5_000, 'visual turn completed');
+    await waitForCondition(() => auxSummaryCalls === 1, 5_000, 'visual background pre-compaction');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Advance Date.now() by 35 minutes (past 30-min stale_images idle trigger, within 60-min cache TTL)
+    const origDateNow = Date.now;
+    const idleAdvanceMs = 35 * 60 * 1_000;
+    Date.now = () => origDateNow() + idleAdvanceMs;
+    try {
+      const auxCallsBeforeIdleTurn = auxSummaryCalls;
+      await backend.submitInput(session.id, 'Returning after 35 minutes idle');
+      await waitForCondition(() => completedCount === 2, 5_000, 'post-idle turn completed');
+
+      assert.equal(
+        auxSummaryCalls,
+        auxCallsBeforeIdleTurn,
+        'Post-35m-idle stale_images rotation must hot-swap the cached summary without calling auxiliary Gemini',
+      );
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    const verifyStore = new ManagedSessionStore({ dbPath });
+    try {
+      const ctx = verifyStore.getFxSessionContext(session.id);
+      assert.ok(ctx);
+      assert.equal(ctx.compactionCount, 1);
+      assert.notEqual(ctx.fxSessionId, initialFxId);
+      assert.equal(ctx.compactionSummary, precomputedVisualSummary);
+    } finally {
+      verifyStore.close();
+    }
+  });
+
+  it('never calls runAuxiliaryGoogleCompactionSummary on proactive maybePrepareCleanEpoch cache misses', async () => {
+    const dataDir = makeTempDir('proactive-miss-det');
+    const dbPath = join(dataDir, 'managed-agent.sqlite');
+    const workspaceDir = makeTempDir('proactive-miss-det-ws');
+
+    // Seed 12 prior turns directly so preCompactor has NO cached entry (cold cache miss)
+    const seedStore = new ManagedSessionStore({ dbPath });
+    const session = seedStore.createSession({ title: 'Cold Proactive Miss' });
+    const now = Date.now();
+    for (let i = 0; i < 12; i += 1) {
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'user',
+        text: `Turn ${i + 1} working on /workspace/out/brief.md`,
+        createdAt: now - (30 - i * 2) * 1_000,
+      });
+      seedStore.appendMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        text: `Reply ${i + 1}`,
+        createdAt: now - (29 - i * 2) * 1_000,
+      });
+    }
+    const initialFxId = seedStore.getFxSessionContext(session.id)!.fxSessionId;
+    seedStore.close();
+
+    let auxCallsOnProactiveMiss = 0;
+    const slowGeminiFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
+      if (bodyText.includes('Compress the conversation history below') || url.includes(':generateContent')) {
+        auxCallsOnProactiveMiss += 1;
+        // Simulate slow 404 endpoint that would previously stall turn start for up to 8,000ms
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        return new Response(JSON.stringify({ error: { message: 'Not Found' } }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return makeGoogleInteractionsSseResponse('Fast start.');
+    };
+
+    const backend = createDurableManagedAgentBackend(
+      {
+        tools: [],
+        baseDataDir: dataDir,
+        getSpaceDir: () => workspaceDir,
+        onTurnStarted: () => {},
+        onTurnFinished: () => {},
+      },
+      { dbPath, fetchImpl: slowGeminiFetch },
+    );
+    closers.push(() => backend.close());
+
+    await backend.updateProviderConfig({
+      activeProvider: 'gemini',
+      model: 'gemini-2.5-flash',
+      apiKey: 'AIzaSyTestProactiveMissDet00000000',
+    });
+
+    let turnStartedAt: number | null = null;
+    let completed = false;
+    const unsub = backend.subscribeEvents((ev) => {
+      if (ev.sessionId === session.id && ev.type === 'turn.started' && turnStartedAt === null) {
+        turnStartedAt = Date.now();
+      }
+      if (ev.sessionId === session.id && ev.type === 'turn.completed') {
+        completed = true;
+      }
+    });
+    closers.push(() => unsub());
+
+    const t0 = Date.now();
+    await backend.submitInput(session.id, 'Turn 13 cold cache miss');
+    await waitForCondition(() => completed, 5_000, 'turn 13 cold miss completed');
+
+    assert.equal(
+      auxCallsOnProactiveMiss,
+      0,
+      'Proactive maybePrepareCleanEpoch cache miss must never call runAuxiliaryGoogleCompactionSummary',
+    );
+    assert.ok(turnStartedAt !== null, 'Expected turn.started to be emitted');
+    const turnStartMs = turnStartedAt! - t0;
+    assert.ok(
+      turnStartMs < 1_000,
+      `Expected fast deterministic turn start without 8s Gemini stall, took ${turnStartMs}ms`,
+    );
+
+    const verifyStore = new ManagedSessionStore({ dbPath });
+    try {
+      const ctx = verifyStore.getFxSessionContext(session.id);
+      assert.ok(ctx);
+      assert.equal(ctx.compactionCount, 1);
+      assert.notEqual(ctx.fxSessionId, initialFxId);
+      assert.ok(ctx.compactionSummary?.includes('/workspace/out/brief.md'));
     } finally {
       verifyStore.close();
     }
