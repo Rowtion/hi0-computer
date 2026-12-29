@@ -1560,6 +1560,9 @@ export class ManagedDuplexSidecar {
    * configured model provider without disturbing active worker sessions or exposing tools.
    */
   async sampleText(input: ManagedSidecarSampleInput): Promise<ManagedSidecarSampleResult> {
+    if (this.closed) {
+      throw new Error('ManagedDuplexSidecar is closed.');
+    }
     const promptText =
       typeof input.input === 'string'
         ? input.input.trim()
@@ -1585,6 +1588,12 @@ export class ManagedDuplexSidecar {
       const config =
         input.providerConfigOverride ??
         (await this.options.resolveProviderConfig(input.sessionId));
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sample request cancelled.');
+      }
       const preset = getManagedProviderPreset(config.providerId);
       const rawBaseUrl = (config.baseUrl || preset.defaultBaseUrl).trim().replace(/\/+$/, '');
       const isNativeGoogle =
@@ -1594,11 +1603,21 @@ export class ManagedDuplexSidecar {
       const activeModel = isNativeGoogle
         ? isGoogleIntelligentRoutingEnabled(config, isNativeGoogle)
           ? preferredGoogleModel
-          : resolveEffectiveGoogleFallbackModel(config.model, preferredGoogleModel)
+          : resolveEffectiveGoogleFallbackModel(
+              config.model,
+              preferredGoogleModel,
+              config.discoveredModels,
+            )
         : config.model.trim() || preset.defaultModel;
 
       const sidecarAgent = await this.ensureSidecarAgent(config);
       acquiredAgent = sidecarAgent;
+      if (this.closed) {
+        throw new Error('ManagedDuplexSidecar is closed.');
+      }
+      if (abortController.signal.aborted) {
+        throw new Error('Sample request cancelled.');
+      }
 
       const baseSystem =
         input.system?.trim() ||
@@ -1620,7 +1639,7 @@ export class ManagedDuplexSidecar {
         messageIdPrefix: 'asmp',
         signal: abortController.signal,
         promptPayload: promptText,
-        trackUsage: false,
+        trackUsage: true,
         strictStopReason: false,
         errorMessages: {
           cancelled: 'Sample request cancelled.',
