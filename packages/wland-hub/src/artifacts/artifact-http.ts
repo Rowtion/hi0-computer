@@ -729,13 +729,36 @@ export class ArtifactHttpController {
         return;
       }
       try {
+        let validatedFiles: Record<string, string | null> | undefined;
+        if (body.files !== undefined) {
+          if (!body.files || typeof body.files !== 'object' || Array.isArray(body.files)) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              'files must be a plain object mapping paths to inline string contents.',
+            );
+          }
+          const cleanFiles = Object.create(null) as Record<string, string | null>;
+          for (const [k, v] of Object.entries(body.files as Record<string, unknown>)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+              throw new ArtifactStoreError('invalid_content', `Invalid file key: "${k}".`);
+            }
+            if (typeof v !== 'string' && v !== null) {
+              throw new ArtifactStoreError(
+                'invalid_content',
+                `Page self-publish only accepts inline string file contents or null deletions (invalid spec for "${k}").`,
+              );
+            }
+            cleanFiles[k] = v;
+          }
+          validatedFiles = cleanFiles;
+        }
         // Security: page self-publish cannot overwrite declared backend entry script!
         const backendEntry =
           caps.backend && typeof caps.backend === 'object'
             ? (caps.backend as ArtifactBackendCapabilityConfig).entry
             : null;
-        if (backendEntry && body.files && typeof body.files === 'object') {
-          for (const k of Object.keys(body.files as Record<string, unknown>)) {
+        if (backendEntry && validatedFiles) {
+          for (const k of Object.keys(validatedFiles)) {
             if (k.trim().replace(/^\.\//, '') === backendEntry) {
               sendJsonResponse(res, 403, {
                 ok: false,
@@ -750,11 +773,9 @@ export class ArtifactHttpController {
           id: ref.id,
           baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
-          files:
-            body.files && typeof body.files === 'object'
-              ? (body.files as Record<string, string>)
-              : undefined,
+          files: validatedFiles,
           agent: 'page',
+          allowExternalRefs: false,
           label: 'Saved from page',
         });
         this.notifyVersionPublished(ref.id, pub.version.n);

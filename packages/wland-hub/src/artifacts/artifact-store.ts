@@ -120,6 +120,12 @@ export interface PublishArtifactInput {
   theme?: 'dark' | 'light';
   /** Optional Markdown reference brief for AI agents (`agent.md`), scrubbed of secrets & host paths. */
   reference?: string | null;
+  /**
+   * Whether external filesystem (`fromPath`, `pageFromPath`, `dirPath`) and cross-artifact
+   * (`artifact`) references are permitted. Defaults to `true` for trusted callers and is always
+   * disallowed when `agent === 'page'`.
+   */
+  allowExternalRefs?: boolean;
 }
 
 export interface PublishArtifactResult {
@@ -755,6 +761,22 @@ export class ArtifactStore {
   }
 
   publish(input: PublishArtifactInput): PublishArtifactResult {
+    const allowExternalRefs = input.allowExternalRefs !== false && input.agent !== 'page';
+    if (!allowExternalRefs) {
+      if (input.dirPath !== undefined) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          'External directory references (dirPath) are not permitted for this publish request.',
+        );
+      }
+      if (input.pageFromPath !== undefined) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          'External file references (pageFromPath) are not permitted for this publish request.',
+        );
+      }
+    }
+
     const root = this.ensureRootDir();
     const isUpdate = Boolean(input.id && input.id.trim());
     let existing: ArtifactMeta | null = null;
@@ -949,6 +971,8 @@ export class ArtifactStore {
         let buf: Buffer;
         if (typeof spec === 'string') {
           buf = Buffer.from(spec, 'utf8');
+        } else if (typeof spec !== 'object' || Array.isArray(spec)) {
+          throw new ArtifactStoreError('invalid_content', `Unsupported file spec for "${clean}".`);
         } else if ('text' in spec) {
           buf = Buffer.from(spec.text, 'utf8');
         } else if ('content' in spec) {
@@ -969,8 +993,20 @@ export class ArtifactStore {
         } else if ('base64' in spec) {
           buf = Buffer.from(spec.base64, 'base64');
         } else if ('fromPath' in spec) {
+          if (!allowExternalRefs) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              `External file reference "fromPath" is not permitted for "${clean}".`,
+            );
+          }
           buf = this.resolveExternalFile(spec.fromPath);
         } else if ('artifact' in spec) {
+          if (!allowExternalRefs) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              `Cross-artifact reference "artifact" is not permitted for "${clean}".`,
+            );
+          }
           const other = this.readVersionFile(spec.artifact, spec.version, spec.path);
           if (!other.ok) {
             throw new ArtifactStoreError('not_found', other.error);

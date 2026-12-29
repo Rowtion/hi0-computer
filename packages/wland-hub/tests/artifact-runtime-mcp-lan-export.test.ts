@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { inflateRawSync } from 'node:zlib';
 import { ArtifactBackendSupervisor } from '../src/artifacts/artifact-backend-supervisor.js';
+import { ArtifactStore, ArtifactStoreError } from '../src/artifacts/artifact-store.js';
 import { buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
 import { createHubServer } from '../src/server.js';
 
@@ -363,4 +364,289 @@ test('Pure-Node ZIP builder and QR SVG encoder produce valid output with zero ex
   const svg = renderUrlQrSvg('http://192.168.1.42:54321/s/abcdef1234567890/');
   assert.match(svg, /^<svg[^>]+viewBox="0 0 \d+ \d+"[^>]*>[\s\S]*<path d="M/);
   assert.match(svg, /<\/svg>$/);
+});
+
+test('Page self-publish rejects external fromPath/artifact specs and invalid files payloads while allowing inline strings', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-selfpub-'));
+  writeFileSync(join(wsDir, 'canary-workspace.txt'), 'TOP-SECRET-WORKSPACE-CANARY', 'utf8');
+
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+  const sessionHeaders = { 'X-Hi0-Session-Token': hub.sessionToken };
+
+  try {
+    const regCollab = await fetch(`${hub.url}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders },
+      body: JSON.stringify({ id: 'selfpub-tester', name: 'SelfPub Tester' }),
+    });
+    const collabToken = ((await regCollab.json()) as { token: string }).token;
+
+    const callExternalMcp = async (tool: string, args: Record<string, unknown>) => {
+      const res = await fetch(`${hub.url}/api/mcp/call`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${collabToken}`,
+        },
+        body: JSON.stringify({ tool, input: args }),
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+
+    // Publish artifact A with self-publish capability + backend entry guard
+    const pubA = await callExternalMcp('hi0_artifact_publish', {
+      title: 'Self-Publish Page',
+      html: '<html><body><h1>Artifact A</h1></body></html>',
+      files: { 'server.py': 'print("backend")' },
+      capabilities: { artifact: {}, backend: { entry: 'server.py' } },
+    });
+    assert.equal(pubA.status, 200);
+    assert.equal(pubA.body.ok, true);
+    const dataA = pubA.body.data as { id: string; url: string };
+
+    // Publish target artifact B with a private file
+    const pubB = await callExternalMcp('hi0_artifact_publish', {
+      title: 'Private Artifact B',
+      html: '<html><body><h1>Artifact B</h1></body></html>',
+      files: { 'private-note.txt': 'TOP-SECRET-ARTIFACT-CANARY' },
+    });
+    assert.equal(pubB.status, 200);
+    assert.equal(pubB.body.ok, true);
+    const dataB = pubB.body.data as { id: string };
+
+    const parsedA = new URL(dataA.url);
+    const requestPreview = (
+      method: string,
+      path: string,
+      opts?: { headers?: Record<string, string>; body?: string },
+    ) =>
+      new Promise<{ status: number; text: string }>((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: parsedA.port,
+            path,
+            method,
+            headers: {
+              Host: parsedA.host,
+              ...(opts?.headers ?? {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on('end', () =>
+              resolveReq({
+                status: res.statusCode ?? 0,
+                text: Buffer.concat(chunks).toString('utf8'),
+              }),
+            );
+          },
+        );
+        req.on('error', rejectReq);
+        if (opts?.body !== undefined) {
+          req.write(opts.body);
+        }
+        req.end();
+      });
+
+    // Extract injected PageToken via document navigation
+    const navRes = await requestPreview('GET', parsedA.pathname + parsedA.search, {
+      headers: { 'Sec-Fetch-Mode': 'navigate' },
+    });
+    assert.equal(navRes.status, 200);
+    const tokenMatch = /"token":"([0-9a-f.]+)"/.exec(navRes.text);
+    assert.ok(tokenMatch && tokenMatch[1], 'Expected injected PageToken in artifact HTML');
+    const pageToken = tokenMatch[1];
+
+    const postSelfPublish = (rawBody: string) =>
+      requestPreview('POST', `/a/${dataA.id}/_api/publish`, {
+        headers: { 'Content-Type': 'application/json' },
+        body: rawBody,
+      });
+
+    // 1. Combined fromPath + cross-artifact spec attack must be rejected with HTTP 400
+    const attackRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: {
+          'ws-copy.txt': { fromPath: '/workspace/canary-workspace.txt' },
+          'other-copy.txt': { artifact: dataB.id, path: 'private-note.txt' },
+        },
+      }),
+    );
+    assert.equal(attackRes.status, 400);
+    assert.equal((JSON.parse(attackRes.text) as { code?: string }).code, 'invalid_content');
+
+    // Neither file should have been created
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/ws-copy.txt`)).status, 404);
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/other-copy.txt`)).status, 404);
+
+    // 2. Individual fromPath, artifact, nested object, array, and prototype-polluting keys must return 400
+    const badPayloads = [
+      JSON.stringify({ t: pageToken, files: { 'ws.txt': { fromPath: '/workspace/canary-workspace.txt' } } }),
+      JSON.stringify({ t: pageToken, files: { 'other.txt': { artifact: dataB.id, path: 'private-note.txt' } } }),
+      JSON.stringify({ t: pageToken, files: { 'nested.txt': { text: 'nested object' } } }),
+      JSON.stringify({ t: pageToken, files: ['not-an-object'] }),
+      `{"t":${JSON.stringify(pageToken)},"files":{"__proto__":"polluted"}}`,
+      JSON.stringify({ t: pageToken, files: { constructor: 'polluted' } }),
+      JSON.stringify({ t: pageToken, files: { prototype: 'polluted' } }),
+    ];
+    for (const payload of badPayloads) {
+      const res = await postSelfPublish(payload);
+      assert.equal(res.status, 400, `Expected 400 for payload: ${payload}`);
+      assert.equal((JSON.parse(res.text) as { code?: string }).code, 'invalid_content');
+    }
+
+    // 3. Backend entry overwrite guard still blocks modifying declared backend entry with 403
+    const backendGuardRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'server.py': 'print("overwritten")' },
+      }),
+    );
+    assert.equal(backendGuardRes.status, 403);
+    assert.equal((JSON.parse(backendGuardRes.text) as { code?: string }).code, 'not_granted');
+
+    // 4. Valid inline string publish succeeds and serves the updated file
+    const okRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'notes.txt': 'hello from page' },
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal((JSON.parse(okRes.text) as { ok?: boolean }).ok, true);
+
+    const readNotes = await requestPreview('GET', `/a/${dataA.id}/notes.txt`);
+    assert.equal(readNotes.status, 200);
+    assert.equal(readNotes.text, 'hello from page');
+
+    // 5. Valid null deletion removes the file
+    const delRes = await postSelfPublish(
+      JSON.stringify({
+        t: pageToken,
+        files: { 'notes.txt': null },
+      }),
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal((await requestPreview('GET', `/a/${dataA.id}/notes.txt`)).status, 404);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactStore.publish enforces allowExternalRefs defense-in-depth for page and untrusted publishes', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-art-store-extref-'));
+  const dataDir = join(tmpDir, 'data');
+  const wsDir = join(tmpDir, 'workspace');
+  const siteDir = join(wsDir, 'site');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(siteDir, { recursive: true });
+  writeFileSync(join(wsDir, 'canary.txt'), 'WORKSPACE-CANARY', 'utf8');
+  writeFileSync(join(wsDir, 'page.html'), '<html><body>External Page</body></html>', 'utf8');
+  writeFileSync(join(siteDir, 'index.html'), '<html><body>Site Dir</body></html>', 'utf8');
+
+  try {
+    const store = new ArtifactStore({
+      getSpaceDir: () => dataDir,
+      resolveAllowedSourceFile: (rawPath: string) => join(wsDir, rawPath.replace(/^\/workspace\//, '')),
+    });
+
+    // Trusted publishes can still use fromPath and artifact specs
+    const target = store.publish({
+      title: 'Target Artifact',
+      html: '<html><body>Target</body></html>',
+      files: { 'secret.txt': 'SECRET-DATA' },
+      agent: 'claude',
+    });
+    const trusted = store.publish({
+      title: 'Trusted Artifact',
+      html: '<html><body>Trusted</body></html>',
+      files: {
+        'copied-ws.txt': { fromPath: '/workspace/canary.txt' },
+        'copied-art.txt': { artifact: target.artifact.id, path: 'secret.txt' },
+      },
+      agent: 'claude',
+    });
+    assert.equal(trusted.version.n, 1);
+
+    const assertRejected = (fn: () => unknown) => {
+      assert.throws(
+        fn,
+        (err: unknown) => err instanceof ArtifactStoreError && err.code === 'invalid_content',
+      );
+    };
+
+    // Blocked when agent === 'page' (even if allowExternalRefs is omitted)
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak1.txt': { fromPath: '/workspace/canary.txt' } },
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak2.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        pageFromPath: '/workspace/page.html',
+        agent: 'page',
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        dirPath: '/workspace/site',
+        agent: 'page',
+      }),
+    );
+
+    // Blocked when allowExternalRefs: false regardless of agent
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak3.txt': { fromPath: '/workspace/canary.txt' } },
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        files: { 'leak4.txt': { artifact: target.artifact.id, path: 'secret.txt' } },
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        pageFromPath: '/workspace/page.html',
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+    assertRejected(() =>
+      store.publish({
+        id: trusted.artifact.id,
+        dirPath: '/workspace/site',
+        agent: 'claude',
+        allowExternalRefs: false,
+      }),
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
