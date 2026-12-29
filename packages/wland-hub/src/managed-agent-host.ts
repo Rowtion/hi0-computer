@@ -446,6 +446,7 @@ export interface ManagedAgentBackend {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
@@ -859,6 +860,7 @@ export interface ManagedAgentHost {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
@@ -2774,6 +2776,7 @@ function createDefaultInMemoryBackend(
         return {
           apiKey: geminiEntry.apiKey.trim(),
           baseUrl: geminiEntry.baseUrl,
+          ...(geminiEntry.models?.length ? { discoveredModels: [...geminiEntry.models] } : {}),
         };
       }
       for (const [, entry] of providerStore.entries()) {
@@ -2781,6 +2784,7 @@ function createDefaultInMemoryBackend(
           return {
             apiKey: entry.apiKey.trim(),
             baseUrl: entry.baseUrl,
+            ...(entry.models?.length ? { discoveredModels: [...entry.models] } : {}),
           };
         }
       }

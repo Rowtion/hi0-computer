@@ -1112,4 +1112,110 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.deepEqual(hl?.to, { x: 836, y: 198 });
     assert.equal(hl?.windowKey, 'host-browser');
   });
+
+  it('Scenario 13: queryHeliumToolSidecar selects public Flash without thinkingLevel for public BYOK keys and retries once on 404 when discoveredModels is empty', async () => {
+    const publicCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const publicFetch = (async (url: string | URL, init?: RequestInit) => {
+      publicCalls.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      name: 'open_url_or_app',
+                      args: { url: 'https://play2048.co' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const pubRes = await queryHeliumToolSidecar({
+      apiKey: 'AIzaSyPublicKey',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      discoveredModels: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'],
+      fetchFn: publicFetch,
+      signal: new AbortController().signal,
+      timeoutMs: 2_000,
+      promptText: JSON.stringify({ userUtterance: '打开 2048' }),
+      includeBrowserTools: false,
+    });
+    assert.equal(pubRes.error, undefined);
+    assert.equal(pubRes.model, 'gemini-2.5-flash');
+    assert.equal(publicCalls.length, 1);
+    assert.match(publicCalls[0]!.url, /\/models\/gemini-2\.5-flash:generateContent$/);
+    const pubGenCfg = publicCalls[0]!.body.generationConfig as Record<string, unknown> | undefined;
+    assert.equal(pubGenCfg?.thinkingConfig, undefined);
+    assert.deepEqual(pubRes.functionCall, {
+      name: 'open_url_or_app',
+      args: { url: 'https://play2048.co' },
+    });
+
+    // Empty discoveredModels: HTTP 404 on gemini-helium triggers bounded single fallback retry to gemini-2.5-flash
+    const fallbackCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fallbackFetch = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      fallbackCalls.push({
+        url: u,
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      if (u.includes('/models/gemini-helium:generateContent')) {
+        return new Response('{"error":{"code":404,"message":"Model not found"}}', { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      name: 'ui_act',
+                      args: { action: 'click', ref: 's1:n9' },
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const envRes = await queryHeliumToolSidecar({
+      apiKey: 'AIzaSyEnvOnlyKey',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      discoveredModels: [],
+      fetchFn: fallbackFetch,
+      signal: new AbortController().signal,
+      timeoutMs: 2_000,
+      promptText: JSON.stringify({ userUtterance: 'click confirm' }),
+      includeBrowserTools: true,
+    });
+    assert.equal(envRes.error, undefined);
+    assert.equal(envRes.model, 'gemini-2.5-flash');
+    assert.equal(fallbackCalls.length, 2);
+    assert.match(fallbackCalls[0]!.url, /\/models\/gemini-helium:generateContent$/);
+    assert.match(fallbackCalls[1]!.url, /\/models\/gemini-2\.5-flash:generateContent$/);
+    assert.equal(
+      (fallbackCalls[1]!.body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
+      undefined,
+    );
+    assert.deepEqual(envRes.functionCall, {
+      name: 'ui_act',
+      args: { action: 'click', ref: 's1:n9' },
+    });
+  });
 });

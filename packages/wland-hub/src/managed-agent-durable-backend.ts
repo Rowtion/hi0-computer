@@ -12,7 +12,7 @@ import {
   formatCompactionHandoffBlock,
   formatUserMemoryContextBlock,
   getManagedProviderPreset,
-  GOOGLE_ROUTED_FAST_MODEL,
+  hasModernGoogleStackModels,
   inferPrimarySpokenLanguage,
   isGoogleAutoModelAlias,
   isNativeGoogleGeminiUrl,
@@ -31,6 +31,7 @@ import {
   openManagedSqliteDb,
   readUserProfileEntries,
   rememberUserProfileFact,
+  resolveAuxiliaryGeminiModels,
   shouldProactivelyRotateEpoch,
   SqliteDurableWorld,
   syncExternalModelCatalog,
@@ -38,6 +39,7 @@ import {
   type FxToolContext,
   type FxToolResult,
   type ForgetUserProfileResult,
+  type GeminiAuxiliaryModelCandidate,
   type ManagedHistoryRecallItem,
   type ManagedInputImage,
   type ManagedLiveExecutionSnapshot,
@@ -669,6 +671,22 @@ export function createDurableManagedAgentBackend(
     const sanitizeNonLiveModel = (
       cfg: ManagedResolvedProviderConfig,
     ): ManagedResolvedProviderConfig => {
+      if (cfg.providerId === 'gemini') {
+        const isLiveModel = /\blive\b/i.test(cfg.model);
+        const hasPublicOnlyDiscovered =
+          Boolean(cfg.discoveredModels?.length) &&
+          !hasModernGoogleStackModels(cfg.discoveredModels);
+        const isStaleInternalModel =
+          hasPublicOnlyDiscovered && hasModernGoogleStackModels([cfg.model]);
+        if (isLiveModel || isStaleInternalModel) {
+          const resolved = resolveAuxiliaryGeminiModels({
+            role: 'ui_synthesis',
+            discoveredModels: cfg.discoveredModels,
+          });
+          return { ...cfg, model: resolved.primary.model };
+        }
+        return cfg;
+      }
       if (/\blive\b/i.test(cfg.model)) {
         const preset = getManagedProviderPreset(cfg.providerId);
         return { ...cfg, model: preset.defaultModel };
@@ -708,9 +726,12 @@ export function createDurableManagedAgentBackend(
       process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
     if (envGeminiKey) {
       const geminiPreset = getManagedProviderPreset('gemini');
+      const resolved = resolveAuxiliaryGeminiModels({
+        role: 'ui_synthesis',
+      });
       return {
         providerId: 'gemini',
-        model: geminiPreset.defaultModel,
+        model: resolved.primary.model,
         baseUrl: geminiPreset.defaultBaseUrl,
         effortMode: 'low',
         apiKey: envGeminiKey,
@@ -800,29 +821,91 @@ export function createDurableManagedAgentBackend(
     if (cfg.providerId !== 'gemini' || !isNativeGoogleGeminiUrl(rawBaseUrl) || !cfg.apiKey?.trim()) {
       return null;
     }
-    const endpoint = rawBaseUrl.endsWith('/v1beta')
-      ? `${rawBaseUrl}/interactions`
-      : `${rawBaseUrl}/v1beta/interactions`;
+    const restBase = rawBaseUrl.endsWith('/v1beta') ? rawBaseUrl : `${rawBaseUrl}/v1beta`;
+    const interactionsEndpoint = `${restBase}/interactions`;
+    const resolved = resolveAuxiliaryGeminiModels({
+      role: 'compaction',
+      discoveredModels: cfg.discoveredModels,
+    });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8_000);
     timer.unref?.();
     const fetchFn = options.fetchImpl ?? globalThis.fetch;
-    try {
-      const res = await fetchFn(endpoint, {
+    const apiKey = cfg.apiKey.trim();
+
+    const tryGenerateContent = async (
+      candidate: GeminiAuxiliaryModelCandidate,
+    ): Promise<string | null> => {
+      const res = await fetchFn(
+        `${restBase}/models/${encodeURIComponent(candidate.model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: summaryPrompt }] }],
+            generationConfig: {
+              temperature: 0.2,
+              ...(candidate.supportsThinkingLevel && candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : {}),
+            },
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
+      };
+      const text = (json.candidates?.[0]?.content?.parts ?? [])
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text!.trim())
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      return text || null;
+    };
+
+    const tryCandidate = async (
+      candidate: GeminiAuxiliaryModelCandidate,
+    ): Promise<{ summary: string | null; status?: number }> => {
+      const interactionBody: Record<string, unknown> = {
+        model: candidate.model,
+        store: false,
+        input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
+        ...(candidate.supportsThinkingLevel
+          ? {
+              generation_config: {
+                thinking_level: (candidate.thinkingLevel ?? 'LOW').toLowerCase(),
+              },
+            }
+          : {}),
+      };
+      const res = await fetchFn(interactionsEndpoint, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-goog-api-key': cfg.apiKey.trim(),
+          'x-goog-api-key': apiKey,
         },
-        body: JSON.stringify({
-          model: GOOGLE_ROUTED_FAST_MODEL,
-          store: false,
-          input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
-          generation_config: { thinking_level: 'low' },
-        }),
+        body: JSON.stringify(interactionBody),
         signal: controller.signal,
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (
+          !candidate.isInternalGoogleStack &&
+          (res.status === 400 || res.status === 404 || res.status === 405 || res.status === 501) &&
+          !controller.signal.aborted
+        ) {
+          const fallbackSummary = await tryGenerateContent(candidate);
+          return { summary: fallbackSummary, status: res.status };
+        }
+        return { summary: null, status: res.status };
+      }
       const json = (await res.json()) as {
         outputs?: Array<{ type?: string; text?: string; content?: Array<{ type?: string; text?: string }> }>;
       };
@@ -838,7 +921,24 @@ export function createDurableManagedAgentBackend(
           }
         }
       }
-      return parts.join('\n').trim() || null;
+      return { summary: parts.join('\n').trim() || null, status: res.status };
+    };
+
+    try {
+      const primaryAttempt = await tryCandidate(resolved.primary);
+      if (primaryAttempt.summary) {
+        return primaryAttempt.summary;
+      }
+      if (
+        primaryAttempt.status === 404 &&
+        resolved.fallbackOnNotFound &&
+        resolved.fallbackOnNotFound.model.toLowerCase() !== resolved.primary.model.toLowerCase() &&
+        !controller.signal.aborted
+      ) {
+        const fallbackAttempt = await tryCandidate(resolved.fallbackOnNotFound);
+        return fallbackAttempt.summary;
+      }
+      return null;
     } catch {
       return null;
     } finally {
@@ -1710,6 +1810,9 @@ export function createDurableManagedAgentBackend(
             return {
               apiKey: sessCreds.apiKey.trim(),
               baseUrl: sessCreds.baseUrl,
+              ...(sessCreds.discoveredModels?.length
+                ? { discoveredModels: [...sessCreds.discoveredModels] }
+                : {}),
             };
           }
         }
@@ -1719,6 +1822,9 @@ export function createDurableManagedAgentBackend(
         return {
           apiKey: geminiCreds.apiKey.trim(),
           baseUrl: geminiCreds.baseUrl,
+          ...(geminiCreds.discoveredModels?.length
+            ? { discoveredModels: [...geminiCreds.discoveredModels] }
+            : {}),
         };
       }
       const pub = store.getPublicConfig();
@@ -1730,6 +1836,7 @@ export function createDurableManagedAgentBackend(
           return {
             apiKey: c.apiKey.trim(),
             baseUrl: c.baseUrl,
+            ...(c.discoveredModels?.length ? { discoveredModels: [...c.discoveredModels] } : {}),
           };
         }
       }

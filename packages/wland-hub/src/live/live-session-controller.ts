@@ -2076,6 +2076,7 @@ export async function runLiveClientSession(
       const step1 = await queryHeliumToolSidecar({
         apiKey,
         baseUrl: effectiveBaseUrl,
+        discoveredModels: latestCreds.discoveredModels,
         fetchFn,
         signal: turnAbort.signal,
         timeoutMs: heliumSidecarTimeoutMs,
@@ -2274,6 +2275,7 @@ export async function runLiveClientSession(
               const step2 = await queryHeliumToolSidecar({
                 apiKey,
                 baseUrl: effectiveBaseUrl,
+                discoveredModels: latestCreds.discoveredModels,
                 fetchFn,
                 signal: turnAbort.signal,
                 timeoutMs: heliumSidecarTimeoutMs,
