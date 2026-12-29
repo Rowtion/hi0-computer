@@ -44,9 +44,19 @@ interface CacheEntry {
   size: number;
 }
 
+const TRANSFORM_EXPRESSION =
+  'Sucrase.transform(__src, { transforms: __transforms, jsxRuntime: "classic", production: true }).code';
+
+interface SucraseVmState {
+  sandbox: Record<string, unknown>;
+  ctx: vm.Context;
+}
+
 const compileCache = new Map<string, CacheEntry>();
 let compileCacheBytes = 0;
 let cachedSucraseScript: vm.Script | null = null;
+let cachedTransformScript: vm.Script | null = null;
+let cachedSucraseVm: SucraseVmState | null = null;
 
 function getSucraseScript(): vm.Script {
   if (cachedSucraseScript) return cachedSucraseScript;
@@ -56,6 +66,43 @@ function getSucraseScript(): vm.Script {
   }
   cachedSucraseScript = new vm.Script(src, { filename: 'hi0-sucrase.js' });
   return cachedSucraseScript;
+}
+
+function getTransformScript(): vm.Script {
+  if (cachedTransformScript) return cachedTransformScript;
+  cachedTransformScript = new vm.Script(TRANSFORM_EXPRESSION, {
+    filename: 'hi0-sucrase-transform.js',
+  });
+  return cachedTransformScript;
+}
+
+function getSucraseVm(): SucraseVmState {
+  if (cachedSucraseVm) return cachedSucraseVm;
+  const sucraseScript = getSucraseScript();
+  const sandbox: Record<string, unknown> = Object.create(null);
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+  sucraseScript.runInContext(ctx, { timeout: JSX_COMPILE_TIMEOUT_MS });
+  if (
+    sandbox.Sucrase !== null &&
+    (typeof sandbox.Sucrase === 'object' || typeof sandbox.Sucrase === 'function')
+  ) {
+    Object.freeze(sandbox.Sucrase);
+    Object.defineProperty(sandbox, 'Sucrase', {
+      value: sandbox.Sucrase,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    });
+  }
+  cachedSucraseVm = { sandbox, ctx };
+  return cachedSucraseVm;
+}
+
+function resetSucraseVm(): void {
+  cachedSucraseVm = null;
 }
 
 export function isTranspilableArtifactScript(filename: string): boolean {
@@ -148,27 +195,26 @@ export function transformArtifactScript(
   const cacheKey = createHash('sha256').update(`${ext}\0${source}`).digest('hex');
   const hit = compileCache.get(cacheKey);
   if (hit) {
+    compileCache.delete(cacheKey);
+    compileCache.set(cacheKey, hit);
     return hit.error ? { ok: false, error: hit.error } : { ok: true, code: hit.code ?? '' };
   }
 
+  let vmState: SucraseVmState | null = null;
   try {
-    const sucraseScript = getSucraseScript();
     const rewritten = rewriteOfflineModuleImports(source);
-    const sandbox: Record<string, unknown> = Object.create(null);
-    sandbox.globalThis = sandbox;
-    sandbox.__src = rewritten;
-    sandbox.__transforms = transforms;
-    const ctx = vm.createContext(sandbox, {
-      codeGeneration: { strings: false, wasm: false },
+    vmState = getSucraseVm();
+    vmState.sandbox.__src = rewritten;
+    vmState.sandbox.__transforms = transforms;
+    const compiled = getTransformScript().runInContext(vmState.ctx, {
+      timeout: JSX_COMPILE_TIMEOUT_MS,
     });
-    sucraseScript.runInContext(ctx, { timeout: JSX_COMPILE_TIMEOUT_MS });
-    const compiled = vm.runInContext(
-      'Sucrase.transform(__src, { transforms: __transforms, jsxRuntime: "classic", production: true }).code',
-      ctx,
-      { timeout: JSX_COMPILE_TIMEOUT_MS },
-    );
+    if (typeof compiled !== 'string') {
+      resetSucraseVm();
+    }
     const code = typeof compiled === 'string' ? compiled : '';
     if (!code && source.trim().length > 0) {
+      resetSucraseVm();
       const err = `JSX/TSX compiler returned empty output for ${filename}.`;
       storeCache(cacheKey, { error: err, size: err.length });
       return { ok: false, error: err };
@@ -176,9 +222,15 @@ export function transformArtifactScript(
     storeCache(cacheKey, { code, size: Buffer.byteLength(code, 'utf8') });
     return { ok: true, code };
   } catch (err) {
+    resetSucraseVm();
     const msg = `JSX/TSX compile error in ${filename}: ${err instanceof Error ? err.message : String(err)}`;
     storeCache(cacheKey, { error: msg, size: msg.length });
     return { ok: false, error: msg };
+  } finally {
+    if (vmState) {
+      delete vmState.sandbox.__src;
+      delete vmState.sandbox.__transforms;
+    }
   }
 }
 
