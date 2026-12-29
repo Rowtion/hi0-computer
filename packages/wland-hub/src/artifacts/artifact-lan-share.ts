@@ -50,6 +50,7 @@ interface ActiveLanShare {
 }
 
 const SKIP_IFACE_RE = /^(?:lo|utun|tun|tap|docker|br-|veth|virbr|vmnet|bridge|awdl|llw|anpi)/i;
+const STREAM_STATIC_THRESHOLD_BYTES = 64 * 1024;
 
 function pickPrivateLanIPv4Addresses(): string[] {
   const ifaces = networkInterfaces();
@@ -667,12 +668,20 @@ export class ArtifactLanShareManager {
         return;
       }
 
-      res.writeHead(200, buildLanPageHeaders(lookupMime(rel), resolved.size));
+      const contentType = lookupMime(rel);
       if (method === 'HEAD') {
+        res.writeHead(200, buildLanPageHeaders(contentType, resolved.size));
         res.end();
         return;
       }
-      pipeline(createReadStream(resolved.absPath), res, (err) => {
+      if (resolved.size <= STREAM_STATIC_THRESHOLD_BYTES) {
+        const payloadBuf = resolved.size === 0 ? Buffer.alloc(0) : await readFile(resolved.absPath);
+        res.writeHead(200, buildLanPageHeaders(contentType, payloadBuf.byteLength));
+        res.end(payloadBuf);
+        return;
+      }
+      res.writeHead(200, buildLanPageHeaders(contentType, resolved.size));
+      pipeline(createReadStream(resolved.absPath, { end: resolved.size - 1 }), res, (err) => {
         if (err && !res.destroyed) {
           res.destroy();
         }

@@ -477,3 +477,87 @@ test('Preview HTTP and LAN Share serve HTML, transpiled JSX, and streamed static
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('Preview HTTP keep-alive connections close promptly after serving small and large static assets', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-keepalive-close-'));
+  const store = new ArtifactStore({ getSpaceDir: () => wsDir });
+  const db = new ArtifactDbManager((artId) => store.getArtifactDir(artId));
+  const assets = new ArtifactAssetManager({
+    getArtifactDir: (artId) => store.getArtifactDir(artId),
+    listArtifactIds: () => store.listAllIds(),
+  });
+  const largeBuf = Buffer.alloc(128 * 1024, 0x5a);
+  const pub = store.publish({
+    title: 'Keep-Alive Close Regression',
+    html: '<!doctype html><html><body>ok</body></html>',
+    files: {
+      'empty.txt': '',
+      'small.svg': '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>',
+      'large.bin': { base64: largeBuf.toString('base64') },
+    },
+  });
+  const id = pub.artifact.id;
+
+  const controller = new ArtifactHttpController({
+    store,
+    db,
+    assets,
+    getTheme: () => 'dark',
+    getPreviewOrigin: () => 'http://127.0.0.1:0',
+  });
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    if (!controller.handleHttp(req, res, url)) {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+
+  const keepAliveGet = (path: string): Promise<{ status: number; body: Buffer }> =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path,
+          method: 'GET',
+          headers: { Host: `${id}.a.localhost:${port}`, Connection: 'keep-alive' },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }),
+          );
+          res.on('error', reject);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    const emptyRes = await keepAliveGet(`/a/${id}/empty.txt`);
+    assert.equal(emptyRes.status, 200);
+    assert.equal(emptyRes.body.byteLength, 0);
+
+    const largeRes = await keepAliveGet(`/a/${id}/large.bin`);
+    assert.equal(largeRes.status, 200);
+    assert.equal(Buffer.compare(largeRes.body, largeBuf), 0);
+
+    const smallRes = await keepAliveGet(`/a/${id}/small.svg`);
+    assert.equal(smallRes.status, 200);
+    assert.match(smallRes.body.toString('utf8'), /<svg/);
+
+    const closeStart = Date.now();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const closeMs = Date.now() - closeStart;
+    assert.ok(closeMs < 400, `Expected server.close() under 400ms after keep-alive requests, got ${closeMs}ms`);
+  } finally {
+    controller.closeAllStreams();
+    db.closeAll();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

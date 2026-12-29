@@ -58,6 +58,7 @@ const MAX_API_JSON_BODY = 2 * 1024 * 1024;
 const MAX_UPLOAD_BODY = 22 * 1024 * 1024;
 const MAX_SAMPLE_CALLS_PER_MINUTE = 30;
 const MAX_PUBLISH_CALLS_PER_MINUTE = 30;
+const STREAM_STATIC_THRESHOLD_BYTES = 64 * 1024;
 
 function lookupStaticMime(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
@@ -591,13 +592,20 @@ export class ArtifactHttpController {
       return;
     }
 
-    const headers = buildHeaders(lookupStaticMime(relPath), resolved.size);
-    res.writeHead(200, headers);
+    const contentType = lookupStaticMime(relPath);
     if (method === 'HEAD') {
+      res.writeHead(200, buildHeaders(contentType, resolved.size));
       res.end();
       return;
     }
-    pipeline(createReadStream(resolved.absPath), res, (err) => {
+    if (resolved.size <= STREAM_STATIC_THRESHOLD_BYTES) {
+      const payloadBuf = resolved.size === 0 ? Buffer.alloc(0) : await readFile(resolved.absPath);
+      res.writeHead(200, buildHeaders(contentType, payloadBuf.byteLength));
+      res.end(payloadBuf);
+      return;
+    }
+    res.writeHead(200, buildHeaders(contentType, resolved.size));
+    pipeline(createReadStream(resolved.absPath, { end: resolved.size - 1 }), res, (err) => {
       if (err && !res.destroyed) {
         res.destroy();
       }
