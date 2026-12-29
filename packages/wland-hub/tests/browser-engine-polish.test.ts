@@ -38,10 +38,10 @@ import { HostBrowserManager } from '../src/host-browser-manager.js';
 import { createHostBrowserRouteController } from '../src/host-browser-routes.js';
 import { proxyFetch } from '../src/proxy-fetch.js';
 import {
-  buildSensitiveRectsProbeExpression,
   CDP_WAIT_CONDITION_EXPRESSION,
   OBSERVE_EXPRESSION,
   SCROLL_REF_INTO_VIEW_EXPRESSION,
+  SENSITIVE_RECTS_PROBE_EXPRESSION,
 } from '../src/runtime/cdp-dom-engine.js';
 
 function makeTempDir(prefix: string): string {
@@ -815,7 +815,7 @@ test(
       }>(
         'Runtime.evaluate',
         {
-          expression: buildSensitiveRectsProbeExpression(false),
+          expression: `(${SENSITIVE_RECTS_PROBE_EXPRESSION})(false)`,
           returnByValue: true,
         },
         tabId,
