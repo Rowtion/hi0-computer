@@ -19,6 +19,7 @@ import type { ManagedHistorySearchItem } from '../managed-agent/types';
 import { useManagedAgent } from '../managed-agent/useManagedAgent';
 import { ManagedQueueScheduleView } from './ManagedQueueScheduleView';
 import { OutputsGalleryView } from './OutputsGalleryView';
+import { projectUnifiedOutputs } from './outputs-gallery-actions';
 import type {
   LiveActivityEntry,
   LiveActivityHierarchy,
@@ -230,10 +231,10 @@ export function Hi0ActivityApp({
   const mcpStore = useMcpClientsLease(true);
   const managed = useManagedAgent(true);
   const artifacts = useArtifactsList();
-  const activeArtifactsCount = useMemo(
-    () => artifacts.filter((a) => !a.archived).length,
-    [artifacts],
-  );
+  const unifiedOutputsCount = useMemo(() => {
+    const unified = projectUnifiedOutputs(recentOutputs, artifacts, t('outputs.ownerFallback'));
+    return unified.filter((o) => !o.isDirectory).length;
+  }, [artifacts, recentOutputs, t]);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [managedViewId, setManagedViewId] = useState<string | null>(() => initialManagedSessionId);
@@ -1105,7 +1106,7 @@ export function Hi0ActivityApp({
               key: 'outputs-gallery',
               active: galleryViewActive,
               icon: <FolderOutput size={15} strokeWidth={1.9} aria-hidden="true" />,
-              label: `${t('apps.files')}${outputByRel.size + activeArtifactsCount > 0 ? ` (${outputByRel.size + activeArtifactsCount})` : ''}`,
+              label: `${t('apps.files')}${unifiedOutputsCount > 0 ? ` (${unifiedOutputsCount})` : ''}`,
               onClick: () => {
                 setQueueViewActive(false);
                 setGalleryViewActive(true);

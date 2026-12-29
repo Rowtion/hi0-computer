@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
+  Calendar,
   CalendarClock,
   Clock,
   Lock,
@@ -583,7 +584,7 @@ export function ManagedQueueScheduleView({
                 />
               </div>
 
-              <div className="hi0-qs-field">
+              <div className="hi0-qs-field hi0-qs-datetime-field">
                 <Input
                   ref={queueRunAtRef}
                   label={t('activity.queue.form.runAfterLabel')}
@@ -597,6 +598,12 @@ export function ManagedQueueScheduleView({
                     }
                   }}
                   error={queueErrors.runAt}
+                />
+                <Calendar
+                  size={14}
+                  strokeWidth={1.85}
+                  className="hi0-qs-datetime-icon"
+                  aria-hidden="true"
                 />
               </div>
             </div>
@@ -905,7 +912,7 @@ export function ManagedQueueScheduleView({
                   </div>
                 </div>
               ) : (
-                <div className="hi0-qs-field">
+                <div className="hi0-qs-field hi0-qs-datetime-field">
                   <Input
                     ref={schedRunAtRef}
                     label={t('activity.queue.form.runAfterLabel')}
@@ -921,31 +928,39 @@ export function ManagedQueueScheduleView({
                     error={scheduleErrors.runAt}
                     required
                   />
+                  <Calendar
+                    size={14}
+                    strokeWidth={1.85}
+                    className="hi0-qs-datetime-icon"
+                    aria-hidden="true"
+                  />
                 </div>
               )}
 
-              <div className="hi0-qs-field">
-                <Input
-                  label={t('activity.queue.scheduleForm.timezoneLabel')}
-                  type="text"
-                  className="hi0-qs-input hi0-qs-input--mono"
-                  value={schedTimezone}
-                  onChange={(ev) => setSchedTimezone(ev.target.value)}
-                  description={t('activity.queue.scheduleForm.timezoneHint')}
-                />
-              </div>
+              <div className="hi0-qs-form__pair hi0-qs-field--wide">
+                <div className="hi0-qs-field">
+                  <Input
+                    label={t('activity.queue.scheduleForm.timezoneLabel')}
+                    type="text"
+                    className="hi0-qs-input hi0-qs-input--mono"
+                    value={schedTimezone}
+                    onChange={(ev) => setSchedTimezone(ev.target.value)}
+                    description={t('activity.queue.scheduleForm.timezoneHint')}
+                  />
+                </div>
 
-              <div className="hi0-qs-field">
-                <Select
-                  label={t('activity.queue.scheduleForm.misfireLabel')}
-                  className="hi0-qs-select"
-                  size="sm"
-                  value={schedMisfire}
-                  options={misfirePolicyOptions}
-                  onValueChange={(val) =>
-                    setSchedMisfire(val as ManagedScheduleMisfirePolicy)
-                  }
-                />
+                <div className="hi0-qs-field">
+                  <Select
+                    label={t('activity.queue.scheduleForm.misfireLabel')}
+                    className="hi0-qs-select"
+                    size="sm"
+                    value={schedMisfire}
+                    options={misfirePolicyOptions}
+                    onValueChange={(val) =>
+                      setSchedMisfire(val as ManagedScheduleMisfirePolicy)
+                    }
+                  />
+                </div>
               </div>
             </div>
 

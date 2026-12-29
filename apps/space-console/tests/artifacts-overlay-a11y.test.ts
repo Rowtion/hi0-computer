@@ -170,10 +170,10 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
   const escapeStackSrc = readFileSync(resolve(consoleRoot, 'src/lib/escape-stack.ts'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
-  // 1. ArtifactsLibraryWindow: modal OverlayDialog, aria-labelledby, hasHigherEscapeLayer, hi0-focus-ring-within
-  assert.match(librarySrc, /<OverlayDialog[\s\S]*?modal=\{true\}[\s\S]*?asChild/);
-  assert.match(librarySrc, /aria-labelledby=\{titleId\}/);
-  assert.match(librarySrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.(?:ARTIFACTS_LIBRARY|LAUNCHER)\)/);
+  // 1. ArtifactsLibraryWindow: SystemWindow desktop window, ariaLabelledBy, Escape layer, hi0-focus-ring-within
+  assert.match(librarySrc, /<SystemWindow[\s\S]*?windowId="artifacts-library"/);
+  assert.match(librarySrc, /ariaLabelledBy=\{titleId\}/);
+  assert.match(librarySrc, /useEscapeLayer\(open,\s*ESCAPE_LAYER_PRIORITY\.ARTIFACTS_LIBRARY/);
   assert.match(librarySrc, /hi0-artlib-search hi0-focus-ring-within/);
   assert.doesNotMatch(
     libraryCss,
@@ -186,25 +186,27 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
     'artifacts-library-window.css must not strip box-shadow on input:focus-visible',
   );
 
-  // 2. ArtifactWorkbenchOverlay: non-modal OverlayDialog, aria-labelledby, InertLayer on canvas
-  assert.match(workbenchSrc, /<OverlayDialog[\s\S]*?modal=\{false\}[\s\S]*?asChild/);
-  assert.match(workbenchSrc, /aria-labelledby=\{titleId\}/);
-  assert.match(workbenchSrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.ARTIFACT_WORKBENCH\)/);
+  // 2. ArtifactWorkbenchOverlay: SystemWindow desktop window, ariaLabelledBy, InertLayer on canvas when overlay inspector opens
+  assert.match(workbenchSrc, /<SystemWindow[\s\S]*?windowId=\{`artifact-workbench:\$\{artifactId\}`\}/);
+  assert.match(workbenchSrc, /ariaLabelledBy=\{titleId\}/);
+  assert.match(workbenchSrc, /ESCAPE_LAYER_PRIORITY\.ARTIFACT_WORKBENCH/);
   assert.match(workbenchSrc, /<InertLayer[\s\S]*?active=\{session\.inspectorOpen && useOverlayInspector\}/);
 
   // 3. ArtifactInspectorDrawer: modal OverlayDialog in overlayMode + focus management
   assert.match(inspectorSrc, /<OverlayDialog[\s\S]*?modal=\{true\}[\s\S]*?asChild/);
   assert.match(inspectorSrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.ARTIFACT_INSPECTOR\)/);
 
-  // 4. escape-stack.ts registers the three new Artifacts dialog selectors
-  assert.match(escapeStackSrc, /:not\(\.hi0-artlib-backdrop\)/);
-  assert.match(escapeStackSrc, /:not\(\.hi0-art-workbench-backdrop\)/);
+  // 4. escape-stack.ts registers Artifacts drawer dialog selector
   assert.match(escapeStackSrc, /:not\(\.hi0-art-drawer\)/);
 
-  // 5. App.tsx keeps ArtifactsLibraryWindow & ArtifactWorkbenchOverlay mounted and applies InertLayer
-  assert.match(appSrc, /artifactsLibraryMounted \|\| artifactsLibraryOpen/);
-  assert.match(appSrc, /artifactWorkbenchMounted \|\| Boolean\(activeArtifactWorkbench\)/);
-  assert.match(appSrc, /<InertLayer\s+active=\{Boolean\(activeArtifactWorkbench\)\}/);
+  // 5. App.tsx mounts ArtifactsLibraryWindow & ArtifactWorkbenchOverlay as non-blocking desktop windows
+  assert.match(appSrc, /<ArtifactsLibraryWindow/);
+  assert.match(appSrc, /<ArtifactWorkbenchOverlay/);
+  assert.doesNotMatch(
+    appSrc,
+    /<InertLayer\s+active=\{Boolean\(activeArtifactWorkbench\)\}/,
+    'Desktop stage must remain interactive behind windowed ArtifactWorkbenchOverlay',
+  );
 });
 
 test('ArtifactsLibraryWindow, ArtifactWorkbenchOverlay, and ArtifactInspectorDrawer enforce WCAG 2.2 focus, inert isolation, focus rings, and Escape stacking in Chromium', async (t) => {
@@ -346,14 +348,14 @@ function Harness() {
             </button>
           </nav>
 
-          <InertLayer active={Boolean(workbenchId)} id="desktop-stage-layer">
+          <div id="desktop-stage-layer">
             <button id="desktop-card-btn" type="button" onClick={() => openWorkbench('art-demo-1')}>
               Desktop Artifact Card
             </button>
             <button id="desktop-other-btn" type="button">
               Other Desktop Card
             </button>
-          </InertLayer>
+          </div>
 
           <div id="spirit-orb-dock" style={{ position: 'fixed', bottom: 16, left: '50%', zIndex: 4260 }}>
             <button
@@ -507,7 +509,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
       15_000,
     );
 
-    // ── 1. ArtifactsLibraryWindow: modal semantics, focus trap, 2px search focus ring, Escape restore ──
+    // ── 1. ArtifactsLibraryWindow: SystemWindow region semantics, 2px search focus ring, Escape restore ──
     await cdp.eval(`(() => { const b = document.getElementById('open-library-btn'); b.focus(); b.click(); })()`);
 
     const libInfo = await waitFor(
@@ -533,19 +535,10 @@ createRoot(document.getElementById('root')).render(<Harness />);
         })()`),
       (info) => info.present && info.focusInside,
     );
-    assert.equal(libInfo.role, 'dialog');
-    assert.equal(libInfo.ariaModal, 'true');
+    assert.equal(libInfo.role, 'region');
+    assert.equal(libInfo.ariaModal, null);
     assert.equal(libInfo.labelledByMatchesTitle, true);
     assert.equal(libInfo.focusInside, true);
-
-    // Tab through dialog controls — verify focus never escapes to background buttons
-    for (let i = 0; i < 14; i += 1) {
-      await cdp.pressKey('Tab');
-      const inside: boolean = await cdp.eval<boolean>(
-        `Boolean(document.querySelector('[data-artifacts-library="true"]')?.contains(document.activeElement))`,
-      );
-      assert.equal(inside, true, `Tab step ${i} must stay trapped inside ArtifactsLibraryWindow`);
-    }
 
     // Focus the search input via Tab until activeElement is .hi0-artlib-search input
     for (let i = 0; i < 15; i += 1) {
@@ -632,7 +625,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(dockedRestored.closed, true);
     assert.equal(dockedRestored.activeId, 'docked-inspector-btn');
 
-    // ── 3. ArtifactWorkbenchOverlay: non-modal dialog, InertLayer on desktop stage, Spirit Orb access ──
+    // ── 3. ArtifactWorkbenchOverlay: non-blocking SystemWindow region, live desktop stage & Spirit Orb access ──
     await cdp.eval(`(() => { const b = document.getElementById('desktop-card-btn'); b.focus(); b.click(); })()`);
 
     const wbInfo = await waitFor(
@@ -644,13 +637,12 @@ createRoot(document.getElementById('root')).render(<Harness />);
           labelledByOk: boolean;
           focusInside: boolean;
           stageInert: boolean;
-          stageAriaHidden: string | null;
           orbInert: boolean;
         }>(`(() => {
           const el = document.querySelector('[data-artifact-workbench="true"]');
           const stage = document.getElementById('desktop-stage-layer');
           const orb = document.getElementById('spirit-orb-btn');
-          if (!el) return { present: false, role: null, ariaModal: null, labelledByOk: false, focusInside: false, stageInert: false, stageAriaHidden: null, orbInert: false };
+          if (!el) return { present: false, role: null, ariaModal: null, labelledByOk: false, focusInside: false, stageInert: false, orbInert: false };
           const lid = el.getAttribute('aria-labelledby');
           const h2 = lid ? document.getElementById(lid) : null;
           return {
@@ -660,17 +652,15 @@ createRoot(document.getElementById('root')).render(<Harness />);
             labelledByOk: Boolean(h2 && h2.tagName === 'H2' && h2.textContent.includes('Quarterly Revenue Explorer')),
             focusInside: el.contains(document.activeElement),
             stageInert: Boolean(stage?.inert),
-            stageAriaHidden: stage?.getAttribute('aria-hidden') ?? null,
             orbInert: Boolean(orb?.closest('[inert], [aria-hidden="true"]')),
           };
         })()`),
-      (info) => info.present && info.focusInside && info.stageInert,
+      (info) => info.present && info.focusInside,
     );
-    assert.equal(wbInfo.role, 'dialog');
-    assert.equal(wbInfo.ariaModal, null, 'Workbench must be non-modal so Spirit Orb stays reachable');
+    assert.equal(wbInfo.role, 'region');
+    assert.equal(wbInfo.ariaModal, null, 'Workbench must be a non-modal SystemWindow so desktop & Spirit Orb stay reachable');
     assert.equal(wbInfo.labelledByOk, true);
-    assert.equal(wbInfo.stageInert, true, 'Desktop stage behind workbench must be inert');
-    assert.equal(wbInfo.stageAriaHidden, 'true');
+    assert.equal(wbInfo.stageInert, false, 'Desktop stage behind windowed workbench must remain interactive');
     assert.equal(wbInfo.orbInert, false, 'Spirit Orb must remain interactive');
 
     // Clicking Spirit Orb expands it without closing ArtifactWorkbenchOverlay; Escape dismisses Spirit Orb first

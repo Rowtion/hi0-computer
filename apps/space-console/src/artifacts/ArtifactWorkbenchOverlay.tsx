@@ -1,11 +1,15 @@
-import { AlertCircle, FileX2, Layers, Loader2, RefreshCw, X } from 'lucide-react';
-import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
-import { useCallback, useEffect, useId, useRef, useState, type Ref, type RefObject } from 'react';
-import { OverlayDragStrip } from '../components/OverlayDragStrip';
+import { AlertCircle, FileX2, Layers, Loader2, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
-import { dispatchEscape, ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
-import { Alert, Button, ChromeButton, EmptyState, InertLayer, Input, OverlayDialog } from '../ui';
+import {
+  dispatchEscape,
+  ESCAPE_LAYER_PRIORITY,
+  ESCAPE_PASS_THROUGH,
+  useEscapeLayer,
+} from '../lib/escape-stack';
+import { Alert, Button, ChromeButton, EmptyState, InertLayer, Input } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
   deleteArtifactById,
@@ -39,99 +43,61 @@ export interface ArtifactWorkbenchOverlayProps {
   initialTitle?: string;
   initialPreviewUrl?: string | null;
   companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
   topStripVisible?: boolean;
+  zIndex?: number;
+  focused?: boolean;
   stageToggle?: {
     hasStage: boolean;
     onShowStage: () => void;
   };
   returnFocusRef?: RefObject<HTMLElement | null>;
+  onFocus?: () => void;
   onClose: () => void;
 }
 
-const WORKBENCH_SPRING = { type: 'spring' as const, visualDuration: 0.28, bounce: 0 };
-
 /**
- * Dedicated Human-First Artifact Workbench floating above the Agent's Niri stage
- * while keeping the Spirit Orb & Composer (z-index 4260) and Hi0ShellRail
- * live, unobstructed, and interactive at all times.
+ * First-party Interactive Artifact Workbench running as a native desktop SystemWindow
+ * (draggable, 8-edge resizable, maximizable, zero full-screen scrim).
  */
 export function ArtifactWorkbenchOverlay(props: ArtifactWorkbenchOverlayProps) {
   const titleId = useId();
   const isOpen = Boolean((props.open ?? true) && props.artifactId);
 
+  if (!isOpen || !props.artifactId) return null;
+
   return (
-    <OverlayDialog
-      open={isOpen}
-      modal={false}
-      asChild
-      aria-labelledby={titleId}
-      returnFocusRef={props.returnFocusRef}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) props.onClose();
-      }}
-      onCloseAutoFocus={(ev) => {
-        if (props.returnFocusRef?.current && props.returnFocusRef.current.isConnected) {
-          ev.preventDefault();
-          props.returnFocusRef.current.focus({ preventScroll: true });
-        }
-      }}
-      onEscapeKeyDown={(ev) => {
-        if (
-          hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH) ||
-          (typeof document !== 'undefined' &&
-            Boolean(
-              document.querySelector(
-                '[role="dialog"]:not(.hi0-art-workbench-backdrop), [role="alertdialog"], [data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]',
-              ),
-            ))
-        ) {
-          ev.preventDefault();
-        }
-      }}
-      onPointerDownOutside={(ev) => {
-        ev.preventDefault();
-      }}
-      onInteractOutside={(ev) => {
-        ev.preventDefault();
-      }}
-    >
-      {isOpen && props.artifactId ? (
-        <ArtifactWorkbenchOverlayBody
-          key={props.artifactId}
-          {...props}
-          artifactId={props.artifactId}
-          titleId={titleId}
-        />
-      ) : null}
-    </OverlayDialog>
+    <ArtifactWorkbenchOverlayBody
+      key={props.artifactId}
+      {...props}
+      artifactId={props.artifactId}
+      titleId={titleId}
+    />
   );
 }
 
-type ArtifactWorkbenchOverlayBodyProps = Omit<ArtifactWorkbenchOverlayProps, 'artifactId' | 'open' | 'returnFocusRef'> & {
+type ArtifactWorkbenchOverlayBodyProps = Omit<ArtifactWorkbenchOverlayProps, 'artifactId' | 'open'> & {
   artifactId: string;
   titleId: string;
-  ref?: Ref<HTMLDivElement>;
-} & Omit<
-    HTMLMotionProps<'div'>,
-    keyof ArtifactWorkbenchOverlayProps | 'titleId' | 'children' | 'ref'
-  >;
+};
 
 function ArtifactWorkbenchOverlayBody({
   artifactId,
   initialTitle,
   initialPreviewUrl = null,
   companionOpen = false,
-  topStripVisible = false,
+  companionSide = 'right',
+  zIndex = 230,
+  focused = true,
   stageToggle,
+  returnFocusRef,
+  onFocus,
   onClose,
   titleId,
-  ref,
-  ...dialogProps
 }: ArtifactWorkbenchOverlayBodyProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const { notifyWarning } = useActionFeedback();
-  const reducedMotion = useReducedMotion() ?? false;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [stageSplitEl, setStageSplitEl] = useState<HTMLDivElement | null>(null);
@@ -166,6 +132,7 @@ function ArtifactWorkbenchOverlayBody({
     true,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH,
     () => {
+      if (!isTopmostSystemWindow(`artifact-workbench:${artifactId}`)) return ESCAPE_PASS_THROUGH;
       if (session.annotateMode) {
         session.setAnnotateMode(false);
         return true;
@@ -358,172 +325,153 @@ function ArtifactWorkbenchOverlayBody({
     });
   }, [artifactId, desktopWidget, session.detectedLayout, title]);
 
-  return (
-    <m.div
-      ref={ref}
-      {...dialogProps}
-      className="hi0-art-workbench-backdrop"
-      data-artifact-workbench="true"
-      data-artifact-id={artifactId}
-      data-companion-open={companionOpen ? 'true' : undefined}
-      data-top-strip-visible={topStripVisible ? 'true' : undefined}
-      tabIndex={-1}
-      initial={reducedMotion ? { opacity: 0 } : { opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.16 }}
-      onClick={(ev) => {
-        dialogProps.onClick?.(ev);
-        if (ev.target !== ev.currentTarget) return;
-        // Never dismiss the Workbench when clicking inside the bottom Spirit Orb rail
-        // or the top-left OS safe corner.
-        if (typeof window !== 'undefined') {
-          const bottomSafeBand = window.innerHeight <= 760 ? 96 : 112;
-          if (ev.clientY >= window.innerHeight - bottomSafeBand) return;
-          if (ev.clientX <= 72 && ev.clientY <= 72) return;
-        }
-        onClose();
+  const workbenchLeading = (
+    <div className="hi0-art-workbench-bar__left">
+      <span className="hi0-art-workbench-bar__icon" aria-hidden="true">
+        <Layers size={14} strokeWidth={1.9} />
+      </span>
+      {editingTitleOpen ? (
+        <div
+          ref={titleEditWrapRef}
+          className="hi0-art-workbench-bar__title-edit"
+          data-no-drag="true"
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          <h2 id={titleId} className="sr-only">
+            {title}
+          </h2>
+          <Input
+            label={t('artifact.gallery.renameAria')}
+            hideLabel
+            value={editingTitleValue}
+            onChange={(ev) => setEditingTitleValue(ev.target.value)}
+            onBlur={() => void commitTitleRename()}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault();
+                void commitTitleRename();
+              } else if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                cancelTitleRename();
+              }
+            }}
+          />
+        </div>
+      ) : (
+        <ChromeButton
+          type="button"
+          className="hi0-art-workbench-bar__title-btn"
+          data-action="artifact-workbench-rename"
+          title={t('artifact.gallery.renameHint')}
+          aria-label={t('artifact.gallery.renameAria')}
+          onClick={startTitleRename}
+        >
+          <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
+            {title}
+          </h2>
+        </ChromeButton>
+      )}
+      {stageToggle?.hasStage ? (
+        <div className="hi0-art-workbench-mode-switch" data-no-drag="true">
+          <ChromeButton
+            type="button"
+            className="hi0-art-workbench-mode-btn"
+            data-active="true"
+            aria-pressed={true}
+          >
+            {t('desktopView.deliverable' as never)}
+          </ChromeButton>
+          <ChromeButton
+            type="button"
+            className="hi0-art-workbench-mode-btn"
+            aria-pressed={false}
+            onClick={stageToggle.onShowStage}
+          >
+            {t('desktopView.stage' as never)}
+          </ChromeButton>
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const workbenchActions = (
+    <ArtifactToolbarExtras
+      artifactId={artifactId}
+      versions={session.versions}
+      selectedVersion={session.selectedVersion}
+      onSelectVersion={session.setSelectedVersion}
+      onRestoreVersion={session.restoreVersion}
+      restoringVersion={session.restoringVersion}
+      viewport={session.viewport}
+      onSelectViewport={session.setViewport}
+      inspectorOpen={session.inspectorOpen}
+      onToggleInspector={() => session.setInspectorOpen((v) => !v)}
+      inspectorTriggerRef={inspectorTriggerRef}
+      onOpenInspectorTab={(tab) => {
+        session.setInspectorTab(tab);
+        session.setInspectorOpen(true);
       }}
-    >
-      <OverlayDragStrip zIndex={4226} />
+      annotateMode={session.annotateMode}
+      onToggleAnnotate={() => session.setAnnotateMode((v) => !v)}
+      lanShared={Boolean(session.lanState?.shared)}
+      onOpenLanShare={() => session.setLanDialogOpen(true)}
+      previewUrl={previewUrl}
+      hasDbCapability={hasDbCapability}
+      compact={isCompactLayout}
+      desktopPinned={desktopPinned}
+      onToggleDesktopPin={handleToggleDesktopPin}
+      pinned={pinned}
+      archived={archived}
+      onTogglePin={() => {
+        const nextPinned = !pinned;
+        patchArtifactPinnedLocally(artifactId, nextPinned);
+        void patchArtifactMeta(artifactId, { pinned: nextPinned }).then((res) => {
+          if (res.ok) {
+            void session.refreshDetail();
+            notifyArtifactsChanged();
+          } else {
+            patchArtifactPinnedLocally(artifactId, !nextPinned);
+          }
+        });
+      }}
+      onDuplicate={() => void handleDuplicate()}
+      onToggleArchive={() => void handleToggleArchive()}
+      onDelete={() => setDeleteConfirmOpen(true)}
+    />
+  );
 
-      <m.section
+  return (
+    <>
+      <SystemWindow
+        windowId={`artifact-workbench:${artifactId}`}
+        open
+        title=""
+        ariaLabelledBy={titleId}
+        headerLeading={workbenchLeading}
+        headerActions={workbenchActions}
         className="hi0-art-workbench-shell"
-        data-viewport={String(session.viewport)}
-        data-compact-layout={isCompactLayout ? 'true' : undefined}
-        style={{
-          maxWidth: `${shellMaxWidth}px`,
-          ...(shellMaxHeight ? { maxHeight: `${shellMaxHeight}px` } : {}),
+        bodyClassName="hi0-art-workbench-window__body"
+        defaultWidth={Math.min(1120, Math.max(680, shellMaxWidth))}
+        defaultHeight={shellMaxHeight ? Math.min(720, Math.max(480, shellMaxHeight)) : 690}
+        minWidth={600}
+        minHeight={420}
+        cascadeIndex={1}
+        zIndex={zIndex}
+        focused={focused}
+        companionOpen={companionOpen}
+        companionSide={companionSide}
+        onFocus={onFocus}
+        onClose={onClose}
+        closeAriaLabel={t('artifact.closeWorkbench')}
+        returnFocusRef={returnFocusRef}
+        dataAttributes={{
+          'data-artifact-workbench': 'true',
+          'data-artifact-id': artifactId,
+          'data-viewport': String(session.viewport),
+          'data-compact-layout': isCompactLayout ? 'true' : undefined,
         }}
-        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.988 }}
-        transition={reducedMotion ? { duration: 0.12 } : WORKBENCH_SPRING}
-        onClick={(ev) => ev.stopPropagation()}
       >
-        <header className="hi0-art-workbench-bar">
-          <div className="hi0-art-workbench-bar__left">
-            <span className="hi0-art-workbench-bar__icon" aria-hidden="true">
-              <Layers size={14} strokeWidth={1.9} />
-            </span>
-            {editingTitleOpen ? (
-              <div
-                ref={titleEditWrapRef}
-                className="hi0-art-workbench-bar__title-edit"
-                onClick={(ev) => ev.stopPropagation()}
-              >
-                <h2 id={titleId} className="sr-only">
-                  {title}
-                </h2>
-                <Input
-                  label={t('artifact.gallery.renameAria')}
-                  hideLabel
-                  value={editingTitleValue}
-                  onChange={(ev) => setEditingTitleValue(ev.target.value)}
-                  onBlur={() => void commitTitleRename()}
-                  onKeyDown={(ev) => {
-                    if (ev.key === 'Enter') {
-                      ev.preventDefault();
-                      void commitTitleRename();
-                    } else if (ev.key === 'Escape') {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      cancelTitleRename();
-                    }
-                  }}
-                />
-              </div>
-            ) : (
-              <ChromeButton
-                type="button"
-                className="hi0-art-workbench-bar__title-btn"
-                data-action="artifact-workbench-rename"
-                title={t('artifact.gallery.renameHint')}
-                aria-label={t('artifact.gallery.renameAria')}
-                onClick={startTitleRename}
-              >
-                <h2 id={titleId} className="hi0-art-workbench-bar__title" title={title}>
-                  {title}
-                </h2>
-              </ChromeButton>
-            )}
-            {stageToggle?.hasStage ? (
-              <div className="hi0-art-workbench-mode-switch">
-                <ChromeButton
-                  type="button"
-                  className="hi0-art-workbench-mode-btn"
-                  data-active="true"
-                  aria-pressed={true}
-                >
-                  {t('desktopView.deliverable' as never)}
-                </ChromeButton>
-                <ChromeButton
-                  type="button"
-                  className="hi0-art-workbench-mode-btn"
-                  aria-pressed={false}
-                  onClick={stageToggle.onShowStage}
-                >
-                  {t('desktopView.stage' as never)}
-                </ChromeButton>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="hi0-art-workbench-bar__right">
-            <ArtifactToolbarExtras
-              artifactId={artifactId}
-              versions={session.versions}
-              selectedVersion={session.selectedVersion}
-              onSelectVersion={session.setSelectedVersion}
-              onRestoreVersion={session.restoreVersion}
-              restoringVersion={session.restoringVersion}
-              viewport={session.viewport}
-              onSelectViewport={session.setViewport}
-              inspectorOpen={session.inspectorOpen}
-              onToggleInspector={() => session.setInspectorOpen((v) => !v)}
-              inspectorTriggerRef={inspectorTriggerRef}
-              onOpenInspectorTab={(tab) => {
-                session.setInspectorTab(tab);
-                session.setInspectorOpen(true);
-              }}
-              annotateMode={session.annotateMode}
-              onToggleAnnotate={() => session.setAnnotateMode((v) => !v)}
-              lanShared={Boolean(session.lanState?.shared)}
-              onOpenLanShare={() => session.setLanDialogOpen(true)}
-              previewUrl={previewUrl}
-              hasDbCapability={hasDbCapability}
-              compact={isCompactLayout}
-              desktopPinned={desktopPinned}
-              onToggleDesktopPin={handleToggleDesktopPin}
-              pinned={pinned}
-              archived={archived}
-              onTogglePin={() => {
-                const nextPinned = !pinned;
-                patchArtifactPinnedLocally(artifactId, nextPinned);
-                void patchArtifactMeta(artifactId, { pinned: nextPinned }).then((res) => {
-                  if (res.ok) {
-                    void session.refreshDetail();
-                    notifyArtifactsChanged();
-                  } else {
-                    patchArtifactPinnedLocally(artifactId, !nextPinned);
-                  }
-                });
-              }}
-              onDuplicate={() => void handleDuplicate()}
-              onToggleArchive={() => void handleToggleArchive()}
-              onDelete={() => setDeleteConfirmOpen(true)}
-            />
-            <ChromeButton
-              type="button"
-              className="hi0-art-workbench-close"
-              aria-label={t('artifact.closeWorkbench')}
-              title={t('artifact.closeWorkbench')}
-              onClick={onClose}
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </ChromeButton>
-          </div>
-        </header>
 
         {deleteError ? (
           <div className="hi0-art-workbench-alert">
@@ -643,7 +591,7 @@ function ArtifactWorkbenchOverlayBody({
             />
           </div>
         </div>
-      </m.section>
+      </SystemWindow>
 
       <ArtifactLanShareDialog
         artifactId={artifactId}
@@ -666,6 +614,6 @@ function ArtifactWorkbenchOverlayBody({
         }}
         onConfirm={() => void handleConfirmDelete()}
       />
-    </m.div>
+    </>
   );
 }

@@ -442,10 +442,10 @@ test('Desktop overlay components route Escape exclusively through useEscapeLayer
   assert.doesNotMatch(nativeMgrSrc, /overlayAboveActive/);
   assert.doesNotMatch(appSrc, /overlayAboveActive/);
 
-  // Non-Escape keyboard shortcuts remain intact (SettingsModal delegates focus trapping to Radix DialogContent and blocks Radix Escape preemption; SystemContextMenu delegates arrow-key navigation to Radix DropdownMenu.Content)
+  // Non-Escape keyboard shortcuts remain intact while windowed system apps route Escape solely through useEscapeLayer
   assert.match(appSrc, /ev\.key\.toLowerCase\(\) === 'k'/);
-  assert.match(settingsSrc, /<DialogContent[\s\S]*?onEscapeKeyDown=/);
-  assert.match(quickLookSrc, /<OverlayDialog\b/);
+  assert.match(settingsSrc, /<SystemWindow\b/);
+  assert.match(quickLookSrc, /<SystemWindow\b/);
   assert.match(quickLookSrc, /ev\.key === 'ArrowLeft'/);
   assert.match(nativeMgrSrc, /ev\.key\.toLowerCase\(\) === 'f'/);
   assert.match(ctxMenuSrc, /<DropdownMenu\.Root/);
@@ -698,16 +698,10 @@ test('ArtifactsLibraryWindow registers ARTIFACTS_LIBRARY (4235) and unwinds afte
     resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
     'utf8',
   );
-  const artLibCss = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
-    'utf8',
-  );
 
-  // Priority matches .hi0-artlib-backdrop visual z-index (4235)
-  const zMatch = artLibCss.match(/\.hi0-artlib-backdrop\s*\{[\s\S]*?z-index:\s*(\d+)\s*;/);
-  assert.ok(zMatch, 'artifacts-library-window.css must define .hi0-artlib-backdrop z-index');
+  // ArtifactsLibraryWindow uses SystemWindow with ARTIFACTS_LIBRARY escape layer priority (4235)
+  assert.match(artLibSrc, /<SystemWindow\b/);
   assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, 4235);
-  assert.equal(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, Number(zMatch[1]));
 
   // Ranks strictly below SettingsModal, RightCompanionDrawer (AGENT_ACTIVITY_DRAWER), QuickLook, and SpiritOrbDock
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY);

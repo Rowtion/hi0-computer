@@ -48,7 +48,7 @@
       "rawButtons": 1
     },
     "apps/space-console/src/components/SpaceQuickLookOverlay.tsx": {
-      "rawButtons": 8,
+      "rawButtons": 5,
       "tsxColors": 1
     },
     "apps/space-console/src/components/SpatialTaskWindowCard.tsx": {
@@ -69,8 +69,8 @@
       "pixelRadii": 46
     },
     "apps/space-console/src/components/space-quick-look.css": {
-      "hardcodedColors": 94,
-      "pixelRadii": 11
+      "hardcodedColors": 58,
+      "pixelRadii": 7
     },
     "apps/space-console/src/components/stage-live-stream.css": {
       "hardcodedColors": 24,
@@ -123,7 +123,6 @@
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/NativeAppManager.tsx": {
-      "rawButtons": 3,
       "rawInputs": 1
     },
     "apps/space-console/src/native-apps/OutputsGalleryView.tsx": {
@@ -132,12 +131,12 @@
       "tsxColors": 1
     },
     "apps/space-console/src/native-apps/hi0-activity.css": {
-      "hardcodedColors": 100,
+      "hardcodedColors": 93,
       "pixelRadii": 16
     },
     "apps/space-console/src/native-apps/outputs-gallery.css": {
-      "hardcodedColors": 53,
-      "pixelRadii": 12
+      "hardcodedColors": 41,
+      "pixelRadii": 11
     },
     "apps/space-console/src/onboarding/Hi0Onboarding.tsx": {
       "rawInputs": 1,

@@ -1313,12 +1313,12 @@
   display: grid;
   place-items: center;
   padding: 56px 20px 88px;
-  background: transparent;
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 24%, transparent);
 }
 
 .hi0-launcher__sheet {
   position: relative;
-  width: min(740px, calc(100vw - 36px));
+  width: min(580px, calc(100vw - 36px));
   max-height: min(490px, calc(100vh - 148px));
   display: flex;
   flex-direction: column;
@@ -1375,7 +1375,7 @@
 }
 
 .hi0-launcher__spotlight-row:focus-within {
-  border-color: var(--md-sys-color-outline);
+  border-color: color-mix(in srgb, var(--hi0-accent) 62%, var(--hi0-os-surface-hairline));
 }
 
 .hi0-launcher__spotlight-row:has(:focus-visible) {
@@ -1532,13 +1532,13 @@
 
 .hi0-launcher__grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 8px 6px;
 }
 
-@media (max-width: 680px) {
+@media (max-width: 560px) {
   .hi0-launcher__grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 

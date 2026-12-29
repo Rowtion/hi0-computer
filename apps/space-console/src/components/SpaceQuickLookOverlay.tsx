@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState, type Ref } from 'react';
-import { m, useReducedMotion, type HTMLMotionProps } from 'motion/react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { m, useReducedMotion } from 'motion/react';
 import {
   Check,
   ChevronLeft,
@@ -8,19 +8,19 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   FolderOpen,
   Layers,
   Music,
   RotateCw,
   Trash2,
-  X,
 } from 'lucide-react';
 import type { LiveWorkspaceOutput } from '../types/activity';
 import { openInFinder } from '../settings/space-types';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import {
   AUDIO_EXTS,
   BINARY_OFFICE_EXTS,
@@ -44,8 +44,8 @@ import {
 } from '../managed-agent/intelligent-ui-compiler';
 import { extractHi0UiCodeFromDeliverableText } from '../managed-agent/spatial-deliverable-store';
 import { renderHighlightedCode, renderMarkdownDocument } from '../native-apps/editor-render';
-import { Button, ChromeButton, Dialog, DialogContent, OverlayDialog, Tabs, useLiveAnnouncer } from '../ui';
-import { OverlayDragStrip } from './OverlayDragStrip';
+import { Button, ChromeButton, Dialog, DialogContent, Tabs, useLiveAnnouncer } from '../ui';
+import { isTopmostSystemWindow, SystemWindow } from './SystemWindow';
 import {
   copyQuickLookTextContent,
   isIsolatedPreviewOriginUrl,
@@ -64,8 +64,13 @@ export interface SpaceQuickLookOverlayProps {
   recentOutputs?: readonly LiveWorkspaceOutput[];
   /** Optional screen rect of the source card for smooth zoom-in / fly-back morph */
   originRect?: QuickLookOriginRect | null;
-  /** When true, sits seamlessly atop the full-screen Moodboard canvas with lighter dimming */
+  /** Retained for caller compatibility; Quick Look now opens as a native SystemWindow */
   canvasBackdrop?: boolean;
+  zIndex?: number;
+  focused?: boolean;
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
+  onFocus?: () => void;
   onClose: () => void;
   onSelectPath?: (relPath: string) => void;
   onOutputDeleted?: (relPath: string, mode: 'gallery' | 'disk') => void;
@@ -253,55 +258,28 @@ function stripDuplicateDeliverableTitleHeading(source: string, metaTitle: string
 export const SpaceQuickLookOverlay = memo(function SpaceQuickLookOverlay(
   props: SpaceQuickLookOverlayProps,
 ) {
-  const { t } = useI18n();
   const normRel = props.filePath ? normalizeWorkspaceRel(props.filePath) : null;
-  const dialogLabel = useMemo(() => {
-    if (!normRel) return t('quickLook.closeAria');
-    const matched = props.recentOutputs?.find((o) => normalizeWorkspaceRel(o.path) === normRel);
-    return matched?.title || normRel.split('/').pop() || normRel;
-  }, [normRel, props.recentOutputs, t]);
-
-  return (
-    <OverlayDialog
-      open={Boolean(normRel)}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) props.onClose();
-      }}
-      aria-label={dialogLabel}
-      onEscapeKeyDown={(ev) => {
-        if (
-          hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.QUICK_LOOK) ||
-          (typeof document !== 'undefined' && Boolean(document.fullscreenElement))
-        ) {
-          ev.preventDefault();
-        }
-      }}
-      asChild
-    >
-      {normRel ? (
-        <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />
-      ) : null}
-    </OverlayDialog>
-  );
+  if (!normRel) return null;
+  return <SpaceQuickLookOverlayBody key="hi0-quick-look" {...props} normRel={normRel} />;
 });
 
 type SpaceQuickLookOverlayBodyProps = SpaceQuickLookOverlayProps & {
   normRel: string;
-  ref?: Ref<HTMLDivElement>;
-} & Omit<HTMLMotionProps<'div'>, keyof SpaceQuickLookOverlayProps | 'normRel' | 'children' | 'ref'>;
+};
 
 function SpaceQuickLookOverlayBody({
   normRel,
   recentOutputs = [],
   originRect = null,
-  canvasBackdrop = false,
+  zIndex = 240,
+  focused = true,
+  companionOpen = false,
+  companionSide = 'right',
+  onFocus,
   onClose,
   onSelectPath,
   onOutputDeleted,
   onUpgradeToArtifact,
-  filePath: _filePath,
-  ref,
-  ...dialogProps
 }: SpaceQuickLookOverlayBodyProps) {
   const { t } = useI18n();
   const { notifyWarning } = useActionFeedback();
@@ -609,6 +587,7 @@ function SpaceQuickLookOverlayBody({
     currentIdx >= 0 && currentIdx < browsableList.length - 1 && Boolean(onSelectPath);
 
   useEscapeLayer(Boolean(activeMeta) && !deleteConfirmOpen, ESCAPE_LAYER_PRIORITY.QUICK_LOOK, () => {
+    if (!isTopmostSystemWindow('quick-look')) return ESCAPE_PASS_THROUGH;
     if (typeof document !== 'undefined' && document.fullscreenElement) {
       return false;
     }
@@ -880,108 +859,81 @@ function SpaceQuickLookOverlayBody({
 
   if (!activeMeta) return null;
 
+  const headerMeta = (
+    <div className="hi0-ql-win-meta">
+      <span className="hi0-ql-meta-ext">{activeMeta.extBadge}</span>
+      {activeMeta.ownerDisplayName ? (
+        <span className="hi0-ql-owner">
+          <span
+            className="hi0-ql-owner__dot"
+            style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
+            aria-hidden="true"
+          />
+          <span>{activeMeta.ownerDisplayName}</span>
+        </span>
+      ) : null}
+      {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
+      {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
+    </div>
+  );
+
+  const headerNavActions =
+    onSelectPath && (canStepPrev || canStepNext) ? (
+      <div className="hi0-ql-win-nav" data-no-drag="true">
+        <ChromeButton
+          type="button"
+          className="hi0-ql-win-nav__btn"
+          disabled={!canStepPrev}
+          aria-label={t('quickLook.prevAria')}
+          title={t('quickLook.prevAria')}
+          onClick={() => {
+            if (canStepPrev) onSelectPath(browsableList[currentIdx - 1].rel);
+          }}
+        >
+          <ChevronLeft size={14} aria-hidden="true" />
+        </ChromeButton>
+        <ChromeButton
+          type="button"
+          className="hi0-ql-win-nav__btn"
+          disabled={!canStepNext}
+          aria-label={t('quickLook.nextAria')}
+          title={t('quickLook.nextAria')}
+          onClick={() => {
+            if (canStepNext) onSelectPath(browsableList[currentIdx + 1].rel);
+          }}
+        >
+          <ChevronRight size={14} aria-hidden="true" />
+        </ChromeButton>
+      </div>
+    ) : undefined;
+
   return (
-    <m.div
-      ref={ref}
-      {...dialogProps}
-      key="hi0-quick-look"
-      className="hi0-ql-backdrop"
-      data-canvas-backdrop={canvasBackdrop || undefined}
-      tabIndex={-1}
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: reducedMotion ? 0.12 : 0.2 }}
-      onClick={(ev) => {
-        dialogProps.onClick?.(ev);
-        if (ev.target === ev.currentTarget) onClose();
-      }}
-    >
-      <OverlayDragStrip zIndex={4321} />
-
-          {/* Close button */}
-          <button
-            type="button"
-            className="hi0-ql-close"
-            aria-label={t('quickLook.closeAria')}
-            onClick={onClose}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-
-          {/* Optional Prev / Next navigation arrows */}
-          {canStepPrev && onSelectPath ? (
-            <button
-              type="button"
-              className="hi0-ql-nav hi0-ql-nav--prev"
-              aria-label={t('quickLook.prevAria')}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onSelectPath(browsableList[currentIdx - 1].rel);
-              }}
-            >
-              <ChevronLeft size={18} aria-hidden="true" />
-            </button>
-          ) : null}
-
-          {canStepNext && onSelectPath ? (
-            <button
-              type="button"
-              className="hi0-ql-nav hi0-ql-nav--next"
-              aria-label={t('quickLook.nextAria')}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onSelectPath(browsableList[currentIdx + 1].rel);
-              }}
-            >
-              <ChevronRight size={18} aria-hidden="true" />
-            </button>
-          ) : null}
-
-          {/* Unified Preview Layout: Centered Floating File Info Card ABOVE Standalone Content */}
-          <div
-            className="hi0-ql-center"
-            onClick={(ev) => {
-              if (ev.target === ev.currentTarget) onClose();
-            }}
-          >
-            {/* Unified Top Floating File Info Card */}
-            <m.div
-              key={`meta-${activeMeta.rel}`}
-              className="hi0-ql-meta-card"
-              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -6 }}
-              transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
-              onClick={(ev) => ev.stopPropagation()}
-            >
-              <div className="hi0-ql-meta-card__name" title={activeMeta.name}>
-                {activeMeta.title}
-              </div>
-              <div className="hi0-ql-meta-card__row">
-                <span className="hi0-ql-meta-ext">{activeMeta.extBadge}</span>
-                {activeMeta.ownerDisplayName ? (
-                  <span className="hi0-ql-owner">
-                    <span
-                      className="hi0-ql-owner__dot"
-                      style={{ backgroundColor: activeMeta.ownerColor || '#1868c4' }}
-                      aria-hidden="true"
-                    />
-                    <span>{activeMeta.ownerDisplayName}</span>
-                  </span>
-                ) : null}
-                {resolvedSize > 0 ? <span>{formatByteSize(resolvedSize)}</span> : null}
-                {resolvedMtimeMs > 0 ? <span>{formatFullTimestamp(resolvedMtimeMs)}</span> : null}
-              </div>
-            </m.div>
-
-            {/* Standalone Content Stage (zero embedded file header bar) */}
-            <div
-              className="hi0-ql-stage"
-              onClick={(ev) => {
-                if (ev.target === ev.currentTarget) onClose();
-              }}
-            >
+    <>
+      <SystemWindow
+        windowId="quick-look"
+        open
+        title={activeMeta.title}
+        icon={<FileText size={14} strokeWidth={1.9} />}
+        headerCenter={headerMeta}
+        headerActions={headerNavActions}
+        className="hi0-ql-window"
+        bodyClassName="hi0-ql-window__body"
+        defaultWidth={960}
+        defaultHeight={650}
+        minWidth={480}
+        minHeight={360}
+        cascadeIndex={2}
+        zIndex={zIndex}
+        focused={focused}
+        companionOpen={companionOpen}
+        companionSide={companionSide}
+        onFocus={onFocus}
+        onClose={onClose}
+        closeAriaLabel={t('quickLook.closeAria')}
+      >
+        <div className="hi0-ql-center">
+            {/* Standalone Content Stage */}
+            <div className="hi0-ql-stage">
               {activeMeta.kind === 'image' ? (
                 mediaStatus === 'error' ? (
                   <m.div
@@ -1520,12 +1472,12 @@ function SpaceQuickLookOverlayBody({
             </div>
           </div>
 
-          {/* Floating Bottom Action Pill */}
+          {/* Window Footer Action Bar */}
           <m.div
             className="hi0-ql-toolbar"
-            initial={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 14, x: '-50%' }}
-            animate={{ opacity: 1, y: 0, x: '-50%' }}
-            exit={reducedMotion ? { opacity: 0, x: '-50%' } : { opacity: 0, y: 10, x: '-50%' }}
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 4 }}
             transition={reducedMotion ? { duration: 0.12 } : QL_CHROME_SPRING}
             onClick={(ev) => ev.stopPropagation()}
           >
@@ -1777,6 +1729,7 @@ function SpaceQuickLookOverlayBody({
               </div>
             </DialogContent>
           </Dialog>
-    </m.div>
+      </SystemWindow>
+    </>
   );
 }

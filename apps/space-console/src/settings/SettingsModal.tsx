@@ -19,12 +19,12 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Settings as SettingsIcon,
   Shield,
   Sun,
   SunMoon,
   Trash2,
   Wrench,
-  X,
 } from 'lucide-react';
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { m, useReducedMotion } from 'motion/react';
@@ -33,8 +33,6 @@ import {
   Badge,
   Button,
   ChromeButton,
-  Dialog,
-  DialogContent,
   motionTokens,
   OverlayDialog,
   RadioGroup,
@@ -44,11 +42,12 @@ import {
 } from '../ui';
 import { Hi0ComputerMark } from '../components/Hi0BootLogo';
 import { SurfaceErrorBoundary } from '../components/SurfaceErrorBoundary';
+import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { RollingNumber } from '../agent-island/MotionPrimitives';
 import { useActionFeedback } from '../lib/action-feedback';
 import { formatUserError } from '../lib/error-format';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { hubFetch } from '../lib/hub-auth';
 import {
   formatUpdateSpeed,
@@ -185,6 +184,11 @@ export interface SettingsModalProps {
   initialBootstrapSnapshot?: RuntimeBootstrapSnapshot | null;
   onUpdateInfoChange?: (info: Hi0UpdateInfo | null) => void;
   onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
+  zIndex?: number;
+  focused?: boolean;
+  companionOpen?: boolean;
+  companionSide?: 'left' | 'right';
+  onFocus?: () => void;
 }
 
 export function SettingsModal({
@@ -217,6 +221,11 @@ export function SettingsModal({
   initialBootstrapSnapshot = null,
   onUpdateInfoChange,
   onUninstalled,
+  zIndex = 210,
+  focused = true,
+  companionOpen = false,
+  companionSide = 'right',
+  onFocus,
 }: SettingsModalProps) {
   const { t, locale, setLocale, locales } = useI18n();
   useI18nNamespace('settings');
@@ -437,6 +446,7 @@ export function SettingsModal({
     },
   );
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    if (!isTopmostSystemWindow('settings')) return ESCAPE_PASS_THROUGH;
     const activeEl =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -557,67 +567,51 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        layout="sheet"
-        hideHeader
-        title={t('settings.dialogAria')}
-        aria-label={t('settings.dialogAria')}
-        overlayClassName="hi0-macset-backdrop"
-        dragStripZIndex={4452}
-        className="hi0-macset-shell"
-        onEscapeKeyDown={(ev) => ev.preventDefault()}
-        onPointerDownOutside={(ev) => {
-          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (target?.closest?.('.hi0-stmp__popover')) {
-            ev.preventDefault();
-          }
-        }}
-        onInteractOutside={(ev) => {
-          const target = (ev.detail?.originalEvent?.target ?? ev.target) as HTMLElement | null;
-          if (target?.closest?.('.hi0-stmp__popover')) {
-            ev.preventDefault();
-          }
-        }}
-      >
-        <div className="hi0-macset">
-          {/* Unified Single-Column Material Design 3 Preferences Sheet */}
-          <div className="hi0-macset__main">
-            <header className="hi0-macset__topbar">
-              {isDetailRoute ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="hi0-macset__back-crumb"
-                  onClick={() => setRoute(backTargetRoute)}
-                >
-                  <ChevronLeft size={15} aria-hidden="true" />
-                  <span>{backTargetLabel}</span>
-                </Button>
-              ) : null}
-              <h2 className="hi0-macset__title">
-                {isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')}
-              </h2>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                iconOnly
-                className="hi0-macset__close"
-                aria-label={t('settings.closeAria')}
-                onClick={() => onOpenChange(false)}
-              >
-                <X size={15} aria-hidden="true" />
-              </Button>
-            </header>
+  const activeWindowTitle = isDetailRoute
+    ? t(ROUTE_TITLE_KEYS[currentRoute])
+    : t('settings.unifiedTitle');
 
+  return (
+    <SystemWindow
+      windowId="settings"
+      open={open}
+      title={activeWindowTitle}
+      icon={<SettingsIcon size={14.5} strokeWidth={1.9} />}
+      headerLeading={
+        isDetailRoute ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="hi0-macset__back-crumb"
+            onClick={() => setRoute(backTargetRoute)}
+          >
+            <ChevronLeft size={14} aria-hidden="true" />
+            <span>{backTargetLabel}</span>
+          </Button>
+        ) : undefined
+      }
+      className="hi0-macset-window"
+      bodyClassName="hi0-macset-window__body"
+      defaultWidth={640}
+      defaultHeight={600}
+      minWidth={480}
+      minHeight={420}
+      cascadeIndex={1}
+      zIndex={zIndex}
+      focused={focused}
+      companionOpen={companionOpen}
+      companionSide={companionSide}
+      onFocus={onFocus}
+      onClose={() => onOpenChange(false)}
+      closeAriaLabel={t('settings.closeAria')}
+    >
+        <div className="hi0-macset">
+          {/* Unified Single-Column Material Design 3 Preferences Window */}
+          <div className="hi0-macset__main">
             <div className="hi0-macset__scroll" ref={scrollRef}>
               <SurfaceErrorBoundary
-                surfaceName={
-                  isDetailRoute ? t(ROUTE_TITLE_KEYS[currentRoute]) : t('settings.unifiedTitle')
-                }
+                surfaceName={activeWindowTitle}
                 resetKey={currentRoute}
               >
                 <div
@@ -1830,7 +1824,6 @@ export function SettingsModal({
             </div>
           </div>
         </div>
-      </DialogContent>
-    </Dialog>
+    </SystemWindow>
   );
 }

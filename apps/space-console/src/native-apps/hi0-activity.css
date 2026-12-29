@@ -1,110 +1,54 @@
 /* ============================================================================
- * Hi0 Activity Full-Screen Canvas — Kites Motion Synthesis (Cloud & Abyss v2.2)
- * - Full-screen pure matte surface matching SpaceOutputsBoard (zero floating chrome)
- * - Matte frameless collapsible sidebar (212px ↔ 56px icon rail, ⌘B)
+ * Hi0 Historical Tasks Desktop Window — Cloud & Abyss Matte (glassBlur: 0px)
+ * - Runs as a native draggable, resizable desktop SystemWindow (never fullscreen takeover)
+ * - Matte frameless collapsible sidebar (268px ↔ 56px icon rail, ⌘B)
  * - Single continuous inset sheet (pure alabaster / deep obsidian, zero dot-matrix)
  * - Borderless checklist & subway-track step disclosure (zero box-in-box nesting)
  * ============================================================================ */
 
-.hi0-act-fullscreen {
-  position: fixed;
-  inset: 0;
-  z-index: var(--hi0-z-fullscreen-activity, 4285);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.hi0-act-window {
   background: var(--hi0-chrome);
   color: var(--hi0-ink);
   font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .hi0-act-fullscreen {
-    background: var(--hi0-chrome);
-  }
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen {
+.hi0-act-window__body {
+  padding: 6px 10px 10px 4px;
+  box-sizing: border-box;
   background: var(--hi0-chrome);
 }
 
-.hi0-act-fullscreen__header {
-  position: relative;
-  height: 54px;
-  padding: 0 20px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  user-select: none;
-}
-
-:root[data-hi0-shell='windows'] .hi0-act-fullscreen__header {
-  padding-top: 24px;
-  height: 78px;
-}
-
-.hi0-act-fullscreen__actions {
-  position: absolute;
-  right: 20px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-:root[data-hi0-shell='windows'] .hi0-act-fullscreen__actions {
-  top: calc(50% + 12px);
-}
-
-.hi0-act-fullscreen__close {
-  width: 34px;
-  height: 34px;
+.hi0-act-window__pill {
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--hi0-border);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 28%, transparent);
   background: var(--hi0-card);
   color: var(--hi0-ink);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 520;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 5px;
   cursor: pointer;
-  box-shadow:
-    0 4px 16px rgba(17, 19, 24, 0.07),
-    0 1px 2px rgba(17, 19, 24, 0.04);
-  transition: background-color 120ms ease, border-color 120ms ease;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.hi0-act-fullscreen__close:hover {
+.hi0-act-window__pill:hover:not(:disabled) {
   background: var(--hi0-control-hover);
-  border-color: var(--hi0-border-strong);
+  border-color: color-mix(in srgb, var(--hi0-border) 50%, transparent);
 }
 
-:root[data-theme='dark'] .hi0-act-fullscreen__close {
-  background: var(--hi0-card);
-  border-color: var(--hi0-border);
-  color: #eaf0f7;
-  box-shadow:
-    inset 0 1px 0 rgba(196, 226, 248, 0.12),
-    0 8px 24px rgba(0, 0, 0, 0.42);
+.hi0-act-window__pill:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
-:root[data-theme='dark'] .hi0-act-fullscreen__close:hover {
-  background: var(--hi0-control);
-}
-
-.hi0-act-fullscreen__close:focus-visible {
-  outline: 2px solid var(--hi0-accent);
-  outline-offset: 2px;
-}
-
-.hi0-act-fullscreen__body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-  padding: 0 12px calc(12px + var(--hi0-voice-pill-clearance, 0px)) 4px;
-  box-sizing: border-box;
+.hi0-act-window__pill:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: 1px;
 }
 
 .hi0-act-shell {
@@ -1483,53 +1427,7 @@
   }
 }
 
-/* ── Unified Historical Tasks Topbar & Left Task Directory ───────────────── */
-
-.hi0-act-fullscreen__brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--hi0-ink-strong);
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__brand {
-  color: #f3f7fc;
-}
-
-.hi0-act-fullscreen__pill {
-  height: 32px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--hi0-border);
-  background: var(--hi0-card);
-  color: var(--hi0-ink);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 520;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.hi0-act-fullscreen__pill:hover {
-  background: var(--hi0-control-hover);
-  border-color: var(--hi0-border-strong);
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__pill {
-  background: var(--hi0-card);
-  border-color: var(--hi0-border);
-  color: #eaf0f7;
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__pill:hover {
-  background: var(--hi0-control);
-}
+/* ── Left Task Directory Controls ───────────────────────────────────────── */
 
 .hi0-act-rail__controls {
   display: flex;
@@ -1937,7 +1835,7 @@
 .hi0-qs-view {
   max-width: 860px;
   margin: 0 auto;
-  padding: 24px var(--hi0-sheet-pad, 34px) 48px;
+  padding: 24px var(--hi0-sheet-pad, 34px) 64px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -2050,13 +1948,47 @@
 }
 
 .hi0-qs-form {
-  padding: 15px 16px;
+  padding: 16px 18px;
   border-radius: var(--radius-md);
   background: var(--hi0-sunken);
-  border: 1px solid var(--hi0-border-subtle);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 24%, transparent);
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.hi0-qs-form input,
+.hi0-qs-form textarea,
+.hi0-qs-form button[role='combobox'] {
+  border-radius: var(--radius-sm) !important;
+  border-color: color-mix(in srgb, var(--hi0-border) 30%, transparent) !important;
+}
+
+.hi0-qs-datetime-field {
+  position: relative;
+}
+
+.hi0-qs-form input[type='datetime-local'] {
+  padding-inline: 10px 30px !important;
+}
+
+:root[data-theme='dark'] .hi0-qs-form input[type='datetime-local'] {
+  color-scheme: dark;
+}
+
+.hi0-qs-form input[type='datetime-local']::-webkit-calendar-picker-indicator {
+  opacity: 0;
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+}
+
+.hi0-qs-datetime-icon {
+  position: absolute;
+  right: 11px;
+  top: 31px;
+  pointer-events: none;
+  color: var(--hi0-ink-tertiary);
 }
 
 .hi0-qs-form__head {
@@ -2074,8 +2006,20 @@
 
 .hi0-qs-form__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px 12px;
+}
+
+.hi0-qs-form__pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+@media (max-width: 560px) {
+  .hi0-qs-form__pair {
+    grid-template-columns: 1fr;
+  }
 }
 
 .hi0-qs-field {
@@ -2296,7 +2240,7 @@
   padding: 36px 20px;
   text-align: center;
   border-radius: var(--radius-md);
-  border: 1px dashed var(--hi0-border);
+  border: 1px dashed color-mix(in srgb, var(--hi0-border) 34%, transparent);
 }
 
 .hi0-qs-empty__title {

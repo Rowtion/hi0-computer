@@ -1,11 +1,68 @@
 import type { MessageKey, MessageVars } from '../i18n';
 import { patchArtifactMeta } from '../artifacts/artifact-api';
 import {
+  buildAuthenticatedArtifactThumbUrl,
   notifyArtifactsChanged,
   patchArtifactArchivedLocally,
   removeArtifactLocally,
+  type ArtifactSummaryItem,
 } from '../artifacts/artifacts-list-store';
+import { extractFileExtension } from '../lib/file-types';
 import { hubFetch } from '../lib/hub-auth';
+import { normalizeWorkspaceRel } from '../lib/outputs-model';
+import type { LiveWorkspaceOutput } from '../types/activity';
+
+export function projectUnifiedOutputs(
+  outputs: readonly LiveWorkspaceOutput[],
+  artifacts: readonly ArtifactSummaryItem[],
+  ownerFallback: string,
+): readonly LiveWorkspaceOutput[] {
+  const activeArtifacts = artifacts.filter((art) => !art.archived);
+  if (activeArtifacts.length === 0) return outputs;
+
+  const normalizeTitleKey = (raw: string | undefined): string =>
+    (raw ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+  const htmlOutputsByTitle = new Map<string, LiveWorkspaceOutput>();
+  for (const out of outputs) {
+    if (out.isDirectory) continue;
+    const ext = extractFileExtension(out.name).toLowerCase();
+    if (ext === '.html' || ext === '.htm') {
+      const key = normalizeTitleKey(out.title || out.name.replace(/\.[^.]+$/, ''));
+      if (key && !htmlOutputsByTitle.has(key)) {
+        htmlOutputsByTitle.set(key, out);
+      }
+    }
+  }
+
+  const deduplicatedHtmlPaths = new Set<string>();
+  const projectedArtifacts: LiveWorkspaceOutput[] = [];
+  for (const art of activeArtifacts) {
+    const titleKey = normalizeTitleKey(art.title);
+    const matchedHtml = titleKey ? htmlOutputsByTitle.get(titleKey) : undefined;
+    if (matchedHtml) {
+      deduplicatedHtmlPaths.add(normalizeWorkspaceRel(matchedHtml.path));
+    }
+    projectedArtifacts.push({
+      path: `artifact:${art.id}`,
+      name: `${art.title || art.id}.html`,
+      title: art.title,
+      area: 'out',
+      size: matchedHtml?.size ?? 0,
+      mtimeMs: art.updatedAt || art.createdAt,
+      createdAtMs: art.createdAt || art.updatedAt,
+      isDirectory: false,
+      previewPath: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
+      ownerDisplayName: matchedHtml?.ownerDisplayName || ownerFallback,
+      ownerColor: matchedHtml?.ownerColor,
+    });
+  }
+  const remainingOutputs =
+    deduplicatedHtmlPaths.size > 0
+      ? outputs.filter((o) => !deduplicatedHtmlPaths.has(normalizeWorkspaceRel(o.path)))
+      : outputs;
+  return [...projectedArtifacts, ...remainingOutputs];
+}
 
 export interface BulkRemovalSelectionSummary {
   artifactCount: number;

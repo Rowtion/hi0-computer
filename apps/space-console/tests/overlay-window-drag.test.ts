@@ -127,16 +127,11 @@ test('console.css enables .hi0-overlay-drag-strip only on macOS/Windows shells a
   );
 });
 
-test('Activity header wires useWindowDrag and removes inert -webkit-app-region: drag', () => {
+test('Activity window renders inside draggable SystemWindow and removes inert -webkit-app-region: drag', () => {
   const actTsx = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
   const actCss = readFileSync(resolve(consoleRoot, 'src/native-apps/hi0-activity.css'), 'utf8');
 
-  assert.match(actTsx, /useWindowDrag\(/, 'NativeAppManager must call useWindowDrag');
-  assert.match(
-    actTsx,
-    /<header className="hi0-act-fullscreen__header" \{\.\.\.headerDragProps\}>/,
-    'Activity header must spread headerDragProps',
-  );
+  assert.match(actTsx, /<SystemWindow\b/, 'NativeAppManager must render inside SystemWindow');
   assert.doesNotMatch(
     actCss,
     /-webkit-app-region:\s*drag\b/,
@@ -144,21 +139,13 @@ test('Activity header wires useWindowDrag and removes inert -webkit-app-region: 
   );
 });
 
-test('Quick Look, Settings, Launcher, and Agent Control shield mount OverlayDragStrip with safe z-index', () => {
+test('Launcher and Agent Control shield mount OverlayDragStrip while system apps use non-blocking SystemWindow', () => {
   const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
 
-  assert.match(
-    qlSrc,
-    /<OverlayDragStrip\s+zIndex=\{4321\}\s*\/>/,
-    'SpaceQuickLookOverlay must mount OverlayDragStrip below .hi0-ql-close (4325)',
-  );
-  assert.match(
-    settingsSrc,
-    /<DialogContent[\s\S]*?overlayClassName="hi0-macset-backdrop"[\s\S]*?dragStripZIndex=\{4452\}/,
-    'SettingsModal must delegate its OverlayDragStrip to DialogContent at z-index 4452 above the Settings backdrop (4450) and sheet (4451)',
-  );
+  assert.match(qlSrc, /<SystemWindow\b/, 'SpaceQuickLookOverlay must run inside SystemWindow');
+  assert.match(settingsSrc, /<SystemWindow\b/, 'SettingsModal must run inside SystemWindow');
   assert.doesNotMatch(
     settingsSrc,
     /createPortal\(<OverlayDragStrip/,
@@ -303,21 +290,13 @@ test('OverlayDragStrip stops propagation on pointerDown, mouseDown, click, and d
   }
 });
 
-test('Artifact Workbench, Artifacts Library, and Mission Control mount OverlayDragStrip with safe z-index and top clearance', () => {
+test('Artifact Workbench and Artifacts Library use SystemWindow while Mission Control mounts OverlayDragStrip with safe z-index', () => {
   const workbenchTsx = readFileSync(
     resolve(consoleRoot, 'src/artifacts/ArtifactWorkbenchOverlay.tsx'),
     'utf8',
   );
-  const workbenchCss = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/artifact-shell.css'),
-    'utf8',
-  );
   const libraryTsx = readFileSync(
     resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
-    'utf8',
-  );
-  const libraryCss = readFileSync(
-    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
     'utf8',
   );
   const missionTsx = readFileSync(
@@ -329,48 +308,19 @@ test('Artifact Workbench, Artifacts Library, and Mission Control mount OverlayDr
     'utf8',
   );
 
-  // Artifact Workbench: backdrop 4225, strip 4226 (below Shell Rail 4240)
-  assert.match(
-    workbenchCss,
-    /\.hi0-art-workbench-backdrop\s*\{[^}]*z-index:\s*4225;/s,
-    '.hi0-art-workbench-backdrop must remain at z-index 4225',
-  );
-  assert.match(
-    workbenchTsx,
-    /className="hi0-art-workbench-backdrop"[\s\S]*?<OverlayDragStrip\s+zIndex=\{4226\}\s*\/>/,
-    'ArtifactWorkbenchOverlay must mount <OverlayDragStrip zIndex={4226} /> inside .hi0-art-workbench-backdrop',
-  );
+  // Artifact Workbench and Artifacts Library run as non-blocking desktop SystemWindows
+  // so ShellWindowChrome's top host drag strip stays directly unobstructed.
+  assert.match(workbenchTsx, /<SystemWindow\b/, 'ArtifactWorkbenchOverlay must use SystemWindow');
   assert.doesNotMatch(
     workbenchTsx,
     /startWindowDrag/,
-    'ArtifactWorkbenchOverlay must rely on shared OverlayDragStrip instead of custom startWindowDrag listeners',
+    'ArtifactWorkbenchOverlay must not attach custom startWindowDrag listeners',
   );
-  assert.match(
-    workbenchCss,
-    /:root\[data-hi0-shell='macos'\]:not\(\[data-hi0-fullscreen='true'\]\)\s*\.hi0-art-workbench-backdrop:not\(\[data-top-strip-visible="true"\]\)\s*\{[^}]*padding-top:\s*44px;/s,
-    'Artifact Workbench must reserve top drag clearance on macOS windowed mode',
-  );
-  assert.match(
-    workbenchCss,
-    /:root\[data-hi0-shell='windows'\]:not\(\[data-hi0-fullscreen='true'\]\)\s*\.hi0-art-workbench-backdrop:not\(\[data-top-strip-visible="true"\]\)\s*\{[^}]*padding-top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*8px\);/s,
-    'Artifact Workbench must reserve top drag clearance on Windows windowed mode',
-  );
-
-  // Artifacts Library: backdrop 4235, strip 4236 (below Shell Rail 4240)
-  assert.match(
-    libraryCss,
-    /\.hi0-artlib-backdrop\s*\{[^}]*z-index:\s*4235;[^}]*padding:\s*56px\s+84px\s+96px;/s,
-    '.hi0-artlib-backdrop must remain at z-index 4235 with 56px top clearance',
-  );
-  assert.match(
-    libraryTsx,
-    /className="hi0-artlib-backdrop"[\s\S]*?<OverlayDragStrip\s+zIndex=\{4236\}\s*\/>/,
-    'ArtifactsLibraryWindow must mount <OverlayDragStrip zIndex={4236} /> inside .hi0-artlib-backdrop',
-  );
+  assert.match(libraryTsx, /<SystemWindow\b/, 'ArtifactsLibraryWindow must use SystemWindow');
   assert.doesNotMatch(
     libraryTsx,
     /startWindowDrag/,
-    'ArtifactsLibraryWindow must rely on shared OverlayDragStrip instead of custom startWindowDrag listeners',
+    'ArtifactsLibraryWindow must not attach custom startWindowDrag listeners',
   );
 
   // Mission Control: backdrop 4575, strip 4576 (below Windows caption controls 6200)

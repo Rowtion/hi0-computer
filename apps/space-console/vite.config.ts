@@ -87,7 +87,7 @@ function resolveManualChunk(id: string, meta: { getModuleInfo: GetModuleInfo }):
     }
     if (
       /\/src\/(ui|components\/arc)\//.test(normalized) ||
-      /\/src\/components\/(TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
+      /\/src\/components\/(SystemWindow\.tsx|system-window\.css|TechnicalDetailsDisclosure\.tsx|technical-details\.css)$/.test(
         normalized,
       ) ||
       /\/src\/agent-island\/(MotionPrimitives\.tsx|motion-primitives\.css|NeedsYouTray\.tsx|DesktopToastLayer\.tsx|dynamic-island-morph\.css)$/.test(

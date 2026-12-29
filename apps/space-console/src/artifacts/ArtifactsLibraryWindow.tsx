@@ -19,10 +19,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { OverlayDragStrip } from '../components/OverlayDragStrip';
+import { isTopmostSystemWindow, SystemWindow } from '../components/SystemWindow';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { ESCAPE_LAYER_PRIORITY, ESCAPE_PASS_THROUGH, useEscapeLayer } from '../lib/escape-stack';
 import { detectClientHostOs } from '../lib/host-platform';
 import {
   Alert,
@@ -31,7 +31,6 @@ import {
   DropdownMenu,
   EmptyState,
   Input,
-  OverlayDialog,
   Tabs,
   useLiveAnnouncer,
 } from '../ui';
@@ -59,9 +58,12 @@ export interface ArtifactsLibraryWindowProps {
   artifacts: readonly ArtifactSummaryItem[];
   companionOpen?: boolean;
   companionSide?: 'left' | 'right';
+  zIndex?: number;
+  focused?: boolean;
   status?: ArtifactsListStatus;
   error?: string | null;
   onRetry?: () => void;
+  onFocus?: () => void;
   onClose: () => void;
   onOpenArtifact: (artifact: ArtifactSummaryItem) => void;
   onCreateNew?: () => void;
@@ -113,9 +115,12 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   artifacts,
   companionOpen = false,
   companionSide = 'right',
+  zIndex = 220,
+  focused = true,
   status = 'ready',
   error = null,
   onRetry,
+  onFocus,
   onClose,
   onOpenArtifact,
   onCreateNew,
@@ -163,6 +168,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   );
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY, () => {
+    if (!isTopmostSystemWindow('artifacts-library')) return ESCAPE_PASS_THROUGH;
     onClose();
     return true;
   });
@@ -875,32 +881,70 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
     </>
   );
 
+  const searchBar = (
+    <div ref={searchWrapRef} className="hi0-artlib-search hi0-focus-ring-within" data-no-drag="true">
+      <Search
+        size={13.5}
+        strokeWidth={1.9}
+        className="hi0-artlib-search__icon"
+        aria-hidden="true"
+      />
+      <Input
+        label={t('artifactsLibrary.searchPlaceholder' as never)}
+        hideLabel
+        value={query}
+        onChange={(ev) => setQuery(ev.target.value)}
+        placeholder={t('artifactsLibrary.searchPlaceholder' as never)}
+      />
+      {!query ? (
+        <kbd className="hi0-artlib-search__kbd" aria-hidden="true">
+          {searchShortcut}
+        </kbd>
+      ) : (
+        <ChromeButton
+          className="hi0-artlib-search__clear"
+          aria-label={t('desktop.launcher.clearSearchAria')}
+          onClick={() => setQuery('')}
+        >
+          <X size={12} strokeWidth={2.2} aria-hidden="true" />
+        </ChromeButton>
+      )}
+    </div>
+  );
+
   return (
-    <OverlayDialog
-      open={open}
-      modal={true}
-      asChild
-      aria-labelledby={titleId}
-      returnFocusRef={returnFocusRef}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-      onEscapeKeyDown={(ev) => {
-        if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACTS_LIBRARY)) {
-          ev.preventDefault();
-        }
-      }}
-    >
-      <div
-        className="hi0-artlib-backdrop"
-        data-artifacts-library="true"
-        data-companion-open={companionOpen ? 'true' : undefined}
-        data-companion-side={companionSide}
-        onClick={(ev) => {
-          if (ev.target === ev.currentTarget) onClose();
+    <>
+      <SystemWindow
+        windowId="artifacts-library"
+        open={open}
+        title={t('artifactsLibrary.editorialTitle' as never)}
+        ariaLabelledBy={titleId}
+        icon={<Layers size={14.5} strokeWidth={1.9} />}
+        headerActions={searchBar}
+        className="hi0-artlib-window"
+        bodyClassName="hi0-artlib-window__body"
+        defaultWidth={1020}
+        defaultHeight={660}
+        minWidth={620}
+        minHeight={420}
+        cascadeIndex={2}
+        zIndex={zIndex}
+        focused={focused}
+        companionOpen={companionOpen}
+        companionSide={companionSide}
+        onFocus={onFocus}
+        onClose={onClose}
+        closeAriaLabel={t('artifactsLibrary.closeAria' as never)}
+        returnFocusRef={returnFocusRef}
+        dataAttributes={{
+          'data-artifacts-library': 'true',
+          'data-companion-open': companionOpen ? 'true' : undefined,
+          'data-companion-side': companionSide,
         }}
       >
-        <OverlayDragStrip zIndex={4236} />
+        <h2 id={titleId} className="hi0-sr-only">
+          {t('artifactsLibrary.editorialTitle' as never)}
+        </h2>
 
         <Tabs.Root
           asChild
@@ -910,120 +954,73 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
             setSelectedFolder(FOLDER_ALL);
           }}
         >
-          <section
-            className="hi0-artlib-window"
-            onClick={(ev) => ev.stopPropagation()}
-          >
-            <header className="hi0-artlib-header">
-              <h2 id={titleId} className="hi0-artlib-title">
-                {t('artifactsLibrary.editorialTitle' as never)}
-              </h2>
+          <section className="hi0-artlib-inner">
+            <div className="hi0-artlib-subbar">
+              <Tabs.List
+                className="hi0-artlib-tabs"
+                aria-label={t('artifactsLibrary.title' as never)}
+              >
+                {(
+                  [
+                    ['all', t('artifactsLibrary.filterAll' as never)],
+                    ['recent', t('artifactsLibrary.filterRecent' as never)],
+                    ['shared', t('artifactsLibrary.filterShared' as never)],
+                    ['archived', t('artifactsLibrary.filterArchived' as never)],
+                  ] as const
+                ).map(([key, label]) => (
+                  <Tabs.Trigger
+                    key={key}
+                    value={key}
+                    className="hi0-artlib-tab"
+                    data-tab={key}
+                  >
+                    {label}
+                  </Tabs.Trigger>
+                ))}
+              </Tabs.List>
 
-            <div className="hi0-artlib-header__right">
-              <div ref={searchWrapRef} className="hi0-artlib-search hi0-focus-ring-within">
-              <Search
-                size={14}
-                strokeWidth={1.9}
-                className="hi0-artlib-search__icon"
-                aria-hidden="true"
-              />
-              <Input
-                label={t('artifactsLibrary.searchPlaceholder' as never)}
-                hideLabel
-                value={query}
-                onChange={(ev) => setQuery(ev.target.value)}
-                placeholder={t('artifactsLibrary.searchPlaceholder' as never)}
-              />
-              {!query ? (
-                <kbd className="hi0-artlib-search__kbd" aria-hidden="true">
-                  {searchShortcut}
-                </kbd>
-              ) : (
-                <ChromeButton
-                  className="hi0-artlib-search__clear"
-                  aria-label={t('desktop.launcher.clearSearchAria')}
-                  onClick={() => setQuery('')}
+              <div className="hi0-artlib-controls">
+                <div
+                  className="hi0-artlib-view-toggle"
+                  role="group"
+                  aria-label={t('artifactsLibrary.viewModeAria' as never)}
                 >
-                  <X size={12} strokeWidth={2.2} aria-hidden="true" />
-                </ChromeButton>
-              )}
+                  <ChromeButton
+                    className="hi0-artlib-view-btn"
+                    data-active={view === 'grid' ? 'true' : undefined}
+                    aria-label={t('artifactsLibrary.viewGridAria' as never)}
+                    aria-pressed={view === 'grid'}
+                    onClick={() => setView('grid')}
+                  >
+                    <LayoutGrid size={14} strokeWidth={1.9} aria-hidden="true" />
+                  </ChromeButton>
+                  <ChromeButton
+                    className="hi0-artlib-view-btn"
+                    data-active={view === 'list' ? 'true' : undefined}
+                    aria-label={t('artifactsLibrary.viewListAria' as never)}
+                    aria-pressed={view === 'list'}
+                    onClick={() => setView('list')}
+                  >
+                    <List size={14} strokeWidth={1.9} aria-hidden="true" />
+                  </ChromeButton>
+                </div>
+
+                {onCreateNew ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    className="hi0-artlib-new-btn"
+                    onClick={() => {
+                      onClose();
+                      onCreateNew();
+                    }}
+                  >
+                    <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+                    <span>{t('artifactsLibrary.newAction' as never)}</span>
+                  </Button>
+                ) : null}
+              </div>
             </div>
-
-            <ChromeButton
-              className="hi0-artlib-close"
-              aria-label={t('artifactsLibrary.closeAria' as never)}
-              onClick={onClose}
-            >
-              <X size={15} strokeWidth={2} aria-hidden="true" />
-            </ChromeButton>
-          </div>
-        </header>
-
-        <div className="hi0-artlib-subbar">
-          <Tabs.List
-            className="hi0-artlib-tabs"
-            aria-label={t('artifactsLibrary.title' as never)}
-          >
-            {(
-              [
-                ['all', t('artifactsLibrary.filterAll' as never)],
-                ['recent', t('artifactsLibrary.filterRecent' as never)],
-                ['shared', t('artifactsLibrary.filterShared' as never)],
-                ['archived', t('artifactsLibrary.filterArchived' as never)],
-              ] as const
-            ).map(([key, label]) => (
-              <Tabs.Trigger
-                key={key}
-                value={key}
-                className="hi0-artlib-tab"
-                data-tab={key}
-              >
-                {label}
-              </Tabs.Trigger>
-            ))}
-          </Tabs.List>
-
-          <div className="hi0-artlib-controls">
-            <div
-              className="hi0-artlib-view-toggle"
-              role="group"
-              aria-label={t('artifactsLibrary.viewModeAria' as never)}
-            >
-              <ChromeButton
-                className="hi0-artlib-view-btn"
-                data-active={view === 'grid' ? 'true' : undefined}
-                aria-label={t('artifactsLibrary.viewGridAria' as never)}
-                aria-pressed={view === 'grid'}
-                onClick={() => setView('grid')}
-              >
-                <LayoutGrid size={14} strokeWidth={1.9} aria-hidden="true" />
-              </ChromeButton>
-              <ChromeButton
-                className="hi0-artlib-view-btn"
-                data-active={view === 'list' ? 'true' : undefined}
-                aria-label={t('artifactsLibrary.viewListAria' as never)}
-                aria-pressed={view === 'list'}
-                onClick={() => setView('list')}
-              >
-                <List size={14} strokeWidth={1.9} aria-hidden="true" />
-              </ChromeButton>
-            </div>
-
-            {onCreateNew ? (
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => {
-                  onClose();
-                  onCreateNew();
-                }}
-              >
-                <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-                <span>{t('artifactsLibrary.newAction' as never)}</span>
-              </Button>
-            ) : null}
-          </div>
-        </div>
 
             {folderSummary.hasFolders ? (
               <div
@@ -1071,35 +1068,35 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
             ))}
           </section>
         </Tabs.Root>
+      </SystemWindow>
 
-        <ArtifactMoveFolderDialog
-          open={folderDialogArtifact !== null}
-          artifactTitle={folderDialogArtifact?.title ?? ''}
-          currentFolder={folderDialogArtifact?.folder}
-          existingFolders={allExistingFolders}
-          saving={savingFolder}
-          onClose={() => {
-            if (!savingFolder) setFolderDialogArtifact(null);
-          }}
-          onSave={(folder) => void handleSaveFolder(folder)}
-        />
+      <ArtifactMoveFolderDialog
+        open={folderDialogArtifact !== null}
+        artifactTitle={folderDialogArtifact?.title ?? ''}
+        currentFolder={folderDialogArtifact?.folder}
+        existingFolders={allExistingFolders}
+        saving={savingFolder}
+        onClose={() => {
+          if (!savingFolder) setFolderDialogArtifact(null);
+        }}
+        onSave={(folder) => void handleSaveFolder(folder)}
+      />
 
-        <ArtifactDeleteConfirmDialog
-          open={deleteDialogArtifact !== null}
-          artifactTitle={deleteDialogArtifact?.title ?? ''}
-          lanShared={Boolean(deleteDialogArtifact?.lanShared)}
-          publicShared={Boolean(
-            deleteDialogArtifact?.publicShare?.url ||
-              deleteDialogArtifact?.publicShared ||
-              deleteDialogArtifact?.publicUrl,
-          )}
-          deleting={deleting}
-          onCancel={() => {
-            if (!deleting) setDeleteDialogArtifact(null);
-          }}
-          onConfirm={() => void handleConfirmDelete()}
-        />
-      </div>
-    </OverlayDialog>
+      <ArtifactDeleteConfirmDialog
+        open={deleteDialogArtifact !== null}
+        artifactTitle={deleteDialogArtifact?.title ?? ''}
+        lanShared={Boolean(deleteDialogArtifact?.lanShared)}
+        publicShared={Boolean(
+          deleteDialogArtifact?.publicShare?.url ||
+            deleteDialogArtifact?.publicShared ||
+            deleteDialogArtifact?.publicUrl,
+        )}
+        deleting={deleting}
+        onCancel={() => {
+          if (!deleting) setDeleteDialogArtifact(null);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+      />
+    </>
   );
 });

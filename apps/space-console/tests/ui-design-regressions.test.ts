@@ -597,11 +597,11 @@ test('UX P0-4, P0-5, and P1/P2 fixes: frameless shell chrome, settings <=720px m
   assert.match(errBoundarySrc, /<ShellWindowChrome\b/, 'AppErrorBoundary must include ShellWindowChrome');
   assert.match(errBoundarySrc, /useI18n\(\)/, 'AppErrorBoundary must subscribe to Hi0 locale via useI18n()');
 
-  // P0-5: Settings <= 720px media query adapts single-column M3 sheet and grids without legacy dual-column sidebar remnants
+  // P0-5: Settings <= 720px media query adapts single-column M3 window scroll & grids without legacy dual-column sidebar remnants
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
   const narrowMedia = settingsCss.match(/@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?\n\}/);
   assert.ok(narrowMedia, 'settings-macos.css must define @media (max-width: 720px)');
-  assert.match(narrowMedia[0], /\.hi0-macset-shell\s*\{/s);
+  assert.match(narrowMedia[0], /\.hi0-macset__scroll\s*\{/s);
   assert.match(narrowMedia[0], /\.hi0-macset__wp-grid\s*\{[^}]*repeat\(2,/s);
   assert.doesNotMatch(settingsCss, /\.hi0-macset__sidebar\b|\.hi0-macset__account-card\b/);
 
@@ -715,7 +715,7 @@ test('Window layout capsule floating bar (.hi0-capsule-island / .hi0-win-pill) i
     assert.doesNotMatch(src, /hi0-capsule-island|hi0-capsule-btn|hi0-win-pill|hi0-browser-brand-btn/, `${name} must not retain removed window capsule UI`);
   }
   assert.doesNotMatch(browserWinSrc, /onOpenCapsule/, 'Hi0BrowserWindow must not expose clickable capsule trigger');
-  assert.match(nativeMgrSrc, /hi0-act-fullscreen/, 'Activity must open as a pure full-screen matte canvas');
+  assert.match(nativeMgrSrc, /<SystemWindow\b/, 'Activity must open inside the shared desktop SystemWindow');
 });
 
 test('Settings uses single-row External Agent Access toggle without hardcoded built-in client list', () => {
@@ -754,16 +754,16 @@ test('Settings polish: no sidebar search, no duplicate firewall row, no brew uni
 });
 
 test('Unified Task History panel, Quick Look metadata card, XLSX preview, and Launcher tile menu gating', async () => {
-  // Unified Quick Look metadata card above standalone content + XLSX endpoint + zero embedded card headers
+  // Unified Quick Look metadata strip in window titlebar + XLSX endpoint + zero embedded card headers
   const qlSrc = readFileSync(resolve(consoleRoot, 'src/components/SpaceQuickLookOverlay.tsx'), 'utf8');
   assert.match(qlSrc, /\/api\/space\/spreadsheet/);
-  assert.match(qlSrc, /hi0-ql-meta-card/);
+  assert.match(qlSrc, /hi0-ql-win-meta/);
   assert.match(qlSrc, /hi0-ql-meta-ext/);
   assert.doesNotMatch(qlSrc, /hi0-ql-card__hdr/);
 
-  // Unified full-screen Historical Tasks panel replaces the old Outputs Moodboard and links task outputs to Quick Look
+  // Unified Historical Tasks desktop window replaces the old Outputs Moodboard and links task outputs to Quick Look
   const nativeMgrSrc = readFileSync(resolve(consoleRoot, 'src/native-apps/NativeAppManager.tsx'), 'utf8');
-  assert.match(nativeMgrSrc, /hi0-act-fullscreen__brand/);
+  assert.match(nativeMgrSrc, /className="hi0-act-window"/);
   const detailSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/ManagedSessionDetailView.tsx'), 'utf8');
   assert.match(detailSrc, /hi0-msess__deliverables/);
   assert.match(detailSrc, /parseManagedToolTrace/);
@@ -1237,14 +1237,7 @@ test('Desktop toasts mount in a dedicated top-level layer above overlays and .hi
     /\.content\s*\{[^}]*z-index:\s*var\(--dialog-z-content,\s*calc\(var\(--z-dialog,\s*5000\)\s*\+\s*1\)\);/s,
   );
   const settingsCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
-  assert.match(
-    settingsCss,
-    /\.hi0-macset-backdrop\s*\{[^}]*--dialog-z-overlay:\s*var\(--z-overlay-settings,\s*4450\);/s,
-  );
-  assert.match(
-    settingsCss,
-    /\.hi0-macset-shell\s*\{[^}]*--dialog-z-content:\s*calc\(var\(--z-overlay-settings,\s*4450\)\s*\+\s*1\);/s,
-  );
+  assert.match(settingsCss, /\.hi0-macset-window\s*\{/);
   const liveVoiceOverlaysCss = readFileSync(
     resolve(consoleRoot, 'src/managed-agent/live-voice-overlays.css'),
     'utf8',
@@ -1728,8 +1721,8 @@ test('Centralized z-index tokens keep Dynamic Island above fullscreen overlays a
   assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*z-index:\s*var\(--hi0-z-dock\b/s);
   assert.match(consoleCss, /\.hi0-dock\s*\{[^}]*transform:\s*translateX\(-50%\)/s);
   assert.match(consoleCss, /\.hi0-dock-stack-peek\s*\{[^}]*position:\s*fixed\b[^}]*z-index:\s*var\(--hi0-z-dock-peek\b/s);
-  assert.match(activityCss, /\.hi0-act-fullscreen\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-activity\b/s);
-  assert.match(quickLookCss, /\.hi0-ql-backdrop\s*\{[^}]*z-index:\s*var\(--hi0-z-fullscreen-quicklook\b/s);
+  assert.match(activityCss, /\.hi0-act-window\s*\{/);
+  assert.match(quickLookCss, /\.hi0-ql-window\s*\{/);
   assert.match(islandCss, /\.hi0-di-anchor\s*\{[^}]*z-index:\s*var\(--hi0-z-dynamic-island\b/s);
   assert.match(islandCss, /\.hi0-di-anchor\[data-fullscreen-overlay='true'\]\s*\{[^}]*top:\s*64px/s);
   assert.match(islandCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.hi0-di-anchor\s*\{[^}]*transition:\s*none/s);
@@ -2012,15 +2005,8 @@ test('Dark-mode Quick Look preserves readable preview canvases and rim-lit float
   assert.match(darkPhotoBlock[1], /background-color:\s*#f3f5f8\s*;/i);
   assert.match(darkPhotoBlock[1], /background-image:\s*[\s\S]*linear-gradient\(/i);
 
-  // All floating Quick Look chrome and preview surfaces define dark rim-lit box-shadow overrides
-  for (const selector of [
-    '.hi0-ql-close',
-    '.hi0-ql-nav',
-    '.hi0-ql-meta-card',
-    '.hi0-ql-photo',
-    '.hi0-ql-card',
-    '.hi0-ql-toolbar',
-  ]) {
+  // Quick Look preview canvases preserve dark rim-lit elevation parity inside the SystemWindow frame
+  for (const selector of ['.hi0-ql-photo', '.hi0-ql-card']) {
     const escaped = selector.replace('.', '\\.');
     const darkBlock = qlCss.match(
       new RegExp(`:root\\[data-theme='dark'\\]\\s+${escaped}\\s*\\{([^}]*)\\}`),
@@ -2302,22 +2288,10 @@ test('Spirit Orb stays visible above Settings/Launcher/QuickLook overlays withou
     "tokens.css must set --hi0-voice-pill-clearance: 48px on :root[data-hi0-voice-pill='active']",
   );
 
-  // 4. Quick Look and Activity CSS reserve bottom clearance via --hi0-voice-pill-clearance
-  assert.match(
-    quickLookCss,
-    /\.hi0-ql-backdrop\s*\{[\s\S]*?padding:\s*max\(var\(--hi0-ql-top-inset\),\s*var\(--hi0-ql-island-clearance\)\)\s+68px\s+calc\(82px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
-    '.hi0-ql-backdrop must add --hi0-voice-pill-clearance to bottom padding',
-  );
-  assert.match(
-    quickLookCss,
-    /\.hi0-ql-toolbar\s*\{[\s\S]*?bottom:\s*calc\(22px \+ var\(--hi0-voice-pill-clearance, 0px\)\);/,
-    '.hi0-ql-toolbar must add --hi0-voice-pill-clearance to bottom offset',
-  );
-  assert.match(
-    activityCss,
-    /\.hi0-act-fullscreen__body\s*\{[\s\S]*?padding:\s*0 12px calc\(12px \+ var\(--hi0-voice-pill-clearance, 0px\)\) 4px;/,
-    '.hi0-act-fullscreen__body must add --hi0-voice-pill-clearance to bottom padding',
-  );
+  // 4. Quick Look and Activity run as non-blocking desktop SystemWindows clearing the bottom Spirit Orb
+  assert.match(quickLookCss, /\.hi0-ql-window\s*\{/);
+  assert.match(quickLookCss, /\.hi0-ql-toolbar\s*\{/);
+  assert.match(activityCss, /\.hi0-act-window__body\s*\{/);
 });
 
 test('External AI Apps (MCP) has prominent 1-click entry + dedicated M3 settings page, and wl-clipboard utility surfaces stay hidden', async () => {

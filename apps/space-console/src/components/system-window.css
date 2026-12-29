@@ -1,0 +1,254 @@
+/* Hi0 Unified Desktop System Window Frame — Cloud & Abyss Matte (glassBlur: 0px)
+ * Shared draggable, 8-edge resizable, maximizable window shell for all first-party system apps
+ * (Historical Tasks, Artifacts Library, Settings, Artifact Workbench, Quick Look).
+ */
+
+.hi0-syswin {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--md-sys-shape-corner-lg-increased, var(--radius-lg));
+  background: var(--hi0-chrome);
+  color: var(--hi0-ink);
+  border: 1px solid color-mix(in srgb, var(--hi0-border) 28%, transparent);
+  box-shadow: var(--md-sys-elevation-2);
+  overflow: hidden;
+  box-sizing: border-box;
+  font-family: var(--font-ui);
+  transition:
+    box-shadow var(--duration-fast, 120ms) var(--ease-standard),
+    border-color var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-syswin[data-focused='true'] {
+  border-color: color-mix(in srgb, var(--hi0-border) 42%, transparent);
+  box-shadow: var(--md-sys-elevation-3);
+}
+
+.hi0-syswin[data-interacting='true'] {
+  user-select: none;
+  transition: none;
+}
+
+.hi0-syswin[data-interacting='true'] .hi0-syswin__body {
+  pointer-events: none;
+}
+
+.hi0-syswin__bar {
+  position: relative;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 10px 0 14px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--hi0-chrome);
+  border-bottom: 1px solid color-mix(in srgb, var(--hi0-border) 22%, transparent);
+  user-select: none;
+  cursor: grab;
+  box-sizing: border-box;
+}
+
+.hi0-syswin[data-focused='false'] .hi0-syswin__bar {
+  background: color-mix(in srgb, var(--hi0-chrome) 88%, var(--hi0-canvas));
+}
+
+.hi0-syswin[data-maximized='true'] .hi0-syswin__bar {
+  cursor: default;
+}
+
+.hi0-syswin__bar:active {
+  cursor: grabbing;
+}
+
+.hi0-syswin[data-maximized='true'] .hi0-syswin__bar:active {
+  cursor: default;
+}
+
+.hi0-syswin__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hi0-syswin__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--hi0-ink-secondary);
+  flex-shrink: 0;
+}
+
+.hi0-syswin__title {
+  font-size: 13px;
+  font-weight: 590;
+  letter-spacing: -0.01em;
+  color: var(--hi0-ink-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-syswin[data-focused='false'] .hi0-syswin__title {
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-syswin__center {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.hi0-syswin__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hi0-syswin__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hi0-syswin__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 4px;
+}
+
+.hi0-syswin__ctrl {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 26px;
+  min-width: var(--hi0-target-min, 24px);
+  min-height: var(--hi0-target-min, 24px);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast, 120ms) var(--ease-standard),
+    color var(--duration-fast, 120ms) var(--ease-standard),
+    transform var(--duration-fast, 120ms) var(--ease-standard);
+}
+
+.hi0-syswin__ctrl:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-syswin__ctrl--close:hover {
+  background: var(--hi0-danger);
+  color: var(--hi0-accent-on);
+}
+
+.hi0-syswin__ctrl:active {
+  transform: scale(0.94);
+}
+
+.hi0-syswin__ctrl:focus-visible {
+  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring, var(--hi0-accent));
+  outline-offset: 1px;
+}
+
+.hi0-syswin__body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 8-Edge Resize Hit Zones */
+.hi0-syswin__resize {
+  position: absolute;
+  z-index: 12;
+  touch-action: none;
+}
+
+.hi0-syswin__resize[data-edge='n'] {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.hi0-syswin__resize[data-edge='s'] {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.hi0-syswin__resize[data-edge='e'] {
+  top: 10px;
+  bottom: 10px;
+  right: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.hi0-syswin__resize[data-edge='w'] {
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.hi0-syswin__resize[data-edge='nw'] {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.hi0-syswin__resize[data-edge='ne'] {
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.hi0-syswin__resize[data-edge='sw'] {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.hi0-syswin__resize[data-edge='se'] {
+  bottom: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-syswin,
+  .hi0-syswin__ctrl {
+    transition: none;
+  }
+}

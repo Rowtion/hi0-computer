@@ -77,6 +77,22 @@ export function resolveTaskDisplayTitle(
 ): string {
   const rawTitle = session.title?.trim() ?? '';
   if (rawTitle && !isTrivialVoiceGreetingTitle(rawTitle)) {
+    // If backend auto-sliced a long first prompt mid-sentence without an ellipsis, append "…" cleanly.
+    if (
+      'messages' in session &&
+      Array.isArray(session.messages) &&
+      !/[。！？.!?…]$/.test(rawTitle)
+    ) {
+      const firstUser = session.messages.find(
+        (m) => m.role === 'user' && m.text.trim().length > rawTitle.length + 2,
+      );
+      if (firstUser) {
+        const normalizedPrompt = firstUser.text.trim().replace(/\s+/g, ' ');
+        if (normalizedPrompt.startsWith(rawTitle)) {
+          return `${rawTitle}…`;
+        }
+      }
+    }
     return rawTitle;
   }
 

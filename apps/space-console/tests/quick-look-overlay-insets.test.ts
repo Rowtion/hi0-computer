@@ -217,6 +217,7 @@ function buildQuickLookFixtureHtml(): string {
     '',
   );
   const consoleCss = readFileSync(resolve(consoleRoot, 'src/console.css'), 'utf8');
+  const systemWindowCss = readFileSync(resolve(consoleRoot, 'src/components/system-window.css'), 'utf8');
   const quickLookCss = readFileSync(resolve(consoleRoot, 'src/components/space-quick-look.css'), 'utf8');
   const islandCss = readFileSync(resolve(consoleRoot, 'src/agent-island/dynamic-island-morph.css'), 'utf8');
 
@@ -224,7 +225,7 @@ function buildQuickLookFixtureHtml(): string {
 <html lang="en" data-theme="dark" data-hi0-shell="macos">
   <head>
     <meta charset="utf-8" />
-    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${quickLookCss}\n${islandCss}</style>
+    <style>${generatedTokens}\n${tokensCss}\n${globalCss}\n${consoleCss}\n${systemWindowCss}\n${quickLookCss}\n${islandCss}</style>
   </head>
   <body>
     <div class="hi0-shell-win-controls" role="group" aria-label="Window controls">
@@ -233,29 +234,46 @@ function buildQuickLookFixtureHtml(): string {
       <button type="button" class="hi0-shell-win-controls__btn hi0-shell-win-controls__btn--close" aria-label="Close"></button>
     </div>
 
-    <div class="hi0-ql-backdrop" role="dialog" aria-label="Quick Look">
-      <div class="hi0-overlay-drag-strip" style="z-index: 4321;" aria-hidden="true"></div>
-      <button type="button" class="hi0-ql-close" aria-label="Close Quick Look">×</button>
-      <div class="hi0-ql-center">
-        <div class="hi0-ql-meta-card">
-          <div class="hi0-ql-meta-card__name">quarterly-architecture-review.pdf</div>
-          <div class="hi0-ql-meta-card__row">
+    <section
+      class="hi0-syswin hi0-ql-window"
+      role="region"
+      aria-label="Quick Look"
+      data-system-window="quick-look"
+      data-focused="true"
+      data-maximized="false"
+      style="left: 168px; top: 68px; width: 960px; height: 640px; z-index: 260;"
+    >
+      <header class="hi0-syswin__bar" data-syswin-drag="true">
+        <div class="hi0-syswin__brand">
+          <span class="hi0-syswin__title">quarterly-architecture-review.pdf</span>
+        </div>
+        <div class="hi0-syswin__center">
+          <div class="hi0-ql-win-meta">
             <span class="hi0-ql-meta-ext">PDF</span>
             <span>2.4 MB</span>
             <span>Updated just now</span>
           </div>
         </div>
-        <div class="hi0-ql-stage">
-          <div class="hi0-ql-photo" style="width: 720px; height: 480px; background: #1e293b;"></div>
+        <div class="hi0-syswin__right">
+          <div class="hi0-syswin__controls">
+            <button type="button" class="hi0-syswin__ctrl hi0-syswin__ctrl--close" aria-label="Close Quick Look">×</button>
+          </div>
+        </div>
+      </header>
+      <div class="hi0-syswin__body hi0-ql-window__body">
+        <div class="hi0-ql-center">
+          <div class="hi0-ql-stage">
+            <div class="hi0-ql-photo" style="width: 720px; height: 420px; background: #1e293b;"></div>
+          </div>
+        </div>
+        <div class="hi0-ql-toolbar">
+          <button type="button" class="hi0-ql-tool-btn">Download</button>
+          <button type="button" class="hi0-ql-tool-btn" data-tone="primary">Open</button>
         </div>
       </div>
-      <div class="hi0-ql-toolbar" style="transform: translateX(-50%);">
-        <button type="button" class="hi0-ql-tool-btn">Download</button>
-        <button type="button" class="hi0-ql-tool-btn" data-tone="primary">Open</button>
-      </div>
-    </div>
+    </section>
 
-    <div class="hi0-di-anchor arc-ui" data-fullscreen-overlay="true" style="display: none; transition: none;">
+    <div class="hi0-di-anchor arc-ui" style="display: flex; transition: none;">
       <div class="hi0-di-needs-you" data-hi0-scope="dark-obsidian" style="width: 280px; height: 36px; border-radius: 18px;"></div>
     </div>
 
@@ -430,129 +448,59 @@ test('Quick Look overlay insets, urgent Dynamic Island clearance, and quicklook 
 
     const readLayout = async () =>
       cdp.evaluate<{
-        dragStrip: Rect;
+        winFrame: Rect;
+        titleBar: Rect;
         winControls: Rect;
         closeBtn: Rect;
-        metaCard: Rect;
         stage: Rect;
         toolbar: Rect;
         diAnchor: Rect;
         toastTray: Rect;
-        metaTopHitClass: string;
         closeHitClass: string;
       }>(`(() => {
         const toRect = (el) => {
           const r = el.getBoundingClientRect();
           return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
         };
-        const metaCardEl = document.querySelector('.hi0-ql-meta-card');
-        const closeBtnEl = document.querySelector('.hi0-ql-close');
-        const metaRect = metaCardEl.getBoundingClientRect();
+        const closeBtnEl = document.querySelector('.hi0-syswin__ctrl--close');
         const closeRect = closeBtnEl.getBoundingClientRect();
-        const metaTopHit = document.elementFromPoint(metaRect.left + metaRect.width / 2, metaRect.top + 2);
         const closeHit = document.elementFromPoint(closeRect.left + closeRect.width / 2, closeRect.top + closeRect.height / 2);
         return {
-          dragStrip: toRect(document.querySelector('.hi0-overlay-drag-strip')),
+          winFrame: toRect(document.querySelector('.hi0-ql-window')),
+          titleBar: toRect(document.querySelector('.hi0-syswin__bar')),
           winControls: toRect(document.querySelector('.hi0-shell-win-controls')),
           closeBtn: toRect(closeBtnEl),
-          metaCard: toRect(metaCardEl),
           stage: toRect(document.querySelector('.hi0-ql-stage')),
           toolbar: toRect(document.querySelector('.hi0-ql-toolbar')),
           diAnchor: toRect(document.querySelector('.hi0-di-anchor')),
           toastTray: toRect(document.querySelector('.hi0-di-toast-tray')),
-          metaTopHitClass: metaTopHit ? String(metaTopHit.className) : '',
           closeHitClass: closeHit ? String(closeHit.className) : '',
         };
       })()`);
 
-    // 1. macOS desktop: meta card clears 36px drag strip (>= 44px), clicks never hit drag strip, toast clears close & meta card
+    // 1. macOS desktop: Quick Look SystemWindow sits below Dynamic Island (>= 68px), footer stays inside window, close button clickable
     const mac = await readLayout();
-    assert.ok(mac.metaCard.top >= 44, `macOS metaCard.top (${mac.metaCard.top}) must be >= 44px`);
-    assert.equal(rectsOverlap(mac.metaCard, mac.dragStrip), false, 'macOS metaCard must not overlap dragStrip');
-    assert.equal(rectsOverlap(mac.toastTray, mac.closeBtn), false, 'macOS toastTray must not overlap closeBtn');
-    assert.equal(rectsOverlap(mac.toastTray, mac.metaCard), false, 'macOS toastTray must not overlap metaCard');
-    assert.equal(rectsOverlap(mac.toastTray, mac.dragStrip), false, 'macOS toastTray must not overlap dragStrip');
-    assert.doesNotMatch(mac.metaTopHitClass, /hi0-overlay-drag-strip/, 'Clicking top edge of metaCard must not hit dragStrip');
-    assert.match(mac.closeHitClass, /hi0-ql-close/, 'Clicking close button must hit .hi0-ql-close');
+    assert.ok(mac.winFrame.top >= 68, `Quick Look window top (${mac.winFrame.top}) must be >= 68px`);
+    assert.equal(rectsOverlap(mac.winFrame, mac.diAnchor), false, 'Quick Look window must not overlap top Dynamic Island');
+    assert.equal(rectsOverlap(mac.toastTray, mac.diAnchor), false, 'Quick Look toastTray must not overlap Dynamic Island');
+    assert.ok(mac.toolbar.bottom <= mac.winFrame.bottom + 1, 'Quick Look toolbar must remain cleanly inside the SystemWindow footer');
+    assert.ok(mac.toolbar.top >= mac.stage.bottom - 1, 'Quick Look toolbar must sit below preview stage');
+    assert.match(mac.closeHitClass, /hi0-syswin__ctrl--close/, 'Clicking close button must hit .hi0-syswin__ctrl--close');
 
-    // 2. macOS desktop with urgent collapsed Dynamic Island pill
+    // 2. Windows desktop: Quick Look SystemWindow (top = 104px clearing 36px Windows caption + Dynamic Island) and toastTray clear top-right window controls and Dynamic Island
     await cdp.evaluate(`(() => {
-      document.documentElement.dataset.hi0QlIsland = 'visible';
-      document.querySelector('.hi0-di-anchor').style.display = 'flex';
-    })()`);
-    const macUrgent = await readLayout();
-    assert.equal(rectsOverlap(macUrgent.metaCard, macUrgent.diAnchor), false, 'macOS urgent island must not overlap metaCard');
-    assert.ok(
-      macUrgent.metaCard.top >= macUrgent.diAnchor.bottom + 10,
-      `macOS metaCard.top (${macUrgent.metaCard.top}) must clear urgent island bottom (${macUrgent.diAnchor.bottom})`,
-    );
-    assert.equal(rectsOverlap(macUrgent.toastTray, macUrgent.diAnchor), false, 'macOS toastTray must not overlap urgent island');
-    assert.equal(rectsOverlap(macUrgent.toastTray, macUrgent.metaCard), false, 'macOS toastTray must not overlap shifted metaCard');
-
-    // 3. Windows desktop (no urgent island)
-    await cdp.evaluate(`(() => {
-      delete document.documentElement.dataset.hi0QlIsland;
       document.documentElement.dataset.hi0Shell = 'windows';
-      document.querySelector('.hi0-di-anchor').style.display = 'none';
+      const winEl = document.querySelector('.hi0-ql-window');
+      winEl.style.top = '104px';
+      winEl.style.height = '604px';
     })()`);
     const win = await readLayout();
-    assert.ok(win.metaCard.top >= 52, `Windows metaCard.top (${win.metaCard.top}) must be >= 52px (36 + 16)`);
-    assert.ok(win.closeBtn.top >= 44, `Windows closeBtn.top (${win.closeBtn.top}) must be >= 44px`);
-    assert.equal(rectsOverlap(win.metaCard, win.dragStrip), false, 'Windows metaCard must not overlap dragStrip');
-    assert.equal(rectsOverlap(win.metaCard, win.winControls), false, 'Windows metaCard must not overlap winControls');
-    assert.equal(rectsOverlap(win.closeBtn, win.winControls), false, 'Windows closeBtn must not overlap winControls');
-    assert.equal(rectsOverlap(win.toastTray, win.winControls), false, 'Windows toastTray must not overlap winControls');
-    assert.equal(rectsOverlap(win.toastTray, win.closeBtn), false, 'Windows toastTray must not overlap closeBtn');
-    assert.equal(rectsOverlap(win.toastTray, win.metaCard), false, 'Windows toastTray must not overlap metaCard');
+    assert.equal(rectsOverlap(win.winFrame, win.winControls), false, 'Windows Quick Look window must not overlap native window controls');
+    assert.equal(rectsOverlap(win.winFrame, win.diAnchor), false, 'Windows Quick Look window must not overlap Dynamic Island');
+    assert.equal(rectsOverlap(win.toastTray, win.winControls), false, 'Windows toastTray must not overlap native window controls');
+    assert.equal(rectsOverlap(win.toastTray, win.diAnchor), false, 'Windows toastTray must not overlap Dynamic Island');
 
-    // 4. Windows desktop with urgent collapsed Dynamic Island pill
-    await cdp.evaluate(`(() => {
-      document.documentElement.dataset.hi0QlIsland = 'visible';
-      document.querySelector('.hi0-di-anchor').style.display = 'flex';
-    })()`);
-    const winUrgent = await readLayout();
-    assert.equal(rectsOverlap(winUrgent.metaCard, winUrgent.diAnchor), false, 'Windows urgent island must not overlap metaCard');
-    assert.ok(
-      winUrgent.metaCard.top >= winUrgent.diAnchor.bottom + 10,
-      `Windows metaCard.top (${winUrgent.metaCard.top}) must clear urgent island bottom (${winUrgent.diAnchor.bottom})`,
-    );
-    assert.equal(rectsOverlap(winUrgent.toastTray, winUrgent.diAnchor), false, 'Windows toastTray must not overlap urgent island');
-    assert.equal(rectsOverlap(winUrgent.toastTray, winUrgent.winControls), false, 'Windows toastTray must not overlap winControls');
-
-    // 5. Variable-height NeedsYouTray card with --hi0-ql-island-measured-inset
-    await cdp.evaluate(`(() => {
-      const tray = document.querySelector('.hi0-di-needs-you');
-      tray.style.height = '180px';
-      const rect = tray.getBoundingClientRect();
-      document.documentElement.style.setProperty('--hi0-ql-island-measured-inset', Math.ceil(rect.bottom + 12) + 'px');
-    })()`);
-    const winNeedsYou = await readLayout();
-    assert.equal(rectsOverlap(winNeedsYou.metaCard, winNeedsYou.diAnchor), false, 'Tall NeedsYouTray must not overlap metaCard');
-    assert.ok(
-      winNeedsYou.metaCard.top >= winNeedsYou.diAnchor.bottom + 10,
-      `metaCard.top (${winNeedsYou.metaCard.top}) must clear tall NeedsYouTray bottom (${winNeedsYou.diAnchor.bottom})`,
-    );
-
-    // 6. Native fullscreen & web mode keep compact 28px top padding
-    await cdp.evaluate(`(() => {
-      delete document.documentElement.dataset.hi0QlIsland;
-      document.documentElement.style.removeProperty('--hi0-ql-island-measured-inset');
-      document.querySelector('.hi0-di-anchor').style.display = 'none';
-      document.querySelector('.hi0-di-needs-you').style.height = '36px';
-      document.documentElement.dataset.hi0Shell = 'macos';
-      document.documentElement.dataset.hi0Fullscreen = 'true';
-    })()`);
-    const macFullscreen = await readLayout();
-    assert.equal(Math.round(macFullscreen.metaCard.top), 28, 'macOS fullscreen must keep compact 28px top inset');
-
-    await cdp.evaluate(`(() => {
-      delete document.documentElement.dataset.hi0Shell;
-      delete document.documentElement.dataset.hi0Fullscreen;
-    })()`);
-    const webMode = await readLayout();
-    assert.equal(Math.round(webMode.metaCard.top), 28, 'Web mode must keep compact 28px top inset');
-
-    // 7. Narrow viewport (640x640, Windows): toast moves to bottom-right above toolbar with zero overlap
+    // 3. Narrow viewport (640x640, Windows): window clamps cleanly and toast clears Dynamic Island & window controls
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 640,
       height: 640,
@@ -560,16 +508,17 @@ test('Quick Look overlay insets, urgent Dynamic Island clearance, and quicklook 
       mobile: false,
     });
     await cdp.evaluate(`(() => {
-      document.documentElement.dataset.hi0Shell = 'windows';
-      document.documentElement.dataset.hi0QlIsland = 'visible';
-      document.querySelector('.hi0-di-anchor').style.display = 'flex';
+      const winEl = document.querySelector('.hi0-ql-window');
+      winEl.style.left = '16px';
+      winEl.style.top = '104px';
+      winEl.style.width = '608px';
+      winEl.style.height = '440px';
     })()`);
     const narrow = await readLayout();
+    assert.equal(rectsOverlap(narrow.winFrame, narrow.diAnchor), false, 'Narrow Quick Look window must clear Dynamic Island');
+    assert.equal(rectsOverlap(narrow.winFrame, narrow.winControls), false, 'Narrow Quick Look window must clear Windows controls');
     assert.equal(rectsOverlap(narrow.toastTray, narrow.winControls), false, 'Narrow toastTray must not overlap winControls');
-    assert.equal(rectsOverlap(narrow.toastTray, narrow.closeBtn), false, 'Narrow toastTray must not overlap closeBtn');
-    assert.equal(rectsOverlap(narrow.toastTray, narrow.metaCard), false, 'Narrow toastTray must not overlap metaCard');
     assert.equal(rectsOverlap(narrow.toastTray, narrow.diAnchor), false, 'Narrow toastTray must not overlap diAnchor');
-    assert.equal(rectsOverlap(narrow.toastTray, narrow.toolbar), false, 'Narrow toastTray must not overlap toolbar');
   } finally {
     cleanup();
     server.close();

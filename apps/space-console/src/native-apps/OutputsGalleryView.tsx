@@ -17,7 +17,6 @@ import { OutputFileIcon } from '../components/OutputFileIcon';
 import { OutputThumbnail } from '../components/OutputThumbnail';
 import type { QuickLookOriginRect } from '../components/SpaceQuickLookOverlay';
 import {
-  buildAuthenticatedArtifactThumbUrl,
   useArtifactsList,
   type ArtifactSummaryItem,
 } from '../artifacts/artifacts-list-store';
@@ -53,6 +52,7 @@ import { formatByteSize, formatFullTimestamp } from './activity-helpers';
 import {
   classifyBulkRemovalSelection,
   executeBulkOutputsRemoval,
+  projectUnifiedOutputs,
   resolveBulkRemoveDialogCopy,
   restoreArchivedOutputsArtifacts,
 } from './outputs-gallery-actions';
@@ -144,25 +144,10 @@ export function OutputsGalleryView({
     return map;
   }, [artifacts]);
 
-  const unifiedOutputs = useMemo<readonly LiveWorkspaceOutput[]>(() => {
-    const projectedArtifacts: LiveWorkspaceOutput[] = [];
-    for (const art of artifactById.values()) {
-      projectedArtifacts.push({
-        path: `artifact:${art.id}`,
-        name: `${art.title || art.id}.html`,
-        title: art.title,
-        area: 'out',
-        size: 0,
-        mtimeMs: art.updatedAt || art.createdAt,
-        createdAtMs: art.createdAt || art.updatedAt,
-        isDirectory: false,
-        previewPath: buildAuthenticatedArtifactThumbUrl(art) ?? undefined,
-        ownerDisplayName: ownerFallback,
-      });
-    }
-    if (projectedArtifacts.length === 0) return outputs;
-    return [...projectedArtifacts, ...outputs];
-  }, [artifactById, outputs, ownerFallback]);
+  const unifiedOutputs = useMemo<readonly LiveWorkspaceOutput[]>(
+    () => projectUnifiedOutputs(outputs, artifacts, ownerFallback),
+    [artifacts, outputs, ownerFallback],
+  );
 
   const agentOptions = useMemo(
     () => extractOutputAgents(unifiedOutputs, ownerFallback),
@@ -713,12 +698,17 @@ export function OutputsGalleryView({
                         <span>{agentLabel}</span>
                       </span>
                       {item.size > 0 ? (
-                        <span className="tabular-nums">{formatByteSize(item.size)}</span>
-                      ) : null}
-                      {ts > 0 ? (
-                        <span className="tabular-nums">{formatFullTimestamp(ts)}</span>
+                        <>
+                          <span className="hi0-og-card__sep" aria-hidden="true">·</span>
+                          <span className="tabular-nums">{formatByteSize(item.size)}</span>
+                        </>
                       ) : null}
                     </div>
+                    {ts > 0 ? (
+                      <div className="hi0-og-card__time tabular-nums">
+                        {formatFullTimestamp(ts)}
+                      </div>
+                    ) : null}
                   </div>
                 </>
               );

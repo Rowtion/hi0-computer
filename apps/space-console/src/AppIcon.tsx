@@ -416,6 +416,10 @@ function buildTitlebarSvgMarkup(appId: string, size: number, prefix: string): st
     return `${svgOpen}<defs><linearGradient id="${prefix}bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#262A36"/><stop offset="100%" stop-color="#141720"/></linearGradient><linearGradient id="${prefix}p" x1="14" y1="32" x2="50" y2="32" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4C95F5"/><stop offset="100%" stop-color="#34C77B"/></linearGradient></defs><rect x="6" y="6" width="52" height="52" rx="14" fill="url(#${prefix}bg)"/><rect x="6.5" y="6.5" width="51" height="51" rx="13.5" stroke="#FFFFFF" stroke-opacity="0.14"/><path d="M15 35H23L27.5 22L34.5 42L39.5 31L42.5 35H49" stroke="url(#${prefix}p)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   }
 
+  if (id === '__hi0_artifacts__' || id === 'artifacts') {
+    return `${svgOpen}<defs><linearGradient id="${prefix}abg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1E6FD9"/><stop offset="100%" stop-color="#124799"/></linearGradient></defs><rect x="6" y="6" width="52" height="52" rx="14" fill="url(#${prefix}abg)"/><rect x="6.5" y="6.5" width="51" height="51" rx="13.5" stroke="#FFFFFF" stroke-opacity="0.22"/><path d="M32 18L47 25.5L32 33L17 25.5L32 18Z" fill="#FFFFFF" fill-opacity="0.95"/><path d="M17 32.5L32 40L47 32.5" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 39.5L32 47L47 39.5" stroke="#FFFFFF" stroke-opacity="0.62" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+
   if (id === '__hi0_settings__' || id === 'settings') {
     return `${svgOpen}<defs><linearGradient id="${prefix}b" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#94A0B4"/><stop offset="100%" stop-color="#525C6E"/></linearGradient><linearGradient id="${prefix}r" x1="16" y1="16" x2="48" y2="48" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#E2E8F0"/><stop offset="100%" stop-color="#9AA6BA"/></linearGradient></defs><path d="${PRECISION_GEAR_PATH}" fill="url(#${prefix}b)"/><circle cx="32" cy="32" r="14.5" stroke="url(#${prefix}r)" stroke-width="3.2" fill="#3B4354"/><circle cx="32" cy="32" r="7.2" fill="#E6ECF5"/></svg>`;
   }
@@ -462,6 +466,25 @@ export function renderFirstPartyTitlebarIconSvg(
   return markup;
 }
 
+function SystemArtifactsIcon({ size }: { size: number }) {
+  const uid = useId();
+  return (
+    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={`${uid}-bg`} x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#2A7CE6" />
+          <stop offset="100%" stopColor="#134B9E" />
+        </linearGradient>
+      </defs>
+      <rect x="6" y="6" width="52" height="52" rx="14" fill={`url(#${uid}-bg)`} />
+      <rect x="6.5" y="6.5" width="51" height="51" rx="13.5" stroke="#FFFFFF" strokeOpacity="0.2" />
+      <path d="M32 18L47 25.5L32 33L17 25.5L32 18Z" fill="#FFFFFF" fillOpacity="0.96" />
+      <path d="M17 32.5L32 40L47 32.5" stroke="#FFFFFF" strokeOpacity="0.84" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M17 39.5L32 47L47 39.5" stroke="#FFFFFF" strokeOpacity="0.62" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function resolveKnownVectorIconElement(
   app: { id: string; url?: string },
   size: number,
@@ -472,6 +495,7 @@ function resolveKnownVectorIconElement(
   if (id === 'preview') return <BuiltinPreviewIcon size={size} />;
   if (id === 'vscode' || id === 'code') return <OfficialVsCodeIcon size={size} />;
   if (id === '__hi0_activity__' || id === 'activity') return <SystemActivityIcon size={size} />;
+  if (id === '__hi0_artifacts__' || id === 'artifacts') return <SystemArtifactsIcon size={size} />;
   if (id === '__hi0_settings__' || id === 'settings') return <SystemSettingsIcon size={size} />;
   if (id === '__hi0_launcher__' || id === 'launcher') return <SystemLauncherIcon size={size} />;
   if (id === 'chromium' || id === 'chromium-browser') return <OfficialChromiumIcon size={size} />;

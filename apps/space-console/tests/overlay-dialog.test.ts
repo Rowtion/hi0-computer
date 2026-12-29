@@ -228,14 +228,21 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
   const migratedFiles = [
     'src/App.tsx',
     'src/onboarding/Hi0Onboarding.tsx',
-    'src/native-apps/NativeAppManager.tsx',
-    'src/components/SpaceQuickLookOverlay.tsx',
     'src/settings/SettingsModal.tsx',
     'src/settings/UninstallSection.tsx',
   ];
   for (const rel of migratedFiles) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
     assert.match(src, /<OverlayDialog\b/, `${rel} must render OverlayDialog`);
+  }
+
+  // First-party system apps run inside the non-blocking desktop SystemWindow frame
+  for (const rel of [
+    'src/native-apps/NativeAppManager.tsx',
+    'src/components/SpaceQuickLookOverlay.tsx',
+  ]) {
+    const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
+    assert.match(src, /<SystemWindow\b/, `${rel} must render inside SystemWindow`);
   }
 
   // SettingsModal and UninstallSection destructive confirmations use OverlayDialog with role="alertdialog"

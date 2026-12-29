@@ -26,8 +26,17 @@ export const ESCAPE_LAYER_PRIORITY = {
   BROWSER_WINDOW: 4100,
 } as const;
 
+/**
+ * Returned from an Escape layer handler when the layer is not the active topmost
+ * window and wants the stack to continue checking the next lower-priority layer.
+ * (Distinct from returning `false`, which yields the event to inner DOM controls
+ * without falling through to background layers.)
+ */
+export const ESCAPE_PASS_THROUGH = 'pass' as const;
+type EscapeDismissResult = boolean | typeof ESCAPE_PASS_THROUGH | void;
+
 export interface EscapeStack {
-  register: (priority: number, onDismiss: (ev: KeyboardEvent) => boolean | void) => () => void;
+  register: (priority: number, onDismiss: (ev: KeyboardEvent) => EscapeDismissResult) => () => void;
   hasHigherLayer: (priority: number) => boolean;
   dispatch: (ev?: KeyboardEvent) => boolean;
   size: () => number;
@@ -37,7 +46,7 @@ interface EscapeLayerEntry {
   id: number;
   priority: number;
   seq: number;
-  onDismiss: (ev: KeyboardEvent) => boolean | void;
+  onDismiss: (ev: KeyboardEvent) => EscapeDismissResult;
 }
 
 function createSyntheticEscapeEvent(): KeyboardEvent {
@@ -106,49 +115,46 @@ export function createEscapeStack(
       }
     }
 
-    let top: EscapeLayerEntry | null = null;
-    for (const entry of layers.values()) {
-      if (
-        top === null ||
-        entry.priority > top.priority ||
-        (entry.priority === top.priority && entry.seq > top.seq)
-      ) {
-        top = entry;
+    const ordered = Array.from(layers.values()).sort((a, b) =>
+      b.priority !== a.priority ? b.priority - a.priority : b.seq - a.seq,
+    );
+    if (ordered.length === 0) return false;
+
+    for (const candidate of ordered) {
+      if (typeof document !== 'undefined') {
+        const isRegisteredMenuLayer =
+          candidate.priority === ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU ||
+          candidate.priority === ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU ||
+          candidate.priority === ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU ||
+          candidate.priority === ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER;
+        if (
+          !isRegisteredMenuLayer &&
+          candidate.priority < 6100 &&
+          document.querySelector(
+            '[data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]',
+          )
+        ) {
+          return false;
+        }
+        if (
+          candidate.priority < ESCAPE_LAYER_PRIORITY.DIALOG_MODAL &&
+          document.querySelector(
+            '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog):not(.hi0-artlib-backdrop):not(.hi0-art-workbench-backdrop):not(.hi0-art-drawer), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
+          )
+        ) {
+          return false;
+        }
       }
+
+      const handled = candidate.onDismiss(ev);
+      if (handled === ESCAPE_PASS_THROUGH) continue;
+      if (handled === false) return false;
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      return true;
     }
 
-    if (!top) return false;
-
-    if (typeof document !== 'undefined') {
-      const isRegisteredMenuLayer =
-        top.priority === ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU ||
-        top.priority === ESCAPE_LAYER_PRIORITY.BROWSER_CONTEXT_MENU ||
-        top.priority === ESCAPE_LAYER_PRIORITY.DELIVERABLE_MENU ||
-        top.priority === ESCAPE_LAYER_PRIORITY.WIDGET_SLOT_PICKER;
-      if (
-        !isRegisteredMenuLayer &&
-        top.priority < 6100 &&
-        document.querySelector(
-          '[data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"]',
-        )
-      ) {
-        return false;
-      }
-      if (
-        top.priority < ESCAPE_LAYER_PRIORITY.DIALOG_MODAL &&
-        document.querySelector(
-          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog):not(.hi0-artlib-backdrop):not(.hi0-art-workbench-backdrop):not(.hi0-art-drawer), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
-        )
-      ) {
-        return false;
-      }
-    }
-
-    const handled = top.onDismiss(ev);
-    if (handled === false) return false;
-    ev.preventDefault();
-    ev.stopImmediatePropagation?.();
-    return true;
+    return false;
   };
 
   const handleKeyDown = (event: Event) => {
@@ -168,7 +174,7 @@ export function createEscapeStack(
   };
 
   return {
-    register(priority: number, onDismiss: (ev: KeyboardEvent) => boolean | void) {
+    register(priority: number, onDismiss: (ev: KeyboardEvent) => EscapeDismissResult) {
       const id = ++nextId;
       const seq = ++nextSeq;
       layers.set(id, { id, priority, seq, onDismiss });
@@ -220,7 +226,7 @@ export function hasHigherEscapeLayer(priority: number): boolean {
 export function useEscapeLayer(
   active: boolean,
   priority: number,
-  onDismiss: (ev: KeyboardEvent) => boolean | void,
+  onDismiss: (ev: KeyboardEvent) => EscapeDismissResult,
 ): void {
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;

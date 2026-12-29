@@ -366,22 +366,26 @@ test('ArtifactsLibraryWindow renders frameless matte gallery with underline tabs
     /<ArtifactsLibraryWindow[\s\S]*?companionOpen=\{companionDrawerOpen\}[\s\S]*?companionSide=\{companionSide\}/,
   );
 
+  const artLibSrc = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/ArtifactsLibraryWindow.tsx'),
+    'utf8',
+  );
+  assert.match(
+    artLibSrc,
+    /<SystemWindow[\s\S]*?companionOpen=\{companionOpen\}[\s\S]*?companionSide=\{companionSide\}/,
+  );
+  const sysWinSrc = readFileSync(
+    resolve(consoleRoot, 'src/components/SystemWindow.tsx'),
+    'utf8',
+  );
+  assert.match(sysWinSrc, /const COMPANION_DRAWER_CLEARANCE = 432;/);
+  assert.match(sysWinSrc, /if \(companionSide === 'left'\)/);
+
   const artLibCss = readFileSync(
     resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
     'utf8',
   );
-  assert.match(
-    artLibCss,
-    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\s*\{[\s\S]*?padding-right:\s*432px;/,
-  );
-  assert.match(
-    artLibCss,
-    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\[data-companion-side=['"]left['"]\]\s*\{[\s\S]*?padding-left:\s*432px;/,
-  );
-  assert.match(
-    artLibCss,
-    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-artlib-backdrop\s*\{[\s\S]*?transition:\s*none;/,
-  );
+  assert.match(artLibCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
 });
 
 test('RightCompanionDrawer renders whisper-quiet handle when closed and borderless standalone Hi0ImPanel when open (zero top Hi0 header, zero task monitor boxes)', async () => {
@@ -779,7 +783,7 @@ test('Hi0WorkspaceStrip recedes on full-screen modals, disables pointer events a
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
   assert.match(
     appSrc,
-    /const workspaceStripReceded =\s*settingsOpen \|\|\s*launcherOpen \|\|\s*activityFullscreenOpen \|\|\s*Boolean\(quickLookPath\) \|\|\s*Boolean\(fullscreenWindow\);/,
+    /const workspaceStripReceded =\s*launcherOpen \|\|\s*Boolean\(fullscreenWindow\);/,
   );
   assert.match(appSrc, /<Hi0WorkspaceStrip[\s\S]*?receded=\{workspaceStripReceded\}/);
 

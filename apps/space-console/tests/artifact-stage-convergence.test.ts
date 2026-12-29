@@ -92,7 +92,8 @@ test('Plan B Architecture: Artifacts open in Human-First ArtifactWorkbenchOverla
   assert.match(qlSrc, /data-action="ql-upgrade-artifact"/);
   assert.doesNotMatch(gallerySrc, /ArtifactGallerySection/);
   assert.match(gallerySrc, /useArtifactsList/);
-  assert.match(activitySrc, /activeArtifactsCount/);
+  assert.match(activitySrc, /projectUnifiedOutputs/);
+  assert.match(activitySrc, /unifiedOutputsCount/);
 
   // 6. Dual-Surface Artifacts: Copy for Agent button + agent.md export + i18n parity
   const zhArts = JSON.parse(

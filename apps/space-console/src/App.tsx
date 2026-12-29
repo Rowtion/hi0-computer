@@ -31,7 +31,6 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
-  InertLayer,
   OverlayDialog,
   StatusBadge,
   ToggleButton,
@@ -655,11 +654,36 @@ export function App() {
   }, []);
   const getTopWindowZ = useCallback(() => windowZRef.current, []);
 
-  // First-Party Native System Apps state (Unified Full-Screen Task History Panel)
+  // First-Party Native System Windows state (Activity, Settings, Artifacts Library, Artifact Workbench, Quick Look)
   const [focusedNativeApp, setFocusedNativeApp] = useState<NativeAppId | null>(null);
+  const [focusedSystemWindow, setFocusedSystemWindow] = useState<
+    'activity' | 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look' | null
+  >(null);
+  const [systemWindowZ, setSystemWindowZ] = useState({
+    settings: 101,
+    artifactsLibrary: 102,
+    artifactWorkbench: 103,
+    quickLook: 104,
+  });
   const [nativeApps, setNativeApps] = useState<Record<NativeAppId, NativeAppWindowState>>({
     activity: { id: 'activity', open: false, minimized: false, zIndex: 100 },
   });
+
+  const focusSystemWindow = useCallback(
+    (id: 'settings' | 'artifacts-library' | 'artifact-workbench' | 'quick-look') => {
+      wlandRef.current?.input.blur();
+      setFocusedNativeApp(null);
+      setFocusedSystemWindow(id);
+      const z = allocateWindowZ();
+      setSystemWindowZ((prev) => {
+        if (id === 'settings') return { ...prev, settings: z };
+        if (id === 'artifacts-library') return { ...prev, artifactsLibrary: z };
+        if (id === 'artifact-workbench') return { ...prev, artifactWorkbench: z };
+        return { ...prev, quickLook: z };
+      });
+    },
+    [allocateWindowZ],
+  );
 
   const [orbObstacleRect, setOrbObstacleRect] = useState<ViewportObstacleBox | null>(null);
   const [hoveredStageUrl, setHoveredStageUrl] = useState<string | null>(null);
@@ -717,12 +741,7 @@ export function App() {
       wlandRef.current?.input.blur();
       setLauncherOpen(false);
       setSearchQuery('');
-      setQuickLookPath(null);
-      setNativeApps((prev) =>
-        prev.activity.open
-          ? { ...prev, activity: { ...prev.activity, open: false, minimized: false } }
-          : prev,
-      );
+      focusSystemWindow('artifact-workbench');
       const cached = getArtifactsListSnapshot().find((a) => a.id === cleanId);
       setActiveArtifactWorkbench({
         artifactId: cleanId,
@@ -730,7 +749,7 @@ export function App() {
         previewUrl: cached?.previewUrl ?? meta?.previewUrl ?? null,
       });
     },
-    [],
+    [focusSystemWindow],
   );
 
   const openQuickLook = useCallback(
@@ -752,6 +771,7 @@ export function App() {
         quickLookAutoOpenedRef.current = false;
         setQuickLookSiblings(previewSiblings ?? null);
         setQuickLookOriginRect(originRect ?? null);
+        focusSystemWindow('quick-look');
         setQuickLookPath(cleanTarget);
         return;
       }
@@ -760,10 +780,11 @@ export function App() {
         quickLookAutoOpenedRef.current = false;
         setQuickLookSiblings(previewSiblings ?? null);
         setQuickLookOriginRect(originRect ?? null);
+        focusSystemWindow('quick-look');
         setQuickLookPath(normalizeWorkspaceRel(fallbackOutput.path));
       }
     },
-    [openArtifactWorkbench],
+    [focusSystemWindow, openArtifactWorkbench],
   );
 
   const openNativeApp = useCallback(
@@ -771,6 +792,7 @@ export function App() {
       wlandRef.current?.input.blur();
       const z = allocateWindowZ();
       setFocusedNativeApp(id);
+      setFocusedSystemWindow('activity');
       setNativeApps((prev) => ({
         ...prev,
         [id]: {
@@ -789,6 +811,7 @@ export function App() {
     (id: NativeAppId) => {
       wlandRef.current?.input.blur();
       setFocusedNativeApp(id);
+      setFocusedSystemWindow('activity');
       setNativeApps((prev) => {
         const cur = prev[id];
         if (!cur) return prev;
@@ -811,6 +834,7 @@ export function App() {
       [id]: { ...prev[id], minimized: true },
     }));
     setFocusedNativeApp((curr) => (curr === id ? null : curr));
+    setFocusedSystemWindow((curr) => (curr === 'activity' ? null : curr));
   }, []);
 
   const closeNativeApp = useCallback((id: NativeAppId) => {
@@ -819,6 +843,7 @@ export function App() {
       [id]: { ...prev[id], open: false, minimized: false, targetPath: null },
     }));
     setFocusedNativeApp((curr) => (curr === id ? null : curr));
+    setFocusedSystemWindow((curr) => (curr === 'activity' ? null : curr));
   }, []);
 
   const [windows, setWindows] = useState<WindowEntry[]>([]);
@@ -974,10 +999,14 @@ export function App() {
     route: SettingsRouteId;
     seq: number;
   } | null>(null);
-  const openSettingsAt = useCallback((route: SettingsRouteId) => {
-    setSettingsRequestedRoute((prev) => ({ route, seq: (prev?.seq ?? 0) + 1 }));
-    setSettingsOpen(true);
-  }, []);
+  const openSettingsAt = useCallback(
+    (route: SettingsRouteId) => {
+      setSettingsRequestedRoute((prev) => ({ route, seq: (prev?.seq ?? 0) + 1 }));
+      focusSystemWindow('settings');
+      setSettingsOpen(true);
+    },
+    [focusSystemWindow],
+  );
   const {
     toasts,
     pushToast: pushFeedbackToast,
@@ -3182,7 +3211,7 @@ export function App() {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (
         target?.closest(
-          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-mission-backdrop, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+          '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-syswin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-mission-backdrop, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-window, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
         )
       ) {
         return;
@@ -3239,7 +3268,7 @@ export function App() {
         const targetEl = active ?? (ev.target instanceof HTMLElement ? ev.target : null);
         if (
           targetEl?.closest(
-            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-mission-backdrop, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-fullscreen, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
+            '.hi0-window, .hi0-browser-win, .hi0-nwin, .hi0-syswin, .hi0-menubar, .hi0-dock, .hi0-spirit-dock, .hi0-m3-rail, .hi0-workspace-strip-host, .hi0-mission-backdrop, .hi0-companion-sheet, .hi0-artlib-window, .hi0-m3-activity-sheet, .hi0-m3-activity-trigger, .hi0-m3-menu, .hi0-edge-sidebar, .hi0-edge-trigger, .hi0-dwidget, .hi0-mb-fullscreen, .hi0-act-window, .hi0-live-stream, .hi0-launcher, .hi0-ctx-menu, [role="dialog"]',
           )
         ) {
           return;
@@ -3299,6 +3328,45 @@ export function App() {
     const base = filterLauncherApps(apps, searchQuery);
     const q = searchQuery.trim().toLowerCase();
     const systemEntries: GuestAppInfo[] = [];
+
+    const activityTitle = t('activity.historyPanel.title');
+    if (
+      !q ||
+      activityTitle.toLowerCase().includes(q) ||
+      'history tasks activity 历史 任务 产出 队列'.includes(q)
+    ) {
+      systemEntries.push({
+        id: '__hi0_activity__',
+        title: activityTitle,
+        category: 'utility',
+        kind: 'builtin',
+        installed: true,
+        preinstalled: true,
+        running: Boolean(nativeApps.activity?.open && !nativeApps.activity.minimized),
+        pid: null,
+        pinnedInDock: false,
+      });
+    }
+
+    const artifactsTitle = t('artifactsLibrary.title' as never);
+    if (
+      !q ||
+      artifactsTitle.toLowerCase().includes(q) ||
+      'artifacts library 作品 作品库'.includes(q)
+    ) {
+      systemEntries.push({
+        id: '__hi0_artifacts__',
+        title: artifactsTitle,
+        category: 'utility',
+        kind: 'builtin',
+        installed: true,
+        preinstalled: true,
+        running: artifactsLibraryOpen,
+        pid: null,
+        pinnedInDock: false,
+      });
+    }
+
     const settingsTitle = t('catalog.app.settings');
     if (
       !q ||
@@ -3318,7 +3386,7 @@ export function App() {
       });
     }
     return [...base, ...systemEntries];
-  }, [apps, searchQuery, settingsOpen, t]);
+  }, [apps, artifactsLibraryOpen, nativeApps.activity?.minimized, nativeApps.activity?.open, searchQuery, settingsOpen, t]);
 
   const handleLauncherItemActivate = useCallback(
     (appId: string) => {
@@ -3338,15 +3406,23 @@ export function App() {
         openNativeApp('activity');
         return;
       }
+      if (appId === '__hi0_artifacts__') {
+        setLauncherOpen(false);
+        setSearchQuery('');
+        setArtifactsLibraryOpen(true);
+        focusSystemWindow('artifacts-library');
+        return;
+      }
       if (appId === '__hi0_settings__') {
         setLauncherOpen(false);
         setSearchQuery('');
+        focusSystemWindow('settings');
         setSettingsOpen(true);
         return;
       }
       void launchApp(appId);
     },
-    [controlState, launchApp, openArtifactWorkbench, openNativeApp],
+    [controlState, focusSystemWindow, launchApp, openArtifactWorkbench, openNativeApp],
   );
 
   const handleAbortVoiceBootstrapToOnboarding = useCallback(() => {
@@ -3633,7 +3709,6 @@ export function App() {
     !setupModalOpen &&
     !onboardingChecking &&
     !hubOffline &&
-    !activityFullscreenOpen &&
     !handoffVisible &&
     !folderApprovalVisible &&
     (!Boolean(fullscreenWindow) || dockPeek);
@@ -3643,7 +3718,7 @@ export function App() {
     (!embedMode && !hubOffline && onboardingChecking) ||
     voiceBootstrapPhase !== 'inactive' ||
     (setupModalOpen && onboardingHeroSlot !== null);
-  const spiritOrbAboveOverlay = settingsOpen || launcherOpen || Boolean(quickLookPath);
+  const spiritOrbAboveOverlay = launcherOpen;
   const voicePillActive = false;
 
   useEffect(() => {
@@ -4087,10 +4162,7 @@ export function App() {
     !onboardingChecking;
 
   const workspaceStripReceded =
-    settingsOpen ||
     launcherOpen ||
-    activityFullscreenOpen ||
-    Boolean(quickLookPath) ||
     Boolean(fullscreenWindow);
 
   // Guaranteed Deliverables-First Auto-Open fallback:
@@ -4482,6 +4554,7 @@ export function App() {
 
   const handleStageWaylandWindowFocus = useCallback(() => {
     setFocusedNativeApp(null);
+    setFocusedSystemWindow(null);
   }, []);
 
   const handleStageWlandReady = useCallback((wl: Wland | null) => {
@@ -4683,7 +4756,6 @@ export function App() {
                   visible={!setupModalOpen && !onboardingChecking}
                   receded={
                     browserCanvasSummary.overviewActive ||
-                    activityFullscreenOpen ||
                     launcherOpen ||
                     Boolean(fullscreenWindow)
                   }
@@ -4691,11 +4763,23 @@ export function App() {
                   artifactsLibraryOpen={artifactsLibraryOpen}
                   launchpadOpen={launcherOpen}
                   settingsOpen={settingsOpen}
-                  onToggleArtifactsLibrary={() => setArtifactsLibraryOpen((v) => !v)}
+                  onToggleArtifactsLibrary={() => {
+                    setArtifactsLibraryOpen((v) => {
+                      const next = !v;
+                      if (next) focusSystemWindow('artifacts-library');
+                      return next;
+                    });
+                  }}
                   onToggleLaunchpad={() => {
                     setLauncherOpen((v) => !v);
                   }}
-                  onOpenControlCenter={() => setSettingsOpen((v) => !v)}
+                  onOpenControlCenter={() => {
+                    setSettingsOpen((v) => {
+                      const next = !v;
+                      if (next) focusSystemWindow('settings');
+                      return next;
+                    });
+                  }}
                 />
               </Suspense>
             ) : null}
@@ -4710,7 +4794,13 @@ export function App() {
                   onRetry={() => void artifactsListState.retry()}
                   companionOpen={companionDrawerOpen}
                   companionSide={companionSide}
-                  onClose={() => setArtifactsLibraryOpen(false)}
+                  zIndex={systemWindowZ.artifactsLibrary}
+                  focused={focusedSystemWindow === 'artifacts-library'}
+                  onFocus={() => focusSystemWindow('artifacts-library')}
+                  onClose={() => {
+                    setArtifactsLibraryOpen(false);
+                    setFocusedSystemWindow((curr) => (curr === 'artifacts-library' ? null : curr));
+                  }}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
                   onCreateNew={() => openTextVenue()}
                 />
@@ -4870,7 +4960,6 @@ export function App() {
         ) : null}
 
       {/* Layer 1: Live Transparent Rootless Wayland Workspace */}
-      <InertLayer active={Boolean(activeArtifactWorkbench)} style={{ display: 'contents' }}>
       <WlandStage
         waylandReady={waylandReady}
         vmLifecycleState={hubStatus.vmLifecycleState}
@@ -4913,7 +5002,6 @@ export function App() {
         onWindowsChange={handleStageWindowsChange}
         spiritOrbVoiceActive={liveVoiceActive}
       />
-      </InertLayer>
 
       {/* Desktop toasts are now unified seamlessly beneath the Dynamic Island */}
 
@@ -5528,6 +5616,7 @@ export function App() {
                       const isBuiltinModal =
                         isPinnedArtifact ||
                         item.id === '__hi0_activity__' ||
+                        item.id === '__hi0_artifacts__' ||
                         item.id === '__hi0_settings__';
                       const matched = !isBuiltinModal ? findMatchingWindows(windows, item) : [];
                       const nativeId = mapRuntimeIdToNativeApp(item.id);
@@ -5609,7 +5698,7 @@ export function App() {
         </div>
       </OverlayDialog>
 
-      {/* First-Party Native Full-Screen Historical Tasks Surface */}
+      {/* First-Party Native Historical Tasks Window */}
       <SurfaceErrorBoundary
         surfaceName={t('activity.historyPanel.title')}
         presentation="overlay"
@@ -5618,9 +5707,11 @@ export function App() {
       >
         <NativeAppManager
           windows={nativeApps}
-          focusedId={focusedNativeApp}
+          focusedId={focusedSystemWindow === 'activity' ? focusedNativeApp : null}
           recentOutputs={recentOutputs}
           agentControlActive={agentActive}
+          companionOpen={companionDrawerOpen}
+          companionSide={companionSide}
           onFocus={focusNativeApp}
           onMinimize={minimizeNativeApp}
           onClose={closeNativeApp}
@@ -5632,7 +5723,7 @@ export function App() {
         />
       </SurfaceErrorBoundary>
 
-      {/* Human-First Artifact Workbench (floating cleanly above Niri Agent Stage & strictly below Spirit Orb) */}
+      {/* First-Party Interactive Artifact Workbench Window */}
       <SurfaceErrorBoundary
         surfaceName="Artifact Workbench"
         presentation="overlay"
@@ -5647,7 +5738,11 @@ export function App() {
               initialTitle={activeArtifactWorkbench?.title}
               initialPreviewUrl={activeArtifactWorkbench?.previewUrl}
               companionOpen={companionDrawerOpen}
+              companionSide={companionSide}
               topStripVisible={workspaceStripVisible}
+              zIndex={systemWindowZ.artifactWorkbench}
+              focused={focusedSystemWindow === 'artifact-workbench'}
+              onFocus={() => focusSystemWindow('artifact-workbench')}
               returnFocusRef={artifactWorkbenchReturnFocusRef}
               stageToggle={
                 activeDesktopId !== 'home' && desktopViewMode === 'artifact'
@@ -5660,13 +5755,16 @@ export function App() {
                     }
                   : undefined
               }
-              onClose={() => setActiveArtifactWorkbench(null)}
+              onClose={() => {
+                setActiveArtifactWorkbench(null);
+                setFocusedSystemWindow((curr) => (curr === 'artifact-workbench' ? null : curr));
+              }}
             />
           </Suspense>
         ) : null}
       </SurfaceErrorBoundary>
 
-      {/* Unified Desktop Quick Look Overlay (standalone & Task History instant preview) */}
+      {/* Unified Desktop Quick Look Preview Window */}
       <SurfaceErrorBoundary
         surfaceName="Quick Look"
         presentation="overlay"
@@ -5680,13 +5778,18 @@ export function App() {
               recentOutputs={quickLookSiblings ?? recentOutputs}
               originRect={quickLookOriginRect}
               canvasBackdrop={activityFullscreenOpen}
-              onClose={handleQuickLookClose}
+              zIndex={systemWindowZ.quickLook}
+              focused={focusedSystemWindow === 'quick-look'}
+              companionOpen={companionDrawerOpen}
+              companionSide={companionSide}
+              onFocus={() => focusSystemWindow('quick-look')}
+              onClose={() => {
+                handleQuickLookClose();
+                setFocusedSystemWindow((curr) => (curr === 'quick-look' ? null : curr));
+              }}
               onSelectPath={handleQuickLookSelectPath}
               onUpgradeToArtifact={(relPath, title) => {
                 setQuickLookPath(null);
-                setNativeApps((prev) =>
-                  prev.activity.open ? { ...prev, activity: { ...prev.activity, open: false } } : prev,
-                );
                 const relativeFile = relPath.replace(/^\/?workspace\//, '').replace(/^\/+/, '');
                 const cleanTitle = title.trim();
                 const targetLabel =
@@ -5715,7 +5818,16 @@ export function App() {
           <Suspense fallback={<ModalSuspenseFallback />}>
             <SettingsModal
               open={settingsOpen}
-            onOpenChange={setSettingsOpen}
+              onOpenChange={(next) => {
+                setSettingsOpen(next);
+                if (next) focusSystemWindow('settings');
+                else setFocusedSystemWindow((curr) => (curr === 'settings' ? null : curr));
+              }}
+              zIndex={systemWindowZ.settings}
+              focused={focusedSystemWindow === 'settings'}
+              companionOpen={companionDrawerOpen}
+              companionSide={companionSide}
+              onFocus={() => focusSystemWindow('settings')}
             requestedRoute={settingsRequestedRoute}
             theme={theme}
             themePreference={themePreference}

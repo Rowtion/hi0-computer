@@ -180,11 +180,11 @@ test('Source wiring preserves scoped SurfaceErrorBoundary invariants across IUI,
 
   const settingsSrc = readFileSync(resolve(consoleRoot, 'src/settings/SettingsModal.tsx'), 'utf8');
   assert.match(settingsSrc, /import \{ SurfaceErrorBoundary \} from '\.\.\/components\/SurfaceErrorBoundary'/);
-  const topbarIdx = settingsSrc.indexOf('<header className="hi0-macset__topbar">');
+  const windowIdx = settingsSrc.indexOf('<SystemWindow');
   const firstBoundaryIdx = settingsSrc.indexOf('<SurfaceErrorBoundary');
   assert.ok(
-    topbarIdx !== -1 && firstBoundaryIdx > topbarIdx,
-    'SettingsModal header and navigation must stay outside the inner SurfaceErrorBoundary',
+    windowIdx !== -1 && firstBoundaryIdx > windowIdx,
+    'SettingsModal SystemWindow header and navigation must stay outside the inner SurfaceErrorBoundary',
   );
   assert.match(settingsSrc, /resetKey=\{currentRoute\}/);
   assert.match(settingsSrc, /surfaceName=\{t\('settings\.section\.models'\)\}/);
@@ -744,7 +744,7 @@ export function UninstallSection() {
           const outerAlert = document.querySelector('[data-surface-error-boundary="Settings"]');
           const accountAlert = document.querySelector('[data-surface-error-boundary="Models & Services"]');
           const networkBtn = document.querySelector('[data-route-link="network"]');
-          const header = document.querySelector('.hi0-macset__topbar');
+          const header = document.querySelector('.hi0-macset-window .hi0-syswin__bar');
           return {
             outerSettingsTripped: Boolean(outerAlert),
             accountBoundaryVisible: Boolean(accountAlert),

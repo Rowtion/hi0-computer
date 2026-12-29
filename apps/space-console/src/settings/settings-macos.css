@@ -1,48 +1,20 @@
-/* Hi0 Material Design 3 Expressive System Settings (glassBlur: 0px)
- * - Single-column M3 sheet (`28px` corner, `--md-sys-color-surface` base)
+/* Hi0 Material Design 3 Expressive System Settings Window (glassBlur: 0px)
+ * - Runs as a native draggable, resizable desktop SystemWindow (no full-screen scrim)
  * - Expressive segmented card groups (`24px` outer corners + `4px` inner joints separated by `2px` gaps)
  * - Unified `38x38` circular tonal leading icons across every settings section and subpage
  */
 
-.hi0-macset-backdrop {
-  position: fixed;
-  inset: 0;
-  --dialog-z-overlay: var(--z-overlay-settings, 4450);
-  z-index: var(--dialog-z-overlay);
-  background: color-mix(in oklab, var(--md-sys-color-scrim) 36%, transparent);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .hi0-macset-backdrop {
-    background: color-mix(in oklab, var(--md-sys-color-scrim) 62%, transparent);
-  }
-}
-
-:root[data-theme='dark'] .hi0-macset-backdrop {
-  background: color-mix(in oklab, var(--md-sys-color-scrim) 62%, transparent);
-}
-
-.hi0-macset-shell {
-  --dialog-z-content: calc(var(--z-overlay-settings, 4450) + 1);
-  z-index: var(--dialog-z-content);
-  inset: 16px 0 92px 0;
-  width: min(640px, calc(100vw - 28px));
-  height: auto;
-  max-height: min(720px, calc(100vh - 112px));
-  max-height: min(720px, calc(100dvh - 112px));
-  padding: 0;
-  border-radius: var(--md-sys-shape-corner-xl-increased);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
+.hi0-macset-window {
   background: var(--md-sys-color-surface);
-  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 42%, transparent);
-  box-shadow: var(--md-sys-elevation-3);
   color: var(--md-sys-color-on-surface);
 }
 
-.hi0-macset-shell:focus {
-  outline: none;
+.hi0-macset-window .hi0-syswin__bar {
+  background: var(--md-sys-color-surface);
+}
+
+.hi0-macset-window__body {
+  background: var(--md-sys-color-surface);
 }
 
 @keyframes hi0-macset-pane-in {
@@ -56,7 +28,6 @@
   }
 }
 
-.hi0-macset__close:focus-visible,
 .hi0-macset__back-crumb:focus-visible,
 .hi0-macset__row--drill:focus-visible,
 .hi0-macset__wp-custom-act:focus-visible,
@@ -86,66 +57,26 @@
   background: transparent;
 }
 
-.hi0-macset__topbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 60px;
-  padding: 16px 20px 8px 24px;
-  flex-shrink: 0;
-}
-
 .hi0-macset__back-crumb {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 34px;
-  padding: 0 12px 0 8px !important;
-  margin-left: -4px;
+  gap: 3px;
+  height: 26px;
+  padding: 0 9px 0 6px !important;
+  margin-right: 2px;
   border: 0 !important;
   background: var(--md-sys-color-surface-container-high) !important;
   border-radius: var(--md-sys-shape-corner-full) !important;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--md-sys-color-on-surface) !important;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color 120ms var(--md-sys-motion-easing-standard);
 }
 
 .hi0-macset__back-crumb:hover {
   background: var(--md-sys-color-surface-container-highest) !important;
-}
-
-.hi0-macset__title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 20px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  color: var(--md-sys-color-on-surface);
-}
-
-.hi0-macset__close {
-  margin-left: auto;
-  width: 36px !important;
-  height: 36px !important;
-  min-width: 36px !important;
-  min-height: 36px !important;
-  border: 0 !important;
-  border-radius: var(--md-sys-shape-corner-full) !important;
-  background: var(--md-sys-color-surface-container-high) !important;
-  display: grid;
-  place-items: center;
-  color: var(--md-sys-color-on-surface-variant) !important;
-  cursor: pointer;
-  transition:
-    background-color 120ms var(--md-sys-motion-easing-standard),
-    color 120ms var(--md-sys-motion-easing-standard);
-}
-
-.hi0-macset__close:hover {
-  background: var(--md-sys-color-surface-container-highest) !important;
-  color: var(--md-sys-color-on-surface) !important;
 }
 
 .hi0-macset__scroll {
@@ -155,7 +86,7 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 10px 24px 26px;
+  padding: 16px 24px 30px;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
@@ -408,7 +339,9 @@
 }
 
 .hi0-macset__row-right--tight {
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .hi0-macset__icon-act {
@@ -978,10 +911,12 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  background: color-mix(in oklab, var(--md-sys-color-scrim) 54%, transparent);
+  gap: 6px;
+  padding: 6px;
+  background: color-mix(in oklab, var(--md-sys-color-scrim) 52%, transparent);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 560;
+  letter-spacing: 0.01em;
 }
 
 .hi0-macset__wp-photo-tile {
@@ -1566,17 +1501,8 @@
 
 /* Single-Column Responsive Narrow Viewport */
 @media (max-width: 720px) {
-  .hi0-macset-shell {
-    width: calc(100vw - 16px);
-    max-height: calc(100vh - 32px);
-  }
-
-  .hi0-macset__topbar {
-    padding: 14px 16px 6px;
-  }
-
   .hi0-macset__scroll {
-    padding: 10px 14px 22px;
+    padding: 12px 14px 24px;
   }
 
   .hi0-macset__row {
