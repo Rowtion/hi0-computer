@@ -13,6 +13,7 @@ import {
   normalizeNetworkHostname,
 } from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
+import { shouldDropIgnoredRawCdpEventFrame } from './host-browser-cdp-filter.js';
 import {
   HostBrowserDiagnosticsStore,
   type HostBrowserConsoleQuery,
@@ -2943,6 +2944,13 @@ export class HostBrowserManager {
       return;
     }
 
+    // Fast-path pre-filter: drop ignored CDP events (e.g. Network.dataReceived,
+    // Network.*ExtraInfo, Network.loadingFinished) from the first 96 bytes before
+    // full UTF-8 decoding or JSON.parse on the Node main thread.
+    if (shouldDropIgnoredRawCdpEventFrame(raw)) {
+      return;
+    }
+
     let msg: {
       id?: number;
       method?: string;
@@ -3582,7 +3590,11 @@ export class HostBrowserManager {
         setupCalls.push(this.sendRaw('Page.enable', {}, sessionId).catch(() => undefined));
         setupCalls.push(this.sendRaw('Runtime.enable', {}, sessionId).catch(() => undefined));
         setupCalls.push(
-          this.sendRaw('Network.enable', { maxPostDataSize: 0 }, sessionId).catch(() => undefined),
+          this.sendRaw(
+            'Network.enable',
+            { maxPostDataSize: 0, maxTotalBufferSize: 0, maxResourceBufferSize: 0 },
+            sessionId,
+          ).catch(() => undefined),
         );
         setupCalls.push(
           this.sendRaw('Page.setInterceptFileChooserDialog', { enabled: true }, sessionId).catch(
