@@ -2990,7 +2990,7 @@ export function SpiritOrbDock({
             : topBannerVisible
               ? 70
               : effectiveBackdropOccluded
-                ? 16
+                ? 64
                 : 54
         }px`,
       };
@@ -3007,10 +3007,16 @@ export function SpiritOrbDock({
       className="hi0-spirit-text-receipt"
       data-occluded={effectiveBackdropOccluded ? 'true' : undefined}
       data-placement={textReceiptDockBottom ? 'bottom' : 'top'}
+      data-hidden-by-popover={subtitleSuppressed ? 'true' : undefined}
+      data-companion-open={companionOpen ? 'true' : undefined}
+      data-companion-side={companionSide}
       data-tone={
         textReceiptPalette.scrimTone !== 'none'
           ? textReceiptPalette.scrimTone
           : (wallpaperTone ?? docTheme)
+      }
+      data-scrim={
+        textReceiptPalette.scrimTone !== 'none' ? textReceiptPalette.scrimTone : undefined
       }
       data-streaming={activeTextReceipt.streaming ? 'true' : undefined}
       data-error={activeTextReceipt.error ? 'true' : undefined}
