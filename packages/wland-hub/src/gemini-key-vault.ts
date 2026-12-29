@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
 } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   extractModelInfosFromPayload,
@@ -18,8 +19,12 @@ import { proxyFetch } from './proxy-fetch.js';
 import { redactSecretText } from './redaction.js';
 import {
   hardenVaultDirectory,
+  hardenVaultDirectoryAsync,
   hardenVaultFile,
+  hardenVaultFileAsync,
   loadOrCreateProtectedMasterKey,
+  loadOrCreateProtectedMasterKeyAsync,
+  resolveCurrentWindowsUserSidAsync,
   WindowsVaultProtectionError,
   type WindowsVaultProtectionRuntime,
   writeAtomicSecure,
@@ -405,6 +410,48 @@ export class GeminiKeyVault {
     return this.cachedMasterKey;
   }
 
+  private async getOrCreateMasterKeyAsync(): Promise<Buffer> {
+    if (this.masterKeyOverride) return this.masterKeyOverride;
+    if (this.cachedMasterKey) return this.cachedMasterKey;
+
+    const envMaster = process.env.HI0_VAULT_MASTER_KEY?.trim();
+    if (envMaster) {
+      this.cachedMasterKey = createHash('sha256').update(envMaster, 'utf8').digest();
+      return this.cachedMasterKey;
+    }
+
+    if (this.masterKeyPath && this.vaultDir) {
+      const key = await loadOrCreateProtectedMasterKeyAsync({
+        vaultDir: this.vaultDir,
+        masterKeyPath: this.masterKeyPath,
+        legacyEncoding: 'base64',
+        runtime: this.vaultProtection,
+      });
+      this.cachedMasterKey = key;
+      return key;
+    }
+
+    this.cachedMasterKey = randomBytes(32);
+    return this.cachedMasterKey;
+  }
+
+  private async prewarmWindowsVaultStateAsync(): Promise<void> {
+    const platform = this.vaultProtection?.platform ?? process.platform;
+    if (platform === 'win32') {
+      await resolveCurrentWindowsUserSidAsync(this.vaultProtection).catch(() => {});
+    }
+    if (
+      !this.masterKeyOverride &&
+      !this.cachedMasterKey &&
+      !process.env.HI0_VAULT_MASTER_KEY?.trim() &&
+      this.masterKeyPath &&
+      this.vaultDir &&
+      existsSync(this.masterKeyPath)
+    ) {
+      await this.getOrCreateMasterKeyAsync();
+    }
+  }
+
   private buildHelperArgs(action: 'get' | 'set' | 'delete'): string[] {
     const args = ['--hi0-vault', action, VAULT_ACCOUNT_NAME];
     if (this.baseDataDir) {
@@ -599,6 +646,38 @@ export class GeminiKeyVault {
     return { found: false, secret: null };
   }
 
+  private async readFromEnvelopeAsync(): Promise<EnvelopeReadResult> {
+    if (!this.envelopePath || !existsSync(this.envelopePath)) {
+      return { found: false, secret: null };
+    }
+    try {
+      if (this.vaultDir && existsSync(this.vaultDir)) {
+        await hardenVaultDirectoryAsync(this.vaultDir, this.vaultProtection);
+      }
+      await hardenVaultFileAsync(this.envelopePath, this.vaultProtection);
+      const parsed = JSON.parse(
+        await readFile(this.envelopePath, 'utf8'),
+      ) as EncryptedGeminiKeyEnvelope;
+      if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
+        const masterKey = await this.getOrCreateMasterKeyAsync();
+        const decrypted = unsealSecret(parsed.sealed, masterKey).trim();
+        if (decrypted.length > 0) {
+          return {
+            found: true,
+            secret: decrypted,
+            verifiedAt: typeof parsed.verifiedAt === 'number' ? parsed.verifiedAt : undefined,
+          };
+        }
+      }
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
+      // Corrupt or unreadable envelope; treat as missing
+    }
+    return { found: false, secret: null };
+  }
+
   private writeToEnvelope(secret: string, verifiedAt: number): void {
     if (!this.envelopePath || !this.vaultDir) {
       throw new GeminiVaultError(
@@ -639,7 +718,10 @@ export class GeminiKeyVault {
     }
   }
 
-  private applyNativeReadResult(nativeResult: NativeHelperReadResult): void {
+  private applyNativeReadResult(
+    nativeResult: NativeHelperReadResult,
+    preloadedLegacyEnvelope?: EnvelopeReadResult,
+  ): void {
     if (nativeResult.status === 'found') {
       this.cachedSecret = nativeResult.secret;
       this.storageBackend = this.nativeBackend ?? 'windows-dpapi';
@@ -651,7 +733,7 @@ export class GeminiKeyVault {
     if (nativeResult.status === 'not-found') {
       const allowLegacyEnvelopeRead = this.nativeBackend === 'windows-dpapi';
       const envelope = allowLegacyEnvelopeRead
-        ? this.readFromEnvelope()
+        ? (preloadedLegacyEnvelope ?? this.readFromEnvelope())
         : { found: false, secret: null };
       if (envelope.found && envelope.secret) {
         this.cachedSecret = envelope.secret;
@@ -674,26 +756,52 @@ export class GeminiKeyVault {
 
   /**
    * Non-blocking asynchronous vault refresh using `execFile`.
-   * Deduplicates concurrent callers via a single in-flight promise.
+   * Pre-warms Windows SID and DPAPI master key asynchronously on encrypted-vault backends
+   * and deduplicates concurrent callers via a single in-flight promise.
    */
   refreshAsync(): Promise<void> {
     if (this.loaded) {
-      return Promise.resolve();
-    }
-    if (!this.nativeHelperPath) {
-      this.ensureLoaded();
       return Promise.resolve();
     }
     if (this.inFlightRefresh) {
       return this.inFlightRefresh;
     }
     const generation = this.stateGeneration;
-    const promise = this.readFromNativeHelperAsync()
-      .then((nativeResult) => {
+    if (!this.nativeHelperPath) {
+      const promise = (async () => {
+        await this.prewarmWindowsVaultStateAsync();
+        const envelope = await this.readFromEnvelopeAsync();
         if (this.loaded || generation !== this.stateGeneration) {
           return;
         }
-        this.applyNativeReadResult(nativeResult);
+        if (envelope.found && envelope.secret) {
+          this.cachedSecret = envelope.secret;
+          this.verifiedAt = envelope.verifiedAt;
+        } else {
+          this.cachedSecret = null;
+        }
+        this.loaded = true;
+      })().finally(() => {
+        if (this.inFlightRefresh === promise) {
+          this.inFlightRefresh = null;
+        }
+      });
+      this.inFlightRefresh = promise;
+      return promise;
+    }
+    const promise = this.readFromNativeHelperAsync()
+      .then(async (nativeResult) => {
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        const preloadedLegacyEnvelope =
+          nativeResult.status === 'not-found' && this.nativeBackend === 'windows-dpapi'
+            ? await this.readFromEnvelopeAsync()
+            : undefined;
+        if (this.loaded || generation !== this.stateGeneration) {
+          return;
+        }
+        this.applyNativeReadResult(nativeResult, preloadedLegacyEnvelope);
       })
       .finally(() => {
         if (this.inFlightRefresh === promise) {
@@ -721,8 +829,13 @@ export class GeminiKeyVault {
     if (this.loaded) {
       return true;
     }
+    const requestedTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_ENSURE_LOADED_TIMEOUT_MS;
+    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, this.nativeHelperTimeoutMs);
     if (!this.nativeHelperPath) {
-      this.ensureLoaded();
+      await raceWithTimeout(this.refreshAsync(), effectiveTimeoutMs);
       return this.isLoaded();
     }
     if (
@@ -732,11 +845,6 @@ export class GeminiKeyVault {
     ) {
       return false;
     }
-    const requestedTimeoutMs =
-      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? timeoutMs
-        : DEFAULT_ENSURE_LOADED_TIMEOUT_MS;
-    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, this.nativeHelperTimeoutMs);
     await raceWithTimeout(this.refreshAsync(), effectiveTimeoutMs);
     return this.isLoaded();
   }
