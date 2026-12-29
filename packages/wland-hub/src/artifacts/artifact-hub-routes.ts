@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
 import { ARTIFACT_CONTENT_SIGNAL } from './artifact-reference.js';
-import { isValidArtifactId } from './artifact-store.js';
+import { ArtifactStoreError, isValidArtifactId } from './artifact-store.js';
 
 export interface ArtifactHubRouteDeps {
   service: ArtifactService;
@@ -286,6 +286,31 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         sendJson(res, 200, { ok: true, from, to, diffs });
       } catch (err) {
         sendJson(res, 400, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
+    // POST /api/artifacts/<id>/restore — non-destructively restore a prior version as a new head
+    if (action === 'restore' && method === 'POST') {
+      if (!canControl) {
+        sendJson(res, 403, { ok: false, error: 'Read-only viewer cannot restore artifact versions.' });
+        return true;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const version = body.version;
+        if (typeof version !== 'number' || !Number.isInteger(version) || version <= 0) {
+          sendJson(res, 400, { ok: false, error: 'A positive integer version is required.' });
+          return true;
+        }
+        const restored = await service.restoreVersion(id, version, {
+          agent: typeof body.agent === 'string' ? body.agent : 'user',
+          label: typeof body.label === 'string' ? body.label : undefined,
+        });
+        sendJson(res, 200, { ok: true, ...restored });
+      } catch (err) {
+        const status = err instanceof ArtifactStoreError && err.code === 'not_found' ? 404 : 400;
+        sendJson(res, status, { ok: false, error: (err as Error).message });
       }
       return true;
     }

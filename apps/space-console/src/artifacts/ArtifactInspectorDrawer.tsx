@@ -6,6 +6,7 @@ import {
   GitCompare,
   MessageSquare,
   RefreshCw,
+  RotateCcw,
   Send,
   Trash2,
   X,
@@ -43,6 +44,8 @@ export interface ArtifactInspectorDrawerProps {
   initialTab?: ArtifactInspectorTab;
   pendingAnchor?: ArtifactCommentAnchor | null;
   onClearPendingAnchor?: () => void;
+  onRestoreVersion?: (version: number) => void | Promise<boolean>;
+  restoringVersion?: boolean;
   overlayMode?: boolean;
   onClose: () => void;
 }
@@ -54,6 +57,8 @@ export function ArtifactInspectorDrawer({
   initialTab = 'source',
   pendingAnchor = null,
   onClearPendingAnchor,
+  onRestoreVersion,
+  restoringVersion = false,
   overlayMode = false,
   onClose,
 }: ArtifactInspectorDrawerProps) {
@@ -117,7 +122,7 @@ export function ArtifactInspectorDrawer({
   useEffect(() => {
     const newest = versions[versions.length - 1]?.n ?? activeVersion;
     setDiffTo(newest);
-    setDiffFrom(Math.max(1, newest - 1));
+    setDiffFrom(activeVersion < newest ? activeVersion : Math.max(1, newest - 1));
   }, [versions, activeVersion]);
 
   const loadSources = useCallback(async () => {
@@ -312,26 +317,51 @@ export function ArtifactInspectorDrawer({
           ) : (
             <>
               <div className="hi0-art-diff-controls">
-                <span>{t('artifact.diff.from')}</span>
-                <Select
-                  label={t('artifact.diff.from')}
-                  hideLabel
-                  size="sm"
-                  className="hi0-art-version-select"
-                  value={String(diffFrom)}
-                  onValueChange={(val) => setDiffFrom(Number(val))}
-                  options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
-                />
-                <span>{t('artifact.diff.to')}</span>
-                <Select
-                  label={t('artifact.diff.to')}
-                  hideLabel
-                  size="sm"
-                  className="hi0-art-version-select"
-                  value={String(diffTo)}
-                  onValueChange={(val) => setDiffTo(Number(val))}
-                  options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
-                />
+                <div className="hi0-art-diff-controls__pickers">
+                  <span>{t('artifact.diff.from')}</span>
+                  <Select
+                    label={t('artifact.diff.from')}
+                    hideLabel
+                    size="sm"
+                    className="hi0-art-version-select"
+                    value={String(diffFrom)}
+                    onValueChange={(val) => setDiffFrom(Number(val))}
+                    options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
+                  />
+                  <span>{t('artifact.diff.to')}</span>
+                  <Select
+                    label={t('artifact.diff.to')}
+                    hideLabel
+                    size="sm"
+                    className="hi0-art-version-select"
+                    value={String(diffTo)}
+                    onValueChange={(val) => setDiffTo(Number(val))}
+                    options={versions.map((v) => ({ value: String(v.n), label: `v${v.n}` }))}
+                  />
+                </div>
+                {(() => {
+                  const restoreTarget =
+                    diffFrom !== latestVer ? diffFrom : diffTo !== latestVer ? diffTo : null;
+                  if (!onRestoreVersion || restoreTarget === null) return null;
+                  return (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="hi0-art-diff-controls__restore tabular-nums"
+                      data-action="artifact-diff-restore"
+                      disabled={restoringVersion}
+                      onClick={() => void onRestoreVersion(restoreTarget)}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>
+                        {restoringVersion
+                          ? t('artifact.history.restoring')
+                          : t('artifact.history.restoreVersion', { version: restoreTarget })}
+                      </span>
+                    </Button>
+                  );
+                })()}
               </div>
               {diffFiles.filter((f) => f.status !== 'unchanged').length === 0 ? (
                 <div className="hi0-art-empty-hint">{t('artifact.diff.unchanged')}</div>

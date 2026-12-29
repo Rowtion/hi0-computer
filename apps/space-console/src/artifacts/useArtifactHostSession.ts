@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import {
   buildArtifactVersionPreviewUrl,
   getArtifactDetail,
   getCurrentConsoleTheme,
   postAnnotateModeToArtifactIframe,
   postThemeToArtifactIframe,
+  restoreArtifactVersion,
   type ArtifactCommentAnchor,
   type ArtifactDetailResponse,
   type ArtifactLanShareState,
   type ArtifactViewportPreset,
 } from './artifact-api';
+import { notifyArtifactsChanged } from './artifacts-list-store';
 import type { ArtifactInspectorTab } from './ArtifactInspectorDrawer';
 
 export interface UseArtifactHostSessionOptions {
@@ -42,23 +44,30 @@ export function useArtifactHostSession({
   const [pendingAnchor, setPendingAnchor] = useState<ArtifactCommentAnchor | null>(null);
   const [lanDialogOpen, setLanDialogOpen] = useState(false);
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
+  const [restoringVersion, setRestoringVersion] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const restoringRef = useRef(false);
 
   const setViewport = useCallback((next: ArtifactViewportPreset) => {
     setHasExplicitViewport(true);
     setViewportState(next);
   }, []);
 
-  const refreshDetail = useCallback(async () => {
-    if (!artifactId) {
-      setDetail(null);
-      return;
-    }
-    const res = await getArtifactDetail(artifactId, selectedVersion ?? undefined);
-    if (res) {
-      setDetail(res);
-      setLanState(res.lan);
-    }
-  }, [artifactId, selectedVersion]);
+  const refreshDetail = useCallback(
+    async (versionOverride?: number | null) => {
+      if (!artifactId) {
+        setDetail(null);
+        return;
+      }
+      const targetVer = versionOverride !== undefined ? versionOverride : selectedVersion;
+      const res = await getArtifactDetail(artifactId, targetVer ?? undefined);
+      if (res) {
+        setDetail(res);
+        setLanState(res.lan);
+      }
+    },
+    [artifactId, selectedVersion],
+  );
 
   useEffect(() => {
     setSelectedVersion(null);
@@ -69,7 +78,14 @@ export function useArtifactHostSession({
     setAnnotateMode(false);
     setPendingAnchor(null);
     setLanDialogOpen(false);
+    setRestoringVersion(false);
+    setRestoreError(null);
+    restoringRef.current = false;
   }, [artifactId]);
+
+  useEffect(() => {
+    setRestoreError(null);
+  }, [selectedVersion]);
 
   useEffect(() => {
     void refreshDetail();
@@ -150,6 +166,8 @@ export function useArtifactHostSession({
   const versions = detail?.artifact.versions ?? [];
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isViewingHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const effectivePreviewUrl = artifactId
     ? buildArtifactVersionPreviewUrl(
         detail?.previewUrl ?? basePreviewUrl ?? null,
@@ -158,12 +176,48 @@ export function useArtifactHostSession({
       )
     : (basePreviewUrl ?? null);
 
+  const restoreVersion = useCallback(
+    async (version?: number): Promise<boolean> => {
+      if (!artifactId || restoringRef.current) return false;
+      const target = version ?? selectedVersion;
+      if (typeof target !== 'number' || !Number.isInteger(target) || target <= 0) {
+        return false;
+      }
+      restoringRef.current = true;
+      setRestoringVersion(true);
+      setRestoreError(null);
+      try {
+        const res = await restoreArtifactVersion(artifactId, target);
+        if (!res.ok) {
+          setRestoreError(res.error);
+          return false;
+        }
+        setSelectedVersion(null);
+        await refreshDetail(null);
+        notifyArtifactsChanged();
+        return true;
+      } catch (err) {
+        setRestoreError((err as Error).message || 'Failed to restore version.');
+        return false;
+      } finally {
+        restoringRef.current = false;
+        setRestoringVersion(false);
+      }
+    },
+    [artifactId, refreshDetail, selectedVersion],
+  );
+
   return {
     detail,
     versions,
+    latestVersion,
     activeVersion,
     selectedVersion,
     setSelectedVersion,
+    isViewingHistoricalVersion,
+    restoringVersion,
+    restoreError,
+    restoreVersion,
     viewport,
     setViewport,
     hasExplicitViewport,

@@ -8,6 +8,7 @@ import {
   getArtifactIframeSandbox,
   isDedicatedArtifactSubdomainUrl,
 } from './artifact-api';
+import { ArtifactHistoryBanner } from './ArtifactHistoryBanner';
 import { ArtifactInspectorDrawer, type ArtifactInspectorTab } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
 import { ArtifactToolbarExtras } from './ArtifactToolbarExtras';
@@ -70,6 +71,8 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
             versions={session.versions}
             selectedVersion={session.selectedVersion}
             onSelectVersion={session.setSelectedVersion}
+            onRestoreVersion={session.restoreVersion}
+            restoringVersion={session.restoringVersion}
             viewport={session.viewport}
             onSelectViewport={session.setViewport}
             inspectorOpen={session.inspectorOpen}
@@ -109,6 +112,18 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
         </div>
       </header>
 
+      {session.isViewingHistoricalVersion && session.selectedVersion !== null ? (
+        <ArtifactHistoryBanner
+          viewingVersion={session.selectedVersion}
+          latestVersion={session.latestVersion}
+          restoring={session.restoringVersion}
+          error={session.restoreError}
+          onCompare={() => handleOpenInspectorTab('diff')}
+          onBackToLatest={() => session.setSelectedVersion(null)}
+          onRestore={() => void session.restoreVersion(session.selectedVersion ?? undefined)}
+        />
+      ) : null}
+
       <main className="hi0-art-viewer__main">
         {effectiveUrl ? (
           <div className="hi0-art-stage-split">
@@ -146,6 +161,8 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                 initialTab={session.inspectorTab}
                 pendingAnchor={session.pendingAnchor}
                 onClearPendingAnchor={() => session.setPendingAnchor(null)}
+                onRestoreVersion={session.restoreVersion}
+                restoringVersion={session.restoringVersion}
                 onClose={() => session.setInspectorOpen(false)}
               />
             ) : null}

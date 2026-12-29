@@ -14,6 +14,7 @@ import {
   MoreHorizontal,
   Pin,
   PinOff,
+  RotateCcw,
   Share2,
   Smartphone,
   Tablet,
@@ -40,6 +41,8 @@ export interface ArtifactToolbarExtrasProps {
   versions: readonly ArtifactVersionSummary[];
   selectedVersion: number | null;
   onSelectVersion: (version: number | null) => void;
+  onRestoreVersion?: (version: number) => void | Promise<boolean>;
+  restoringVersion?: boolean;
   viewport: ArtifactViewportPreset;
   onSelectViewport: (vp: ArtifactViewportPreset) => void;
   inspectorOpen: boolean;
@@ -66,6 +69,8 @@ export function ArtifactToolbarExtras({
   versions,
   selectedVersion,
   onSelectVersion,
+  onRestoreVersion,
+  restoringVersion = false,
   viewport,
   onSelectViewport,
   inspectorOpen,
@@ -96,6 +101,8 @@ export function ArtifactToolbarExtras({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const refCacheKey = `${artifactId}@${activeVersion}`;
 
   // Quietly prefetch agent.md so clicking "Copy for Agent" copies synchronously inside the user gesture
@@ -176,6 +183,7 @@ export function ArtifactToolbarExtras({
           <ChromeButton
             className="hi0-art-version-pill tabular-nums"
             data-open={versionMenuOpen ? 'true' : 'false'}
+            data-historical={isHistoricalVersion ? 'true' : undefined}
             title={t('artifact.versions')}
             aria-label={`${t('artifact.versions')} v${activeVersion}`}
             aria-expanded={versionMenuOpen}
@@ -226,6 +234,25 @@ export function ArtifactToolbarExtras({
               </div>
               <div className="hi0-art-menu-divider" />
               <div className="hi0-art-menu-section">
+                {isHistoricalVersion && selectedVersion !== null && onRestoreVersion ? (
+                  <ChromeButton
+                    role="menuitem"
+                    className="hi0-art-menu-item tabular-nums"
+                    data-action="artifact-restore-version"
+                    disabled={restoringVersion}
+                    onClick={() => {
+                      setVersionMenuOpen(false);
+                      void onRestoreVersion(selectedVersion);
+                    }}
+                  >
+                    <RotateCcw size={14} aria-hidden="true" />
+                    <span>
+                      {restoringVersion
+                        ? t('artifact.history.restoring')
+                        : t('artifact.history.restoreVersion', { version: selectedVersion })}
+                    </span>
+                  </ChromeButton>
+                ) : null}
                 <ChromeButton
                   role="menuitem"
                   className="hi0-art-menu-item"

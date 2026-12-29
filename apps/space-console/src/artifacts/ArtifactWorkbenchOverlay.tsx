@@ -20,6 +20,7 @@ import {
   patchDesktopCustomization,
   useDesktopCustomization,
 } from '../managed-agent/useDesktopCustomization';
+import { ArtifactHistoryBanner } from './ArtifactHistoryBanner';
 import { ArtifactInspectorDrawer } from './ArtifactInspectorDrawer';
 import { ArtifactLanShareDialog } from './ArtifactLanShareDialog';
 import { ArtifactToolbarExtras } from './ArtifactToolbarExtras';
@@ -248,6 +249,8 @@ export function ArtifactWorkbenchOverlay({
               versions={session.versions}
               selectedVersion={session.selectedVersion}
               onSelectVersion={session.setSelectedVersion}
+              onRestoreVersion={session.restoreVersion}
+              restoringVersion={session.restoringVersion}
               viewport={session.viewport}
               onSelectViewport={session.setViewport}
               inspectorOpen={session.inspectorOpen}
@@ -300,6 +303,21 @@ export function ArtifactWorkbenchOverlay({
           </div>
         </header>
 
+        {session.isViewingHistoricalVersion && session.selectedVersion !== null ? (
+          <ArtifactHistoryBanner
+            viewingVersion={session.selectedVersion}
+            latestVersion={session.latestVersion}
+            restoring={session.restoringVersion}
+            error={session.restoreError}
+            onCompare={() => {
+              session.setInspectorTab('diff');
+              session.setInspectorOpen(true);
+            }}
+            onBackToLatest={() => session.setSelectedVersion(null)}
+            onRestore={() => void session.restoreVersion(session.selectedVersion ?? undefined)}
+          />
+        ) : null}
+
         <div ref={bodyRef} className="hi0-art-workbench-body">
           <div className="hi0-art-stage-split hi0-art-stage-split--workbench">
             <div className="hi0-art-viewport-canvas">
@@ -331,6 +349,8 @@ export function ArtifactWorkbenchOverlay({
                 initialTab={session.inspectorTab}
                 pendingAnchor={session.pendingAnchor}
                 onClearPendingAnchor={() => session.setPendingAnchor(null)}
+                onRestoreVersion={session.restoreVersion}
+                restoringVersion={session.restoringVersion}
                 overlayMode={useOverlayInspector}
                 onClose={() => session.setInspectorOpen(false)}
               />

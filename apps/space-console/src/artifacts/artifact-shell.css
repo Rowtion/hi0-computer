@@ -45,6 +45,12 @@
   color: var(--hi0-ink-strong);
 }
 
+.hi0-art-version-pill[data-historical="true"] {
+  background: var(--hi0-accent-soft);
+  color: var(--hi0-accent-text);
+  border-color: var(--hi0-focus-ring);
+}
+
 .hi0-art-icon-btn {
   display: inline-flex;
   align-items: center;
@@ -249,9 +255,23 @@
 .hi0-art-diff-controls {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-2);
   font-size: var(--text-caption);
   color: var(--hi0-ink-secondary);
+}
+
+.hi0-art-diff-controls__pickers {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.hi0-art-diff-controls__restore {
+  margin-left: auto;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hi0-art-diff-file {
@@ -1109,4 +1129,77 @@
   gap: var(--space-3);
   font-size: var(--text-small);
   color: var(--hi0-ink-secondary);
+}
+
+/* Contextual Historical-Version Banner (below header bar in Workbench & Standalone Viewer) */
+.hi0-art-history-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-height: 36px;
+  flex-shrink: 0;
+  padding: var(--space-1) var(--space-3);
+  background: var(--hi0-card);
+  border-bottom: 1px solid var(--hi0-border-subtle);
+  color: var(--hi0-ink-secondary);
+  font-size: var(--text-caption);
+}
+
+.hi0-art-history-banner__info {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.hi0-art-history-banner__icon {
+  color: var(--hi0-accent-text);
+  flex-shrink: 0;
+}
+
+.hi0-art-history-banner__text {
+  color: var(--hi0-ink);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.hi0-art-history-banner__error {
+  color: var(--hi0-danger);
+  font-size: var(--text-caption);
+  font-weight: 500;
+}
+
+.hi0-art-history-banner__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.hi0-art-history-banner__btn {
+  display: inline-flex;
+  align-items: center;
+  height: var(--hi0-control-h-sm);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--hi0-ink-secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.hi0-art-history-banner__btn:hover {
+  background: var(--hi0-control-hover);
+  color: var(--hi0-ink-strong);
+}
+
+.hi0-art-history-banner__restore {
+  white-space: nowrap;
 }
