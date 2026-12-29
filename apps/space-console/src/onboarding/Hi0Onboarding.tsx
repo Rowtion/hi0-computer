@@ -1745,9 +1745,7 @@ export function Hi0Onboarding({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx = window.AudioContext;
       if (AudioCtx) {
         const ctx = new AudioCtx();
         micAudioCtxRef.current = ctx;

@@ -89,7 +89,7 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
   const activeHooks: Array<{ stop: () => void }> = [];
 
   try {
-    // 1. Synchronous pre-unlock helper creates/reuses AudioContext (and webkitAudioContext) and disposes cleanly
+    // 1. Synchronous pre-unlock helper creates/reuses AudioContext and disposes cleanly
     {
       const created: Array<{
         state: AudioContextState;
@@ -118,11 +118,11 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
       }
 
       (globalThis as { window?: unknown }).window = {
-        webkitAudioContext: MockSyncAudioContext,
+        AudioContext: MockSyncAudioContext,
       };
       const ref: { current: AudioContext | null } = { current: null };
       const first = preUnlockAudioContext(ref);
-      assert.ok(first, 'preUnlockAudioContext must support webkitAudioContext fallback');
+      assert.ok(first, 'preUnlockAudioContext must create an AudioContext');
       assert.equal(created.length, 1);
       assert.equal(created[0]!.resumeCalls, 1, 'must invoke resume() synchronously');
       assert.equal(ref.current, first);

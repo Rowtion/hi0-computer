@@ -798,9 +798,7 @@ export function useLiveDuplexVoice(
       const silent = Boolean(opts?.silent);
       triggerLivePreconnectPrewarm({ bootstrap: true, force: true });
       if (silent || typeof window === 'undefined') return;
-      const AudioCtxCtor =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtxCtor = window.AudioContext;
       if (AudioCtxCtor) {
         try {
           let ctx = preUnlockedAudioCtxRef.current;
@@ -1344,11 +1342,7 @@ export function useLiveDuplexVoice(
         return;
       }
 
-      const AudioCtxCtor =
-        typeof window !== 'undefined'
-          ? (window.AudioContext ??
-            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
-          : undefined;
+      const AudioCtxCtor = typeof window !== 'undefined' ? window.AudioContext : undefined;
 
       // Synchronously unlock WebAudio inside the initiating user-gesture click stack before any await
       // so Safari/WebKit/Chromium autoplay policies never stall first-boot voice playback.
