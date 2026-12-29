@@ -939,8 +939,8 @@ export function SpatialDeliverableCard({
               });
             }}
             onDelete={() => {
-              void deleteArtifactById(resolvedArtifactId).then((ok) => {
-                if (ok) {
+              void deleteArtifactById(resolvedArtifactId).then((res) => {
+                if (res.ok) {
                   removeArtifactLocally(resolvedArtifactId);
                   notifyArtifactsChanged();
                   onDismiss();
@@ -1113,8 +1113,8 @@ export function SpatialDeliverableCard({
                   });
                 }}
                 onDelete={() => {
-                  void deleteArtifactById(resolvedArtifactId).then((ok) => {
-                    if (ok) {
+                  void deleteArtifactById(resolvedArtifactId).then((res) => {
+                    if (res.ok) {
                       removeArtifactLocally(resolvedArtifactId);
                       notifyArtifactsChanged();
                       onDismiss();

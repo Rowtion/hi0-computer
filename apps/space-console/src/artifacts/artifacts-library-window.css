@@ -329,6 +329,36 @@
   margin: 0;
 }
 
+.hi0-artlib-alert {
+  margin-bottom: var(--space-4);
+}
+
+.hi0-artlib-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+}
+
+.hi0-artlib-spin {
+  animation: hi0-artlib-spin 1s linear infinite;
+}
+
+@keyframes hi0-artlib-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hi0-artlib-spin {
+    animation: none;
+  }
+}
+
 .hi0-artlib-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
