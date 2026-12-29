@@ -11,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -2960,6 +2961,497 @@ test('AppleContainerVmDriver: pause does not write config fingerprint when stop 
     );
   } finally {
     await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AppleContainerVmDriver: activeImageOverride persists across Hub restart with 0o600 mode, protects active image from pruning & deletion, preserves image on recreation, and clears on reset()', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-active-img-persist-'));
+  const markerPath = join(dir, '.active-image-override');
+  const launcher = await startFakeGuestLauncher(() => true);
+  const localImages = new Set<string>(['hi0-runtime:v1']);
+  let containerRunning = true;
+  const calls: string[][] = [];
+
+  const createDriver = (extraOpts?: { cpus?: number; memory?: string }) => {
+    const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+      baseDataDir: dir,
+      launcherPort: launcher.port,
+      cpus: extraOpts?.cpus ?? 4,
+      memory: extraOpts?.memory ?? '4G',
+      execContainer: async (args): Promise<string> => {
+        calls.push([...args]);
+        if (args[0] === 'system' && args[1] === 'status') return 'running';
+        if (args[0] === 'list') {
+          return JSON.stringify([
+            {
+              status: containerRunning ? 'running' : 'stopped',
+              configuration: {
+                id: vm.vmName,
+                publishedPorts: [
+                  { hostPort: vm.displayPort, containerPort: 48080 },
+                  { hostPort: vm.launcherPort, containerPort: 48081 },
+                ],
+              },
+            },
+          ]);
+        }
+        if (args[0] === 'commit') {
+          localImages.add(args[2]!);
+          return '';
+        }
+        if (args[0] === 'image' && args[1] === 'inspect') {
+          if (!localImages.has(args[2]!)) {
+            throw new Error(`No such image: ${args[2]}`);
+          }
+          return JSON.stringify([{ size: 2048 }]);
+        }
+        if (args[0] === 'image' && args[1] === 'ls') {
+          return [
+            'NAME TAG DIGEST',
+            ...Array.from(localImages).map((ref) => {
+              const [name, tag] = ref.split(':');
+              return `${name} ${tag ?? 'latest'} sha256:abc`;
+            }),
+          ].join('\n');
+        }
+        if (args[0] === 'image' && args[1] === 'rm') {
+          localImages.delete(args[args.length - 1]!);
+          return '';
+        }
+        if (args[0] === 'stop' || args[0] === 'delete') {
+          containerRunning = false;
+          return '';
+        }
+        if (args[0] === 'run' || args[0] === 'start') {
+          containerRunning = true;
+          return '';
+        }
+        return '';
+      },
+    });
+    vm.applyNetworkEgressPolicy = async (policy) => ({
+      ok: true,
+      firewallActive: true,
+      mode: policy.mode,
+      allowedDomains: policy.allowedDomains,
+      appliedAt: Date.now(),
+    });
+    return vm;
+  };
+
+  try {
+    // 1. Create and restore a checkpoint on driver #1
+    const vm1 = createDriver();
+    const baseFingerprint = vm1.computeContainerConfigFingerprint();
+    const snap = await vm1.createSnapshot({ name: 'Checkpoint A', includeWorkspace: false });
+    const restored = await vm1.restoreSnapshot(snap.id);
+    assert.equal(restored.vmRunning, true);
+    assert.equal(existsSync(markerPath), true, 'restoreSnapshot must persist .active-image-override');
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(markerPath).mode & 0o777, 0o600, '.active-image-override must have 0o600 permissions');
+    }
+    const restoredFingerprint = vm1.computeContainerConfigFingerprint();
+    assert.notEqual(
+      restoredFingerprint,
+      baseFingerprint,
+      'computeContainerConfigFingerprint must include the effective active checkpoint image',
+    );
+
+    // 2. Simulate Hub restart -> new driver instance pointed at the same baseDataDir
+    calls.length = 0;
+    const vm2 = createDriver();
+    assert.equal(
+      vm2.buildContainerRunArgs().at(-1),
+      snap.artifactRef,
+      'new driver instance must load persisted activeImageOverride on startup',
+    );
+    assert.equal(
+      vm2.computeContainerConfigFingerprint(),
+      restoredFingerprint,
+      'new driver instance must compute matching fingerprint from persisted activeImageOverride',
+    );
+
+    // 3. Post-restart orphan image pruning must protect the active checkpoint image
+    localImages.add('hi0-snapshot:orphan-stale');
+    localImages.add('hi0-rollback:stale-rb');
+    const pruned = await vm2.pruneOrphanSnapshotImages();
+    assert.deepEqual(pruned.sort(), ['hi0-rollback:stale-rb', 'hi0-snapshot:orphan-stale']);
+    assert.equal(localImages.has(snap.artifactRef), true, 'active checkpoint image must survive orphan pruning');
+
+    // 4. Post-restart snapshot deletion must skip `image rm --force` for the active checkpoint image
+    calls.length = 0;
+    await vm2.deleteSnapshot(snap.id);
+    assert.equal(
+      calls.some((c) => c[0] === 'image' && c[1] === 'rm' && c.includes(snap.artifactRef)),
+      false,
+      'deleteSnapshot after Hub restart must not force-remove the active checkpoint image',
+    );
+    assert.equal(localImages.has(snap.artifactRef), true);
+
+    // Even after deleting snapshot metadata, orphan pruning must still protect the active image
+    const prunedAfterDelete = await vm2.pruneOrphanSnapshotImages();
+    assert.deepEqual(prunedAfterDelete, []);
+    assert.equal(localImages.has(snap.artifactRef), true);
+
+    // 5. Post-restart container recreation (e.g. quota change) must pass the restored checkpoint image
+    calls.length = 0;
+    vm2.setResourceQuota({ cpus: 6, memoryGb: 8 });
+    await vm2.restart();
+    const recreateRun = calls.find((c) => c[0] === 'run');
+    assert.ok(recreateRun, 'quota change must recreate the container');
+    assert.equal(
+      recreateRun.at(-1),
+      snap.artifactRef,
+      'post-restart container recreation must keep the restored checkpoint image',
+    );
+
+    // 6. reset() must remove the persisted marker and recreate from the base image
+    calls.length = 0;
+    await vm2.reset();
+    assert.equal(existsSync(markerPath), false, 'reset() must remove .active-image-override');
+    const resetRun = calls.find((c) => c[0] === 'run');
+    assert.ok(resetRun);
+    assert.equal(resetRun.at(-1), vm2.image, 'reset() must recreate the container from the base image');
+
+    // 7. A driver constructed after reset() starts on the base image again
+    const vm3 = createDriver();
+    assert.equal(vm3.buildContainerRunArgs().at(-1), vm3.image);
+  } finally {
+    await launcher.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DockerVmDriver (docker & podman): activeImageOverride persists across Hub restart, updates fingerprint, protects active image, and preserves image on recreation', async () => {
+  for (const cliBin of ['docker', 'podman'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `hi0-${cliBin}-active-img-persist-`));
+    const markerPath = join(dir, '.active-image-override');
+    const launcher = await startFakeGuestLauncher(() => true);
+    const localImages = new Set<string>(['hi0-runtime:v1']);
+    let containerRunning = true;
+    const calls: string[][] = [];
+
+    const createDriver = () => {
+      const vm: DockerVmDriver = new DockerVmDriver({
+        baseDataDir: dir,
+        cliBin,
+        launcherPort: launcher.port,
+        cpus: 4,
+        memory: '4G',
+        execCli: async (args): Promise<string> => {
+          calls.push([...args]);
+          if (args[0] === 'info') return '27.0.0';
+          if (args[0] === 'inspect') {
+            return JSON.stringify([
+              {
+                State: { Running: containerRunning, Paused: false },
+                NetworkSettings: {
+                  Ports: {
+                    '48080/tcp': [{ HostPort: String(vm.displayPort) }],
+                    '48081/tcp': [{ HostPort: String(vm.launcherPort) }],
+                    '48082/tcp': [{ HostPort: String(vm.audioPort) }],
+                  },
+                },
+              },
+            ]);
+          }
+          if (args[0] === 'commit') {
+            localImages.add(args[2]!);
+            return 'sha256:committed\n';
+          }
+          if (args[0] === 'image' && args[1] === 'inspect') {
+            const ref = args[args.length - 1]!;
+            if (!localImages.has(ref)) {
+              throw new Error(`No such image: ${ref}`);
+            }
+            return args.includes('--format') ? '4096\n' : JSON.stringify([{ Size: 4096 }]);
+          }
+          if (args[0] === 'images') {
+            return Array.from(localImages)
+              .map((ref) => (cliBin === 'podman' ? `localhost/${ref}` : ref))
+              .join('\n');
+          }
+          if (args[0] === 'image' && args[1] === 'rm') {
+            const target = args[args.length - 1]!.replace(/^localhost\//i, '');
+            localImages.delete(target);
+            return '';
+          }
+          if (args[0] === 'stop' || args[0] === 'rm') {
+            containerRunning = false;
+            return '';
+          }
+          if (args[0] === 'run' || args[0] === 'start') {
+            containerRunning = true;
+            return 'cid\n';
+          }
+          return '';
+        },
+      });
+      vm.applyNetworkEgressPolicy = async (policy) => ({
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      });
+      return vm;
+    };
+
+    try {
+      const vm1 = createDriver();
+      const snap = await vm1.createSnapshot({ name: `Snap ${cliBin}`, includeWorkspace: false });
+      await vm1.restoreSnapshot(snap.id);
+      assert.equal(existsSync(markerPath), true);
+
+      // Fingerprint persisted on disk must match the restored checkpoint image (not the old base image)
+      const fpFile = JSON.parse(
+        readFileSync(join(dir, '.container-config-fingerprint.json'), 'utf8'),
+      ) as { fingerprint: string };
+      assert.equal(fpFile.fingerprint, vm1.computeContainerConfigFingerprint());
+
+      // Simulate Hub restart
+      calls.length = 0;
+      const vm2 = createDriver();
+      assert.equal(vm2.buildContainerRunArgs().at(-1), snap.artifactRef);
+      assert.equal(vm2.computeContainerConfigFingerprint(), fpFile.fingerprint);
+
+      // Orphan pruning skips active image
+      localImages.add('hi0-snapshot:orphan-1');
+      const pruned = await vm2.pruneOrphanSnapshotImages();
+      assert.equal(pruned.length, 1);
+      assert.equal(localImages.has(snap.artifactRef), true);
+
+      // Post-restart snapshot deletion never passes `-f` for the active image
+      calls.length = 0;
+      await vm2.deleteSnapshot(snap.id);
+      const forceRmCall = calls.find(
+        (c) => c[0] === 'image' && c[1] === 'rm' && c.includes('-f') && c.includes(snap.artifactRef),
+      );
+      assert.equal(forceRmCall, undefined, `${cliBin}: deleteSnapshot must not force-remove active image`);
+      if (cliBin === 'podman') {
+        assert.equal(
+          calls.some((c) => c[0] === 'image' && c[1] === 'rm' && c.includes(snap.artifactRef)),
+          false,
+          'podman deleteSnapshot must skip image rm entirely for active image',
+        );
+      }
+
+      // Post-restart recreation via quota change preserves active checkpoint image
+      calls.length = 0;
+      vm2.setResourceQuota({ cpus: 6, memoryGb: 8 });
+      await vm2.restart();
+      const runCall = calls.find((c) => c[0] === 'run');
+      assert.ok(runCall);
+      assert.equal(runCall.at(-1), snap.artifactRef);
+
+      // reset() removes marker and reverts to base image
+      calls.length = 0;
+      await vm2.reset();
+      assert.equal(existsSync(markerPath), false);
+      const resetRun = calls.find((c) => c[0] === 'run');
+      assert.ok(resetRun);
+      assert.equal(resetRun.at(-1), vm2.image);
+    } finally {
+      await launcher.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('AppleContainerVmDriver & DockerVmDriver: failed checkpoint restore rollback restores prior persisted activeImageOverride marker', async () => {
+  // 1. AppleContainerVmDriver rollback (from null -> stays null; from snap1 -> restores snap1)
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-apple-rollback-marker-'));
+    const markerPath = join(dir, '.active-image-override');
+    let guestHealthy = true;
+    let failNextRun = false;
+    const localImages = new Set<string>(['hi0-runtime:v1']);
+    const launcher = await startFakeGuestLauncher(() => guestHealthy);
+
+    try {
+      const vm: AppleContainerVmDriver = new AppleContainerVmDriver({
+        baseDataDir: dir,
+        launcherPort: launcher.port,
+        execContainer: async (args) => {
+          if (args[0] === 'system' && args[1] === 'status') return 'running';
+          if (args[0] === 'list') {
+            return JSON.stringify([
+              {
+                status: 'running',
+                configuration: {
+                  id: vm.vmName,
+                  publishedPorts: [
+                    { hostPort: vm.displayPort, containerPort: 48080 },
+                    { hostPort: vm.launcherPort, containerPort: 48081 },
+                  ],
+                },
+              },
+            ]);
+          }
+          if (args[0] === 'commit') {
+            localImages.add(args[2]!);
+            return '';
+          }
+          if (args[0] === 'image' && args[1] === 'inspect') {
+            if (!localImages.has(args[2]!)) throw new Error('missing');
+            return JSON.stringify([{ size: 1024 }]);
+          }
+          if (args[0] === 'run' && failNextRun) {
+            failNextRun = false;
+            throw new Error('simulated apple run failure');
+          }
+          return '';
+        },
+      });
+      vm.applyNetworkEgressPolicy = async (policy) => ({
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      });
+
+      const snap1 = await vm.createSnapshot({ name: 'Snap 1', includeWorkspace: false });
+      const snap2 = await vm.createSnapshot({ name: 'Snap 2', includeWorkspace: false });
+
+      // Failed restore from base image -> marker must remain absent
+      failNextRun = true;
+      await assert.rejects(() => vm.restoreSnapshot(snap1.id), /simulated apple run failure/);
+      assert.equal(existsSync(markerPath), false);
+      assert.equal(vm.buildContainerRunArgs().at(-1), vm.image);
+
+      // Successful restore of snap1 -> marker holds snap1
+      await vm.restoreSnapshot(snap1.id);
+      assert.equal(existsSync(markerPath), true);
+      assert.equal(
+        (JSON.parse(readFileSync(markerPath, 'utf8')) as { image: string }).image,
+        snap1.artifactRef,
+      );
+
+      // Failed restore of snap2 (during waitForGuestReadyUnlocked) -> rollback restores snap1 on disk!
+      guestHealthy = false;
+      const vmInternal = vm as unknown as {
+        waitForGuestReadyUnlocked: () => Promise<{ vmRunning: boolean; waylandReady: boolean }>;
+      };
+      const origWait = vmInternal.waitForGuestReadyUnlocked.bind(vm);
+      vmInternal.waitForGuestReadyUnlocked = async () => ({
+        vmRunning: true,
+        waylandReady: false,
+      });
+      await assert.rejects(() => vm.restoreSnapshot(snap2.id), /failed to reach Wayland readiness/);
+      vmInternal.waitForGuestReadyUnlocked = origWait;
+      guestHealthy = true;
+
+      assert.equal(existsSync(markerPath), true);
+      assert.equal(
+        (JSON.parse(readFileSync(markerPath, 'utf8')) as { image: string }).image,
+        snap1.artifactRef,
+        'rollback after failed readiness must restore prior persisted activeImageOverride',
+      );
+      const restartedVm = new AppleContainerVmDriver({ baseDataDir: dir });
+      assert.equal(restartedVm.buildContainerRunArgs().at(-1), snap1.artifactRef);
+    } finally {
+      await launcher.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. DockerVmDriver rollback restores prior persisted marker
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'hi0-docker-rollback-marker-'));
+    const markerPath = join(dir, '.active-image-override');
+    let failNextRun = false;
+    const localImages = new Set<string>(['hi0-runtime:v1']);
+    const launcher = await startFakeGuestLauncher(() => true);
+
+    try {
+      const vm = new DockerVmDriver({
+        baseDataDir: dir,
+        launcherPort: launcher.port,
+        execCli: async (args) => {
+          if (args[0] === 'info') return '27.0.0';
+          if (args[0] === 'inspect') {
+            return JSON.stringify([{ State: { Running: true, Paused: false }, NetworkSettings: { Ports: {} } }]);
+          }
+          if (args[0] === 'commit') {
+            localImages.add(args[2]!);
+            return 'sha256:ok\n';
+          }
+          if (args[0] === 'image' && args[1] === 'inspect') {
+            const ref = args[args.length - 1]!;
+            if (!localImages.has(ref)) throw new Error('missing');
+            return args.includes('--format') ? '1024\n' : JSON.stringify([{ Size: 1024 }]);
+          }
+          if (args[0] === 'run' && failNextRun) {
+            failNextRun = false;
+            throw new Error('simulated docker run failure');
+          }
+          return '';
+        },
+      });
+      vm.applyNetworkEgressPolicy = async (policy) => ({
+        ok: true,
+        firewallActive: true,
+        mode: policy.mode,
+        allowedDomains: policy.allowedDomains,
+        appliedAt: Date.now(),
+      });
+
+      const snap1 = await vm.createSnapshot({ name: 'Docker Snap 1', includeWorkspace: false });
+      const snap2 = await vm.createSnapshot({ name: 'Docker Snap 2', includeWorkspace: false });
+
+      await vm.restoreSnapshot(snap1.id);
+      assert.equal(
+        (JSON.parse(readFileSync(markerPath, 'utf8')) as { image: string }).image,
+        snap1.artifactRef,
+      );
+
+      failNextRun = true;
+      await assert.rejects(() => vm.restoreSnapshot(snap2.id), /simulated docker run failure/);
+      assert.equal(
+        (JSON.parse(readFileSync(markerPath, 'utf8')) as { image: string }).image,
+        snap1.artifactRef,
+        'docker rollback must preserve prior persisted activeImageOverride',
+      );
+      const restartedVm = new DockerVmDriver({ baseDataDir: dir });
+      assert.equal(restartedVm.buildContainerRunArgs().at(-1), snap1.artifactRef);
+    } finally {
+      await launcher.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('BaseHttpGuestVmDriver: activeImageOverride marker handles localMode and corrupt/missing marker files gracefully', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-active-img-guardrails-'));
+  const markerPath = join(dir, '.active-image-override');
+  try {
+    // Corrupt JSON must not fail construction
+    writeFileSync(markerPath, '{not valid json', 'utf8');
+    const vmCorrupt = new AppleContainerVmDriver({ baseDataDir: dir });
+    assert.equal(vmCorrupt.buildContainerRunArgs().at(-1), vmCorrupt.image);
+
+    // Valid marker must be ignored in localMode and localMode must not write marker files
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ version: 1, vmName: 'hi0-computer', image: 'hi0-snapshot:snap-local' }),
+      'utf8',
+    );
+    const localVm = new AppleContainerVmDriver({ baseDataDir: dir, localMode: true });
+    assert.equal(localVm.buildContainerRunArgs().at(-1), localVm.image);
+
+    const freshLocalDir = join(dir, 'fresh-local');
+    const localVm2 = new AppleContainerVmDriver({ baseDataDir: freshLocalDir, localMode: true });
+    (localVm2 as unknown as { setActiveImageOverride: (ref: string | null) => void }).setActiveImageOverride(
+      'hi0-snapshot:should-not-write',
+    );
+    assert.equal(
+      existsSync(join(freshLocalDir, '.active-image-override')),
+      false,
+      'localMode must not create host state files',
+    );
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
