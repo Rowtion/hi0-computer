@@ -23,6 +23,7 @@ import {
 } from './live-mic-capture';
 import {
   dispatchWebRtcDataChannelSend,
+  getFatalLiveErrorCodeForCloseCode,
   isFatalLiveErrorCode,
   LiveTransportSupervisor,
   WebSocketReadinessTracker,
@@ -2575,7 +2576,7 @@ export function useLiveDuplexVoice(
           }
           if (outcome === 'fatal') {
             reportTerminalTransportError(
-              ev.code === 4400 ? 'gemini_api_key_required' : 'live_error',
+              getFatalLiveErrorCodeForCloseCode(ev.code) ?? lastLiveError?.code ?? 'live_error',
               closeReason,
             );
             return;
