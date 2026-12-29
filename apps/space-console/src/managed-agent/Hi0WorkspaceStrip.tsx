@@ -27,6 +27,7 @@ import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/proto
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Button, ChromeButton } from '../ui';
+import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
   collapseExecutionFlowSteps,
   resolveLiveTaskPhaseLabel,
@@ -109,7 +110,7 @@ export interface Hi0WorkspaceStripProps {
     answers: Record<string, string | string[]>,
     action?: 'answered' | 'declined',
     sessionId?: string,
-  ) => void;
+  ) => void | Promise<unknown>;
   onNewTask?: () => void;
   onPopoverOpenChange?: (open: boolean) => void;
 }
@@ -669,35 +670,17 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
               {resolvedFlowTask.pendingQuestion ? (
                 <div className="hi0-execution-popover__question">
-                  <p className="hi0-execution-popover__question-text">
-                    {resolvedFlowTask.pendingQuestion.questions?.[0]?.question ||
-                      t('workspaceStrip.needsInputFallback' as never)}
-                  </p>
-                  {resolvedFlowTask.pendingQuestion.questions?.[0]?.options?.length ? (
-                    <div className="hi0-execution-popover__question-options">
-                      {resolvedFlowTask.pendingQuestion.questions[0].options
-                        .slice(0, 3)
-                        .map((opt) => (
-                          <Button
-                            key={opt.label}
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              const q = resolvedFlowTask.pendingQuestion?.questions?.[0];
-                              if (!resolvedFlowTask.pendingQuestion || !q) return;
-                              onAnswerQuestion?.(
-                                resolvedFlowTask.pendingQuestion.requestId,
-                                { [q.id]: opt.label },
-                                'answered',
-                                resolvedFlowTask.id,
-                              );
-                            }}
-                          >
-                            {opt.label}
-                          </Button>
-                        ))}
-                    </div>
-                  ) : null}
+                  <ManagedQuestionCard
+                    key={resolvedFlowTask.pendingQuestion.requestId}
+                    inline
+                    request={resolvedFlowTask.pendingQuestion}
+                    onAnswer={(requestId, answers) =>
+                      onAnswerQuestion?.(requestId, answers, 'answered', resolvedFlowTask.id)
+                    }
+                    onDecline={(requestId) =>
+                      onAnswerQuestion?.(requestId, {}, 'declined', resolvedFlowTask.id)
+                    }
+                  />
                 </div>
               ) : null}
 

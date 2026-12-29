@@ -4577,7 +4577,7 @@ export function App() {
                   onCloseTaskDesktop={handleCloseTaskDesktop}
                   onCancelTask={(sid) => void managedActions.cancel(sid)}
                   onAnswerQuestion={(requestId, answers, action, sid) =>
-                    void managedActions.answerQuestion(requestId, answers, action, sid)
+                    managedActions.answerQuestion(requestId, answers, action, sid)
                   }
                   onNewTask={() => openTextVenue()}
                   onPopoverOpenChange={setWorkspacePopoverOpen}
