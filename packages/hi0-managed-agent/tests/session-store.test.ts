@@ -2835,3 +2835,304 @@ test('ManagedSessionStore supports main vs task virtual desktops, slot allocatio
     store.close();
   }
 });
+
+test('ManagedSessionStore prunes superseded delta events to newest 200 per session on turn.completed and turn.failed while preserving non-delta events', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const sessionA = store.createSession({ title: 'Delta Prune A' });
+    const sessionB = store.createSession({ title: 'Delta Prune B' });
+    const sessionC = store.createSession({ title: 'Delta Boundary C' });
+
+    const deltaTypes = ['text.delta', 'thought.delta', 'sidecar.delta'] as const;
+    const insertedDeltasA: number[] = [];
+    const insertedDeltasB: number[] = [];
+    const insertedDeltasC: number[] = [];
+    const insertedNonDeltasA: number[] = [];
+    const insertedNonDeltasB: number[] = [];
+
+    // Seed sessionA with 245 deltas interleaved with non-delta events
+    for (let i = 0; i < 245; i += 1) {
+      if (i % 10 === 0) {
+        const nonDelta = store.appendEvent({
+          type: 'turn.started',
+          sessionId: sessionA.id,
+          turnId: `a_turn_${i}`,
+        });
+        insertedNonDeltasA.push(nonDelta.seq);
+      }
+      const deltaType = deltaTypes[i % deltaTypes.length]!;
+      const ev =
+        deltaType === 'sidecar.delta'
+          ? store.appendEvent({
+              type: 'sidecar.delta',
+              sessionId: sessionA.id,
+              queryId: `q_a_${i}`,
+              delta: `a-${i}`,
+            })
+          : store.appendEvent({
+              type: deltaType,
+              sessionId: sessionA.id,
+              turnId: 'a_turn',
+              delta: `a-${i}`,
+            });
+      insertedDeltasA.push(ev.seq);
+    }
+
+    // Seed sessionB with 230 deltas interleaved with non-delta events
+    for (let i = 0; i < 230; i += 1) {
+      if (i % 15 === 0) {
+        const nonDelta = store.appendEvent({
+          type: 'turn.heartbeat',
+          sessionId: sessionB.id,
+          turnId: 'b_turn',
+          phase: 'thinking',
+          elapsedMs: i * 100,
+        });
+        insertedNonDeltasB.push(nonDelta.seq);
+      }
+      const deltaType = deltaTypes[i % deltaTypes.length]!;
+      const ev =
+        deltaType === 'sidecar.delta'
+          ? store.appendEvent({
+              type: 'sidecar.delta',
+              sessionId: sessionB.id,
+              queryId: `q_b_${i}`,
+              delta: `b-${i}`,
+            })
+          : store.appendEvent({
+              type: deltaType,
+              sessionId: sessionB.id,
+              turnId: 'b_turn',
+              delta: `b-${i}`,
+            });
+      insertedDeltasB.push(ev.seq);
+    }
+
+    // Seed sessionC with exactly 200 deltas (boundary: none should be pruned)
+    for (let i = 0; i < 200; i += 1) {
+      const ev = store.appendEvent({
+        type: 'text.delta',
+        sessionId: sessionC.id,
+        turnId: 'c_turn',
+        delta: `c-${i}`,
+      });
+      insertedDeltasC.push(ev.seq);
+    }
+
+    // Trigger turn.completed on sessionA -> prunes sessionA only
+    const completedA = store.appendEvent({
+      type: 'turn.completed',
+      sessionId: sessionA.id,
+      turnId: 'a_turn',
+      stopReason: 'end_turn',
+    });
+    insertedNonDeltasA.push(completedA.seq);
+
+    const remainingEventsA = store.listEventsAfter(0, sessionA.id, 5000);
+    const remainingDeltasA = remainingEventsA
+      .filter((e) => e.type === 'text.delta' || e.type === 'thought.delta' || e.type === 'sidecar.delta')
+      .map((e) => e.seq);
+    const remainingNonDeltasA = remainingEventsA
+      .filter((e) => e.type !== 'text.delta' && e.type !== 'thought.delta' && e.type !== 'sidecar.delta')
+      .map((e) => e.seq);
+
+    assert.equal(remainingDeltasA.length, 200);
+    assert.deepEqual(remainingDeltasA, insertedDeltasA.slice(-200));
+    for (const seq of insertedNonDeltasA) {
+      assert.ok(remainingNonDeltasA.includes(seq), `Expected non-delta seq ${seq} in sessionA to remain`);
+    }
+
+    // SessionB must remain completely unpruned until its own terminal event
+    const prePruneDeltasB = store
+      .listEventsAfter(0, sessionB.id, 5000)
+      .filter((e) => e.type === 'text.delta' || e.type === 'thought.delta' || e.type === 'sidecar.delta')
+      .map((e) => e.seq);
+    assert.equal(prePruneDeltasB.length, 230);
+
+    // Trigger turn.failed on sessionB -> prunes sessionB to newest 200 deltas
+    const failedB = store.appendEvent({
+      type: 'turn.failed',
+      sessionId: sessionB.id,
+      turnId: 'b_turn',
+      error: 'simulated turn failure',
+    });
+    insertedNonDeltasB.push(failedB.seq);
+
+    const remainingEventsB = store.listEventsAfter(0, sessionB.id, 5000);
+    const remainingDeltasB = remainingEventsB
+      .filter((e) => e.type === 'text.delta' || e.type === 'thought.delta' || e.type === 'sidecar.delta')
+      .map((e) => e.seq);
+    const remainingNonDeltasB = remainingEventsB
+      .filter((e) => e.type !== 'text.delta' && e.type !== 'thought.delta' && e.type !== 'sidecar.delta')
+      .map((e) => e.seq);
+
+    assert.equal(remainingDeltasB.length, 200);
+    assert.deepEqual(remainingDeltasB, insertedDeltasB.slice(-200));
+    for (const seq of insertedNonDeltasB) {
+      assert.ok(remainingNonDeltasB.includes(seq), `Expected non-delta seq ${seq} in sessionB to remain`);
+    }
+
+    // Trigger turn.completed on sessionC (exactly 200 deltas) -> no deltas deleted
+    store.appendEvent({
+      type: 'turn.completed',
+      sessionId: sessionC.id,
+      turnId: 'c_turn',
+      stopReason: 'end_turn',
+    });
+    const remainingDeltasC = store
+      .listEventsAfter(0, sessionC.id, 5000)
+      .filter((e) => e.type === 'text.delta' || e.type === 'thought.delta' || e.type === 'sidecar.delta')
+      .map((e) => e.seq);
+    assert.deepEqual(remainingDeltasC, insertedDeltasC);
+  } finally {
+    store.close();
+  }
+});
+
+test('ManagedSessionStore delta pruning uses partial index idx_managed_events_session_delta_seq and stays sub-millisecond at 50,000 non-delta rows', () => {
+  const store = new ManagedSessionStore();
+  try {
+    const session = store.createSession({ title: 'Delta Prune Query Plan & Perf' });
+
+    // Verify EXPLAIN QUERY PLAN for both cutoff SELECT and range DELETE
+    const cutoffPlanRows = store.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT seq
+         FROM managed_events
+         WHERE session_id = ?
+           AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+         ORDER BY seq DESC
+         LIMIT 1 OFFSET 200`,
+      )
+      .all(session.id) as Array<{ detail?: string }>;
+    const cutoffPlan = cutoffPlanRows.map((r) => String(r.detail ?? '')).join('\n');
+    assert.match(
+      cutoffPlan,
+      /idx_managed_events_session_delta_seq/i,
+      `Expected cutoff SELECT to use idx_managed_events_session_delta_seq, got: ${cutoffPlan}`,
+    );
+    assert.doesNotMatch(
+      cutoffPlan,
+      /idx_managed_events_session_seq/i,
+      `Cutoff SELECT must not fall back to idx_managed_events_session_seq, got: ${cutoffPlan}`,
+    );
+    assert.doesNotMatch(
+      cutoffPlan,
+      /USE TEMP B-TREE/i,
+      `Cutoff SELECT must not require a temporary B-tree sort, got: ${cutoffPlan}`,
+    );
+
+    const deletePlanRows = store.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         DELETE FROM managed_events
+         WHERE session_id = ?
+           AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+           AND seq <= ?`,
+      )
+      .all(session.id, 100) as Array<{ detail?: string }>;
+    const deletePlan = deletePlanRows.map((r) => String(r.detail ?? '')).join('\n');
+    assert.match(
+      deletePlan,
+      /idx_managed_events_session_delta_seq/i,
+      `Expected range DELETE to use idx_managed_events_session_delta_seq, got: ${deletePlan}`,
+    );
+    assert.doesNotMatch(
+      deletePlan,
+      /idx_managed_events_session_seq/i,
+      `Range DELETE must not fall back to idx_managed_events_session_seq, got: ${deletePlan}`,
+    );
+
+    // Seed 50,000 non-delta rows + 220 delta rows for the session in a single transaction
+    const insertRaw = store.db.prepare(
+      `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
+       VALUES (?, ?, ?, ?)`,
+    );
+    const now = Date.now();
+    store.db.exec('BEGIN');
+    try {
+      const nonDeltaPayload = JSON.stringify({
+        type: 'turn.heartbeat',
+        sessionId: session.id,
+        turnId: 'bulk_turn',
+        phase: 'thinking',
+        elapsedMs: 1000,
+      });
+      for (let i = 0; i < 50_000; i += 1) {
+        insertRaw.run(session.id, 'turn.heartbeat', nonDeltaPayload, now + i);
+      }
+      const deltaPayload = JSON.stringify({
+        type: 'text.delta',
+        sessionId: session.id,
+        turnId: 'bulk_turn',
+        delta: 'chunk',
+      });
+      for (let i = 0; i < 220; i += 1) {
+        insertRaw.run(session.id, 'text.delta', deltaPayload, now + 50_000 + i);
+      }
+      store.db.exec('COMMIT');
+    } catch (err) {
+      store.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    // Warm-up prune
+    store.appendEvent({
+      type: 'turn.completed',
+      sessionId: session.id,
+      turnId: 'warmup_turn',
+      stopReason: 'end_turn',
+    });
+
+    // Measure repeated prunes (inserting 10 extra deltas before each turn.completed)
+    const durationsMs: number[] = [];
+    for (let run = 0; run < 21; run += 1) {
+      for (let j = 0; j < 10; j += 1) {
+        store.appendEvent({
+          type: 'text.delta',
+          sessionId: session.id,
+          turnId: `bench_turn_${run}`,
+          delta: `d-${run}-${j}`,
+        });
+      }
+      const t0 = performance.now();
+      store.appendEvent({
+        type: 'turn.completed',
+        sessionId: session.id,
+        turnId: `bench_turn_${run}`,
+        stopReason: 'end_turn',
+      });
+      durationsMs.push(performance.now() - t0);
+    }
+
+    durationsMs.sort((a, b) => a - b);
+    const medianMs = durationsMs[Math.floor(durationsMs.length / 2)]!;
+    assert.ok(
+      medianMs < 1,
+      `Expected sub-millisecond median pruning at 50,000 non-delta rows, got ${medianMs.toFixed(3)} ms (samples: ${durationsMs.slice(0, 5).map((d) => d.toFixed(3)).join(', ')})`,
+    );
+
+    // Confirm exact row counts after pruning
+    const deltaCountRow = store.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM managed_events
+         WHERE session_id = ?
+           AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')`,
+      )
+      .get(session.id) as { cnt: number };
+    const nonDeltaCountRow = store.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM managed_events
+         WHERE session_id = ?
+           AND type NOT IN ('text.delta', 'thought.delta', 'sidecar.delta')`,
+      )
+      .get(session.id) as { cnt: number };
+    assert.equal(deltaCountRow.cnt, 200);
+    assert.ok(nonDeltaCountRow.cnt >= 50_022);
+  } finally {
+    store.close();
+  }
+});

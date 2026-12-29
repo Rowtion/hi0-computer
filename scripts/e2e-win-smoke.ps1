@@ -317,23 +317,79 @@ try {
     New-Item -ItemType Directory -Force -Path $vhdxTempDir | Out-Null
     try {
       $stagedVhdxPath = Join-Path $vhdxTempDir 'ext4.vhdx'
-      if ($resolvedVhdxArchive -imatch '\.vhdx\.gz$') {
-        $gunzipScript = @"
+      $stageVhdxScript = @'
 const fs = require('node:fs');
 const zlib = require('node:zlib');
 const { pipeline } = require('node:stream/promises');
-pipeline(
-  fs.createReadStream(process.argv[1]),
-  zlib.createGunzip(),
-  fs.createWriteStream(process.argv[2]),
-).catch((err) => { console.error(err); process.exit(1); });
-"@
-        & $BundledNode -e $gunzipScript $resolvedVhdxArchive $stagedVhdxPath
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stagedVhdxPath)) {
-          throw "Failed to decompress VHDX archive $resolvedVhdxArchive"
-        }
-      } else {
-        Copy-Item -LiteralPath $resolvedVhdxArchive -Destination $stagedVhdxPath -Force
+
+function detectArchiveCompression(filePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(4);
+    const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+    if (bytesRead >= 4 && header[0] === 0x28 && header[1] === 0xb5 && header[2] === 0x2f && header[3] === 0xfd) {
+      return 'zstd';
+    }
+    if (bytesRead >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
+      return 'gzip';
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+  if (/\.(?:vhdx\.zst|zst)(?:\.part)?$/i.test(filePath)) {
+    return 'zstd';
+  }
+  if (/\.(?:vhdx\.gz|gz)(?:\.part)?$/i.test(filePath)) {
+    return 'gzip';
+  }
+  return 'none';
+}
+
+(async () => {
+  const inputPath = process.argv[1];
+  const outputPath = process.argv[2];
+  const compression = detectArchiveCompression(inputPath);
+  if (compression === 'zstd') {
+    if (typeof zlib.createZstdDecompress !== 'function') {
+      throw new Error('Bundled Node.js runtime does not support zlib.createZstdDecompress (requires Node.js >= 22.15.0)');
+    }
+    await pipeline(
+      fs.createReadStream(inputPath, { highWaterMark: 1024 * 1024 }),
+      zlib.createZstdDecompress({ chunkSize: 1024 * 1024 }),
+      fs.createWriteStream(outputPath, { highWaterMark: 1024 * 1024 }),
+    );
+  } else if (compression === 'gzip') {
+    await pipeline(
+      fs.createReadStream(inputPath, { highWaterMark: 1024 * 1024 }),
+      zlib.createGunzip({ chunkSize: 1024 * 1024 }),
+      fs.createWriteStream(outputPath, { highWaterMark: 1024 * 1024 }),
+    );
+  } else {
+    await fs.promises.copyFile(inputPath, outputPath);
+  }
+  const stat = fs.statSync(outputPath);
+  if (!stat.isFile() || stat.size <= 0) {
+    throw new Error(`Staged VHDX file is empty: ${outputPath}`);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'@
+      & $BundledNode -e $stageVhdxScript $resolvedVhdxArchive $stagedVhdxPath
+      if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedVhdxPath)) {
+        throw "Failed to stage VHDX archive $resolvedVhdxArchive (exit code $LASTEXITCODE)"
+      }
+      $stagedVhdxItem = Get-Item -LiteralPath $stagedVhdxPath
+      if ($stagedVhdxItem.Length -le 0) {
+        throw "Staged VHDX archive $resolvedVhdxArchive produced an empty file: $stagedVhdxPath"
       }
 
       & wsl.exe --import-in-place $vhdxDistroName $stagedVhdxPath
@@ -413,10 +469,29 @@ const rpc = (id, method, params) => new Promise((resolve, reject) => {
   try {
     const init = await rpc(1, 'initialize', { protocolVersion: '2024-11-05' });
     if (init?.result?.serverInfo?.name !== 'hi0-computer') throw new Error('Bad serverInfo: ' + JSON.stringify(init));
+    const expectedTools = [
+      'hi0_search',
+      'hi0_execute',
+      'hi0_screenshot',
+      'human_takeover',
+      'hi0_artifact_publish',
+      'hi0_artifact_read',
+      'hi0_artifact_check',
+      'hi0_artifact_data',
+    ];
     const list = await rpc(2, 'tools/list');
-    const count = list?.result?.tools?.length ?? 0;
-    if (count !== 8) throw new Error('Expected 8 MCP tools, got ' + count);
-    console.log('MCP_E2E_OK tools=' + count);
+    const actualTools = (list?.result?.tools ?? []).map((t) => t?.name);
+    const missing = expectedTools.filter((name) => !actualTools.includes(name));
+    const extra = actualTools.filter((name) => !expectedTools.includes(name));
+    if (actualTools.length !== expectedTools.length || missing.length > 0 || extra.length > 0) {
+      throw new Error(
+        'Expected ' + expectedTools.length + ' external MCP tools (' + expectedTools.join(', ') + '), got ' +
+        actualTools.length + ' (' + actualTools.join(', ') + ')' +
+        (missing.length > 0 ? '; missing: ' + missing.join(', ') : '') +
+        (extra.length > 0 ? '; unexpected: ' + extra.join(', ') : ''),
+      );
+    }
+    console.log('MCP_E2E_OK tools=' + actualTools.length);
   } finally {
     rl.close();
     child.kill();
