@@ -18,6 +18,37 @@ export interface ArtifactHubRouteDeps {
   }) => Promise<{ ok: boolean; sessionId?: string; message?: string; error?: string }>;
 }
 
+interface ArtifactListIncludeOptions {
+  stats: boolean;
+  versions: boolean;
+  shares: boolean;
+}
+
+function parseArtifactListIncludes(url: URL): ArtifactListIncludeOptions {
+  const opts: ArtifactListIncludeOptions = {
+    stats: false,
+    versions: false,
+    shares: false,
+  };
+  for (const raw of url.searchParams.getAll('include')) {
+    for (const part of raw.split(',')) {
+      const token = part.trim().toLowerCase();
+      if (token === 'all') {
+        opts.stats = true;
+        opts.versions = true;
+        opts.shares = true;
+      } else if (token === 'stats') {
+        opts.stats = true;
+      } else if (token === 'versions') {
+        opts.versions = true;
+      } else if (token === 'shares') {
+        opts.shares = true;
+      }
+    }
+  }
+  return opts;
+}
+
 /**
  * Trusted Console HTTP API routes (`/api/artifacts/*`) behind Hub session / viewer authentication.
  */
@@ -36,31 +67,28 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
     const method = (req.method ?? 'GET').toUpperCase();
     const { service, readJsonBody, sendJson } = deps;
 
-    // GET /api/artifacts — list all artifacts with preview URLs, storage stats, and LAN share status
+    // GET /api/artifacts — list artifacts with slim summary by default, plus opt-in ?include=stats,versions,shares|all
     if (pathname === '/api/artifacts' && method === 'GET') {
       const scopeRaw = url.searchParams.get('scope');
       const scope =
         scopeRaw === 'pinned' || scopeRaw === 'archived' ? scopeRaw : 'all';
+      const include = parseArtifactListIncludes(url);
       const list = service.list({
         scope,
         query: url.searchParams.get('query') ?? undefined,
         folder: url.searchParams.get('folder') ?? undefined,
       });
       const enriched = list.map((art) => {
+        const { versions, ...summaryMeta } = art;
         const latest = service.store.getLatestVersion(art);
-        const dbStats = service.db.stats(art.id);
-        const assetStats = service.assets.list(art.id).usage;
-        const lan = service.lanShare.getState(art.id);
-        const pubShare = service.publicShare.getState(art.id);
-        const comments = service.comments.list(art.id, { includeVisitors: true });
         const hasThumbnail = service.store.hasThumbnail(art.id);
         const latestVersion = latest?.n ?? 0;
         const thumbUrl =
           hasThumbnail || service.canCaptureThumbnail()
             ? `/api/artifacts/${encodeURIComponent(art.id)}/thumb?v=${latestVersion || 1}&t=${art.updatedAt}`
             : null;
-        return {
-          ...art,
+        const item: Record<string, unknown> = {
+          ...summaryMeta,
           latestVersion,
           capabilities: Object.keys(latest?.capabilities ?? {}),
           hasReference: Boolean(latest?.hasReference),
@@ -68,16 +96,32 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           referenceUrl: service.getReferenceUrl(art.id),
           hasThumbnail,
           thumbUrl,
-          dbDocs: dbStats.docs,
-          dbBytes: dbStats.bytes,
-          assetFiles: assetStats.files,
-          assetBytes: assetStats.bytes,
-          openComments: comments.filter((c) => !c.resolved).length,
-          lanShared: lan.shared,
-          lanUrl: lan.primaryUrl,
-          publicShared: pubShare.shared,
-          publicUrl: pubShare.url,
+          lanShared: false,
         };
+        if (include.versions) {
+          item.versions = versions;
+        }
+        if (include.stats) {
+          const dbStats = service.db.stats(art.id);
+          const assetStats = service.assets.list(art.id).usage;
+          const comments = service.comments.list(art.id, { includeVisitors: true });
+          item.dbDocs = dbStats.docs;
+          item.dbBytes = dbStats.bytes;
+          item.assetFiles = assetStats.files;
+          item.assetBytes = assetStats.bytes;
+          item.openComments = comments.filter((c) => !c.resolved).length;
+        }
+        if (include.shares) {
+          const lan = service.lanShare.getState(art.id);
+          const pubShare = service.publicShare.getState(art.id);
+          item.lanShared = lan.shared;
+          item.lanUrl = lan.primaryUrl;
+          item.publicShared = pubShare.shared;
+          item.publicUrl = pubShare.url;
+        } else {
+          item.lanShared = service.lanShare.isShared(art.id);
+        }
+        return item;
       });
       sendJson(res, 200, { ok: true, artifacts: enriched });
       return true;

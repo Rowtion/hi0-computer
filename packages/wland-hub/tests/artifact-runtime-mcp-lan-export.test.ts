@@ -199,7 +199,7 @@ export default function App() {
     assert.match(guideText, /\/__hi0_libs\//);
 
     // 8. Trusted Hub Console API: list, export standalone HTML, export ZIP
-    const listRes = await fetch(`${hub.url}/api/artifacts`, { headers: sessionHeaders });
+    const listRes = await fetch(`${hub.url}/api/artifacts?include=stats`, { headers: sessionHeaders });
     const listBody = (await listRes.json()) as {
       ok: boolean;
       artifacts: Array<{ id: string; dbDocs: number }>;
