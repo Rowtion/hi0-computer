@@ -1123,6 +1123,28 @@ class TestContainerScriptsHardening(unittest.TestCase):
             boot_setup._unescape_mountinfo_path(r"/mnt/my\040dir\011tab\134040"),
             "/mnt/my dir\ttab\\040",
         )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(
+                r"C:\134work\134my\040dir\134", unescape_procfs=True
+            ),
+            "C:/work/my dir",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"C:\work\ws\\"),
+            "C:/work/ws",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"C:\\"),
+            "C:/",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source(r"\\server\share\dir\\"),
+            "//server/share/dir",
+        )
+        self.assertEqual(
+            boot_setup._normalize_windows_mount_source("/"),
+            "/",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             real_tmp = os.path.realpath(tmp)
@@ -1130,18 +1152,46 @@ class TestContainerScriptsHardening(unittest.TestCase):
             proj_dir = os.path.join(real_tmp, "projects")
             mountinfo = os.path.join(real_tmp, "mountinfo")
             escaped_dir = os.path.join(proj_dir, "my proj").replace(" ", r"\040")
+            malformed_dir = os.path.join(proj_dir, "malformed")
+            stacked_dir = os.path.join(proj_dir, "stacked")
 
             # Clean mountinfo: neither workspace nor projects mounted -> 0 umount calls
             with open(mountinfo, "w", encoding="utf-8") as mf:
                 mf.write(
-                    "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
-                    f"23 22 0:9 / {escaped_dir} rw - drvfs C:\\\\x rw\n"
+                    "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+                    f"23 22 0:9 / {escaped_dir} rw,noatime shared:2 - drvfs "
+                    r"C:\134my\040work\134x rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    f"24 22 0:10 / {malformed_dir} rw missing_separator drvfs C:\\x rw\n"
+                    f"25 22 0:11 / {stacked_dir} rw - drvfs C:\\134a rw,metadata,uid=1000,gid=1000\n"
+                    f"26 22 0:12 / {stacked_dir} rw - drvfs C:\\134b rw,metadata,uid=1000,gid=1000\n"
                 )
             parsed = boot_setup._read_mounted_targets(mountinfo)
             self.assertIsNotNone(parsed)
             assert parsed is not None
             self.assertIn("/", parsed)
-            self.assertIn(os.path.join(proj_dir, "my proj"), parsed)
+            root_entry = parsed["/"]
+            self.assertIsNotNone(root_entry)
+            assert root_entry is not None
+            self.assertEqual(root_entry.fs_type, "ext4")
+            self.assertEqual(root_entry.mount_source, "/dev/sda1")
+            self.assertIn("rw", root_entry.vfs_options)
+            self.assertIn("rw", root_entry.super_options)
+
+            proj_entry = parsed[os.path.join(proj_dir, "my proj")]
+            self.assertIsNotNone(proj_entry)
+            assert proj_entry is not None
+            self.assertEqual(proj_entry.fs_type, "drvfs")
+            self.assertEqual(proj_entry.mount_source, r"C:\my work\x")
+            self.assertIn("metadata", proj_entry.super_options)
+            self.assertIn("uid=1000", proj_entry.super_options)
+            self.assertIn("gid=1000", proj_entry.super_options)
+
+            # Malformed and stacked entries stay present with unknown (None) metadata
+            self.assertIn(malformed_dir, parsed)
+            self.assertIsNone(parsed[malformed_dir])
+            self.assertIn(stacked_dir, parsed)
+            self.assertIsNone(parsed[stacked_dir])
 
             projects_payload = json.dumps(
                 [
@@ -1184,12 +1234,50 @@ class TestContainerScriptsHardening(unittest.TestCase):
             self.assertEqual(umount_cmds, [])
             self.assertEqual(len(mount_cmds), 3)
 
-            # Active mounts in mountinfo: only mounted targets get umounted
             alpha_target = os.path.join(proj_dir, "alpha")
+            beta_target = os.path.join(proj_dir, "beta")
+
+            # Matching active drvfs mounts skip both umount and mount
             with open(mountinfo, "w", encoding="utf-8") as mf:
                 mf.write(
-                    f"30 22 0:10 / {ws_dir} rw - drvfs C:\\\\work\\\\ws rw\n"
-                    f"31 22 0:11 / {alpha_target} rw - drvfs C:\\\\work\\\\alpha rw\n"
+                    f"30 22 0:10 / {ws_dir} rw,relatime shared:1 - drvfs "
+                    r"C:\134work\134ws\134 rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    f"31 22 0:11 / {alpha_target} rw - drvfs "
+                    "C:/work/alpha/ rw,metadata,uid=1000,gid=1000,umask=022\n"
+                    f"32 22 0:12 / {beta_target} ro,noatime - drvfs "
+                    r"C:\134work\134beta ro,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                )
+            cmds.clear()
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(
+                    boot_setup.subprocess, "run", side_effect=_record_run
+                ),
+            ):
+                boot_setup.setup_wsl_mounts(
+                    mountinfo_path=mountinfo,
+                    workspace_dir=ws_dir,
+                    projects_dir=proj_dir,
+                )
+            self.assertEqual(cmds, [])
+
+            # Mismatched active mounts still trigger umount + mount; matching target skips
+            with open(mountinfo, "w", encoding="utf-8") as mf:
+                mf.write(
+                    # ws_dir matches -> skipped
+                    f"30 22 0:10 / {ws_dir} rw - drvfs "
+                    r"C:\134work\134ws rw,metadata,uid=1000,gid=1000,umask=022"
+                    "\n"
+                    # alpha_target missing metadata -> umount + mount
+                    f"31 22 0:11 / {alpha_target} rw - drvfs "
+                    r"C:\134work\134alpha rw,uid=1000,gid=1000"
+                    "\n"
+                    # beta_target mounted rw instead of ro -> umount + mount
+                    f"32 22 0:12 / {beta_target} rw - drvfs "
+                    r"C:\134work\134beta rw,metadata,uid=1000,gid=1000"
+                    "\n"
                 )
             cmds.clear()
             with (
@@ -1205,9 +1293,11 @@ class TestContainerScriptsHardening(unittest.TestCase):
                 )
 
             umount_targets = {c[1] for c in cmds if c[0] == "umount"}
-            self.assertEqual(umount_targets, {ws_dir, alpha_target})
+            mount_targets = {c[4] for c in cmds if c[0] == "mount"}
+            self.assertEqual(umount_targets, {alpha_target, beta_target})
+            self.assertEqual(mount_targets, {alpha_target, beta_target})
 
-            # Unreadable/missing mountinfo falls back to unconditional umount
+            # Unreadable/missing mountinfo falls back to unconditional umount + mount
             cmds.clear()
             missing_mountinfo = os.path.join(real_tmp, "no-such-mountinfo")
             self.assertIsNone(boot_setup._read_mounted_targets(missing_mountinfo))
@@ -1223,9 +1313,133 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     projects_dir=proj_dir,
                 )
 
-            beta_target = os.path.join(proj_dir, "beta")
             fallback_umounts = {c[1] for c in cmds if c[0] == "umount"}
             self.assertEqual(fallback_umounts, {ws_dir, alpha_target, beta_target})
+
+            # Direct _mount_drvfs_target mismatch matrix and symlink rejection
+            mismatch_cases: list[
+                tuple[str, boot_setup._MountInfoEntry | None, bool]
+            ] = [
+                (
+                    "wrong source",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\other",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "ro vfs bind for rw target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"ro"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "ro superblock for rw target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"ro", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "rw superblock for ro target",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"ro"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    True,
+                ),
+                (
+                    "missing uid=1000",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=0", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "missing gid=1000",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=0"}),
+                    ),
+                    False,
+                ),
+                (
+                    "missing metadata",
+                    boot_setup._MountInfoEntry(
+                        "drvfs",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                (
+                    "non-drvfs fs_type",
+                    boot_setup._MountInfoEntry(
+                        "ext4",
+                        r"C:\work\ws",
+                        frozenset({"rw"}),
+                        frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+                    ),
+                    False,
+                ),
+                ("unknown/stacked entry", None, False),
+            ]
+            for label, entry, ro in mismatch_cases:
+                with self.subTest(case=label):
+                    cmds.clear()
+                    with mock.patch.object(
+                        boot_setup.subprocess, "run", side_effect=_record_run
+                    ):
+                        rc = boot_setup._mount_drvfs_target(
+                            r"C:\work\ws",
+                            ws_dir,
+                            read_only=ro,
+                            mounted_targets={ws_dir: entry},
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual([c[0] for c in cmds], ["umount", "mount"])
+
+            # Symlinked target is rejected even when mounted_targets has a matching entry
+            outside = os.path.join(real_tmp, "outside")
+            os.makedirs(outside, exist_ok=True)
+            sym_target = os.path.join(real_tmp, "sym-target")
+            os.symlink(outside, sym_target)
+            matching_entry = boot_setup._MountInfoEntry(
+                "drvfs",
+                r"C:\work\ws",
+                frozenset({"rw"}),
+                frozenset({"rw", "metadata", "uid=1000", "gid=1000"}),
+            )
+            cmds.clear()
+            with mock.patch.object(
+                boot_setup.subprocess, "run", side_effect=_record_run
+            ):
+                rc = boot_setup._mount_drvfs_target(
+                    r"C:\work\ws",
+                    sym_target,
+                    read_only=False,
+                    mounted_targets={sym_target: matching_entry},
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual(cmds, [])
 
     def test_wsl_mounts_bounded_parallel_dedup_fallback_and_error_semantics(
         self,
@@ -1424,7 +1638,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     r"C:\work\ws",
                     target,
                     read_only=False,
-                    mounted_targets={target},
+                    mounted_targets={target: None},
                 )
             self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
             self.assertEqual([c[0] for c in seen_cmds], ["umount"])
@@ -1451,7 +1665,7 @@ class TestContainerScriptsHardening(unittest.TestCase):
                     r"C:\work\ws",
                     target,
                     read_only=False,
-                    mounted_targets=set(),
+                    mounted_targets={},
                 )
             self.assertEqual(rc, boot_setup._TIMEOUT_EXIT_CODE)
             self.assertEqual(len(seen_cmds), 1)
