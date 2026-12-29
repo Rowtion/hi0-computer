@@ -73,6 +73,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
   it('Scenario 1 & 2: keeps Live voice anchored on main when delegating tasks and delivers turn.completed (queue) + question.asked (immediate) to gemini-live-1', async () => {
     const sentInputs: Array<{ text: string; mode: 'queue' | 'immediate' }> = [];
     const mirroredToMain: Array<{ role: string; text: string; channel?: string }> = [];
+    const terminalTaskIds: string[] = [];
     let mainSessionId = 'main_unified_1';
     let hostListener: ((ev: Record<string, unknown>) => void) | null = null;
 
@@ -116,6 +117,9 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       scheduleLegacySilentContextRefresh: () => {
         throw new Error('gemini-live-1 must NEVER trigger legacy silent reconnect');
       },
+      onDelegatedTaskTerminal: (taskSessionId) => {
+        terminalTaskIds.push(taskSessionId);
+      },
     });
     bridge.start();
 
@@ -137,6 +141,12 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(sentInputs.length, 1);
     assert.equal(sentInputs[0]?.mode, 'immediate');
     assert.match(sentInputs[0]?.text ?? '', /refunds/i);
+    assert.deepEqual(
+      terminalTaskIds,
+      [],
+      'question.asked is non-terminal and must NOT invoke onDelegatedTaskTerminal',
+    );
+    assert.equal(bridge.hasDelegatedTask('task_bg_42'), true);
 
     // Scenario 1: delegated task finishes -> graceful mode='queue'!
     hostListener!({
@@ -152,6 +162,7 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.equal(sentInputs.length, 2);
     assert.equal(sentInputs[1]?.mode, 'queue');
     assert.match(sentInputs[1]?.text ?? '', /\$4\.2M/);
+    assert.deepEqual(terminalTaskIds, ['task_bg_42']);
     assert.equal(bridge.hasDelegatedTask('task_bg_42'), false);
     assert.equal(mainSessionId, 'main_unified_1');
     assert.equal(
@@ -159,6 +170,29 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       false,
       'LiveImBridge must not append a duplicate [Task completed] system bubble (ManagedAgentHost mirrors the assistant completion)',
     );
+
+    // Also verify question.asked followed by turn.failed only calls onDelegatedTaskTerminal on turn.failed
+    bridge.registerDelegatedTask('task_bg_43');
+    hostListener!({
+      type: 'question.asked',
+      sessionId: 'task_bg_43',
+      question: {
+        id: 'q_2',
+        questions: [{ question: 'Proceed with production deployment?' }],
+      },
+      timestamp: Date.now(),
+    });
+    assert.deepEqual(terminalTaskIds, ['task_bg_42']);
+    assert.equal(bridge.hasDelegatedTask('task_bg_43'), true);
+
+    hostListener!({
+      type: 'turn.failed',
+      sessionId: 'task_bg_43',
+      error: 'Deployment timed out',
+      timestamp: Date.now(),
+    });
+    assert.deepEqual(terminalTaskIds, ['task_bg_42', 'task_bg_43']);
+    assert.equal(bridge.hasDelegatedTask('task_bg_43'), false);
 
     bridge.stop();
   });
@@ -2038,5 +2072,191 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
       name: 'ui_act',
       args: { action: 'click', ref: 's1:n9' },
     });
+  });
+
+  it('keeps activeBackgroundWorkerSessionId across question.asked so dispatch_or_steer_worker steers and stop_active_worker cancels the waiting worker instead of main', async () => {
+    const baseDir = makeTempDir('question-steer-stop');
+    const workspaceDir = makeTempDir('question-steer-stop-work');
+    const upstreamMsgs: Record<string, unknown>[] = [];
+    const clientMsgs: Array<Record<string, unknown>> = [];
+    const steeredEvents: Array<{ sessionId: string; text: string }> = [];
+    let upstreamWs: WebSocket | null = null;
+
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      upstreamWs = ws;
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        upstreamMsgs.push(msg);
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_q_steer_1' }));
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                event_type: 'function_call',
+                call_id: 'fc_q_dispatch',
+                name: 'dispatch_or_steer_worker',
+                arguments: { instruction: 'Analyze quarterly revenue CSV' },
+              }),
+            );
+          }, 20);
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({
+      port: 0,
+      baseDataDir: baseDir,
+      workspaceDir,
+      managedAgentHooks: {
+        turnExecutor: async (ctx) => {
+          await ctx.askQuestions([
+            {
+              id: 'q_refunds',
+              question: 'Should I include refunds in gross revenue?',
+            },
+          ]);
+          ctx.emitTextDelta('Completed after question.');
+          return { stopReason: 'end_turn' };
+        },
+      },
+    });
+    closers.push(() => hub.close());
+    const unsubSteer = hub.managedAgentHost.subscribeEvents((ev) => {
+      if (ev.type === 'steer.accepted') {
+        steeredEvents.push({ sessionId: ev.sessionId, text: ev.text });
+      }
+    });
+    closers.push(() => unsubSteer());
+
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyQuestionSteerStopKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live?model=gemini-live-1`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    clientWs.on('message', (d, bin) => {
+      if (!bin) clientMsgs.push(JSON.parse(d.toString('utf8')) as Record<string, unknown>);
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    // 1. Wait for delegated worker spawn and question.asked milestone
+    await waitForCondition(
+      () =>
+        clientMsgs.some((m) => m.type === 'desktop.spawned') &&
+        clientMsgs.some((m) => m.type === 'live.milestone' && m.kind === 'question.asked'),
+      3_000,
+      'delegated worker question.asked milestone',
+    );
+    const mainSessionId = hub.managedAgentHost.getOrCreateMainSession().id;
+    const spawnedBeforeSteer = clientMsgs.filter((m) => m.type === 'desktop.spawned');
+    assert.equal(spawnedBeforeSteer.length, 1);
+    const workerSessionId = String(spawnedBeforeSteer[0]!.sessionId);
+    assert.notEqual(workerSessionId, mainSessionId);
+    assert.equal(hub.managedAgentHost.getSessionSummary?.(workerSessionId)?.status, 'waiting_question');
+
+    const parseFnResult = (callId: string): Record<string, unknown> => {
+      const raw = upstreamMsgs.find(
+        (m) => m.event_type === 'function_result' && m.call_id === callId,
+      )?.result;
+      if (typeof raw === 'string') return JSON.parse(raw) as Record<string, unknown>;
+      return (raw as Record<string, unknown>) ?? {};
+    };
+
+    // 2. Follow-up dispatch_or_steer_worker must steer the waiting worker (NOT spawn a new Task Desktop)
+    upstreamWs!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_q_steer',
+        name: 'dispatch_or_steer_worker',
+        arguments: { instruction: 'Yes, include refunds in gross revenue', mode: 'auto' },
+      }),
+    );
+    await waitForCondition(
+      () =>
+        upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_q_steer') &&
+        steeredEvents.some((e) => e.sessionId === workerSessionId),
+      2_500,
+      'waiting worker steered',
+    );
+    const steerResult = parseFnResult('fc_q_steer');
+    assert.equal(steerResult.ok, true);
+    assert.equal(steerResult.action, 'steered');
+    assert.equal(steerResult.sessionId, workerSessionId);
+    assert.equal(
+      clientMsgs.filter((m) => m.type === 'desktop.spawned').length,
+      1,
+      'Steering a waiting_question worker must not spawn a second Task Desktop',
+    );
+    assert.equal(
+      steeredEvents.some(
+        (e) => e.sessionId === workerSessionId && e.text === 'Yes, include refunds in gross revenue',
+      ),
+      true,
+    );
+
+    // 3. Explicit stop command + stop_active_worker must cancel the waiting worker instead of main
+    clientWs.send(JSON.stringify({ type: 'text.input', text: 'stop the task' }));
+    await waitForCondition(
+      () => clientMsgs.some((m) => m.type === 'transcript.input' && m.text === 'stop the task'),
+      2_000,
+      'explicit stop transcript recorded',
+    );
+    upstreamWs!.send(
+      JSON.stringify({
+        event_type: 'function_call',
+        call_id: 'fc_q_stop',
+        name: 'stop_active_worker',
+        arguments: {},
+      }),
+    );
+    await waitForCondition(
+      () => upstreamMsgs.some((m) => m.event_type === 'function_result' && m.call_id === 'fc_q_stop'),
+      2_500,
+      'stop_active_worker result',
+    );
+    const stopResult = parseFnResult('fc_q_stop');
+    assert.equal(stopResult.ok, true);
+    assert.equal(stopResult.stopped, true);
+    assert.equal(stopResult.sessionId, workerSessionId);
+    assert.notEqual(stopResult.sessionId, mainSessionId);
+    await waitForCondition(
+      () => hub.managedAgentHost.getSessionSummary?.(workerSessionId)?.status === 'cancelled',
+      2_000,
+      'waiting worker cancelled',
+    );
+    assert.notEqual(hub.managedAgentHost.getSessionSummary?.(mainSessionId)?.status, 'cancelled');
   });
 });
