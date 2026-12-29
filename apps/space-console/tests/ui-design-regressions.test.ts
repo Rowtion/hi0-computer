@@ -1912,9 +1912,23 @@ test('Shared focus ring tokens, global/Arc :focus-visible, forced-colors fallbac
   assert.match(generatedTokens, /--hi0-focus-ring-width:\s*2px;/);
   assert.match(generatedTokens, /--hi0-focus-ring-offset:\s*2px;/);
   assert.match(generatedTokens, /--hi0-focus-ring:\s*#1868C4;/);
-  assert.match(generatedTokens, /--hi0-focus-ring:\s*#2474DB;/);
+  assert.match(generatedTokens, /--hi0-focus-ring:\s*#A8C7FA;/);
   assert.match(generatedTokens, /--focus-ring:\s*var\(--hi0-focus-ring\b/);
   assert.match(generatedTokens, /--focus-outline:\s*var\(--hi0-focus-ring\b/);
+
+  const foundationCss = readFileSync(resolve(consoleRoot, 'src/components/arc/foundation.css'), 'utf8');
+  assert.match(foundationCss, /--focus-ring:\s*var\(--hi0-focus-ring,\s*#A8C7FA\);/);
+  assert.match(foundationCss, /--focus-outline:\s*var\(--hi0-focus-ring,\s*#A8C7FA\);/);
+
+  const settingsMacosCss = readFileSync(resolve(consoleRoot, 'src/settings/settings-macos.css'), 'utf8');
+  assert.match(
+    settingsMacosCss,
+    /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{[^}]*:root:not\(\[data-theme='light'\]\)\s+\.hi0-macset__mcp-brand-img--invert\s*\{[^}]*filter:\s*invert\(1\);/s,
+  );
+  assert.match(
+    settingsMacosCss,
+    /:root\[data-theme='dark'\]\s+\.hi0-macset__mcp-brand-img--invert\s*\{[^}]*filter:\s*invert\(1\);/s,
+  );
 
   const globalCss = readFileSync(resolve(consoleRoot, 'src/styles/global.css'), 'utf8');
   assert.match(globalCss, /:focus-visible\s*\{[^}]*--hi0-focus-ring/s);

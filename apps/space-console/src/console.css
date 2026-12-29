@@ -8,6 +8,29 @@
 :root[data-hi0-shell='windows'] {
   --hi0-win-caption-height: 36px;
   --hi0-win-caption-width: 138px;
+  --hi0-shell-safe-top: var(--hi0-win-caption-height);
+  --hi0-shell-safe-right: var(--hi0-win-caption-width);
+  --hi0-shell-safe-left: 0px;
+}
+
+:root[data-hi0-fullscreen='true'] {
+  --hi0-win-caption-height: 0px;
+  --hi0-win-caption-width: 0px;
+  --hi0-shell-safe-top: 0px;
+  --hi0-shell-safe-right: 0px;
+  --hi0-shell-safe-left: 0px;
+}
+
+@media (display-mode: fullscreen) {
+  :root,
+  :root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']),
+  :root[data-hi0-shell='windows'] {
+    --hi0-win-caption-height: 0px;
+    --hi0-win-caption-width: 0px;
+    --hi0-shell-safe-top: 0px;
+    --hi0-shell-safe-right: 0px;
+    --hi0-shell-safe-left: 0px;
+  }
 }
 
 .hi0-desktop-root {

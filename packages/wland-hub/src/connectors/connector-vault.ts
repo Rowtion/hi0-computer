@@ -1,15 +1,18 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { redactSecretText } from '../redaction.js';
+import {
+  hardenVaultDirectory,
+  hardenVaultFile,
+  loadOrCreateProtectedMasterKey,
+  type WindowsVaultProtectionRuntime,
+  writeAtomicSecure,
+} from '../windows-vault-protection.js';
 
 export type ConnectorId = 'github' | 'slack' | 'telegram';
 
@@ -141,6 +144,8 @@ export interface HostConnectorVaultOptions {
   dataDir?: string;
   /** Optional explicit 32-byte master key or secret string; otherwise reads `HI0_VAULT_MASTER_KEY` or `<dataDir>/connectors/vault.key` (`0600`). */
   masterKey?: Buffer | string;
+  /** Optional Windows vault protection runtime overrides for deterministic cross-platform testing. */
+  vaultProtection?: WindowsVaultProtectionRuntime;
 }
 
 const VAULT_AAD_PREFIX = 'hi0-connector-vault:v1:';
@@ -392,32 +397,6 @@ function deriveMasterKeyBytes(raw: Buffer | string): Buffer {
   return createHash('sha256').update(trimmed, 'utf8').digest();
 }
 
-function safeChmod(targetPath: string, mode: number): void {
-  if (process.platform === 'win32') return;
-  try {
-    chmodSync(targetPath, mode);
-  } catch {
-    // Best-effort POSIX permission hardening
-  }
-}
-
-function writeAtomic0600(filePath: string, content: string | Buffer): void {
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmpPath, content, { mode: 0o600 });
-    safeChmod(tmpPath, 0o600);
-    renameSync(tmpPath, filePath);
-    safeChmod(filePath, 0o600);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup failure
-    }
-    throw err;
-  }
-}
-
 /**
  * Host-Only AES-256-GCM Connector Vault (`<dataDir>/connectors/vault.enc.json`).
  *
@@ -431,6 +410,7 @@ export class HostConnectorVault {
   private readonly connectorsDir: string | null;
   private readonly vaultFilePath: string | null;
   private readonly keyFilePath: string | null;
+  private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private readonly masterKey: Buffer;
 
   private metadata: PersistedConnectorSnapshot = {
@@ -457,10 +437,11 @@ export class HostConnectorVault {
   };
 
   constructor(options: HostConnectorVaultOptions = {}) {
+    this.vaultProtection = options.vaultProtection;
     if (options.dataDir && options.dataDir.trim()) {
       const dir = join(resolve(options.dataDir), 'connectors');
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      safeChmod(dir, 0o700);
+      hardenVaultDirectory(dir, this.vaultProtection);
       this.connectorsDir = dir;
       this.vaultFilePath = join(dir, 'vault.enc.json');
       this.keyFilePath = join(dir, 'vault.key');
@@ -499,17 +480,13 @@ export class HostConnectorVault {
       return deriveMasterKeyBytes(envKey);
     }
 
-    if (this.keyFilePath) {
-      if (existsSync(this.keyFilePath)) {
-        safeChmod(this.keyFilePath, 0o600);
-        const existingHex = readFileSync(this.keyFilePath, 'utf8').trim();
-        if (existingHex.length >= 32) {
-          return deriveMasterKeyBytes(existingHex);
-        }
-      }
-      const fresh = randomBytes(32);
-      writeAtomic0600(this.keyFilePath, `${fresh.toString('hex')}\n`);
-      return fresh;
+    if (this.keyFilePath && this.connectorsDir) {
+      return loadOrCreateProtectedMasterKey({
+        vaultDir: this.connectorsDir,
+        masterKeyPath: this.keyFilePath,
+        legacyEncoding: 'hex',
+        runtime: this.vaultProtection,
+      });
     }
 
     return randomBytes(32);
@@ -592,7 +569,10 @@ export class HostConnectorVault {
     if (!this.vaultFilePath || !existsSync(this.vaultFilePath)) {
       return;
     }
-    safeChmod(this.vaultFilePath, 0o600);
+    if (this.connectorsDir && existsSync(this.connectorsDir)) {
+      hardenVaultDirectory(this.connectorsDir, this.vaultProtection);
+    }
+    hardenVaultFile(this.vaultFilePath, this.vaultProtection);
     const rawText = readFileSync(this.vaultFilePath, 'utf8');
     const envelope = JSON.parse(rawText) as PersistedVaultEnvelope;
     if (!envelope || envelope.version !== 1 || !envelope.metadata || !envelope.sealed) {
@@ -687,7 +667,15 @@ export class HostConnectorVault {
       sealed: this.sealSecrets(this.secrets, aad),
       sealedTelegram: this.sealTelegramSecretBox(this.telegramSecrets),
     };
-    writeAtomic0600(this.vaultFilePath, `${JSON.stringify(envelope, null, 2)}\n`);
+    if (this.connectorsDir) {
+      mkdirSync(this.connectorsDir, { recursive: true, mode: 0o700 });
+      hardenVaultDirectory(this.connectorsDir, this.vaultProtection);
+    }
+    writeAtomicSecure(
+      this.vaultFilePath,
+      `${JSON.stringify(envelope, null, 2)}\n`,
+      this.vaultProtection,
+    );
   }
 
   /**

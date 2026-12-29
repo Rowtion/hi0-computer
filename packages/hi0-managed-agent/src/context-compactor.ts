@@ -411,6 +411,8 @@ export interface BackgroundPreCompactorOptions {
   guardTimeoutMs?: number;
   /** Optional custom stale-summary guard hook (bounded by `guardTimeoutMs`, with safe fallback). */
   staleGuardHook?: StaleSummaryGuardHook;
+  /** Maximum number of cached session summaries retained in RAM (default 128). */
+  maxEntries?: number;
   /** Clock override for deterministic tests. */
   now?: () => number;
 }
@@ -438,6 +440,7 @@ export class BackgroundPreCompactor {
   private readonly maxAgeMs: number;
   private readonly maxSeqLag: number;
   private readonly guardTimeoutMs: number;
+  private readonly maxEntries: number;
   private readonly staleGuardHook?: StaleSummaryGuardHook;
   private readonly now: () => number;
 
@@ -451,8 +454,31 @@ export class BackgroundPreCompactor {
     this.maxAgeMs = Math.max(5_000, options?.maxAgeMs ?? 10 * 60 * 1_000);
     this.maxSeqLag = Math.max(0, options?.maxSeqLag ?? 2);
     this.guardTimeoutMs = Math.max(10, options?.guardTimeoutMs ?? 80);
+    const rawMaxEntries = options?.maxEntries ?? 128;
+    this.maxEntries = Number.isFinite(rawMaxEntries) ? Math.max(1, Math.floor(rawMaxEntries)) : 128;
     this.staleGuardHook = options?.staleGuardHook;
     this.now = options?.now ?? (() => Date.now());
+  }
+
+  private storeReady(sessionId: string, result: CompactionSummaryResult): void {
+    const nowMs = this.now();
+    for (const [key, entry] of this.readyBySession) {
+      if (nowMs - entry.createdAtMs > this.maxAgeMs) {
+        this.readyBySession.delete(key);
+      }
+    }
+    if (this.readyBySession.has(sessionId)) {
+      this.readyBySession.delete(sessionId);
+    }
+    this.readyBySession.set(sessionId, {
+      result,
+      createdAtMs: nowMs,
+    });
+    while (this.readyBySession.size > this.maxEntries) {
+      const oldestKey = this.readyBySession.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.readyBySession.delete(oldestKey);
+    }
   }
 
   /** Starts background pre-compaction between turns (deduplicated per session & latestSeq). */
@@ -478,13 +504,11 @@ export class BackgroundPreCompactor {
     const promise = buildStructuredCompactionSummary(input)
       .then((res) => {
         const curInflight = this.inflightBySession.get(sessionId);
-        if (curInflight && curInflight.promise === promise) {
-          this.inflightBySession.delete(sessionId);
+        if (!curInflight || curInflight.promise !== promise) {
+          return null;
         }
-        this.readyBySession.set(sessionId, {
-          result: res,
-          createdAtMs: this.now(),
-        });
+        this.inflightBySession.delete(sessionId);
+        this.storeReady(sessionId, res);
         return res;
       })
       .catch(() => {
@@ -543,10 +567,8 @@ export class BackgroundPreCompactor {
           ).then((value) => ({ kind: 'ok' as const, value })),
           new Promise<{ kind: 'timeout' }>((resolve) => {
             timer = setTimeout(() => resolve({ kind: 'timeout' }), this.guardTimeoutMs);
-            timer.unref?.();
           }),
         ]);
-        if (timer) clearTimeout(timer);
         if (guardOutcome.kind === 'timeout') {
           guardFallback = true;
         } else if (guardOutcome.value.stale) {
@@ -558,8 +580,9 @@ export class BackgroundPreCompactor {
           };
         }
       } catch {
-        if (timer) clearTimeout(timer);
         guardFallback = true;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
 

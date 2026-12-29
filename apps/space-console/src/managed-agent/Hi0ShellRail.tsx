@@ -6,7 +6,7 @@ import {
   type Hi0ShellStyleSpec,
 } from '@hi0/protocol';
 import { useI18n } from '../i18n';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import './hi0-shell-rail.css';
 
 export interface Hi0ShellRailProps {
@@ -117,7 +117,9 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
       {safeScopedCss ? (
         <style data-hi0-shell-scoped="true">{safeScopedCss}</style>
       ) : null}
-      <nav
+      <InertLayer
+        as="nav"
+        active={receded}
         className="hi0-m3-rail"
         data-hi0-shell="true"
         aria-label={t('shellRail.aria' as never)}
@@ -141,7 +143,7 @@ export const Hi0ShellRail = memo(function Hi0ShellRail({
             </div>
           </div>
         )}
-      </nav>
+      </InertLayer>
     </>
   );
 });

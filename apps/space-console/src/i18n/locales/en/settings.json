@@ -680,6 +680,7 @@
   "settings.connectors.connectedCountBadge": "{{count}} Connected",
   "settings.about.rowTitleUnified": "About Hi0",
   "settings.about.rowDescUnified": "Software updates, diagnostics, open source licenses, and support",
+  "settings.actionContextSuffix": ", {{name}}",
   "settings.route.generalBackup": "Data & Backup",
   "settings.backup.rowTitle": "Data & Backup",
   "settings.backup.rowDesc": "Export or restore local workspace archives",

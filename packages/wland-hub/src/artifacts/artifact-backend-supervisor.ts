@@ -11,6 +11,26 @@ interface RunningArtifactBackend {
   idleSleepMs: number;
   lastActivityAt: number;
   startedAt: number;
+  activeRequests: number;
+}
+
+type ArtifactLifecyclePhase = 'idle' | 'starting' | 'running' | 'stopping';
+
+interface StartupAttempt {
+  version: number;
+  port: number;
+  pidFile: string;
+  cancelled: boolean;
+  cancelReason: string | null;
+  abortController: AbortController;
+  promise: Promise<RunningArtifactBackend>;
+}
+
+interface ArtifactLifecycleEntry {
+  phase: ArtifactLifecyclePhase;
+  running: RunningArtifactBackend | null;
+  starting: StartupAttempt | null;
+  transitionChain: Promise<void>;
 }
 
 export interface ArtifactBackendSupervisorOptions {
@@ -20,18 +40,60 @@ export interface ArtifactBackendSupervisorOptions {
     opts?: { timeoutMs?: number },
   ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
   /** Open a raw TCP tunnel to `127.0.0.1:<guestPort>` inside the container (reuses DevPortProxyManager). */
-  openGuestTunnel?: (guestPort: number) => Promise<{ socket: net.Socket; initialData: Buffer }>;
+  openGuestTunnel?: (
+    guestPort: number,
+    timeoutMs?: number,
+  ) => Promise<{ socket: net.Socket; initialData: Buffer }>;
   /** Check whether container VM is currently online. */
   isContainerOnline?: () => boolean;
+  /** Max time to wait for upstream response headers before returning 504 (default 60_000ms). */
+  requestTimeoutMs?: number;
+  /** Max inactivity time while streaming upstream response body (default 60_000ms). */
+  responseTimeoutMs?: number;
+  /** Max startup wait budget for backend port readiness (default 5_000ms). */
+  startupWaitMs?: number;
+  /** Periodic idle sweep interval (default 20_000ms). */
+  sweepIntervalMs?: number;
+  /** Minimum idle sleep threshold in ms (default 30_000ms). */
+  minIdleSleepMs?: number;
 }
 
 const PORT_MIN = 19100;
 const PORT_MAX = 19499;
 const STARTUP_WAIT_MS = 5_000;
 const SWEEP_INTERVAL_MS = 20_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const DEFAULT_RESPONSE_TIMEOUT_MS = 60_000;
+const DEFAULT_MIN_IDLE_SLEEP_MS = 30_000;
 
 function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function sendJsonError(res: ServerResponse, statusCode: number, code: string, error: string): void {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
+  const payload = JSON.stringify({ ok: false, code, error });
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Content-Length': String(Buffer.byteLength(payload)),
+  });
+  res.end(payload);
 }
 
 /**
@@ -44,18 +106,59 @@ function shellQuote(arg: string): string {
  */
 export class ArtifactBackendSupervisor {
   private readonly options: ArtifactBackendSupervisorOptions;
-  private readonly running = new Map<string, RunningArtifactBackend>();
-  private readonly starting = new Map<string, Promise<RunningArtifactBackend>>();
+  private readonly entries = new Map<string, ArtifactLifecycleEntry>();
   private readonly allocatedPorts = new Set<number>();
+  private readonly requestTimeoutMs: number;
+  private readonly responseTimeoutMs: number;
+  private readonly startupWaitMs: number;
+  private readonly minIdleSleepMs: number;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: ArtifactBackendSupervisorOptions) {
     this.options = options;
+    this.requestTimeoutMs = Math.max(1, Math.floor(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS));
+    this.responseTimeoutMs = Math.max(1, Math.floor(options.responseTimeoutMs ?? DEFAULT_RESPONSE_TIMEOUT_MS));
+    this.startupWaitMs = Math.max(1, Math.floor(options.startupWaitMs ?? STARTUP_WAIT_MS));
+    this.minIdleSleepMs = Math.max(1, Math.floor(options.minIdleSleepMs ?? DEFAULT_MIN_IDLE_SLEEP_MS));
+    const sweepIntervalMs = Math.max(1, Math.floor(options.sweepIntervalMs ?? SWEEP_INTERVAL_MS));
     this.sweepTimer = setInterval(() => {
       void this.sweepIdle();
-    }, SWEEP_INTERVAL_MS);
+    }, sweepIntervalMs);
     if (typeof this.sweepTimer.unref === 'function') {
       this.sweepTimer.unref();
+    }
+  }
+
+  private getOrCreateEntry(artifactId: string): ArtifactLifecycleEntry {
+    let entry = this.entries.get(artifactId);
+    if (!entry) {
+      entry = {
+        phase: 'idle',
+        running: null,
+        starting: null,
+        transitionChain: Promise.resolve(),
+      };
+      this.entries.set(artifactId, entry);
+    }
+    return entry;
+  }
+
+  private cleanupEntryIfIdle(artifactId: string, entry: ArtifactLifecycleEntry): void {
+    if (
+      this.entries.get(artifactId) === entry &&
+      entry.phase === 'idle' &&
+      entry.running === null &&
+      entry.starting === null
+    ) {
+      this.entries.delete(artifactId);
+    }
+  }
+
+  private cancelAttempt(attempt: StartupAttempt, reason: string): void {
+    if (!attempt.cancelled) {
+      attempt.cancelled = true;
+      attempt.cancelReason = reason;
+      attempt.abortController.abort();
     }
   }
 
@@ -71,16 +174,95 @@ export class ArtifactBackendSupervisor {
 
   private async killPidFile(pidFile: string): Promise<void> {
     if (!this.options.execInContainer) return;
+    if (this.options.isContainerOnline && !this.options.isContainerOnline()) {
+      return;
+    }
     const cmd = `if [ -f ${shellQuote(pidFile)} ]; then PID=$(cat ${shellQuote(pidFile)} 2>/dev/null || true); if [ -n "$PID" ]; then kill -TERM -- -"$PID" "$PID" 2>/dev/null || true; sleep 0.15; kill -KILL -- -"$PID" "$PID" 2>/dev/null || true; fi; rm -f ${shellQuote(pidFile)}; fi`;
-    await this.options.execInContainer(cmd, { timeoutMs: 4_000 }).catch(() => undefined);
+    try {
+      const res = await this.options.execInContainer(cmd, { timeoutMs: 4_000 });
+      if (res.exitCode !== 0) {
+        const detail = (res.stderr || res.stdout || `exit code ${res.exitCode}`).slice(0, 240);
+        const err = new Error(`Failed to kill artifact backend pidFile ${pidFile}: ${detail}`);
+        console.warn(`[artifact-backend] ${err.message}`);
+        throw err;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes(`Failed to kill artifact backend pidFile ${pidFile}`)) {
+        console.warn(`[artifact-backend] Error killing pidFile ${pidFile}: ${msg}`);
+      }
+      throw err;
+    }
+  }
+
+  private evictRunningBackend(artifactId: string, target: RunningArtifactBackend): Promise<void> {
+    const entry = this.entries.get(artifactId);
+    if (!entry || entry.running !== target) {
+      return Promise.resolve();
+    }
+    // Detach immediately so getStatus() reports running: false and new requests restart cleanly.
+    entry.running = null;
+    entry.phase = 'stopping';
+
+    const runTeardown = async () => {
+      try {
+        await this.killPidFile(target.pidFile);
+      } catch {
+        // Logged by killPidFile; do not leave port leaked or throw into background eviction.
+      } finally {
+        this.allocatedPorts.delete(target.port);
+        if (entry.phase === 'stopping') {
+          entry.phase = 'idle';
+        }
+        this.cleanupEntryIfIdle(artifactId, entry);
+      }
+    };
+
+    const next = entry.transitionChain.then(runTeardown, runTeardown);
+    entry.transitionChain = next.catch(() => undefined);
+    return next;
   }
 
   async stopArtifact(artifactId: string): Promise<void> {
-    const existing = this.running.get(artifactId);
-    if (!existing) return;
-    this.running.delete(artifactId);
-    this.allocatedPorts.delete(existing.port);
-    await this.killPidFile(existing.pidFile);
+    const entry = this.entries.get(artifactId);
+    if (!entry) return;
+
+    if (entry.starting) {
+      this.cancelAttempt(entry.starting, `Artifact ${artifactId} stopped during startup`);
+    }
+
+    const runStop = async () => {
+      if (entry.starting) {
+        this.cancelAttempt(entry.starting, `Artifact ${artifactId} stopped during startup`);
+        const inflight = entry.starting.promise;
+        await inflight.catch(() => undefined);
+      }
+
+      const existing = entry.running;
+      if (!existing) {
+        if (entry.phase !== 'starting') {
+          entry.phase = 'idle';
+        }
+        this.cleanupEntryIfIdle(artifactId, entry);
+        return;
+      }
+
+      entry.running = null;
+      entry.phase = 'stopping';
+      try {
+        await this.killPidFile(existing.pidFile);
+      } finally {
+        this.allocatedPorts.delete(existing.port);
+        if (entry.phase === 'stopping') {
+          entry.phase = 'idle';
+        }
+        this.cleanupEntryIfIdle(artifactId, entry);
+      }
+    };
+
+    const next = entry.transitionChain.then(runStop, runStop);
+    entry.transitionChain = next.catch(() => undefined);
+    await next;
   }
 
   async stopAll(): Promise<void> {
@@ -88,21 +270,56 @@ export class ArtifactBackendSupervisor {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    const ids = Array.from(this.running.keys());
-    await Promise.all(ids.map((id) => this.stopArtifact(id)));
+    const ids = Array.from(this.entries.keys());
+    await Promise.allSettled(ids.map((id) => this.stopArtifact(id)));
   }
 
-  private async sweepIdle(): Promise<void> {
+  private async stopIfIdle(artifactId: string, target: RunningArtifactBackend): Promise<void> {
+    const entry = this.entries.get(artifactId);
+    if (!entry) return;
+
+    const runIdleStop = async () => {
+      const existing = entry.running;
+      if (!existing || existing !== target || existing.activeRequests > 0) {
+        return;
+      }
+      if (Date.now() - existing.lastActivityAt <= existing.idleSleepMs) {
+        return;
+      }
+      entry.running = null;
+      entry.phase = 'stopping';
+      try {
+        await this.killPidFile(existing.pidFile);
+      } catch {
+        // Logged by killPidFile; continue releasing port and sweeping other artifacts.
+      } finally {
+        this.allocatedPorts.delete(existing.port);
+        if (entry.phase === 'stopping') {
+          entry.phase = 'idle';
+        }
+        this.cleanupEntryIfIdle(artifactId, entry);
+      }
+    };
+
+    const next = entry.transitionChain.then(runIdleStop, runIdleStop);
+    entry.transitionChain = next.catch(() => undefined);
+    await next;
+  }
+
+  async sweepIdle(): Promise<void> {
     const now = Date.now();
-    for (const [id, entry] of this.running.entries()) {
-      if (now - entry.lastActivityAt > entry.idleSleepMs) {
-        await this.stopArtifact(id);
+    for (const [id, entry] of Array.from(this.entries.entries())) {
+      const running = entry.running;
+      if (!running || entry.phase !== 'running') continue;
+      if (running.activeRequests > 0) continue;
+      if (now - running.lastActivityAt > running.idleSleepMs) {
+        await this.stopIfIdle(id, running);
       }
     }
   }
 
   getStatus(artifactId: string): { running: boolean; port?: number; version?: number; idleSeconds?: number } {
-    const entry = this.running.get(artifactId);
+    const entry = this.entries.get(artifactId)?.running;
     if (!entry) return { running: false };
     return {
       running: true,
@@ -112,20 +329,84 @@ export class ArtifactBackendSupervisor {
     };
   }
 
-  private async waitUntilListening(port: number, deadlineMs: number): Promise<void> {
+  private async openGuestTunnelBounded(
+    port: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<{ socket: net.Socket; initialData: Buffer }> {
+    if (!this.options.openGuestTunnel) {
+      throw new Error('Guest TCP tunnel unavailable.');
+    }
+    if (signal.aborted) {
+      throw new Error('Artifact backend startup cancelled');
+    }
+
+    const boundedMs = Math.max(1, Math.floor(timeoutMs));
+    let settled = false;
+
+    return await new Promise<{ socket: net.Socket; initialData: Buffer }>((resolve, reject) => {
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('Artifact backend startup cancelled'));
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(new Error(`Timed out opening tunnel to guest port ${port} after ${boundedMs}ms`));
+      }, boundedMs);
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      this.options.openGuestTunnel!(port, boundedMs).then(
+        (tunnel) => {
+          if (settled) {
+            tunnel.socket.destroy();
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+          resolve(tunnel);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async waitUntilListening(port: number, deadlineMs: number, signal: AbortSignal): Promise<void> {
     if (!this.options.openGuestTunnel) {
       throw new Error('Guest TCP tunnel unavailable.');
     }
     let lastErr: Error | null = null;
-    while (Date.now() < deadlineMs) {
+    while (!signal.aborted) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) break;
       try {
-        const tunnel = await this.options.openGuestTunnel(port);
+        const tunnel = await this.openGuestTunnelBounded(port, remainingMs, signal);
         tunnel.socket.destroy();
         return;
       } catch (err) {
+        if (signal.aborted) {
+          throw new Error('Artifact backend startup cancelled');
+        }
         lastErr = err instanceof Error ? err : new Error(String(err));
-        await new Promise((r) => setTimeout(r, 120));
+        const sleepMs = Math.min(120, Math.max(0, deadlineMs - Date.now()));
+        if (sleepMs <= 0) break;
+        await sleepWithSignal(sleepMs, signal);
       }
+    }
+    if (signal.aborted) {
+      throw new Error('Artifact backend startup cancelled');
     }
     throw new Error(
       `Artifact backend on port ${port} did not accept connections in time: ${lastErr?.message ?? 'timeout'}`,
@@ -144,71 +425,132 @@ export class ArtifactBackendSupervisor {
       throw new Error('backend_unavailable: Container execution backend is not configured.');
     }
 
-    const existing = this.running.get(artifactId);
-    if (existing) {
-      if (existing.version === version) {
-        existing.lastActivityAt = Date.now();
-        return existing;
+    for (;;) {
+      const entry = this.getOrCreateEntry(artifactId);
+
+      if (entry.phase === 'running' && entry.running) {
+        if (entry.running.version === version) {
+          entry.running.lastActivityAt = Date.now();
+          return entry.running;
+        }
+        await this.stopArtifact(artifactId);
+        continue;
       }
-      await this.stopArtifact(artifactId);
-    }
 
-    const inflight = this.starting.get(artifactId);
-    if (inflight) return inflight;
+      if (entry.phase === 'starting' && entry.starting) {
+        if (entry.starting.version === version && !entry.starting.cancelled) {
+          return await entry.starting.promise;
+        }
+        this.cancelAttempt(
+          entry.starting,
+          `Artifact ${artifactId} startup superseded by version ${version}`,
+        );
+        await this.stopArtifact(artifactId);
+        continue;
+      }
 
-    const promise = (async () => {
+      if (entry.phase === 'stopping') {
+        await entry.transitionChain;
+        continue;
+      }
+
+      // entry.phase === 'idle' — synchronously transition to 'starting' before any await.
       const port = this.pickPort();
       const pidFile = `/tmp/hi0-art-backend-${artifactId}.pid`;
       const logFile = `/tmp/hi0-art-backend-${artifactId}.log`;
       const cwd = `/workspace/.hi0/artifacts/${artifactId}/v${version}`;
       const bin = config.runtime === 'node' ? 'node' : 'python3';
-      const entry = config.entry;
-      const idleSleepMs = Math.max(30_000, Math.min(1_800_000, (config.idleSleepSec ?? 180) * 1000));
+      const entryScript = config.entry;
+      const idleSleepMs = Math.max(
+        this.minIdleSleepMs,
+        Math.min(1_800_000, (config.idleSleepSec ?? 180) * 1000),
+      );
+      const abortController = new AbortController();
 
-      await this.killPidFile(pidFile);
-
-      const launchCmd = [
-        `cd ${shellQuote(cwd)}`,
-        `PORT=${port} HI0_ARTIFACT_PORT=${port} HI0_ARTIFACT_ID=${shellQuote(artifactId)} HI0_ARTIFACT_VERSION=${version} setsid ${bin} ${shellQuote(entry)} >${shellQuote(logFile)} 2>&1 < /dev/null &`,
-        `echo $! > ${shellQuote(pidFile)}`,
-      ].join(' && ');
-
-      const launchRes = await this.options.execInContainer!(launchCmd, { timeoutMs: 5_000 });
-      if (launchRes.exitCode !== 0) {
-        this.allocatedPorts.delete(port);
-        throw new Error(
-          `Failed to start artifact backend (${bin} ${entry}): ${launchRes.stderr || launchRes.stdout}`.slice(0, 320),
-        );
-      }
-
-      try {
-        await this.waitUntilListening(port, Date.now() + STARTUP_WAIT_MS);
-      } catch (err) {
-        await this.killPidFile(pidFile);
-        this.allocatedPorts.delete(port);
-        throw err;
-      }
-
-      const record: RunningArtifactBackend = {
-        artifactId,
+      const attempt: StartupAttempt = {
         version,
         port,
         pidFile,
-        idleSleepMs,
-        lastActivityAt: Date.now(),
-        startedAt: Date.now(),
+        cancelled: false,
+        cancelReason: null,
+        abortController,
+        promise: Promise.resolve() as unknown as Promise<RunningArtifactBackend>,
       };
-      this.running.set(artifactId, record);
-      return record;
-    })();
 
-    this.starting.set(artifactId, promise);
-    try {
+      const checkCancelled = () => {
+        if (attempt.cancelled) {
+          throw new Error(attempt.cancelReason ?? `Artifact ${artifactId} startup cancelled`);
+        }
+      };
+
+      const promise = (async (): Promise<RunningArtifactBackend> => {
+        let launchAttempted = false;
+        try {
+          checkCancelled();
+          await this.killPidFile(pidFile);
+          checkCancelled();
+
+          const launchCmd = [
+            `cd ${shellQuote(cwd)}`,
+            `PORT=${port} HI0_ARTIFACT_PORT=${port} HI0_ARTIFACT_ID=${shellQuote(artifactId)} HI0_ARTIFACT_VERSION=${version} setsid ${bin} ${shellQuote(entryScript)} >${shellQuote(logFile)} 2>&1 < /dev/null &`,
+            `echo $! > ${shellQuote(pidFile)}`,
+          ].join(' && ');
+
+          launchAttempted = true;
+          const launchRes = await this.options.execInContainer!(launchCmd, { timeoutMs: 5_000 });
+          if (launchRes.exitCode !== 0) {
+            throw new Error(
+              `Failed to start artifact backend (${bin} ${entryScript}): ${launchRes.stderr || launchRes.stdout}`.slice(
+                0,
+                320,
+              ),
+            );
+          }
+          checkCancelled();
+
+          await this.waitUntilListening(port, Date.now() + this.startupWaitMs, abortController.signal);
+          checkCancelled();
+
+          const now = Date.now();
+          const record: RunningArtifactBackend = {
+            artifactId,
+            version,
+            port,
+            pidFile,
+            idleSleepMs,
+            lastActivityAt: now,
+            startedAt: now,
+            activeRequests: 0,
+          };
+
+          entry.running = record;
+          entry.starting = null;
+          entry.phase = 'running';
+          return record;
+        } catch (err) {
+          try {
+            if (launchAttempted || attempt.cancelled) {
+              await this.killPidFile(pidFile).catch(() => undefined);
+            }
+          } finally {
+            this.allocatedPorts.delete(port);
+            if (entry.starting === attempt) {
+              entry.starting = null;
+              if (entry.phase === 'starting') {
+                entry.phase = 'idle';
+              }
+            }
+            this.cleanupEntryIfIdle(artifactId, entry);
+          }
+          throw err;
+        }
+      })();
+
+      attempt.promise = promise;
+      entry.phase = 'starting';
+      entry.starting = attempt;
+
       return await promise;
-    } finally {
-      if (this.starting.get(artifactId) === promise) {
-        this.starting.delete(artifactId);
-      }
     }
   }
 
@@ -227,43 +569,69 @@ export class ArtifactBackendSupervisor {
       req.pause();
     }
 
+    let earlyReqError: Error | null = null;
+    const onEarlyReqError = (err: Error) => {
+      earlyReqError = err;
+    };
+    req.on('error', onEarlyReqError);
+
     let backend: RunningArtifactBackend;
     try {
       backend = await this.ensureStarted(artifactId, version, config);
     } catch (err) {
+      req.removeListener('error', onEarlyReqError);
       const msg = err instanceof Error ? err.message : String(err);
       const isOffline = msg.includes('backend_unavailable');
-      const payload = JSON.stringify({
-        ok: false,
-        code: isOffline ? 'backend_unavailable' : 'upstream_error',
-        error: msg,
-      });
-      res.writeHead(isOffline ? 503 : 502, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
-        'Content-Length': String(Buffer.byteLength(payload)),
-      });
-      res.end(payload);
+      sendJsonError(res, isOffline ? 503 : 502, isOffline ? 'backend_unavailable' : 'upstream_error', msg);
       return;
     }
 
+    backend.activeRequests += 1;
     backend.lastActivityAt = Date.now();
+
+    let requestReleased = false;
+    const releaseRequest = () => {
+      if (requestReleased) return;
+      requestReleased = true;
+      backend.activeRequests = Math.max(0, backend.activeRequests - 1);
+      backend.lastActivityAt = Date.now();
+    };
+
+    if (earlyReqError || req.destroyed || res.destroyed || res.writableEnded) {
+      req.removeListener('error', onEarlyReqError);
+      releaseRequest();
+      if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
+      }
+      return;
+    }
+
     let tunnel: { socket: net.Socket; initialData: Buffer };
     try {
-      tunnel = await this.options.openGuestTunnel!(backend.port);
+      tunnel = await this.options.openGuestTunnel!(
+        backend.port,
+        Math.min(5_000, this.requestTimeoutMs),
+      );
     } catch (err) {
-      await this.stopArtifact(artifactId);
-      const payload = JSON.stringify({
-        ok: false,
-        code: 'upstream_error',
-        error: `Backend tunnel failed: ${(err as Error).message}`,
-      });
-      res.writeHead(502, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
-        'Content-Length': String(Buffer.byteLength(payload)),
-      });
-      res.end(payload);
+      req.removeListener('error', onEarlyReqError);
+      releaseRequest();
+      await this.evictRunningBackend(artifactId, backend);
+      sendJsonError(
+        res,
+        502,
+        'upstream_error',
+        `Backend tunnel failed: ${(err as Error).message}`,
+      );
+      return;
+    }
+
+    req.removeListener('error', onEarlyReqError);
+    if (earlyReqError || req.destroyed || res.destroyed || res.writableEnded) {
+      tunnel.socket.destroy();
+      releaseRequest();
+      if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
+      }
       return;
     }
 
@@ -290,13 +658,86 @@ export class ArtifactBackendSupervisor {
     fwdHeaders.host = `127.0.0.1:${backend.port}`;
     fwdHeaders.connection = 'close';
 
+    let evictionPromise: Promise<void> | null = null;
+    const triggerEviction = () => {
+      if (!evictionPromise) {
+        evictionPromise = this.evictRunningBackend(artifactId, backend);
+      }
+    };
+
     await new Promise<void>((resolveDone) => {
       let settled = false;
+      let timedOut = false;
+      let clientAborted = false;
+      let requestTimer: ReturnType<typeof setTimeout> | null = null;
+      let responseTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearTimers = () => {
+        if (requestTimer) {
+          clearTimeout(requestTimer);
+          requestTimer = null;
+        }
+        if (responseTimer) {
+          clearTimeout(responseTimer);
+          responseTimer = null;
+        }
+      };
+
+      const onReqError = () => {
+        clientAborted = true;
+        proxyReq.destroy();
+        upstream.destroy();
+        if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+        done();
+      };
+
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          clientAborted = true;
+          proxyReq.destroy();
+          upstream.destroy();
+        }
+        done();
+      };
+
       const done = () => {
         if (settled) return;
         settled = true;
+        clearTimers();
+        req.removeListener('error', onReqError);
+        res.removeListener('close', onResClose);
+        releaseRequest();
         resolveDone();
       };
+
+      const handleTimeout = (phase: 'request' | 'response') => {
+        if (settled || timedOut) return;
+        timedOut = true;
+        clearTimers();
+        const timeoutMs = phase === 'request' ? this.requestTimeoutMs : this.responseTimeoutMs;
+        const msg =
+          phase === 'request'
+            ? `Artifact backend request timed out after ${timeoutMs}ms`
+            : `Artifact backend response timed out after ${timeoutMs}ms`;
+        proxyReq.destroy(new Error(msg));
+        upstream.destroy();
+        if (!res.headersSent) {
+          sendJsonError(res, 504, 'gateway_timeout', msg);
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+        done();
+      };
+
+      const resetResponseTimer = () => {
+        if (responseTimer) clearTimeout(responseTimer);
+        responseTimer = setTimeout(() => {
+          handleTimeout('response');
+        }, this.responseTimeoutMs);
+      };
+
       const proxyReq = http.request(
         {
           host: '127.0.0.1',
@@ -304,10 +745,18 @@ export class ArtifactBackendSupervisor {
           method: req.method ?? 'GET',
           path: backendPathWithQuery.startsWith('/') ? backendPathWithQuery : `/${backendPathWithQuery}`,
           headers: fwdHeaders,
-          timeout: 60_000,
+          timeout: this.requestTimeoutMs,
           createConnection: () => upstream,
         },
         (proxyRes) => {
+          if (requestTimer) {
+            clearTimeout(requestTimer);
+            requestTimer = null;
+          }
+          upstream.setTimeout(0);
+          backend.lastActivityAt = Date.now();
+          resetResponseTimer();
+
           const outHeaders: http.OutgoingHttpHeaders = {
             'Access-Control-Allow-Origin': '*',
             'Cross-Origin-Resource-Policy': 'cross-origin',
@@ -321,46 +770,75 @@ export class ArtifactBackendSupervisor {
           }
           res.writeHead(proxyRes.statusCode ?? 502, outHeaders);
           proxyRes.pipe(res);
+
+          proxyRes.on('data', () => {
+            backend.lastActivityAt = Date.now();
+            resetResponseTimer();
+          });
+
           proxyRes.on('end', () => {
             backend.lastActivityAt = Date.now();
             upstream.destroy();
             done();
           });
+
           proxyRes.on('error', () => {
-            if (!res.writableEnded) res.end();
+            if (!timedOut && !clientAborted) {
+              triggerEviction();
+            }
+            if (!res.writableEnded && !res.destroyed) {
+              res.destroy();
+            }
+            upstream.destroy();
+            done();
+          });
+
+          proxyRes.on('close', () => {
+            if (!proxyRes.complete && !timedOut && !clientAborted) {
+              triggerEviction();
+              if (!res.writableEnded && !res.destroyed) {
+                res.destroy();
+              }
+            }
             upstream.destroy();
             done();
           });
         },
       );
 
+      requestTimer = setTimeout(() => {
+        handleTimeout('request');
+      }, this.requestTimeoutMs);
+
       proxyReq.on('error', (err) => {
-        if (!res.headersSent) {
-          const payload = JSON.stringify({ ok: false, code: 'upstream_error', error: err.message });
-          res.writeHead(502, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Access-Control-Allow-Origin': '*',
-            'Content-Length': String(Buffer.byteLength(payload)),
-          });
-          res.end(payload);
-        } else if (!res.writableEnded) {
-          res.end();
+        if (timedOut) {
+          if (!res.headersSent) {
+            sendJsonError(res, 504, 'gateway_timeout', err.message);
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        } else if (clientAborted) {
+          if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+        } else {
+          triggerEviction();
+          if (!res.headersSent) {
+            sendJsonError(res, 502, 'upstream_error', err.message);
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
         }
         upstream.destroy();
         done();
       });
 
       proxyReq.on('timeout', () => {
-        proxyReq.destroy(new Error('Artifact backend request timed out after 60s'));
+        handleTimeout('request');
       });
 
-      res.on('close', () => {
-        if (!res.writableEnded) {
-          proxyReq.destroy();
-          upstream.destroy();
-        }
-        done();
-      });
+      req.on('error', onReqError);
+      res.on('close', onResClose);
 
       if (!needsBody || req.readableEnded) {
         proxyReq.end();
@@ -369,5 +847,9 @@ export class ArtifactBackendSupervisor {
         req.pipe(proxyReq);
       }
     });
+
+    if (evictionPromise) {
+      await evictionPromise;
+    }
   }
 }

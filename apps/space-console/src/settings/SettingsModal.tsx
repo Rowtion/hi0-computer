@@ -1767,7 +1767,9 @@ export function SettingsModal({
                                         <span className="hi0-macset__theme-seam" />
                                       </>
                                     ) : (
-                                      <span className="hi0-macset__theme-win">
+                                      <span
+                                        className={`hi0-macset__theme-win hi0-macset__theme-win--${opt.value}`}
+                                      >
                                         <span className="hi0-macset__theme-dots" />
                                         <span className="hi0-macset__theme-lines" />
                                       </span>

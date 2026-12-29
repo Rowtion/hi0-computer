@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  ensureOnboardingSpaceInitialized,
   parseBootstrapStartResponse,
   requestBootstrapStart,
   runOnboardingPrewarm,
@@ -812,4 +813,321 @@ test('runOnboardingPrewarm deduplicates concurrent selectSpaceDir calls and stil
   assert.equal(spaceInitialized, true);
   assert.equal(selectCalls, 1);
   assert.equal(vmLiveCalls, 2);
+});
+
+test('runOnboardingPrewarm still calls onSpaceSelected if selectSpaceDir succeeds after effect cleanup', async () => {
+  let resolveSelect!: (res: { ok: boolean; spaceDir?: string }) => void;
+  const pendingSelect = new Promise<{ ok: boolean; spaceDir?: string }>((resolve) => {
+    resolveSelect = resolve;
+  });
+
+  let cancelled = false;
+  let spaceSelectStarted = false;
+  let resetCalls = 0;
+  let selectedDir = '';
+
+  const runPromise = runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, vm: { waylandReady: false, vmRunning: false } }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle', ready: false }) }),
+      };
+    },
+    isCancelled: () => cancelled,
+    hasStartedPrewarm: () => true,
+    markPrewarmStarted: () => {},
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      resetCalls += 1;
+      spaceSelectStarted = false;
+    },
+    spaceInitialized: false,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: () => pendingSelect,
+    onSpaceSelected: (dir) => {
+      selectedDir = dir;
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  await new Promise((r) => setTimeout(r, 0));
+  // Simulate prewarm effect cleanup before selectSpaceDir settles
+  cancelled = true;
+  resolveSelect({ ok: true, spaceDir: '/Users/alice/Hi0' });
+  await runPromise;
+
+  assert.equal(selectedDir, '/Users/alice/Hi0');
+  assert.equal(resetCalls, 0);
+});
+
+test('ensureOnboardingSpaceInitialized returns early in reconfigureMode or when already initialized', async () => {
+  let fetchCalls = 0;
+  let selectCalls = 0;
+
+  const inReconfigure = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: true,
+    isSpaceInitialized: () => false,
+    candidateDir: '',
+    fetchFn: async () => {
+      fetchCalls += 1;
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    selectSpaceDir: async () => {
+      selectCalls += 1;
+      return { ok: true };
+    },
+    onSpaceSelected: () => {},
+    onClearWsError: () => {},
+    onError: () => {
+      throw new Error('should not set error');
+    },
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  const alreadyInit = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => true,
+    candidateDir: '',
+    fetchFn: async () => {
+      fetchCalls += 1;
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    selectSpaceDir: async () => {
+      selectCalls += 1;
+      return { ok: true };
+    },
+    onSpaceSelected: () => {},
+    onClearWsError: () => {},
+    onError: () => {
+      throw new Error('should not set error');
+    },
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(inReconfigure, true);
+  assert.equal(alreadyInit, true);
+  assert.equal(fetchCalls, 0);
+  assert.equal(selectCalls, 0);
+});
+
+test('ensureOnboardingSpaceInitialized fetches GET /api/space when candidateDir is empty and fails when unresolved', async () => {
+  const selectedDirs: string[] = [];
+  const errors: string[] = [];
+
+  // Fallback GET /api/space supplies defaultSpaceDir -> selects it
+  const fromDefault = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => false,
+    candidateDir: '   ',
+    fetchFn: async (input) => {
+      assert.equal(input, '/api/space');
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          initialized: false,
+          spaceDir: '',
+          defaultSpaceDir: '/Users/alice/Hi0-Computer',
+        }),
+      };
+    },
+    selectSpaceDir: async (dir) => ({ ok: true, spaceDir: dir }),
+    onSpaceSelected: (dir) => selectedDirs.push(dir),
+    onClearWsError: () => {},
+    onError: (msg) => errors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(fromDefault, true);
+  assert.deepEqual(selectedDirs, ['/Users/alice/Hi0-Computer']);
+  assert.equal(errors.length, 0);
+
+  // Fallback GET /api/space reports already initialized -> adopts spaceDir without POST /api/space/select
+  let selectCalled = false;
+  const alreadyInitializedOnHub = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => false,
+    candidateDir: '',
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({
+        ok: true,
+        initialized: true,
+        spaceDir: '/Users/alice/Existing',
+        defaultSpaceDir: '/Users/alice/Hi0-Computer',
+      }),
+    }),
+    selectSpaceDir: async () => {
+      selectCalled = true;
+      return { ok: true };
+    },
+    onSpaceSelected: (dir) => selectedDirs.push(dir),
+    onClearWsError: () => {},
+    onError: (msg) => errors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(alreadyInitializedOnHub, true);
+  assert.equal(selectCalled, false);
+  assert.deepEqual(selectedDirs, ['/Users/alice/Hi0-Computer', '/Users/alice/Existing']);
+
+  // Fallback GET /api/space fails -> sets fallbackError and returns false
+  const emptyFail = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => false,
+    candidateDir: '',
+    fetchFn: async () => ({
+      ok: false,
+      json: async () => ({ ok: false }),
+    }),
+    selectSpaceDir: async () => ({ ok: true }),
+    onSpaceSelected: () => {},
+    onClearWsError: () => {},
+    onError: (msg) => errors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(emptyFail, false);
+  assert.deepEqual(errors, [FALLBACK_ERROR]);
+});
+
+test('ensureOnboardingSpaceInitialized deduplicates in-flight prewarm selectSpaceDir and allows retry after transient failure', async () => {
+  let resolveFirst!: (res: { ok: boolean; spaceDir?: string; error?: string }) => void;
+  const firstPromise = new Promise<{ ok: boolean; spaceDir?: string; error?: string }>((resolve) => {
+    resolveFirst = resolve;
+  });
+
+  let selectCalls = 0;
+  let spaceSelectStarted = false;
+  let spaceInitialized = false;
+  let inFlight: {
+    dir: string;
+    promise: Promise<{ ok: boolean; spaceDir?: string; error?: string }>;
+  } | null = null;
+  const errors: string[] = [];
+  const selectedDirs: string[] = [];
+
+  const selectSpaceDirDeduped = (dir: string) => {
+    const trimmed = dir.trim();
+    if (inFlight && inFlight.dir === trimmed) {
+      return inFlight.promise;
+    }
+    selectCalls += 1;
+    const rawPromise =
+      selectCalls === 1
+        ? firstPromise
+        : Promise.resolve({ ok: true, spaceDir: trimmed });
+    const promise = rawPromise.finally(() => {
+      if (inFlight?.promise === promise) {
+        inFlight = null;
+      }
+    });
+    inFlight = { dir: trimmed, promise };
+    return promise;
+  };
+
+  // Start prewarm which begins selectSpaceDir('/Users/alice/Hi0')
+  const prewarmPromise = runOnboardingPrewarm({
+    fetchFn: async (input) => {
+      if (input === '/api/status') {
+        return {
+          ok: true,
+          json: async () => ({ ok: true, vm: { waylandReady: false, vmRunning: false } }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true, bootstrap: makeSnapshot({ phase: 'idle', ready: false }) }),
+      };
+    },
+    isCancelled: () => false,
+    hasStartedPrewarm: () => true,
+    markPrewarmStarted: () => {},
+    hasStartedSpaceSelect: () => spaceSelectStarted,
+    markSpaceSelectStarted: () => {
+      spaceSelectStarted = true;
+    },
+    resetSpaceSelectStarted: () => {
+      spaceSelectStarted = false;
+    },
+    spaceInitialized,
+    targetDir: '/Users/alice/Hi0',
+    selectSpaceDir: selectSpaceDirDeduped,
+    onSpaceSelected: (dir) => {
+      spaceInitialized = true;
+      selectedDirs.push(dir);
+    },
+    onBootstrap: () => {},
+    onClearWsError: () => {},
+    onClearBootstrapStartError: () => {},
+    onConfirmed: () => {},
+    onVmAlreadyLive: () => {},
+  });
+
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(selectCalls, 1);
+
+  // User clicks Wake while prewarm's selectSpaceDir is in-flight -> deduplicates onto firstPromise
+  const ensureFirstPromise = ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => spaceInitialized,
+    candidateDir: '/Users/alice/Hi0',
+    fetchFn: async () => {
+      throw new Error('should not fetch /api/space when candidateDir is present');
+    },
+    selectSpaceDir: selectSpaceDirDeduped,
+    onSpaceSelected: (dir) => {
+      spaceInitialized = true;
+      selectedDirs.push(dir);
+    },
+    onClearWsError: () => {},
+    onError: (msg) => errors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(selectCalls, 1, 'ensureOnboardingSpaceInitialized must reuse in-flight prewarm selectSpaceDir');
+
+  // Transient failure blocks wake, surfaces error, and clears inFlight ref for immediate retry
+  resolveFirst({ ok: false, error: 'Permission denied' });
+  const [firstOk] = await Promise.all([ensureFirstPromise, prewarmPromise]);
+  assert.equal(firstOk, false);
+  assert.equal(spaceInitialized, false);
+  assert.equal(inFlight, null);
+  assert.deepEqual(errors, ['Permission denied']);
+
+  // Immediate retry succeeds without reloading
+  const retryOk = await ensureOnboardingSpaceInitialized({
+    reconfigureMode: false,
+    isSpaceInitialized: () => spaceInitialized,
+    candidateDir: '/Users/alice/Hi0',
+    fetchFn: async () => {
+      throw new Error('should not fetch /api/space');
+    },
+    selectSpaceDir: selectSpaceDirDeduped,
+    onSpaceSelected: (dir) => {
+      spaceInitialized = true;
+      selectedDirs.push(dir);
+    },
+    onClearWsError: () => {},
+    onError: (msg) => errors.push(msg),
+    fallbackError: FALLBACK_ERROR,
+  });
+
+  assert.equal(retryOk, true);
+  assert.equal(selectCalls, 2);
+  assert.equal(spaceInitialized, true);
+  assert.deepEqual(selectedDirs, ['/Users/alice/Hi0']);
 });

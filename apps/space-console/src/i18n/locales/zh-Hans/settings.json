@@ -680,6 +680,7 @@
   "settings.connectors.connectedCountBadge": "已连接 {{count}} 项",
   "settings.about.rowTitleUnified": "关于 Hi0",
   "settings.about.rowDescUnified": "软件更新、环境诊断、开源许可与文档反馈",
+  "settings.actionContextSuffix": "，{{name}}",
   "settings.route.generalBackup": "数据与备份",
   "settings.backup.rowTitle": "数据与备份",
   "settings.backup.rowDesc": "导出或恢复本地工作区备份档案",

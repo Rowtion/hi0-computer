@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -642,14 +644,19 @@ test('inspectUninstallPlan matches Hi0Computer from raw UTF-16LE BOM buffers emi
   }
 });
 
-test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardown before removing data dir', async () => {
+test('buildDetachedMacCleanupScript waits at least 15 seconds for SIGTERM teardown before removing data dir', async () => {
   const script = buildDetachedMacCleanupScript();
   const limitMatch = script.match(/while \[ "\$i" -lt (\d+) \]; do/);
   assert.ok(limitMatch, 'expected while loop bound in detached macOS cleanup script');
   const iterations = Number(limitMatch[1]);
-  assert.ok(iterations >= 32, `expected at least 32 polling iterations (8s), got ${iterations}`);
+  assert.ok(iterations >= 60, `expected at least 60 polling iterations (15s), got ${iterations}`);
   assert.match(script, /kill -TERM "\$SHELL_PID"/);
+  assert.match(script, /kill -KILL "\$SHELL_PID"/);
   assert.match(script, /sleep 0\.25/);
+  assert.match(script, /\/usr\/bin\/osascript/);
+  assert.match(script, /with administrator privileges/);
+  assert.doesNotMatch(script, /rm -rf "\$DATA_DIR".*\|\|\s*true/);
+  assert.doesNotMatch(script, /mv "\$APP_BUNDLE".*\|\|\s*true/);
 
   if (process.platform === 'win32') return;
 
@@ -664,7 +671,8 @@ test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardow
     // Syntax check with /bin/sh -n
     execFileSync('/bin/sh', ['-n', scriptPath]);
 
-    // Spawn a simulated Hi0 shell that traps SIGTERM, waits ~900ms, checks DATA_DIR still exists, then exits 0
+    // Spawn a simulated Hi0 shell that traps SIGTERM, waits 9.5s (> 9s mac-shell teardown),
+    // checks DATA_DIR still exists, then exits 0
     const child = spawn(
       process.execPath,
       [
@@ -675,7 +683,7 @@ test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardow
              const intact = fs.existsSync(${JSON.stringify(dataDir)});
              fs.writeFileSync(${JSON.stringify(teardownResultFile)}, intact ? 'intact' : 'missing');
              process.exit(0);
-           }, 900);
+           }, 9500);
          });
          console.log('READY');
          setInterval(() => {}, 1000);`,
@@ -698,7 +706,7 @@ test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardow
       execFile(
         '/bin/sh',
         [scriptPath, String(child.pid), '', dataDir, scriptPath],
-        { timeout: 10_000 },
+        { timeout: 22_000 },
         (err) => (err ? reject(err) : resolve()),
       );
     });
@@ -707,12 +715,445 @@ test('buildDetachedMacCleanupScript waits at least 8 seconds for SIGTERM teardow
     assert.equal(
       readFileSync(teardownResultFile, 'utf8'),
       'intact',
-      'DATA_DIR must remain intact until child finishes SIGTERM teardown',
+      'DATA_DIR must remain intact until child finishes 9.5s SIGTERM teardown',
     );
     assert.equal(existsSync(dataDir), false, 'DATA_DIR should be removed after child exits');
     assert.equal(existsSync(scriptPath), false, 'cleanup script should remove itself');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildDetachedMacCleanupScript escalates to SIGKILL when SIGTERM is ignored and aborts deletion if process stays alive', async () => {
+  if (process.platform === 'win32') return;
+
+  const tmp = makeTempDir('hi0-mac-cleanup-sigkill-');
+  try {
+    // 1. Process ignores SIGTERM -> escalated to SIGKILL before DATA_DIR is removed
+    const script = buildDetachedMacCleanupScript({
+      initialDelaySec: 0.1,
+      pollIntervalSec: 0.1,
+      gracefulIterations: 4,
+      killWaitIterations: 20,
+    });
+    const scriptPath = join(tmp, 'cleanup-kill.sh');
+    const dataDir = join(tmp, 'data-kill');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(scriptPath, script, { mode: 0o700 });
+    execFileSync('/bin/sh', ['-n', scriptPath]);
+
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `process.on('SIGTERM', () => {});
+         console.log('READY');
+         setInterval(() => {}, 1000);`,
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      child.stdout?.once('data', () => resolve());
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
+    });
+
+    const childTermination = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        [scriptPath, String(child.pid), '', dataDir, scriptPath],
+        { timeout: 10_000 },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    const term = await childTermination;
+    assert.equal(term.signal, 'SIGKILL', 'shell ignoring SIGTERM must be terminated with SIGKILL');
+    assert.equal(existsSync(dataDir), false, 'DATA_DIR should be removed after SIGKILL');
+
+    // 2. Process remains alive even after SIGKILL verification -> abort DATA_DIR and APP_BUNDLE deletion
+    const aliveDataDir = join(tmp, 'data-alive');
+    const aliveAppBundle = join(tmp, 'Applications', 'Hi0.app');
+    const killLogFile = join(tmp, 'kill-log.txt');
+    mkdirSync(aliveDataDir, { recursive: true });
+    createFakeAppBundle(aliveAppBundle, EXPECTED_BUNDLE_IDENTIFIER);
+
+    const baseScript = buildDetachedMacCleanupScript({
+      initialDelaySec: 0,
+      pollIntervalSec: 0.05,
+      gracefulIterations: 2,
+      killWaitIterations: 2,
+    });
+    const wrappedScript = [
+      '#!/bin/sh',
+      `kill() { printf '%s\\n' "$*" >> ${JSON.stringify(killLogFile)}; return 0; }`,
+      ...baseScript.split('\n').slice(1),
+    ].join('\n');
+    const aliveScriptPath = join(tmp, 'cleanup-alive.sh');
+    writeFileSync(aliveScriptPath, wrappedScript, { mode: 0o700 });
+
+    const aliveResult = await new Promise<{ exitCode: number | null }>((resolve) => {
+      execFile(
+        '/bin/sh',
+        [aliveScriptPath, '99999', aliveAppBundle, aliveDataDir, aliveScriptPath],
+        { timeout: 10_000 },
+        (err) => {
+          const code =
+            err && typeof (err as { code?: unknown }).code === 'number'
+              ? ((err as { code: number }).code as number)
+              : err
+                ? 1
+                : 0;
+          resolve({ exitCode: code });
+        },
+      );
+    });
+
+    assert.equal(aliveResult.exitCode, 1, 'script must exit non-zero when SHELL_PID remains alive');
+    const killLog = readFileSync(killLogFile, 'utf8');
+    assert.match(killLog, /-TERM 99999/);
+    assert.match(killLog, /-KILL 99999/);
+    assert.equal(existsSync(aliveDataDir), true, 'DATA_DIR must NOT be deleted while process is alive');
+    assert.equal(existsSync(aliveAppBundle), true, 'APP_BUNDLE must NOT be moved while process is alive');
+    assert.equal(existsSync(aliveScriptPath), false, 'script should still clean up itself on abort');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildDetachedMacCleanupScript moves writable bundles directly and invokes elevated osascript for non-writable bundles', async () => {
+  if (process.platform === 'win32') return;
+
+  const tmp = makeTempDir('hi0-mac-cleanup-perm-');
+  const roParent = join(tmp, 'ro-apps');
+  const roBundle = join(roParent, 'Hi0.app');
+  try {
+    const fakeHome = join(tmp, 'home');
+    mkdirSync(join(fakeHome, '.Trash'), { recursive: true });
+
+    // 1. Writable bundle moves directly to $HOME/.Trash without osascript
+    const rwBundle = join(tmp, 'rw-apps', 'Hi0.app');
+    createFakeAppBundle(rwBundle, EXPECTED_BUNDLE_IDENTIFIER);
+    const osascriptLog = join(tmp, 'osascript-args.txt');
+    const osascriptStdin = join(tmp, 'osascript-stdin.txt');
+    const mockOsascript = join(tmp, 'mock-osascript.sh');
+    writeFileSync(
+      mockOsascript,
+      [
+        '#!/bin/sh',
+        `printf '%s\\n' "$@" > ${JSON.stringify(osascriptLog)}`,
+        `cat > ${JSON.stringify(osascriptStdin)}`,
+        'exit "${MOCK_OSASCRIPT_EXIT:-0}"',
+        '',
+      ].join('\n'),
+      { mode: 0o700 },
+    );
+
+    const rwScript = buildDetachedMacCleanupScript({
+      initialDelaySec: 0,
+      osascriptPath: mockOsascript,
+    });
+    const rwScriptPath = join(tmp, 'cleanup-rw.sh');
+    writeFileSync(rwScriptPath, rwScript, { mode: 0o700 });
+
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        [rwScriptPath, '', rwBundle, '', rwScriptPath],
+        { timeout: 10_000, env: { ...process.env, HOME: fakeHome } },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    assert.equal(existsSync(rwBundle), false, 'writable bundle should be moved out of original path');
+    assert.equal(existsSync(osascriptLog), false, 'osascript must not run for writable bundle');
+    const trashed = readdirSync(join(fakeHome, '.Trash')).filter((f) => f.startsWith('Hi0-') && f.endsWith('.app'));
+    assert.equal(trashed.length, 1, 'writable bundle should be moved into ~/.Trash');
+
+    // 2. Non-writable bundle triggers elevated osascript path
+    createFakeAppBundle(roBundle, EXPECTED_BUNDLE_IDENTIFIER);
+    chmodSync(roBundle, 0o555);
+    chmodSync(roParent, 0o555);
+
+    const roScript = buildDetachedMacCleanupScript({
+      initialDelaySec: 0,
+      osascriptPath: mockOsascript,
+    });
+    const roScriptPath = join(tmp, 'cleanup-ro.sh');
+    writeFileSync(roScriptPath, roScript, { mode: 0o700 });
+
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/bin/sh',
+        [roScriptPath, '', roBundle, '', roScriptPath],
+        { timeout: 10_000, env: { ...process.env, HOME: fakeHome, MOCK_OSASCRIPT_EXIT: '0' } },
+        (err) => (err ? reject(err) : resolve()),
+      );
+    });
+
+    assert.equal(existsSync(osascriptLog), true, 'osascript must be invoked for non-writable bundle');
+    const capturedArgs = readFileSync(osascriptLog, 'utf8').trim().split('\n');
+    assert.equal(capturedArgs[0], '-');
+    assert.equal(capturedArgs[1], roBundle);
+    assert.equal(capturedArgs[2], join(fakeHome, '.Trash'));
+    assert.match(capturedArgs[3] ?? '', /Hi0-\d+-\d+\.app$/);
+
+    const capturedScript = readFileSync(osascriptStdin, 'utf8');
+    assert.match(capturedScript, /quoted form of \(item 1 of argv\)/);
+    assert.match(capturedScript, /\[ ! -L \\"\$APP_BUNDLE\\" \] && \[ -d \\"\$APP_BUNDLE\\" \]/);
+    assert.match(capturedScript, /do shell script trashCmd with administrator privileges/);
+
+    // 3. Elevated osascript failure propagates non-zero exit code (not swallowed by || true)
+    const roFailScriptPath = join(tmp, 'cleanup-ro-fail.sh');
+    writeFileSync(roFailScriptPath, roScript, { mode: 0o700 });
+    const failExitCode = await new Promise<number>((resolve) => {
+      execFile(
+        '/bin/sh',
+        [roFailScriptPath, '', roBundle, '', roFailScriptPath],
+        { timeout: 10_000, env: { ...process.env, HOME: fakeHome, MOCK_OSASCRIPT_EXIT: '1' } },
+        (err) => resolve(err ? 1 : 0),
+      );
+    });
+    assert.equal(failExitCode, 1, 'osascript elevation failure must propagate non-zero exit code');
+  } finally {
+    try {
+      chmodSync(roParent, 0o755);
+      chmodSync(roBundle, 0o755);
+    } catch {
+      // Ignore if not created
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('executeUninstall reports administrator elevation requirement when macOS app bundle is not writable', async () => {
+  const home = makeTempDir();
+  try {
+    const baseDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    const bundlePath = join(home, 'Applications', 'Hi0.app');
+    mkdirSync(baseDataDir, { recursive: true });
+    createFakeAppBundle(bundlePath, EXPECTED_BUNDLE_IDENTIFIER);
+
+    const dryRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeAppBundle: true,
+        dryRun: true,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: bundlePath,
+        isPathWritableFn: () => false,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+      },
+    );
+    assert.equal(dryRes.ok, true);
+    const dryBundleStep = dryRes.steps.find((s) => s.id === 'app-bundle');
+    assert.equal(dryBundleStep?.status, 'dry_run');
+    assert.match(dryBundleStep?.detail ?? '', /administrator privileges required/i);
+
+    let spawned = false;
+    const realRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: false,
+        removeAppBundle: true,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir,
+        appBundlePath: bundlePath,
+        isPathWritableFn: () => false,
+        execFn: async () => ({ ok: true, stdout: '', stderr: '' }),
+        spawnDetachedCleanupFn: () => {
+          spawned = true;
+        },
+      },
+    );
+    assert.equal(realRes.ok, true);
+    assert.equal(realRes.willQuit, true);
+    assert.equal(spawned, true);
+    const realBundleStep = realRes.steps.find((s) => s.id === 'app-bundle');
+    assert.equal(realBundleStep?.status, 'removed');
+    assert.match(realBundleStep?.detail ?? '', /administrator privileges required/i);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeUninstall deletes macOS Keychain secrets before detached cleanup, scopes custom data dir, supports dryRun, and reports errors', async () => {
+  const home = makeTempDir();
+  try {
+    const defaultDataDir = join(home, 'Library', 'Application Support', 'Hi0');
+    const customDataDir = join(home, 'custom-hi0-data');
+    const bundlePath = join(home, 'Applications', 'Hi0.app');
+    const bundledHelperPath = join(bundlePath, 'Contents', 'MacOS', 'Hi0');
+    const envHelperPath = join(home, 'custom-vault-helper');
+
+    mkdirSync(defaultDataDir, { recursive: true });
+    mkdirSync(customDataDir, { recursive: true });
+    createFakeAppBundle(bundlePath, EXPECTED_BUNDLE_IDENTIFIER);
+    mkdirSync(join(bundlePath, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(bundledHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(envHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // 1. Default data dir + bundled helper: runs before spawnDetachedCleanupFn, omits --data-dir
+    const events: string[] = [];
+    const defaultRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeAppBundle: true,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: {},
+        baseDataDir: defaultDataDir,
+        appBundlePath: bundlePath,
+        execFn: async (file, args) => {
+          if (file !== 'container') {
+            events.push(`exec:${file}:${args.join(' ')}`);
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+        spawnDetachedCleanupFn: () => {
+          events.push('spawn-detached');
+        },
+      },
+    );
+
+    assert.equal(defaultRes.ok, true);
+    assert.deepEqual(defaultRes.errors, []);
+    assert.deepEqual(events, [
+      `exec:${bundledHelperPath}:--hi0-vault delete gemini-api-key`,
+      `exec:${bundledHelperPath}:--hi0-vault delete provider-secrets-v1`,
+      'spawn-detached',
+    ]);
+    assert.deepEqual(
+      defaultRes.steps.find((s) => s.id === 'keychain-secrets'),
+      {
+        id: 'keychain-secrets',
+        status: 'removed',
+        detail: 'Removed macOS Keychain secrets (gemini-api-key, provider-secrets-v1)',
+      },
+    );
+
+    // 2. Custom data dir + HI0_SECRET_VAULT_HELPER env override: passes --data-dir <customDataDir>
+    const customCalls: Array<{ file: string; args: string[] }> = [];
+    const customRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: { HI0_SECRET_VAULT_HELPER: envHelperPath },
+        baseDataDir: customDataDir,
+        appBundlePath: null,
+        execFn: async (file, args) => {
+          if (file !== 'container') {
+            customCalls.push({ file, args });
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+      },
+    );
+    assert.equal(customRes.ok, true);
+    assert.deepEqual(customCalls, [
+      {
+        file: envHelperPath,
+        args: ['--hi0-vault', 'delete', 'gemini-api-key', '--data-dir', customDataDir],
+      },
+      {
+        file: envHelperPath,
+        args: ['--hi0-vault', 'delete', 'provider-secrets-v1', '--data-dir', customDataDir],
+      },
+    ]);
+
+    // 3. Dry-run reports keychain-secrets without executing helper
+    let dryExecCalled = false;
+    const dryRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeAppBundle: false,
+        dryRun: true,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: { HI0_SECRET_VAULT_HELPER: envHelperPath },
+        baseDataDir: defaultDataDir,
+        appBundlePath: null,
+        execFn: async (file) => {
+          if (file !== 'container') {
+            dryExecCalled = true;
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+      },
+    );
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryExecCalled, false);
+    assert.deepEqual(
+      dryRes.steps.find((s) => s.id === 'keychain-secrets'),
+      {
+        id: 'keychain-secrets',
+        status: 'dry_run',
+        detail: 'Would delete macOS Keychain secrets (gemini-api-key, provider-secrets-v1)',
+      },
+    );
+
+    // 4. Keychain deletion failure is recorded in errors and steps
+    const failRes = await executeUninstall(
+      {
+        removeRuntime: false,
+        removeMcpAndSkills: false,
+        removeAppData: true,
+        removeAppBundle: false,
+      },
+      {
+        platform: 'darwin',
+        homeDir: home,
+        env: { HI0_SECRET_VAULT_HELPER: envHelperPath },
+        baseDataDir: defaultDataDir,
+        appBundlePath: null,
+        execFn: async (_file, args) => {
+          if (args[2] === 'provider-secrets-v1') {
+            return { ok: false, stdout: '', stderr: 'keychain locked', error: 'exit code 1' };
+          }
+          return { ok: true, stdout: '', stderr: '' };
+        },
+      },
+    );
+    assert.equal(failRes.ok, false);
+    assert.ok(failRes.errors.some((e) => e.includes('provider-secrets-v1')));
+    const failStep = failRes.steps.find((s) => s.id === 'keychain-secrets');
+    assert.equal(failStep?.status, 'error');
+    assert.match(failStep?.detail ?? '', /provider-secrets-v1/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

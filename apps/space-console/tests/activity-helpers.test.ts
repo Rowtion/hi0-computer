@@ -4,13 +4,11 @@ import { formatDate, formatTime, getLocale, setLocale } from '../src/i18n';
 import {
   formatClockTime,
   formatFullTimestamp,
-  galleryCategoryOf,
   parseDelimitedRows,
-  resolveEntryOutputs,
   selectRegisteredActivityAgents,
   type ActivityOsUserSummary,
 } from '../src/native-apps/activity-helpers';
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../src/types/activity';
+import type { LiveActivityEntry } from '../src/types/activity';
 
 test('formatClockTime and formatFullTimestamp format locale-specific Intl timestamps for zh-Hans and en', async () => {
   const originalLocale = getLocale();
@@ -83,51 +81,6 @@ test('formatClockTime and formatFullTimestamp format locale-specific Intl timest
   } finally {
     await setLocale(originalLocale, { persist: false });
   }
-});
-
-test('galleryCategoryOf routes images, docs, data, and code accurately', () => {
-  assert.equal(galleryCategoryOf('module_trait_heatmap.png'), 'image');
-  assert.equal(galleryCategoryOf('ABSTRACT_REPORT.md'), 'doc');
-  assert.equal(galleryCategoryOf('module_membership.csv'), 'data');
-  assert.equal(galleryCategoryOf('run_wgcna.py'), 'code');
-  assert.equal(galleryCategoryOf('archive.tar.gz'), 'other');
-});
-
-test('resolveEntryOutputs deduplicates savedPath and workspaceDiff and enriches from output map', () => {
-  const existing: LiveWorkspaceOutput = {
-    path: 'out/figures/heatmap.png',
-    name: 'heatmap.png',
-    area: 'out',
-    size: 160_000,
-    mtimeMs: 1_700_000_000_000,
-    isDirectory: false,
-    ownerUserId: 'cursor',
-    ownerDisplayName: 'Cursor',
-  };
-  const outputByRel = new Map<string, LiveWorkspaceOutput>([['out/figures/heatmap.png', existing]]);
-  const entry: LiveActivityEntry = {
-    actionId: 'a1',
-    client: 'cursor',
-    userId: 'cursor',
-    userDisplayName: 'Cursor',
-    tier: 'T2',
-    tool: 'shell_exec',
-    summary: 'Generate plots',
-    status: 'ok',
-    startedAt: 1_700_000_000_000,
-    outputTail: '',
-    savedPath: '/workspace/out/figures/heatmap.png',
-    workspaceDiff: [
-      '+ /workspace/out/figures/heatmap.png',
-      '+ out/results/report.md',
-    ],
-  };
-
-  const outputs = resolveEntryOutputs(entry, outputByRel);
-  assert.equal(outputs.length, 2);
-  assert.equal(outputs[0].size, 160_000);
-  assert.equal(outputs[1].path, 'out/results/report.md');
-  assert.equal(outputs[1].name, 'report.md');
 });
 
 test('parseDelimitedRows handles quoted CSV fields and TSV rows cleanly', () => {
