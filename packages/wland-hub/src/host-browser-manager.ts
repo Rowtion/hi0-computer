@@ -76,7 +76,12 @@ export {
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
+/**
+ * Empirically calibrated for crisp Retina UI text and numeric game boards (e.g. 2048):
+ * lowering to ~82 introduces visible chroma/ringing blur on text and tiles, while q=95
+ * adds negligible latency over local 127.0.0.1 loopback.
+ */
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
 
@@ -4796,7 +4801,7 @@ export class HostBrowserManager {
         fromSurface: true,
       };
       if (format === 'jpeg') {
-        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 86)));
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;

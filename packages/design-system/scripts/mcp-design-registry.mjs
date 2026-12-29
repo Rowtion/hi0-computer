@@ -78,7 +78,7 @@ export function buildDesignRegistryCatalog({
     version: tokens.meta?.version ?? '3.0.0',
     northStar: tokens.meta?.northStar ?? '',
     rules: [
-      'Zero backdrop-filter blur (glassBlur: 0px, osSurfaceBlur: none) across shell and feature CSS',
+      'Zero raw backdrop-filter: blur(...) literals (glassBlur: 0px for standard cards; floating OS shell overlays use the sanctioned --hi0-os-surface-blur token: blur(24px) saturate(155%))',
       'Zero nested :is(:has()):has() or :has(:has()) CSS combinator selectors',
       'Use canonical src/ui primitives and --hi0-* / --md-sys-* tokens (no raw colors or px border-radius)',
       'WCAG AA >= 4.5:1 text contrast on both Cloud (light) and Abyss (dark) surfaces',

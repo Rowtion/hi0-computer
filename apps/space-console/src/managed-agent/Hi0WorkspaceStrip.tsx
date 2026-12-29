@@ -121,7 +121,7 @@ export interface Hi0WorkspaceStripProps {
  * Design invariants:
  * - Strictly centered (`left: 50%`); never shifts left when Right IM Drawer opens.
  * - Hidden completely when idle/alone on Home (`主空间`).
- * - Unified Cloud × Abyss + M3 Gemini matte OS material (`--hi0-os-pill-bg` + `0.5px` top rim light, `glassBlur: 0px`) with ZERO rainbow borders.
+ * - Unified Cloud × Abyss + M3 frosted OS shell material (`--hi0-os-pill-bg`, `--hi0-os-surface-blur`, `0.5px` top rim light) with ZERO rainbow borders.
  * - ZERO duplicate `••` Spirit Orb icons (Home uses `<Home />` + semantic label `主空间`).
  */
 export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
