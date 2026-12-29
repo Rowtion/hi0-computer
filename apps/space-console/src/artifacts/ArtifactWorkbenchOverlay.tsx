@@ -1,9 +1,10 @@
 import { AlertCircle, FileX2, Layers, Loader2, RefreshCw, X } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useActionFeedback } from '../lib/action-feedback';
-import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { dispatchEscape, ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Alert, Button, ChromeButton, EmptyState } from '../ui';
 import {
   ARTIFACT_IFRAME_ALLOW,
@@ -70,29 +71,15 @@ export function ArtifactWorkbenchOverlay({
   );
   const desktopPinned = Boolean(desktopWidget);
 
-  const handleEscapeRequest = useCallback(() => {
-    if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH)) {
-      return false;
-    }
-    onClose();
-    return true;
-  }, [onClose]);
+  const handleEscapeFromIframe = useCallback(() => {
+    dispatchEscape();
+  }, []);
 
   const session = useArtifactHostSession({
     artifactId,
     basePreviewUrl: initialPreviewUrl,
     iframeRef,
-    onEscapeFromIframe: () => {
-      if (session.annotateMode) {
-        session.setAnnotateMode(false);
-        return;
-      }
-      if (session.inspectorOpen) {
-        session.setInspectorOpen(false);
-        return;
-      }
-      handleEscapeRequest();
-    },
+    onEscapeFromIframe: handleEscapeFromIframe,
   });
 
   useEscapeLayer(
@@ -201,6 +188,8 @@ export function ArtifactWorkbenchOverlay({
         onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4226} />
+
       <m.section
         className="hi0-art-workbench-shell"
         data-viewport={String(session.viewport)}
@@ -377,7 +366,12 @@ export function ArtifactWorkbenchOverlay({
                   />
                 </div>
               ) : (
-                <div className="hi0-art-viewer__empty" data-artifact-state="loading" role="status">
+                <div
+                  className="hi0-art-viewer__empty"
+                  data-artifact-state="loading"
+                  role="status"
+                  aria-live="polite"
+                >
                   <EmptyState
                     icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-art-spin" aria-hidden="true" />}
                     title={t('artifact.loading')}

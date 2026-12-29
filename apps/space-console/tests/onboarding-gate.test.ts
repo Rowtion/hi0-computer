@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   ONBOARDING_PROBE_BUDGET_MS,
   fetchSpaceWithRetry,
@@ -369,3 +372,59 @@ test('fetchSpaceWithRetry stops immediately on non-retryable 400 responses', asy
   assert.equal(calls, 1);
   assert.equal(data, null);
 });
+
+const consoleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('App.tsx gates WallpaperLayer, scrim, WallpaperCredit, and desktop main landmark behind !onboardingChecking and uses fullscreen fallback', () => {
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+
+  assert.match(
+    appSrc,
+    /\{!onboardingChecking\s*\?\s*\(\s*<>\s*<WallpaperLayer\s+theme=\{theme\}\s+overviewActive=\{browserCanvasSummary\.overviewActive\}\s*\/>\s*<div className="hi0-wallpaper-scrim" aria-hidden="true" \/>\s*<\/>\s*\)\s*:\s*null\}/,
+    'App.tsx must gate WallpaperLayer and .hi0-wallpaper-scrim behind !onboardingChecking',
+  );
+  assert.match(
+    appSrc,
+    /\{!setupModalOpen && !onboardingChecking && voiceBootstrapPhase !== 'abyss' \? <WallpaperCredit \/> : null\}/,
+    'App.tsx must gate WallpaperCredit behind !onboardingChecking',
+  );
+  assert.match(
+    appSrc,
+    /aria-hidden=\{setupModalOpen \|\| onboardingChecking \|\| undefined\}[\s\S]{0,80}inert=\{setupModalOpen \|\| onboardingChecking \? true : undefined\}/,
+    'App.tsx must mark .hi0-desktop-main aria-hidden and inert while onboardingChecking is true',
+  );
+  assert.match(
+    appSrc,
+    /\{onboardingChecking \? <ModalSuspenseFallback variant="fullscreen" \/> : null\}/,
+    'App.tsx must render fullscreen ModalSuspenseFallback while onboardingChecking is true',
+  );
+  assert.match(
+    appSrc,
+    /<Suspense fallback=\{<ModalSuspenseFallback variant="fullscreen" \/>\}>\s*<Hi0Onboarding\b/,
+    'App.tsx must pass variant="fullscreen" to ModalSuspenseFallback in Hi0Onboarding Suspense boundary',
+  );
+});
+
+test('modal-suspense-fallback.css defines opaque fullscreen canvas surface and valid secondary ink token', () => {
+  const css = readFileSync(
+    resolve(consoleRoot, 'src/components/modal-suspense-fallback.css'),
+    'utf8',
+  );
+
+  assert.match(
+    css,
+    /\.hi0-suspense-fallback--fullscreen\s*\{[\s\S]*?z-index:\s*6000;[\s\S]*?background:\s*var\(--hi0-canvas\);/,
+    '.hi0-suspense-fallback--fullscreen must set z-index: 6000 and background: var(--hi0-canvas)',
+  );
+  assert.match(
+    css,
+    /\.hi0-suspense-fallback__pill\s*\{[\s\S]*?color:\s*var\(--hi0-ink-secondary\);/,
+    '.hi0-suspense-fallback__pill must use valid var(--hi0-ink-secondary)',
+  );
+  assert.doesNotMatch(
+    css,
+    /--hi0-os-ink-secondary/,
+    'modal-suspense-fallback.css must not reference undefined --hi0-os-ink-secondary token',
+  );
+});
+

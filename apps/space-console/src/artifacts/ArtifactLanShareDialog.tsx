@@ -2,6 +2,7 @@ import { Bot, Check, Copy, ExternalLink, Globe, QrCode, RefreshCw, Wifi } from '
 import { useEffect, useId, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { Alert, Button, ChromeButton, Dialog, DialogContent, Input } from '../ui';
 import {
   getArtifactPublicShare,
@@ -53,6 +54,11 @@ export function ArtifactLanShareDialog({
   const { copied: lanCopied, copy: copyLan } = useCopyFeedback(1600);
   const { copied: webCopied, copy: copyWeb } = useCopyFeedback(1600);
   const { copied: agentCopied, copy: copyAgent } = useCopyFeedback(1600);
+
+  useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.DIALOG_MODAL, () => {
+    onOpenChange(false);
+    return true;
+  });
 
   useEffect(() => {
     if (!open) return;

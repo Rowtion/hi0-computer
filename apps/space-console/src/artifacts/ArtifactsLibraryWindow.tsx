@@ -13,10 +13,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Alert, Button, ChromeButton, EmptyState, Input } from '../ui';
+import { Alert, Button, ChromeButton, EmptyState, Input, useLiveAnnouncer } from '../ui';
 import { deleteArtifactById } from './artifact-api';
 import {
   buildAuthenticatedArtifactThumbUrl,
@@ -79,6 +80,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   onCreateNew,
 }: ArtifactsLibraryWindowProps) {
   const { t, locale } = useI18n();
+  const { announce } = useLiveAnnouncer();
   const [tab, setTab] = useState<LibraryTab>('all');
   const [view, setView] = useState<LibraryView>('grid');
   const [query, setQuery] = useState('');
@@ -86,6 +88,16 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const handleCopyPublicLink = useCallback(
+    async (id: string, url: string) => {
+      const ok = await copyKey(id, url);
+      if (ok) {
+        announce(t('artifactsLibrary.copied' as never), { politeness: 'polite' });
+      }
+    },
+    [announce, copyKey, t],
+  );
 
   useEscapeLayer(open, ESCAPE_LAYER_PRIORITY.LAUNCHER, () => {
     onClose();
@@ -154,6 +166,8 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
         if (ev.target === ev.currentTarget) onClose();
       }}
     >
+      <OverlayDragStrip zIndex={4236} />
+
       <section
         className="hi0-artlib-window"
         aria-label={t('artifactsLibrary.editorialTitle' as never)}
@@ -283,7 +297,12 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
             ) : null}
 
             {(status === 'loading' || status === 'idle') && artifacts.length === 0 ? (
-              <div className="hi0-artlib-state" data-library-state="loading" role="status">
+              <div
+                className="hi0-artlib-state"
+                data-library-state="loading"
+                role="status"
+                aria-live="polite"
+              >
                 <EmptyState
                   icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-artlib-spin" aria-hidden="true" />}
                   title={t('artifactsLibrary.loading' as never)}
@@ -306,7 +325,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                 />
               </div>
             ) : filtered.length === 0 ? (
-              <div className="hi0-artlib-empty">
+              <div className="hi0-artlib-empty" role="status" aria-live="polite">
                 {artifacts.length === 0
                   ? t('artifactsLibrary.empty' as never)
                   : t('artifactsLibrary.emptyFiltered' as never)}
@@ -378,7 +397,11 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                           <ChromeButton
                             className="hi0-artlib-globe-btn"
                             data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
+                            aria-label={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
                             title={
                               isCopied
                                 ? t('artifactsLibrary.copied' as never)
@@ -386,7 +409,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                             }
                             onClick={(ev) => {
                               ev.stopPropagation();
-                              void copyKey(item.id, publicUrl);
+                              void handleCopyPublicLink(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (
@@ -437,9 +460,18 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
                           <ChromeButton
                             className="hi0-artlib-globe-btn"
                             data-copied={isCopied ? 'true' : undefined}
-                            aria-label={t('artifactsLibrary.copyLinkAria' as never)}
+                            aria-label={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
+                            title={
+                              isCopied
+                                ? t('artifactsLibrary.copied' as never)
+                                : t('artifactsLibrary.copyLinkAria' as never)
+                            }
                             onClick={() => {
-                              void copyKey(item.id, publicUrl);
+                              void handleCopyPublicLink(item.id, publicUrl);
                             }}
                           >
                             {isCopied ? (

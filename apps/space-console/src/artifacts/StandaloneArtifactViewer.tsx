@@ -179,7 +179,12 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                 />
               </div>
             ) : (
-              <div className="hi0-art-viewer__empty" data-artifact-state="loading" role="status">
+              <div
+                className="hi0-art-viewer__empty"
+                data-artifact-state="loading"
+                role="status"
+                aria-live="polite"
+              >
                 <EmptyState
                   icon={<Loader2 size={22} strokeWidth={1.75} className="hi0-art-spin" aria-hidden="true" />}
                   title={t('artifact.loading')}

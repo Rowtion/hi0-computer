@@ -123,6 +123,7 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
 
   assert.equal(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, readTokenNum('--z-overlay-popover-portal'));
   assert.equal(ESCAPE_LAYER_PRIORITY.ONBOARDING, readTokenNum('--z-overlay-onboarding'));
+  assert.equal(ESCAPE_LAYER_PRIORITY.DIALOG_MODAL, readTokenNum('--z-dialog'));
   assert.equal(ESCAPE_LAYER_PRIORITY.LAUNCHER, readTokenNum('--z-overlay-launcher'));
   assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM, 4460);
   assert.equal(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, readTokenNum('--z-overlay-settings'));
@@ -131,7 +132,8 @@ test('ESCAPE_LAYER_PRIORITY matches visual z-index stacking order and tokens.css
   assert.equal(ESCAPE_LAYER_PRIORITY.ACTIVITY, readTokenNum('--z-overlay-activity'));
 
   assert.ok(ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU > ESCAPE_LAYER_PRIORITY.ONBOARDING);
-  assert.ok(ESCAPE_LAYER_PRIORITY.ONBOARDING > ESCAPE_LAYER_PRIORITY.LAUNCHER);
+  assert.ok(ESCAPE_LAYER_PRIORITY.ONBOARDING > ESCAPE_LAYER_PRIORITY.DIALOG_MODAL);
+  assert.ok(ESCAPE_LAYER_PRIORITY.DIALOG_MODAL > ESCAPE_LAYER_PRIORITY.LAUNCHER);
   assert.ok(ESCAPE_LAYER_PRIORITY.LAUNCHER > ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM);
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_CONFIRM > ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL);
   assert.ok(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL > ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER);
@@ -557,4 +559,136 @@ test('All five newly migrated components use useEscapeLayer with zero raw window
   assert.match(browserSrc, /if \(k === 'l'\)/);
   assert.match(browserSrc, /ev\.code === 'ArrowLeft'/);
   assert.match(dockSrc, /keyLower === 'k' \|\| keyLower === 'j'/);
+});
+
+test('Programmatic stack.dispatch() unwinds overlays by priority and yields when empty or handler returns false', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  assert.equal(stack.dispatch(), false, 'dispatch on empty stack returns false');
+
+  const unsubWorkbench = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH, () => {
+    dismissed.push('workbench');
+    unsubWorkbench();
+    return true;
+  });
+  const unsubPopover = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2, () => {
+    dismissed.push('toolbar-popover');
+    unsubPopover();
+    return true;
+  });
+  const unsubSettings = stack.register(ESCAPE_LAYER_PRIORITY.SETTINGS_MODAL, () => {
+    dismissed.push('settings');
+    unsubSettings();
+    return true;
+  });
+  const unsubDialog = stack.register(ESCAPE_LAYER_PRIORITY.DIALOG_MODAL, () => {
+    dismissed.push('share-dialog');
+    unsubDialog();
+    return true;
+  });
+
+  assert.equal(stack.dispatch(), true);
+  assert.deepEqual(dismissed, ['share-dialog']);
+
+  assert.equal(stack.dispatch(), true);
+  assert.deepEqual(dismissed, ['share-dialog', 'settings']);
+
+  assert.equal(stack.dispatch(), true);
+  assert.deepEqual(dismissed, ['share-dialog', 'settings', 'toolbar-popover']);
+
+  // Top layer yielding returns false without falling through to lower layers
+  const unsubYield = stack.register(ESCAPE_LAYER_PRIORITY.AGENT_ACTIVITY_DRAWER, () => {
+    dismissed.push('drawer-yield');
+    return false;
+  });
+  assert.equal(stack.dispatch(), false);
+  assert.deepEqual(dismissed, ['share-dialog', 'settings', 'toolbar-popover', 'drawer-yield']);
+  unsubYield();
+
+  assert.equal(stack.dispatch(), true);
+  assert.deepEqual(dismissed, [
+    'share-dialog',
+    'settings',
+    'toolbar-popover',
+    'drawer-yield',
+    'workbench',
+  ]);
+  assert.equal(stack.dispatch(), false);
+});
+
+test('Programmatic stack.dispatch() enforces data-keyboard-captured and Radix popper/dialog guards', () => {
+  const target = new FakeEventTarget();
+  const stack = createEscapeStack(target);
+  const dismissed: string[] = [];
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  try {
+    let keyboardCaptured = false;
+    let hasRadixPopper = false;
+    let hasUnregisteredDialog = false;
+
+    (globalThis as { document?: unknown }).document = {
+      get activeElement() {
+        return {
+          closest(sel: string) {
+            return keyboardCaptured && sel === '[data-keyboard-captured="true"]' ? {} : null;
+          },
+        };
+      },
+      querySelector(sel: string) {
+        if (hasRadixPopper && sel.includes('data-radix-popper-content-wrapper')) {
+          return {};
+        }
+        if (hasUnregisteredDialog && sel.includes('[role="dialog"]')) {
+          return {};
+        }
+        return null;
+      },
+    };
+
+    const unsubWorkbench = stack.register(ESCAPE_LAYER_PRIORITY.ARTIFACT_WORKBENCH, () => {
+      dismissed.push('workbench');
+      return true;
+    });
+
+    // 1. data-keyboard-captured="true" blocks programmatic dispatch
+    keyboardCaptured = true;
+    assert.equal(stack.dispatch(), false);
+    assert.equal(dismissed.length, 0);
+    keyboardCaptured = false;
+
+    // 2. Open Radix popper menu/listbox blocks non-menu layers below 6100
+    hasRadixPopper = true;
+    assert.equal(stack.dispatch(), false);
+    assert.equal(dismissed.length, 0);
+    hasRadixPopper = false;
+
+    // 3. Unregistered Radix dialog blocks layers below DIALOG_MODAL (5000)
+    hasUnregisteredDialog = true;
+    assert.equal(stack.dispatch(), false);
+    assert.equal(dismissed.length, 0);
+
+    // 4. Registered DIALOG_MODAL (5000) is NOT blocked by the < 5000 dialog DOM guard
+    const unsubShareDialog = stack.register(ESCAPE_LAYER_PRIORITY.DIALOG_MODAL, () => {
+      dismissed.push('share-dialog');
+      unsubShareDialog();
+      return true;
+    });
+    assert.equal(stack.dispatch(), true);
+    assert.deepEqual(dismissed, ['share-dialog']);
+
+    // 5. After dialog closes and is removed from DOM, workbench dismisses normally
+    hasUnregisteredDialog = false;
+    assert.equal(stack.dispatch(), true);
+    assert.deepEqual(dismissed, ['share-dialog', 'workbench']);
+    unsubWorkbench();
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  }
 });

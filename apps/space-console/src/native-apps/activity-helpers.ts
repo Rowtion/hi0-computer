@@ -1,10 +1,6 @@
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../types/activity';
+import type { LiveActivityEntry } from '../types/activity';
 import { formatDate, formatTime, t, type LocaleId } from '../i18n';
-import {
-  classifyWorkspaceFile,
-  extractFileExtension,
-  type GalleryCategory,
-} from '../lib/file-types';
+import { extractFileExtension } from '../lib/file-types';
 import { normalizeWorkspaceRel } from '../lib/outputs-model';
 
 export { normalizeWorkspaceRel };
@@ -168,49 +164,6 @@ export function formatFullTimestamp(ts?: number, localeOverride?: LocaleId): str
     },
     localeOverride,
   );
-}
-
-export function galleryCategoryOf(name: string): GalleryCategory {
-  return classifyWorkspaceFile(name).galleryCategory;
-}
-
-export function resolveEntryOutputs(
-  entry: LiveActivityEntry,
-  outputByRel: ReadonlyMap<string, LiveWorkspaceOutput>,
-  limit = 3,
-): LiveWorkspaceOutput[] {
-  const found: LiveWorkspaceOutput[] = [];
-  const seen = new Set<string>();
-  const rawPaths = [
-    ...(entry.savedPath ? [entry.savedPath] : []),
-    ...(entry.workspaceDiff ?? []),
-  ];
-  for (const raw of rawPaths) {
-    const cleaned = raw.replace(/^[+-~?]\s+/, '').trim();
-    if (!cleaned) continue;
-    const rel = normalizeWorkspaceRel(cleaned);
-    if (!rel || seen.has(rel)) continue;
-    seen.add(rel);
-    const hit = outputByRel.get(rel);
-    if (hit) {
-      found.push(hit);
-    } else {
-      const name = rel.split('/').pop() || rel;
-      found.push({
-        path: rel,
-        name,
-        area: 'out',
-        size: 0,
-        mtimeMs: entry.finishedAt ?? entry.startedAt,
-        isDirectory: false,
-        ownerUserId: entry.userId,
-        ownerDisplayName: entry.userDisplayName,
-        ownerColor: entry.userColor,
-      });
-    }
-    if (found.length >= limit) break;
-  }
-  return found;
 }
 
 export function parseDelimitedRows(text: string, delimiter: ',' | '\t', maxRows = 100): string[][] {

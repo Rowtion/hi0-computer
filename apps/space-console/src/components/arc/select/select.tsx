@@ -4,6 +4,7 @@ import { useId, useRef, useState } from "react";
 import type { ComponentProps, HTMLAttributes, Ref } from "react";
 import { Select as SelectPrimitive } from "radix-ui";
 import { Check, ChevronDown } from "lucide-react";
+import { readDocumentTheme } from "../../../lib/use-document-theme";
 import styles from "./select.module.css";
 
 const EMPTY_VALUE_SENTINEL = "__hi0_empty_select_value__";
@@ -79,9 +80,7 @@ function SelectField({
         name={name}
         onOpenChange={(nextOpen) => {
           if (nextOpen && wrapRef.current) {
-            const docDark =
-              typeof document !== "undefined" &&
-              document.documentElement.getAttribute("data-theme") === "dark";
+            const docDark = readDocumentTheme() === "dark";
             setDarkScoped(
               Boolean(
                 docDark ||

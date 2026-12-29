@@ -13,8 +13,7 @@ import { useI18n } from '../i18n';
 import { formatActivitySummary } from '../lib/activity-summary';
 import { useKeyedCopyFeedback } from '../lib/clipboard';
 import { classifyWorkspaceFile } from '../lib/file-types';
-import { appendViewerTokenToUrl } from '../lib/hub-auth';
-import { normalizeWorkspaceRel } from '../lib/outputs-model';
+import { buildOutputThumbUrl, normalizeWorkspaceRel } from '../lib/outputs-model';
 import { formatByteSize, formatClockTime } from '../native-apps/activity-helpers';
 import {
   ActivityTimeline,
@@ -103,13 +102,6 @@ export interface SpatialTaskWindowCardProps {
   stripExpandedWide?: boolean;
   onFocusCard: () => void;
   onToggleWide?: () => void;
-}
-
-function buildOutputThumbUrl(relPath: string, mtimeMs?: number, maxPx = 160): string {
-  const qs = mtimeMs ? `&t=${Math.round(mtimeMs)}` : '';
-  return appendViewerTokenToUrl(
-    `/api/space/thumb?path=${encodeURIComponent(relPath)}&w=${maxPx}${qs}`,
-  );
 }
 
 function collectEntryFilePaths(step: LiveActivityEntry): Array<{ rawPath: string; title?: string }> {

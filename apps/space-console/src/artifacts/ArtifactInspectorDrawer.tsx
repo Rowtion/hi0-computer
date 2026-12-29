@@ -86,7 +86,9 @@ export function ArtifactInspectorDrawer({
   const [sourceStatus, setSourceStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string>('index.html');
-  const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400);
+  const { copied: copiedSrc, copy: copySrc } = useCopyFeedback(1400, {
+    announceMessage: () => t('artifact.source.copied'),
+  });
 
   // Diff state
   const latestVer = versions[versions.length - 1]?.n ?? activeVersion;
@@ -604,7 +606,11 @@ export function ArtifactInspectorDrawer({
                 rows={3}
                 value={draftText}
                 placeholder={t('artifact.comments.placeholder')}
-                onChange={(ev) => setDraftText(ev.target.value)}
+                error={commentError?.detail}
+                onChange={(ev) => {
+                  setDraftText(ev.target.value);
+                  if (commentError) setCommentError(null);
+                }}
               />
               <div className="hi0-art-comment-actions">
                 <Button
@@ -629,7 +635,11 @@ export function ArtifactInspectorDrawer({
                   <span>{t('artifact.comments.add')}</span>
                 </Button>
               </div>
-              {commentNotice ? <div className="hi0-art-status-msg">{commentNotice}</div> : null}
+              {commentNotice ? (
+                <div className="hi0-art-status-msg" role="status" aria-live="polite">
+                  {commentNotice}
+                </div>
+              ) : null}
             </div>
 
             {commentsStatus === 'loading' && threads.length === 0 ? (
@@ -733,7 +743,7 @@ export function ArtifactInspectorDrawer({
               </Alert>
             ) : null}
             {dbStatus === 'loading' && dbDocs.length === 0 ? (
-              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status">
+              <div className="hi0-art-loading-hint" data-inspector-state="loading" role="status" aria-live="polite">
                 <Loader2 size={14} className="hi0-art-spin" aria-hidden="true" />
                 <span>{t('artifact.inspector.loading')}</span>
               </div>
@@ -794,7 +804,11 @@ export function ArtifactInspectorDrawer({
                           hideLabel
                           rows={6}
                           value={editingDocJson}
-                          onChange={(ev) => setEditingDocJson(ev.target.value)}
+                          error={dbError?.detail}
+                          onChange={(ev) => {
+                            setEditingDocJson(ev.target.value);
+                            if (dbError) setDbError(null);
+                          }}
                         />
                       ) : (
                         <pre className="hi0-art-code-pre">

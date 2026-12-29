@@ -11,6 +11,8 @@ import {
   type OrbPresetDefinition,
 } from '@hi0/protocol';
 
+import { readDocumentTheme } from '../lib/use-document-theme';
+
 export {
   DEFAULT_ORB_STYLE,
   type AgentOrbStyle,
@@ -105,10 +107,7 @@ export function resolveThemeAwareOrbStyle(
     return norm;
   }
   const isDark =
-    theme === 'dark' ||
-    (theme === undefined &&
-      typeof document !== 'undefined' &&
-      document.documentElement.getAttribute('data-theme') === 'dark');
+    theme === 'dark' || (theme === undefined && readDocumentTheme() === 'dark');
   const target = isDark ? ORB_PRESET_INK : ORB_PRESET_CLOUD;
   return {
     ...norm,

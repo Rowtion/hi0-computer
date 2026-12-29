@@ -381,3 +381,52 @@ test('resolveCursorTaskIntent and opt-in cursorMorphMode map all 9 task states c
     assert.match(html, pattern, `Expected family ${family} silhouette`);
   }
 });
+
+test('Salt Lake 8-state production cursor maps all spatial kinds and renders ref/scroll/key telemetry cleanly', async () => {
+  const { AgentPointerOverlay, resolveSaltLakeCursorState } = await import(
+    '../src/components/AgentPointerOverlay'
+  );
+  const win = { x: 0, y: 0, width: 1280, height: 800 };
+  const base: LiveActivityHighlight = {
+    actionId: 'saltlake-test',
+    space: 'viewport_logical',
+    x: 400,
+    y: 300,
+    width: 120,
+    height: 36,
+    userId: 'hi0-builtin',
+    userDisplayName: 'Hi0',
+    summary: 'Clicking New Game',
+  };
+
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'move', tool: 'ui_pointer' }), 'pointer');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'click', tool: 'ui_act' }), 'click');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'move', tool: 'ui_wait' }), 'wait');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'inspect', tool: 'ui_observe' }), 'inspect');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'type', tool: 'ui_type' }), 'type');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'drag', tool: 'ui_pointer' }), 'drag');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'scroll', tool: 'ui_act' }), 'scroll');
+  assert.equal(resolveSaltLakeCursorState({ ...base, kind: 'move', tool: 'human_takeover' }), 'takeover');
+
+  const elemHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: { ...base, kind: 'element', tool: 'ui_act', refLabel: '@e0:s1:n4' },
+      win,
+    }),
+  );
+  assert.match(elemHtml, /hi0-action-highlight__corner--tl/);
+  assert.match(elemHtml, /hi0-action-highlight__ref">@e0:s1:n4<\/span>/);
+  assert.match(elemHtml, /hi0-agent-cursor__saltlake/);
+  assert.match(elemHtml, /data-hotspot="tip"/);
+
+  const scrollHtml = renderToStaticMarkup(
+    React.createElement(AgentPointerOverlay, {
+      highlight: { ...base, kind: 'scroll', tool: 'ui_act', deltaY: 520, keyLabel: 'PageDown' },
+      win,
+    }),
+  );
+  assert.match(scrollHtml, /data-saltlake-state="scroll"/);
+  assert.match(scrollHtml, /data-hotspot="center"/);
+  assert.match(scrollHtml, /hi0-agent-cursor__telemetry">\+520px<\/span>/);
+  assert.match(scrollHtml, /hi0-agent-cursor__key">PageDown<\/kbd>/);
+});
