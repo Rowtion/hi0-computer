@@ -555,3 +555,55 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
     `Expected 2 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
   );
 });
+
+test('check-design-system.mjs flags template-literal and expression aria-label mismatches over conditional visible text and allows accessibleContext/VisuallyHidden', async () => {
+  const { findAccessibleNameViolations } = await import('../scripts/check-design-system.mjs');
+
+  const sample = `
+export function CopyControls({ copied, name, t }: { copied: boolean; name: string; t: (k: string) => string }) {
+  return (
+    <div>
+      <Button aria-label={\`\${t('settings.mcp.copyManualConfig')} — \${name}\`}>
+        <Copy aria-hidden="true" />
+        <span>{copied ? t('common.copied') : t('settings.mcp.copyManualConfig')}</span>
+      </Button>
+      <Button aria-label={t('settings.mcp.copyManualConfig')}>
+        <span>{copied ? t('common.copied') : t('settings.mcp.copyManualConfig')}</span>
+      </Button>
+      <Button aria-label={\`Copy Config — \${name}\`}>
+        <span>{copied ? 'Copied' : 'Copy Config'}</span>
+      </Button>
+      <Button aria-label={\`Remove — \${name}\`}>
+        <span>Disconnect</span>
+      </Button>
+      <Button accessibleContext={\`, \${name}\`}>
+        <Copy aria-hidden="true" />
+        <span>{copied ? t('common.copied') : t('settings.mcp.copyManualConfig')}</span>
+      </Button>
+      <Button>
+        <span>{copied ? t('common.copied') : t('settings.mcp.copyManualConfig')}</span>
+        <VisuallyHidden>{name}</VisuallyHidden>
+      </Button>
+      <Button aria-label={\`\${copied ? t('common.copied') : t('settings.mcp.copyManualConfig')} — \${name}\`}>
+        <span>{copied ? t('common.copied') : t('settings.mcp.copyManualConfig')}</span>
+      </Button>
+      <IconButton aria-label={\`\${t('settings.mcp.copyManualConfig')} — \${name}\`}>
+        <Copy aria-hidden="true" />
+      </IconButton>
+    </div>
+  );
+}
+`;
+
+  const violations = findAccessibleNameViolations(sample);
+  const labelViolations = violations.filter((v) => v.code === 'A11Y LABEL IN NAME');
+
+  assert.equal(
+    labelViolations.length,
+    4,
+    `Expected 4 A11Y LABEL IN NAME violations, got ${labelViolations.length}: ${JSON.stringify(labelViolations)}`,
+  );
+  assert.ok(labelViolations.some((v) => v.message.includes("'common.copied'")));
+  assert.ok(labelViolations.some((v) => v.message.includes('"Copied"')));
+  assert.ok(labelViolations.some((v) => v.message.includes('"Disconnect"')));
+});

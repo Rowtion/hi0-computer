@@ -218,14 +218,21 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   border-radius: var(--md-sys-shape-corner-xl);
   background: var(--md-sys-color-surface-container);
   border: 0;
   overflow: hidden;
 }
 
-.hi0-macset__group:has(> .hi0-macset__row, > .hi0-macset__row-block, > .hi0-conn-card, > .hi0-macset__diag-item) {
+.hi0-macset__group:has(> .hi0-macset__row, > .hi0-macset__row-block, > .hi0-macset__group, > .hi0-conn-card, > .hi0-macset__diag-item) {
   background: transparent;
+}
+
+.hi0-macset__group > .hi0-macset__group {
+  border-radius: 0;
 }
 
 .hi0-macset__row {
