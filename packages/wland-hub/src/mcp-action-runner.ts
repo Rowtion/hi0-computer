@@ -1260,6 +1260,7 @@ export function createMcpActionRunner(deps: {
                     }
                     const batchResult = await executeActionBatch({
                       steps: normalizedSteps,
+                      maxSteps: 20,
                       stopOnError,
                       sessionId: meta?.sessionId ?? 'default',
                       clock: elapsedActionClock,
