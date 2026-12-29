@@ -220,12 +220,65 @@ test('ArtifactsLibraryWindow renders frameless matte gallery with underline tabs
   );
 
   assert.match(html, /data-artifacts-library="true"/);
+  assert.doesNotMatch(html, /data-companion-open="true"/);
+  assert.match(html, /data-companion-side="right"/);
   assert.match(html, /GPU Cluster Pricing Explorer/);
   assert.match(html, /Local Draft Notes/);
   assert.match(html, /role="tablist"/);
   assert.match(html, /hi0-artlib-globe-btn/);
   assert.match(html, /hi0-artlib-bottom-fade/);
   assert.doesNotMatch(html, /hi0-artlib-crumb/);
+
+  const companionRightHtml = renderToStaticMarkup(
+    React.createElement(ArtifactsLibraryWindow, {
+      open: true,
+      artifacts,
+      companionOpen: true,
+      companionSide: 'right',
+      onClose: () => undefined,
+      onOpenArtifact: () => undefined,
+      onCreateNew: () => undefined,
+    }),
+  );
+  assert.match(companionRightHtml, /data-companion-open="true"/);
+  assert.match(companionRightHtml, /data-companion-side="right"/);
+
+  const companionLeftHtml = renderToStaticMarkup(
+    React.createElement(ArtifactsLibraryWindow, {
+      open: true,
+      artifacts,
+      companionOpen: true,
+      companionSide: 'left',
+      onClose: () => undefined,
+      onOpenArtifact: () => undefined,
+      onCreateNew: () => undefined,
+    }),
+  );
+  assert.match(companionLeftHtml, /data-companion-open="true"/);
+  assert.match(companionLeftHtml, /data-companion-side="left"/);
+
+  const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
+  assert.match(
+    appSrc,
+    /<ArtifactsLibraryWindow[\s\S]*?companionOpen=\{companionDrawerOpen\}[\s\S]*?companionSide=\{companionSide\}/,
+  );
+
+  const artLibCss = readFileSync(
+    resolve(consoleRoot, 'src/artifacts/artifacts-library-window.css'),
+    'utf8',
+  );
+  assert.match(
+    artLibCss,
+    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\s*\{[\s\S]*?padding-right:\s*432px;/,
+  );
+  assert.match(
+    artLibCss,
+    /\.hi0-artlib-backdrop\[data-companion-open=['"]true['"]\]\[data-companion-side=['"]left['"]\]\s*\{[\s\S]*?padding-left:\s*432px;/,
+  );
+  assert.match(
+    artLibCss,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.hi0-artlib-backdrop\s*\{[\s\S]*?transition:\s*none;/,
+  );
 });
 
 test('RightCompanionDrawer renders whisper-quiet handle when closed and borderless standalone Hi0ImPanel when open (zero top Hi0 header, zero task monitor boxes)', async () => {

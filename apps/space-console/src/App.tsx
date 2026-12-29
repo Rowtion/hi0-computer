@@ -4613,6 +4613,8 @@ export function App() {
                 <ArtifactsLibraryWindow
                   open={artifactsLibraryOpen}
                   artifacts={artifactsList}
+                  companionOpen={companionDrawerOpen}
+                  companionSide={companionSide}
                   onClose={() => setArtifactsLibraryOpen(false)}
                   onOpenArtifact={handleOpenArtifactFromLibrary}
                   onCreateNew={() => openTextVenue()}
