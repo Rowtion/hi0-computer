@@ -722,6 +722,12 @@
 }
 
 .hi0-macset__theme-preview {
+  --hi0-theme-preview-light-bg: var(--hi0-preview-light-surface);
+  --hi0-theme-preview-light-win: var(--hi0-preview-light-window);
+  --hi0-theme-preview-light-ink: var(--hi0-preview-light-ink);
+  --hi0-theme-preview-dark-bg: var(--hi0-preview-dark-surface);
+  --hi0-theme-preview-dark-win: var(--hi0-preview-dark-window);
+  --hi0-theme-preview-dark-ink: var(--hi0-preview-dark-ink);
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 10;
@@ -738,23 +744,13 @@
 }
 
 .hi0-macset__theme-preview--light {
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-primary);
-}
-
-:root[data-theme='light'] .hi0-macset__theme-preview--light {
-  background: var(--md-sys-color-surface-container-lowest);
-  color: var(--md-sys-color-primary);
+  background: var(--hi0-theme-preview-light-bg);
+  color: var(--hi0-theme-preview-light-ink);
 }
 
 .hi0-macset__theme-preview--dark {
-  background: var(--md-sys-color-surface-container-lowest);
-  color: var(--md-sys-color-primary);
-}
-
-:root[data-theme='light'] .hi0-macset__theme-preview--dark {
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-on-surface);
+  background: var(--hi0-theme-preview-dark-bg);
+  color: var(--hi0-theme-preview-dark-ink);
 }
 
 .hi0-macset__theme-preview--system {
@@ -769,12 +765,14 @@
 }
 
 .hi0-macset__theme-half--light {
-  background: var(--md-sys-color-surface-bright);
+  background: var(--hi0-theme-preview-light-bg);
+  color: var(--hi0-theme-preview-light-ink);
   clip-path: inset(0 50% 0 0);
 }
 
 .hi0-macset__theme-half--dark {
-  background: var(--md-sys-color-surface-container-lowest);
+  background: var(--hi0-theme-preview-dark-bg);
+  color: var(--hi0-theme-preview-dark-ink);
   clip-path: inset(0 0 0 50%);
 }
 
@@ -798,6 +796,16 @@
   flex-direction: column;
   gap: 5px;
   background: color-mix(in oklab, currentColor 10%, var(--md-sys-color-surface-container));
+}
+
+.hi0-macset__theme-win--light {
+  color: var(--hi0-theme-preview-light-ink);
+  background: color-mix(in oklab, var(--hi0-theme-preview-light-ink) 8%, var(--hi0-theme-preview-light-win));
+}
+
+.hi0-macset__theme-win--dark {
+  color: var(--hi0-theme-preview-dark-ink);
+  background: color-mix(in oklab, var(--hi0-theme-preview-dark-ink) 10%, var(--hi0-theme-preview-dark-win));
 }
 
 .hi0-macset__theme-dots {

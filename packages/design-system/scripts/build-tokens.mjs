@@ -342,6 +342,14 @@ function buildConsoleTokensCss() {
   --hi0-focus-ring-width: ${focus.ringWidth};
   --hi0-focus-ring-offset: ${focus.ringOffset};
 
+  /* Theme-invariant Light & Dark Preview Palette Tokens (M3 surface/ink roles) */
+  --hi0-preview-light-surface: ${themes.light.m3.surfaceBright};
+  --hi0-preview-light-window: ${themes.light.m3.surfaceContainer};
+  --hi0-preview-light-ink: ${themes.light.m3.onSurface};
+  --hi0-preview-dark-surface: ${themes.dark.m3.surfaceContainerLowest};
+  --hi0-preview-dark-window: ${themes.dark.m3.surfaceContainer};
+  --hi0-preview-dark-ink: ${themes.dark.m3.onSurface};
+
 ${renderThemeVars(themes.light, 'light')}
 }
 

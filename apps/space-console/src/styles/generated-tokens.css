@@ -90,6 +90,14 @@
   --hi0-focus-ring-width: 2px;
   --hi0-focus-ring-offset: 2px;
 
+  /* Theme-invariant Light & Dark Preview Palette Tokens (M3 surface/ink roles) */
+  --hi0-preview-light-surface: #F8FAFD;
+  --hi0-preview-light-window: #EAEFF7;
+  --hi0-preview-light-ink: #1F1F1F;
+  --hi0-preview-dark-surface: #0E0E0F;
+  --hi0-preview-dark-window: #1E1F20;
+  --hi0-preview-dark-ink: #E3E3E3;
+
   color-scheme: light;
   /* Hi0 Canonical Semantic Tokens (light) */
   --hi0-canvas: #F9F9FA;
