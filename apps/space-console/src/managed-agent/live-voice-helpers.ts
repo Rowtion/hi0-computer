@@ -1,3 +1,4 @@
+import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText } from "@hi0/protocol";
 import type { MutableRefObject } from "react";
 import { t, type LocaleId, type MessageKey } from "../i18n";
 import { appendViewerTokenToUrl } from "../lib/hub-auth";
@@ -545,6 +546,217 @@ export class LiveTranscriptFrameBatcher {
   }
 }
 
+export interface AssistantCaptionSyncEntry {
+  assistantText?: string;
+  captionText?: string;
+  isFinal: boolean;
+  updatedAt: number;
+}
+
+interface AssistantCaptionSyncSchedulerOptions {
+  onRelease: (entry: AssistantCaptionSyncEntry) => void;
+  now?: () => number;
+  setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  voicedGraceWindowMs?: number;
+  fallbackDelayMs?: number;
+  immediateThresholdMs?: number;
+  maxScheduleDelayMs?: number;
+  maxVoicedFlushDelayMs?: number;
+}
+
+/**
+ * Audio-synced assistant subtitle release gate: holds pre-voice transcript tokens until the
+ * first voiced PCM frame begins playing, aligns subsequent deltas to real speaker playout
+ * latency, enforces strictly monotonic release order within a turn, and isolates state across
+ * assistant queryId transitions and user turn resets.
+ */
+export class AssistantCaptionSyncScheduler {
+  private readonly onRelease: (entry: AssistantCaptionSyncEntry) => void;
+  private readonly now: () => number;
+  private readonly setTimer: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimer: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly voicedGraceWindowMs: number;
+  private readonly fallbackDelayMs: number;
+  private readonly immediateThresholdMs: number;
+  private readonly maxScheduleDelayMs: number;
+  private readonly maxVoicedFlushDelayMs: number;
+
+  private queryId = '';
+  private generation = 0;
+  private nextSeq = 0;
+  private lastReleasedSeq = 0;
+  private voicedSeen = false;
+  private lastVoicedAtMs = 0;
+  private staged: Array<{ seq: number; entry: AssistantCaptionSyncEntry }> = [];
+  private fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  constructor(options: AssistantCaptionSyncSchedulerOptions) {
+    this.onRelease = options.onRelease;
+    this.now = options.now ?? (() => Date.now());
+    this.setTimer = options.setTimer ?? ((cb, ms) => setTimeout(cb, ms));
+    this.clearTimer = options.clearTimer ?? ((timer) => clearTimeout(timer));
+    this.voicedGraceWindowMs = options.voicedGraceWindowMs ?? 350;
+    this.fallbackDelayMs = options.fallbackDelayMs ?? 1_450;
+    this.immediateThresholdMs = options.immediateThresholdMs ?? 20;
+    this.maxScheduleDelayMs = options.maxScheduleDelayMs ?? 1_200;
+    this.maxVoicedFlushDelayMs = options.maxVoicedFlushDelayMs ?? 900;
+  }
+
+  private clearFallbackTimer(): void {
+    if (this.fallbackTimer !== null) {
+      this.clearTimer(this.fallbackTimer);
+      this.fallbackTimer = null;
+    }
+  }
+
+  private clearPendingTimers(): void {
+    for (const timer of this.pendingTimers.values()) {
+      this.clearTimer(timer);
+    }
+    this.pendingTimers.clear();
+  }
+
+  private cancelOlderPendingTimers(seq: number): void {
+    for (const [pendingSeq, timer] of this.pendingTimers.entries()) {
+      if (pendingSeq <= seq) {
+        this.clearTimer(timer);
+        this.pendingTimers.delete(pendingSeq);
+      }
+    }
+  }
+
+  private resetTurnState(nextQueryId: string, resetLastVoicedAt: boolean): void {
+    this.clearFallbackTimer();
+    this.clearPendingTimers();
+    this.staged.length = 0;
+    this.generation += 1;
+    this.nextSeq = 0;
+    this.lastReleasedSeq = 0;
+    this.queryId = nextQueryId;
+    this.voicedSeen = false;
+    if (resetLastVoicedAt) {
+      this.lastVoicedAtMs = 0;
+    }
+  }
+
+  private release(generation: number, seq: number, entry: AssistantCaptionSyncEntry): void {
+    if (generation !== this.generation || seq <= this.lastReleasedSeq) {
+      return;
+    }
+    this.lastReleasedSeq = seq;
+    this.cancelOlderPendingTimers(seq);
+    this.onRelease(entry);
+  }
+
+  private clampDelay(rawMs: number, maxMs: number): number {
+    if (!Number.isFinite(rawMs)) return 0;
+    return Math.max(0, Math.min(maxMs, rawMs));
+  }
+
+  clear(): void {
+    this.resetTurnState('', true);
+  }
+
+  schedule(
+    queryId: string,
+    entry: AssistantCaptionSyncEntry,
+    options: { immediate?: boolean; estimatedPlayoutLatencyMs?: number } = {},
+  ): void {
+    const immediate = Boolean(options.immediate);
+    if (immediate) {
+      if (this.queryId !== queryId) {
+        const hadPreviousQuery = this.queryId !== '';
+        this.resetTurnState(queryId, hadPreviousQuery);
+      } else {
+        this.clearFallbackTimer();
+        this.clearPendingTimers();
+        this.staged.length = 0;
+      }
+      const seq = ++this.nextSeq;
+      this.release(this.generation, seq, entry);
+      return;
+    }
+
+    if (this.queryId !== queryId) {
+      const hadPreviousQuery = this.queryId !== '';
+      this.resetTurnState(queryId, hadPreviousQuery);
+      // Preserve the 350ms grace window only when transitioning from an empty queryId after a
+      // reset and voiced PCM arrived just before the first transcript chunk.
+      this.voicedSeen =
+        !hadPreviousQuery &&
+        this.lastVoicedAtMs > 0 &&
+        this.now() - this.lastVoicedAtMs <= this.voicedGraceWindowMs;
+    }
+
+    const generation = this.generation;
+    const seq = ++this.nextSeq;
+
+    if (!this.voicedSeen) {
+      this.staged.push({ seq, entry });
+      if (this.fallbackTimer === null) {
+        this.fallbackTimer = this.setTimer(() => {
+          this.fallbackTimer = null;
+          if (generation !== this.generation || this.staged.length === 0) {
+            return;
+          }
+          this.voicedSeen = true;
+          const queued = this.staged.splice(0, this.staged.length);
+          const latest = queued[queued.length - 1];
+          if (latest) {
+            this.release(generation, latest.seq, latest.entry);
+          }
+        }, this.fallbackDelayMs);
+      }
+      return;
+    }
+
+    const delayMs = this.clampDelay(
+      options.estimatedPlayoutLatencyMs ?? 0,
+      this.maxScheduleDelayMs,
+    );
+    if (delayMs <= this.immediateThresholdMs) {
+      this.release(generation, seq, entry);
+      return;
+    }
+
+    const timer = this.setTimer(() => {
+      this.pendingTimers.delete(seq);
+      this.release(generation, seq, entry);
+    }, delayMs);
+    this.pendingTimers.set(seq, timer);
+  }
+
+  notifyVoicedAudio(estimatedPlayoutLatencyMs: number): void {
+    this.lastVoicedAtMs = this.now();
+    if (this.queryId === '' || this.voicedSeen) {
+      return;
+    }
+    this.voicedSeen = true;
+    this.clearFallbackTimer();
+    if (this.staged.length === 0) {
+      return;
+    }
+    const generation = this.generation;
+    const queued = this.staged.splice(0, this.staged.length);
+    const latest = queued[queued.length - 1];
+    if (!latest) {
+      return;
+    }
+    const baseDelayMs = this.clampDelay(estimatedPlayoutLatencyMs, this.maxVoicedFlushDelayMs);
+    if (baseDelayMs <= this.immediateThresholdMs) {
+      this.release(generation, latest.seq, latest.entry);
+      return;
+    }
+    const timer = this.setTimer(() => {
+      this.pendingTimers.delete(latest.seq);
+      this.release(generation, latest.seq, latest.entry);
+    }, baseDelayMs);
+    this.pendingTimers.set(latest.seq, timer);
+  }
+}
+
 export interface UseLiveDuplexVoiceResult {
   status: LiveVoiceStatus;
   active: boolean;
@@ -839,19 +1051,12 @@ export function mapAndSmoothVocalLevel(prevLevel: number, rawRms: number): numbe
   return next < 0.008 ? 0 : Math.min(1, next);
 }
 
-const LIVE_TRANSCRIPT_CONTROL_TAG_RE =
-  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)>/gi;
-
 /**
  * Strips Gemini Live internal control markers (`<hidden>`, `<noise>`, `<ctrl46>`, etc.)
  * and collapses spurious ASR spaces between adjacent CJK characters while preserving Latin spacing.
  */
 export function normalizeLiveSpeechTranscript(raw: string): string {
-  return raw
-    .replace(LIVE_TRANSCRIPT_CONTROL_TAG_RE, '')
-    .replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
+  return collapseIntraCjkWhitespace(sanitizeLiveTranscriptText(raw, { trim: true }));
 }
 
 const MIC_DEVICE_CHANGE_DEBOUNCE_MS = 250;

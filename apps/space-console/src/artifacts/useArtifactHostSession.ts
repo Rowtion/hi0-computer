@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject, type SetStateAction } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { subscribeDocumentTheme } from '../lib/use-document-theme';
 import { useLiveAnnouncer } from '../ui';
 import {
   buildArtifactVersionPreviewUrl,
@@ -162,12 +163,7 @@ export function useArtifactHostSession({
     if (!artifactId || typeof document === 'undefined') return;
     const sync = () => postThemeToArtifactIframe(iframeRef.current, getCurrentConsoleTheme());
     sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme'],
-    });
-    return () => obs.disconnect();
+    return subscribeDocumentTheme(sync);
   }, [artifactId, iframeRef]);
 
   // Synchronize DOM annotation mode into the sandboxed Artifact iframe

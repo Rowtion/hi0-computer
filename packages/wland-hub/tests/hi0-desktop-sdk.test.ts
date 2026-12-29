@@ -16,7 +16,7 @@ import { OsUserManager } from '../src/users.js';
 
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
-    command: 'python3',
+    command: process.platform === 'win32' ? 'python' : 'python3',
     args: ['-u', '-c', runnerPyCode],
     env: process.env,
   };

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { CODE_MODE_TOOL_NAMES } from '@hi0/protocol';
 import {
   formatToolCallJsonRpcResult,
@@ -7,7 +10,34 @@ import {
   isConcurrentDispatchMcpRequest,
   isConcurrentReadOnlyMcpRequest,
 } from '@hi0/wland-hub';
-import { buildMcpServerInstructions, CODE_MODE_MCP_TOOL_DEFINITIONS } from '../src/index.ts';
+import {
+  ALL_EXTERNAL_MCP_TOOL_DEFINITIONS,
+  buildMcpServerInstructions,
+  CODE_MODE_MCP_TOOL_DEFINITIONS,
+} from '../src/index.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+
+function extractSmokeScriptMcpContract(scriptPath: string): {
+  expectedTools: string[];
+  stdoutToolCount: number;
+} {
+  const source = readFileSync(scriptPath, 'utf8');
+  const toolsMatch = source.match(/const expectedTools\s*=\s*\[([\s\S]*?)\];/);
+  assert.ok(toolsMatch?.[1], `Expected expectedTools array in ${scriptPath}`);
+  const expectedTools = Array.from(
+    toolsMatch[1].matchAll(/['"]([^'"]+)['"]/g),
+    (match) => match[1] as string,
+  );
+
+  const countMatch = source.match(/MCP_E2E_OK tools=(\d+)/);
+  assert.ok(countMatch?.[1], `Expected MCP_E2E_OK tools=<count> check in ${scriptPath}`);
+
+  return {
+    expectedTools,
+    stdoutToolCount: Number(countMatch[1]),
+  };
+}
 
 test('CODE_MODE_MCP_TOOL_DEFINITIONS matches the 4 external Code Mode tools in exact order', () => {
   assert.deepEqual(
@@ -78,4 +108,31 @@ test('McpProtocolCore formats tool replies without leaking _meta and classifies 
     }),
     false,
   );
+});
+
+test('desktop smoke scripts expect the exact same external MCP tools as ALL_EXTERNAL_MCP_TOOL_DEFINITIONS', () => {
+  const expectedToolNames = ALL_EXTERNAL_MCP_TOOL_DEFINITIONS.map((item) => item.name);
+  const smokeScripts = [
+    resolve(REPO_ROOT, 'scripts/e2e-win-smoke.ps1'),
+    resolve(REPO_ROOT, 'scripts/e2e-mac-smoke.sh'),
+  ];
+
+  for (const scriptPath of smokeScripts) {
+    const contract = extractSmokeScriptMcpContract(scriptPath);
+    assert.equal(
+      contract.expectedTools.length,
+      expectedToolNames.length,
+      `Expected ${expectedToolNames.length} tools in ${scriptPath}`,
+    );
+    assert.deepEqual(
+      contract.expectedTools,
+      expectedToolNames,
+      `Tool list mismatch in ${scriptPath}`,
+    );
+    assert.equal(
+      contract.stdoutToolCount,
+      expectedToolNames.length,
+      `Expected MCP_E2E_OK tools=${expectedToolNames.length} in ${scriptPath}`,
+    );
+  }
 });

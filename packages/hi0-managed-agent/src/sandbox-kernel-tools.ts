@@ -4,7 +4,7 @@ import {
   type Dirent,
   type Stats,
 } from 'node:fs';
-import * as fsPromises from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import type { ControlState, ErrorCode } from '@hi0/protocol';
@@ -1035,12 +1035,14 @@ export function truncateHeadTailUtf8(text: string, maxBytes: number): {
  * Bounded head + tail ring buffer used while streaming large container stdout/stderr
  * so memory never grows unbounded even if a command emits hundreds of megabytes.
  */
-class HeadTailByteRing {
+export class HeadTailByteRing {
   private readonly headCap: number;
   private readonly tailCap: number;
   private headChunks: Buffer[] = [];
   private headBytes = 0;
-  private tailBuf: Buffer = Buffer.alloc(0);
+  private tailRing: Buffer | null = null;
+  private tailWritePos = 0;
+  private tailLen = 0;
   private totalBytes = 0;
 
   constructor(maxKeptBytes: number) {
@@ -1071,17 +1073,47 @@ class HeadTailByteRing {
   }
 
   private appendToTail(buf: Buffer): void {
+    if (buf.length === 0) return;
+    if (this.tailRing === null) {
+      this.tailRing = Buffer.allocUnsafe(this.tailCap);
+    }
+    const ring = this.tailRing;
     if (buf.length >= this.tailCap) {
-      this.tailBuf = Buffer.from(buf.subarray(buf.length - this.tailCap));
+      buf.copy(ring, 0, buf.length - this.tailCap, buf.length);
+      this.tailWritePos = 0;
+      this.tailLen = this.tailCap;
       return;
     }
-    const combinedLen = this.tailBuf.length + buf.length;
-    if (combinedLen <= this.tailCap) {
-      this.tailBuf = Buffer.concat([this.tailBuf, buf], combinedLen);
-      return;
+    const firstPart = Math.min(buf.length, this.tailCap - this.tailWritePos);
+    buf.copy(ring, this.tailWritePos, 0, firstPart);
+    const secondPart = buf.length - firstPart;
+    if (secondPart > 0) {
+      buf.copy(ring, 0, firstPart, buf.length);
+      this.tailWritePos = secondPart;
+    } else {
+      this.tailWritePos += firstPart;
+      if (this.tailWritePos === this.tailCap) {
+        this.tailWritePos = 0;
+      }
     }
-    const keepOld = this.tailCap - buf.length;
-    this.tailBuf = Buffer.concat([this.tailBuf.subarray(this.tailBuf.length - keepOld), buf], this.tailCap);
+    this.tailLen = Math.min(this.tailCap, this.tailLen + buf.length);
+  }
+
+  private getTailBuffer(): Buffer {
+    if (this.tailRing === null || this.tailLen === 0) {
+      return Buffer.alloc(0);
+    }
+    if (this.tailLen < this.tailCap) {
+      return this.tailRing.subarray(0, this.tailLen);
+    }
+    if (this.tailWritePos === 0) {
+      return this.tailRing;
+    }
+    const linearized = Buffer.allocUnsafe(this.tailCap);
+    const firstLen = this.tailCap - this.tailWritePos;
+    this.tailRing.copy(linearized, 0, this.tailWritePos, this.tailCap);
+    this.tailRing.copy(linearized, firstLen, 0, this.tailWritePos);
+    return linearized;
   }
 
   getTotalBytes(): number {
@@ -1090,11 +1122,12 @@ class HeadTailByteRing {
 
   render(budgetBytes: number): string {
     const headRaw = Buffer.concat(this.headChunks, this.headBytes);
-    if (this.tailBuf.length === 0 && headRaw.length <= budgetBytes) {
+    if (this.tailLen === 0 && headRaw.length <= budgetBytes) {
       return headRaw.toString('utf8');
     }
-    if (this.totalBytes <= this.headBytes + this.tailBuf.length) {
-      const full = Buffer.concat([headRaw, this.tailBuf], headRaw.length + this.tailBuf.length);
+    const tailRaw = this.getTailBuffer();
+    if (this.totalBytes <= this.headBytes + tailRaw.length) {
+      const full = Buffer.concat([headRaw, tailRaw], headRaw.length + tailRaw.length);
       return truncateHeadTailUtf8(full.toString('utf8'), budgetBytes).text;
     }
     const reserve = 88;
@@ -1103,9 +1136,9 @@ class HeadTailByteRing {
     }
     const payloadBudget = budgetBytes - reserve;
     const hBudget = Math.min(headRaw.length, Math.ceil(payloadBudget * 0.5));
-    const tBudget = Math.min(this.tailBuf.length, payloadBudget - hBudget);
+    const tBudget = Math.min(tailRaw.length, payloadBudget - hBudget);
     const headStr = trimUtf8HeadBuffer(headRaw, hBudget);
-    const tailStr = trimUtf8TailBuffer(this.tailBuf, tBudget);
+    const tailStr = trimUtf8TailBuffer(tailRaw, tBudget);
     const omitted = Math.max(
       0,
       this.totalBytes - Buffer.byteLength(headStr, 'utf8') - Buffer.byteLength(tailStr, 'utf8'),
@@ -1206,6 +1239,84 @@ export function compileGlobMatcher(rawPattern: string): (relPosixPath: string) =
   };
 }
 
+function hasSlashInCharClass(pattern: string): boolean {
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern[i] !== '[') continue;
+    const closeIdx = pattern.indexOf(']', i + 1);
+    if (closeIdx === -1) break;
+    if (pattern.slice(i + 1, closeIdx).includes('/')) {
+      return true;
+    }
+    i = closeIdx;
+  }
+  return false;
+}
+
+interface CompiledDirPruneVariant {
+  prefixRegexes: RegExp[];
+  hasGlobstar: boolean;
+  maxDirDepth: number;
+}
+
+function compileGlobDirPruner(
+  rawPattern: string,
+): ((relDirPosix: string) => boolean) | undefined {
+  const trimmed = rawPattern.trim().replace(/\\/g, '/');
+  const variants = expandSimpleBraces(trimmed || '*');
+  const compiled: CompiledDirPruneVariant[] = [];
+
+  for (const variant of variants) {
+    const pat = variant
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+/, '')
+      .replace(/^\/+/, '');
+    if (hasSlashInCharClass(pat)) {
+      return undefined;
+    }
+    const segments = pat.split('/');
+    const firstGlobstarIdx = segments.findIndex((seg) => seg.includes('**'));
+    if (firstGlobstarIdx === 0) {
+      return undefined;
+    }
+    if (firstGlobstarIdx > 0) {
+      compiled.push({
+        prefixRegexes: segments.slice(0, firstGlobstarIdx).map((seg) => globToSingleRegExp(seg)),
+        hasGlobstar: true,
+        maxDirDepth: Number.POSITIVE_INFINITY,
+      });
+    } else {
+      const maxDirDepth = Math.max(0, segments.length - 1);
+      compiled.push({
+        prefixRegexes: segments.slice(0, maxDirDepth).map((seg) => globToSingleRegExp(seg)),
+        hasGlobstar: false,
+        maxDirDepth,
+      });
+    }
+  }
+
+  if (compiled.every((v) => !v.hasGlobstar && v.maxDirDepth === 0)) {
+    return () => false;
+  }
+
+  return (relDirPosix: string): boolean => {
+    const dirSegments = relDirPosix.split('/');
+    const depth = dirSegments.length;
+    for (const variant of compiled) {
+      if (depth > variant.maxDirDepth) continue;
+      const checkLen = Math.min(depth, variant.prefixRegexes.length);
+      let matched = true;
+      for (let i = 0; i < checkLen; i += 1) {
+        if (!variant.prefixRegexes[i]!.test(dirSegments[i]!)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+    return false;
+  };
+}
+
 function patternExplicitlyNamesDir(rawPattern: string | undefined, dirName: string): boolean {
   if (!rawPattern) return false;
   const norm = rawPattern.replace(/\\/g, '/');
@@ -1227,6 +1338,8 @@ async function walkConfinedFiles(params: {
   includeNodeModules: boolean;
   signal?: AbortSignal;
   maxFiles?: number;
+  shouldDescendDir?: (relDirPosix: string) => boolean;
+  fileFilter?: (relPosixPath: string) => boolean;
 }): Promise<WalkedSandboxFile[]> {
   const {
     baseHostPath,
@@ -1236,11 +1349,14 @@ async function walkConfinedFiles(params: {
     includeNodeModules,
     signal,
     maxFiles = 25_000,
+    shouldDescendDir,
+    fileFilter,
   } = params;
 
   if (signal?.aborted) return [];
   const baseReal = await fsPromises.realpath(baseHostPath);
   if (signal?.aborted) return [];
+  if (!isInsideAllowedRoots(baseReal, allowedRoots, false)) return [];
 
   const visitedDirs = new Set<string>([normalizeComparableHostPath(baseReal)]);
   const files: WalkedSandboxFile[] = [];
@@ -1306,12 +1422,14 @@ async function walkConfinedFiles(params: {
         }
         if (signal?.aborted || files.length >= maxFiles) return;
         if (targetStat.isDirectory()) {
+          if (shouldDescendDir && !shouldDescendDir(relPosix)) continue;
           const normKey = normalizeComparableHostPath(targetReal);
           if (visitedDirs.has(normKey)) continue;
           visitedDirs.add(normKey);
           queue.push({ hostDir: targetReal, relPrefix: relPosix });
           wakeOne();
         } else if (targetStat.isFile()) {
+          if (fileFilter && !fileFilter(relPosix)) continue;
           if (files.length >= maxFiles) return;
           files.push({
             relPosixPath: relPosix,
@@ -1323,20 +1441,14 @@ async function walkConfinedFiles(params: {
       }
 
       if (entry.isDirectory()) {
-        let dirReal: string;
-        try {
-          dirReal = await fsPromises.realpath(childPath);
-        } catch {
-          continue;
-        }
-        if (signal?.aborted || files.length >= maxFiles) return;
-        if (!isInsideAllowedRoots(dirReal, allowedRoots, false)) continue;
-        const normKey = normalizeComparableHostPath(dirReal);
+        if (shouldDescendDir && !shouldDescendDir(relPosix)) continue;
+        const normKey = normalizeComparableHostPath(childPath);
         if (visitedDirs.has(normKey)) continue;
         visitedDirs.add(normKey);
-        queue.push({ hostDir: dirReal, relPrefix: relPosix });
+        queue.push({ hostDir: childPath, relPrefix: relPosix });
         wakeOne();
       } else if (entry.isFile()) {
+        if (fileFilter && !fileFilter(relPosix)) continue;
         if (files.length >= maxFiles) return;
         files.push({
           relPosixPath: relPosix,
@@ -1814,6 +1926,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           patternExplicitlyNamesDir(resolved.virtualPath, 'node_modules');
 
         const matcher = compileGlobMatcher(input.pattern);
+        const shouldDescendDir = compileGlobDirPruner(input.pattern);
         const candidates = await walkConfinedFiles({
           baseHostPath: resolved.hostPath,
           baseVirtualPath: resolved.virtualPath,
@@ -1821,14 +1934,11 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           includeGit,
           includeNodeModules,
           signal: context.signal,
+          shouldDescendDir,
+          fileFilter: matcher,
         });
 
-        const matched: string[] = [];
-        for (const file of candidates) {
-          if (matcher(file.relPosixPath)) {
-            matched.push(file.virtualPath);
-          }
-        }
+        const matched = candidates.map((file) => file.virtualPath);
 
         const mode = input.mode === 'count' ? 'count' : 'matches';
         if (mode === 'count') {
@@ -1936,17 +2046,27 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
         }
         const includeHasSlash = includeRaw.replace(/\\/g, '/').includes('/');
         const includeMatcher = includeRaw ? compileGlobMatcher(includeRaw) : null;
+        const includeFileFilter = includeMatcher
+          ? (relPosixPath: string) =>
+              includeMatcher(includeHasSlash ? relPosixPath : basename(relPosixPath))
+          : undefined;
+        const includeDirPruner =
+          includeMatcher && includeHasSlash ? compileGlobDirPruner(includeRaw) : undefined;
 
         const st = await fsPromises.stat(resolved.hostPath);
         let filesToScan: WalkedSandboxFile[];
         if (st.isFile()) {
-          filesToScan = [
-            {
-              relPosixPath: basename(resolved.virtualPath),
-              virtualPath: resolved.virtualPath,
-              hostRealPath: await fsPromises.realpath(resolved.hostPath),
-            },
-          ];
+          const singleRel = basename(resolved.virtualPath);
+          filesToScan =
+            !includeFileFilter || includeFileFilter(singleRel)
+              ? [
+                  {
+                    relPosixPath: singleRel,
+                    virtualPath: resolved.virtualPath,
+                    hostRealPath: await fsPromises.realpath(resolved.hostPath),
+                  },
+                ]
+              : [];
         } else if (st.isDirectory()) {
           const includeGit =
             patternExplicitlyNamesDir(includeRaw, '.git') ||
@@ -1961,6 +2081,8 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
             includeGit,
             includeNodeModules,
             signal: context.signal,
+            shouldDescendDir: includeDirPruner,
+            fileFilter: includeFileFilter,
           });
         } else {
           throw new SandboxJailError(
@@ -1981,14 +2103,7 @@ export function createSandboxKernelTools(backend: SandboxExecutionBackend): FxAg
           return `No matches found for "${input.pattern}" in ${resolved.virtualPath}.`;
         }
 
-        const filteredCandidates = includeMatcher
-          ? filesToScan.filter((candidate) => {
-              const matchTarget = includeHasSlash
-                ? candidate.relPosixPath
-                : basename(candidate.relPosixPath);
-              return includeMatcher(matchTarget);
-            })
-          : filesToScan;
+        const filteredCandidates = filesToScan;
 
         const isAsciiNeedle = isAsciiString(needle);
         const needleBuf =

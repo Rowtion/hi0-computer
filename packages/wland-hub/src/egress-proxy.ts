@@ -15,6 +15,12 @@ import {
   logEmitterError,
 } from './emitter-lifecycle.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
+import {
+  BLOCKED_LOCAL_HOSTNAME_SUFFIXES,
+  DEFAULT_DENIED_V4,
+  DEFAULT_DENIED_V6,
+  normalizeNetworkHostname,
+} from './network-blocklist.js';
 import type { VmRuntimeKind } from './platform.js';
 
 /**
@@ -94,6 +100,96 @@ export function isChromeHousekeepingHost(rawHost: string): boolean {
   return false;
 }
 
+interface EgressLedgerEntry {
+  id: number;
+  timestamp: number;
+  action: 'allowed' | 'blocked';
+  method: 'CONNECT' | 'HTTP';
+  host: string;
+  port: number;
+  source: EgressViolationSource;
+  reason?: EgressViolationReason;
+  detail?: string;
+}
+
+interface EgressLedgerCounts {
+  total: number;
+  allowed: number;
+  blocked: number;
+}
+
+/**
+ * Bounded sanitized ring buffer recording every allowed and blocked outbound request
+ * routed through HostEgressProxy so users can audit sandbox network activity transparently.
+ */
+class EgressLedgerStore {
+  private readonly maxSize: number;
+  private entries: EgressLedgerEntry[] = [];
+  private nextId = 1;
+  private totalAllowed = 0;
+  private totalBlocked = 0;
+
+  constructor(maxSize = 200) {
+    this.maxSize = Math.max(20, maxSize);
+  }
+
+  record(input: Omit<EgressLedgerEntry, 'id' | 'timestamp'>): EgressLedgerEntry {
+    const entry: EgressLedgerEntry = {
+      id: this.nextId++,
+      timestamp: Date.now(),
+      action: input.action,
+      method: input.method,
+      host: sanitizeViolationText(input.host, 128),
+      port: input.port,
+      source: input.source,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.detail ? { detail: sanitizeViolationText(input.detail, 220) } : {}),
+    };
+    if (entry.action === 'allowed') {
+      this.totalAllowed += 1;
+    } else {
+      this.totalBlocked += 1;
+    }
+    this.entries.push(entry);
+    if (this.entries.length > this.maxSize) {
+      this.entries = this.entries.slice(-this.maxSize);
+    }
+    return entry;
+  }
+
+  list(options?: {
+    limit?: number;
+    action?: 'allowed' | 'blocked';
+    source?: EgressViolationSource;
+  }): EgressLedgerEntry[] {
+    let filtered = this.entries;
+    if (options?.action) {
+      filtered = filtered.filter((e) => e.action === options.action);
+    }
+    if (options?.source) {
+      filtered = filtered.filter((e) => e.source === options.source);
+    }
+    const sliced =
+      options?.limit !== undefined ? filtered.slice(-Math.max(1, options.limit)) : filtered;
+    // Return newest-first for immediate audit scanning
+    return [...sliced].reverse();
+  }
+
+  getCounts(): EgressLedgerCounts {
+    return {
+      total: this.totalAllowed + this.totalBlocked,
+      allowed: this.totalAllowed,
+      blocked: this.totalBlocked,
+    };
+  }
+
+  clear(): void {
+    this.entries = [];
+    this.totalAllowed = 0;
+    this.totalBlocked = 0;
+  }
+}
+
 /**
  * Bounded sanitized ring buffer of blocked egress attempts (inspired by anthropics/sandbox-runtime).
  */
@@ -140,67 +236,11 @@ class EgressViolationStore {
   }
 }
 
-/**
- * Hardened non-public IP blocklists combining stripe/smokescreen IP policy
- * and anthropics/sandbox-runtime cloud metadata / local interface guards.
- *
- * Kept as separate IPv4 and IPv6 BlockList instances because Node's BlockList
- * maps IPv4 checks onto `::ffff:0:0/96` if both families share one BlockList.
- */
-function buildDeniedV4BlockList(): BlockList {
-  const bl = new BlockList();
-  bl.addSubnet('0.0.0.0', 8, 'ipv4'); // Unspecified
-  bl.addSubnet('10.0.0.0', 8, 'ipv4'); // RFC 1918
-  bl.addSubnet('100.64.0.0', 10, 'ipv4'); // RFC 6598 CGNAT (incl. Alibaba 100.100.100.200)
-  bl.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback
-  bl.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-local & AWS/GCP/Azure IMDS
-  bl.addSubnet('172.16.0.0', 12, 'ipv4'); // RFC 1918
-  bl.addSubnet('192.0.0.0', 24, 'ipv4'); // IETF Protocol Assignments (incl. OCI 192.0.0.192)
-  bl.addSubnet('192.0.2.0', 24, 'ipv4'); // TEST-NET-1
-  bl.addSubnet('192.168.0.0', 16, 'ipv4'); // RFC 1918
-  bl.addSubnet('198.18.0.0', 15, 'ipv4'); // RFC 2544 Benchmarking / Proxy Fake-IP
-  bl.addSubnet('198.51.100.0', 24, 'ipv4'); // TEST-NET-2
-  bl.addSubnet('203.0.113.0', 24, 'ipv4'); // TEST-NET-3
-  bl.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast
-  bl.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved / Broadcast
-  // Cloud metadata outside RFC1918/link-local (from sandbox-runtime)
-  bl.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
-  return bl;
-}
-
-function buildDeniedV6BlockList(): BlockList {
-  const bl = new BlockList();
-  bl.addAddress('::', 'ipv6');
-  bl.addAddress('::1', 'ipv6');
-  bl.addSubnet('::ffff:0:0', 96, 'ipv6'); // IPv4-mapped IPv6
-  bl.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix
-  bl.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use
-  bl.addSubnet('100::', 64, 'ipv6'); // Discard-only
-  bl.addSubnet('2001::', 32, 'ipv6'); // Teredo (embeds IPv4)
-  bl.addSubnet('2002::', 16, 'ipv6'); // 6to4 (embeds IPv4)
-  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local (incl. AWS fd00:ec2::/32, GCP fd20:ce::254, etc.)
-  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
-  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
-  return bl;
-}
-
-const DEFAULT_DENIED_V4 = buildDeniedV4BlockList();
-const DEFAULT_DENIED_V6 = buildDeniedV6BlockList();
 const FAKE_IP_TUN_SUBNET = (() => {
   const bl = new BlockList();
   bl.addSubnet('198.18.0.0', 15, 'ipv4');
   return bl;
 })();
-
-const BLOCKED_LOCAL_HOSTNAME_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.lan',
-  '.internal',
-  '.home',
-  '.corp',
-  '.intranet',
-] as const;
 
 const BLOCKED_REBIND_DOMAINS = [
   'nip.io',
@@ -289,8 +329,7 @@ function collectLocalInterfaceIps(): ReadonlySet<string> {
 }
 
 function canonicalizeHostname(raw: string): string | null {
-  const trimmed = raw.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0] ?? '';
-  const noDot = trimmed.replace(/\.+$/, '');
+  const noDot = normalizeNetworkHostname(raw);
   if (!noDot || noDot.length > 253) return null;
   if (noDot.includes('/') || noDot.includes('\\') || noDot.includes('@') || /\s/.test(noDot)) {
     return null;
@@ -750,6 +789,7 @@ export class HostEgressProxy {
   private browserLoopbackRewrite: BrowserLoopbackRewriteFn | null;
   private readonly onViolation?: (event: EgressViolationEvent) => void;
   private readonly violations = new EgressViolationStore(100);
+  private readonly ledger = new EgressLedgerStore(200);
   private server: Server | null = null;
   private boundPort: number | null = null;
   private gatewayServer: Server | null = null;
@@ -1022,15 +1062,64 @@ export class HostEgressProxy {
     this.violations.clear();
   }
 
+  getLedger(options?: {
+    limit?: number;
+    action?: 'allowed' | 'blocked';
+    source?: EgressViolationSource;
+  }): EgressLedgerEntry[] {
+    return this.ledger.list(options);
+  }
+
+  getLedgerCounts(): EgressLedgerCounts {
+    return this.ledger.getCounts();
+  }
+
+  clearLedger(): void {
+    this.ledger.clear();
+  }
+
   recordExternalViolation(input: Omit<EgressViolationEvent, 'id' | 'timestamp'>): EgressViolationEvent {
     const ev = this.violations.record(input);
+    this.ledger.record({
+      action: 'blocked',
+      method: ev.method,
+      host: ev.host,
+      port: ev.port,
+      source: ev.source ?? 'container',
+      reason: ev.reason,
+      detail: ev.detail,
+    });
     this.onViolation?.(ev);
     return ev;
   }
 
   private recordViolation(input: Omit<EgressViolationEvent, 'id' | 'timestamp'>): void {
     const ev = this.violations.record(input);
+    this.ledger.record({
+      action: 'blocked',
+      method: ev.method,
+      host: ev.host,
+      port: ev.port,
+      source: ev.source ?? 'container',
+      reason: ev.reason,
+      detail: ev.detail,
+    });
     this.onViolation?.(ev);
+  }
+
+  private recordAllowed(input: {
+    method: 'CONNECT' | 'HTTP';
+    host: string;
+    port: number;
+    source: EgressViolationSource;
+  }): void {
+    this.ledger.record({
+      action: 'allowed',
+      method: input.method,
+      host: input.host,
+      port: input.port,
+      source: input.source,
+    });
   }
 
   private getCompiledAllowlist(allowedDomains: readonly string[]): CompiledAllowlist {
@@ -1203,6 +1292,12 @@ export class HostEgressProxy {
       };
     }
 
+    this.recordAllowed({
+      method,
+      host: guarded.canonicalHost,
+      port,
+      source,
+    });
     return guarded;
   }
 
