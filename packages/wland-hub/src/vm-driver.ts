@@ -425,6 +425,7 @@ const DEFAULT_MAX_VM_SNAPSHOTS = 10;
 const DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES = 10 * 1024 * 1024 * 1024;
 const SAFE_SNAPSHOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/;
 const VM_PAUSED_MARKER_FILENAME = '.vm-paused';
+const ACTIVE_IMAGE_OVERRIDE_FILENAME = '.active-image-override';
 
 export class VmLifecycleError extends Error {
   readonly code: string;
@@ -1045,6 +1046,7 @@ export abstract class BaseHttpGuestVmDriver {
         ? Math.floor(options.maxSnapshotTotalBytes)
         : DEFAULT_MAX_VM_SNAPSHOT_TOTAL_BYTES;
     this.paused = this.readPausedMarker();
+    this.activeImageOverride = this.readActiveImageOverride();
     this.appliedCpus = this.cpus;
     this.appliedMemory = this.memory;
     if (options.launcherToken !== undefined) {
@@ -3137,7 +3139,7 @@ export abstract class BaseHttpGuestVmDriver {
     this.invalidateProbeCache();
     try {
       this.setPausedState(false);
-      this.activeImageOverride = null;
+      this.setActiveImageOverride(null);
       await this.stopAndRemoveGuestUnlocked();
       return await this.ensureRunningUnlocked();
     } catch (err) {
@@ -3150,6 +3152,72 @@ export abstract class BaseHttpGuestVmDriver {
 
   protected getPausedMarkerPath(): string {
     return join(this.baseDataDir, VM_PAUSED_MARKER_FILENAME);
+  }
+
+  protected getActiveImageOverridePath(): string {
+    return join(this.baseDataDir, ACTIVE_IMAGE_OVERRIDE_FILENAME);
+  }
+
+  protected getEffectiveImage(): string {
+    return this.activeImageOverride ?? this.image;
+  }
+
+  protected normalizeImageRef(ref: string): string {
+    return ref.trim().replace(/^localhost\//i, '').toLowerCase();
+  }
+
+  protected isActiveImageRef(imageRef: string): boolean {
+    if (!this.activeImageOverride) return false;
+    return this.normalizeImageRef(this.activeImageOverride) === this.normalizeImageRef(imageRef);
+  }
+
+  protected readActiveImageOverride(): string | null {
+    if (this.localMode) return null;
+    try {
+      const markerPath = this.getActiveImageOverridePath();
+      if (!existsSync(markerPath)) return null;
+      const raw = readFileSync(markerPath, 'utf8').trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { version?: unknown; image?: unknown };
+      if (parsed.version !== 1 || typeof parsed.image !== 'string') return null;
+      const image = parsed.image.trim();
+      return image ? image : null;
+    } catch {
+      return null;
+    }
+  }
+
+  protected setActiveImageOverride(imageRef: string | null): void {
+    const normalized = typeof imageRef === 'string' ? imageRef.trim() : '';
+    this.activeImageOverride = normalized || null;
+    if (this.localMode) return;
+    const markerPath = this.getActiveImageOverridePath();
+    try {
+      if (this.activeImageOverride) {
+        mkdirSync(this.baseDataDir, { recursive: true });
+        writeFileSync(
+          markerPath,
+          `${JSON.stringify({
+            version: 1,
+            vmName: this.vmName,
+            image: this.activeImageOverride,
+            updatedAt: new Date().toISOString(),
+          })}\n`,
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(markerPath, 0o600);
+          } catch {
+            // Non-fatal on filesystems that disallow chmod
+          }
+        }
+      } else {
+        rmSync(markerPath, { force: true });
+      }
+    } catch {
+      // Non-fatal in ephemeral or read-only test dirs
+    }
   }
 
   protected readPausedMarker(): boolean {
@@ -3690,25 +3758,22 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
     }
     if (candidates.length === 0) return [];
 
-    const normalizeRef = (ref: string): string =>
-      ref.trim().replace(/^localhost\//i, '').toLowerCase();
-
     const keepNormalized = new Set<string>();
     if (this.activeImageOverride) {
-      keepNormalized.add(normalizeRef(this.activeImageOverride));
+      keepNormalized.add(this.normalizeImageRef(this.activeImageOverride));
     }
     const snapshots = await this.listSnapshots();
     for (const manifest of snapshots) {
       if (manifest.artifactType !== 'oci-image') continue;
       if (manifest.artifactRef.startsWith('hi0-snapshot:')) {
-        keepNormalized.add(normalizeRef(manifest.artifactRef));
+        keepNormalized.add(this.normalizeImageRef(manifest.artifactRef));
       }
       keepNormalized.add(`hi0-snapshot:${manifest.id.toLowerCase()}`);
     }
 
     const removed: string[] = [];
     for (const ref of candidates) {
-      const normalized = normalizeRef(ref);
+      const normalized = this.normalizeImageRef(ref);
       if (!normalized.startsWith('hi0-snapshot:') && !normalized.startsWith('hi0-rollback:')) {
         continue;
       }
@@ -3831,7 +3896,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       version: 1,
       runtime: this.runtime,
       vmName: this.vmName,
-      image: this.image,
+      image: this.getEffectiveImage(),
       cpus: this.cpus,
       memory: this.memory,
       shmSize: this.shmSize,
@@ -4200,7 +4265,12 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
 
   protected async restartGuestUnlocked(): Promise<void> {
     this.clearCachedStatus();
-    if (this.hasPendingQuotaChange()) {
+    await this.refreshEgressProxyEndpoint();
+    const persistedFingerprint = this.readPersistedContainerConfigFingerprint();
+    const hasConfigDrift =
+      persistedFingerprint !== null &&
+      persistedFingerprint !== this.computeContainerConfigFingerprint();
+    if (this.hasPendingQuotaChange() || hasConfigDrift) {
       await this.stopAndRemoveGuestUnlocked();
       await this.ensureGuestStartedUnlocked();
       return;
@@ -4554,7 +4624,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         `type=virtiofs,source=${folder.hostPath},target=/projects/${folder.mountName}${folder.readOnly ? ',readonly' : ''}`,
       );
     }
-    args.push(imageOverride ?? this.activeImageOverride ?? this.image);
+    args.push(imageOverride ?? this.getEffectiveImage());
     return args;
   }
 
@@ -4683,7 +4753,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     const performRollback = async (): Promise<void> => {
       if (finalized) return;
       finalized = true;
-      this.activeImageOverride = prevOverride;
+      this.setActiveImageOverride(prevOverride);
       this.cleanupLauncherSecretFile();
       this.clearPersistedContainerConfigFingerprint();
       this.invalidateContainerStateCache();
@@ -4718,9 +4788,11 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
       await this.stopAndRemoveGuestUnlocked();
       this.rotateLauncherToken();
       this.writeLauncherSecretFile();
+      await this.refreshEgressProxyEndpoint();
       this.activeImageOverride = imageRef;
       const createdFingerprint = this.computeContainerConfigFingerprint();
       await this.execContainerCli(this.buildContainerRunArgs(imageRef), 60_000);
+      this.setActiveImageOverride(imageRef);
       this.writePersistedContainerConfigFingerprint(createdFingerprint);
       this.invalidateContainerStateCache();
     } catch (err) {
@@ -4763,7 +4835,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
   }
 
   protected async removeSnapshotImageUnlocked(imageRef: string): Promise<void> {
-    if (this.activeImageOverride?.toLowerCase() === imageRef.toLowerCase()) {
+    if (this.isActiveImageRef(imageRef)) {
       return;
     }
     await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
@@ -4786,7 +4858,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
         // Ignore cleanup errors
       }
     }
-    if (this.activeImageOverride !== imageRef) {
+    if (!this.isActiveImageRef(imageRef)) {
       try {
         await this.execContainerCli(['image', 'rm', '--force', imageRef], 30_000);
       } catch {
