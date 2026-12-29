@@ -657,14 +657,6 @@
   box-shadow: var(--hi0-os-surface-shadow);
 }
 
-:root[data-hi0-shell='macos']:not([data-hi0-fullscreen='true']) .hi0-mission-band {
-  padding-top: 44px;
-}
-
-:root[data-hi0-shell='windows']:not([data-hi0-fullscreen='true']) .hi0-mission-band {
-  padding-top: calc(var(--hi0-win-caption-height) + 8px);
-}
-
 .hi0-mission-band__track {
   display: flex;
   align-items: flex-start;

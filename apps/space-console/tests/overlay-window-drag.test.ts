@@ -391,12 +391,7 @@ test('Artifact Workbench, Artifacts Library, and Mission Control mount OverlayDr
   );
   assert.match(
     missionCss,
-    /:root\[data-hi0-shell='macos'\]:not\(\[data-hi0-fullscreen='true'\]\)\s+\.hi0-mission-band\s*\{[^}]*padding-top:\s*44px;/s,
-    '.hi0-mission-band must reserve top drag clearance on macOS windowed mode',
-  );
-  assert.match(
-    missionCss,
-    /:root\[data-hi0-shell='windows'\]:not\(\[data-hi0-fullscreen='true'\]\)\s+\.hi0-mission-band\s*\{[^}]*padding-top:\s*calc\(var\(--hi0-win-caption-height\)\s*\+\s*8px\);/s,
-    '.hi0-mission-band must reserve top drag clearance on Windows windowed mode',
+    /\.hi0-mission-band\s*\{[^}]*padding:\s*calc\(20px\s*\+\s*var\(--hi0-shell-safe-top,\s*0px\)\)/s,
+    '.hi0-mission-band must reserve unified --hi0-shell-safe-top drag clearance across macOS and Windows windowed modes',
   );
 });
