@@ -1676,8 +1676,16 @@ test('Live captions strip <hidden> control tags and SpatialDeliverableCard rende
     '我为您调出棋盘，我们开始吧。',
   );
   assert.equal(
+    formatRollingLiveCaption('<hidden reason="asr">こん にち は \u3400 \u3401\n안녕 하세요 Apple 2026</hidden>'),
+    'こんにちは\u3400\u3401 안녕 하세요 Apple 2026',
+  );
+  assert.equal(
     normalizeLiveSpeechTranscript('我 为 您 调 出 棋 盘 <hidden> <noise>'),
     '我为您调出棋盘',
+  );
+  assert.equal(
+    normalizeLiveSpeechTranscript('<ctrl46 id="1">こん にち は \u3400 \u3401\n안녕 하세요   Apple 2026'),
+    'こんにちは\u3400\u3401\n안녕 하세요 Apple 2026',
   );
 
   resetSpatialDeliverableForTest();
