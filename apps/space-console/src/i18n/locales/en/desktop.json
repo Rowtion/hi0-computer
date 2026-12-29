@@ -764,6 +764,7 @@
   "artifactsLibrary.searchPlaceholder": "Search",
   "artifactsLibrary.empty": "No artifacts yet. Tell Hi0 what you want to create.",
   "artifactsLibrary.emptyFiltered": "No matching artifacts.",
+  "artifactsLibrary.clearFilters": "Clear filters",
   "artifactsLibrary.sharedBadge": "Live",
   "artifactsLibrary.copyLinkAria": "Copy share link",
   "artifactsLibrary.copied": "Copied",

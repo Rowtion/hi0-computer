@@ -4,6 +4,7 @@ import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { detectClientHostOs } from '../lib/host-platform';
 import { hubFetch } from '../lib/hub-auth';
 import { Button, ChromeButton, Input, useLiveAnnouncer } from '../ui';
 import {
@@ -71,6 +72,11 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const searchShortcut = useMemo(
+    () => (detectClientHostOs() === 'macos' ? '⌘F' : 'Ctrl+F'),
+    [],
+  );
+  const hasActiveFilters = query.trim().length > 0 || tab !== 'all';
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
@@ -198,7 +204,7 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
               />
               {!query ? (
                 <kbd className="hi0-artlib-search__kbd" aria-hidden="true">
-                  ⌘F
+                  {searchShortcut}
                 </kbd>
               ) : (
                 <ChromeButton
@@ -289,9 +295,49 @@ export const ArtifactsLibraryWindow = memo(function ArtifactsLibraryWindow({
           <div className="hi0-artlib-body">
             {filtered.length === 0 ? (
               <div className="hi0-artlib-empty" role="status" aria-live="polite">
-                {artifacts.length === 0
-                  ? t('artifactsLibrary.empty' as never)
-                  : t('artifactsLibrary.emptyFiltered' as never)}
+                <p className="hi0-artlib-empty__text">
+                  {artifacts.length === 0
+                    ? t('artifactsLibrary.empty' as never)
+                    : t('artifactsLibrary.emptyFiltered' as never)}
+                </p>
+                {artifacts.length === 0 ? (
+                  onCreateNew ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        onClose();
+                        onCreateNew();
+                      }}
+                    >
+                      <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+                      <span>{t('artifactsLibrary.newAction' as never)}</span>
+                    </Button>
+                  ) : null
+                ) : hasActiveFilters ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setQuery('');
+                      setTab('all');
+                    }}
+                  >
+                    <span>{t('artifactsLibrary.clearFilters' as never)}</span>
+                  </Button>
+                ) : onCreateNew ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => {
+                      onClose();
+                      onCreateNew();
+                    }}
+                  >
+                    <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+                    <span>{t('artifactsLibrary.newAction' as never)}</span>
+                  </Button>
+                ) : null}
               </div>
             ) : view === 'grid' ? (
               <div className="hi0-artlib-grid">

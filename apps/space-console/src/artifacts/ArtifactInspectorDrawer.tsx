@@ -36,6 +36,19 @@ import './artifact-shell.css';
 
 export type ArtifactInspectorTab = 'source' | 'diff' | 'comments' | 'db';
 
+const DIFF_LINE_CAP = 220;
+
+function formatAnchorDisplay(anchor?: ArtifactCommentAnchor | null): string | null {
+  if (!anchor) return null;
+  const label = anchor.label?.trim();
+  if (label && label !== 'region') return label;
+  const quote = anchor.quote?.trim();
+  if (quote) return quote.length > 48 ? `${quote.slice(0, 47)}…` : quote;
+  if (label) return label;
+  const selector = anchor.selector?.trim();
+  return selector || null;
+}
+
 export interface ArtifactInspectorDrawerProps {
   artifactId: string;
   activeVersion: number;
@@ -92,6 +105,7 @@ export function ArtifactInspectorDrawer({
   const [diffFrom, setDiffFrom] = useState<number>(Math.max(1, latestVer - 1));
   const [diffTo, setDiffTo] = useState<number>(latestVer);
   const [diffFiles, setDiffFiles] = useState<ArtifactDiffFile[]>([]);
+  const [expandedDiffPaths, setExpandedDiffPaths] = useState<Record<string, boolean>>({});
 
   // Comments state
   const [threads, setThreads] = useState<ArtifactCommentThread[]>([]);
@@ -121,6 +135,10 @@ export function ArtifactInspectorDrawer({
     setDiffTo(newest);
     setDiffFrom(Math.max(1, newest - 1));
   }, [versions, activeVersion]);
+
+  useEffect(() => {
+    setExpandedDiffPaths({});
+  }, [artifactId, diffFrom, diffTo]);
 
   const loadSources = useCallback(async () => {
     const res = await fetchArtifactSources(artifactId, activeVersion);
@@ -348,47 +366,71 @@ export function ArtifactInspectorDrawer({
                         <span>{file.path}</span>
                         <span>{file.status}</span>
                       </div>
-                      <div className="hi0-art-diff-lines">
-                        {(() => {
-                          const keep = new Uint8Array(file.lines.length);
-                          const ctx = 3;
-                          for (let i = 0; i < file.lines.length; i += 1) {
-                            if (file.lines[i]!.kind !== 'context') {
-                              const lo = Math.max(0, i - ctx);
-                              const hi = Math.min(file.lines.length - 1, i + ctx);
-                              for (let k = lo; k <= hi; k += 1) keep[k] = 1;
-                            }
+                      {(() => {
+                        const keep = new Uint8Array(file.lines.length);
+                        const ctx = 3;
+                        for (let i = 0; i < file.lines.length; i += 1) {
+                          if (file.lines[i]!.kind !== 'context') {
+                            const lo = Math.max(0, i - ctx);
+                            const hi = Math.min(file.lines.length - 1, i + ctx);
+                            for (let k = lo; k <= hi; k += 1) keep[k] = 1;
                           }
-                          const rendered: Array<
-                            | { type: 'gap'; key: string }
-                            | { type: 'line'; key: string; kind: 'context' | 'add' | 'del'; text: string }
-                          > = [];
-                          let skipping = false;
-                          for (let i = 0; i < file.lines.length && rendered.length < 220; i += 1) {
-                            if (!keep[i]) {
-                              if (!skipping && rendered.length > 0) {
-                                rendered.push({ type: 'gap', key: `gap-${i}` });
-                              }
-                              skipping = true;
-                              continue;
+                        }
+                        const allItems: Array<
+                          | { type: 'gap'; key: string }
+                          | { type: 'line'; key: string; kind: 'context' | 'add' | 'del'; text: string }
+                        > = [];
+                        let skipping = false;
+                        for (let i = 0; i < file.lines.length; i += 1) {
+                          if (!keep[i]) {
+                            if (!skipping && allItems.length > 0) {
+                              allItems.push({ type: 'gap', key: `gap-${i}` });
                             }
-                            skipping = false;
-                            const row = file.lines[i]!;
-                            rendered.push({ type: 'line', key: `l-${i}`, kind: row.kind, text: row.text });
+                            skipping = true;
+                            continue;
                           }
-                          return rendered.map((item) =>
-                            item.type === 'gap' ? (
-                              <div key={item.key} className="hi0-art-diff-line" data-kind="context">
-                                {'  ···'}
+                          skipping = false;
+                          const row = file.lines[i]!;
+                          allItems.push({ type: 'line', key: `l-${i}`, kind: row.kind, text: row.text });
+                        }
+                        const isExpanded = Boolean(expandedDiffPaths[file.path]);
+                        const hiddenCount =
+                          !isExpanded && allItems.length > DIFF_LINE_CAP
+                            ? allItems.length - DIFF_LINE_CAP
+                            : 0;
+                        const rendered = hiddenCount > 0 ? allItems.slice(0, DIFF_LINE_CAP) : allItems;
+                        return (
+                          <>
+                            <div className="hi0-art-diff-lines">
+                              {rendered.map((item) =>
+                                item.type === 'gap' ? (
+                                  <div key={item.key} className="hi0-art-diff-line" data-kind="context">
+                                    {'  ···'}
+                                  </div>
+                                ) : (
+                                  <div key={item.key} className="hi0-art-diff-line" data-kind={item.kind}>
+                                    {`${item.kind === 'add' ? '+' : item.kind === 'del' ? '-' : ' '} ${item.text}`}
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                            {hiddenCount > 0 ? (
+                              <div className="hi0-art-diff-truncated">
+                                <span>{t('artifact.diff.truncatedNotice', { count: hiddenCount })}</span>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  onClick={() =>
+                                    setExpandedDiffPaths((prev) => ({ ...prev, [file.path]: true }))
+                                  }
+                                >
+                                  {t('artifact.diff.showAll')}
+                                </Button>
                               </div>
-                            ) : (
-                              <div key={item.key} className="hi0-art-diff-line" data-kind={item.kind}>
-                                {`${item.kind === 'add' ? '+' : item.kind === 'del' ? '-' : ' '} ${item.text}`}
-                              </div>
-                            ),
-                          );
-                        })()}
-                      </div>
+                            ) : null}
+                          </>
+                        );
+                      })()}
                     </div>
                   ))
               )}
@@ -400,8 +442,8 @@ export function ArtifactInspectorDrawer({
           <>
             {pendingAnchor ? (
               <div className="hi0-art-anchor-pill">
-                <span>
-                  {`${t('artifact.comments.pinnedTarget')}: ${pendingAnchor.selector || pendingAnchor.label || 'region'}`}
+                <span title={pendingAnchor.selector}>
+                  {`${t('artifact.comments.pinnedTarget')}: ${formatAnchorDisplay(pendingAnchor) || 'region'}`}
                 </span>
                 {onClearPendingAnchor ? (
                   <ChromeButton
@@ -472,7 +514,10 @@ export function ArtifactInspectorDrawer({
                     {th.visitor ? (
                       <Badge tone="info" size="sm">{t('artifact.comments.visitorBadge')}</Badge>
                     ) : null}
-                    {th.anchor?.selector ? <span>{th.anchor.selector}</span> : null}
+                    {(() => {
+                      const anchorText = formatAnchorDisplay(th.anchor);
+                      return anchorText ? <span title={th.anchor?.selector}>{anchorText}</span> : null;
+                    })()}
                   </div>
                   {th.messages.map((m) => (
                     <div key={m.id} className="hi0-art-comment-body">
@@ -554,24 +599,37 @@ export function ArtifactInspectorDrawer({
                         <span>{doc.path}</span>
                         <div className="hi0-art-comment-actions">
                           {isEditing ? (
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              onClick={() => void handleSaveDbDoc(doc.path)}
-                            >
-                              {t('artifact.db.saveDoc')}
-                            </Button>
+                            <>
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                onClick={() => void handleSaveDbDoc(doc.path)}
+                              >
+                                {t('artifact.db.saveDoc')}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => {
+                                  setEditingDocPath(null);
+                                  setEditingDocJson('');
+                                  setDbError(null);
+                                }}
+                              >
+                                {t('artifact.db.cancelEdit')}
+                              </Button>
+                            </>
                           ) : (
                             <Button
                               size="sm"
-                              variant="ghost"
+                              variant="secondary"
                               onClick={() => {
                                 setEditingDocPath(doc.path);
                                 setEditingDocJson(JSON.stringify(doc.data, null, 2));
                                 setDbError(null);
                               }}
                             >
-                              {t('artifact.tabs.source')}
+                              {t('artifact.db.editDoc')}
                             </Button>
                           )}
                           <Button
