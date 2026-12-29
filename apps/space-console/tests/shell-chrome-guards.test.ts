@@ -354,7 +354,7 @@ test('Hi0WorkspaceStrip reserves companion sheet width on docked side, uses Colu
   const stripSrc = readFileSync(resolve(consoleRoot, 'src/managed-agent/Hi0WorkspaceStrip.tsx'), 'utf8');
   assert.match(stripSrc, /<Columns3\b/);
   assert.doesNotMatch(stripSrc, /\bLayoutGrid\b/);
-  assert.match(stripSrc, /<Tooltip content=\{t\('workspaceStrip\.overviewAria' as never\)\} side="bottom">/);
+  assert.match(stripSrc, /<Tooltip content=\{t\('workspaceStrip\.switchSpacesAria' as never\)\} side="bottom">/);
 
   const stripCss = readFileSync(resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'), 'utf8');
   assert.match(stripCss, /\.hi0-workspace-strip-host\[data-companion-open='true'\]\[data-companion-side='right'\]/);
