@@ -1793,3 +1793,56 @@
   line-height: 1.45;
   color: var(--md-sys-color-tertiary);
 }
+
+.hi0-macset__mcp-error-card,
+.hi0-macset__mcp-refresh-warning {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: color-mix(in srgb, var(--md-sys-color-error-container) 38%, transparent);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-error) 22%, transparent);
+}
+
+.hi0-macset__mcp-refresh-warning {
+  padding: 11px 14px;
+  align-items: center;
+}
+
+.hi0-macset__mcp-error-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hi0-macset__mcp-error-icon {
+  color: var(--md-sys-color-error);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.hi0-macset__mcp-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hi0-macset__mcp-error-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--md-sys-color-on-error-container);
+}
+
+.hi0-macset__mcp-error-desc {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--md-sys-color-on-surface-variant);
+}
