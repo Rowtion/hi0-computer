@@ -312,7 +312,7 @@ export function OverlayDialog({
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={modal}>
       <AnimatePresence>
         {open ? (
-          typeof document === "undefined" ? (
+          typeof document === "undefined" || !document.body ? (
             content
           ) : (
             <DialogPrimitive.Portal key="overlay-dialog" container={container} forceMount={forceMount}>

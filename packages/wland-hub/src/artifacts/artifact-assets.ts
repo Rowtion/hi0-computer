@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const ALLOWED_ASSET_MIME_TYPES: Readonly<Record<string, number>> = {
@@ -116,6 +117,19 @@ export class ArtifactAssetManager {
     if (!existsSync(idxPath)) return [];
     try {
       const parsed = JSON.parse(readFileSync(idxPath, 'utf8')) as Partial<PersistedAssetsIndex>;
+      return Array.isArray(parsed.assets) ? parsed.assets : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async readIndexAsync(artifactId: string): Promise<ArtifactAssetMeta[]> {
+    const dir = this.getArtifactDir(artifactId);
+    if (!dir) return [];
+    const idxPath = join(dir, 'blobs.json');
+    try {
+      const raw = await readFile(idxPath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<PersistedAssetsIndex>;
       return Array.isArray(parsed.assets) ? parsed.assets : [];
     } catch {
       return [];
@@ -273,6 +287,46 @@ export class ArtifactAssetManager {
 
     for (const artId of this.listArtifactIds()) {
       const hit = tryArtifact(artId);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  async resolveBlobAsync(
+    assetId: string,
+    restrictToArtifactId?: string,
+  ): Promise<{ artifactId: string; meta: ArtifactAssetMeta; absPath: string } | null> {
+    if (!isValidAssetId(assetId)) return null;
+    const tryArtifact = async (artId: string) => {
+      const dir = this.getArtifactDir(artId);
+      if (!dir) return null;
+      const index = await this.readIndexAsync(artId);
+      const meta = index.find((a) => a.id === assetId);
+      if (!meta) return null;
+      const absPath = join(dir, 'blobs', assetId);
+      try {
+        const st = await lstat(absPath);
+        if (!st.isFile() || st.isSymbolicLink()) return null;
+      } catch {
+        return null;
+      }
+      this.blobOwnerCache.set(assetId, artId);
+      return { artifactId: artId, meta, absPath };
+    };
+
+    if (restrictToArtifactId) {
+      return tryArtifact(restrictToArtifactId);
+    }
+
+    const cached = this.blobOwnerCache.get(assetId);
+    if (cached) {
+      const hit = await tryArtifact(cached);
+      if (hit) return hit;
+      this.blobOwnerCache.delete(assetId);
+    }
+
+    for (const artId of this.listArtifactIds()) {
+      const hit = await tryArtifact(artId);
       if (hit) return hit;
     }
     return null;

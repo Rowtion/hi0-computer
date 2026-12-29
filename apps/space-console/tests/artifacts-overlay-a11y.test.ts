@@ -177,12 +177,12 @@ test('Artifacts overlays adopt OverlayDialog, InertLayer, .hi0-focus-ring-within
   assert.match(librarySrc, /hi0-artlib-search hi0-focus-ring-within/);
   assert.doesNotMatch(
     libraryCss,
-    /\.hi0-artlib-search\s+input:focus-visible[\s\S]*?outline:\s*none/,
+    /\.hi0-artlib-search\s+input:focus-visible[^{]*\{[^}]*outline:\s*none/,
     'artifacts-library-window.css must not strip outline on input:focus-visible',
   );
   assert.doesNotMatch(
     libraryCss,
-    /\.hi0-artlib-search\s+input:focus-visible[\s\S]*?box-shadow:\s*none/,
+    /\.hi0-artlib-search\s+input:focus-visible[^{]*\{[^}]*box-shadow:\s*none/,
     'artifacts-library-window.css must not strip box-shadow on input:focus-visible',
   );
 
@@ -221,12 +221,14 @@ import { LazyMotion, domAnimation } from 'motion/react';
 import '/src/styles/generated-tokens.css';
 import '/src/styles/tokens.css';
 import '/src/styles/global.css';
-import { I18nProvider } from '/src/i18n/index.tsx';
+import { I18nProvider, setLocale } from '/src/i18n/index.tsx';
 import { InertLayer } from '/src/ui/index.tsx';
 import { ArtifactsLibraryWindow } from '/src/artifacts/ArtifactsLibraryWindow.tsx';
 import { ArtifactWorkbenchOverlay } from '/src/artifacts/ArtifactWorkbenchOverlay.tsx';
 import { ArtifactInspectorDrawer } from '/src/artifacts/ArtifactInspectorDrawer.tsx';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '/src/lib/escape-stack.ts';
+
+setLocale('en');
 
 // Stub hub API fetches used by ArtifactWorkbenchOverlay / ArtifactInspectorDrawer / ArtifactLanShareDialog
 const origFetch = window.fetch.bind(window);
@@ -460,6 +462,7 @@ createRoot(document.getElementById('root')).render(<Harness />);
       chromeBin,
       [
         '--headless=new',
+        '--lang=en-US',
         '--no-sandbox',
         '--disable-gpu',
         '--disable-dev-shm-usage',
@@ -696,7 +699,8 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(afterOrbEscape.orbExpanded, false);
 
     // ── 4. Overlay-mode ArtifactInspectorDrawer + InertLayer on .hi0-art-viewport-canvas ──
-    await cdp.eval(`document.querySelector('.hi0-art-menu-trigger').click()`);
+    await cdp.eval(`document.querySelector('.hi0-art-menu-trigger').focus()`);
+    await cdp.pressKey('Enter');
     await waitFor(
       () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-art-menu-popover'))`),
       Boolean,
@@ -761,7 +765,8 @@ createRoot(document.getElementById('root')).render(<Harness />);
     assert.equal(afterInspectorEscape.focusOnMenuTrigger, true);
 
     // ── 5. Nested ArtifactLanShareDialog dismisses before Workbench without dropping focus to body ──
-    await cdp.eval(`document.querySelector('.hi0-art-menu-trigger').click()`);
+    await cdp.eval(`document.querySelector('.hi0-art-menu-trigger').focus()`);
+    await cdp.pressKey('Enter');
     await waitFor(
       () => cdp!.eval<boolean>(`Boolean(document.querySelector('.hi0-art-menu-popover'))`),
       Boolean,
