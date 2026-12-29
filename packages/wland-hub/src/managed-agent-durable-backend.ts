@@ -959,6 +959,9 @@ export function createDurableManagedAgentBackend(
       const compactionMode =
         reason === 'content_blocked' ? 'sanitized_content_blocked' : 'standard';
       const latestPriorSeq = priorMessages[priorMessages.length - 1]!.seq;
+      if (compactionMode !== 'standard') {
+        preCompactor.invalidate(sessionId);
+      }
       let summaryResult =
         compactionMode === 'standard'
           ? (await preCompactor.takeReady(sessionId, latestPriorSeq)).result
@@ -982,6 +985,7 @@ export function createDurableManagedAgentBackend(
         compactionSummary: summaryResult.summary,
         compactedThroughSeq: summaryResult.compactedThroughSeq,
       });
+      preCompactor.invalidate(sessionId);
       const effectiveSummary = rotatedCtx?.compactionSummary ?? summaryResult.summary;
       const refreshedInstructions = composeSessionInstructions(sessionId, {
         fxSessionId: nextFxSessionId,
@@ -1403,6 +1407,7 @@ export function createDurableManagedAgentBackend(
       if (!store.getSession(sessionId)) {
         existingSessionIds.delete(sessionId);
         pinnedUserContextBySession.delete(sessionId);
+        preCompactor.invalidate(sessionId);
         const released = turnState.releaseSession(sessionId);
         if (released.wasActive) {
           factoryCtx.onTurnFinished({
@@ -1414,10 +1419,12 @@ export function createDurableManagedAgentBackend(
       }
       existingSessionIds.delete(sessionId);
       pinnedUserContextBySession.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       await fxDriver.cancelSession(sessionId);
       const released = turnState.releaseSession(sessionId);
       const deleted = store.deleteSession(sessionId);
       existingSessionIds.delete(sessionId);
+      preCompactor.invalidate(sessionId);
       if (released.wasActive) {
         factoryCtx.onTurnFinished({
           sessionId,
