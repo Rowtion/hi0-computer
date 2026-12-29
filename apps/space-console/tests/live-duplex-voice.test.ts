@@ -2963,6 +2963,362 @@ test('LoopbackWebRtcPcmSink parallelizes WebRTC loopback and AudioWorklet setup,
   }
 });
 
+test('LoopbackWebRtcPcmSink falls back after sustained disconnected grace period, cancels on transient recovery, handles connectionState failures, and clears timer on dispose', async () => {
+  const { LoopbackWebRtcPcmSink } = await import('../src/managed-agent/live-audio-output');
+
+  const g = globalThis as unknown as {
+    AudioWorkletNode?: unknown;
+    RTCPeerConnection?: unknown;
+    document?: unknown;
+    MediaStream?: unknown;
+  };
+  const prevAudioWorkletNode = g.AudioWorkletNode;
+  const prevRtcPeerConnection = g.RTCPeerConnection;
+  const prevDocument = g.document;
+  const prevMediaStream = g.MediaStream;
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  interface MockAudioEl {
+    autoplay: boolean;
+    playsInline?: boolean;
+    muted: boolean;
+    volume: number;
+    srcObject: unknown;
+    style: Record<string, string>;
+    paused: boolean;
+    removed: boolean;
+    setAttribute: (k: string, v: string) => void;
+    play: () => Promise<void>;
+    pause: () => void;
+    remove: () => void;
+  }
+
+  interface MockPcInstance {
+    signalingState: string;
+    iceConnectionState: string;
+    connectionState: string;
+    closed: boolean;
+    onicecandidate: ((ev: { candidate: unknown }) => void) | null;
+    oniceconnectionstatechange: (() => void) | null;
+    onconnectionstatechange: (() => void) | null;
+    ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null;
+    addTrack: (track: unknown, stream: unknown) => void;
+    createOffer: () => Promise<{ type: string; sdp: string }>;
+    createAnswer: () => Promise<{ type: string; sdp: string }>;
+    setLocalDescription: (desc: unknown) => Promise<void>;
+    setRemoteDescription: (desc: { type?: string }) => Promise<void>;
+    addIceCandidate: (cand: unknown) => Promise<void>;
+    close: () => void;
+  }
+
+  const createConnectedLoopback = async (graceMs = 60) => {
+    const createdPcs: MockPcInstance[] = [];
+    const createdAudioEls: MockAudioEl[] = [];
+    const analyserConnections: unknown[] = [];
+    let stoppedTracks = 0;
+
+    const destination = { kind: 'ctx.destination' };
+    const mediaTrack = {
+      kind: 'audio',
+      stopped: false,
+      stop: () => {
+        if (!mediaTrack.stopped) {
+          mediaTrack.stopped = true;
+          stoppedTracks += 1;
+        }
+      },
+    };
+    const mediaDest = {
+      kind: 'mediaDest',
+      stream: {
+        getAudioTracks: () => [mediaTrack],
+        getTracks: () => [mediaTrack],
+      },
+    };
+
+    const rawCtx = {
+      state: 'running' as AudioContextState,
+      currentTime: 1.0,
+      destination,
+      audioWorklet: {
+        addModule: async () => undefined,
+      },
+      resume: async () => undefined,
+      createMediaStreamDestination: () => mediaDest,
+      createGain: () => ({
+        gain: { value: 1.0, setTargetAtTime: () => undefined },
+        connect: () => undefined,
+        disconnect: () => undefined,
+      }),
+      createAnalyser: () => ({
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        connect: (target: unknown) => {
+          analyserConnections.push(target);
+        },
+        disconnect: () => undefined,
+        getFloatTimeDomainData: (arr: Float32Array) => arr.fill(0),
+      }),
+      createBuffer: (_ch: number, len: number, rate: number) => {
+        const data = new Float32Array(len);
+        return { duration: len / rate, getChannelData: () => data };
+      },
+      createBufferSource: () => ({
+        buffer: null as { duration: number; getChannelData: () => Float32Array } | null,
+        onended: null as (() => void) | null,
+        connect: () => undefined,
+        disconnect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+      }),
+    };
+
+    g.document = {
+      body: {
+        appendChild: (el: MockAudioEl) => el,
+      },
+      createElement: () => {
+        const el: MockAudioEl = {
+          autoplay: false,
+          muted: false,
+          volume: 1,
+          srcObject: null,
+          style: {},
+          paused: false,
+          removed: false,
+          setAttribute: () => undefined,
+          play: async () => undefined,
+          pause: () => {
+            el.paused = true;
+          },
+          remove: () => {
+            el.removed = true;
+          },
+        };
+        createdAudioEls.push(el);
+        return el;
+      },
+    };
+
+    g.MediaStream = class MockMediaStream {
+      tracks: unknown[];
+      constructor(tracks: unknown[] = []) {
+        this.tracks = tracks;
+      }
+    };
+
+    let resolveSdpReady!: () => void;
+    const sdpReady = new Promise<void>((resolve) => {
+      resolveSdpReady = resolve;
+    });
+
+    g.RTCPeerConnection = class MockRTCPeerConnection implements MockPcInstance {
+      signalingState = 'stable';
+      iceConnectionState = 'new';
+      connectionState = 'new';
+      closed = false;
+      onicecandidate: ((ev: { candidate: unknown }) => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      ontrack: ((ev: { track: unknown; streams?: unknown[] }) => void) | null = null;
+
+      constructor() {
+        createdPcs.push(this);
+      }
+      addTrack() {}
+      async createOffer() {
+        return { type: 'offer', sdp: 'v=0' };
+      }
+      async createAnswer() {
+        return { type: 'answer', sdp: 'v=0' };
+      }
+      async setLocalDescription() {}
+      async setRemoteDescription(desc: { type?: string }) {
+        if (desc?.type === 'answer') {
+          resolveSdpReady();
+        }
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+        this.signalingState = 'closed';
+        this.iceConnectionState = 'closed';
+        this.connectionState = 'closed';
+      }
+    };
+
+    g.AudioWorkletNode = class MockAudioWorkletNode {
+      port = {
+        onmessage: null as ((ev: MessageEvent) => void) | null,
+        postMessage: () => undefined,
+      };
+      connect() {}
+      disconnect() {}
+    };
+
+    const sink = new LoopbackWebRtcPcmSink({
+      audioCtx: rawCtx as unknown as AudioContext,
+      initialVolume: 0.8,
+      iceDisconnectedGraceMs: graceMs,
+    });
+    const initPromise = sink.init();
+    await sdpReady;
+
+    const [pc1, pc2] = createdPcs;
+    assert.ok(pc1 && pc2, 'both loopback RTCPeerConnections must exist');
+    pc2.ontrack?.({ track: mediaTrack, streams: [mediaDest.stream] });
+    pc1.iceConnectionState = 'connected';
+    pc2.iceConnectionState = 'connected';
+    pc1.connectionState = 'connected';
+    pc2.connectionState = 'connected';
+    pc1.oniceconnectionstatechange?.();
+
+    const route = await initPromise;
+    assert.equal(route, 'webrtc_loopback');
+    assert.equal(sink.route, 'webrtc_loopback');
+    assert.deepEqual(analyserConnections, [mediaDest]);
+
+    return {
+      sink,
+      pc1,
+      pc2,
+      createdAudioEls,
+      analyserConnections,
+      mediaDest,
+      destination,
+      getStoppedTracks: () => stoppedTracks,
+    };
+  };
+
+  try {
+    // 1. Sustained `disconnected` state promotes to `direct_destination` after the grace window
+    {
+      const h = await createConnectedLoopback(60);
+      h.pc1.iceConnectionState = 'disconnected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      // Still on webrtc_loopback before grace window elapses
+      assert.equal(h.sink.route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+
+      await sleep(110);
+
+      assert.equal(h.sink.route, 'direct_destination');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      assert.equal(h.pc1.closed, true);
+      assert.equal(h.pc2.closed, true);
+      assert.equal(h.pc1.oniceconnectionstatechange, null);
+      assert.equal(h.pc1.onconnectionstatechange, null);
+      assert.equal(h.pc2.oniceconnectionstatechange, null);
+      assert.equal(h.pc2.onconnectionstatechange, null);
+      assert.equal(h.createdAudioEls[0]!.removed, true);
+      assert.equal(h.getStoppedTracks(), 1);
+      h.sink.dispose();
+    }
+
+    // 2. Transient `disconnected` recovery on both peers cancels the timer and preserves `webrtc_loopback`
+    {
+      const h = await createConnectedLoopback(80);
+      h.pc2.iceConnectionState = 'disconnected';
+      h.pc2.oniceconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      await sleep(25);
+      h.pc2.iceConnectionState = 'completed';
+      h.pc2.oniceconnectionstatechange?.();
+
+      await sleep(110);
+      assert.equal(h.sink.route, 'webrtc_loopback');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest]);
+      assert.equal(h.pc1.closed, false);
+      assert.equal(h.pc2.closed, false);
+      h.sink.dispose();
+    }
+
+    // 3. Partial recovery (pc1 recovers while pc2 remains disconnected) does NOT cancel fallback
+    {
+      const h = await createConnectedLoopback(70);
+      h.pc1.iceConnectionState = 'disconnected';
+      h.pc2.connectionState = 'disconnected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      await sleep(20);
+      h.pc1.iceConnectionState = 'connected';
+      h.pc1.oniceconnectionstatechange?.();
+
+      await sleep(100);
+      assert.equal(h.sink.route, 'direct_destination');
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      h.sink.dispose();
+    }
+
+    // 4. Immediate fallback when `connectionState` enters `failed` or `closed`
+    for (const terminalState of ['failed', 'closed'] as const) {
+      const h = await createConnectedLoopback(200);
+      // Start a disconnected timer first, then immediately fail/close via connectionState
+      h.pc1.connectionState = 'disconnected';
+      h.pc1.onconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      h.pc2.connectionState = terminalState;
+      h.pc2.onconnectionstatechange?.();
+
+      assert.equal(
+        h.sink.route,
+        'direct_destination',
+        `connectionState=${terminalState} must promote immediately without waiting for grace timer`,
+      );
+      assert.deepEqual(h.analyserConnections, [h.mediaDest, h.destination]);
+      assert.equal(h.pc1.closed, true);
+      assert.equal(h.pc2.closed, true);
+      h.sink.dispose();
+    }
+
+    // 5. `dispose()` cancels pending disconnect grace timer and never reconnects analyser to destination
+    {
+      const h = await createConnectedLoopback(60);
+      h.pc1.connectionState = 'disconnected';
+      h.pc1.onconnectionstatechange?.();
+      assert.equal(h.sink.route, 'webrtc_loopback');
+
+      h.sink.dispose();
+      assert.equal(h.pc1.oniceconnectionstatechange, null);
+      assert.equal(h.pc1.onconnectionstatechange, null);
+      assert.equal(h.pc2.oniceconnectionstatechange, null);
+      assert.equal(h.pc2.onconnectionstatechange, null);
+
+      await sleep(110);
+      assert.deepEqual(
+        h.analyserConnections,
+        [h.mediaDest],
+        'disposed sink must not promote to direct_destination after grace timer window',
+      );
+    }
+  } finally {
+    if (prevAudioWorkletNode === undefined) {
+      delete g.AudioWorkletNode;
+    } else {
+      g.AudioWorkletNode = prevAudioWorkletNode;
+    }
+    if (prevRtcPeerConnection === undefined) {
+      delete g.RTCPeerConnection;
+    } else {
+      g.RTCPeerConnection = prevRtcPeerConnection;
+    }
+    if (prevDocument === undefined) {
+      delete g.document;
+    } else {
+      g.document = prevDocument;
+    }
+    if (prevMediaStream === undefined) {
+      delete g.MediaStream;
+    } else {
+      g.MediaStream = prevMediaStream;
+    }
+  }
+});
+
 test('useLiveDuplexVoice assigns fallbackSinkRef after sink.init() and clears preSinkOutputQueueRef on audio.barge_in', async () => {
   const { readFileSync } = await import('node:fs');
   const { resolve } = await import('node:path');
