@@ -102,6 +102,8 @@ const VALID_SESSION_STATUSES = new Set<string>(MANAGED_SESSION_STATUSES);
 const VALID_TASK_PRIORITIES = new Set<string>(MANAGED_TASK_PRIORITIES);
 const FTS5_ROWID_MIGRATION_KEY = 'fts5_rowid_seq_version';
 const FTS5_ROWID_MIGRATION_VERSION = '1';
+const EPOCH_COUNTERS_MIGRATION_KEY = 'epoch_counters_materialized_version';
+const EPOCH_COUNTERS_MIGRATION_VERSION = '1';
 
 const PRIORITY_ORDER_SQL =
   "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END";
@@ -400,6 +402,17 @@ const SESSION_SELECT_COLUMNS = `id, agent_id, title, status, provider, model,
 const MESSAGE_SELECT_COLUMNS = `seq, id, session_id, role, text, thought, mode, is_sidecar,
   query_id, linked_session_id, channel, tool_traces_json, usage_json, estimated_cost_usd, stop_reason, created_at`;
 
+export interface ManagedSessionFxMetadata {
+  sessionId: string;
+  fxSessionId: string;
+  compactionSummary: string | null;
+  compactionCount: number;
+  compactedThroughSeq: number;
+  fxEpochStartedAt: number;
+  lastTurnPromptTokens: number;
+  updatedAt: number;
+}
+
 export interface ManagedSessionFxContext {
   sessionId: string;
   fxSessionId: string;
@@ -423,6 +436,31 @@ const IMAGE_BEARING_TOOL_NAMES = new Set<string>([
   'hi0_execute',
   'hi0_artifact_check',
 ]);
+
+function countImageStepsFromTraces(traces: unknown): number {
+  if (!Array.isArray(traces)) return 0;
+  let count = 0;
+  for (const tr of traces) {
+    if (!tr || typeof tr !== 'object') continue;
+    const trace = tr as { toolName?: unknown; screenshots?: unknown };
+    if (
+      (Array.isArray(trace.screenshots) && trace.screenshots.length > 0) ||
+      (typeof trace.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(trace.toolName))
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countImageStepsFromJson(toolTracesJson: string | null): number {
+  if (!toolTracesJson) return 0;
+  try {
+    return countImageStepsFromTraces(JSON.parse(toolTracesJson));
+  } catch {
+    return 0;
+  }
+}
 
 interface EventRow {
   seq: number;
@@ -464,8 +502,12 @@ export class ManagedSessionStore {
   private readonly deltaCoalesceMaxBytes: number;
   private readonly maxPendingDeltaBytes: number;
   private readonly stmtGetSession: StatementSync;
+  private readonly stmtGetFxSessionMetadata: StatementSync;
+  private readonly stmtGetFxSessionContext: StatementSync;
   private readonly stmtInsertEvent: StatementSync;
   private readonly stmtListRecentMessages: StatementSync;
+  private readonly stmtFindDeltaPruneCutoff: StatementSync;
+  private readonly stmtDeleteSupersededDeltas: StatementSync;
   private rawSecretsCache: string[] | null = null;
   private rawSecretsVolatileCache: { secrets: string[]; expiresAt: number } | null = null;
   private txCounter = 0;
@@ -514,6 +556,21 @@ export class ManagedSessionStore {
        FROM managed_sessions
        WHERE id = ?`,
     );
+    this.stmtGetFxSessionMetadata = this.db.prepare(
+      `SELECT id, fx_session_id, compaction_summary, compaction_count,
+              compacted_through_seq, fx_epoch_started_at, last_turn_prompt_tokens,
+              created_at, updated_at
+       FROM managed_sessions
+       WHERE id = ?`,
+    );
+    this.stmtGetFxSessionContext = this.db.prepare(
+      `SELECT id, fx_session_id, compaction_summary, compaction_count,
+              compacted_through_seq, fx_epoch_started_at, last_turn_prompt_tokens,
+              epoch_turn_count, epoch_image_step_count, epoch_last_msg_at,
+              created_at, updated_at
+       FROM managed_sessions
+       WHERE id = ?`,
+    );
     this.stmtInsertEvent = this.db.prepare(
       `INSERT INTO managed_events (session_id, type, payload_json, timestamp)
        VALUES (?, ?, ?, ?)`,
@@ -525,7 +582,22 @@ export class ManagedSessionStore {
        ORDER BY seq DESC
        LIMIT ?`,
     );
+    this.stmtFindDeltaPruneCutoff = this.db.prepare(
+      `SELECT seq
+       FROM managed_events
+       WHERE session_id = ?
+         AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+       ORDER BY seq DESC
+       LIMIT 1 OFFSET 200`,
+    );
+    this.stmtDeleteSupersededDeltas = this.db.prepare(
+      `DELETE FROM managed_events
+       WHERE session_id = ?
+         AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
+         AND seq <= ?`,
+    );
     this.backfillMessageSearchIndex();
+    this.backfillEpochCounters();
     this.seedDefaultAgentBlueprint();
     this.hydrateCachedExternalCatalog();
     this.migrateLegacyPlaintextSecrets();
@@ -623,6 +695,7 @@ export class ManagedSessionStore {
         linked_session_id TEXT,
         channel TEXT,
         tool_traces_json TEXT,
+        image_step_count INTEGER NOT NULL DEFAULT 0,
         usage_json TEXT,
         estimated_cost_usd REAL,
         stop_reason TEXT,
@@ -642,6 +715,10 @@ export class ManagedSessionStore {
 
       CREATE INDEX IF NOT EXISTS idx_managed_events_session_seq
         ON managed_events (session_id, seq ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_managed_events_session_delta_seq
+        ON managed_events (session_id, seq DESC)
+        WHERE type IN ('text.delta', 'thought.delta', 'sidecar.delta');
 
       CREATE TABLE IF NOT EXISTS managed_task_schedules (
         id TEXT PRIMARY KEY,
@@ -762,6 +839,9 @@ export class ManagedSessionStore {
       ['desktop_slot', 'INTEGER'],
       ['parent_session_id', 'TEXT'],
       ['desktop_closed_at', 'INTEGER'],
+      ['epoch_turn_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['epoch_image_step_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['epoch_last_msg_at', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colType] of addSessCols) {
       if (!existingSessCols.has(colName)) {
@@ -785,12 +865,79 @@ export class ManagedSessionStore {
       ['channel', 'TEXT'],
       ['usage_json', 'TEXT'],
       ['estimated_cost_usd', 'REAL'],
+      ['image_step_count', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     for (const [colName, colType] of addMsgCols) {
       if (!existingMsgCols.has(colName)) {
         this.db.exec(`ALTER TABLE managed_messages ADD COLUMN ${colName} ${colType}`);
       }
     }
+  }
+
+  private backfillEpochCounters(): void {
+    if (this.getSetting(EPOCH_COUNTERS_MIGRATION_KEY) === EPOCH_COUNTERS_MIGRATION_VERSION) {
+      return;
+    }
+
+    this.runInSavepoint(() => {
+      const traceRows = this.db
+        .prepare(
+          `SELECT seq, tool_traces_json
+           FROM managed_messages
+           WHERE tool_traces_json IS NOT NULL`,
+        )
+        .all() as Array<{ seq: number; tool_traces_json: string }>;
+
+      const updateMsg = this.db.prepare(
+        `UPDATE managed_messages
+         SET image_step_count = ?
+         WHERE seq = ?`,
+      );
+      for (const row of traceRows) {
+        const count = countImageStepsFromJson(row.tool_traces_json);
+        if (count > 0) {
+          updateMsg.run(count, row.seq);
+        }
+      }
+
+      const aggRows = this.db
+        .prepare(
+          `SELECT
+             s.id AS session_id,
+             COALESCE(SUM(CASE WHEN m.seq IS NOT NULL AND COALESCE(m.is_sidecar, 0) = 0 AND m.role = 'user' THEN 1 ELSE 0 END), 0) AS epoch_turn_count,
+             COALESCE(SUM(CASE WHEN m.seq IS NOT NULL AND COALESCE(m.is_sidecar, 0) = 0 THEN m.image_step_count ELSE 0 END), 0) AS epoch_image_step_count,
+             COALESCE(MAX(m.created_at), 0) AS epoch_last_msg_at
+           FROM managed_sessions s
+           LEFT JOIN managed_messages m
+             ON m.session_id = s.id
+            AND m.seq > COALESCE(s.compacted_through_seq, 0)
+           GROUP BY s.id`,
+        )
+        .all() as Array<{
+        session_id: string;
+        epoch_turn_count: number;
+        epoch_image_step_count: number;
+        epoch_last_msg_at: number;
+      }>;
+
+      const updateSess = this.db.prepare(
+        `UPDATE managed_sessions
+         SET epoch_turn_count = ?,
+             epoch_image_step_count = ?,
+             epoch_last_msg_at = ?
+         WHERE id = ?`,
+      );
+      for (const row of aggRows) {
+        updateSess.run(
+          Number(row.epoch_turn_count ?? 0),
+          Number(row.epoch_image_step_count ?? 0),
+          Number(row.epoch_last_msg_at ?? 0),
+          row.session_id,
+        );
+      }
+
+      this.setSetting(EPOCH_COUNTERS_MIGRATION_KEY, EPOCH_COUNTERS_MIGRATION_VERSION);
+    });
   }
 
   private backfillMessageSearchIndex(): void {
@@ -2913,6 +3060,7 @@ export class ManagedSessionStore {
     const toolTracesJson = input.toolTraces
       ? JSON.stringify(this.scrubStructured(input.toolTraces))
       : null;
+    const imageStepCount = countImageStepsFromTraces(input.toolTraces);
     const normalizedUsage = normalizeTurnUsage(input.usage);
     const usageJson = normalizedUsage ? JSON.stringify(normalizedUsage) : null;
     const estimatedCostUsd =
@@ -2924,8 +3072,10 @@ export class ManagedSessionStore {
 
     this.runInSavepoint(() => {
       const session = this.db
-        .prepare('SELECT id, title FROM managed_sessions WHERE id = ?')
-        .get(input.sessionId) as { id: string; title: string } | undefined;
+        .prepare('SELECT id, title, compacted_through_seq FROM managed_sessions WHERE id = ?')
+        .get(input.sessionId) as
+        | { id: string; title: string; compacted_through_seq: number | null }
+        | undefined;
 
       if (!session) {
         throw new Error(`Managed session "${input.sessionId}" not found`);
@@ -2935,8 +3085,8 @@ export class ManagedSessionStore {
         .prepare(
           `INSERT INTO managed_messages (
             id, session_id, role, text, thought, mode, is_sidecar, query_id, linked_session_id, channel, tool_traces_json,
-            usage_json, estimated_cost_usd, stop_reason, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            image_step_count, usage_json, estimated_cost_usd, stop_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -2950,16 +3100,23 @@ export class ManagedSessionStore {
           linkedSessionId,
           channel,
           toolTracesJson,
+          imageStepCount,
           usageJson,
           estimatedCostUsd,
           input.stopReason ?? null,
           now,
         );
 
+      const msgSeq = Number(insertRes.lastInsertRowid);
+      const compactedThroughSeq = Math.max(0, Number(session.compacted_through_seq ?? 0));
+      const inActiveEpoch = msgSeq > compactedThroughSeq;
+      const turnDelta = inActiveEpoch && !isSidecar && input.role === 'user' ? 1 : 0;
+      const imageStepDelta = inActiveEpoch && !isSidecar ? imageStepCount : 0;
+      const epochMsgAt = inActiveEpoch ? now : 0;
+
       if (!isSidecar && this.fts5Enabled) {
         const indexed = tokenizeForCjkFts(safeText);
         if (indexed) {
-          const msgSeq = Number(insertRes.lastInsertRowid);
           this.db
             .prepare(
               `INSERT INTO managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
@@ -2985,10 +3142,23 @@ export class ManagedSessionStore {
             `UPDATE managed_sessions
              SET title = ?,
                  last_message_preview = COALESCE(?, last_message_preview),
-                 updated_at = ?
+                 updated_at = ?,
+                 epoch_turn_count = COALESCE(epoch_turn_count, 0) + ?,
+                 epoch_image_step_count = COALESCE(epoch_image_step_count, 0) + ?,
+                 epoch_last_msg_at = MAX(COALESCE(epoch_last_msg_at, 0), ?)
              WHERE id = ?`,
           )
-          .run(nextTitle, preview || null, now, input.sessionId);
+          .run(nextTitle, preview || null, now, turnDelta, imageStepDelta, epochMsgAt, input.sessionId);
+      } else if (inActiveEpoch) {
+        this.db
+          .prepare(
+            `UPDATE managed_sessions
+             SET epoch_turn_count = COALESCE(epoch_turn_count, 0) + ?,
+                 epoch_image_step_count = COALESCE(epoch_image_step_count, 0) + ?,
+                 epoch_last_msg_at = MAX(COALESCE(epoch_last_msg_at, 0), ?)
+             WHERE id = ?`,
+          )
+          .run(turnDelta, imageStepDelta, epochMsgAt, input.sessionId);
       }
     });
 
@@ -3059,16 +3229,8 @@ export class ManagedSessionStore {
     }));
   }
 
-  getFxSessionContext(sessionId: string): ManagedSessionFxContext | null {
-    const row = this.db
-      .prepare(
-        `SELECT id, fx_session_id, compaction_summary, compaction_count,
-                compacted_through_seq, fx_epoch_started_at, last_turn_prompt_tokens,
-                created_at, updated_at
-         FROM managed_sessions
-         WHERE id = ?`,
-      )
-      .get(sessionId) as
+  getFxSessionMetadata(sessionId: string): ManagedSessionFxMetadata | null {
+    const row = this.stmtGetFxSessionMetadata.get(sessionId) as
       | {
           id: string;
           fx_session_id: string | null;
@@ -3084,52 +3246,40 @@ export class ManagedSessionStore {
 
     if (!row) return null;
 
-    const compactedThroughSeq = Math.max(0, Number(row.compacted_through_seq ?? 0));
-    const msgRows = this.db
-      .prepare(
-        `SELECT role, is_sidecar, tool_traces_json, created_at
-         FROM managed_messages
-         WHERE session_id = ? AND seq > ?
-         ORDER BY seq ASC`,
-      )
-      .all(sessionId, compactedThroughSeq) as Array<{
-      role: string;
-      is_sidecar: number | null;
-      tool_traces_json: string | null;
-      created_at: number;
-    }>;
+    return {
+      sessionId: row.id,
+      fxSessionId: row.fx_session_id?.trim() || row.id,
+      compactionSummary: row.compaction_summary?.trim() || null,
+      compactionCount: Math.max(0, Number(row.compaction_count ?? 0)),
+      compactedThroughSeq: Math.max(0, Number(row.compacted_through_seq ?? 0)),
+      fxEpochStartedAt: Number(row.fx_epoch_started_at ?? row.created_at),
+      lastTurnPromptTokens: Math.max(0, Number(row.last_turn_prompt_tokens ?? 0)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
 
-    let epochTurnCount = 0;
-    let epochImageStepCount = 0;
-    let lastMsgAt = 0;
-
-    for (const m of msgRows) {
-      if (m.created_at > lastMsgAt) lastMsgAt = m.created_at;
-      if (m.is_sidecar === 1) continue;
-      if (m.role === 'user') {
-        epochTurnCount += 1;
-      }
-      if (m.tool_traces_json) {
-        try {
-          const traces = JSON.parse(m.tool_traces_json) as Array<{
-            toolName?: string;
-            screenshots?: unknown[];
-          }>;
-          if (Array.isArray(traces)) {
-            for (const tr of traces) {
-              if (
-                (Array.isArray(tr.screenshots) && tr.screenshots.length > 0) ||
-                (typeof tr.toolName === 'string' && IMAGE_BEARING_TOOL_NAMES.has(tr.toolName))
-              ) {
-                epochImageStepCount += 1;
-              }
-            }
-          }
-        } catch {
-          // Ignore malformed JSON
+  getFxSessionContext(sessionId: string): ManagedSessionFxContext | null {
+    const row = this.stmtGetFxSessionContext.get(sessionId) as
+      | {
+          id: string;
+          fx_session_id: string | null;
+          compaction_summary: string | null;
+          compaction_count: number | null;
+          compacted_through_seq: number | null;
+          fx_epoch_started_at: number | null;
+          last_turn_prompt_tokens: number | null;
+          epoch_turn_count: number | null;
+          epoch_image_step_count: number | null;
+          epoch_last_msg_at: number | null;
+          created_at: number;
+          updated_at: number;
         }
-      }
-    }
+      | undefined;
+
+    if (!row) return null;
+
+    const compactedThroughSeq = Math.max(0, Number(row.compacted_through_seq ?? 0));
+    const epochLastMsgAt = Math.max(0, Number(row.epoch_last_msg_at ?? 0));
 
     return {
       sessionId: row.id,
@@ -3139,9 +3289,69 @@ export class ManagedSessionStore {
       compactedThroughSeq,
       fxEpochStartedAt: Number(row.fx_epoch_started_at ?? row.created_at),
       lastTurnPromptTokens: Math.max(0, Number(row.last_turn_prompt_tokens ?? 0)),
-      lastActivityAt: Math.max(Number(row.updated_at), lastMsgAt),
-      epochTurnCount,
-      epochImageStepCount,
+      lastActivityAt: Math.max(Number(row.updated_at), epochLastMsgAt),
+      epochTurnCount: Math.max(0, Number(row.epoch_turn_count ?? 0)),
+      epochImageStepCount: Math.max(0, Number(row.epoch_image_step_count ?? 0)),
+    };
+  }
+
+  getPriorEpochMessageStats(
+    sessionId: string,
+    afterSeq = 0,
+    excludeMessageId?: string | null,
+  ): {
+    hasPriorMessages: boolean;
+    lastPriorCreatedAt: number | null;
+    excludedIsUserMessage: boolean;
+  } {
+    const safeAfter = Math.max(0, Math.floor(afterSeq));
+    const cleanExcludeId =
+      typeof excludeMessageId === 'string' && excludeMessageId.length > 0 ? excludeMessageId : null;
+
+    const lastPriorRow = this.db
+      .prepare(
+        `SELECT created_at
+         FROM managed_messages
+         WHERE session_id = ?
+           AND seq > ?
+           AND COALESCE(is_sidecar, 0) = 0
+           AND (? IS NULL OR id != ?)
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(sessionId, safeAfter, cleanExcludeId, cleanExcludeId) as
+      | { created_at: number }
+      | undefined;
+
+    if (!lastPriorRow) {
+      return {
+        hasPriorMessages: false,
+        lastPriorCreatedAt: null,
+        excludedIsUserMessage: false,
+      };
+    }
+
+    let excludedIsUserMessage = false;
+    if (cleanExcludeId) {
+      const excludedRow = this.db
+        .prepare(
+          `SELECT 1 AS matched
+           FROM managed_messages
+           WHERE id = ?
+             AND session_id = ?
+             AND seq > ?
+             AND COALESCE(is_sidecar, 0) = 0
+             AND role = 'user'
+           LIMIT 1`,
+        )
+        .get(cleanExcludeId, sessionId, safeAfter) as { matched: number } | undefined;
+      excludedIsUserMessage = Boolean(excludedRow);
+    }
+
+    return {
+      hasPriorMessages: true,
+      lastPriorCreatedAt: Number(lastPriorRow.created_at),
+      excludedIsUserMessage,
     };
   }
 
@@ -3173,20 +3383,59 @@ export class ManagedSessionStore {
     const safeSummary = this.scrubString(input.compactionSummary).trim();
     const nextWatermark = Math.max(0, Math.floor(input.compactedThroughSeq));
 
-    const res = this.db
-      .prepare(
-        `UPDATE managed_sessions
-         SET fx_session_id = ?,
-             compaction_summary = ?,
-             compaction_count = COALESCE(compaction_count, 0) + 1,
-             compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
-             fx_epoch_started_at = ?,
-             last_turn_prompt_tokens = 0
-         WHERE id = ?`,
-      )
-      .run(cleanFxId, safeSummary || null, nextWatermark, now, sessionId);
+    const updated = this.runInSavepoint(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET fx_session_id = ?,
+               compaction_summary = ?,
+               compaction_count = COALESCE(compaction_count, 0) + 1,
+               compacted_through_seq = MAX(COALESCE(compacted_through_seq, 0), ?),
+               fx_epoch_started_at = ?,
+               last_turn_prompt_tokens = 0
+           WHERE id = ?`,
+        )
+        .run(cleanFxId, safeSummary || null, nextWatermark, now, sessionId);
 
-    if (Number(res.changes) === 0) return null;
+      if (Number(res.changes) === 0) return false;
+
+      const agg = this.db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN COALESCE(is_sidecar, 0) = 0 AND role = 'user' THEN 1 ELSE 0 END), 0) AS epoch_turn_count,
+             COALESCE(SUM(CASE WHEN COALESCE(is_sidecar, 0) = 0 THEN image_step_count ELSE 0 END), 0) AS epoch_image_step_count,
+             COALESCE(MAX(created_at), 0) AS epoch_last_msg_at
+           FROM managed_messages
+           WHERE session_id = ?
+             AND seq > (SELECT COALESCE(compacted_through_seq, 0) FROM managed_sessions WHERE id = ?)`,
+        )
+        .get(sessionId, sessionId) as
+        | {
+            epoch_turn_count: number;
+            epoch_image_step_count: number;
+            epoch_last_msg_at: number;
+          }
+        | undefined;
+
+      this.db
+        .prepare(
+          `UPDATE managed_sessions
+           SET epoch_turn_count = ?,
+               epoch_image_step_count = ?,
+               epoch_last_msg_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          Number(agg?.epoch_turn_count ?? 0),
+          Number(agg?.epoch_image_step_count ?? 0),
+          Number(agg?.epoch_last_msg_at ?? 0),
+          sessionId,
+        );
+
+      return true;
+    });
+
+    if (!updated) return null;
     return this.getFxSessionContext(sessionId);
   }
 
@@ -3531,28 +3780,9 @@ export class ManagedSessionStore {
    */
   private pruneSupersededDeltaEvents(sessionId: string): void {
     try {
-      const row = this.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM managed_events
-           WHERE session_id = ? AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')`,
-        )
-        .get(sessionId) as { cnt?: number } | undefined;
-      if ((row?.cnt ?? 0) <= 200) return;
-      this.db
-        .prepare(
-          `DELETE FROM managed_events
-           WHERE session_id = ?
-             AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
-             AND seq NOT IN (
-               SELECT seq FROM managed_events
-               WHERE session_id = ?
-                 AND type IN ('text.delta', 'thought.delta', 'sidecar.delta')
-               ORDER BY seq DESC
-               LIMIT 200
-             )`,
-        )
-        .run(sessionId, sessionId);
+      const row = this.stmtFindDeltaPruneCutoff.get(sessionId) as { seq?: number } | undefined;
+      if (typeof row?.seq !== 'number') return;
+      this.stmtDeleteSupersededDeltas.run(sessionId, row.seq);
     } catch {
       // Best-effort housekeeping; never fail turn completion
     }

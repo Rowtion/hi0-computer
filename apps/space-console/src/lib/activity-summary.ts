@@ -151,11 +151,22 @@ export function formatActivitySummary(
     }
     return tDynamic(spec.key, fallback, params, locale);
   }
-  if (locale === 'zh-Hans' && fallback) {
-    const trimmed = fallback.trim();
-    for (const [re, repl] of RAW_KERNEL_PREFIX_ZH) {
-      if (re.test(trimmed)) return trimmed.replace(re, repl).trim();
+  if (fallback) {
+    const cleaned = fallback
+      .trim()
+      .replace(/^(Clicking|Typing into|Hovering)\s+(?:[A-Z]\s+or\s+[A-Z]|[A-Z]\s*\/\s*[A-Z])\s+(?=[A-Z])/i, '$1 ');
+    if (locale === 'zh-Hans') {
+      let m: RegExpMatchArray | null;
+      if ((m = cleaned.match(/^Clicking (.+)$/i))) return `点击 ${m[1]}`;
+      if ((m = cleaned.match(/^Typing into (.+)$/i))) return `输入 ${m[1]}`;
+      if ((m = cleaned.match(/^Hovering (.+)$/i))) return `悬停 ${m[1]}`;
+      if (/^Scrolling up$/i.test(cleaned)) return '向上滚动';
+      if (/^Scrolling down$/i.test(cleaned)) return '向下滚动';
+      for (const [re, repl] of RAW_KERNEL_PREFIX_ZH) {
+        if (re.test(cleaned)) return cleaned.replace(re, repl).trim();
+      }
     }
+    return cleaned;
   }
   return fallback;
 }

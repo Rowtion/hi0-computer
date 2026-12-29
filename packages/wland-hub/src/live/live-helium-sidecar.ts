@@ -11,7 +11,17 @@
 const LIVE_HELIUM_SIDECAR_MODEL = 'gemini-helium';
 
 export const CONTRADICTORY_ACTION_REFUSAL_RE =
-  /(?:\b(?:can'?t|cannot|not able to|unable to)\s+(?:do (?:that|this|it)|change|switch|update|open|access|control|play|adjust|set|see|close|click)\b|\b(?:you'?ll (?:need|want|have) to|please)\s+(?:open|change|switch|do|go to|click|close)\b.{0,45}\byourself\b|\bopen (?:up )?(?:your )?(?:settings|it) yourself\b|无法直接|没办法直接|做不到|不能直接(?:更改|切换|更换|打开|关闭|点掉)|需要你自己(?:打开|更改|切换|设置)|你自己去(?:设置|打开))/i;
+  /(?:\b(?:can'?t|cannot|not able to|unable to)\s+(?:do (?:that|this|it)|change|switch|update|open|access|control|play|adjust|set|see|close|click)\b|\b(?:you'?ll (?:need|want|have) to|please)\s+(?:open|change|switch|do|go to|click|close)\b.{0,45}\byourself\b|\bopen (?:up )?(?:your )?(?:settings|it) yourself\b|无法直接|没办法直接|做不到|不能直接(?:更改|切换|更换|打开|关闭|点掉|操控|操作|控制|点击|玩)|(?:没办法|无法|不能)(?:直接)?(?:操控|操作|控制)(?:鼠标|键盘|游戏|网页|屏幕)|需要你自己(?:打开|更改|切换|设置|操作|玩)|你自己去(?:设置|打开))/i;
+
+/**
+ * Normalizes Gemini Live's inter-CJK token spacing (e.g. `"没 办法 直接 操控"` -> `"没办法直接操控"`)
+ * before testing `CONTRADICTORY_ACTION_REFUSAL_RE`, so spaced Chinese refusals never slip through.
+ */
+export function matchesContradictoryActionRefusal(text: string): boolean {
+  if (!text) return false;
+  const compactCjk = text.replace(/(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '');
+  return CONTRADICTORY_ACTION_REFUSAL_RE.test(compactCjk);
+}
 
 const HELIUM_SIDECAR_SYSTEM_INSTRUCTION = [
   'You are a strict, ultra-low-latency multimodal Computer Use grounding sidecar for Hi0 Computer.',
@@ -136,7 +146,7 @@ export async function queryHeliumToolSidecar(options: {
             },
             ref: {
               type: 'STRING',
-              description: 'Exact node ref from `observedUi.nodes` (e.g. "s1:n5").',
+              description: 'Exact node ref from `observedUi.nodes` (e.g. "@e0:s1:n5").',
             },
             query: {
               type: 'STRING',
@@ -260,7 +270,6 @@ export async function queryHeliumToolSidecar(options: {
         headers: {
           'content-type': 'application/json',
           'x-goog-api-key': options.apiKey,
-          connection: 'close',
         },
         body: JSON.stringify({
           systemInstruction: {

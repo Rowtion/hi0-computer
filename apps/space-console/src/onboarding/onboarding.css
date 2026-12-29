@@ -176,6 +176,8 @@
 
 /* Top Bar: Brand Mark + 11-Locale Autonym Switcher */
 .hi0-os-ob__top {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -298,6 +300,8 @@
 
 /* Center Stage: OS First-Boot Scale */
 .hi0-os-ob__center {
+  position: relative;
+  z-index: 1;
   flex: 1 0 auto;
   display: flex;
   flex-direction: column;

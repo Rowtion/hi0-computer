@@ -803,7 +803,9 @@ function sampleImageMetrics(img: HTMLImageElement): {
     if (!ctx) return { luma: 0.35, bottomLuma: 0.35 };
     ctx.drawImage(img, 0, 0, 32, 32);
     const data = ctx.getImageData(0, 0, 32, 32).data;
-    const luma = sampleRegionLuma(data, 32, 0, 0, 32, 4);
+    // Sample the center top band (x: 19%..81%, y: 0..12.5%) where centered subtitles & top bar sit,
+    // so a dark mountain on the far-left edge never causes white subtitles over a bright center sky.
+    const luma = sampleRegionLuma(data, 32, 6, 0, 26, 4);
     const bottomLuma = sampleRegionLuma(data, 32, 18, 24, 32, 32);
     const color = meanColor(data);
     canvas.width = 32;

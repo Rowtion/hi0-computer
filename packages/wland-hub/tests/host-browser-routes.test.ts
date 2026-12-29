@@ -1919,7 +1919,7 @@ test('Code Mode hi0.app.open_sources (__hi0_browser_open_sources__) claims host-
     vm,
     hostBrowser: mock.browser,
     codeModeSpawnSpec: (runnerPyCode: string) => ({
-      command: 'python3',
+      command: process.platform === 'win32' ? 'python' : 'python3',
       args: ['-u', '-c', runnerPyCode],
       env: process.env,
     }),

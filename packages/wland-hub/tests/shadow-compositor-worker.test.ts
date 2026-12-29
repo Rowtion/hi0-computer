@@ -6,6 +6,7 @@ import type { HeadlessWindow } from 'wland/headless';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { FRAME_EVENT, FRAME_FEATURE } from '../src/display-mux.js';
 import { ShadowCompositor } from '../src/shadow-compositor.js';
+import { attachShadowCompositorWorker } from '../src/shadow-compositor-worker.js';
 import type {
   ShadowWorkerActiveWindowJpegResult,
   ShadowWorkerInboundMessage,
@@ -582,5 +583,535 @@ test('ShadowCompositor worker recovers safely from loopback socket close, worker
     assert.equal(recovered.data[0], 0xff);
   } finally {
     crashShadow.disconnect();
+  }
+});
+
+class MockWorkerPort extends EventEmitter {
+  public readonly outbound: ShadowWorkerOutboundMessage[] = [];
+  public closedCount = 0;
+  public postedAfterClose = 0;
+
+  postMessage(msg: ShadowWorkerOutboundMessage): void {
+    if (this.closedCount > 0) {
+      this.postedAfterClose += 1;
+      throw new Error('Cannot postMessage after port.close()');
+    }
+    this.outbound.push(msg);
+  }
+
+  close(): void {
+    this.closedCount += 1;
+  }
+
+  deliver(msg: ShadowWorkerInboundMessage): void {
+    this.emit('message', msg);
+  }
+}
+
+function makeDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSyncState(commitSeq: number, focusKey: string | null = null): ShadowWorkerStateSync {
+  return {
+    windows: [],
+    focused: null,
+    activeFocusKey: focusKey,
+    activeFocusAppId: null,
+    stageSnapshot: { viewport: { width: 1280, height: 800 }, focusedKey: focusKey, commitSeq, windows: [] },
+    stripSlots: [],
+    manualLayouts: [],
+    commitSeq,
+    digest: { commitSeq, hash: `digest-${commitSeq}` },
+  };
+}
+
+test('shadow-compositor-worker catches non-RPC handler errors without unhandled rejections and keeps disconnect idempotent', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const port = new MockWorkerPort();
+    let disconnectCalls = 0;
+    let shouldThrowSetViewport = false;
+    let shouldThrowSetTickActive = false;
+    let shouldThrowArrangeStrip = false;
+    let shouldThrowDisconnect = false;
+
+    const fakeEngine = {
+      setViewport: () => {
+        if (shouldThrowSetViewport) throw new Error('setViewport exploded');
+      },
+      setExternalTickActive: () => {
+        if (shouldThrowSetTickActive) throw new Error('setTickActive exploded');
+      },
+      arrangeStrip: () => {
+        if (shouldThrowArrangeStrip) throw new Error('arrangeStrip exploded');
+      },
+      ensureConnected: async () => undefined,
+      isConnected: () => true,
+      exportWorkerState: () => makeSyncState(1),
+      workerTypeLine: () => true,
+      disconnect: () => {
+        disconnectCalls += 1;
+        if (shouldThrowDisconnect) throw new Error('disconnect exploded');
+      },
+    };
+
+    attachShadowCompositorWorker(port, () => fakeEngine as unknown as ShadowCompositor);
+
+    port.deliver({
+      type: 'connect',
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      viewport: { width: 1280, height: 800 },
+      frameIntervalMs: 33,
+      timeoutMs: 1000,
+      tickActive: false,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(port.outbound[0]?.type, 'synced');
+
+    shouldThrowSetViewport = true;
+    port.deliver({ type: 'setViewport', width: 800, height: 600 });
+    shouldThrowSetTickActive = true;
+    port.deliver({ type: 'setTickActive', active: true });
+    shouldThrowArrangeStrip = true;
+    port.deliver({ type: 'arrangeStrip', preferredFocusKey: 'c1s1' });
+    await new Promise((r) => setImmediate(r));
+
+    const errors = port.outbound
+      .filter((m): m is { type: 'error'; detail: string } => m.type === 'error')
+      .map((m) => m.detail);
+    assert.deepEqual(errors, [
+      'setViewport exploded',
+      'setTickActive exploded',
+      'arrangeStrip exploded',
+    ]);
+
+    // Worker remains healthy for subsequent RPCs after non-RPC throws
+    port.deliver({ type: 'rpc', id: 10, op: 'typeLine', text: 'still alive' });
+    await new Promise((r) => setImmediate(r));
+    assert.ok(
+      port.outbound.some((m) => m.type === 'reply' && m.id === 10 && m.ok === true),
+      'Worker must stay healthy after non-RPC handler errors',
+    );
+
+    // Throwing inside disconnect emits error event before closing port, and repeated disconnect is idempotent
+    shouldThrowDisconnect = true;
+    port.deliver({ type: 'disconnect' });
+    port.deliver({ type: 'disconnect' });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(disconnectCalls, 1);
+    assert.equal(port.closedCount, 1);
+    assert.equal(port.postedAfterClose, 0);
+    assert.ok(
+      port.outbound.some((m) => m.type === 'error' && m.detail === 'disconnect exploded'),
+      'disconnect throw must emit error event before port.close()',
+    );
+    assert.equal(unhandled.length, 0, 'Zero unhandledRejection events may occur');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('shadow-compositor-worker guards in-flight async RPCs against concurrent disconnect without null deref or post after close', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const port = new MockWorkerPort();
+    const shotDeferred = makeDeferred<{
+      data: Buffer;
+      mimeType: 'image/jpeg';
+      width: number;
+      height: number;
+      fullWidth: number;
+      fullHeight: number;
+      redactedCount: number;
+    }>();
+    const winActionDeferred = makeDeferred<HeadlessWindow>();
+    const pointerDeferred = makeDeferred<void>();
+    let getCommitSeqCalls = 0;
+    let exportStateCalls = 0;
+    let disconnected = false;
+
+    const fakeEngine = {
+      setViewport: () => undefined,
+      setExternalTickActive: () => undefined,
+      ensureConnected: async () => undefined,
+      isConnected: () => !disconnected,
+      exportWorkerState: () => {
+        exportStateCalls += 1;
+        return makeSyncState(5, 'c1s1');
+      },
+      getCommitSeq: () => {
+        getCommitSeqCalls += 1;
+        return 5;
+      },
+      screenshotEncoded: () => shotDeferred.promise,
+      windowAction: () => winActionDeferred.promise,
+      pointerAction: () => pointerDeferred.promise,
+      disconnect: () => {
+        disconnected = true;
+      },
+    };
+
+    attachShadowCompositorWorker(port, () => fakeEngine as unknown as ShadowCompositor);
+
+    port.deliver({
+      type: 'connect',
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      viewport: { width: 1280, height: 800 },
+      frameIntervalMs: 33,
+      timeoutMs: 1000,
+      tickActive: false,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(exportStateCalls, 1);
+
+    // Launch 3 concurrent async RPCs
+    port.deliver({
+      type: 'rpc',
+      id: 1,
+      op: 'screenshotEncoded',
+      scale: 0.5,
+      format: 'jpeg',
+      quality: 75,
+      redactPad: 0,
+    });
+    port.deliver({
+      type: 'rpc',
+      id: 2,
+      op: 'windowAction',
+      query: { windowId: 'c1s1' },
+      action: 'focus',
+      params: {},
+    });
+    port.deliver({
+      type: 'rpc',
+      id: 3,
+      op: 'pointerAction',
+      params: { action: 'click', x: 10, y: 20 },
+    });
+
+    // Disconnect arrives while all three RPCs are awaiting
+    port.deliver({ type: 'disconnect' });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(disconnected, true);
+    assert.equal(port.closedCount, 1);
+
+    // Resolve all three deferred RPCs after disconnect
+    shotDeferred.resolve({
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      mimeType: 'image/jpeg',
+      width: 64,
+      height: 64,
+      fullWidth: 128,
+      fullHeight: 128,
+      redactedCount: 0,
+    });
+    winActionDeferred.resolve(makeWindow());
+    pointerDeferred.resolve();
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(port.postedAfterClose, 0, 'Worker must never call port.postMessage after port.close()');
+    assert.equal(getCommitSeqCalls, 0, 'Stale screenshotEncoded must not read getCommitSeq after disconnect');
+    assert.equal(exportStateCalls, 1, 'Stale RPCs must not call buildState after disconnect');
+    assert.equal(
+      port.outbound.filter((m) => m.type === 'reply').length,
+      0,
+      'No replies should be posted after port.close()',
+    );
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('shadow-compositor-worker rejects stale in-flight RPCs without leaking cross-session state when connect swaps engine', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const port = new MockWorkerPort();
+    const shot1Deferred = makeDeferred<{
+      data: Buffer;
+      mimeType: 'image/jpeg';
+      width: number;
+      height: number;
+      fullWidth: number;
+      fullHeight: number;
+      redactedCount: number;
+    }>();
+    const winAction1Deferred = makeDeferred<HeadlessWindow>();
+    const pointer1Deferred = makeDeferred<void>();
+    let engine1CommitSeqCalls = 0;
+    let engine2StateCalls = 0;
+    let engine2CommitSeqCalls = 0;
+    let createCount = 0;
+
+    const engine1 = {
+      setViewport: () => undefined,
+      setExternalTickActive: () => undefined,
+      ensureConnected: async () => undefined,
+      isConnected: () => true,
+      exportWorkerState: () => makeSyncState(10, 'session-1'),
+      getCommitSeq: () => {
+        engine1CommitSeqCalls += 1;
+        return 10;
+      },
+      screenshotEncoded: () => shot1Deferred.promise,
+      windowAction: () => winAction1Deferred.promise,
+      pointerAction: () => pointer1Deferred.promise,
+      disconnect: () => undefined,
+    };
+
+    const engine2 = {
+      setViewport: () => undefined,
+      setExternalTickActive: () => undefined,
+      ensureConnected: async () => undefined,
+      isConnected: () => true,
+      exportWorkerState: () => {
+        engine2StateCalls += 1;
+        return makeSyncState(99, 'session-2');
+      },
+      getCommitSeq: () => {
+        engine2CommitSeqCalls += 1;
+        return 99;
+      },
+      screenshotEncoded: async () => ({
+        data: Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]),
+        mimeType: 'image/jpeg' as const,
+        width: 32,
+        height: 32,
+        fullWidth: 64,
+        fullHeight: 64,
+        redactedCount: 0,
+      }),
+      windowAction: async () => makeWindow({ key: 'session-2' }),
+      pointerAction: async () => undefined,
+      disconnect: () => undefined,
+    };
+
+    attachShadowCompositorWorker(port, () => {
+      createCount += 1;
+      return (createCount === 1 ? engine1 : engine2) as unknown as ShadowCompositor;
+    });
+
+    // Session 1 connects
+    port.deliver({
+      type: 'connect',
+      upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+      viewport: { width: 1280, height: 800 },
+      frameIntervalMs: 33,
+      timeoutMs: 1000,
+      tickActive: false,
+    });
+    await new Promise((r) => setImmediate(r));
+
+    // Launch in-flight RPCs on session 1
+    port.deliver({
+      type: 'rpc',
+      id: 101,
+      op: 'screenshotEncoded',
+      scale: 0.5,
+      format: 'jpeg',
+      quality: 75,
+      redactPad: 0,
+    });
+    port.deliver({
+      type: 'rpc',
+      id: 102,
+      op: 'windowAction',
+      query: { windowId: 'session-1' },
+      action: 'focus',
+      params: {},
+    });
+    port.deliver({
+      type: 'rpc',
+      id: 103,
+      op: 'pointerAction',
+      params: { action: 'click', x: 5, y: 5 },
+    });
+
+    // Session 2 connects while session 1 RPCs are still awaiting
+    port.deliver({
+      type: 'connect',
+      upstreamWsUrl: 'ws://127.0.0.1:2/ws',
+      viewport: { width: 1280, height: 800 },
+      frameIntervalMs: 33,
+      timeoutMs: 1000,
+      tickActive: false,
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(engine2StateCalls, 1, 'Session 2 initial sync emits state once');
+
+    // Now resolve session 1 deferred RPCs
+    shot1Deferred.resolve({
+      data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      mimeType: 'image/jpeg',
+      width: 64,
+      height: 64,
+      fullWidth: 128,
+      fullHeight: 128,
+      redactedCount: 0,
+    });
+    winAction1Deferred.resolve(makeWindow({ key: 'session-1' }));
+    pointer1Deferred.resolve();
+    await new Promise((r) => setImmediate(r));
+
+    const staleReplies = port.outbound.filter(
+      (m): m is Extract<ShadowWorkerOutboundMessage, { type: 'reply' }> =>
+        m.type === 'reply' && (m.id === 101 || m.id === 102 || m.id === 103),
+    );
+    assert.equal(staleReplies.length, 3);
+    for (const reply of staleReplies) {
+      assert.equal(reply.ok, false, `Stale RPC ${reply.id} must fail with error reply`);
+      if (!reply.ok) {
+        assert.match(reply.error, /session changed/i);
+      }
+    }
+    assert.equal(engine1CommitSeqCalls, 0, 'Stale screenshotEncoded must not read engine1.getCommitSeq');
+    assert.equal(engine2CommitSeqCalls, 0, 'Stale screenshotEncoded must not read engine2.getCommitSeq');
+    assert.equal(engine2StateCalls, 1, 'Stale RPCs must never emit engine2 state via buildState');
+
+    // New RPC on session 2 succeeds cleanly
+    port.deliver({
+      type: 'rpc',
+      id: 201,
+      op: 'screenshotEncoded',
+      scale: 0.5,
+      format: 'jpeg',
+      quality: 75,
+      redactPad: 0,
+    });
+    await new Promise((r) => setImmediate(r));
+    const freshReply = port.outbound.find(
+      (m): m is Extract<ShadowWorkerOutboundMessage, { type: 'reply' }> => m.type === 'reply' && m.id === 201,
+    );
+    assert.ok(freshReply && freshReply.ok, 'Fresh RPC on session 2 must succeed');
+    assert.equal(engine2CommitSeqCalls, 1);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('ShadowCompositor.ensureWorkerConnected tears down cleanly with zero unhandledRejection when w.postMessage throws', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+
+  class ThrowingPostMessageWorker extends MockShadowWorker {
+    override postMessage(msg: ShadowWorkerInboundMessage): void {
+      if (msg.type === 'connect') {
+        throw new Error('simulated postMessage failure');
+      }
+      super.postMessage(msg);
+    }
+  }
+
+  const mockWorker = new ThrowingPostMessageWorker();
+  const shadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    idleDisconnectMs: 0,
+    workerUrl: new URL('file:///mock-throwing-postmessage-worker.js'),
+    createWorker: () => mockWorker as unknown as Worker,
+  });
+
+  try {
+    await assert.rejects(() => shadow.ensureConnected(2000), /simulated postMessage failure/);
+    // Allow any leaked rejection to surface on next tick
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(shadow.isConnected(), false);
+    assert.equal(mockWorker.terminated, 1);
+    assert.equal(unhandled.length, 0, 'Throwing from w.postMessage must not leak an unhandledRejection');
+  } finally {
+    shadow.disconnect();
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('ShadowCompositor.ensureConnected rejects immediately on pre-sync non-takeover close in both in-process and worker modes', async () => {
+  // 1. In-process mode: non-takeover close before synced rejects fast instead of waiting timeoutMs
+  let closeReasonCount = 0;
+  const inProcessShadow = new ShadowCompositor({
+    upstreamWsUrl: 'ws://127.0.0.1:1/ws',
+    idleDisconnectMs: 0,
+    disableWorker: true,
+    onLinkClose: () => {
+      closeReasonCount += 1;
+    },
+    createHeadlessFn: async (opts) => {
+      queueMicrotask(() => {
+        opts.onEvent?.({ type: 'close', takenOver: false } as Parameters<NonNullable<typeof opts.onEvent>>[0]);
+      });
+      return {
+        windows: () => [],
+        tick: () => undefined,
+        dispose: () => undefined,
+      } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof ShadowCompositor>[0]['createHeadlessFn']>>>;
+    },
+  });
+
+  const t0 = Date.now();
+  await assert.rejects(() => inProcessShadow.ensureConnected(5000), /link closed before sync/i);
+  const inProcessElapsed = Date.now() - t0;
+  assert.ok(
+    inProcessElapsed < 1500,
+    `Expected fast rejection on pre-sync close, but took ${inProcessElapsed}ms`,
+  );
+  assert.equal(closeReasonCount, 1);
+  assert.equal(inProcessShadow.isConnected(), false);
+  inProcessShadow.disconnect();
+
+  // 2. Real worker thread mode: upstream WebSocket closes before sending SYNCED
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve) => wss.once('listening', resolve));
+  const addr = wss.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  wss.on('connection', (sock) => {
+    // Send feature frame then immediately close without sending SYNCED (op 13)
+    sock.send(encodeDisplayFeature(4));
+    sock.close();
+  });
+
+  const workerShadow = new ShadowCompositor({
+    upstreamWsUrl: `ws://127.0.0.1:${port}/ws`,
+    idleDisconnectMs: 0,
+  });
+
+  try {
+    const t1 = Date.now();
+    await assert.rejects(() => workerShadow.ensureConnected(5000), /closed/i);
+    const workerElapsed = Date.now() - t1;
+    assert.ok(
+      workerElapsed < 2500,
+      `Expected fast rejection in worker mode on pre-sync close, but took ${workerElapsed}ms`,
+    );
+    assert.equal(workerShadow.isConnected(), false);
+  } finally {
+    workerShadow.disconnect();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
   }
 });

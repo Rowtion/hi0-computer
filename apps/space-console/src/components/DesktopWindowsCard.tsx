@@ -15,7 +15,7 @@ import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { AppIcon } from '../AppIcon';
 import type { GuestAppInfo } from '../app-catalog';
 import { useI18n } from '../i18n';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import './hi0-browser.css';
 import './desktop-windows-card.css';
 
@@ -279,11 +279,11 @@ export function DesktopWindowsCard({
   const [focusWithin, setFocusWithin] = useState(false);
 
   useEffect(() => {
-    if (!visible || items.length <= 1) {
+    if (!visible || receded || items.length <= 1) {
       setHovered(false);
       setFocusWithin(false);
     }
-  }, [items.length, visible]);
+  }, [items.length, receded, visible]);
 
   if (!visible || items.length === 0) {
     return null;
@@ -300,18 +300,20 @@ export function DesktopWindowsCard({
   const deckHeight = isFanned ? fannedDeckHeight : collapsedDeckHeight;
 
   return (
-    <aside
+    <InertLayer
+      as="aside"
+      active={Boolean(receded)}
       className="hi0-desktop-windows-card"
       data-fanned={isFanned ? 'true' : 'false'}
       data-stacked={visibleItems.length >= 2 ? 'true' : 'false'}
       data-receded={receded ? 'true' : undefined}
       aria-labelledby={headingId}
       onMouseEnter={() => {
-        if (visibleItems.length >= 2) setHovered(true);
+        if (!receded && visibleItems.length >= 2) setHovered(true);
       }}
       onMouseLeave={() => setHovered(false)}
       onFocusCapture={() => {
-        if (visibleItems.length >= 2) setFocusWithin(true);
+        if (!receded && visibleItems.length >= 2) setFocusWithin(true);
       }}
       onBlurCapture={(ev) => {
         const nextTarget = ev.relatedTarget as Node | null;
@@ -382,6 +384,6 @@ export function DesktopWindowsCard({
           );
         })}
       </ul>
-    </aside>
+    </InertLayer>
   );
 }
