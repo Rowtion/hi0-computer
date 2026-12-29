@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import {
   createServer,
   type IncomingMessage,
@@ -582,7 +583,7 @@ export class ArtifactLanShareManager {
         res.end();
         return;
       }
-      const meta = this.store.get(share.artifactId);
+      const meta = await this.store.getAsync(share.artifactId);
       const latest = meta ? this.store.getLatestVersion(meta) : null;
       if (!meta || !latest) {
         res.writeHead(404);
@@ -617,16 +618,29 @@ export class ArtifactLanShareManager {
           return;
         }
       }
-      const read = this.store.readVersionFile(share.artifactId, latest.n, rel);
-      if (!read.ok) {
+      const resolved = await this.store.resolveVersionFileAsync(share.artifactId, latest.n, rel);
+      if (!resolved.ok) {
         res.writeHead(404);
         res.end();
         return;
       }
-      let outBuf = read.data;
-      let ct = lookupMime(rel);
+      const buildLanPageHeaders = (
+        contentType: string,
+        contentLength: number,
+      ): Record<string, string> => ({
+        'Content-Type': contentType,
+        'Content-Length': String(contentLength),
+        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy':
+          "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
+      });
+
       if (rel === ARTIFACT_PAGE_FILE) {
-        const injected = injectArtifactRuntime(read.data.toString('utf8'), {
+        const rawHtml = await readFile(resolved.absPath, 'utf8');
+        const injected = injectArtifactRuntime(rawHtml, {
           artifactId: share.artifactId,
           version: latest.n,
           apiBase: '',
@@ -635,27 +649,34 @@ export class ArtifactLanShareManager {
           theme: 'dark',
           readOnlyShare: true,
         });
-        outBuf = Buffer.from(injected, 'utf8');
-        ct = 'text/html; charset=utf-8';
-      } else if (isTranspilableArtifactScript(rel)) {
-        const compiled = transformArtifactScript(rel, read.data.toString('utf8'));
-        if (compiled.ok) {
-          outBuf = Buffer.from(compiled.code, 'utf8');
-          ct = 'text/javascript; charset=utf-8';
-        }
+        const outBuf = Buffer.from(injected, 'utf8');
+        res.writeHead(200, buildLanPageHeaders('text/html; charset=utf-8', outBuf.byteLength));
+        if (method === 'HEAD') res.end();
+        else res.end(outBuf);
+        return;
       }
-      res.writeHead(200, {
-        'Content-Type': ct,
-        'Content-Length': String(outBuf.byteLength),
-        'Access-Control-Allow-Origin': '*',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Cache-Control': 'no-store',
-        'Content-Security-Policy':
-          "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:;",
+
+      if (isTranspilableArtifactScript(rel)) {
+        const rawBuf = await readFile(resolved.absPath);
+        const compiled = transformArtifactScript(rel, rawBuf.toString('utf8'));
+        const outBuf = compiled.ok ? Buffer.from(compiled.code, 'utf8') : rawBuf;
+        const ct = compiled.ok ? 'text/javascript; charset=utf-8' : lookupMime(rel);
+        res.writeHead(200, buildLanPageHeaders(ct, outBuf.byteLength));
+        if (method === 'HEAD') res.end();
+        else res.end(outBuf);
+        return;
+      }
+
+      res.writeHead(200, buildLanPageHeaders(lookupMime(rel), resolved.size));
+      if (method === 'HEAD') {
+        res.end();
+        return;
+      }
+      pipeline(createReadStream(resolved.absPath), res, (err) => {
+        if (err && !res.destroyed) {
+          res.destroy();
+        }
       });
-      if (method === 'HEAD') res.end();
-      else res.end(outBuf);
       return;
     }
 
@@ -668,7 +689,7 @@ export class ArtifactLanShareManager {
       res.end();
       return;
     }
-    const meta = this.store.get(share.artifactId);
+    const meta = await this.store.getAsync(share.artifactId);
     const latest = meta ? this.store.getLatestVersion(meta) : null;
     if (!meta || !latest) {
       res.writeHead(404);
@@ -800,6 +821,10 @@ export class ArtifactLanShareManager {
     res.end();
   }
 
+  isShared(artifactId: string): boolean {
+    return this.boundPort !== null && this.activeByArtifact.has(artifactId);
+  }
+
   getState(artifactId: string): ArtifactLanShareState {
     const share = this.activeByArtifact.get(artifactId);
     if (!share || this.boundPort === null) {
@@ -821,7 +846,7 @@ export class ArtifactLanShareManager {
   }
 
   async share(artifactId: string): Promise<ArtifactLanShareState> {
-    if (!this.store.get(artifactId)) {
+    if (!(await this.store.getAsync(artifactId))) {
       return { shared: false, artifactId, reason: 'Artifact not found' };
     }
     const existing = this.activeByArtifact.get(artifactId);

@@ -427,9 +427,7 @@ export class WebRtcAudioPlaybackSink {
 
   private attachPassiveMeter(stream: MediaStream): void {
     if (this.disposed || typeof window === 'undefined') return;
-    const AudioCtxCtor =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtxCtor = window.AudioContext;
     if (!AudioCtxCtor) return;
 
     this.teardownPassiveMeter();

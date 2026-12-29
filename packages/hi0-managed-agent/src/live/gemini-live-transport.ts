@@ -82,18 +82,60 @@ const DEFAULT_RECONNECT_MAX_DELAY_MS = 4_000;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.25;
 const WS_OPEN_STATE = 1;
 
-const NON_RETRYABLE_ERROR_RE =
-  /\b(?:401|403|unauthenticated|unauthorized|forbidden|permission[_\s-]?denied)\b|api[\s_-]*key|invalid[\s_-]*(?:api[\s_-]*)?key|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
+const INVALID_API_KEY_ERROR_RE = /invalid[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key/i;
+const UNAUTHORIZED_ERROR_RE =
+  /\b(?:401|unauthenticated|unauthorized)\b|invalid[\s_-]*credentials?|auth(?:entication|orization)?\s+fail/i;
+const FORBIDDEN_ERROR_RE = /\b(?:403|forbidden|permission[_\s-]?denied)\b/i;
+const EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE =
+  /(?:WebSocket closed during setup\s*\(|upstream_closed:|\bcode\s+)(1008|4001|4003|4401|4403)\b/i;
 
-function isNonRetryableErrorMessage(message: string): boolean {
-  return NON_RETRYABLE_ERROR_RE.test(message);
+interface NonRetryableLiveErrorClassification {
+  code: 'invalid_api_key' | 'unauthorized' | 'forbidden';
+  wsCloseCode: 4401 | 4403;
 }
 
-function isNonRetryableCloseCode(code: number, reason: string): boolean {
-  if (code === 1008 || code === 4001 || code === 4003 || code === 4401 || code === 4403) {
-    return true;
+export function classifyNonRetryableLiveError(params: {
+  code?: number;
+  message?: string;
+}): NonRetryableLiveErrorClassification | null {
+  const message = typeof params.message === 'string' ? params.message : '';
+  const numericCode =
+    typeof params.code === 'number' && Number.isFinite(params.code) ? params.code : undefined;
+  const embeddedMatch = EMBEDDED_NON_RETRYABLE_CLOSE_CODE_RE.exec(message);
+  const embeddedCode = embeddedMatch ? Number(embeddedMatch[1]) : undefined;
+
+  if (INVALID_API_KEY_ERROR_RE.test(message)) {
+    return { code: 'invalid_api_key', wsCloseCode: 4401 };
   }
-  return isNonRetryableErrorMessage(reason);
+  if (
+    UNAUTHORIZED_ERROR_RE.test(message) ||
+    numericCode === 4001 ||
+    numericCode === 4401 ||
+    embeddedCode === 4001 ||
+    embeddedCode === 4401
+  ) {
+    return { code: 'unauthorized', wsCloseCode: 4401 };
+  }
+  if (
+    FORBIDDEN_ERROR_RE.test(message) ||
+    numericCode === 1008 ||
+    numericCode === 4003 ||
+    numericCode === 4403 ||
+    embeddedCode === 1008 ||
+    embeddedCode === 4003 ||
+    embeddedCode === 4403
+  ) {
+    return { code: 'forbidden', wsCloseCode: 4403 };
+  }
+  return null;
+}
+
+export function isNonRetryableErrorMessage(message: string): boolean {
+  return classifyNonRetryableLiveError({ message }) !== null;
+}
+
+export function isNonRetryableCloseCode(code: number, reason: string): boolean {
+  return classifyNonRetryableLiveError({ code, message: reason }) !== null;
 }
 
 function encodePcmFrameToBase64(pcm16: Uint8Array | string): string {
@@ -515,6 +557,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     model: LiveVoiceEngineMode,
     initialSnapshot?: ManagedLiveExecutionSnapshot | null,
     initialExtras?: GeminiLiveStageExtras | null,
+    voiceNameOverride?: string,
   ): string {
     const parts = [
       this.options.bootstrapMode
@@ -537,7 +580,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
         parts.push(voiceNeutralContext);
       }
     }
-    const voiceName = this.attachedOptions?.voiceName?.trim();
+    const voiceName = voiceNameOverride?.trim() || this.attachedOptions?.voiceName?.trim();
     const runtimeLines: string[] = [`local_time: ${formatCurrentLocalTimeInfo().formatted}`];
     if (initialExtras?.approximateLocation?.trim()) {
       runtimeLines.push(`approximate_location: ${initialExtras.approximateLocation.trim()}`);
@@ -661,6 +704,7 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       handshakeEpoch?: number;
       isEpochCurrent?: () => boolean;
       getStageExtras?: () => Promise<GeminiLiveStageExtras | null> | GeminiLiveStageExtras | null;
+      commitAttachOptions?: boolean;
     },
     getSnapshot: (
       options?: { includeStageFrame?: boolean },
@@ -687,12 +731,15 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       handshakeEpoch: _attemptEpoch,
       isEpochCurrent: _attemptEpochCheck,
       getStageExtras: overrideGetStageExtras,
+      commitAttachOptions = true,
       ...baseAttachOptions
     } = options;
-    this.attachedOptions = baseAttachOptions;
-    this.snapshotGetter = getSnapshot;
-    this.currentOutputSampleRateHz =
-      options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+    if (commitAttachOptions) {
+      this.attachedOptions = baseAttachOptions;
+      this.snapshotGetter = getSnapshot;
+      this.currentOutputSampleRateHz =
+        options.outputSampleRateHz ?? GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
+    }
 
     const creds = await this.options.resolveCredentials(options.sessionId);
     if (isStaleOrAborted()) {
@@ -752,7 +799,12 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
     }
 
     const liveThinkingLevel = this.resolveThinkingLevel(model);
-    const sysInstruction = this.composeSystemInstruction(model, initialSnapshot, initialExtras);
+    const sysInstruction = this.composeSystemInstruction(
+      model,
+      initialSnapshot,
+      initialExtras,
+      voiceName,
+    );
     const silentSeedInput = this.buildSilentSeedInput(initialExtras);
     const audioConfig = this.buildAudioConfig(model, 'webrtc');
     const restBase = buildGeminiInteractionsRestBaseUrl(creds.baseUrl);
@@ -2918,26 +2970,45 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       ...(options?.userTranscript ? { userTranscript: options.userTranscript } : {}),
     };
     let lastOk = false;
+    let webrtcSwitchSuperseded = false;
 
     try {
       while (target && !this.isTearingDown() && this.attachedOptions && this.activeCreds) {
         this.pendingVoiceSwitch = null;
-        this.attachedOptions = {
-          ...this.attachedOptions,
-          voiceName: target.voiceName,
-        };
 
         const activeSessionId = this.attachedOptions.sessionId;
         if (this.activeTransportKind === 'webrtc') {
+          const startEpoch = this.webrtcHandshakeEpoch;
+          const prevAttachOptions: ManagedDuplexAudioAttachOptions = { ...this.attachedOptions };
+          const prevVoiceName = prevAttachOptions.voiceName;
+          const candidateAttachOptions: ManagedDuplexAudioAttachOptions = {
+            ...prevAttachOptions,
+            voiceName: target.voiceName,
+          };
+          const isWebRtcAttemptCurrent = (): boolean =>
+            !this.isTearingDown() &&
+            this.activeTransportKind === 'webrtc' &&
+            this.webrtcHandshakeEpoch === startEpoch;
+
           try {
             const prepared = await this.prepareWebRtcInteraction(
-              this.attachedOptions,
+              {
+                ...candidateAttachOptions,
+                handshakeEpoch: startEpoch,
+                isEpochCurrent: isWebRtcAttemptCurrent,
+                commitAttachOptions: false,
+              },
               this.snapshotGetter,
             );
-            if (this.isTearingDown()) {
+            if (!isWebRtcAttemptCurrent()) {
+              webrtcSwitchSuperseded = true;
               lastOk = false;
               break;
             }
+            this.attachedOptions = {
+              ...(this.attachedOptions ?? prevAttachOptions),
+              voiceName: target.voiceName,
+            };
             this.externalEventSender = null;
             this.lifecycleState = 'connecting';
             lastOk = true;
@@ -2957,25 +3028,49 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
             });
           } catch (err) {
             lastOk = false;
-            if (!this.isTearingDown()) {
-              const safeErr = scrubSecretText(
-                err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
-                this.activeCreds?.apiKey,
-              );
-              if (activeSessionId) {
-                this.emit({
-                  type: 'audio.error',
-                  sessionId: activeSessionId,
-                  error: safeErr,
-                  timestamp: Date.now(),
-                });
+            if (!isWebRtcAttemptCurrent()) {
+              webrtcSwitchSuperseded = true;
+              break;
+            }
+            if (this.attachedOptions) {
+              if (prevVoiceName !== undefined) {
+                this.attachedOptions = {
+                  ...this.attachedOptions,
+                  voiceName: prevVoiceName,
+                };
+              } else {
+                const { voiceName: _discardedVoice, ...restAttachOptions } = this.attachedOptions;
+                this.attachedOptions = restAttachOptions;
               }
+            } else {
+              this.attachedOptions = prevAttachOptions;
+            }
+            const safeErr = scrubSecretText(
+              err instanceof Error ? err.message : 'Failed to switch Live WebRTC voice',
+              this.activeCreds?.apiKey,
+            );
+            if (activeSessionId) {
+              this.emit({
+                type: 'audio.error',
+                sessionId: activeSessionId,
+                error: safeErr,
+                timestamp: Date.now(),
+              });
+            }
+            if (this.externalEventSender !== null) {
+              this.lifecycleState = 'connected';
+            } else {
               this.transitionToClosed(safeErr, 'abnormal', 1011);
             }
           }
           target = null;
           continue;
         }
+
+        this.attachedOptions = {
+          ...this.attachedOptions,
+          voiceName: target.voiceName,
+        };
 
         if (activeSessionId) {
           this.emit({
@@ -3052,11 +3147,13 @@ export class GeminiLiveTransport implements ManagedDuplexAudioTransport {
       }
       return lastOk;
     } finally {
-      if (this.lifecycleState !== 'connecting') {
-        this.pendingVoiceSwitch = null;
-      }
-      if (this.lifecycleState === 'reconnecting') {
-        this.transitionToClosed('voice_switch_aborted', 'abnormal', 1011);
+      if (!webrtcSwitchSuperseded) {
+        if (this.lifecycleState !== 'connecting') {
+          this.pendingVoiceSwitch = null;
+        }
+        if (this.lifecycleState === 'reconnecting') {
+          this.transitionToClosed('voice_switch_aborted', 'abnormal', 1011);
+        }
       }
     }
   }

@@ -1390,3 +1390,158 @@ test('POST /api/gemini/key persists best discovered public model and never defau
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('POST /api/gemini/key returns discoveredModels and persists them across initial save, key rotation, and validate=false', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hi0-gemini-key-persist-models-'));
+  const dataDir = join(root, 'data');
+  const internalKey = 'AIzaSyInternalGoogleStackKey111111111';
+  const publicKey = 'AIzaSyPublicAiStudioKey2222222222222';
+  const unvalidatedKey = 'AIzaSyUnvalidatedKey3333333333333333';
+
+  const validation = await validateGeminiApiKey(publicKey, {
+    fetchImpl: (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch,
+  });
+  assert.equal(validation.ok, true);
+  if (validation.ok) {
+    assert.deepEqual(validation.discoveredModels, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(
+      validation.discoveredModelInfos.map((info) => info.id),
+      ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    );
+  }
+
+  const hub = await createHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    baseDataDir: dataDir,
+    hostBrowser: null,
+    geminiFetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const key = headers.get('x-goog-api-key') ?? '';
+      if (key === internalKey) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch,
+  });
+
+  const authHeaders = {
+    Authorization: `Bearer ${hub.sessionToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  type ManagedProvidersPayload = {
+    config: {
+      configuredProviders?: Record<
+        string,
+        {
+          model?: string;
+          models?: string[];
+          modelInfos?: Array<{ id: string }>;
+          lastLatencyMs?: number;
+          lastTestedAt?: number;
+        }
+      >;
+    };
+  };
+
+  try {
+    // 1. Initial save with internal key returns discoveredModels and persists them to /api/managed/providers
+    const initialRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: internalKey, validate: true, setActive: false }),
+    });
+    assert.equal(initialRes.status, 200);
+    const initialJson = (await initialRes.json()) as {
+      ok?: boolean;
+      discoveredModels?: string[];
+    };
+    assert.equal(initialJson.ok, true);
+    assert.deepEqual(initialJson.discoveredModels, ['gemini-4-neon', 'gemini-2.5-pro']);
+
+    const providersAfterInitial = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as ManagedProvidersPayload;
+    const geminiAfterInitial = providersAfterInitial.config.configuredProviders?.gemini;
+    assert.deepEqual(geminiAfterInitial?.models, ['gemini-4-neon', 'gemini-2.5-pro']);
+    assert.deepEqual(
+      geminiAfterInitial?.modelInfos?.map((info) => info.id),
+      ['gemini-4-neon', 'gemini-2.5-pro'],
+    );
+    assert.ok(typeof geminiAfterInitial?.lastLatencyMs === 'number' && geminiAfterInitial.lastLatencyMs > 0);
+    assert.ok(typeof geminiAfterInitial?.lastTestedAt === 'number' && geminiAfterInitial.lastTestedAt > 0);
+
+    // 2. Rotating from internal key to public key overwrites stale internal models instead of keeping them
+    const rotateRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: publicKey, validate: true, setActive: false }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const rotateJson = (await rotateRes.json()) as {
+      ok?: boolean;
+      discoveredModels?: string[];
+    };
+    assert.equal(rotateJson.ok, true);
+    assert.deepEqual(rotateJson.discoveredModels, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+
+    const providersAfterRotate = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as ManagedProvidersPayload;
+    const geminiAfterRotate = providersAfterRotate.config.configuredProviders?.gemini;
+    assert.deepEqual(geminiAfterRotate?.models, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(
+      geminiAfterRotate?.modelInfos?.map((info) => info.id),
+      ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    );
+    assert.equal(geminiAfterRotate?.models?.includes('gemini-4-neon'), false);
+
+    // 3. Saving with validate=false omits discoveredModels from response and preserves previously stored models
+    const unvalidatedRes = await fetch(`${hub.url}/api/gemini/key`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ apiKey: unvalidatedKey, validate: false, setActive: false }),
+    });
+    assert.equal(unvalidatedRes.status, 200);
+    const unvalidatedJson = (await unvalidatedRes.json()) as Record<string, unknown>;
+    assert.equal(unvalidatedJson.ok, true);
+    assert.equal('discoveredModels' in unvalidatedJson, false);
+
+    const providersAfterUnvalidated = (await (
+      await fetch(`${hub.url}/api/managed/providers`, { headers: authHeaders })
+    ).json()) as ManagedProvidersPayload;
+    assert.deepEqual(
+      providersAfterUnvalidated.config.configuredProviders?.gemini?.models,
+      ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    );
+  } finally {
+    await hub.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
