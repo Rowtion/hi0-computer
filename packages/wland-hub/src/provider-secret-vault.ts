@@ -1,13 +1,10 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { ProviderOAuthSecretPair, ProviderSecretStore } from '@hi0/managed-agent';
@@ -19,6 +16,14 @@ import {
   type GeminiSecretStorageBackend,
 } from './gemini-key-vault.js';
 import { redactSecretText } from './redaction.js';
+import {
+  hardenVaultDirectory,
+  hardenVaultFile,
+  loadOrCreateProtectedMasterKey,
+  WindowsVaultProtectionError,
+  type WindowsVaultProtectionRuntime,
+  writeAtomicSecure,
+} from './windows-vault-protection.js';
 
 interface AesGcmSealedBox {
   alg: 'aes-256-gcm';
@@ -55,6 +60,8 @@ interface ProviderSecretVaultOptions {
   failureBackoffMaxMs?: number;
   /** Optional 32-byte master key override for deterministic testing of the encrypted vault fallback. */
   masterKey?: Buffer;
+  /** Optional Windows vault protection runtime overrides for deterministic cross-platform testing. */
+  vaultProtection?: WindowsVaultProtectionRuntime;
 }
 
 type NativeHelperReadResult =
@@ -77,32 +84,6 @@ const WINDOWS_DPAPI_HELPER_TIMEOUT_MS = 15_000;
 const DEFAULT_ENSURE_LOADED_TIMEOUT_MS = 3_000;
 const DEFAULT_FAILURE_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
-
-function safeChmod(targetPath: string, mode: number): void {
-  if (process.platform === 'win32') return;
-  try {
-    chmodSync(targetPath, mode);
-  } catch {
-    // Best-effort POSIX permission hardening
-  }
-}
-
-function writeAtomicSecure(filePath: string, data: string | Buffer): void {
-  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    writeFileSync(tmpPath, data, { mode: 0o600 });
-    safeChmod(tmpPath, 0o600);
-    renameSync(tmpPath, filePath);
-    safeChmod(filePath, 0o600);
-  } catch (err) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup errors
-    }
-    throw err;
-  }
-}
 
 function sealPayload(plaintext: string, key: Buffer): AesGcmSealedBox {
   const iv = randomBytes(12);
@@ -196,6 +177,7 @@ export class ProviderSecretVault {
   private storageBackend: GeminiSecretStorageBackend;
   private readonly geminiKeyVault?: GeminiKeyVault;
   private readonly masterKeyOverride?: Buffer;
+  private readonly vaultProtection?: WindowsVaultProtectionRuntime;
   private cachedMasterKey?: Buffer;
   private lastPersistedSerialized: string | null = null;
   private apiKeys = new Map<string, string>();
@@ -213,6 +195,7 @@ export class ProviderSecretVault {
     this.masterKeyPath = this.vaultDir ? join(this.vaultDir, 'provider-secrets.master.key') : null;
     this.geminiKeyVault = options.geminiKeyVault;
     this.masterKeyOverride = options.masterKey;
+    this.vaultProtection = options.vaultProtection;
 
     const envHelper = options.nativeHelperPath ?? process.env.HI0_SECRET_VAULT_HELPER?.trim() ?? '';
     if (envHelper && existsSync(envHelper)) {
@@ -270,21 +253,14 @@ export class ProviderSecretVault {
     }
 
     if (this.masterKeyPath && this.vaultDir) {
-      mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-      safeChmod(this.vaultDir, 0o700);
-      if (existsSync(this.masterKeyPath)) {
-        safeChmod(this.masterKeyPath, 0o600);
-        const raw = readFileSync(this.masterKeyPath, 'utf8').trim();
-        const decoded = Buffer.from(raw, 'base64');
-        if (decoded.length === 32) {
-          this.cachedMasterKey = decoded;
-          return decoded;
-        }
-      }
-      const generated = randomBytes(32);
-      writeAtomicSecure(this.masterKeyPath, generated.toString('base64'));
-      this.cachedMasterKey = generated;
-      return generated;
+      const key = loadOrCreateProtectedMasterKey({
+        vaultDir: this.vaultDir,
+        masterKeyPath: this.masterKeyPath,
+        legacyEncoding: 'base64',
+        runtime: this.vaultProtection,
+      });
+      this.cachedMasterKey = key;
+      return key;
     }
 
     this.cachedMasterKey = randomBytes(32);
@@ -487,14 +463,20 @@ export class ProviderSecretVault {
   private readFromEnvelope(): string | null {
     if (!this.envelopePath || !existsSync(this.envelopePath)) return null;
     try {
-      safeChmod(this.envelopePath, 0o600);
+      if (this.vaultDir && existsSync(this.vaultDir)) {
+        hardenVaultDirectory(this.vaultDir, this.vaultProtection);
+      }
+      hardenVaultFile(this.envelopePath, this.vaultProtection);
       const parsed = JSON.parse(
         readFileSync(this.envelopePath, 'utf8'),
       ) as EncryptedProviderSecretsEnvelope;
       if (parsed?.version === 1 && parsed.sealed?.alg === 'aes-256-gcm') {
         return unsealPayload(parsed.sealed, this.getOrCreateMasterKey());
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
       // Corrupt or unreadable envelope
     }
     return null;
@@ -684,7 +666,10 @@ export class ProviderSecretVault {
 
     try {
       this.applyLoadedJson(this.readFromEnvelope());
-    } catch {
+    } catch (err) {
+      if (err instanceof WindowsVaultProtectionError) {
+        throw err;
+      }
       this.applyLoadedJson(null);
     }
     this.loaded = true;
@@ -723,13 +708,17 @@ export class ProviderSecretVault {
     } else if (this.envelopePath && this.vaultDir) {
       try {
         mkdirSync(this.vaultDir, { recursive: true, mode: 0o700 });
-        safeChmod(this.vaultDir, 0o700);
+        hardenVaultDirectory(this.vaultDir, this.vaultProtection);
         const envelope: EncryptedProviderSecretsEnvelope = {
           version: 1,
           updatedAt: Date.now(),
           sealed: sealPayload(serialized, this.getOrCreateMasterKey()),
         };
-        writeAtomicSecure(this.envelopePath, `${JSON.stringify(envelope, null, 2)}\n`);
+        writeAtomicSecure(
+          this.envelopePath,
+          `${JSON.stringify(envelope, null, 2)}\n`,
+          this.vaultProtection,
+        );
       } catch (err) {
         this.logVaultDiagnostic('write', err, this.collectInMemorySecretValues());
         throw new GeminiVaultError(

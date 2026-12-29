@@ -11,6 +11,7 @@ public struct ShellStrings: Equatable, Sendable {
     public let openInBrowser: String
     public let openLogsFolder: String
     public let reload: String
+    public let retry: String
     public let quitHi0: String
     public let editMenu: String
     public let undo: String
@@ -45,6 +46,7 @@ public struct ShellStrings: Equatable, Sendable {
                 openInBrowser: "在浏览器中打开",
                 openLogsFolder: "打开日志文件夹",
                 reload: "重新加载",
+                retry: "重试启动",
                 quitHi0: "退出 \(appName)",
                 editMenu: "编辑",
                 undo: "撤销",
@@ -75,6 +77,7 @@ public struct ShellStrings: Equatable, Sendable {
                 openInBrowser: "Open in Browser",
                 openLogsFolder: "Open Logs Folder",
                 reload: "Reload",
+                retry: "Retry",
                 quitHi0: "Quit \(appName)",
                 editMenu: "Edit",
                 undo: "Undo",

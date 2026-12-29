@@ -10,7 +10,7 @@ type WorkspaceFileKind =
   | 'binary';
 
 export type DeliverableKind = 'web' | 'image' | 'doc' | 'data' | 'code' | 'other';
-export type GalleryCategory = 'image' | 'doc' | 'data' | 'code' | 'other';
+type GalleryCategory = 'image' | 'doc' | 'data' | 'code' | 'other';
 
 export type EditorLanguage =
   | 'markdown'
