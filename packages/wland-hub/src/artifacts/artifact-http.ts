@@ -1,6 +1,6 @@
 import { createReadStream, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extname } from 'node:path';
+import { extname, posix } from 'node:path';
 import { pipeline } from 'node:stream';
 import { ArtifactAssetError, isValidAssetId, type ArtifactAssetManager } from './artifact-assets.js';
 import type { ArtifactBackendSupervisor } from './artifact-backend-supervisor.js';
@@ -21,6 +21,7 @@ import {
   cleanArtifactRelPath,
   isValidArtifactId,
   type ArtifactBackendCapabilityConfig,
+  type ArtifactFileSpec,
   type ArtifactStore,
 } from './artifact-store.js';
 
@@ -57,6 +58,89 @@ const MAX_API_JSON_BODY = 2 * 1024 * 1024;
 const MAX_UPLOAD_BODY = 22 * 1024 * 1024;
 const MAX_SAMPLE_CALLS_PER_MINUTE = 30;
 const MAX_PUBLISH_CALLS_PER_MINUTE = 30;
+
+const BACKEND_RUNTIME_EXTENSIONS = new Set([
+  '.py',
+  '.pyw',
+  '.pyc',
+  '.pyo',
+  '.pth',
+  '.so',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.node',
+  '.sh',
+]);
+
+const BACKEND_RUNTIME_BASENAMES = new Set(['package.json']);
+
+function isProtectedBackendPublishPath(cleanPath: string, canonicalBackendEntry: string): boolean {
+  const cleanLower = cleanPath.toLowerCase();
+  const entryLower = canonicalBackendEntry.toLowerCase();
+  if (cleanLower === entryLower) return true;
+
+  const entryDir = posix.dirname(entryLower);
+  if (entryDir !== '.' && (cleanLower === entryDir || cleanLower.startsWith(`${entryDir}/`))) {
+    return true;
+  }
+
+  const base = posix.basename(cleanLower);
+  if (BACKEND_RUNTIME_BASENAMES.has(base)) return true;
+
+  const ext = posix.extname(base);
+  if (ext && BACKEND_RUNTIME_EXTENSIONS.has(ext)) return true;
+
+  return false;
+}
+
+function sanitizeSelfPublishFileSpec(
+  rawSpec: unknown,
+): { ok: true; spec: ArtifactFileSpec } | { ok: false; error: string } {
+  if (rawSpec === null) {
+    return { ok: true, spec: null };
+  }
+  if (typeof rawSpec === 'string') {
+    return { ok: true, spec: rawSpec };
+  }
+  if (typeof rawSpec !== 'object' || Array.isArray(rawSpec)) {
+    return {
+      ok: false,
+      error: 'Self-publish file values must be a string, { text }, { content }, { delete: true }, or null.',
+    };
+  }
+
+  const rec = rawSpec as Record<string, unknown>;
+  const keys = Object.keys(rec);
+
+  if (keys.length === 1 && keys[0] === 'delete' && rec.delete === true) {
+    return { ok: true, spec: { delete: true } };
+  }
+  if (keys.length === 1 && keys[0] === 'text' && typeof rec.text === 'string') {
+    return { ok: true, spec: { text: rec.text } };
+  }
+  if (
+    typeof rec.content === 'string' &&
+    keys.every((k) => k === 'content' || k === 'ifMatch') &&
+    (rec.ifMatch === undefined || rec.ifMatch === null || typeof rec.ifMatch === 'string')
+  ) {
+    return {
+      ok: true,
+      spec:
+        rec.ifMatch !== undefined
+          ? { content: rec.content, ifMatch: rec.ifMatch }
+          : { content: rec.content },
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Self-publish file values must be a string, { text }, { content }, { delete: true }, or null.',
+  };
+}
 
 function lookupStaticMime(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
@@ -821,35 +905,83 @@ export class ArtifactHttpController {
         return;
       }
       try {
-        // Security: page self-publish cannot overwrite declared backend entry script!
-        const backendEntry =
-          caps.backend && typeof caps.backend === 'object'
-            ? (caps.backend as ArtifactBackendCapabilityConfig).entry
-            : null;
-        const normalizedBackendEntry = backendEntry
-          ? cleanArtifactRelPath(backendEntry, true)?.toLowerCase() ?? null
+        // Security: canonicalize self-publish file paths, reject unsafe file specs,
+        // and block backend script / runtime module modifications when caps.backend is enabled.
+        const hasBackend = Boolean(caps.backend && typeof caps.backend === 'object');
+        const rawBackendEntry = hasBackend
+          ? (caps.backend as ArtifactBackendCapabilityConfig).entry
           : null;
-        if (normalizedBackendEntry && body.files && typeof body.files === 'object') {
-          for (const k of Object.keys(body.files as Record<string, unknown>)) {
-            const cleanKey = cleanArtifactRelPath(k, true)?.toLowerCase() ?? null;
-            if (!cleanKey || cleanKey === normalizedBackendEntry) {
-              sendJsonResponse(res, 403, {
+        const canonicalBackendEntry =
+          typeof rawBackendEntry === 'string' ? cleanArtifactRelPath(rawBackendEntry) : null;
+
+        let sanitizedFiles: Record<string, ArtifactFileSpec> | undefined;
+        if (body.files !== undefined) {
+          if (!body.files || typeof body.files !== 'object' || Array.isArray(body.files)) {
+            sendJsonResponse(res, 400, {
+              ok: false,
+              code: 'invalid_content',
+              error: 'files must be a JSON object mapping relative paths to file contents.',
+            });
+            return;
+          }
+          if (hasBackend && !canonicalBackendEntry) {
+            sendJsonResponse(res, 403, {
+              ok: false,
+              code: 'not_granted',
+              error: 'Page cannot modify files when backend capability configuration is invalid.',
+            });
+            return;
+          }
+
+          sanitizedFiles = Object.create(null) as Record<string, ArtifactFileSpec>;
+          const seenLower = new Set<string>();
+          for (const [rawKey, rawSpec] of Object.entries(body.files as Record<string, unknown>)) {
+            const allowIndex = rawKey.trim().toLowerCase() === ARTIFACT_PAGE_FILE;
+            const cleanKey = cleanArtifactRelPath(rawKey, allowIndex);
+            if (!cleanKey) {
+              sendJsonResponse(res, 400, {
                 ok: false,
-                code: 'not_granted',
-                error: 'Page cannot modify its own backend handler script.',
+                code: 'invalid_content',
+                error: `Invalid file path: "${rawKey}".`,
               });
               return;
             }
+            if (canonicalBackendEntry && isProtectedBackendPublishPath(cleanKey, canonicalBackendEntry)) {
+              sendJsonResponse(res, 403, {
+                ok: false,
+                code: 'not_granted',
+                error: 'Page cannot modify its own backend handler script or runtime files.',
+              });
+              return;
+            }
+            const cleanLower = cleanKey.toLowerCase();
+            if (seenLower.has(cleanLower)) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: `Duplicate or case-colliding file path: "${rawKey}".`,
+              });
+              return;
+            }
+            seenLower.add(cleanLower);
+
+            const checkedSpec = sanitizeSelfPublishFileSpec(rawSpec);
+            if (!checkedSpec.ok) {
+              sendJsonResponse(res, 400, {
+                ok: false,
+                code: 'invalid_content',
+                error: checkedSpec.error,
+              });
+              return;
+            }
+            sanitizedFiles[cleanKey] = checkedSpec.spec;
           }
         }
         const pub = this.deps.store.publish({
           id: ref.id,
           baseVersion: typeof body.baseVersion === 'number' ? body.baseVersion : undefined,
           html: typeof body.html === 'string' ? body.html : undefined,
-          files:
-            body.files && typeof body.files === 'object'
-              ? (body.files as Record<string, string>)
-              : undefined,
+          files: sanitizedFiles,
           agent: 'page',
           label: 'Saved from page',
         });

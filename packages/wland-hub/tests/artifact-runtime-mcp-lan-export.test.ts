@@ -536,3 +536,247 @@ test('ArtifactHttpController applies configured extra frame-ancestors to active 
     rmSync(spaceDir, { recursive: true, force: true });
   }
 });
+
+test('Self-publish canonicalizes paths, blocks backend script/module edits and unsafe file specs, while allowing normal frontend updates', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-selfpub-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const fetchNavHtml = (artifactUrl: string) =>
+    new Promise<string>((resolveHtml, rejectHtml) => {
+      const parsed = new URL(artifactUrl);
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: parsed.port,
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          headers: {
+            Host: parsed.host,
+            'Sec-Fetch-Mode': 'navigate',
+          },
+        },
+        (res) => {
+          assert.equal(res.statusCode, 200);
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => resolveHtml(Buffer.concat(chunks).toString('utf8')));
+        },
+      );
+      req.on('error', rejectHtml);
+      req.end();
+    });
+
+  const postPreviewJson = (
+    artifactUrl: string,
+    path: string,
+    payload: Record<string, unknown>,
+  ) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolveRes, rejectRes) => {
+      const parsed = new URL(artifactUrl);
+      const raw = JSON.stringify(payload);
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: parsed.port,
+          path,
+          method: 'POST',
+          headers: {
+            Host: parsed.host,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(raw),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolveRes({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(text) as Record<string, unknown>,
+            });
+          });
+        },
+      );
+      req.on('error', rejectRes);
+      req.end(raw);
+    });
+
+  try {
+    // 1. Root backend entry script (`server.py`)
+    const originalBackend = '# original backend handler\n';
+    const pubRes = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'Backend Guard Test',
+        html: '<!doctype html><html><body><h1>App</h1></body></html>',
+        capabilities: { artifact: true, backend: { entry: 'server.py', runtime: 'python' } },
+        files: {
+          'server.py': originalBackend,
+          'styles.css': 'body { color: black; }\n',
+        },
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(pubRes.ok, true);
+    const art = pubRes.data as { id: string; version: number; url: string };
+    assert.equal(art.version, 1);
+
+    const pageHtml = await fetchNavHtml(art.url);
+    const tokenMatch = /"token":"([0-9a-f.]+)"/.exec(pageHtml);
+    assert.ok(tokenMatch?.[1], 'Expected injected PageToken');
+    const pageToken = tokenMatch[1];
+
+    // Direct, path-variant, and case-variant overwrites of server.py must all be 403
+    for (const variant of [
+      'server.py',
+      '././server.py',
+      'sub/../server.py',
+      '.\\server.py',
+      'SERVER.PY',
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [variant]: `# overwritten (${variant})\n` },
+      });
+      assert.equal(res.status, 403, `Expected 403 for variant "${variant}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Deletion attempts targeting backend entry must also be 403
+    for (const delSpec of [null, { delete: true }]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { '././server.py': delSpec },
+      });
+      assert.equal(res.status, 403, 'Expected 403 for backend deletion attempt');
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Sibling backend runtime modules & config files must be 403
+    for (const sibling of [
+      'helper.py',
+      'sub/mod.py',
+      'evil.pth',
+      'entry.mjs',
+      'package.json',
+      'run.sh',
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [sibling]: 'malicious\n' },
+      });
+      assert.equal(res.status, 403, `Expected 403 for sibling backend file "${sibling}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    // Invalid paths must be rejected with 400
+    for (const badPath of ['../escape.txt', '/etc/passwd']) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { [badPath]: 'nope' },
+      });
+      assert.equal(res.status, 400, `Expected 400 for invalid path "${badPath}"`);
+    }
+
+    // Unsafe ArtifactFileSpec payloads (fromPath, artifact, base64) must be rejected with 400
+    for (const badSpec of [
+      { fromPath: '/etc/passwd' },
+      { artifact: art.id, path: 'server.py' },
+      { base64: 'aGVsbG8=' },
+    ]) {
+      const res = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+        t: pageToken,
+        files: { 'data.json': badSpec },
+      });
+      assert.equal(res.status, 400, 'Expected 400 for unsafe file spec');
+    }
+
+    // Normal frontend file updates (string, { text }, { content }) must succeed
+    const okUpdate = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+      t: pageToken,
+      files: {
+        'styles.css': 'body { color: navy; }\n',
+        'data.json': { text: '{"updated":true}\n' },
+        'notes.txt': { content: 'hello\n' },
+      },
+    });
+    assert.equal(okUpdate.status, 200);
+    assert.equal(okUpdate.body.ok, true);
+    assert.equal(okUpdate.body.version, 2);
+
+    // Deleting a non-backend frontend file must succeed
+    const okDelete = await postPreviewJson(art.url, `/a/${art.id}/_api/publish`, {
+      t: pageToken,
+      files: { 'notes.txt': null },
+    });
+    assert.equal(okDelete.status, 200);
+    assert.equal(okDelete.body.version, 3);
+
+    // Verify original backend entry script is completely untouched in latest version
+    const readBackend = await hub.runMcpTool(
+      'hi0_artifact_read',
+      { id: art.id, path: 'server.py' },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(readBackend.ok, true);
+    assert.equal(
+      (readBackend.data as { file?: { content?: string } }).file?.content,
+      originalBackend,
+    );
+
+    const readStyles = await hub.runMcpTool(
+      'hi0_artifact_read',
+      { id: art.id, path: 'styles.css' },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(readStyles.ok, true);
+    assert.equal(
+      (readStyles.data as { file?: { content?: string } }).file?.content,
+      'body { color: navy; }\n',
+    );
+
+    // 2. Subdirectory backend entry (`api/server.py`) protects the entire `api/` directory
+    const subPubRes = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'Subdir Backend Guard Test',
+        html: '<!doctype html><html><body><h1>Subdir</h1></body></html>',
+        capabilities: { artifact: true, backend: { entry: 'api/server.py', runtime: 'python' } },
+        files: {
+          'api/server.py': originalBackend,
+          'styles.css': 'body {}\n',
+        },
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(subPubRes.ok, true);
+    const subArt = subPubRes.data as { id: string; version: number; url: string };
+    const subPageHtml = await fetchNavHtml(subArt.url);
+    const subToken = /"token":"([0-9a-f.]+)"/.exec(subPageHtml)?.[1];
+    assert.ok(subToken, 'Expected injected PageToken for subdir artifact');
+
+    for (const subVariant of ['api//server.py', 'api/./server.py', 'api/config.json', 'API/notes.txt']) {
+      const res = await postPreviewJson(subArt.url, `/a/${subArt.id}/_api/publish`, {
+        t: subToken,
+        files: { [subVariant]: 'blocked\n' },
+      });
+      assert.equal(res.status, 403, `Expected 403 for subdir backend path "${subVariant}"`);
+      assert.equal(res.body.code, 'not_granted');
+    }
+
+    const subFrontendOk = await postPreviewJson(subArt.url, `/a/${subArt.id}/_api/publish`, {
+      t: subToken,
+      files: { 'styles.css': 'body { margin: 0; }\n' },
+    });
+    assert.equal(subFrontendOk.status, 200);
+    assert.equal(subFrontendOk.body.version, 2);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
