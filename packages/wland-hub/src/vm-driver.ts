@@ -4358,15 +4358,7 @@ export interface AppleContainerVmDriverOptions extends VmDriverOptions {
 }
 
 export function createZstdDecompressorStream(): NodeJS.ReadWriteStream {
-  const fn = (
-    zlib as unknown as {
-      createZstdDecompress?: (options?: { chunkSize?: number }) => NodeJS.ReadWriteStream;
-    }
-  ).createZstdDecompress;
-  if (typeof fn !== 'function') {
-    throw new Error('Native zstd streaming requires Node.js >= 22.15.0');
-  }
-  return fn({ chunkSize: 1024 * 1024 });
+  return zlib.createZstdDecompress({ chunkSize: 1024 * 1024 });
 }
 
 export function detectArchiveCompression(filePath: string): 'gzip' | 'zstd' | 'none' {

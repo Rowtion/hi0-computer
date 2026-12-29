@@ -803,9 +803,6 @@ export function createDurableManagedAgentBackend(
     const endpoint = rawBaseUrl.endsWith('/v1beta')
       ? `${rawBaseUrl}/interactions`
       : `${rawBaseUrl}/v1beta/interactions`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    timer.unref?.();
     const fetchFn = options.fetchImpl ?? globalThis.fetch;
     try {
       const res = await fetchFn(endpoint, {
@@ -820,7 +817,7 @@ export function createDurableManagedAgentBackend(
           input: [{ type: 'user_input', content: [{ type: 'text', text: summaryPrompt }] }],
           generation_config: { thinking_level: 'low' },
         }),
-        signal: controller.signal,
+        signal: AbortSignal.timeout(8_000),
       });
       if (!res.ok) return null;
       const json = (await res.json()) as {
@@ -841,8 +838,6 @@ export function createDurableManagedAgentBackend(
       return parts.join('\n').trim() || null;
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   };
 

@@ -315,13 +315,6 @@ export interface InteractiveHtmlSmokeTestResult {
   error?: string;
 }
 
-const NODE_PERMISSION_FLAG: string | null = (() => {
-  const flags = process.allowedNodeEnvironmentFlags;
-  if (flags.has('--permission')) return '--permission';
-  if (flags.has('--experimental-permission')) return '--experimental-permission';
-  return null;
-})();
-
 const ISOLATED_SMOKE_BOOTSTRAP_SOURCE = String.raw`'use strict';
 const __allRecords = [];
 const __byId = new Map();
@@ -791,7 +784,7 @@ process.stdin.on('end', () => {
 });`;
 
 const ISOLATED_SMOKE_NODE_ARGS = [
-  ...(NODE_PERMISSION_FLAG ? [NODE_PERMISSION_FLAG] : []),
+  '--permission',
   '--max-old-space-size=64',
   '-e',
   ISOLATED_SMOKE_CHILD_SCRIPT,
