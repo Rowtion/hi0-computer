@@ -969,7 +969,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   private async probeLauncherPort(port: number): Promise<boolean> {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      const res = await fetch(`http://127.0.0.1:${port}/health?view=live`, {
         headers: this.getLauncherAuthHeaders(),
         signal: AbortSignal.timeout(1_500),
       });
@@ -1677,7 +1677,7 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
 
   async isVmRunning(opts?: { bypassCache?: boolean }): Promise<boolean> {
     if (this.localMode) {
-      return (await this.fetchGuestHealth()) !== null;
+      return await this.probeGuestLive();
     }
     if (!opts?.bypassCache) {
       const cached = this.getCachedVmRunning();
@@ -1727,8 +1727,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
     let probedCurrentPort = false;
     if (this.activeMappedPorts) {
       probedCurrentPort = true;
-      const health = await this.fetchGuestHealth();
-      if (health !== null) {
+      const live = await this.probeGuestLive();
+      if (live) {
         this.launcherKnownClosedUntil = 0;
         this.setCachedVmRunning(true);
         return this.activeMappedPorts;
@@ -1836,8 +1836,8 @@ export class WslVmDriver extends BaseHttpGuestVmDriver {
       this.activeMappedPorts === null;
 
     if (!skipPreLaunchHealthProbe) {
-      const health = await this.fetchGuestHealth();
-      if (health?.waylandReady) {
+      const ready = await this.probeGuestReady();
+      if (ready?.waylandReady) {
         this.launcherKnownClosedUntil = 0;
         this.setCachedVmRunning(true);
         this.activeMappedPorts = {

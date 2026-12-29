@@ -5942,5 +5942,234 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             echo_srv.close()
 
 
+class TestHealthScopedViews(unittest.TestCase):
+    def _request_json(
+        self, url: str, headers: dict[str, str] | None = None
+    ) -> tuple[int, bytes, dict]:
+        req = urllib.request.Request(url, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, raw, json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, raw, json.loads(raw.decode("utf-8"))
+
+    def test_scoped_health_views_avoid_heavy_scans_and_preserve_auth(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), guest_launcher.Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        test_token = "test-scoped-health-token"
+        auth_headers = {"X-Hi0-Launcher-Token": test_token}
+        try:
+            with mock.patch.dict(os.environ, {"HI0_LAUNCHER_TOKEN": test_token}):
+                # Auth must still be enforced on all /health views
+                for query in (
+                    "",
+                    "?view=live",
+                    "?view=ready",
+                    "?view=mounts",
+                    "?view=full",
+                ):
+                    status_code, _, err_body = self._request_json(
+                        f"http://127.0.0.1:{port}/health{query}"
+                    )
+                    self.assertEqual(
+                        status_code, 403, f"/health{query} must require token"
+                    )
+                    self.assertFalse(err_body.get("ok"))
+
+                # view=live: zero /proc, app, mount, or Wayland probes; payload < 100 bytes
+                with (
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "is_wayland_socket_ready",
+                        side_effect=AssertionError(
+                            "is_wayland_socket_ready must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_read_mount_ids",
+                        side_effect=AssertionError(
+                            "_read_mount_ids must not run for view=live"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "status_payload",
+                        side_effect=AssertionError(
+                            "status_payload must not run for view=live"
+                        ),
+                    ),
+                ):
+                    code, raw, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=live", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(body, {"ok": True})
+                    self.assertLess(len(raw), 100)
+
+                # view=ready: probes Wayland socket only; zero /proc, app, or mount scans
+                for expected_ready in (False, True):
+                    with (
+                        mock.patch.object(
+                            guest_launcher,
+                            "is_wayland_socket_ready",
+                            return_value=expected_ready,
+                        ) as ready_mock,
+                        mock.patch.object(
+                            guest_launcher,
+                            "_scan_running_gui_comms",
+                            side_effect=AssertionError(
+                                "_scan_running_gui_comms must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "_resolve_all_apps",
+                            side_effect=AssertionError(
+                                "_resolve_all_apps must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "_read_mount_ids",
+                            side_effect=AssertionError(
+                                "_read_mount_ids must not run for view=ready"
+                            ),
+                        ),
+                        mock.patch.object(
+                            guest_launcher,
+                            "status_payload",
+                            side_effect=AssertionError(
+                                "status_payload must not run for view=ready"
+                            ),
+                        ),
+                    ):
+                        code, raw, body = self._request_json(
+                            f"http://127.0.0.1:{port}/health?view=ready", auth_headers
+                        )
+                        self.assertEqual(code, 200)
+                        self.assertEqual(
+                            body, {"ok": True, "waylandReady": expected_ready}
+                        )
+                        self.assertLess(len(raw), 100)
+                        ready_mock.assert_called_once()
+
+                # view=mounts: calls only _read_mount_ids(); omits mountIds when empty
+                with (
+                    mock.patch.object(
+                        guest_launcher,
+                        "_read_mount_ids",
+                        return_value={"apps": "a-1", "workspace": "w-2"},
+                    ) as mounts_mock,
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "is_wayland_socket_ready",
+                        side_effect=AssertionError(
+                            "is_wayland_socket_ready must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "status_payload",
+                        side_effect=AssertionError(
+                            "status_payload must not run for view=mounts"
+                        ),
+                    ),
+                ):
+                    code, _, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=mounts", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(
+                        body,
+                        {"ok": True, "mountIds": {"apps": "a-1", "workspace": "w-2"}},
+                    )
+                    mounts_mock.assert_called_once()
+
+                with (
+                    mock.patch.object(
+                        guest_launcher, "_read_mount_ids", return_value={}
+                    ) as empty_mounts_mock,
+                    mock.patch.object(
+                        guest_launcher,
+                        "_scan_running_gui_comms",
+                        side_effect=AssertionError(
+                            "_scan_running_gui_comms must not run for view=mounts"
+                        ),
+                    ),
+                    mock.patch.object(
+                        guest_launcher,
+                        "_resolve_all_apps",
+                        side_effect=AssertionError(
+                            "_resolve_all_apps must not run for view=mounts"
+                        ),
+                    ),
+                ):
+                    code, _, body = self._request_json(
+                        f"http://127.0.0.1:{port}/health?view=mounts", auth_headers
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertEqual(body, {"ok": True})
+                    self.assertNotIn("mountIds", body)
+                    empty_mounts_mock.assert_called_once()
+
+                # Bare /health, view=full, and unknown view fall back safely to status_payload()
+                sentinel = {
+                    "ok": True,
+                    "waylandReady": True,
+                    "firewallActive": False,
+                    "blockedCidrs": [],
+                    "theme": "dark",
+                    "resources": {},
+                    "gpu": {},
+                    "apps": [],
+                }
+                for query in ("", "?view=full", "?view=unknown_future_view"):
+                    with mock.patch.object(
+                        guest_launcher, "status_payload", return_value=sentinel
+                    ) as full_mock:
+                        code, _, body = self._request_json(
+                            f"http://127.0.0.1:{port}/health{query}", auth_headers
+                        )
+                        self.assertEqual(code, 200)
+                        self.assertEqual(body, sentinel)
+                        full_mock.assert_called_once()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2429,6 +2429,28 @@ def status_payload() -> dict:
     return out
 
 
+def health_payload(view: str | None = None) -> dict:
+    """Return a scoped /health response payload.
+
+    Supported views:
+      - "live": liveness only (zero filesystem, /proc, app, or Wayland socket probes)
+      - "ready": liveness + Wayland socket readiness (zero /proc or app scans)
+      - "mounts": liveness + host mount IDs (calls only _read_mount_ids)
+      - "full", None, "", or unknown: full status_payload()
+    """
+    if view == "live":
+        return {"ok": True}
+    if view == "ready":
+        return {"ok": True, "waylandReady": is_wayland_socket_ready()}
+    if view == "mounts":
+        mount_ids = _read_mount_ids()
+        out: dict = {"ok": True}
+        if mount_ids:
+            out["mountIds"] = mount_ids
+        return out
+    return status_payload()
+
+
 def is_wayland_socket_ready(
     socket_path: str | None = None, timeout: float = WAYLAND_PROBE_TIMEOUT_SEC
 ) -> bool:
@@ -2643,7 +2665,15 @@ class Handler(LiteHTTPRequestHandler):
             return
         if path == "/health":
             try:
-                self._send_json(200, status_payload())
+                view: str | None = None
+                if query_str:
+                    import urllib.parse
+
+                    qs = urllib.parse.parse_qs(query_str)
+                    raw_view = (qs.get("view") or [""])[0].strip().lower()
+                    if raw_view:
+                        view = raw_view
+                self._send_json(200, health_payload(view))
             except (OSError, ValueError, RuntimeError) as err:
                 self._send_json(500, {"ok": False, "error": str(err)})
             return
