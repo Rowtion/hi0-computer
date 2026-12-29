@@ -4,13 +4,12 @@ import { formatDate, formatTime, getLocale, setLocale } from '../src/i18n';
 import {
   formatClockTime,
   formatFullTimestamp,
-  galleryCategoryOf,
   parseDelimitedRows,
-  resolveEntryOutputs,
+  parseDelimitedRowsBounded,
   selectRegisteredActivityAgents,
   type ActivityOsUserSummary,
 } from '../src/native-apps/activity-helpers';
-import type { LiveActivityEntry, LiveWorkspaceOutput } from '../src/types/activity';
+import type { LiveActivityEntry } from '../src/types/activity';
 
 test('formatClockTime and formatFullTimestamp format locale-specific Intl timestamps for zh-Hans and en', async () => {
   const originalLocale = getLocale();
@@ -85,51 +84,6 @@ test('formatClockTime and formatFullTimestamp format locale-specific Intl timest
   }
 });
 
-test('galleryCategoryOf routes images, docs, data, and code accurately', () => {
-  assert.equal(galleryCategoryOf('module_trait_heatmap.png'), 'image');
-  assert.equal(galleryCategoryOf('ABSTRACT_REPORT.md'), 'doc');
-  assert.equal(galleryCategoryOf('module_membership.csv'), 'data');
-  assert.equal(galleryCategoryOf('run_wgcna.py'), 'code');
-  assert.equal(galleryCategoryOf('archive.tar.gz'), 'other');
-});
-
-test('resolveEntryOutputs deduplicates savedPath and workspaceDiff and enriches from output map', () => {
-  const existing: LiveWorkspaceOutput = {
-    path: 'out/figures/heatmap.png',
-    name: 'heatmap.png',
-    area: 'out',
-    size: 160_000,
-    mtimeMs: 1_700_000_000_000,
-    isDirectory: false,
-    ownerUserId: 'cursor',
-    ownerDisplayName: 'Cursor',
-  };
-  const outputByRel = new Map<string, LiveWorkspaceOutput>([['out/figures/heatmap.png', existing]]);
-  const entry: LiveActivityEntry = {
-    actionId: 'a1',
-    client: 'cursor',
-    userId: 'cursor',
-    userDisplayName: 'Cursor',
-    tier: 'T2',
-    tool: 'shell_exec',
-    summary: 'Generate plots',
-    status: 'ok',
-    startedAt: 1_700_000_000_000,
-    outputTail: '',
-    savedPath: '/workspace/out/figures/heatmap.png',
-    workspaceDiff: [
-      '+ /workspace/out/figures/heatmap.png',
-      '+ out/results/report.md',
-    ],
-  };
-
-  const outputs = resolveEntryOutputs(entry, outputByRel);
-  assert.equal(outputs.length, 2);
-  assert.equal(outputs[0].size, 160_000);
-  assert.equal(outputs[1].path, 'out/results/report.md');
-  assert.equal(outputs[1].name, 'report.md');
-});
-
 test('parseDelimitedRows handles quoted CSV fields and TSV rows cleanly', () => {
   const csv = 'gene,module,note\nODAM,ME6,"Wnt, ""CTNNB1"" target"\nGLUL,ME6,canonical\n';
   const csvRows = parseDelimitedRows(csv, ',');
@@ -140,6 +94,40 @@ test('parseDelimitedRows handles quoted CSV fields and TSV rows cleanly', () => 
   const tsvRows = parseDelimitedRows(tsv, '\t', 2);
   assert.equal(tsvRows.length, 2);
   assert.deepEqual(tsvRows[1], ['1', '2']);
+});
+
+test('parseDelimitedRowsBounded counts all non-empty rows and reports truncation accurately', () => {
+  // <= 200 non-empty rows (with blank lines interspersed) -> not truncated
+  const exactLines = Array.from({ length: 200 }, (_, i) => `row_${i},${i * 10}`);
+  const exactText = `${exactLines.join('\n')}\n\n   \n`;
+  const exactResult = parseDelimitedRowsBounded(exactText, ',', 200);
+  assert.equal(exactResult.rows.length, 200);
+  assert.equal(exactResult.totalRows, 200);
+  assert.equal(exactResult.truncatedRows, false);
+
+  // > 200 non-empty rows -> parses first 200, counts all 1200 non-empty rows, marks truncatedRows
+  const largeLines = Array.from({ length: 1200 }, (_, i) => `id_${i},${i}`);
+  const largeText = `\n${largeLines.join('\r\n')}\r\n\r\n`;
+  const largeResult = parseDelimitedRowsBounded(largeText, ',', 200);
+  assert.equal(largeResult.rows.length, 200);
+  assert.equal(largeResult.totalRows, 1200);
+  assert.equal(largeResult.truncatedRows, true);
+  assert.deepEqual(largeResult.rows[0], ['id_0', '0']);
+  assert.deepEqual(largeResult.rows[199], ['id_199', '199']);
+
+  // TSV truncation
+  const tsvLines = Array.from({ length: 205 }, (_, i) => `k${i}\tv${i}`);
+  const tsvResult = parseDelimitedRowsBounded(tsvLines.join('\n'), '\t', 200);
+  assert.equal(tsvResult.rows.length, 200);
+  assert.equal(tsvResult.totalRows, 205);
+  assert.equal(tsvResult.truncatedRows, true);
+  assert.deepEqual(tsvResult.rows[199], ['k199', 'v199']);
+
+  // Empty / whitespace-only input
+  const emptyResult = parseDelimitedRowsBounded('   \n\r\n  ', ',', 200);
+  assert.equal(emptyResult.rows.length, 0);
+  assert.equal(emptyResult.totalRows, 0);
+  assert.equal(emptyResult.truncatedRows, false);
 });
 
 test('selectRegisteredActivityAgents includes only registered enabled agents and excludes ghosts or admin', () => {

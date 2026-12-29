@@ -68,151 +68,9 @@ jobs:
 
           echo "macos=$MACOS_CHANGED" >> "$GITHUB_OUTPUT"
 
-  lint-infra:
-    name: Lint Infrastructure (Shell, Containerfile & Workflows)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install pinned infrastructure linters
-        shell: bash
-        env:
-          SHELLCHECK_VERSION: "0.10.0"
-          HADOLINT_VERSION: "2.12.0"
-          ACTIONLINT_VERSION: "1.7.7"
-        run: |
-          set -euo pipefail
-          BIN_DIR="${RUNNER_TEMP}/infra-linters"
-          mkdir -p "$BIN_DIR"
-
-          curl -fsSL --retry 3 "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-            | tar -xJ -C "$BIN_DIR" --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-          chmod +x "$BIN_DIR/shellcheck"
-
-          curl -fsSL --retry 3 "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" \
-            -o "$BIN_DIR/hadolint"
-          chmod +x "$BIN_DIR/hadolint"
-
-          curl -fsSL --retry 3 "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
-            | tar -xz -C "$BIN_DIR" actionlint
-          chmod +x "$BIN_DIR/actionlint"
-
-          echo "$BIN_DIR" >> "$GITHUB_PATH"
-
-      - name: Lint shell scripts (ShellCheck)
-        shell: bash
-        run: |
-          set -euo pipefail
-          scripts=()
-          while IFS= read -r -d '' script; do
-            scripts+=("$script")
-          done < <(git ls-files -z -- '*.sh')
-          if ((${#scripts[@]} == 0)); then
-            echo "No tracked .sh files found" >&2
-            exit 1
-          fi
-          shellcheck -- "${scripts[@]}"
-
-      - name: Lint Containerfile (Hadolint)
-        shell: bash
-        run: hadolint container/Containerfile
-
-      - name: Lint GitHub Actions workflows (actionlint)
-        shell: bash
-        run: actionlint -shellcheck "$(command -v shellcheck)" .github/workflows/*.yml
-
-  static-checks:
-    name: Static Checks, Typecheck & Python
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: '10.29.3'
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace
-        run: pnpm build
-
-      - name: Typecheck workspace
-        run: pnpm typecheck:only
-
-      - name: Verify offline release contract
-        run: pnpm verify:release --offline
-
-      - name: Verify design system tokens
-        run: pnpm design:check
-
-      - name: Check dead code, cycles & duplicates
-        run: pnpm deadcode:check
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.13.15"
-          enable-cache: true
-          cache-dependency-glob: "pyproject.toml"
-
-      - name: Lint container Python (Ruff)
-        run: uvx ruff==0.17.6 check container
-
-      - name: Check container Python formatting (Ruff)
-        run: uvx ruff==0.17.6 format --check container
-
-      - name: Typecheck container Python (mypy)
-        run: uvx mypy==2.4.1 container
-
-      - name: Run container launcher tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
-        run: PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.13 python -B -m unittest discover -s container/tests -v
-
-  verify-linux:
-    name: Build & Test (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: '10.29.3'
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace
-        run: pnpm build
-
-      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Run unit tests
-        env:
-          HI0_WLAND_TEST_CONCURRENCY: '2'
-        run: pnpm -r test
+  verify-gates:
+    name: Verify Gates
+    uses: ./.github/workflows/verify-gates.yml
 
   verify-macos-native:
     name: Native Shell Tests & Bundle (macOS)
@@ -266,8 +124,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: '10.29.3'
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -290,39 +146,27 @@ jobs:
     name: CI Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, lint-infra, static-checks, verify-linux, verify-macos-native]
+    needs: [changes, verify-gates, verify-macos-native]
     if: always()
     steps:
       - name: Verify required CI jobs succeeded
         shell: bash
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
-          LINT_INFRA_RESULT: ${{ needs.lint-infra.result }}
-          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
-          VERIFY_LINUX_RESULT: ${{ needs.verify-linux.result }}
+          VERIFY_GATES_RESULT: ${{ needs.verify-gates.result }}
           VERIFY_MACOS_NATIVE_RESULT: ${{ needs.verify-macos-native.result }}
         run: |
           set -euo pipefail
           echo "changes: $CHANGES_RESULT"
-          echo "lint-infra: $LINT_INFRA_RESULT"
-          echo "static-checks: $STATIC_CHECKS_RESULT"
-          echo "verify-linux: $VERIFY_LINUX_RESULT"
+          echo "verify-gates: $VERIFY_GATES_RESULT"
           echo "verify-macos-native: $VERIFY_MACOS_NATIVE_RESULT"
 
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "Required job changes did not succeed ($CHANGES_RESULT)" >&2
             exit 1
           fi
-          if [[ "$LINT_INFRA_RESULT" != "success" ]]; then
-            echo "Required job lint-infra did not succeed ($LINT_INFRA_RESULT)" >&2
-            exit 1
-          fi
-          if [[ "$STATIC_CHECKS_RESULT" != "success" ]]; then
-            echo "Required job static-checks did not succeed ($STATIC_CHECKS_RESULT)" >&2
-            exit 1
-          fi
-          if [[ "$VERIFY_LINUX_RESULT" != "success" ]]; then
-            echo "Required job verify-linux did not succeed ($VERIFY_LINUX_RESULT)" >&2
+          if [[ "$VERIFY_GATES_RESULT" != "success" ]]; then
+            echo "Required job verify-gates did not succeed ($VERIFY_GATES_RESULT)" >&2
             exit 1
           fi
           if [[ "$VERIFY_MACOS_NATIVE_RESULT" != "success" && "$VERIFY_MACOS_NATIVE_RESULT" != "skipped" ]]; then

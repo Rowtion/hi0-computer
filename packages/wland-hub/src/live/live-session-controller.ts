@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import {
+  classifyNonRetryableLiveError,
   DEFAULT_HI0_LIVE_VOICE,
   GEMINI_LIVE_DEFAULT_MODEL,
   GEMINI_LIVE_INPUT_SAMPLE_RATE_HZ,
@@ -127,6 +128,9 @@ interface LiveMcpRuntimeLike {
         from?: { x: number; y: number };
         to?: { x: number; y: number };
         label?: string;
+        refLabel?: string;
+        deltaY?: number;
+        keyLabel?: string;
       }) => void;
       sessionId?: string;
     },
@@ -393,7 +397,7 @@ export async function runLiveClientSession(
       clientWs,
       JSON.stringify({
         type: 'live.error',
-        code: 'missing_api_key',
+        code: 'gemini_api_key_required',
         error: 'Configure your Google Gemini API key in Settings before starting Live Voice.',
       }),
       {
@@ -410,6 +414,7 @@ export async function runLiveClientSession(
   }
 
   let cleanedUp = false;
+  let bootstrapCompleted = !bootstrapParam;
   let muteAudioOutput = false;
   let muteNextReplyAudio = false;
   let upstreamReadyLogged = false;
@@ -421,6 +426,7 @@ export async function runLiveClientSession(
   let lastAllowedModelReplyTriggerAt = Date.now();
   let modelRepliedSinceLastTrigger = false;
   let currentUserTurnSeq = 0;
+  let sessionEpoch = 0;
   let lastDirectionalTurnSeq = 0;
   let lastDirectionalReflexAt = 0;
   let lastInstantCloseReflexAt = 0;
@@ -495,10 +501,23 @@ export async function runLiveClientSession(
 
   let lastRealCursorPoint: { x: number; y: number } | null = null;
 
+  const isHostBrowserForegroundSurface = (): boolean => {
+    if (!deps.hostBrowser?.isRunning()) return false;
+    const shadow = deps.getShadow?.();
+    const visibleWaylandCount = shadow
+      ? shadow
+          .windows()
+          .filter((w) => !w.minimized && !w.hidden && w.width > 0 && w.height > 0).length
+      : 0;
+    return deps.hostBrowser.shouldPreferForDesktopScreenshot
+      ? deps.hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandCount)
+      : visibleWaylandCount === 0;
+  };
+
   const emitLiveAgentCursor = (opts: {
     summary: string;
     tool?: McpToolName;
-    windowKey?: 'host-browser' | 'stage';
+    windowKey?: string;
     kind?: ActivityHighlightKind;
     x?: number;
     y?: number;
@@ -507,6 +526,11 @@ export async function runLiveClientSession(
     from?: { x: number; y: number };
     to?: { x: number; y: number };
     durationMs?: number;
+    sessionId?: string;
+    targetId?: string;
+    refLabel?: string;
+    deltaY?: number;
+    keyLabel?: string;
   }): void => {
     if (cleanedUp || !deps.broadcastActivityEvent) return;
     const cleanSummary = redactSecretText(opts.summary).replace(/\s+/g, ' ').trim().slice(0, 72);
@@ -536,6 +560,11 @@ export async function runLiveClientSession(
         space: 'viewport_logical',
         kind: opts.kind ?? 'move',
         windowKey: opts.windowKey ?? 'stage',
+        sessionId: opts.sessionId ?? activeSessionId,
+        ...(opts.targetId ? { targetId: opts.targetId } : {}),
+        ...(opts.refLabel ? { refLabel: opts.refLabel } : {}),
+        ...(opts.deltaY !== undefined ? { deltaY: opts.deltaY } : {}),
+        ...(opts.keyLabel ? { keyLabel: opts.keyLabel } : {}),
         durationMs: opts.durationMs ?? 2400,
       },
     });
@@ -573,10 +602,12 @@ export async function runLiveClientSession(
         onHighlight: (rect) => {
           const cx = Math.round(rect.to?.x ?? rect.x + rect.width / 2);
           const cy = Math.round(rect.to?.y ?? rect.y + rect.height / 2);
-          const resolvedWindowKey: 'host-browser' | 'stage' =
-            rect.windowKey === 'host-browser'
-              ? 'host-browser'
-              : !rect.windowKey && deps.hostBrowser?.isRunning()
+          // Preserve real Wayland window keys (e.g. `c1s3`) so WlandStage renders in exact window bounds
+          // instead of clamping native apps onto the synthetic 1000x1000 `stage` fallback!
+          const resolvedWindowKey: string =
+            rect.windowKey
+              ? rect.windowKey
+              : isHostBrowserForegroundSurface()
                 ? 'host-browser'
                 : 'stage';
           const fallbackLabel =
@@ -584,9 +615,13 @@ export async function runLiveClientSession(
               ? isZhUi
                 ? '操作指针'
                 : 'Pointer action'
-              : isZhUi
-                ? '操作界面元素'
-                : 'Clicking control';
+              : tool === 'ui_type'
+                ? isZhUi
+                  ? '输入文本'
+                  : 'Typing text'
+                : isZhUi
+                  ? '操作界面元素'
+                  : 'Clicking control';
           emitLiveAgentCursor({
             summary: rect.label?.trim() || fallbackLabel,
             tool,
@@ -598,8 +633,12 @@ export async function runLiveClientSession(
             height: rect.height,
             ...(rect.from ? { from: rect.from } : {}),
             to: { x: cx, y: cy },
+            sessionId: activeSessionId,
+            ...(rect.refLabel ? { refLabel: rect.refLabel } : {}),
+            ...(rect.deltaY !== undefined ? { deltaY: rect.deltaY } : {}),
+            ...(rect.keyLabel ? { keyLabel: rect.keyLabel } : {}),
             durationMs:
-              rect.kind === 'drag' || rect.kind === 'stroke' ? 1200 : 650,
+              rect.kind === 'drag' || rect.kind === 'stroke' ? 1200 : 750,
           });
         },
       });
@@ -630,28 +669,75 @@ export async function runLiveClientSession(
       return {
         ...(typeof rec.ref === 'string' ? { ref: rec.ref } : {}),
         ...(typeof rec.role === 'string' ? { role: rec.role } : {}),
-        ...(typeof rec.name === 'string' && rec.name.trim() ? { name: rec.name.trim().slice(0, 80) } : {}),
+        ...(typeof rec.name === 'string' && rec.name.trim()
+          ? { name: rec.name.trim().slice(0, 80) }
+          : {}),
         ...(typeof rec.text === 'string' && rec.text.trim() && rec.text !== rec.name
           ? { text: rec.text.trim().slice(0, 60) }
           : {}),
+        ...(typeof rec.value === 'string' && rec.value !== ''
+          ? { value: rec.value.slice(0, 60) }
+          : {}),
+        ...(typeof rec.inputType === 'string' && rec.inputType ? { inputType: rec.inputType } : {}),
+        ...(typeof rec.checked === 'boolean' ? { checked: rec.checked } : {}),
+        ...(typeof rec.selected === 'boolean' ? { selected: rec.selected } : {}),
+        ...(rec.disabled === true ? { disabled: true } : {}),
         ...(typeof rec.x === 'number' ? { x: Math.round(rec.x) } : {}),
         ...(typeof rec.y === 'number' ? { y: Math.round(rec.y) } : {}),
-        ...(typeof rec.width === 'number' ? { w: Math.round(rec.width) } : {}),
-        ...(typeof rec.height === 'number' ? { h: Math.round(rec.height) } : {}),
+        ...(typeof rec.width === 'number' ? { width: Math.round(rec.width) } : {}),
+        ...(typeof rec.height === 'number' ? { height: Math.round(rec.height) } : {}),
         ...(rec.inViewport === false ? { inViewport: false } : {}),
       };
     });
+    const rawChannel = typeof rawObserve.channel === 'string' ? rawObserve.channel : undefined;
+    const rawVp =
+      rawObserve.viewport && typeof rawObserve.viewport === 'object'
+        ? (rawObserve.viewport as { width?: unknown; height?: unknown })
+        : undefined;
     const hbVp = deps.hostBrowser?.getStatus?.()?.viewport;
+    const resolvedViewport =
+      typeof rawVp?.width === 'number' &&
+      rawVp.width > 0 &&
+      typeof rawVp?.height === 'number' &&
+      rawVp.height > 0
+        ? { width: Math.round(rawVp.width), height: Math.round(rawVp.height) }
+        : rawChannel === 'atspi'
+          ? { width: 1280, height: 800 }
+          : hbVp && hbVp.width > 0 && hbVp.height > 0
+            ? { width: hbVp.width, height: hbVp.height }
+            : { width: 1280, height: 800 };
+    const rawTextSample =
+      typeof rawObserve.textSample === 'string' && rawObserve.textSample.trim()
+        ? rawObserve.textSample.replace(/\s+/g, ' ').trim().slice(0, 240)
+        : undefined;
     return {
       ok: rawObserve.ok !== false,
       ...(typeof rawObserve.url === 'string' ? { url: rawObserve.url } : {}),
-      ...(typeof rawObserve.title === 'string' ? { title: rawObserve.title } : {}),
-      ...(typeof rawObserve.channel === 'string' ? { channel: rawObserve.channel } : {}),
-      ...(typeof rawObserve.app === 'string' ? { app: rawObserve.app } : {}),
-      viewport:
-        hbVp && hbVp.width > 0 && hbVp.height > 0
-          ? { width: hbVp.width, height: hbVp.height }
-          : { width: 1280, height: 800 },
+      ...(typeof rawObserve.title === 'string'
+        ? { title: rawObserve.title }
+        : typeof rawObserve.windowTitle === 'string'
+          ? { title: rawObserve.windowTitle }
+          : {}),
+      ...(rawChannel ? { channel: rawChannel } : {}),
+      ...(typeof rawObserve.coordinateSpace === 'string'
+        ? { coordinateSpace: rawObserve.coordinateSpace }
+        : {}),
+      ...(typeof rawObserve.app === 'string'
+        ? { app: rawObserve.app }
+        : typeof rawObserve.appName === 'string'
+          ? { app: rawObserve.appName }
+          : {}),
+      ...(typeof rawObserve.windowId === 'string' ? { windowId: rawObserve.windowId } : {}),
+      ...(rawObserve.modalBlocking === true
+        ? {
+            modalBlocking: true,
+            ...(typeof rawObserve.modalTitle === 'string' && rawObserve.modalTitle
+              ? { modalTitle: rawObserve.modalTitle }
+              : {}),
+          }
+        : {}),
+      ...(rawTextSample ? { textSample: rawTextSample } : {}),
+      viewport: resolvedViewport,
       nodeCount: compactNodes.length,
       nodes: compactNodes,
     };
@@ -807,12 +893,21 @@ export async function runLiveClientSession(
       activeSidecarAbort.abort();
       activeSidecarAbort = null;
     }
+    sidecarUiActStep2InFlight = false;
   };
 
   // 2. Single-Authority Action Arbiter (all voice tools, Tier-0 fast paths, and Helium sidecar converge here)
   const actionArbiter = new LiveActionArbiter({
     arbiter: deps.arbiter,
     getCleanFrameDigest: () => {
+      if (isHostBrowserForegroundSurface()) {
+        const latest = deps.hostBrowser?.getLatestScreencastJpeg?.();
+        if (latest && latest.buffer && latest.buffer.byteLength > 0) {
+          const sha1 = createHash('sha1').update(latest.buffer).digest('hex');
+          return `hb:${latest.targetId ?? 'active'}:${sha1}`;
+        }
+        return null;
+      }
       const shadow = deps.getShadow?.();
       if (!shadow || typeof shadow.getDesktopFrameDigest !== 'function') return null;
       try {
@@ -954,6 +1049,7 @@ export async function runLiveClientSession(
     instruction: string;
     mode?: 'auto' | 'prompt' | 'steer';
     deterministicBootstrap?: boolean;
+    preserveActiveSidecar?: boolean;
   }): Promise<{
     accepted: true;
     sessionId: string;
@@ -962,7 +1058,9 @@ export async function runLiveClientSession(
   }> => {
     bootstrapOrchestrator.markMissionStarted();
     reflexActuators.stopActiveKeyBurst();
-    abortActiveSidecar();
+    if (!input.preserveActiveSidecar) {
+      abortActiveSidecar();
+    }
     clearPartialDirectionTimer();
     clearCasualPlayFallbackTimer();
     recentLocalKeyReflexes.length = 0;
@@ -1223,18 +1321,32 @@ export async function runLiveClientSession(
             : effectivePatch.voice;
         let voiceSwitched = false;
         if (nextVoice) {
-          sendClientJson({
-            type: 'live.voice.changed',
-            sessionId: activeSessionId,
-            voice: nextVoice,
-            timestamp: Date.now(),
-          });
           if (nextVoice !== prevVoice && !cleanedUp) {
             voiceSwitched = await transport.switchVoice(nextVoice, {
               announce: true,
               ...(latestUserSpeechTranscript
                 ? { userTranscript: latestUserSpeechTranscript }
                 : {}),
+            });
+            if (!cleanedUp) {
+              const confirmedVoice = voiceSwitched
+                ? nextVoice
+                : (transport.currentVoiceName ?? prevVoice);
+              if (confirmedVoice) {
+                sendClientJson({
+                  type: 'live.voice.changed',
+                  sessionId: activeSessionId,
+                  voice: confirmedVoice,
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          } else if (!cleanedUp) {
+            sendClientJson({
+              type: 'live.voice.changed',
+              sessionId: activeSessionId,
+              voice: nextVoice,
+              timestamp: Date.now(),
             });
           }
         }
@@ -1271,10 +1383,16 @@ export async function runLiveClientSession(
     minVideoIntervalMs: Math.max(100, Math.floor(visionIntervalMs * 0.85)),
     fetchImpl: deps.fetchImpl ?? proxyFetch,
     onWebRtcRenegotiate: (payload) => {
-      if (cleanedUp || clientWs.readyState !== WebSocket.OPEN) return;
+      if (cleanedUp || !webrtcActiveMode || clientWs.readyState !== WebSocket.OPEN) return;
+      visionStreamer?.stop();
+      webrtcHandshakeEpoch += 1;
+      const renegotiateEpoch = webrtcHandshakeEpoch;
+      activeWebRtcInteractionId = payload.interactionId;
+      abortAllWebRtcSignaling('webrtc_renegotiate');
       sendClientJson({
         type: 'webrtc.renegotiate',
         sessionId: activeSessionId,
+        handshakeEpoch: renegotiateEpoch,
         interactionId: payload.interactionId,
         model: payload.model,
         voice: payload.voice,
@@ -1415,6 +1533,7 @@ export async function runLiveClientSession(
               ...(deltaY !== undefined ? { deltaY } : {}),
               ...(input.submit === true ? { submit: true } : {}),
               ...(input.app ? { app: input.app } : {}),
+              ...(input.confirm === true ? { confirm: true } : {}),
             });
           },
         );
@@ -1771,14 +1890,7 @@ export async function runLiveClientSession(
     }
     // Never spawn a rogue non-main session or hijack Live Voice away from unified `main`
     const mainId = resolveMainVoiceSessionId();
-    activeSessionId = mainId;
-    transport.setSessionId(activeSessionId);
-    void registry.bindBridgeToSession(clientBridge, activeSessionId);
-    sendClientJson({
-      type: 'session.switched',
-      sessionId: activeSessionId,
-    });
-    return activeSessionId;
+    return switchActiveSession(mainId);
   };
 
   // 5. UI Synthesis Bridge
@@ -1958,6 +2070,7 @@ export async function runLiveClientSession(
   let webrtcActiveMode = requestedTransport === 'webrtc';
   let webrtcFallbackTriggered = false;
   let webrtcHandshakeEpoch = 0;
+  let activeWebRtcInteractionId: string | null = null;
   let pendingWebRtcPrepEpoch = 0;
   let pendingWebRtcPrepController: AbortController | null = null;
   const activeWebRtcOfferControllers = new Set<AbortController>();
@@ -2031,14 +2144,30 @@ export async function runLiveClientSession(
     const resolved =
       normalizeExactHi0VoiceId(requestedVoice) ?? resolveHi0VoiceSelection(requestedVoice, prev);
     if (!resolved) return false;
-    sendClientJson({
-      type: 'live.voice.changed',
-      sessionId: activeSessionId,
-      voice: resolved,
-      timestamp: Date.now(),
+    if (resolved === prev && transport.connected) {
+      sendClientJson({
+        type: 'live.voice.changed',
+        sessionId: activeSessionId,
+        voice: resolved,
+        timestamp: Date.now(),
+      });
+      return true;
+    }
+    const switched = await transport.switchVoice(resolved, {
+      announce: options?.announce !== false,
     });
-    if (resolved === prev && transport.connected) return true;
-    return transport.switchVoice(resolved, { announce: options?.announce !== false });
+    if (!cleanedUp) {
+      const confirmedVoice = switched ? resolved : (transport.currentVoiceName ?? prev);
+      if (confirmedVoice) {
+        sendClientJson({
+          type: 'live.voice.changed',
+          sessionId: activeSessionId,
+          voice: confirmedVoice,
+          timestamp: Date.now(),
+        });
+      }
+    }
+    return switched;
   };
 
   const notifySessionSystemText = (text: string): boolean => {
@@ -2067,7 +2196,16 @@ export async function runLiveClientSession(
     uiSynthesisBridge.abortSynthesesMatching(filter);
 
   const resetSessionState = (): void => {
+    abortActiveSidecar();
+    currentUserTurnSeq += 1;
+    lastSidecarUiActTurnSeq = 0;
+    lastSidecarUiActAt = 0;
+    sidecarUiActStep2InFlight = false;
+    recentVoiceTurnsForSidecar.length = 0;
+    suppressedRefusalQueryIds.clear();
     rollingOutputByQuery.clear();
+    suppressedRefusalQueryIds.clear();
+    muteNextReplyAudio = false;
     latestUserSpeechTranscript = '';
     transcriptDeduper.reset();
     clearPartialDirectionTimer();
@@ -2082,6 +2220,21 @@ export async function runLiveClientSession(
     uiSynthesisBridge.reset();
   };
 
+  const switchActiveSession = (targetSessionId: string): string => {
+    if (targetSessionId !== activeSessionId) {
+      resetSessionState();
+      sessionEpoch += 1;
+      activeSessionId = targetSessionId;
+    }
+    transport.setSessionId(activeSessionId);
+    void registry.bindBridgeToSession(clientBridge, activeSessionId);
+    sendClientJson({
+      type: 'session.switched',
+      sessionId: activeSessionId,
+    });
+    return activeSessionId;
+  };
+
   const runArbiterGatedHeliumSidecar = async (
     utterance: string,
     turnStartedAt: number,
@@ -2090,7 +2243,9 @@ export async function runLiveClientSession(
     if (deps.heliumSidecarEnabled === false || cleanedUp || bootstrapOrchestrator.isBootstrapMode) {
       return;
     }
-    const latestCreds = deps.host.resolveLiveVoiceCredentials(activeSessionId) ?? creds;
+    const originSessionId = activeSessionId;
+    const originSessionEpoch = sessionEpoch;
+    const latestCreds = deps.host.resolveLiveVoiceCredentials(originSessionId) ?? creds;
     const apiKey = latestCreds?.apiKey?.trim() ?? '';
     if (!apiKey) return;
     const effectiveBaseUrl =
@@ -2107,6 +2262,8 @@ export async function runLiveClientSession(
       cleanedUp ||
       turnAbort.signal.aborted ||
       turnSeq !== currentUserTurnSeq ||
+      activeSessionId !== originSessionId ||
+      sessionEpoch !== originSessionEpoch ||
       isExplicitPrivacyTakeoverActive(deps.arbiter) ||
       inFlightVoiceToolCalls.size > 0 ||
       lastVoiceToolCallAt >= turnStartedAt;
@@ -2135,6 +2292,21 @@ export async function runLiveClientSession(
       // Never invoke `ui_observe` or capture stage screenshots on a clean empty desktop:
       // calling default-CDP `ui_observe` when no browser/window is open would cold-launch
       // Host Chrome (and attach the Wayland shadow viewer) on any casual greeting!
+      const captureActiveSidecarFrameBase64 = async (): Promise<string | null> => {
+        if (isHostBrowserForegroundSurface()) {
+          const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
+          if (
+            cached?.buffer &&
+            cached.buffer.byteLength > 0 &&
+            cached.buffer.byteLength <= 180 * 1024
+          ) {
+            return cached.buffer.toString('base64');
+          }
+        }
+        const compact = await visionStreamer.captureCompactStageJpeg(originSessionId).catch(() => null);
+        return compact?.data || null;
+      };
+
       const hasAnyOpenWindow = browserRunning || liveOpenWindows.length > 0;
       const hasMcpRuntime = Boolean(deps.getMcpRuntime?.());
       const [observedRaw, liveFrame] = hasAnyOpenWindow
@@ -2144,14 +2316,7 @@ export async function runLiveClientSession(
               : browserRunning
                 ? reflexActuators.probeActivePageState().catch(() => null)
                 : Promise.resolve(null),
-            (async (): Promise<string | null> => {
-              const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
-              if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
-                return cached.buffer.toString('base64');
-              }
-              const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
-              return compact?.data || null;
-            })(),
+            captureActiveSidecarFrameBase64(),
           ])
         : [null, null];
       if (isSuperseded()) return;
@@ -2193,6 +2358,7 @@ export async function runLiveClientSession(
       const step1 = await queryHeliumToolSidecar({
         apiKey,
         baseUrl: effectiveBaseUrl,
+        discoveredModels: latestCreds.discoveredModels,
         fetchFn,
         signal: turnAbort.signal,
         timeoutMs: heliumSidecarTimeoutMs,
@@ -2208,11 +2374,11 @@ export async function runLiveClientSession(
         status: 'started' | 'completed' | 'error',
         opts?: { detail?: string; durationMs?: number },
       ): void => {
-        if (cleanedUp) return;
+        if (isSuperseded()) return;
         lastLocalOrSidecarActionAt = Date.now();
         sendClientJson({
           type: 'tool.call',
-          sessionId: activeSessionId,
+          sessionId: originSessionId,
           callId,
           name,
           status,
@@ -2230,8 +2396,9 @@ export async function runLiveClientSession(
         const queryArg = typeof fc.args.query === 'string' ? fc.args.query.trim() : undefined;
         const appArg = typeof fc.args.app === 'string' ? fc.args.app.trim() : undefined;
         if (!urlArg && !queryArg && !appArg) return;
+        if (isSuperseded()) return;
         const input = {
-          sessionId: activeSessionId,
+          sessionId: originSessionId,
           ...(urlArg ? { url: urlArg } : {}),
           ...(queryArg ? { query: queryArg } : {}),
           ...(appArg ? { app: appArg } : {}),
@@ -2248,7 +2415,9 @@ export async function runLiveClientSession(
           },
           async () => {
             const out = await reflexActuators.openUrlOrApp(input);
-            await uiSynthesisBridge.emitDiscoveredStageSources(out);
+            if (!isSuperseded()) {
+              await uiSynthesisBridge.emitDiscoveredStageSources(out);
+            }
             return out;
           },
         );
@@ -2260,6 +2429,7 @@ export async function runLiveClientSession(
       }
 
       if (fc.name === 'close_window') {
+        if (isSuperseded()) return;
         const detail = 'close';
         emitSidecarTelemetry(callId, 'close_window', 'started', { detail });
         lastInstantCloseReflexAt = Date.now();
@@ -2345,14 +2515,14 @@ export async function runLiveClientSession(
               // Fallback only in isolated unit tests without mcpRuntime
               if (rawAction === 'click' && queryArg) {
                 return reflexActuators.browserAction({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'click_text',
                   text: queryArg,
                 });
               }
               if (rawAction === 'click' && xArg !== undefined && yArg !== undefined) {
                 return reflexActuators.desktopInput({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'click',
                   x: xArg,
                   y: yArg,
@@ -2360,7 +2530,7 @@ export async function runLiveClientSession(
               }
               if (rawAction === 'press' && keyArg) {
                 return reflexActuators.desktopInput({
-                  sessionId: activeSessionId,
+                  sessionId: originSessionId,
                   action: 'key',
                   key: keyArg,
                 });
@@ -2376,7 +2546,7 @@ export async function runLiveClientSession(
         };
 
         const step1Res = await runSidecarUiAct(fc, callId);
-        if (step1Res?.ok) {
+        if (step1Res?.ok && !isSuperseded()) {
           lastSidecarUiActTurnSeq = turnSeq;
           lastSidecarUiActAt = Date.now();
         }
@@ -2384,7 +2554,18 @@ export async function runLiveClientSession(
         if (step1Res?.ok && deps.getMcpRuntime?.() && !isSuperseded() && fc.args.action === 'click') {
           sidecarUiActStep2InFlight = true;
           try {
-            await new Promise((r) => setTimeout(r, 120));
+            await new Promise<void>((resolveWait) => {
+              const onAbort = () => {
+                clearTimeout(t);
+                resolveWait();
+              };
+              const t = setTimeout(() => {
+                turnAbort.signal.removeEventListener('abort', onAbort);
+                resolveWait();
+              }, 120);
+              t.unref?.();
+              turnAbort.signal.addEventListener('abort', onAbort, { once: true });
+            });
             if (!isSuperseded()) {
               const preNames = new Set(
                 (observedRaw && Array.isArray(observedRaw.nodes) ? observedRaw.nodes : [])
@@ -2392,6 +2573,7 @@ export async function runLiveClientSession(
                   .filter(Boolean),
               );
               const postObsRaw = await executeMcpComputerUse('ui_observe', { maxNodes: 50 }).catch(() => null);
+              if (isSuperseded()) return;
               const postNodes = postObsRaw && Array.isArray(postObsRaw.nodes) ? postObsRaw.nodes : [];
               const hasConfirmCue = postNodes.some((n) => {
                 const rec = (n ?? {}) as Record<string, unknown>;
@@ -2406,17 +2588,12 @@ export async function runLiveClientSession(
                     ));
                 return isDialogOrNewConfirm;
               });
-              if (hasConfirmCue && postObsRaw) {
-                const cachedAfter = deps.hostBrowser?.getLatestScreencastJpeg?.();
-                const afterFrame =
-                  cachedAfter?.buffer &&
-                  cachedAfter.buffer.byteLength > 0 &&
-                  cachedAfter.buffer.byteLength <= 180 * 1024
-                    ? cachedAfter.buffer.toString('base64')
-                    : null;
+              if (hasConfirmCue && postObsRaw && !isSuperseded()) {
+                const afterFrame = await captureActiveSidecarFrameBase64();
                 const step2 = await queryHeliumToolSidecar({
                   apiKey,
                   baseUrl: effectiveBaseUrl,
+                  discoveredModels: latestCreds.discoveredModels,
                   fetchFn,
                   signal: turnAbort.signal,
                   timeoutMs: heliumSidecarTimeoutMs,
@@ -2434,7 +2611,7 @@ export async function runLiveClientSession(
                     step2.functionCall,
                     `helium2_${Date.now()}_${randomUUID().slice(0, 6)}`,
                   );
-                  if (step2Res?.ok) {
+                  if (step2Res?.ok && !isSuperseded()) {
                     lastSidecarUiActTurnSeq = turnSeq;
                     lastSidecarUiActAt = Date.now();
                   }
@@ -2442,7 +2619,9 @@ export async function runLiveClientSession(
               }
             }
           } finally {
-            sidecarUiActStep2InFlight = false;
+            if (activeSidecarAbort === turnAbort) {
+              sidecarUiActStep2InFlight = false;
+            }
           }
         }
         return;
@@ -2454,6 +2633,7 @@ export async function runLiveClientSession(
         const xArg = typeof fc.args.x === 'number' && Number.isFinite(fc.args.x) ? fc.args.x : undefined;
         const yArg = typeof fc.args.y === 'number' && Number.isFinite(fc.args.y) ? fc.args.y : undefined;
         if (!validPtr.has(rawAct) || xArg === undefined || yArg === undefined) return;
+        if (isSuperseded()) return;
         const endX = typeof fc.args.endX === 'number' && Number.isFinite(fc.args.endX) ? fc.args.endX : undefined;
         const endY = typeof fc.args.endY === 'number' && Number.isFinite(fc.args.endY) ? fc.args.endY : undefined;
         const deltaY = typeof fc.args.deltaY === 'number' && Number.isFinite(fc.args.deltaY) ? fc.args.deltaY : undefined;
@@ -2501,6 +2681,7 @@ export async function runLiveClientSession(
         const text = typeof fc.args.text === 'string' ? fc.args.text : undefined;
         if (rawAct === 'key' && !key && (!keys || keys.length === 0)) return;
         if (rawAct === 'type' && !text) return;
+        if (isSuperseded()) return;
         const intervalMs =
           typeof fc.args.intervalMs === 'number' && Number.isFinite(fc.args.intervalMs)
             ? fc.args.intervalMs
@@ -2527,7 +2708,7 @@ export async function runLiveClientSession(
           },
           () =>
             reflexActuators.desktopInput({
-              sessionId: activeSessionId,
+              sessionId: originSessionId,
               action: rawAct,
               ...(key ? { key } : {}),
               ...(keys ? { keys } : {}),
@@ -2574,6 +2755,7 @@ export async function runLiveClientSession(
           patch.openSettings = fc.args.openSettings;
         }
         if (Object.keys(patch).length === 0) return;
+        if (isSuperseded()) return;
         emitSidecarTelemetry(callId, 'configure_system', 'started', {
           detail: Object.keys(patch).join(','),
         });
@@ -2589,6 +2771,7 @@ export async function runLiveClientSession(
         const instruction =
           typeof fc.args.instruction === 'string' ? fc.args.instruction.trim() : '';
         if (!instruction) return;
+        if (isSuperseded()) return;
         const mode =
           fc.args.mode === 'prompt' || fc.args.mode === 'steer' ? fc.args.mode : 'auto';
         emitSidecarTelemetry(callId, 'dispatch_or_steer_worker', 'started', {
@@ -2603,7 +2786,7 @@ export async function runLiveClientSession(
             visualMutating: false,
             dedupeWindowMs: 4_000,
           },
-          () => dispatchOrSteerWorker({ instruction, mode }),
+          () => dispatchOrSteerWorker({ instruction, mode, preserveActiveSidecar: true }),
         );
         emitSidecarTelemetry(
           callId,
@@ -2629,6 +2812,8 @@ export async function runLiveClientSession(
     switch (ev.type) {
       case 'audio.ready': {
         upstreamReadyLogged = true;
+        muteNextReplyAudio = false;
+        suppressedRefusalQueryIds.clear();
         sendClientJson({
           type: 'live.ready',
           sessionId: activeSessionId,
@@ -3185,6 +3370,7 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.turn_idle': {
+        muteNextReplyAudio = false;
         sendClientJson({
           type: 'live.turn_idle',
           sessionId: activeSessionId,
@@ -3219,10 +3405,12 @@ export async function runLiveClientSession(
         return;
       }
       case 'audio.error': {
+        const safeErr = redactSecretText(ev.error);
+        const fatal = classifyNonRetryableLiveError({ message: safeErr });
         sendClientJson({
           type: 'live.error',
-          code: 'upstream_error',
-          error: redactSecretText(ev.error),
+          code: fatal?.code ?? 'upstream_error',
+          error: safeErr,
         });
         return;
       }
@@ -3237,7 +3425,11 @@ export async function runLiveClientSession(
             closeKind,
             ...(ev.code !== undefined ? { code: ev.code } : {}),
           });
-          const wsCloseCode = closeKind === 'abnormal' ? 1011 : 1000;
+          const fatal =
+            closeKind === 'abnormal'
+              ? classifyNonRetryableLiveError({ code: ev.code, message: safeReason })
+              : null;
+          const wsCloseCode = closeKind === 'abnormal' ? (fatal?.wsCloseCode ?? 1011) : 1000;
           const wsCloseReason =
             closeKind === 'abnormal'
               ? safeReason || 'Upstream live transport closed abnormally'
@@ -3257,6 +3449,7 @@ export async function runLiveClientSession(
     cleanedUp = true;
     flushPendingAssistantTranscripts();
     webrtcHandshakeEpoch += 1;
+    activeWebRtcInteractionId = null;
     abortAllWebRtcSignaling('client_teardown');
     reflexActuators.stopActiveKeyBurst();
     abortActiveSidecar();
@@ -3322,13 +3515,14 @@ export async function runLiveClientSession(
       );
     } catch (err) {
       const safeErr = redactSecretText(err instanceof Error ? err.message : String(err));
+      const fatal = classifyNonRetryableLiveError({ message: safeErr });
       if (!cleanedUp) {
         sendClientJson({
           type: 'live.error',
-          code: 'attach_failed',
+          code: fatal?.code ?? 'attach_failed',
           error: safeErr,
         });
-        await teardownClient({ code: 1011, reason: safeErr });
+        await teardownClient({ code: fatal?.wsCloseCode ?? 1011, reason: safeErr });
       }
       return;
     }
@@ -3435,6 +3629,7 @@ export async function runLiveClientSession(
           ) {
             return;
           }
+          activeWebRtcInteractionId = exchanged.interactionId;
           sendClientJson({
             type: 'webrtc.answer',
             sessionId: activeSessionId,
@@ -3472,10 +3667,35 @@ export async function runLiveClientSession(
       })();
     } else if (msgType === 'webrtc.connected') {
       if (!webrtcActiveMode || cleanedUp) return;
+      const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      if (msgEpoch !== null && msgEpoch !== webrtcHandshakeEpoch) return;
+      const msgInteractionId =
+        typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
+          ? parsed.interactionId.trim()
+          : undefined;
+      if (
+        msgInteractionId &&
+        activeWebRtcInteractionId &&
+        msgInteractionId !== activeWebRtcInteractionId
+      ) {
+        return;
+      }
+      const bridgeEpoch = webrtcHandshakeEpoch;
       const isRenegotiated = upstreamReadyLogged;
+      const negotiatedMaxMessageSize =
+        typeof parsed.maxMessageSize === 'number' &&
+        Number.isFinite(parsed.maxMessageSize) &&
+        parsed.maxMessageSize > 0
+          ? Math.floor(parsed.maxMessageSize)
+          : undefined;
       transport.attachWebRtcDataChannelBridge(
         (payload) => {
-          if (cleanedUp || clientWs.readyState !== WebSocket.OPEN || !webrtcActiveMode) {
+          if (
+            cleanedUp ||
+            clientWs.readyState !== WebSocket.OPEN ||
+            !webrtcActiveMode ||
+            webrtcHandshakeEpoch !== bridgeEpoch
+          ) {
             return false;
           }
           sendClientJson({
@@ -3485,7 +3705,13 @@ export async function runLiveClientSession(
           });
           return true;
         },
-        { emitReady: !isRenegotiated },
+        {
+          emitReady: !isRenegotiated,
+          ...(bridgeEpoch > 0 ? { handshakeEpoch: bridgeEpoch } : {}),
+          ...(negotiatedMaxMessageSize !== undefined
+            ? { maxMessageSize: negotiatedMaxMessageSize }
+            : {}),
+        },
       );
       visionStreamer.start();
     } else if (
@@ -3495,7 +3721,23 @@ export async function runLiveClientSession(
       !Array.isArray(parsed.event)
     ) {
       if (!webrtcActiveMode || cleanedUp) return;
-      transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>);
+      const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
+      if (msgEpoch !== null && msgEpoch !== webrtcHandshakeEpoch) return;
+      const msgInteractionId =
+        typeof parsed.interactionId === 'string' && parsed.interactionId.trim()
+          ? parsed.interactionId.trim()
+          : undefined;
+      if (
+        msgInteractionId &&
+        activeWebRtcInteractionId &&
+        msgInteractionId !== activeWebRtcInteractionId
+      ) {
+        return;
+      }
+      transport.handleExternalUpstreamEvent(parsed.event as Record<string, unknown>, {
+        ...(msgEpoch !== null ? { handshakeEpoch: msgEpoch } : {}),
+        ...(msgInteractionId ? { interactionId: msgInteractionId } : {}),
+      });
     } else if (msgType === 'webrtc.fallback') {
       const msgEpoch = parseHandshakeEpoch(parsed.handshakeEpoch);
       if (msgEpoch !== null && msgEpoch < webrtcHandshakeEpoch) return;
@@ -3503,6 +3745,7 @@ export async function runLiveClientSession(
       webrtcFallbackTriggered = true;
       webrtcActiveMode = false;
       webrtcHandshakeEpoch = Math.max(webrtcHandshakeEpoch, msgEpoch ?? 0) + 1;
+      activeWebRtcInteractionId = null;
       abortAllWebRtcSignaling('webrtc_fallback');
       registry.preconnectPool?.invalidateAll();
       bootstrapOrchestrator.onWebRtcFallback(firstAudioOutLogged || rollingOutputByQuery.size > 0);
@@ -3607,7 +3850,14 @@ export async function runLiveClientSession(
         })
         .catch(() => undefined);
     } else if (msgType === 'bootstrap.complete') {
+      if (bootstrapCompleted) return;
+      bootstrapCompleted = true;
       bootstrapOrchestrator.complete();
+      try {
+        ensurePersistedLiveSession();
+      } catch {
+        // Non-fatal
+      }
       if (typeof parsed.userTranscript === 'string') {
         const cleanUserTranscript = sanitizeLiveTranscriptText(
           redactSecretText(parsed.userTranscript),
@@ -3615,7 +3865,6 @@ export async function runLiveClientSession(
         );
         if (cleanUserTranscript && shouldPersistUserTranscript(cleanUserTranscript)) {
           try {
-            ensurePersistedLiveSession();
             deps.host.appendLiveMessage?.(resolveVoiceTranscriptSessionId(), {
               role: 'user',
               text: cleanUserTranscript,
@@ -3627,6 +3876,7 @@ export async function runLiveClientSession(
           }
         }
       }
+      void transport.exitBootstrapMode();
       void visionStreamer.pushImmediateFrame();
     } else if (msgType === 'bootstrap.stage_cue') {
       bootstrapOrchestrator.handleStageCue(
@@ -3656,26 +3906,9 @@ export async function runLiveClientSession(
           activeBackgroundWorkerSessionId = candidateSession.id;
           imBridge.registerDelegatedTask(candidateSession.id);
           const mainId = resolveMainVoiceSessionId();
-          if (activeSessionId !== mainId) {
-            activeSessionId = mainId;
-            transport.setSessionId(activeSessionId);
-            void registry.bindBridgeToSession(clientBridge, activeSessionId);
-          }
-          sendClientJson({
-            type: 'session.switched',
-            sessionId: activeSessionId,
-          });
+          switchActiveSession(mainId);
         } else {
-          if (candidateId !== activeSessionId) {
-            resetSessionState();
-          }
-          activeSessionId = candidateId;
-          transport.setSessionId(activeSessionId);
-          void registry.bindBridgeToSession(clientBridge, activeSessionId);
-          sendClientJson({
-            type: 'session.switched',
-            sessionId: activeSessionId,
-          });
+          switchActiveSession(candidateId);
         }
       }
     } else if (msgType === 'app.context') {

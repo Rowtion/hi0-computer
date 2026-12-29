@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as http from 'node:http';
 import test from 'node:test';
 import { createDesignRegistryServer } from '../scripts/mcp-design-registry.mjs';
 
@@ -26,6 +27,33 @@ test('Local read-only HTTP MCP Design Registry serves Cloud × Abyss tokens, UI 
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
     });
     assert.equal(evilOriginRes.status, 403);
+
+    // Rejects DNS-rebinding Host (`attacker.example:<port>`), wrong-port Host, cross-port Origin, and cross-site Sec-Fetch-Site
+    const rawHostStatus = (headers) =>
+      new Promise((resolveStatus, rejectReq) => {
+        const req = http.request(
+          { host: '127.0.0.1', port, path: '/health', method: 'GET', headers },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolveStatus(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', rejectReq);
+        req.end();
+      });
+    assert.equal(await rawHostStatus({ Host: `attacker.example:${port}` }), 403);
+    assert.equal(await rawHostStatus({ Host: `127.0.0.1:${port === 3000 ? 3001 : 3000}` }), 403);
+    assert.equal(
+      await rawHostStatus({
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port === 3000 ? 3001 : 3000}`,
+      }),
+      403,
+    );
+    assert.equal(
+      await rawHostStatus({ Host: `127.0.0.1:${port}`, 'Sec-Fetch-Site': 'cross-site' }),
+      403,
+    );
 
     const rpc = async (method, params = {}) => {
       const res = await fetch(`${baseUrl}/mcp`, {

@@ -27,7 +27,7 @@ import {
   resolvePlatformLogPath,
   type DoctorReport,
 } from '../settings/diagnostics-helpers';
-import { selectSpaceDir } from '../settings/space-types';
+import { selectSpaceDir, type SpaceSelectResponse } from '../settings/space-types';
 import { Hi0Wordmark } from '../components/Hi0BootLogo';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { SUPPORTED_LOCALES, useI18n, type LocaleId, type MessageKey } from '../i18n';
@@ -70,6 +70,7 @@ import {
 import {
   awaitAgentChangedRefresh,
   computeOnboardingErrorVisibility,
+  ensureOnboardingSpaceInitialized,
   requestBootstrapStart,
   runOnboardingPrewarm,
   shouldClearBootstrapStartError,
@@ -77,11 +78,16 @@ import {
   type RuntimeBootstrapSnapshot,
 } from './bootstrap-start';
 import {
+  resolveOnboardingGeminiModel,
   runDirectWakeWithGeminiActivation,
   saveOnboardingGeminiKey,
 } from './gemini-key-save';
-import { resolveGeminiModelFromDiscovered } from './gemini-model-resolver';
-import { canStartDirectWake, isAct0EngineCheckPending } from './voice-bootstrap-state';
+import {
+  canStartDirectWake,
+  isAct0EngineCheckPending,
+  resolveAct0PendingBrainWakeAction,
+  resolveOnboardingExitAction,
+} from './voice-bootstrap-state';
 import { OnboardingByokBrainForm, type SavedBrainSummary } from './OnboardingByokBrainForm';
 import { OnboardingModelSystemStep } from './OnboardingModelSystemStep';
 import '../settings/agent-models.css';
@@ -441,6 +447,7 @@ export function Hi0Onboarding({
   const [cloudSoonNotice, setCloudSoonNotice] = useState(false);
   const [managedProbe, setManagedProbe] = useState<ManagedStatusProbe | null>(null);
   const [savedBrain, setSavedBrain] = useState<SavedBrainSummary | null>(null);
+  const [pendingAct0BrainWake, setPendingAct0BrainWake] = useState<SavedBrainSummary | null>(null);
 
   const [voiceKeyDraft, setVoiceKeyDraft] = useState('');
   const [showVoiceKey, setShowVoiceKey] = useState(false);
@@ -454,6 +461,18 @@ export function Hi0Onboarding({
   const geminiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const silentPrewarmStartedRef = useRef(false);
   const spaceSelectStartedRef = useRef(false);
+  const spaceInitializedRef = useRef(spaceInitialized);
+  const prevSpaceInitializedPropRef = useRef(spaceInitialized);
+  if (spaceInitialized !== prevSpaceInitializedPropRef.current) {
+    prevSpaceInitializedPropRef.current = spaceInitialized;
+    spaceInitializedRef.current = spaceInitialized;
+  } else if (spaceInitialized) {
+    spaceInitializedRef.current = true;
+  }
+  const spaceSelectInFlightRef = useRef<{
+    dir: string;
+    promise: Promise<SpaceSelectResponse>;
+  } | null>(null);
   const [geminiVaultStatus, setGeminiVaultStatus] = useState<{
     configured: boolean;
     maskedKey?: string;
@@ -680,6 +699,76 @@ export function Hi0Onboarding({
   const onSpaceInitializedRef = useRef(onSpaceInitialized);
   onSpaceInitializedRef.current = onSpaceInitialized;
 
+  const applySpaceInitialized = useCallback((resolvedDir: string) => {
+    const alreadyInitialized = spaceInitializedRef.current;
+    spaceInitializedRef.current = true;
+    spaceSelectStartedRef.current = true;
+    setChosenDir(resolvedDir);
+    setDraftDir(resolvedDir);
+    setWsError(null);
+    if (!alreadyInitialized) {
+      onSpaceInitializedRef.current(resolvedDir);
+    }
+  }, []);
+
+  const selectSpaceDirDeduped = useCallback(
+    (dir: string): Promise<SpaceSelectResponse> => {
+      const trimmed = dir.trim();
+      if (spaceSelectInFlightRef.current && spaceSelectInFlightRef.current.dir === trimmed) {
+        return spaceSelectInFlightRef.current.promise;
+      }
+      const promise = selectSpaceDir(trimmed)
+        .then((res) => {
+          if (res.ok) {
+            const resolvedDir = res.spaceDir?.trim() || trimmed;
+            applySpaceInitialized(resolvedDir);
+            return { ...res, ok: true, spaceDir: resolvedDir };
+          }
+          spaceSelectStartedRef.current = false;
+          return { ok: false, error: res.error };
+        })
+        .catch((err: unknown) => {
+          spaceSelectStartedRef.current = false;
+          const msg = err instanceof Error ? err.message.trim() : '';
+          return { ok: false, error: msg || undefined };
+        })
+        .finally(() => {
+          if (spaceSelectInFlightRef.current?.promise === promise) {
+            spaceSelectInFlightRef.current = null;
+          }
+        });
+      spaceSelectInFlightRef.current = { dir: trimmed, promise };
+      return promise;
+    },
+    [applySpaceInitialized],
+  );
+
+  const ensureSpaceInitialized = useCallback(
+    () =>
+      ensureOnboardingSpaceInitialized({
+        reconfigureMode,
+        isSpaceInitialized: () => spaceInitialized || spaceInitializedRef.current,
+        candidateDir: editingDir ? draftDir : chosenDir || defaultSpaceDir || '',
+        fetchFn: hubFetch,
+        selectSpaceDir: selectSpaceDirDeduped,
+        onSpaceSelected: applySpaceInitialized,
+        onClearWsError: () => setWsError(null),
+        onError: (message) => setWsError(message),
+        fallbackError: t('onboarding.os.sError'),
+      }),
+    [
+      applySpaceInitialized,
+      chosenDir,
+      defaultSpaceDir,
+      draftDir,
+      editingDir,
+      reconfigureMode,
+      selectSpaceDirDeduped,
+      spaceInitialized,
+      t,
+    ],
+  );
+
   // On mount in first-boot mode, inspect bootstrap status AND silently prewarm the default
   // visible workspace directory + `POST /api/system/bootstrap/start` in the background while
   // the user pastes their Gemini API Key in Act 0.
@@ -700,14 +789,10 @@ export function Hi0Onboarding({
       resetSpaceSelectStarted: () => {
         spaceSelectStartedRef.current = false;
       },
-      spaceInitialized,
+      spaceInitialized: spaceInitialized || spaceInitializedRef.current,
       targetDir: prewarmTargetDir,
-      selectSpaceDir,
-      onSpaceSelected: (resolvedDir) => {
-        setChosenDir(resolvedDir);
-        setDraftDir(resolvedDir);
-        onSpaceInitializedRef.current(resolvedDir);
-      },
+      selectSpaceDir: selectSpaceDirDeduped,
+      onSpaceSelected: applySpaceInitialized,
       onBootstrap: (snapshot) => {
         setBootstrap(snapshot);
       },
@@ -748,7 +833,7 @@ export function Hi0Onboarding({
     return () => {
       cancelled = true;
     };
-  }, [open, reconfigureMode, spaceInitialized, prewarmTargetDir]);
+  }, [open, reconfigureMode, spaceInitialized, prewarmTargetDir, applySpaceInitialized, selectSpaceDirDeduped]);
 
   // Poll bootstrap status while setup is running, stopping immediately once ready
   useEffect(() => {
@@ -1153,6 +1238,14 @@ export function Hi0Onboarding({
     wslNeedsReboot: wsl.needsReboot,
   });
 
+  const directWakeAllowedRef = useRef(directWakeAllowed);
+  directWakeAllowedRef.current = directWakeAllowed;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const setupStepRef = useRef(setupStep);
+  setupStepRef.current = setupStep;
+  const isEngineRecoveryOrErrorView = !reconfigureMode && (needsEngineRecovery || isError);
+
   const showAct0KeyGate =
     !isNeedEngine &&
     !bootstrap?.needsReboot &&
@@ -1282,6 +1375,7 @@ export function Hi0Onboarding({
       setSavingVoiceKey(false);
       setVoiceKeyError(null);
       setCloudSoonNotice(false);
+      setPendingAct0BrainWake(null);
       selectionInitializedRef.current = false;
       if (exitTimerRef.current !== null) {
         window.clearTimeout(exitTimerRef.current);
@@ -1297,14 +1391,35 @@ export function Hi0Onboarding({
   }, [open]);
 
   const handleEnterDesktop = useCallback(() => {
-    if (exiting) return;
+    if (exiting || wakingToAbyss) return;
+    const exitAction = resolveOnboardingExitAction({
+      reconfigureMode,
+      directWakeAllowed,
+      isReady,
+      hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
+    });
+    if (exitAction === 'block') return;
+    if (exitAction === 'abyss' && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true });
+      return;
+    }
     setExiting(true);
     const delayMs = reducedMotion ? 120 : reconfigureMode ? 240 : 480;
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
       onComplete();
     }, delayMs);
-  }, [exiting, onComplete, reconfigureMode, reducedMotion]);
+  }, [
+    directWakeAllowed,
+    exiting,
+    isReady,
+    onComplete,
+    onStartVoiceBootstrap,
+    reconfigureMode,
+    reducedMotion,
+    wakingToAbyss,
+  ]);
 
   const toggleClientSelection = useCallback((id: BuiltinClientId) => {
     setConnectError(null);
@@ -1340,13 +1455,70 @@ export function Hi0Onboarding({
         activeModelLabel: summary.model,
       }));
       await awaitAgentChangedRefresh(onAgentChanged);
-      if (isError) {
-        void triggerBootstrapStart({ recordStartError: false });
+      if (!openRef.current || setupStepRef.current !== 'byok-brain') {
+        setPendingAct0BrainWake(null);
+        return;
       }
-      if (!reconfigureMode && !directWakeAllowed) {
+      if (isError) void triggerBootstrapStart({ recordStartError: false });
+      if (!reconfigureMode && !directWakeAllowedRef.current) {
+        setPendingAct0BrainWake(summary);
+        return;
+      }
+      setPendingAct0BrainWake(null);
+      if (!(await ensureSpaceInitialized())) {
+        onCancelVoiceBootstrapPrep?.();
         return;
       }
       if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
+        setWakingToAbyss(true);
+        onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: !summary.includesLiveVoice });
+      } else {
+        handleEnterDesktop();
+      }
+    },
+    [
+      ensureSpaceInitialized,
+      handleEnterDesktop,
+      isError,
+      isReady,
+      onAgentChanged,
+      onCancelVoiceBootstrapPrep,
+      onStartVoiceBootstrap,
+      reconfigureMode,
+      triggerBootstrapStart,
+    ],
+  );
+
+  useEffect(() => {
+    const action = resolveAct0PendingBrainWakeAction({
+      hasPendingWake: pendingAct0BrainWake !== null,
+      open,
+      reconfigureMode,
+      setupStep,
+      exiting,
+      wakingToAbyss,
+      isReady,
+      isNeedEngine,
+      isError,
+      bootstrap,
+      wslNeedsReboot: wsl.needsReboot,
+      directWakeAllowed,
+      hasVoiceBootstrapHandler: Boolean(onStartVoiceBootstrap),
+    });
+    if (action === 'none' || action === 'wait') return;
+    if (action === 'clear') {
+      setPendingAct0BrainWake(null);
+      return;
+    }
+    const summary = pendingAct0BrainWake;
+    setPendingAct0BrainWake(null);
+    if (!summary) return;
+    void (async () => {
+      if (!(await ensureSpaceInitialized())) {
+        onCancelVoiceBootstrapPrep?.();
+        return;
+      }
+      if (action === 'wake_abyss' && onStartVoiceBootstrap) {
         setWakingToAbyss(true);
         onStartVoiceBootstrap({
           runtimeReady: false,
@@ -1356,22 +1528,32 @@ export function Hi0Onboarding({
         return;
       }
       handleEnterDesktop();
-    },
-    [
-      directWakeAllowed,
-      handleEnterDesktop,
-      isError,
-      isReady,
-      onAgentChanged,
-      onStartVoiceBootstrap,
-      reconfigureMode,
-      triggerBootstrapStart,
-    ],
-  );
+    })();
+  }, [
+    bootstrap,
+    directWakeAllowed,
+    ensureSpaceInitialized,
+    exiting,
+    handleEnterDesktop,
+    isError,
+    isNeedEngine,
+    isReady,
+    onCancelVoiceBootstrapPrep,
+    onStartVoiceBootstrap,
+    open,
+    pendingAct0BrainWake,
+    reconfigureMode,
+    setupStep,
+    wakingToAbyss,
+    wsl.needsReboot,
+  ]);
 
-  const handleSkipAct0 = useCallback(() => {
-    if (exiting || wakingToAbyss) return;
-    if (!reconfigureMode && !directWakeAllowed) return;
+  const handleSkipAct0 = useCallback(async () => {
+    if (exiting || wakingToAbyss || (!reconfigureMode && !directWakeAllowed)) return;
+    if (!(await ensureSpaceInitialized())) {
+      onCancelVoiceBootstrapPrep?.();
+      return;
+    }
     if (!reconfigureMode && !isReady && onStartVoiceBootstrap) {
       setWakingToAbyss(true);
       onStartVoiceBootstrap({ runtimeReady: false, silent: true, skipLiveVoice: true });
@@ -1380,9 +1562,11 @@ export function Hi0Onboarding({
     handleEnterDesktop();
   }, [
     directWakeAllowed,
+    ensureSpaceInitialized,
     exiting,
     handleEnterDesktop,
     isReady,
+    onCancelVoiceBootstrapPrep,
     onStartVoiceBootstrap,
     reconfigureMode,
     wakingToAbyss,
@@ -1433,6 +1617,7 @@ export function Hi0Onboarding({
           maskedKey?: string;
           storageBackend?: string;
           verifiedAt?: number;
+          discoveredModels?: string[];
         };
         if (!keyRes.ok || keyData.ok === false) {
           if (!reconfigureMode) {
@@ -1453,12 +1638,13 @@ export function Hi0Onboarding({
           return;
         }
 
-        const probeRes = await fetchManagedProviderModels({
-          providerId: 'gemini',
-          apiKey: trimmedKey,
-        });
-        const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
-          probeRes.ok ? probeRes.models : [],
+        const resolvedModel = await resolveOnboardingGeminiModel(
+          keyData.discoveredModels,
+          () =>
+            fetchManagedProviderModels({
+              providerId: 'gemini',
+              apiKey: trimmedKey,
+            }),
         );
 
         const saveResult = await saveOnboardingGeminiKey(
@@ -1499,18 +1685,10 @@ export function Hi0Onboarding({
           return;
         }
         if (onStartVoiceBootstrap && directWakeAllowed) {
-          if (!spaceInitialized) {
-            const targetDir = (editingDir ? draftDir : chosenDir || defaultSpaceDir || '').trim();
-            if (targetDir) {
-              const selRes = await selectSpaceDir(targetDir).catch(() => ({ ok: false as const }));
-              if (selRes.ok) {
-                const resolvedDir = selRes.spaceDir || targetDir;
-                spaceSelectStartedRef.current = true;
-                setChosenDir(resolvedDir);
-                setDraftDir(resolvedDir);
-                onSpaceInitialized(resolvedDir);
-              }
-            }
+          const spaceReady = await ensureSpaceInitialized();
+          if (!spaceReady) {
+            onCancelVoiceBootstrapPrep?.();
+            return;
           }
           setWakingToAbyss(true);
           onStartVoiceBootstrap({ runtimeReady: isReady, silent });
@@ -1528,23 +1706,18 @@ export function Hi0Onboarding({
       }
     },
     [
-      chosenDir,
-      defaultSpaceDir,
       directWakeAllowed,
-      draftDir,
-      editingDir,
+      ensureSpaceInitialized,
       exiting,
       handleEnterDesktop,
       isReady,
       onAgentChanged,
       onCancelVoiceBootstrapPrep,
       onPrepareVoiceBootstrap,
-      onSpaceInitialized,
       onStartVoiceBootstrap,
       reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
-      spaceInitialized,
       t,
       voiceKeyDraft,
     ],
@@ -1578,6 +1751,8 @@ export function Hi0Onboarding({
         reconfigureMode,
         geminiVoiceAlreadyReady,
         activeProviderConfigured: Boolean(managedProbe?.activeProviderConfigured),
+        spaceInitialized: spaceInitialized || spaceInitializedRef.current,
+        ensureSpaceInitialized,
         onPrepareVoiceBootstrap,
         onCancelVoiceBootstrapPrep,
         onStartSaving: () => {
@@ -1614,6 +1789,7 @@ export function Hi0Onboarding({
     },
     [
       directWakeAllowed,
+      ensureSpaceInitialized,
       exiting,
       geminiVoiceAlreadyReady,
       handleEnterDesktop,
@@ -1627,6 +1803,7 @@ export function Hi0Onboarding({
       reconfigureMode,
       refreshGeminiVaultStatus,
       savingVoiceKey,
+      spaceInitialized,
       t,
       wakingToAbyss,
     ],
@@ -1745,9 +1922,7 @@ export function Hi0Onboarding({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = stream;
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx = window.AudioContext;
       if (AudioCtx) {
         const ctx = new AudioCtx();
         micAudioCtxRef.current = ctx;
@@ -1779,12 +1954,24 @@ export function Hi0Onboarding({
   }, [stopMicCheck]);
 
   const handleStartVoiceFromOnboarding = useCallback(async () => {
-    if (exiting) return;
+    if (exiting || wakingToAbyss) return;
+    const exitAction = resolveOnboardingExitAction({
+      reconfigureMode,
+      directWakeAllowed,
+      isReady,
+      hasVoiceBootstrap: Boolean(onStartVoiceBootstrap),
+    });
+    if (exitAction === 'block') return;
     if (micCheckState !== 'ready') {
       const granted = await startMicCheck();
       if (!granted) return;
     }
     stopMicCheck();
+    if (exitAction === 'abyss' && onStartVoiceBootstrap) {
+      setWakingToAbyss(true);
+      onStartVoiceBootstrap({ runtimeReady: false, silent: false, skipLiveVoice: false });
+      return;
+    }
     setExiting(true);
     if (exitTimerRef.current !== null) {
       window.clearTimeout(exitTimerRef.current);
@@ -1796,10 +1983,24 @@ export function Hi0Onboarding({
         onComplete();
       }
     }, reducedMotion ? 16 : 220);
-  }, [exiting, micCheckState, onComplete, onStartVoiceSession, reducedMotion, startMicCheck, stopMicCheck]);
+  }, [
+    directWakeAllowed,
+    exiting,
+    isReady,
+    micCheckState,
+    onComplete,
+    onStartVoiceBootstrap,
+    onStartVoiceSession,
+    reconfigureMode,
+    reducedMotion,
+    startMicCheck,
+    stopMicCheck,
+    wakingToAbyss,
+  ]);
 
   const handleUseExternalAgentEnter = useCallback(async () => {
-    if (exiting || connectingClients) return;
+    if (exiting || connectingClients || wakingToAbyss) return;
+    if (!reconfigureMode && !directWakeAllowed) return;
     setConnectingClients(true);
     try {
       await hubFetch('/api/system/external-agent-access', {
@@ -1812,7 +2013,15 @@ export function Hi0Onboarding({
       setConnectingClients(false);
     }
     handleEnterDesktop();
-  }, [connectingClients, exiting, handleEnterDesktop, onAgentChanged]);
+  }, [
+    connectingClients,
+    directWakeAllowed,
+    exiting,
+    handleEnterDesktop,
+    onAgentChanged,
+    reconfigureMode,
+    wakingToAbyss,
+  ]);
 
   const handleOpenHandoffClient = useCallback(async (clientId: BuiltinClientId) => {
     if (openingClientId) return;
@@ -1829,7 +2038,7 @@ export function Hi0Onboarding({
   }, [openingClientId]);
 
   const handleConnectAgentsContinue = useCallback(async () => {
-    if (exiting || connectingClients) return;
+    if (exiting || connectingClients || wakingToAbyss) return;
     if (pendingSelectedClients.length === 0) {
       handleEnterDesktop();
       return;
@@ -1903,7 +2112,16 @@ export function Hi0Onboarding({
     } finally {
       setConnectingClients(false);
     }
-  }, [connectingClients, exiting, handleEnterDesktop, hostClients, onAgentChanged, pendingSelectedClients, t]);
+  }, [
+    connectingClients,
+    exiting,
+    handleEnterDesktop,
+    hostClients,
+    onAgentChanged,
+    pendingSelectedClients,
+    t,
+    wakingToAbyss,
+  ]);
 
   const hasVoiceDraft = voiceKeyDraft.trim().length > 0;
   const hostPlatform =
@@ -1929,6 +2147,13 @@ export function Hi0Onboarding({
             : hostPlatform === 'windows'
               ? 'onboarding.os.voiceVaultBadgeWin'
               : 'onboarding.os.voiceVaultBadgeEncrypted';
+
+  const wizardExitBlocked = !reconfigureMode && !directWakeAllowed;
+  const footerExitBlocked =
+    !isError &&
+    wizardExitBlocked &&
+    (setupStep === 'byo-agent-handoff' ||
+      (setupStep === 'byo-agent' && pendingSelectedClients.length === 0));
 
   const showWizardCta =
     !needsEngineRecovery &&
@@ -1995,7 +2220,7 @@ export function Hi0Onboarding({
         data-waking={wakingToAbyss ? 'true' : undefined}
         data-awakening={showAct0KeyGate && setupStep === 'login' ? 'true' : undefined}
         data-ready={isReady ? 'true' : undefined}
-        data-step={isReady ? setupStep : undefined}
+        data-step={setupStep}
         style={wakingToAbyss ? ({ '--hi0-wake-abyss-bg': '#05070B' } as React.CSSProperties) : undefined}
       >
       {/* Skip link for keyboard navigation */}
@@ -2115,7 +2340,7 @@ export function Hi0Onboarding({
         <div
           className="hi0-os-ob__mount"
           data-shown={confirmed || reconfigureMode || showAct0KeyGate}
-          data-connect-mode={isReady || showAct0KeyGate || undefined}
+          data-connect-mode={isReady || showAct0KeyGate || !isEngineRecoveryOrErrorView || undefined}
         >
           <div className="hi0-os-ob__mount-inner">
             {showAct0KeyGate && setupStep === 'gemini-guide' ? (
@@ -2626,7 +2851,7 @@ export function Hi0Onboarding({
                     type="button"
                     className="hi0-os-ob__choice-row"
                     data-choice="byo-agent"
-                    disabled={connectingClients || exiting}
+                    disabled={connectingClients || exiting || wakingToAbyss || wizardExitBlocked}
                     onClick={() => void handleUseExternalAgentEnter()}
                   >
                     <PlugZap size={17} strokeWidth={1.85} className="hi0-os-ob__choice-glyph" aria-hidden="true" />
@@ -2926,6 +3151,8 @@ export function Hi0Onboarding({
                 <div className="hi0-os-ob__wizard-body">
                   <OnboardingByokBrainForm
                     active={open && (isReady || !reconfigureMode) && setupStep === 'byok-brain'}
+                    submitDisabled={!reconfigureMode && !isReady && !directWakeAllowed}
+                    engineCheckPending={!reconfigureMode && !isReady && engineCheckPending}
                     onSavedBrain={(summary) =>
                       !reconfigureMode && !isReady
                         ? void handleAct0BrainSaved(summary)
@@ -2963,6 +3190,7 @@ export function Hi0Onboarding({
                     active={open && isReady && setupStep === 'byok-models'}
                     savedBrain={savedBrain}
                     geminiVoiceConfigured={Boolean(managedProbe?.geminiConfigured)}
+                    finishDisabled={exiting || wakingToAbyss || wizardExitBlocked}
                     onChanged={onAgentChanged}
                     onFinish={handleEnterDesktop}
                   />
@@ -3070,6 +3298,7 @@ export function Hi0Onboarding({
                             <ChromeButton
                               type="button"
                               className="hi0-os-ob__quiet-link"
+                              disabled={exiting || wakingToAbyss || wizardExitBlocked}
                               onClick={handleEnterDesktop}
                             >
                               {t('onboarding.os.voiceFallbackText')}
@@ -3126,7 +3355,12 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__email-submit"
-                          disabled={exiting || micCheckState === 'checking'}
+                          disabled={
+                            exiting ||
+                            wakingToAbyss ||
+                            micCheckState === 'checking' ||
+                            wizardExitBlocked
+                          }
                           onClick={() => void handleStartVoiceFromOnboarding()}
                         >
                           {t('onboarding.os.voiceStartSession')}
@@ -3134,7 +3368,7 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
-                          disabled={exiting}
+                          disabled={exiting || wakingToAbyss || wizardExitBlocked}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceFallbackText')}
@@ -3191,7 +3425,12 @@ export function Hi0Onboarding({
                       <ChromeButton
                         type="submit"
                         className="hi0-os-ob__email-submit"
-                        disabled={savingVoiceKey || exiting}
+                        disabled={
+                          savingVoiceKey ||
+                          exiting ||
+                          wakingToAbyss ||
+                          (!hasVoiceDraft && wizardExitBlocked)
+                        }
                       >
                         {savingVoiceKey
                           ? t('onboarding.os.voiceValidating')
@@ -3204,7 +3443,7 @@ export function Hi0Onboarding({
                         <ChromeButton
                           type="button"
                           className="hi0-os-ob__quiet-skip"
-                          disabled={savingVoiceKey || exiting}
+                          disabled={savingVoiceKey || exiting || wakingToAbyss || wizardExitBlocked}
                           onClick={handleEnterDesktop}
                         >
                           {t('onboarding.os.voiceSkipFinish')}
@@ -3225,7 +3464,9 @@ export function Hi0Onboarding({
           type="button"
           className="hi0-os-ob__cta"
           data-hidden={(hidePrimaryFooterCta && !showWizardCta) || showAct0KeyGate || undefined}
-          disabled={startingAction || exiting || connectingClients}
+          disabled={
+            startingAction || exiting || wakingToAbyss || connectingClients || footerExitBlocked
+          }
           onClick={() => {
             if (isError) {
               void handleRetryBootstrap();
@@ -3249,8 +3490,8 @@ export function Hi0Onboarding({
               type="button"
               className="hi0-os-ob__skip-btn"
               data-action="skip-onboarding"
-              disabled={exiting || (showAct0KeyGate && !directWakeAllowed)}
-              onClick={handleSkipAct0}
+              disabled={exiting || startingAction || wakingToAbyss || wizardExitBlocked}
+              onClick={() => void handleSkipAct0()}
             >
               {t('onboarding.os.ctaSkipKey')}
             </ChromeButton>
@@ -3260,7 +3501,7 @@ export function Hi0Onboarding({
             <ChromeButton
               type="button"
               className="hi0-os-ob__skip-btn"
-              disabled={connectingClients || exiting}
+              disabled={connectingClients || exiting || wakingToAbyss || wizardExitBlocked}
               onClick={handleEnterDesktop}
             >
               {t('onboarding.os.ctaSkipConnect')}
@@ -3312,7 +3553,11 @@ export function Hi0Onboarding({
                 </ChromeButton>
               </>
             )}
-            {wsError ? <div className="hi0-os-ob__ws-err">{wsError}</div> : null}
+          </div>
+        ) : null}
+        {wsError ? (
+          <div className="hi0-os-ob__ws-err" role="alert">
+            {wsError}
           </div>
         ) : null}
       </footer>

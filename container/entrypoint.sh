@@ -24,14 +24,25 @@ unset HI0_LAUNCHER_TOKEN_STDIN
 # Run consolidated precompiled root boot setup in a single isolated Python call
 # (WSL2 drvfs mounts, symlink-safe filesystem/dotfiles/state setup, host group
 # alignment, WSL2 ldconfig guard, GPU detection, and UID 1001 token staging from
-# /run/hi0-launcher-secrets/token, stdin, or fallback env).
-_HI0_TOKEN_STDIN_VAL="$_HI0_STDIN_LAUNCHER_TOKEN" python3 -I -c \
-  "import sys; sys.path.insert(0, '/usr/local/lib/hi0/hi0_guest'); import boot_setup; boot_setup.main()"
+# /run/hi0-launcher-secrets/token, stdin, or fallback env), bounded by an outer
+# GNU timeout so an unexpected hang still fails fast before the 30s Hub deadline.
+_boot_setup_rc=0
+_HI0_TOKEN_STDIN_VAL="$_HI0_STDIN_LAUNCHER_TOKEN" timeout -k 3 20 python3 -I -c \
+  "import sys; sys.path.insert(0, '/usr/local/lib/hi0/hi0_guest'); import boot_setup; boot_setup.main()" \
+  || _boot_setup_rc=$?
 
 # Scrub HI0_LAUNCHER_TOKEN from root entrypoint environment BEFORE launching
 # background helpers, firewall, auth proxy, PID 1 tini, dbus-run-session,
 # at-spi-bus-launcher, and wlandr.
 unset HI0_LAUNCHER_TOKEN _HI0_STDIN_LAUNCHER_TOKEN
+
+if [ "$_boot_setup_rc" -ne 0 ]; then
+  if [ "$_boot_setup_rc" -eq 124 ] || [ "$_boot_setup_rc" -eq 137 ]; then
+    printf '[hi0-entrypoint] boot_setup.main() timed out after 20s (exit %s)\n' "$_boot_setup_rc" >&2
+  fi
+  exit "$_boot_setup_rc"
+fi
+unset _boot_setup_rc
 
 # Enrich /run/hi0-gui/gpu.json with the cosmetic nvidia-smi adapter name asynchronously
 # off the boot critical path, under a capability-dropped guiuser process.

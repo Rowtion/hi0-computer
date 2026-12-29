@@ -118,11 +118,14 @@ import {
 } from './managed-agent-durable-backend.js';
 import {
   diffWorkspaceTree,
+  normalizeWorkspaceOutputPath,
   resolveWorkspaceOpenTarget,
   snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
+  type OutputOwnerInfo,
   type WorkspaceOutputItem,
 } from './activity.js';
 import { isExplicitPrivacyTakeoverActive, type InputArbiter } from './arbiter.js';
@@ -135,7 +138,11 @@ import {
   verifyDeliverableFileBeforePresent,
   type OffscreenPageVerificationResult,
 } from './deliverable-quality-gate.js';
-import { redactSecretText, redactStructuredValue } from './redaction.js';
+import {
+  redactSecretText,
+  redactStructuredValue,
+  StreamingSecretRedactor,
+} from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import { runWithBrowserInputGate } from './shared-runtime-capabilities.js';
 import type { ShellRunRegistry } from './shell-stream.js';
@@ -244,6 +251,9 @@ export interface ManagedProviderConfigPatch {
   clearApiKey?: boolean;
   effortMode?: ManagedEffortMode;
   setActive?: boolean;
+  discoveredModels?: string[];
+  discoveredModelInfos?: ManagedModelInfo[];
+  latencyMs?: number;
 }
 
 export interface ManagedProviderModelsInput {
@@ -424,7 +434,10 @@ export interface ManagedAgentBackend {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot?(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot?(
+    sessionId: string,
+    filename: string,
+  ): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -448,6 +461,7 @@ export interface ManagedAgentBackend {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot?(
     sessionId: string,
@@ -468,6 +482,7 @@ export interface ManagedAgentBackend {
       titleHint?: string;
       linkedSessionId?: string;
       channel?: 'voice' | 'text';
+      imageCount?: number;
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -610,6 +625,7 @@ export interface ManagedAgentHostDeps {
   osUsers: OsUserManager;
   shellRuns: ShellRunRegistry;
   declaredOutputs: DeclaredOutputsStore;
+  outputOwners?: Map<string, OutputOwnerInfo>;
   activityLog: ActivityEntry[];
   vm?: {
     status: () => Promise<VmStatus>;
@@ -656,6 +672,9 @@ export interface ManagedAgentHostDeps {
   makeStateEvent: () => HubServerEvent;
   broadcastControlEvent: (ev: HubServerEvent) => void;
   broadcastActivityEvent: (ev: ActivityStreamEvent) => void;
+  hasActivitySubscribers?: () => boolean;
+  snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
+  statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
   /** Mints an isolated separate-origin preview URL for `/workspace/out/*` HTML & image deliverables. */
   issueFilePreviewUrl?: (spaceDir: string, relPath: string) => string | null;
   /** Broadcasts a presented HTML report or image directly onto Hi0's Spatial Canvas window strip. */
@@ -817,7 +836,7 @@ export interface ManagedAgentHost {
     budget: ManagedSessionBudget | null,
   ): ManagedSessionSummary | null;
   deleteSession(sessionId: string): Promise<boolean>;
-  readStepScreenshot(sessionId: string, filename: string): ManagedStepScreenshotFile | null;
+  readStepScreenshot(sessionId: string, filename: string): Promise<ManagedStepScreenshotFile | null>;
   askSession(
     sessionId: string,
     question: string,
@@ -865,6 +884,7 @@ export interface ManagedAgentHost {
     apiKey: string;
     baseUrl?: string;
     model?: string;
+    discoveredModels?: string[];
   } | null;
   getLiveExecutionSnapshot(
     sessionId: string,
@@ -885,6 +905,7 @@ export interface ManagedAgentHost {
       titleHint?: string;
       linkedSessionId?: string;
       channel?: 'voice' | 'text';
+      imageCount?: number;
     },
   ): void;
   getUserContextBlock?(fallbackLocale?: string | null): string;
@@ -1239,9 +1260,16 @@ function createDefaultInMemoryBackend(
     'code',
   ]);
 
-  function scrubInMemoryText(raw: string): string {
-    if (!raw) return raw;
-    let out = redactSecretText(raw);
+  let cachedSortedProviderSecrets: string[] | null = null;
+
+  function invalidateProviderSecretCache(): void {
+    cachedSortedProviderSecrets = null;
+  }
+
+  function getSortedProviderSecrets(): string[] {
+    if (cachedSortedProviderSecrets !== null) {
+      return cachedSortedProviderSecrets;
+    }
     const secrets: string[] = [];
     for (const rec of providerStore.values()) {
       const k = rec.apiKey.trim();
@@ -1250,6 +1278,14 @@ function createDefaultInMemoryBackend(
       }
     }
     secrets.sort((a, b) => b.length - a.length);
+    cachedSortedProviderSecrets = secrets;
+    return secrets;
+  }
+
+  function scrubInMemoryText(raw: string): string {
+    if (!raw) return raw;
+    let out = redactSecretText(raw);
+    const secrets = getSortedProviderSecrets();
     for (const secret of secrets) {
       if (out.includes(secret)) {
         out = out.split(secret).join('[REDACTED]');
@@ -1297,6 +1333,7 @@ function createDefaultInMemoryBackend(
         updatedAt: now,
       };
       providerStore.set(id, rec);
+      invalidateProviderSecretCache();
     }
     return rec;
   }
@@ -1570,7 +1607,7 @@ function createDefaultInMemoryBackend(
                 ? (out as FxToolResult).images!
                 : null;
             if (rawImages) {
-              const savedShots = ensureScreenshotStore().saveStepScreenshots(
+              const savedShots = await ensureScreenshotStore().saveStepScreenshots(
                 rec.id,
                 callId,
                 rawImages,
@@ -2014,8 +2051,21 @@ function createDefaultInMemoryBackend(
       }
       if (patch.clearApiKey === true) {
         rec.apiKey = '';
+        invalidateProviderSecretCache();
       } else if (typeof patch.apiKey === 'string' && patch.apiKey.trim()) {
         rec.apiKey = patch.apiKey.trim();
+        invalidateProviderSecretCache();
+      }
+      if (patch.discoveredModels && patch.discoveredModels.length > 0) {
+        rec.models = [...patch.discoveredModels];
+        rec.modelInfos =
+          patch.discoveredModelInfos && patch.discoveredModelInfos.length > 0
+            ? [...patch.discoveredModelInfos]
+            : undefined;
+        if (typeof patch.latencyMs === 'number' && patch.latencyMs > 0) {
+          rec.lastLatencyMs = Math.round(patch.latencyMs);
+        }
+        rec.lastTestedAt = Date.now();
       }
       rec.updatedAt = Date.now();
       if (patch.effortMode !== undefined) {
@@ -2073,6 +2123,9 @@ function createDefaultInMemoryBackend(
         throw new Error(`Unsupported managed provider: ${String(providerId)}`);
       }
       const deleted = providerStore.delete(providerId);
+      if (deleted) {
+        invalidateProviderSecretCache();
+      }
       if (activeProvider === providerId) {
         let nextActive: ManagedProviderId = 'anthropic';
         for (const [pid] of providerStore.entries()) {
@@ -2301,7 +2354,11 @@ function createDefaultInMemoryBackend(
       const rec = sessions.get(sessionId);
       if (!rec) return;
       const cleanText = scrubInMemoryText(input.text).trim();
-      if (!cleanText) return;
+      const imageCount =
+        typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+          ? Math.floor(input.imageCount)
+          : undefined;
+      if (!cleanText && !imageCount) return;
       const now = Date.now();
       const recentTail = rec.messages.slice(-2);
       if (
@@ -2309,6 +2366,7 @@ function createDefaultInMemoryBackend(
           (m) =>
             m.role === input.role &&
             m.text.trim() === cleanText &&
+            (m.imageCount ?? 0) === (imageCount ?? 0) &&
             now - m.createdAt < 4_000,
         )
       ) {
@@ -2321,6 +2379,7 @@ function createDefaultInMemoryBackend(
         text: cleanText,
         ...(input.linkedSessionId ? { linkedSessionId: input.linkedSessionId } : {}),
         ...(input.channel ? { channel: input.channel } : {}),
+        ...(imageCount ? { imageCount } : {}),
         createdAt: now,
       };
       rec.messages.push(appended);
@@ -2392,7 +2451,7 @@ function createDefaultInMemoryBackend(
         }
       }
       sessions.delete(sessionId);
-      lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
+      await lazyScreenshotStore?.deleteSessionScreenshots(sessionId);
       if (activeSessionId === sessionId) {
         const nextLatest = Array.from(sessions.values()).sort(
           (a, b) => b.updatedAt - a.updatedAt,
@@ -2401,8 +2460,8 @@ function createDefaultInMemoryBackend(
       }
       return true;
     },
-    readStepScreenshot(sessionId, filename) {
-      return lazyScreenshotStore?.readStepScreenshot(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await lazyScreenshotStore?.readStepScreenshot(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, askOptions) {
       const rec = sessions.get(sessionId);
@@ -2790,6 +2849,7 @@ function createDefaultInMemoryBackend(
         return {
           apiKey: geminiEntry.apiKey.trim(),
           baseUrl: geminiEntry.baseUrl,
+          ...(geminiEntry.models?.length ? { discoveredModels: [...geminiEntry.models] } : {}),
         };
       }
       for (const [, entry] of providerStore.entries()) {
@@ -2797,6 +2857,7 @@ function createDefaultInMemoryBackend(
           return {
             apiKey: entry.apiKey.trim(),
             baseUrl: entry.baseUrl,
+            ...(entry.models?.length ? { discoveredModels: [...entry.models] } : {}),
           };
         }
       }
@@ -3215,14 +3276,36 @@ function createDefaultInMemoryBackend(
  */
 export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgentHost {
   let kernelActionSeq = 0;
+  const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
+  const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
   const inflightKernelEntries = new Map<
     string,
     {
       entry: ActivityEntry;
       wsBefore: ReturnType<typeof snapshotWorkspaceTree> | null;
+      explicitWrittenPath: string | null;
       shellRunId: string | null;
+      streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor>;
     }
   >();
+
+  function resolveExplicitWrittenRelPath(
+    toolName: string,
+    input: Record<string, unknown> | undefined,
+  ): string | null {
+    if (toolName !== 'write_file' && toolName !== 'edit_file') return null;
+    const rawPath = typeof input?.path === 'string' ? input.path.trim() : '';
+    if (!rawPath) return null;
+    let normalized = rawPath.replace(/\\/g, '/');
+    if (normalized.startsWith('/workspace/')) {
+      normalized = normalized.slice('/workspace/'.length);
+    } else if (normalized.startsWith('/')) {
+      return null;
+    }
+    normalized = normalized.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    if (!normalized || normalized.split('/').some((seg) => seg === '..')) return null;
+    return normalized;
+  }
 
   function resolveBuiltinUser() {
     const admin = deps.osUsers.get('admin');
@@ -3365,17 +3448,14 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
       }
 
-      // Skip full recursive workspace walk on `write_file`/`edit_file` when an explicit
-      // relative `/workspace` path is already supplied in `ev.input.path` — `applyExplicitWrittenPath`
-      // records exact `savedPath` & `workspaceDiff` in O(1) without walking thousands of files.
-      const hasExplicitWritePath =
-        (ev.toolName === 'write_file' || ev.toolName === 'edit_file') &&
-        typeof ev.input?.path === 'string' &&
-        ev.input.path.trim().length > 0 &&
-        (!ev.input.path.trim().startsWith('/') || ev.input.path.trim().startsWith('/workspace/'));
+      const startExplicitWrittenPath = resolveExplicitWrittenRelPath(ev.toolName, ev.input);
+      const isOpaqueKernelTool = ev.toolName === 'shell';
+      const hasSubscribersAtStart = deps.hasActivitySubscribers
+        ? deps.hasActivitySubscribers()
+        : true;
       const wsBefore =
-        isMutatingKernelTool && !hasExplicitWritePath
-          ? snapshotWorkspaceTree(wsRoot).catch(
+        isOpaqueKernelTool && hasSubscribersAtStart
+          ? takeWorkspaceSnapshot(wsRoot).catch(
               () => new Map<string, { mtimeMs: number; size: number }>(),
             )
           : null;
@@ -3397,7 +3477,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         );
       }
 
-      inflightKernelEntries.set(key, { entry, wsBefore, shellRunId });
+      inflightKernelEntries.set(key, {
+        entry,
+        wsBefore,
+        explicitWrittenPath: startExplicitWrittenPath,
+        shellRunId,
+        streamRedactors: {
+          stdout: new StreamingSecretRedactor(),
+          stderr: new StreamingSecretRedactor(),
+        },
+      });
       deps.broadcastControlEvent({
         type: 'action.intent',
         seq: deps.nextSeq(),
@@ -3415,16 +3504,17 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return;
     }
 
-    if (ev.phase === 'chunk') {
-      const inflight = inflightKernelEntries.get(key);
-      if (!inflight || !ev.chunk) return;
-      const stream = ev.stream ?? 'stdout';
-      const safeChunk = redactSecretText(ev.chunk);
+    const emitKernelSafeChunk = (
+      inflight: { entry: ActivityEntry; shellRunId: string | null },
+      stream: 'stdout' | 'stderr',
+      safeChunk: string,
+    ) => {
+      if (!safeChunk) return;
       inflight.entry.outputTail = (inflight.entry.outputTail + safeChunk).slice(
         -MAX_OUTPUT_TAIL_CHARS,
       );
       if (inflight.shellRunId) {
-        deps.shellRuns.appendChunk(inflight.shellRunId, stream, safeChunk);
+        deps.shellRuns.appendChunk(inflight.shellRunId, stream, safeChunk, { preRedacted: true });
       }
       deps.broadcastActivityEvent({
         type: 'activity.chunk',
@@ -3432,6 +3522,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         stream,
         chunk: safeChunk,
       });
+    };
+
+    if (ev.phase === 'chunk') {
+      const inflight = inflightKernelEntries.get(key);
+      if (!inflight || !ev.chunk) return;
+      const stream = ev.stream ?? 'stdout';
+      const safeChunk = inflight.streamRedactors[stream].push(ev.chunk);
+      if (safeChunk) {
+        emitKernelSafeChunk(inflight, stream, safeChunk);
+      }
       return;
     }
 
@@ -3439,6 +3539,15 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const inflight = inflightKernelEntries.get(key);
       if (!inflight) return;
       inflightKernelEntries.delete(key);
+
+      const flushedStdout = inflight.streamRedactors.stdout.flush();
+      if (flushedStdout) {
+        emitKernelSafeChunk(inflight, 'stdout', flushedStdout);
+      }
+      const flushedStderr = inflight.streamRedactors.stderr.flush();
+      if (flushedStderr) {
+        emitKernelSafeChunk(inflight, 'stderr', flushedStderr);
+      }
 
       const finishedAt = Date.now();
       const elapsedMs = ev.elapsedMs ?? Math.max(0, finishedAt - inflight.entry.startedAt);
@@ -3492,15 +3601,20 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...(inflight.entry.errorCode ? { errorCode: inflight.entry.errorCode } : {}),
           ...(inflight.entry.workspaceDiff ? { workspaceDiff: inflight.entry.workspaceDiff } : {}),
         });
-        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
-        const emitDone = (recentOutputs: WorkspaceOutputItem[]) => {
+        const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+        const emitDone = (recentOutputs?: WorkspaceOutputItem[]) => {
           deps.broadcastActivityEvent({
             type: 'activity.done',
             entry: { ...inflight.entry },
-            recentOutputs,
+            ...(recentOutputs !== undefined ? { recentOutputs } : {}),
             ...(completedMeta?.liveHierarchy ? { liveHierarchy: completedMeta.liveHierarchy } : {}),
           });
         };
+        if (!hasSubscribers) {
+          emitDone();
+          return;
+        }
+        const outputsOrPromise = deps.listOutputsWithOwners(wsRoot);
         if (Array.isArray(outputsOrPromise)) {
           emitDone(outputsOrPromise);
         } else {
@@ -3510,22 +3624,17 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       };
 
-      const resolveExplicitWrittenRelPath = (): string | null => {
-        if (!ok || (ev.toolName !== 'write_file' && ev.toolName !== 'edit_file')) return null;
-        const rawPath = typeof ev.input?.path === 'string' ? ev.input.path.trim() : '';
-        if (!rawPath) return null;
-        let normalized = rawPath.replace(/\\/g, '/');
-        if (normalized.startsWith('/workspace/')) {
-          normalized = normalized.slice('/workspace/'.length);
-        } else if (normalized.startsWith('/')) {
-          return null;
-        }
-        normalized = normalized.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
-        if (!normalized || normalized.split('/').some((seg) => seg === '..')) return null;
-        return normalized;
+      const ownerInfo: OutputOwnerInfo = {
+        userId: user.userId,
+        displayName: user.displayName,
+        color: user.color,
       };
-
-      const explicitWrittenPath = resolveExplicitWrittenRelPath();
+      const explicitWrittenPath = ok
+        ? (resolveExplicitWrittenRelPath(ev.toolName, ev.input) ?? inflight.explicitWrittenPath)
+        : null;
+      const explicitWorkspacePath = explicitWrittenPath
+        ? normalizeWorkspaceOutputPath(explicitWrittenPath)
+        : null;
       const applyExplicitWrittenPath = () => {
         if (!explicitWrittenPath) return;
         if (!inflight.entry.savedPath) {
@@ -3540,27 +3649,52 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       };
 
-      if (inflight.wsBefore) {
+      const hasSubscribersAtDone = deps.hasActivitySubscribers
+        ? deps.hasActivitySubscribers()
+        : true;
+
+      if (explicitWorkspacePath) {
+        void (async () => {
+          try {
+            if (!inflight.entry.savedPath && explicitWrittenPath) {
+              inflight.entry.savedPath = explicitWrittenPath;
+            }
+            const verifiedPath = await checkWorkspaceTargetPath(wsRoot, explicitWorkspacePath);
+            if (verifiedPath) {
+              inflight.entry.workspaceDiff = [verifiedPath];
+              deps.outputOwners?.set(verifiedPath, ownerInfo);
+            }
+          } catch {
+            // Never drop action.result or activity.done on filesystem errors
+          } finally {
+            finalizeDone();
+          }
+        })();
+      } else if (explicitWrittenPath) {
+        applyExplicitWrittenPath();
+        finalizeDone();
+      } else if (inflight.wsBefore && hasSubscribersAtDone) {
         const beforePromise = inflight.wsBefore;
         void (async () => {
           try {
             const before = await beforePromise;
-            const wsAfter = await snapshotWorkspaceTree(wsRoot).catch(
+            const wsAfter = await takeWorkspaceSnapshot(wsRoot).catch(
               () => new Map<string, { mtimeMs: number; size: number }>(),
             );
             const diff = diffWorkspaceTree(before, wsAfter);
             if (diff.length > 0) {
               inflight.entry.workspaceDiff = diff;
+              for (const p of diff) {
+                deps.outputOwners?.set(p, ownerInfo);
+              }
             }
           } catch {
             // Never drop action.result or activity.done on filesystem errors
           } finally {
-            applyExplicitWrittenPath();
             finalizeDone();
           }
         })();
       } else {
-        applyExplicitWrittenPath();
         finalizeDone();
       }
     }
@@ -5132,7 +5266,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       const cleanText = input.text.trim();
       const channel = input.channel ?? 'orb';
       const messageChannel: 'voice' | 'text' = channel === 'drawer' ? 'text' : 'text';
-      const hasImages = Boolean(input.images && input.images.length > 0);
+      const imageCount = input.images?.length ?? 0;
+      const hasImages = imageCount > 0;
       const mainSession = this.getOrCreateMainSession();
       const activeSession =
         input.activeSessionId && input.activeSessionId !== 'home'
@@ -5161,12 +5296,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           parentSessionId: mainSession.id,
         });
         // Mirror the user turn + instant natural Hi0 acknowledgment into the single persistent `main` IM thread
-        if (cleanText) {
+        if (cleanText || imageCount > 0) {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: created.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
           const ackText = detectZhText(cleanText)
             ? `好的，已经在「${title}」空间里开工了，做好后直接给你打开。`
@@ -5206,12 +5342,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
               : channel === 'orb' && CROSS_DESKTOP_STATUS_RE.test(cleanText)
                 ? 'ask'
                 : 'auto';
-        if (cleanText && effectiveMode !== 'ask') {
+        if ((cleanText || imageCount > 0) && effectiveMode !== 'ask') {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: activeSession.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
         }
         const res = await this.submitInput(activeSession.id, input.text, {
@@ -5220,12 +5357,13 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           ...(input.images ? { images: input.images } : {}),
           ...(input.priority ? { priority: input.priority } : {}),
         });
-        if (cleanText && res.mode === 'ask') {
+        if ((cleanText || imageCount > 0) && res.mode === 'ask') {
           this.appendLiveMessage?.(mainSession.id, {
             role: 'user',
             text: cleanText,
             linkedSessionId: activeSession.id,
             channel: messageChannel,
+            ...(imageCount > 0 ? { imageCount } : {}),
           });
           if (typeof res.answer === 'string' && res.answer.trim()) {
             this.appendLiveMessage?.(mainSession.id, {
@@ -5295,8 +5433,8 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     async deleteSession(sessionId) {
       return await backend.deleteSession(sessionId);
     },
-    readStepScreenshot(sessionId, filename) {
-      return backend.readStepScreenshot?.(sessionId, filename) ?? null;
+    async readStepScreenshot(sessionId, filename) {
+      return (await backend.readStepScreenshot?.(sessionId, filename)) ?? null;
     },
     async askSession(sessionId, question, options) {
       return await backend.askSession(sessionId, question, options);
@@ -5392,7 +5530,11 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     },
     appendLiveMessage(sessionId, input) {
       const cleanText = redactSecretText(input.text).trim();
-      if (!cleanText) return;
+      const imageCount =
+        typeof input.imageCount === 'number' && Number.isFinite(input.imageCount) && input.imageCount > 0
+          ? Math.floor(input.imageCount)
+          : undefined;
+      if (!cleanText && !imageCount) return;
       const existing = backend.getSession(sessionId);
       if (existing && Array.isArray(existing.messages) && existing.messages.length > 0) {
         const now = Date.now();
@@ -5402,6 +5544,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
             (m) =>
               m.role === input.role &&
               m.text.trim() === cleanText &&
+              (m.imageCount ?? 0) === (imageCount ?? 0) &&
               now - m.createdAt < 4_000,
           )
         ) {

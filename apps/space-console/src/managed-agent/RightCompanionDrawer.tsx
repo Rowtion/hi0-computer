@@ -1,8 +1,8 @@
-import { memo } from 'react';
+import { memo, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { ChromeButton } from '../ui';
+import { ChromeButton, InertLayer } from '../ui';
 import { Hi0ImPanel, type Hi0ImLinkedArtifactInfo } from './Hi0ImPanel';
 import type {
   ManagedInputMode,
@@ -30,6 +30,7 @@ export interface RightCompanionDrawerProps {
   artifactsBySessionId?: ReadonlyMap<string, Hi0ImLinkedArtifactInfo>;
   sending?: boolean;
   lastError?: string | null;
+  onDismissError?: () => void;
   onOpenChange: (open: boolean) => void;
   onOpenLinkedArtifact?: (
     artifactId: string,
@@ -70,6 +71,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   artifactsBySessionId,
   sending,
   lastError,
+  onDismissError,
   onOpenChange,
   onOpenLinkedArtifact,
   onSendPrompt,
@@ -78,6 +80,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
   onOpenAgentSettings,
 }: RightCompanionDrawerProps) {
   const { t } = useI18n();
+  const handleRef = useRef<HTMLButtonElement | null>(null);
   const liveStreaming = useManagedSessionStreaming(
     open && streaming === undefined ? (session?.id ?? null) : null,
   );
@@ -96,6 +99,7 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
     <>
       {!open && !hideHandle ? (
         <ChromeButton
+          ref={handleRef}
           className="hi0-companion-handle"
           data-companion-handle="true"
           aria-label={t('companionDrawer.handleAria' as never)}
@@ -106,13 +110,15 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
         </ChromeButton>
       ) : null}
 
-      <aside
+      <InertLayer
+        as="aside"
+        active={!open}
+        fallbackFocusRef={hideHandle ? undefined : handleRef}
         className="hi0-companion-sheet"
         data-companion-drawer="true"
         data-open={open ? 'true' : 'false'}
         data-dock-side={dockSide}
         aria-label={t('companionDrawer.aria' as never)}
-        aria-hidden={!open}
       >
         <ChromeButton
           className="hi0-companion-sheet__close"
@@ -122,24 +128,23 @@ export const RightCompanionDrawer = memo(function RightCompanionDrawer({
           <X size={15} strokeWidth={2} aria-hidden="true" />
         </ChromeButton>
 
-        {open ? (
-          <Hi0ImPanel
-            configured={configured}
-            session={session}
-            streaming={effectiveStreaming}
-            artifactsBySessionId={artifactsBySessionId}
-            focusInputSeq={focusInputSeq}
-            prefillDraft={prefillDraft}
-            sending={sending}
-            lastError={lastError}
-            onOpenArtifact={onOpenLinkedArtifact}
-            onSendPrompt={onSendPrompt}
-            onCancel={onCancel}
-            onAnswerQuestion={onAnswerQuestion}
-            onOpenAgentSettings={onOpenAgentSettings}
-          />
-        ) : null}
-      </aside>
+        <Hi0ImPanel
+          configured={configured}
+          session={session}
+          streaming={open ? effectiveStreaming : null}
+          artifactsBySessionId={artifactsBySessionId}
+          focusInputSeq={focusInputSeq}
+          prefillDraft={prefillDraft}
+          sending={sending}
+          lastError={lastError}
+          onDismissError={onDismissError}
+          onOpenArtifact={onOpenLinkedArtifact}
+          onSendPrompt={onSendPrompt}
+          onCancel={onCancel}
+          onAnswerQuestion={onAnswerQuestion}
+          onOpenAgentSettings={onOpenAgentSettings}
+        />
+      </InertLayer>
     </>
   );
 });

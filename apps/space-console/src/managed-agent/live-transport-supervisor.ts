@@ -8,6 +8,8 @@
  * - One-shot WebRTC -> WebSocket fallback transition tracking and `webrtc.dc_send` failure dispatch.
  */
 
+import type { WebRtcDataChannelSendResult } from './gemini-live-webrtc-client';
+
 const DEFAULT_WS_OPEN_TIMEOUT_MS = 8_000;
 const DEFAULT_LIVE_READY_TIMEOUT_MS = 12_000;
 const DEFAULT_WS_MAX_RETRIES = 3;
@@ -17,6 +19,7 @@ const DEFAULT_WS_RETRY_JITTER_RATIO = 0.25;
 
 const FATAL_LIVE_ERROR_CODES: ReadonlySet<string> = new Set([
   'gemini_api_key_required',
+  'missing_api_key',
   'auth_required',
   'unauthorized',
   'invalid_api_key',
@@ -86,6 +89,13 @@ export function isFatalLiveErrorCode(code: string | null | undefined): boolean {
   return FATAL_LIVE_ERROR_CODES.has(code.trim().toLowerCase());
 }
 
+export function getFatalLiveErrorCodeForCloseCode(code: number): string | null {
+  if (code === 4400) return 'gemini_api_key_required';
+  if (code === 4401) return 'unauthorized';
+  if (code === 4403) return 'forbidden';
+  return null;
+}
+
 export function isNormalWebSocketCloseCode(code: number): boolean {
   // 1000 = clean close; 4409 = explicitly superseded by a newer Live Voice tab/connection (never retry!).
   return code === 1000 || code === 4409;
@@ -117,22 +127,33 @@ export function computeRetryBackoffDelayMs(
 }
 
 export interface WebRtcDataChannelSendParams {
-  sendEvent: (payload: Record<string, unknown>) => boolean;
+  sendEvent: (payload: Record<string, unknown>) => WebRtcDataChannelSendResult;
   payload: Record<string, unknown>;
+  onDeferred?: (result: WebRtcDataChannelSendResult) => void;
+  onOversized?: (result: WebRtcDataChannelSendResult) => void;
   onFallback: (reason: string) => boolean;
   onFailure: (code: string, message: string) => void;
 }
 
 /**
- * Dispatches an outbound `webrtc.dc_send` payload and enforces recovery on `false` return:
- * triggers WebSocket fallback when available, or explicit failure reporting otherwise.
+ * Dispatches an outbound `webrtc.dc_send` payload and enforces recovery only on real
+ * transport failures (`send_error` or unexpected `channel_closed`). Deferred renegotiation
+ * writes and oversized payload rejections are handled non-fatally.
  */
 export function dispatchWebRtcDataChannelSend(
   params: WebRtcDataChannelSendParams,
-): 'sent' | 'fallback' | 'failed' {
-  const sent = params.sendEvent(params.payload);
-  if (sent) {
+): 'sent' | 'deferred' | 'rejected_oversized' | 'fallback' | 'failed' {
+  const result = params.sendEvent(params.payload);
+  if (result.status === 'sent') {
     return 'sent';
+  }
+  if (result.status === 'deferred_renegotiating') {
+    params.onDeferred?.(result);
+    return 'deferred';
+  }
+  if (result.status === 'rejected_oversized') {
+    params.onOversized?.(result);
+    return 'rejected_oversized';
   }
   const reason = 'webrtc_dc_send_failed';
   if (params.onFallback(reason)) {
@@ -322,8 +343,11 @@ export class LiveTransportSupervisor {
     if (this.fatalErrorCode && isFatalLiveErrorCode(this.fatalErrorCode)) {
       return 'fatal';
     }
-    if (!params.isTimeout && params.code === 4400) {
-      this.fatalErrorCode = 'gemini_api_key_required';
+    const fatalCloseErrorCode = !params.isTimeout
+      ? getFatalLiveErrorCodeForCloseCode(params.code)
+      : null;
+    if (fatalCloseErrorCode) {
+      this.fatalErrorCode = fatalCloseErrorCode;
       this.clearRetryTimer();
       return 'fatal';
     }

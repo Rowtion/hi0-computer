@@ -502,3 +502,204 @@ test('Narrow-viewport CSS overrides companion-open horizontal insets and stacks 
     /\.hi0-live-subtitles\[data-occluded='true'\]\[data-tone='light'\]:not\(\[data-custom-color='true'\]\)/,
   );
 });
+
+test('SpiritOrbDock text receipt emits data-scrim, companion insets, popover-hide, and 64px occluded top offset', async () => {
+  const { I18nProvider } = await import('../src/i18n');
+  const { DEFAULT_LIVE_SUBTITLE_STYLE } = await import(
+    '../src/managed-agent/live-subtitle-style'
+  );
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
+
+  const baseProps = {
+    visible: true,
+    configured: true,
+    useSubtitlePortal: false,
+    session: {
+      id: 'sess_receipt',
+      agentId: 'main',
+      provider: 'anthropic' as const,
+      title: 'Receipt check',
+      status: 'running' as const,
+      model: 'claude-sonnet-5-5',
+      createdAt: 100,
+      updatedAt: 200,
+      messages: [],
+    },
+    streaming: {
+      sessionId: 'sess_receipt',
+      text: 'Verifying text receipt scrims, companion insets, and clearance.',
+      thought: '',
+      tools: [],
+      startedAt: 150,
+    },
+    lastError: null,
+    onSendPrompt: () => undefined,
+    onCancel: () => undefined,
+    onAnswerQuestion: () => undefined,
+    onCreateNewSession: () => undefined,
+    onOpenFullActivitySession: () => undefined,
+    onOpenAgentSettings: () => undefined,
+  };
+
+  // 1. Light custom ink in light mode (unoccluded over light wallpaper) -> data-scrim="dark"
+  const lightCustomUnoccludedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        wallpaperTone: 'light',
+        backdropOccluded: false,
+        subtitleStyle: { ...DEFAULT_LIVE_SUBTITLE_STYLE, color: '#FFFFFF' },
+      }),
+    ),
+  );
+  assert.match(lightCustomUnoccludedHtml, /class="hi0-spirit-text-receipt"/);
+  assert.match(lightCustomUnoccludedHtml, /data-scrim="dark"/);
+  assert.match(lightCustomUnoccludedHtml, /data-companion-side="right"/);
+  assert.doesNotMatch(lightCustomUnoccludedHtml, /data-companion-open="true"/);
+
+  // 2. Frameless unoccluded auto reply -> omits data-scrim
+  const framelessAutoHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        wallpaperTone: 'light',
+        backdropOccluded: false,
+        subtitleStyle: { ...DEFAULT_LIVE_SUBTITLE_STYLE, color: 'auto' },
+      }),
+    ),
+  );
+  assert.match(framelessAutoHtml, /class="hi0-spirit-text-receipt"/);
+  assert.doesNotMatch(framelessAutoHtml, /data-scrim="/);
+
+  // 3. Dark custom ink over dark wallpaper -> data-scrim="light"
+  const darkCustomOnDarkHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        wallpaperTone: 'dark',
+        backdropOccluded: false,
+        subtitleStyle: { ...DEFAULT_LIVE_SUBTITLE_STYLE, color: '#EC4899' },
+      }),
+    ),
+  );
+  assert.match(darkCustomOnDarkHtml, /data-scrim="light"/);
+
+  // 4. Occluded top receipt with companion drawer open on left and workspace popover suppressed
+  const occludedCompanionHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(SpiritOrbDock, {
+        ...baseProps,
+        backdropOccluded: true,
+        topBannerVisible: false,
+        companionOpen: true,
+        companionSide: 'left',
+        subtitleSuppressed: true,
+        subtitleStyle: { ...DEFAULT_LIVE_SUBTITLE_STYLE, color: '#FACC15' },
+      }),
+    ),
+  );
+  assert.match(occludedCompanionHtml, /data-occluded="true"/);
+  assert.match(occludedCompanionHtml, /data-scrim="dark"/);
+  assert.match(occludedCompanionHtml, /data-companion-open="true"/);
+  assert.match(occludedCompanionHtml, /data-companion-side="left"/);
+  assert.match(occludedCompanionHtml, /data-hidden-by-popover="true"/);
+
+  // 5. Occluded top placement clears Hi0WorkspaceStrip (top: 12px + height: 42px = 54px) by >= 10px
+  const dockSrc = readFileSync(
+    resolve(import.meta.dirname, '../src/managed-agent/SpiritOrbDock.tsx'),
+    'utf8',
+  );
+  assert.match(
+    dockSrc,
+    /topBannerVisible\s*\?\s*70\s*:\s*effectiveBackdropOccluded\s*\?\s*64\s*:\s*54/,
+    'occluded top receipt offset must be 64px (>= 10px below Hi0WorkspaceStrip at 54px)',
+  );
+});
+
+test('managed-stage.css aligns text receipt scrims, popover hiding, companion insets, and close button bounds', () => {
+  const consoleRoot = resolve(import.meta.dirname, '..');
+  const stageCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/managed-stage.css'),
+    'utf8',
+  );
+
+  // Polarity-locked matte scrims meet >= 3.0:1 WCAG 2.1 AA contrast with zero backdrop-filter blur
+  const darkScrimMatch = stageCss.match(
+    /\.hi0-spirit-text-receipt\[data-scrim='dark'\]\s+\.hi0-spirit-text-receipt__pill\s*\{[^}]*background:\s*color-mix\(in oklab,\s*var\(--md-sys-color-scrim\)\s*([\d.]+)%,\s*transparent\)/,
+  );
+  assert.ok(darkScrimMatch, 'text receipt dark localized scrim rule must exist');
+  const darkScrimRgba = `rgba(0, 0, 0, ${Number(darkScrimMatch[1]) / 100})`;
+  for (const hex of LIGHT_INK_PRESETS) {
+    const ratio = contrastRatio(hex, darkScrimRgba, '#FFFFFF');
+    assert.ok(ratio >= 3.0, `${hex} on text receipt dark scrim = ${ratio.toFixed(2)}:1 < 3.0:1`);
+  }
+
+  const lightScrimMatch = stageCss.match(
+    /\.hi0-spirit-text-receipt\[data-scrim='light'\]\s+\.hi0-spirit-text-receipt__pill\s*\{[^}]*background:\s*color-mix\(in oklab,\s*white\s*([\d.]+)%,\s*transparent\)/,
+  );
+  assert.ok(lightScrimMatch, 'text receipt light localized scrim rule must exist');
+  const lightScrimRgba = `rgba(255, 255, 255, ${Number(lightScrimMatch[1]) / 100})`;
+  for (const hex of DARK_INK_PRESETS) {
+    const ratio = contrastRatio(hex, lightScrimRgba, '#000000');
+    assert.ok(ratio >= 3.0, `${hex} on text receipt light scrim = ${ratio.toFixed(2)}:1 < 3.0:1`);
+  }
+
+  // Inverse-surface occluded fill when data-tone opposes data-theme
+  assert.match(
+    stageCss,
+    /:root:not\(\[data-theme='dark'\]\)\s+\.hi0-spirit-text-receipt\[data-occluded='true'\]\[data-tone='dark'\][^{]*\{[^}]*--md-sys-color-inverse-surface/,
+  );
+  assert.match(
+    stageCss,
+    /:root\[data-theme='dark'\]\s+\.hi0-spirit-text-receipt\[data-occluded='true'\]\[data-tone='light'\][^{]*\{[^}]*--md-sys-color-inverse-surface/,
+  );
+
+  // Zero backdrop-filter blur on text receipt rules
+  const receiptSection = stageCss.slice(
+    stageCss.indexOf('/* Unified Frameless Top Subtitle Receipt'),
+    stageCss.indexOf('/* Calm in-place Thinking Pill'),
+  );
+  assert.doesNotMatch(receiptSection, /backdrop-filter\s*:/i);
+
+  // Workspace popover hiding and companion-open insets
+  assert.match(
+    receiptSection,
+    /:root:has\(\.hi0-workspace-strip-host\[data-popover-open='true'\]\)\s+\.hi0-spirit-text-receipt\s*\{[^}]*opacity:\s*0/,
+  );
+  assert.match(
+    receiptSection,
+    /\.hi0-spirit-text-receipt\[data-companion-open='true'\]\s*\{[^}]*z-index:\s*4241/,
+  );
+  assert.match(
+    receiptSection,
+    /\.hi0-spirit-text-receipt\[data-companion-open='true'\]\[data-companion-side='right'\]\s*\{[^}]*right:\s*424px/,
+  );
+  assert.match(
+    receiptSection,
+    /\.hi0-spirit-text-receipt\[data-companion-open='true'\]\[data-companion-side='left'\]\s*\{[^}]*left:\s*424px/,
+  );
+
+  // Close button moves inside pill as trailing flex item at <= 760px and when occluded
+  assert.match(
+    receiptSection,
+    /@media\s*\(max-width:\s*760px\)\s*\{[\s\S]*?\.hi0-spirit-text-receipt__close\s*\{[^}]*position:\s*static;[^}]*flex-shrink:\s*0;/,
+  );
+  assert.match(
+    receiptSection,
+    /\.hi0-spirit-text-receipt\[data-occluded='true'\]\s+\.hi0-spirit-text-receipt__close[^{]*\{[^}]*position:\s*static;[^}]*flex-shrink:\s*0;/,
+  );
+
+  // Forced-colors accessibility rules remain intact
+  assert.match(
+    receiptSection,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.hi0-spirit-text-receipt__pill\s*\{[^}]*background:\s*Canvas;/,
+  );
+});

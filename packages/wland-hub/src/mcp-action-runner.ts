@@ -18,8 +18,10 @@ import {
   formatToolInputPreview,
   formatToolResultPreview,
   inferActionTier,
+  normalizeWorkspaceOutputPath,
   parseWorkDeclaration,
   snapshotWorkspaceTree,
+  statWorkspaceTargetPath,
   type ActivityEntry,
   type ActivitySessionTracker,
   type ActivityStreamEvent,
@@ -61,7 +63,11 @@ import {
 import type { McpAppHostProfile } from './mcp-app.js';
 import type { createMcpRuntime, HostFolderLinkApprovalResult } from './mcp-runtime.js';
 import type { NetworkEgressPolicy } from './network-egress.js';
-import { redactSecretText, redactStructuredValue } from './redaction.js';
+import {
+  redactSecretText,
+  redactStructuredValue,
+  StreamingSecretRedactor,
+} from './redaction.js';
 import type { ShadowCompositor } from './shadow-compositor.js';
 import type { ShellRunRegistry } from './shell-stream.js';
 import type { ShellWakeTrigger } from './shell-wake.js';
@@ -193,12 +199,13 @@ export function createMcpActionRunner(deps: {
     sessionKey?: string;
   }) => void;
   snapshotWorkspaceTree?: typeof snapshotWorkspaceTree;
+  statWorkspaceTargetPath?: typeof statWorkspaceTargetPath;
 }) {
   let actionSeq = 0;
-  let pendingPostActionJobs = 0;
   let postActionEmitChain: Promise<void> = Promise.resolve();
   const elapsedActionClock = new ElapsedActionClock();
   const takeWorkspaceSnapshot = deps.snapshotWorkspaceTree ?? snapshotWorkspaceTree;
+  const checkWorkspaceTargetPath = deps.statWorkspaceTargetPath ?? statWorkspaceTargetPath;
 
   const BROWSER_OBSERVE_RPC_METHODS = new Set<string>([
     '__hi0_browser_console__',
@@ -472,17 +479,31 @@ export function createMcpActionRunner(deps: {
       typeof effectiveInput.saveAs === 'string' &&
       effectiveInput.saveAs.trim().length > 0;
     const isNestedCodeMode = Boolean(meta?.nestedCodeMode);
-    const shouldDiffWorkspace =
-      !isNestedCodeMode &&
-      (tool === 'shell_exec' ||
-        tool === 'hi0_execute' ||
-        isMutatingWorkspaceFiles ||
-        hasScreenshotSaveAs);
-    const wsBeforePromise = shouldDiffWorkspace
-      ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
-          () => new Map<string, { mtimeMs: number; size: number }>(),
-        )
-      : null;
+    const isKnownPathMutatingTool =
+      !isNestedCodeMode && (isMutatingWorkspaceFiles || hasScreenshotSaveAs);
+    const explicitTargetPath = (() => {
+      if (!isKnownPathMutatingTool) return null;
+      if (isMutatingWorkspaceFiles) {
+        const rawTarget =
+          wsFilesAction === 'copy' ? effectiveInput.destPath : effectiveInput.path;
+        return typeof rawTarget === 'string' ? normalizeWorkspaceOutputPath(rawTarget) : null;
+      }
+      if (hasScreenshotSaveAs) {
+        return normalizeWorkspaceOutputPath(effectiveInput.saveAs as string, {
+          defaultOutPrefix: true,
+        });
+      }
+      return null;
+    })();
+    const isOpaqueMutatingTool =
+      !isNestedCodeMode && (tool === 'shell_exec' || tool === 'hi0_execute');
+    const hasSubscribersAtStart = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
+    const wsBeforePromise =
+      isOpaqueMutatingTool && hasSubscribersAtStart
+        ? takeWorkspaceSnapshot(currentSpaceState.spaceDir || deps.workspaceDir).catch(
+            () => new Map<string, { mtimeMs: number; size: number }>(),
+          )
+        : null;
 
     deps.broadcastControlEvent({
       type: 'action.intent',
@@ -528,18 +549,37 @@ export function createMcpActionRunner(deps: {
     let fgShellRunId: string | null = null;
     let onCallerAbortShell: (() => void) | null = null;
 
-    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
-      if (!rawChunk) return;
-      const chunk = redactSecretText(rawChunk);
+    const streamRedactors: Record<'stdout' | 'stderr', StreamingSecretRedactor> = {
+      stdout: new StreamingSecretRedactor(),
+      stderr: new StreamingSecretRedactor(),
+    };
+
+    const emitSafeChunk = (stream: 'stdout' | 'stderr', chunk: string) => {
+      if (!chunk) return;
       entry.outputTail = (entry.outputTail + chunk).slice(-MAX_OUTPUT_TAIL_CHARS);
       if (fgShellRunId) {
-        deps.shellRuns.appendChunk(fgShellRunId, stream, rawChunk);
+        deps.shellRuns.appendChunk(fgShellRunId, stream, chunk, { preRedacted: true });
       }
       if (stream === 'stdout') pendingOut += chunk;
       else pendingErr += chunk;
       if (!flushTimer) {
         flushTimer = setTimeout(flushChunks, 100);
       }
+    };
+
+    const appendOutput = (stream: 'stdout' | 'stderr', rawChunk: string) => {
+      if (!rawChunk) return;
+      const chunk = streamRedactors[stream].push(rawChunk);
+      if (chunk) {
+        emitSafeChunk(stream, chunk);
+      }
+    };
+
+    const flushStreamRedactors = () => {
+      const outTail = streamRedactors.stdout.flush();
+      if (outTail) emitSafeChunk('stdout', outTail);
+      const errTail = streamRedactors.stderr.flush();
+      if (errTail) emitSafeChunk('stderr', errTail);
     };
 
     const isBuiltinToolCall = meta?.client === 'hi0-builtin';
@@ -1237,6 +1277,7 @@ export function createMcpActionRunner(deps: {
                     }
                     const batchResult = await executeActionBatch({
                       steps: normalizedSteps,
+                      maxSteps: 20,
                       stopOnError,
                       sessionId: meta?.sessionId ?? 'default',
                       clock: elapsedActionClock,
@@ -1286,6 +1327,53 @@ export function createMcpActionRunner(deps: {
                         const res = await mcpRuntime.executeTool(toolName, payload, {
                           userId: osUser.id,
                           sessionId: meta?.sessionId,
+                          onHighlight: (rect) => {
+                            const { label: rectLabel, ...rectGeom } = rect;
+                            const hl = {
+                              ...rectGeom,
+                              space: 'viewport_logical' as const,
+                              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+                              ...(client ? { client } : {}),
+                            };
+                            entry.highlight = hl;
+                            const stepSummary = (rectLabel || `${step.action}`).trim().slice(0, 72);
+                            deps.onAgentCursor?.({
+                              x: hl.x,
+                              y: hl.y,
+                              width: hl.width,
+                              height: hl.height,
+                              kind: hl.kind,
+                              from: hl.from,
+                              to: hl.to,
+                              windowKey: hl.windowKey,
+                              agentName: osUser.displayName || client,
+                              agentColor: osUser.color,
+                              label: stepSummary,
+                              ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
+                              ...(client ? { client } : {}),
+                            });
+                            deps.broadcastControlEvent({
+                              type: 'action.intent',
+                              seq: deps.nextSeq(),
+                              epoch: deps.arbiter.getSnapshot().epoch,
+                              actionId,
+                              tier,
+                              tool: toolName,
+                              summary: stepSummary,
+                              highlight: hl,
+                            });
+                            deps.broadcastActivityEvent({
+                              type: 'activity.highlight',
+                              actionId,
+                              userId: osUser.id,
+                              userDisplayName: osUser.displayName,
+                              userColor: osUser.color,
+                              tier,
+                              tool: toolName,
+                              summary: stepSummary,
+                              highlight: hl,
+                            });
+                          },
                         });
                         return {
                           ok: res.ok,
@@ -2823,10 +2911,11 @@ export function createMcpActionRunner(deps: {
       }
     }
 
+    flushStreamRedactors();
     if (flushTimer) {
       clearTimeout(flushTimer);
-      flushChunks();
     }
+    flushChunks();
 
     const resAt = Date.now();
     const elapsedMs = resAt - startedAt;
@@ -2888,7 +2977,7 @@ export function createMcpActionRunner(deps: {
           .filter(Boolean)
           .join('\n');
         if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+          entry.outputTail = combined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
         const rawResPreview = formatToolResultPreview(tool, result!.data);
         if (rawResPreview) {
@@ -2906,8 +2995,13 @@ export function createMcpActionRunner(deps: {
         ]
           .filter(Boolean)
           .join('\n');
-        if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+        const needOutputTail = !entry.outputTail && Boolean(combined);
+        const needShellFallback = Boolean(
+          fgShellRunId && combined && !deps.shellRuns.getRun(fgShellRunId)?.output,
+        );
+        const safeCombined = needOutputTail || needShellFallback ? redactSecretText(combined) : '';
+        if (needOutputTail) {
+          entry.outputTail = safeCombined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
         if (fgShellRunId) {
           const exitCode = typeof sh.exitCode === 'number' ? sh.exitCode : 0;
@@ -2919,7 +3013,7 @@ export function createMcpActionRunner(deps: {
           deps.shellRuns.finishRun(fgShellRunId, {
             status,
             exitCode,
-            ...(combined ? { outputFallback: combined } : {}),
+            ...(needShellFallback ? { outputFallback: safeCombined, preRedacted: true } : {}),
           });
         }
       } else if (result!.data !== undefined) {
@@ -2952,7 +3046,7 @@ export function createMcpActionRunner(deps: {
           .filter(Boolean)
           .join('\n');
         if (!entry.outputTail && combined) {
-          entry.outputTail = redactSecretText(combined).slice(-MAX_OUTPUT_TAIL_CHARS);
+          entry.outputTail = combined.slice(-MAX_OUTPUT_TAIL_CHARS);
         }
       }
       if (fgShellRunId) {
@@ -3105,17 +3199,34 @@ export function createMcpActionRunner(deps: {
     };
 
     const enqueuePostActionJob = (job: () => Promise<void>): void => {
-      pendingPostActionJobs += 1;
-      postActionEmitChain = postActionEmitChain
-        .then(job)
-        .catch(() => {})
-        .finally(() => {
-          pendingPostActionJobs = Math.max(0, pendingPostActionJobs - 1);
-        });
+      postActionEmitChain = postActionEmitChain.then(job).catch(() => {});
     };
 
+    const resolvedExplicitTargetPath = isKnownPathMutatingTool
+      ? (hasScreenshotSaveAs && typeof entry.savedPath === 'string'
+          ? normalizeWorkspaceOutputPath(entry.savedPath)
+          : null) ?? explicitTargetPath
+      : null;
     const hasSubscribers = deps.hasActivitySubscribers ? deps.hasActivitySubscribers() : true;
-    if (wsBeforePromise) {
+    const shouldBroadcastOutputs =
+      declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
+
+    if (resolvedExplicitTargetPath && finalResult.ok) {
+      enqueuePostActionJob(async () => {
+        let workspaceDiff: string[] = [];
+        try {
+          const verifiedPath = await checkWorkspaceTargetPath(wsRoot, resolvedExplicitTargetPath);
+          if (verifiedPath) {
+            workspaceDiff = [verifiedPath];
+            entry.workspaceDiff = workspaceDiff;
+            deps.outputOwners.set(verifiedPath, ownerInfo);
+          }
+        } catch {
+          // Never drop action.result or activity.done on filesystem errors
+        }
+        await emitActionResultAndDone(workspaceDiff);
+      });
+    } else if (wsBeforePromise && hasSubscribers) {
       enqueuePostActionJob(async () => {
         let workspaceDiff: string[] = [];
         try {
@@ -3135,22 +3246,19 @@ export function createMcpActionRunner(deps: {
         }
         await emitActionResultAndDone(workspaceDiff);
       });
-    } else if (isNestedCodeMode && !hasSubscribers) {
-      void emitActionResultAndDone([]);
-    } else if (pendingPostActionJobs > 0) {
+    } else if (shouldBroadcastOutputs && hasSubscribers) {
       enqueuePostActionJob(() => emitActionResultAndDone([]));
     } else {
-      const shouldBroadcastOutputs =
-        declaredDeliverables.length > 0 || codeModeDeliveredCount > 0;
-      if (shouldBroadcastOutputs && hasSubscribers) {
-        enqueuePostActionJob(() => emitActionResultAndDone([]));
-      } else {
-        void emitActionResultAndDone([]);
-      }
+      void emitActionResultAndDone([]);
     }
 
     return finalResult;
     } finally {
+      flushStreamRedactors();
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+      }
+      flushChunks();
       if (meta?.signal && onCallerAbortShell) {
         meta.signal.removeEventListener('abort', onCallerAbortShell);
       }

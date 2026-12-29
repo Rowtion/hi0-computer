@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DOC_DEPTH = 32;
@@ -13,6 +13,10 @@ const MAX_QUERY_LIMIT = 1_000;
 const MAX_QUERY_FILTERS = 10;
 const MAX_IN_VALUES = 30;
 const MAX_OPEN_ARTIFACT_DB_HANDLES = 32;
+const ADAPTIVE_INDEX_ROW_THRESHOLD = 250;
+const MAX_ADAPTIVE_INDEXES_PER_ARTIFACT = 16;
+const MAX_ADAPTIVE_INDEX_FIELDS = 4;
+const ADAPTIVE_INDEX_PREFIX = 'idx_docs_expr_';
 
 const VALID_SEGMENT_RE = /^[A-Za-z0-9_.~:@+-]{1,200}$/;
 
@@ -187,14 +191,34 @@ function applyFieldTransform(
   return { value: incoming };
 }
 
-function getNestedField(obj: Record<string, unknown>, fieldPath: string): unknown {
-  const parts = fieldPath.split('.');
-  let cur: unknown = obj;
-  for (const part of parts) {
-    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
-    cur = (cur as Record<string, unknown>)[part];
+function validateFieldPath(fieldPath: unknown): string {
+  if (typeof fieldPath !== 'string' || fieldPath.includes('\0')) {
+    throw new ArtifactDbError('invalid_argument', `Invalid field path: "${String(fieldPath)}".`);
   }
-  return cur;
+  return fieldPath;
+}
+
+function toJson1Path(fieldPath: string): string {
+  const parts = fieldPath.split('.');
+  let out = '$';
+  for (const part of parts) {
+    out += `.${JSON.stringify(part)}`;
+  }
+  return out;
+}
+
+function toSqlStringLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function jsonKindRankSql(pathLit: string): string {
+  return `CASE json_type(data, ${pathLit}) WHEN 'false' THEN 1 WHEN 'true' THEN 1 WHEN 'integer' THEN 2 WHEN 'real' THEN 2 WHEN 'text' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 0 END`;
+}
+
+function adaptiveIndexName(jsonPaths: readonly string[]): string {
+  const key = jsonPaths.join('\0');
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 16);
+  return `${ADAPTIVE_INDEX_PREFIX}${hash}`;
 }
 
 function valueKindRank(v: unknown): number {
@@ -206,57 +230,327 @@ function valueKindRank(v: unknown): number {
   return 5;
 }
 
-function compareValues(a: unknown, b: unknown): number {
-  const ra = valueKindRank(a);
-  const rb = valueKindRank(b);
-  if (ra !== rb) return ra - rb;
-  if (ra === 0) return 0;
-  if (ra === 1) return Number(a) - Number(b);
-  if (ra === 2) return (a as number) - (b as number);
-  if (ra === 3) return (a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0;
-  const ja = JSON.stringify(a);
-  const jb = JSON.stringify(b);
-  return ja < jb ? -1 : ja > jb ? 1 : 0;
+function compileJsonEqExpr(
+  typeExpr: string,
+  valExpr: string,
+  value: unknown,
+  params: SQLInputValue[],
+): string {
+  if (value === null || value === undefined) {
+    return `(${typeExpr} IS NULL OR ${typeExpr} = 'null')`;
+  }
+  if (typeof value === 'boolean') {
+    return `(${typeExpr} = '${value ? 'true' : 'false'}')`;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '0';
+    params.push(value);
+    return `(${typeExpr} IN ('integer', 'real') AND ${valExpr} = ?)`;
+  }
+  if (typeof value === 'string') {
+    params.push(value);
+    return `(${typeExpr} = 'text' AND ${valExpr} = ?)`;
+  }
+  if (Array.isArray(value)) {
+    params.push(JSON.stringify(value));
+    return `(${typeExpr} = 'array' AND ${valExpr} = ?)`;
+  }
+  params.push(JSON.stringify(value));
+  return `(${typeExpr} = 'object' AND ${valExpr} = ?)`;
 }
 
-function matchesFilter(doc: ArtifactDbDoc, filter: ArtifactDbFilter): boolean {
-  const actual = filter.field === '__id__' ? doc.id : getNestedField(doc.data, filter.field);
+function compileJsonNotEqExpr(
+  typeExpr: string,
+  valExpr: string,
+  value: unknown,
+  params: SQLInputValue[],
+): string {
+  if (value === null || value === undefined) {
+    return `(${typeExpr} IS NOT NULL AND ${typeExpr} != 'null')`;
+  }
+  if (typeof value === 'boolean') {
+    return `(${typeExpr} IS NULL OR ${typeExpr} != '${value ? 'true' : 'false'}')`;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '1';
+    params.push(value);
+    return `(${typeExpr} IS NULL OR ${typeExpr} NOT IN ('integer', 'real') OR ${valExpr} != ?)`;
+  }
+  if (typeof value === 'string') {
+    params.push(value);
+    return `(${typeExpr} IS NULL OR ${typeExpr} != 'text' OR ${valExpr} != ?)`;
+  }
+  if (Array.isArray(value)) {
+    params.push(JSON.stringify(value));
+    return `(${typeExpr} IS NULL OR ${typeExpr} != 'array' OR ${valExpr} != ?)`;
+  }
+  params.push(JSON.stringify(value));
+  return `(${typeExpr} IS NULL OR ${typeExpr} != 'object' OR ${valExpr} != ?)`;
+}
+
+function compileJsonInExpr(
+  typeExpr: string,
+  valExpr: string,
+  values: readonly unknown[],
+  params: SQLInputValue[],
+): string {
+  const capped = values.slice(0, MAX_IN_VALUES);
+  if (capped.length === 0) return '0';
+
+  let hasNull = false;
+  let hasFalse = false;
+  let hasTrue = false;
+  const nums: number[] = [];
+  const strs: string[] = [];
+  const arrs: string[] = [];
+  const objs: string[] = [];
+
+  for (const v of capped) {
+    if (v === null || v === undefined) {
+      hasNull = true;
+    } else if (typeof v === 'boolean') {
+      if (v) hasTrue = true;
+      else hasFalse = true;
+    } else if (typeof v === 'number') {
+      if (Number.isFinite(v)) nums.push(v);
+    } else if (typeof v === 'string') {
+      strs.push(v);
+    } else if (Array.isArray(v)) {
+      arrs.push(JSON.stringify(v));
+    } else {
+      objs.push(JSON.stringify(v));
+    }
+  }
+
+  const branches: string[] = [];
+  if (hasNull) {
+    branches.push(`(${typeExpr} IS NULL OR ${typeExpr} = 'null')`);
+  }
+  if (hasFalse) {
+    branches.push(`(${typeExpr} = 'false')`);
+  }
+  if (hasTrue) {
+    branches.push(`(${typeExpr} = 'true')`);
+  }
+  if (nums.length > 0) {
+    const placeholders = nums.map(() => '?').join(', ');
+    params.push(...nums);
+    branches.push(`(${typeExpr} IN ('integer', 'real') AND ${valExpr} IN (${placeholders}))`);
+  }
+  if (strs.length > 0) {
+    const placeholders = strs.map(() => '?').join(', ');
+    params.push(...strs);
+    branches.push(`(${typeExpr} = 'text' AND ${valExpr} IN (${placeholders}))`);
+  }
+  if (arrs.length > 0) {
+    const placeholders = arrs.map(() => '?').join(', ');
+    params.push(...arrs);
+    branches.push(`(${typeExpr} = 'array' AND ${valExpr} IN (${placeholders}))`);
+  }
+  if (objs.length > 0) {
+    const placeholders = objs.map(() => '?').join(', ');
+    params.push(...objs);
+    branches.push(`(${typeExpr} = 'object' AND ${valExpr} IN (${placeholders}))`);
+  }
+
+  if (branches.length === 0) return '0';
+  return branches.length === 1 ? branches[0]! : `(${branches.join(' OR ')})`;
+}
+
+function compileJsonRangeExpr(
+  typeExpr: string,
+  valExpr: string,
+  op: '<' | '<=' | '>' | '>=',
+  value: unknown,
+  params: SQLInputValue[],
+): string {
+  const isLt = op === '<' || op === '<=';
+  const inclusive = op === '<=' || op === '>=';
+
+  if (value === null || value === undefined) {
+    if (op === '<') return '0';
+    if (op === '<=') return `(${typeExpr} = 'null')`;
+    if (op === '>') return `(${typeExpr} IS NOT NULL AND ${typeExpr} != 'null')`;
+    return `(${typeExpr} IS NOT NULL)`;
+  }
+
+  if (typeof value === 'boolean') {
+    if (value === false) {
+      if (op === '<') return `(${typeExpr} = 'null')`;
+      if (op === '<=') return `(${typeExpr} IN ('null', 'false'))`;
+      if (op === '>') return `(${typeExpr} IN ('true', 'integer', 'real', 'text', 'array', 'object'))`;
+      return `(${typeExpr} IN ('false', 'true', 'integer', 'real', 'text', 'array', 'object'))`;
+    }
+    if (op === '<') return `(${typeExpr} IN ('null', 'false'))`;
+    if (op === '<=') return `(${typeExpr} IN ('null', 'false', 'true'))`;
+    if (op === '>') return `(${typeExpr} IN ('integer', 'real', 'text', 'array', 'object'))`;
+    return `(${typeExpr} IN ('true', 'integer', 'real', 'text', 'array', 'object'))`;
+  }
+
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return '0';
+    if (!Number.isFinite(value)) {
+      if (value > 0) {
+        return isLt
+          ? `(${typeExpr} IN ('null', 'false', 'true', 'integer', 'real'))`
+          : `(${typeExpr} IN ('text', 'array', 'object'))`;
+      }
+      return isLt
+        ? `(${typeExpr} IN ('null', 'false', 'true'))`
+        : `(${typeExpr} IN ('integer', 'real', 'text', 'array', 'object'))`;
+    }
+    params.push(value);
+    const otherTypes = isLt ? `'null', 'false', 'true'` : `'text', 'array', 'object'`;
+    return `(${typeExpr} IN (${otherTypes}) OR (${typeExpr} IN ('integer', 'real') AND ${valExpr} ${op} ?))`;
+  }
+
+  if (typeof value === 'string') {
+    params.push(value);
+    const otherTypes = isLt
+      ? `'null', 'false', 'true', 'integer', 'real'`
+      : `'array', 'object'`;
+    return `(${typeExpr} IN (${otherTypes}) OR (${typeExpr} = 'text' AND ${valExpr} ${op} ?))`;
+  }
+
+  if (Array.isArray(value)) {
+    params.push(JSON.stringify(value));
+    if (isLt) {
+      return `(${typeExpr} IN ('null', 'false', 'true', 'integer', 'real', 'text') OR (${typeExpr} = 'array' AND ${valExpr} ${op} ?))`;
+    }
+    return `(${typeExpr} = 'object' OR (${typeExpr} = 'array' AND ${valExpr} ${op} ?))`;
+  }
+
+  params.push(JSON.stringify(value));
+  if (isLt) {
+    return `(${typeExpr} IN ('null', 'false', 'true', 'integer', 'real', 'text', 'array') OR (${typeExpr} = 'object' AND ${valExpr} ${op} ?))`;
+  }
+  return `(${typeExpr} = 'object' AND ${valExpr} ${inclusive ? '>=' : '>'} ?)`;
+}
+
+function compileIdFilterSql(filter: ArtifactDbFilter, params: SQLInputValue[]): string {
+  const { op, value } = filter;
+  switch (op) {
+    case '==':
+      if (typeof value !== 'string') return '0';
+      params.push(value);
+      return '(doc_id = ?)';
+    case '!=':
+      if (typeof value !== 'string') return '1';
+      params.push(value);
+      return '(doc_id != ?)';
+    case '<':
+    case '<=':
+    case '>':
+    case '>=': {
+      const vr = valueKindRank(value);
+      const isLt = op === '<' || op === '<=';
+      if (vr < 3) return isLt ? '0' : '1';
+      if (vr > 3) return isLt ? '1' : '0';
+      params.push(value as string);
+      return `(doc_id ${op} ?)`;
+    }
+    case 'in': {
+      if (!Array.isArray(value)) return '0';
+      const strs = value.slice(0, MAX_IN_VALUES).filter((v): v is string => typeof v === 'string');
+      if (strs.length === 0) return '0';
+      params.push(...strs);
+      return `(doc_id IN (${strs.map(() => '?').join(', ')}))`;
+    }
+    case 'not-in': {
+      if (!Array.isArray(value)) return '0';
+      const strs = value.slice(0, MAX_IN_VALUES).filter((v): v is string => typeof v === 'string');
+      if (strs.length === 0) return '1';
+      params.push(...strs);
+      return `(doc_id NOT IN (${strs.map(() => '?').join(', ')}))`;
+    }
+    case 'array-contains':
+      return '0';
+    default:
+      throw new ArtifactDbError('invalid_argument', `Unsupported filter operator: "${String(op)}".`);
+  }
+}
+
+function compileFilterSql(filter: ArtifactDbFilter, params: SQLInputValue[]): string {
+  const field = validateFieldPath(filter.field);
+  if (field === '__id__') {
+    return compileIdFilterSql(filter, params);
+  }
+  const pathLit = toSqlStringLiteral(toJson1Path(field));
+  const typeExpr = `json_type(data, ${pathLit})`;
+  const valExpr = `json_extract(data, ${pathLit})`;
+
   switch (filter.op) {
     case '==':
-      return compareValues(actual, filter.value) === 0;
+      return compileJsonEqExpr(typeExpr, valExpr, filter.value, params);
     case '!=':
-      return compareValues(actual, filter.value) !== 0;
+      return compileJsonNotEqExpr(typeExpr, valExpr, filter.value, params);
     case '<':
-      return actual !== undefined && compareValues(actual, filter.value) < 0;
     case '<=':
-      return actual !== undefined && compareValues(actual, filter.value) <= 0;
     case '>':
-      return actual !== undefined && compareValues(actual, filter.value) > 0;
     case '>=':
-      return actual !== undefined && compareValues(actual, filter.value) >= 0;
+      return compileJsonRangeExpr(typeExpr, valExpr, filter.op, filter.value, params);
     case 'in':
-      return (
-        Array.isArray(filter.value) &&
-        filter.value.slice(0, MAX_IN_VALUES).some((v) => compareValues(actual, v) === 0)
-      );
-    case 'not-in':
-      return (
-        Array.isArray(filter.value) &&
-        !filter.value.slice(0, MAX_IN_VALUES).some((v) => compareValues(actual, v) === 0)
-      );
-    case 'array-contains':
-      return (
-        Array.isArray(actual) &&
-        actual.some((el) => compareValues(el, filter.value) === 0)
-      );
+      if (!Array.isArray(filter.value)) return '0';
+      return compileJsonInExpr(typeExpr, valExpr, filter.value, params);
+    case 'not-in': {
+      if (!Array.isArray(filter.value)) return '0';
+      if (filter.value.length === 0) return '1';
+      const inExpr = compileJsonInExpr(typeExpr, valExpr, filter.value, params);
+      return `(NOT COALESCE(${inExpr}, 0))`;
+    }
+    case 'array-contains': {
+      const elemMatch = compileJsonEqExpr('je.type', 'je.value', filter.value, params);
+      return `(${typeExpr} = 'array' AND EXISTS (SELECT 1 FROM json_each(data, ${pathLit}) AS je WHERE ${elemMatch}))`;
+    }
     default:
       throw new ArtifactDbError('invalid_argument', `Unsupported filter operator: "${String(filter.op)}".`);
   }
 }
 
+function collectAdaptiveIndexCandidates(
+  filters: readonly ArtifactDbFilter[],
+  orderField?: string,
+): string[] {
+  const priorityHigh: string[] = [];
+  const priorityMed: string[] = [];
+  for (const f of filters) {
+    if (f.field === '__id__' || f.op === 'array-contains' || f.op === '!=' || f.op === 'not-in') {
+      continue;
+    }
+    if (typeof f.field !== 'string' || f.field.length === 0 || f.field.includes('\0') || f.field.length > MAX_PATH_BYTES) {
+      continue;
+    }
+    if (f.op === '==' || f.op === 'in') {
+      priorityHigh.push(f.field);
+    } else {
+      priorityMed.push(f.field);
+    }
+  }
+  if (
+    orderField &&
+    orderField !== '__id__' &&
+    !orderField.includes('\0') &&
+    orderField.length <= MAX_PATH_BYTES
+  ) {
+    priorityMed.push(orderField);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const field of [...priorityHigh, ...priorityMed]) {
+    if (!seen.has(field)) {
+      seen.add(field);
+      out.push(field);
+    }
+  }
+  return out;
+}
+
 export class ArtifactDbManager {
   private readonly getArtifactDir: (id: string) => string | null;
-  private readonly handles = new Map<string, { dbPath: string; db: DatabaseSync }>();
+  private readonly handles = new Map<
+    string,
+    { dbPath: string; db: DatabaseSync; adaptiveIndexes: Map<string, string> }
+  >();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly revisions = new Map<string, number>();
 
@@ -344,9 +638,79 @@ export class ArtifactDbManager {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_docs_collection ON docs(collection);
+      CREATE INDEX IF NOT EXISTS idx_docs_collection_doc_id ON docs(collection, doc_id);
     `);
-    this.handles.set(artifactId, { dbPath, db });
+    const adaptiveIndexes = new Map<string, string>();
+    try {
+      const existingIdxRows = db
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'docs' AND name LIKE '${ADAPTIVE_INDEX_PREFIX}%' ORDER BY name ASC`,
+        )
+        .all() as Array<{ name: string }>;
+      for (const r of existingIdxRows) {
+        adaptiveIndexes.set(r.name, r.name);
+      }
+    } catch {
+      // Ignore metadata probe errors
+    }
+    this.handles.set(artifactId, { dbPath, db, adaptiveIndexes });
     return db;
+  }
+
+  private ensureAdaptiveIndexes(
+    artifactId: string,
+    db: DatabaseSync,
+    collection: string,
+    candidateFields: readonly string[],
+  ): void {
+    if (candidateFields.length === 0) return;
+    const handle = this.handles.get(artifactId);
+    if (!handle) return;
+
+    const jsonPaths = candidateFields.slice(0, MAX_ADAPTIVE_INDEX_FIELDS).map((f) => toJson1Path(f));
+    const indexName = adaptiveIndexName(jsonPaths);
+    const key = jsonPaths.join('\0');
+
+    if (handle.adaptiveIndexes.has(indexName)) {
+      // Refresh LRU position
+      handle.adaptiveIndexes.delete(indexName);
+      handle.adaptiveIndexes.set(indexName, key);
+      return;
+    }
+
+    try {
+      const thresholdRow = db
+        .prepare('SELECT 1 AS hit FROM docs WHERE collection = ? LIMIT 1 OFFSET ?')
+        .get(collection, ADAPTIVE_INDEX_ROW_THRESHOLD - 1) as { hit?: number } | undefined;
+      if (!thresholdRow) return;
+    } catch {
+      return;
+    }
+
+    try {
+      while (handle.adaptiveIndexes.size >= MAX_ADAPTIVE_INDEXES_PER_ARTIFACT) {
+        const oldestName = handle.adaptiveIndexes.keys().next().value;
+        if (oldestName === undefined) break;
+        handle.adaptiveIndexes.delete(oldestName);
+        try {
+          db.exec(`DROP INDEX IF EXISTS "${oldestName}"`);
+        } catch {
+          // Ignore eviction error
+        }
+      }
+      const exprCols = jsonPaths
+        .map((jp) => {
+          const pathLit = toSqlStringLiteral(jp);
+          return `json_type(data, ${pathLit}), json_extract(data, ${pathLit})`;
+        })
+        .join(', ');
+      db.exec(
+        `CREATE INDEX IF NOT EXISTS "${indexName}" ON docs(collection, ${exprCols}, doc_id)`,
+      );
+      handle.adaptiveIndexes.set(indexName, key);
+    } catch {
+      // Safely fall back to unindexed JSON1 execution
+    }
   }
 
   closeArtifact(artifactId: string): void {
@@ -442,12 +806,97 @@ export class ArtifactDbManager {
     if (filters.length > MAX_QUERY_FILTERS) {
       throw new ArtifactDbError('invalid_argument', `At most ${MAX_QUERY_FILTERS} where filters allowed.`);
     }
+
+    const orderField = q.orderBy?.trim() || undefined;
+    if (orderField !== undefined) {
+      validateFieldPath(orderField);
+    }
+
+    const filterClauses: string[] = [];
+    const filterParams: SQLInputValue[] = [];
+    for (const f of filters) {
+      filterClauses.push(compileFilterSql(f, filterParams));
+    }
+
     const db = this.open(artifactId, false);
     if (!db) return { docs: [] };
 
-    const rows = db
-      .prepare('SELECT path, doc_id, data, version, updated_at FROM docs WHERE collection = ?')
-      .all(col) as Array<{
+    const candidates = collectAdaptiveIndexCandidates(filters, orderField);
+    this.ensureAdaptiveIndexes(artifactId, db, col, candidates);
+
+    const whereClauses: string[] = ['collection = ?', ...filterClauses];
+    const params: SQLInputValue[] = [col, ...filterParams];
+
+    const isDesc = Boolean(q.desc);
+    const dirSql = isDesc ? 'DESC' : 'ASC';
+    const orderPathLit =
+      orderField && orderField !== '__id__' ? toSqlStringLiteral(toJson1Path(orderField)) : null;
+    const orderRankSql = orderPathLit ? jsonKindRankSql(orderPathLit) : null;
+    const orderValSql = orderPathLit ? `json_extract(data, ${orderPathLit})` : null;
+
+    if (q.startAfter) {
+      const cursorPath = q.startAfter.includes('/') ? q.startAfter : `${col}/${q.startAfter}`;
+      const cursorWhere = ['path = ?', 'collection = ?', ...filterClauses].join(' AND ');
+      const cursorParams: SQLInputValue[] = [cursorPath, col, ...filterParams];
+
+      if (!orderField || orderField === '__id__') {
+        const cursorRow = db
+          .prepare(`SELECT doc_id FROM docs WHERE ${cursorWhere}`)
+          .get(...cursorParams) as { doc_id: string } | undefined;
+        if (cursorRow) {
+          const cmpOp = orderField === '__id__' && isDesc ? '<' : '>';
+          whereClauses.push(`(doc_id ${cmpOp} ?)`);
+          params.push(cursorRow.doc_id);
+        }
+      } else {
+        const cursorRow = db
+          .prepare(
+            `SELECT doc_id, ${orderRankSql} AS cursor_rank, ${orderValSql} AS cursor_val FROM docs WHERE ${cursorWhere}`,
+          )
+          .get(...cursorParams) as
+          | { doc_id: string; cursor_rank: number; cursor_val: SQLInputValue }
+          | undefined;
+        if (cursorRow) {
+          const cRank = Number(cursorRow.cursor_rank);
+          if (cRank === 0) {
+            if (isDesc) {
+              whereClauses.push(`(${orderRankSql} = 0 AND doc_id > ?)`);
+              params.push(cursorRow.doc_id);
+            } else {
+              whereClauses.push(`(${orderRankSql} > 0 OR (${orderRankSql} = 0 AND doc_id > ?))`);
+              params.push(cursorRow.doc_id);
+            }
+          } else {
+            const cmpOp = isDesc ? '<' : '>';
+            whereClauses.push(
+              `(${orderRankSql} ${cmpOp} ? OR (${orderRankSql} = ? AND (${orderValSql} ${cmpOp} ? OR (${orderValSql} = ? AND doc_id > ?))))`,
+            );
+            params.push(cRank, cRank, cursorRow.cursor_val, cursorRow.cursor_val, cursorRow.doc_id);
+          }
+        }
+      }
+    }
+
+    const limit = Math.max(1, Math.min(MAX_QUERY_LIMIT, Math.floor(q.limit ?? MAX_QUERY_LIMIT)));
+    params.push(limit + 1);
+
+    let selectSql: string;
+    if (!orderField || orderField === '__id__') {
+      const idDir = orderField === '__id__' ? dirSql : 'ASC';
+      selectSql =
+        `SELECT d.path, d.doc_id, d.data, d.version, d.updated_at ` +
+        `FROM (SELECT rowid AS _rid, doc_id AS _id FROM docs WHERE ${whereClauses.join(' AND ')} ORDER BY doc_id ${idDir} LIMIT ?) AS k ` +
+        `JOIN docs AS d ON d.rowid = k._rid ` +
+        `ORDER BY k._id ${idDir}`;
+    } else {
+      selectSql =
+        `SELECT d.path, d.doc_id, d.data, d.version, d.updated_at ` +
+        `FROM (SELECT rowid AS _rid, ${orderRankSql} AS _r, ${orderValSql} AS _v, doc_id AS _id FROM docs WHERE ${whereClauses.join(' AND ')} ORDER BY _r ${dirSql}, _v ${dirSql}, _id ASC LIMIT ?) AS k ` +
+        `JOIN docs AS d ON d.rowid = k._rid ` +
+        `ORDER BY k._r ${dirSql}, k._v ${dirSql}, k._id ASC`;
+    }
+
+    const rows = db.prepare(selectSql).all(...params) as Array<{
       path: string;
       doc_id: string;
       data: string;
@@ -455,7 +904,9 @@ export class ArtifactDbManager {
       updated_at: number;
     }>;
 
-    let docs: ArtifactDbDoc[] = rows.map((r) => ({
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const docs: ArtifactDbDoc[] = pageRows.map((r) => ({
       path: r.path,
       id: r.doc_id,
       data: JSON.parse(r.data) as Record<string, unknown>,
@@ -463,51 +914,44 @@ export class ArtifactDbManager {
       updatedAt: Number(r.updated_at),
     }));
 
-    for (const f of filters) {
-      docs = docs.filter((d) => matchesFilter(d, f));
-    }
-
-    const orderField = q.orderBy?.trim();
-    const dir = q.desc ? -1 : 1;
-    docs.sort((a, b) => {
-      if (orderField) {
-        const av = orderField === '__id__' ? a.id : getNestedField(a.data, orderField);
-        const bv = orderField === '__id__' ? b.id : getNestedField(b.data, orderField);
-        const cmp = compareValues(av, bv);
-        if (cmp !== 0) return cmp * dir;
-      }
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
-
-    if (q.startAfter) {
-      const idx = docs.findIndex((d) => d.path === q.startAfter || d.id === q.startAfter);
-      if (idx >= 0) {
-        docs = docs.slice(idx + 1);
-      }
-    }
-
-    const limit = Math.max(1, Math.min(MAX_QUERY_LIMIT, Math.floor(q.limit ?? MAX_QUERY_LIMIT)));
-    const hasMore = docs.length > limit;
-    const sliced = docs.slice(0, limit);
     return {
-      docs: sliced,
-      ...(hasMore && sliced.length > 0 ? { nextCursor: sliced[sliced.length - 1]!.path } : {}),
+      docs,
+      ...(hasMore && docs.length > 0 ? { nextCursor: docs[docs.length - 1]!.path } : {}),
     };
   }
 
   count(artifactId: string, q: ArtifactDbQuery): number {
+    const segs = checkDbPath(q.collection, false);
+    const col = segs.join('/');
     const filters = q.where ?? [];
+    if (filters.length > MAX_QUERY_FILTERS) {
+      throw new ArtifactDbError('invalid_argument', `At most ${MAX_QUERY_FILTERS} where filters allowed.`);
+    }
+
+    const filterClauses: string[] = [];
+    const filterParams: SQLInputValue[] = [];
+    for (const f of filters) {
+      filterClauses.push(compileFilterSql(f, filterParams));
+    }
+
+    const db = this.open(artifactId, false);
+    if (!db) return 0;
+
     if (filters.length === 0) {
-      const segs = checkDbPath(q.collection, false);
-      const col = segs.join('/');
-      const db = this.open(artifactId, false);
-      if (!db) return 0;
       const row = db
         .prepare('SELECT COUNT(*) AS cnt FROM docs WHERE collection = ?')
         .get(col) as { cnt?: number } | undefined;
       return Number(row?.cnt ?? 0);
     }
-    return this.query(artifactId, { ...q, limit: MAX_DOCS_PER_ARTIFACT }).docs.length;
+
+    const candidates = collectAdaptiveIndexCandidates(filters);
+    this.ensureAdaptiveIndexes(artifactId, db, col, candidates);
+
+    const whereSql = ['collection = ?', ...filterClauses].join(' AND ');
+    const row = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM docs WHERE ${whereSql}`)
+      .get(col, ...filterParams) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   private writeSingleInTx(

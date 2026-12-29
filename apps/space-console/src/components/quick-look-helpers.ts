@@ -29,6 +29,8 @@ const QUICK_LOOK_ARROW_GUARD_SELECTOR = [
   'input',
   'textarea',
   'select',
+  'video',
+  'audio',
   '[role="tablist"]',
   '[role="radiogroup"]',
   '[role="slider"]',
@@ -47,7 +49,7 @@ const QUICK_LOOK_ARROW_GUARD_SELECTOR = [
 const CONTENT_EDITABLE_SELECTOR =
   '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 
-const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'VIDEO', 'AUDIO']);
 
 function asQuickLookElement(node: unknown): QuickLookElementLike | null {
   if (!node || typeof node !== 'object') return null;
@@ -134,6 +136,55 @@ export function shouldIgnoreQuickLookArrowKey(
     isQuickLookArrowGuardedElement(ev.target) ||
     isQuickLookArrowGuardedElement(resolvedActiveElement)
   );
+}
+
+export interface CopyQuickLookTextContentOptions {
+  relPath: string;
+  cachedText: string | null;
+  fetchText: (url: string) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
+  copyText: (text: string) => Promise<boolean>;
+  onFetchFailed: (detail?: string) => void;
+}
+
+/**
+ * Resolves Quick Look text content (from cache or `/api/space/text`) and copies it
+ * to the clipboard, invoking `onFetchFailed` whenever fetching fails or throws.
+ */
+export async function copyQuickLookTextContent({
+  relPath,
+  cachedText,
+  fetchText,
+  copyText,
+  onFetchFailed,
+}: CopyQuickLookTextContentOptions): Promise<boolean> {
+  let rawText = cachedText;
+  if (rawText === null) {
+    try {
+      const res = await fetchText(`/api/space/text?path=${encodeURIComponent(relPath)}`);
+      const body = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        content?: string;
+        error?: string;
+      } | null;
+      if (res.ok && body?.ok && typeof body.content === 'string') {
+        rawText = body.content;
+      } else {
+        onFetchFailed(
+          typeof body?.error === 'string' && body.error.trim() ? body.error : undefined,
+        );
+        return false;
+      }
+    } catch {
+      onFetchFailed();
+      return false;
+    }
+  }
+  try {
+    return await copyText(rawText);
+  } catch {
+    onFetchFailed();
+    return false;
+  }
 }
 
 /**
