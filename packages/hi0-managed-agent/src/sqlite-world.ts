@@ -340,6 +340,7 @@ export class SqliteDurableWorld implements World {
   private readonly stmtListEventsAscWithCursor: StatementSync;
   private readonly stmtListEventsAsc: StatementSync;
   private closed = false;
+  private paused = false;
   private txCounter = 0;
   private drainErrorStreak = 0;
   private queueRecoveryErrorStreak = 0;
@@ -626,10 +627,10 @@ export class SqliteDurableWorld implements World {
   }
 
   private scheduleQueueRecovery(delayMs: number): void {
-    if (this.closed || this.queueRecoveryTimer !== null) return;
+    if (this.closed || this.paused || this.queueRecoveryTimer !== null) return;
     this.queueRecoveryTimer = setTimeout(() => {
       this.queueRecoveryTimer = null;
-      if (!this.closed) {
+      if (!this.closed && !this.paused) {
         this.recoverStaleInProcessQueueDeliveries();
       }
     }, Math.max(1, delayMs));
@@ -637,9 +638,9 @@ export class SqliteDurableWorld implements World {
   }
 
   private ensurePeriodicQueueRecovery(): void {
-    if (this.closed || this.periodicQueueRecoveryTimer !== null) return;
+    if (this.closed || this.paused || this.periodicQueueRecoveryTimer !== null) return;
     this.periodicQueueRecoveryTimer = setInterval(() => {
-      if (!this.closed) {
+      if (!this.closed && !this.paused) {
         this.recoverStaleInProcessQueueDeliveries();
       }
     }, QUEUE_IN_PROCESS_RECOVERY_INTERVAL_MS);
@@ -647,7 +648,7 @@ export class SqliteDurableWorld implements World {
   }
 
   private recoverStaleInProcessQueueDeliveries(): void {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     try {
       const deliveringRows = this.db
         .prepare(
@@ -1568,7 +1569,7 @@ export class SqliteDurableWorld implements World {
 
   registerHandler(prefix: string, handler: (request: Request) => Promise<Response>): void {
     this.handlers.set(prefix, handler);
-    if (!this.closed) {
+    if (!this.closed && !this.paused) {
       this.ensurePeriodicQueueRecovery();
       this.scheduleDrain(0);
     }
@@ -1587,42 +1588,46 @@ export class SqliteDurableWorld implements World {
   }
 
   private scheduleDrain(delayMs = 0): void {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     if (delayMs <= 0) {
       queueMicrotask(() => {
-        if (!this.closed) this.drainReadyQueue();
+        if (!this.closed && !this.paused) this.drainReadyQueue();
       });
       return;
     }
     const timer = setTimeout(() => {
       this.timers.delete(timer);
-      if (!this.closed) this.drainReadyQueue();
+      if (!this.closed && !this.paused) this.drainReadyQueue();
     }, delayMs);
     timer.unref?.();
     this.timers.add(timer);
   }
 
   private sleepWithShutdown(delayMs: number): Promise<boolean> {
-    if (this.closed) return Promise.resolve(false);
+    if (this.closed || this.paused) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
-      const onClose = () => {
+      const onStop = () => {
         clearTimeout(timer);
         this.timers.delete(timer);
+        this.streamBus.off('close', onStop);
+        this.streamBus.off('quiesce', onStop);
         resolve(false);
       };
       const timer = setTimeout(() => {
         this.timers.delete(timer);
-        this.streamBus.off('close', onClose);
-        resolve(!this.closed);
+        this.streamBus.off('close', onStop);
+        this.streamBus.off('quiesce', onStop);
+        resolve(!this.closed && !this.paused);
       }, delayMs);
       timer.unref?.();
       this.timers.add(timer);
-      this.streamBus.once('close', onClose);
+      this.streamBus.once('close', onStop);
+      this.streamBus.once('quiesce', onStop);
     });
   }
 
   private handleDrainError(stage: 'claim' | 'peek', err: unknown): void {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     if (isTransientSqliteError(err)) {
       const delayMs = computeTransientBackoffMs(this.drainErrorStreak);
       this.drainErrorStreak += 1;
@@ -1642,12 +1647,12 @@ export class SqliteDurableWorld implements World {
     fn: () => void,
   ): Promise<'ok' | 'transient_exhausted' | 'failed'> {
     for (let retry = 0; ; retry += 1) {
-      if (this.closed) return 'failed';
+      if (this.closed || this.paused) return 'failed';
       try {
         fn();
         return 'ok';
       } catch (err) {
-        if (this.closed) return 'failed';
+        if (this.closed || this.paused) return 'failed';
         const transient = isTransientSqliteError(err);
         if (transient && retry < QUEUE_WRITE_MAX_TRANSIENT_RETRIES) {
           const delayMs = computeTransientBackoffMs(retry);
@@ -1666,7 +1671,7 @@ export class SqliteDurableWorld implements World {
   }
 
   private drainReadyQueue(): void {
-    if (this.closed || this.handlers.size === 0) return;
+    if (this.closed || this.paused || this.handlers.size === 0) return;
 
     const now = Date.now();
     let claimed: Array<{
@@ -1761,7 +1766,7 @@ export class SqliteDurableWorld implements World {
     handler: (request: Request) => Promise<Response>,
     attempt: number,
   ): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
 
     const request = new Request('http://hi0-sqlite.local/__queue', {
       method: 'POST',
@@ -1780,11 +1785,13 @@ export class SqliteDurableWorld implements World {
     try {
       response = await handler(request);
     } catch {
-      await this.requeueOrFail(row.seq, attempt);
+      if (!this.closed && !this.paused) {
+        await this.requeueOrFail(row.seq, attempt);
+      }
       return;
     }
 
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
 
     if (response.ok) {
       let timeoutSeconds: number | null = null;
@@ -1797,7 +1804,7 @@ export class SqliteDurableWorld implements World {
         // Empty or non-JSON 200 response means completed
       }
 
-      if (this.closed) return;
+      if (this.closed || this.paused) return;
 
       const now = Date.now();
       if (timeoutSeconds !== null) {
@@ -1811,9 +1818,9 @@ export class SqliteDurableWorld implements World {
             )
             .run(now + delayMs, now, row.seq);
         });
-        if (writeStatus === 'ok' && !this.closed) {
+        if (writeStatus === 'ok' && !this.closed && !this.paused) {
           this.scheduleDrain(delayMs);
-        } else if (writeStatus === 'transient_exhausted' && !this.closed) {
+        } else if (writeStatus === 'transient_exhausted' && !this.closed && !this.paused) {
           this.scheduleQueueRecovery(computeTransientBackoffMs(0));
         }
         return;
@@ -1828,17 +1835,19 @@ export class SqliteDurableWorld implements World {
           )
           .run(now, row.seq);
       });
-      if (completeStatus === 'transient_exhausted' && !this.closed) {
+      if (completeStatus === 'transient_exhausted' && !this.closed && !this.paused) {
         this.scheduleQueueRecovery(computeTransientBackoffMs(0));
       }
       return;
     }
 
-    await this.requeueOrFail(row.seq, attempt);
+    if (!this.closed && !this.paused) {
+      await this.requeueOrFail(row.seq, attempt);
+    }
   }
 
   private async requeueOrFail(seq: number, attempt: number): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.paused) return;
     const now = Date.now();
     if (attempt >= this.maxQueueAttempts) {
       const failStatus = await this.runQueueWriteWithRetry(`queue fail (seq=${seq})`, () => {
@@ -1850,7 +1859,7 @@ export class SqliteDurableWorld implements World {
           )
           .run(now, seq);
       });
-      if (failStatus === 'transient_exhausted' && !this.closed) {
+      if (failStatus === 'transient_exhausted' && !this.closed && !this.paused) {
         this.scheduleQueueRecovery(computeTransientBackoffMs(0));
       }
       return;
@@ -1865,9 +1874,9 @@ export class SqliteDurableWorld implements World {
         )
         .run(now + backoffMs, now, seq);
     });
-    if (retryStatus === 'ok' && !this.closed) {
+    if (retryStatus === 'ok' && !this.closed && !this.paused) {
       this.scheduleDrain(backoffMs);
-    } else if (retryStatus === 'transient_exhausted' && !this.closed) {
+    } else if (retryStatus === 'transient_exhausted' && !this.closed && !this.paused) {
       this.scheduleQueueRecovery(computeTransientBackoffMs(0));
     }
   }
@@ -2046,6 +2055,81 @@ export class SqliteDurableWorld implements World {
     while (this.inFlight.size > 0) {
       await Promise.allSettled([...this.inFlight]);
       this.flushAllPendingStreamChunks();
+    }
+  }
+
+  /**
+   * Quiesces background queue timers, flushes pending stream batches, waits for
+   * in-flight deliveries to settle, and clears transient in-memory caches before
+   * replacing underlying SQLite tables during workspace backup restore.
+   */
+  async quiesceForRestore(): Promise<void> {
+    if (this.closed) return;
+    this.paused = true;
+    if (this.queueRecoveryTimer !== null) {
+      clearTimeout(this.queueRecoveryTimer);
+      this.queueRecoveryTimer = null;
+    }
+    if (this.periodicQueueRecoveryTimer !== null) {
+      clearInterval(this.periodicQueueRecoveryTimer);
+      this.periodicQueueRecoveryTimer = null;
+    }
+    for (const timer of this.timers) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.streamBus.emit('quiesce');
+
+    try {
+      this.flushAllPendingStreamChunks();
+    } catch {
+      // Ignore flush failures while quiescing for restore
+    }
+    for (const batch of this.pendingStreamBatches.values()) {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    }
+    this.pendingStreamBatches.clear();
+
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight]);
+    }
+
+    for (const batch of this.pendingStreamBatches.values()) {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    }
+    this.pendingStreamBatches.clear();
+    this.closedStreams.clear();
+    this.inFlightQueueSeqs.clear();
+    this.drainErrorStreak = 0;
+    this.queueRecoveryErrorStreak = 0;
+  }
+
+  /**
+   * Resumes background queue recovery and draining after a workspace restore
+   * completes (or rolls back) and resets transient stream caches.
+   */
+  resumeAfterRestore(): void {
+    if (this.closed) return;
+    for (const batch of this.pendingStreamBatches.values()) {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    }
+    this.pendingStreamBatches.clear();
+    this.closedStreams.clear();
+    this.drainErrorStreak = 0;
+    this.queueRecoveryErrorStreak = 0;
+    this.paused = false;
+    if (this.handlers.size > 0) {
+      this.ensurePeriodicQueueRecovery();
+      this.scheduleDrain(0);
     }
   }
 

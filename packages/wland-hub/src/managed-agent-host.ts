@@ -531,7 +531,12 @@ export interface ManagedAgentBackend {
   startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
   migrateLegacyPlaintextSecrets?(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
   close(): Promise<void> | void;
 }
 
@@ -742,7 +747,12 @@ export interface ManagedAgentHost {
   ensureVaultReady?(): Promise<boolean>;
   migrateLegacyPlaintextSecrets(): void;
   exportSqliteSnapshot?(destPath: string): void;
-  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
+  beginRestoreQuiesce?(): Promise<void>;
+  endRestoreQuiesce?(): void;
+  restoreSqliteSnapshot?(
+    srcPath: string,
+    options?: { preserveCredentials?: boolean },
+  ): Promise<{ conversations: number; providerProfiles: number }>;
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -5113,10 +5123,27 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           },
         }
       : {}),
+    ...(backend.beginRestoreQuiesce
+      ? {
+          beginRestoreQuiesce(): Promise<void> {
+            return backend.beginRestoreQuiesce!();
+          },
+        }
+      : {}),
+    ...(backend.endRestoreQuiesce
+      ? {
+          endRestoreQuiesce(): void {
+            backend.endRestoreQuiesce!();
+          },
+        }
+      : {}),
     ...(backend.restoreSqliteSnapshot
       ? {
-          restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
-            return backend.restoreSqliteSnapshot!(srcPath);
+          restoreSqliteSnapshot(
+            srcPath: string,
+            options?: { preserveCredentials?: boolean },
+          ): Promise<{ conversations: number; providerProfiles: number }> {
+            return backend.restoreSqliteSnapshot!(srcPath, options);
           },
         }
       : {}),
