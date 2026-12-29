@@ -730,6 +730,10 @@ export function readRawSucraseSource(): string | null {
   return gunzipSync(readFileSync(gzPath)).toString('utf8');
 }
 
+export function listVirtualEsmArtifactLibs(): string[] {
+  return OFFLINE_ESM_LIBS.map((spec) => spec.esmFile);
+}
+
 export function listArtifactLibs(prefix = HI0_ARTIFACT_LIBS_PREFIX): ArtifactLibEntry[] {
   const p = prefix.endsWith('/') ? prefix : `${prefix}/`;
   const libsDir = resolveArtifactLibsDir();
