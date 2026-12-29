@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 export type SpiritOrbStage = 'orb' | 'capsule' | 'panel';
 
-export type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
+type SpiritOrbEdge = 'left' | 'right' | 'top' | 'bottom';
 
 export type SpiritOrbAnchor =
   | 'top-left'
@@ -90,19 +90,19 @@ export interface ViewportSize {
   height: number;
 }
 
-export const DEFAULT_ORB_RAIL: SpiritOrbRailPosition = {
+const DEFAULT_ORB_RAIL: SpiritOrbRailPosition = {
   edge: 'bottom',
   ratio: 0.5,
 };
 
-export const ORB_DIAMETER_PX = 62;
+const ORB_DIAMETER_PX = 62;
 export const ORB_RADIUS_PX = ORB_DIAMETER_PX / 2;
 export const ORB_EDGE_MARGIN_PX = 18;
 /** Minimum vertical clearance from top of screen so maximized window `— □ ×` controls & browser tabs are NEVER covered. */
 export const ORB_TOP_CLEARANCE_PX = 60;
-export const ORB_CORNER_INSET_PX = 56;
-export const ORB_TOP_RIGHT_CONTROLS_INSET_PX = 168;
-export const ORB_TOP_LEFT_TRIGGER_INSET_PX = 76;
+const ORB_CORNER_INSET_PX = 56;
+const ORB_TOP_RIGHT_CONTROLS_INSET_PX = 168;
+const ORB_TOP_LEFT_TRIGGER_INSET_PX = 76;
 /** Top-center Dynamic Island exclusion half-width (`|x - vw/2| >= 220px` on top rail). */
 export const ORB_TOP_ISLAND_EXCLUSION_HALF_PX = 220;
 /** Cooldown after collapsing `capsule`/`panel` -> `orb` so stray click/pointer release cannot accidentally start Live Voice. */
@@ -411,8 +411,8 @@ export function inferRunningInputMode(text: string): 'ask' | 'steer' {
   return 'steer';
 }
 
-export const LONG_PASTE_CHAR_THRESHOLD = 240;
-export const LONG_PASTE_LINE_THRESHOLD = 4;
+const LONG_PASTE_CHAR_THRESHOLD = 240;
+const LONG_PASTE_LINE_THRESHOLD = 4;
 
 /**
  * Collapses multi-paragraph or long plain-text pastes into a compact removable chip inside
