@@ -34,6 +34,7 @@ import {
   shouldProactivelyRotateEpoch,
   SqliteDurableWorld,
   syncExternalModelCatalog,
+  tokenizeForCjkFts,
   type FxAgentHostTool,
   type FxToolContext,
   type FxToolResult,
@@ -1990,6 +1991,166 @@ export function createDurableManagedAgentBackend(
     migrateLegacyPlaintextSecrets() {
       if (closed || storeClosed) return;
       store.migrateLegacyPlaintextSecrets();
+    },
+
+    exportSqliteSnapshot(destPath: string) {
+      if (closed || storeClosed) {
+        throw new Error('Managed agent durable database is closed');
+      }
+      const escaped = resolve(destPath).replace(/'/g, "''");
+      db.exec(`VACUUM INTO '${escaped}'`);
+    },
+
+    restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
+      if (closed || storeClosed) {
+        throw new Error('Managed agent durable database is closed');
+      }
+      const escaped = resolve(srcPath).replace(/'/g, "''");
+      const restoreTables = [
+        'agents',
+        'managed_settings',
+        'provider_credentials',
+        'managed_sessions',
+        'managed_messages',
+        'managed_events',
+        'managed_task_schedules',
+        'managed_task_queue',
+        'fx_world_runs',
+        'fx_world_events',
+        'fx_world_streams',
+        'fx_world_stream_chunks',
+        'fx_world_queue',
+      ] as const;
+
+      const listTableColumns = (schema: 'main' | 'backup_src', table: string): string[] => {
+        try {
+          const rows = db.prepare(`PRAGMA ${schema}.table_info("${table}")`).all() as Array<{
+            name?: string;
+          }>;
+          return rows
+            .map((r) => (typeof r.name === 'string' ? r.name : ''))
+            .filter(Boolean);
+        } catch {
+          return [];
+        }
+      };
+
+      const hasMainTable = (table: string): boolean => listTableColumns('main', table).length > 0;
+
+      db.exec(`ATTACH DATABASE '${escaped}' AS backup_src`);
+      let inTx = false;
+      try {
+        db.exec('PRAGMA foreign_keys = OFF');
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+
+        for (const table of restoreTables) {
+          if (!hasMainTable(table)) continue;
+          const mainCols = listTableColumns('main', table);
+          const srcCols = new Set(listTableColumns('backup_src', table));
+          db.exec(`DELETE FROM main."${table}"`);
+          if (srcCols.size === 0) continue;
+          const commonCols = mainCols.filter((c) => srcCols.has(c));
+          if (commonCols.length === 0) continue;
+          const quotedCols = commonCols.map((c) => `"${c}"`).join(', ');
+          db.exec(
+            `INSERT INTO main."${table}" (${quotedCols}) SELECT ${quotedCols} FROM backup_src."${table}"`,
+          );
+        }
+
+        // Guarantee restored provider rows never import plaintext API keys or OAuth tokens
+        if (hasMainTable('provider_credentials')) {
+          db.exec(
+            `UPDATE main.provider_credentials
+             SET api_key = NULL,
+                 oauth_access_token = NULL,
+                 oauth_refresh_token = NULL`,
+          );
+        }
+
+        // Rebuild FTS5 index if present
+        const ftsExists = Boolean(
+          db
+            .prepare(
+              `SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = 'managed_messages_fts'`,
+            )
+            .get(),
+        );
+        if (ftsExists) {
+          db.exec('DELETE FROM main.managed_messages_fts');
+          const messages = db
+            .prepare(
+              `SELECT seq, session_id, role, text, created_at
+               FROM main.managed_messages
+               WHERE is_sidecar = 0
+               ORDER BY seq ASC`,
+            )
+            .all() as Array<{
+            seq: number;
+            session_id: string;
+            role: string;
+            text: string;
+            created_at: number;
+          }>;
+          const insertFts = db.prepare(
+            `INSERT INTO main.managed_messages_fts (rowid, indexed_text, message_seq, session_id, role, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          );
+          for (const msg of messages) {
+            const indexed = tokenizeForCjkFts(msg.text ?? '');
+            if (indexed) {
+              insertFts.run(
+                msg.seq,
+                indexed,
+                msg.seq,
+                msg.session_id,
+                msg.role,
+                msg.created_at,
+              );
+            }
+          }
+        }
+
+        db.exec('COMMIT');
+        inTx = false;
+      } catch (err) {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback error
+          }
+        }
+        throw err;
+      } finally {
+        try {
+          db.exec('PRAGMA foreign_keys = ON');
+        } catch {
+          // Ignore
+        }
+        try {
+          db.exec('DETACH DATABASE backup_src');
+        } catch {
+          // Ignore
+        }
+      }
+
+      pinnedUserContextBySession.clear();
+      existingSessionIds.clear();
+      for (const s of store.listSessions({ limit: 10_000 })) {
+        existingSessionIds.add(s.id);
+      }
+
+      const convRow = db
+        .prepare('SELECT COUNT(*) AS cnt FROM main.managed_sessions')
+        .get() as { cnt?: number } | undefined;
+      const provRow = db
+        .prepare('SELECT COUNT(*) AS cnt FROM main.provider_credentials')
+        .get() as { cnt?: number } | undefined;
+      return {
+        conversations: Number(convRow?.cnt ?? 0),
+        providerProfiles: Number(provRow?.cnt ?? 0),
+      };
     },
 
     async close() {

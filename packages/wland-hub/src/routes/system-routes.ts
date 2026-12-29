@@ -19,9 +19,12 @@ import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
 import { sendApiError } from '../api-error.js';
 import type { MacAppUpdater } from '../app-updater.js';
+import type { ArtifactService } from '../artifacts/artifact-service.js';
+import type { HostConnectorVault } from '../connectors/connector-vault.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
 import { runDoctor, type DoctorReport, type Hi0CliDeps } from '../hi0-cli.js';
+import type { ManagedAgentHost } from '../managed-agent-host.js';
 import type {
   NetworkEgressApplyStatus,
   NetworkEgressMode,
@@ -45,6 +48,15 @@ import {
   parseAllowedExternalHostUrl,
 } from '../update-checker.js';
 import type { VmStatus } from '../vm-driver.js';
+import {
+  exportWorkspaceBackupArchive,
+  getWorkspaceBackupSummary,
+  inspectWorkspaceBackupArchive,
+  MAX_BACKUP_ARCHIVE_BYTES,
+  restoreWorkspaceBackupArchive,
+  WorkspaceBackupError,
+  type WorkspaceBackupDeps,
+} from '../workspace-backup.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -456,8 +468,12 @@ export async function saveCustomWallpaperFromBuffer(
 }
 
 export function createSystemRouteHandler(deps: {
+  baseDataDir?: string | null;
   wallpaperDir: string | null;
   preferencesStorePath: string | null;
+  getConnectorVault?: () => HostConnectorVault | null;
+  getArtifactService?: () => ArtifactService | null;
+  getManagedAgentHost?: () => ManagedAgentHost | null;
   hostCpuCores: number;
   hostMemoryGb: number;
   appUpdater: MacAppUpdater;
@@ -530,7 +546,25 @@ export function createSystemRouteHandler(deps: {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 }) {
   let uninstallInFlight = false;
+  let backupRestoreInFlight = false;
   let doctorInFlight: Promise<DoctorReport> | null = null;
+
+  const buildBackupDeps = (): WorkspaceBackupDeps => ({
+    baseDataDir: deps.baseDataDir ?? null,
+    preferencesStorePath: deps.preferencesStorePath,
+    getSystemPreferences: deps.getSystemPreferences,
+    saveSystemPreferences: deps.saveSystemPreferences,
+    normalizeLanguage: deps.normalizeLanguage,
+    normalizeNetworkPrefs: deps.normalizeNetworkPrefs,
+    normalizeScenes: deps.normalizeScenes,
+    normalizeLiveVoicePrefs: deps.normalizeLiveVoicePrefs,
+    applyAndRecordEgressPolicy: deps.applyAndRecordEgressPolicy,
+    onThemeChanged: deps.onThemeChanged,
+    onLocaleChanged: deps.onLocaleChanged,
+    getConnectorVault: deps.getConnectorVault,
+    getArtifactService: deps.getArtifactService,
+    getManagedAgentHost: deps.getManagedAgentHost,
+  });
 
   const executeDoctorWithTimeout = (): Promise<DoctorReport> => {
     if (doctorInFlight) {
@@ -836,6 +870,123 @@ export function createSystemRouteHandler(deps: {
         const msg = err instanceof Error ? err.message : String(err);
         const status = msg.includes('timed out') ? 504 : 500;
         deps.sendJson(res, status, { ok: false, error: redactSecretText(msg) });
+      }
+      return true;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/system/backup/summary') {
+      try {
+        const summary = getWorkspaceBackupSummary(buildBackupDeps());
+        deps.sendJson(res, 200, { ok: true, ...summary });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.sendJson(res, 500, { ok: false, error: redactSecretText(msg) });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/system/backup/export') {
+      try {
+        const { filename, archive, manifest } = exportWorkspaceBackupArchive(buildBackupDeps());
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': String(archive.length),
+          'X-Hi0-Backup-Created-At': manifest.createdAt,
+          'X-Hi0-Backup-App-Version': manifest.appVersion,
+          'Cache-Control': 'no-store',
+        });
+        res.end(archive);
+      } catch (err) {
+        if (err instanceof WorkspaceBackupError) {
+          sendApiError(deps.sendJson, res, err.status, {
+            errorCode: err.code,
+            error: err.message,
+            retryable: err.status >= 500,
+          });
+          return true;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        sendApiError(deps.sendJson, res, 500, {
+          errorCode: 'BACKUP_EXPORT_FAILED',
+          error: redactSecretText(msg),
+          retryable: true,
+        });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/system/backup/inspect') {
+      try {
+        const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES);
+        const inspection = inspectWorkspaceBackupArchive(archiveBuf);
+        deps.sendJson(res, 200, { ok: true, ...inspection });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendApiError(deps.sendJson, res, 413, {
+            errorCode: 'ARCHIVE_TOO_LARGE',
+            error: 'Backup archive exceeds the maximum allowed size.',
+            retryable: false,
+          });
+          return true;
+        }
+        if (err instanceof WorkspaceBackupError) {
+          sendApiError(deps.sendJson, res, err.status, {
+            errorCode: err.code,
+            error: err.message,
+            retryable: err.status >= 500,
+          });
+          return true;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        sendApiError(deps.sendJson, res, 400, {
+          errorCode: 'BACKUP_INSPECT_FAILED',
+          error: redactSecretText(msg),
+          retryable: false,
+        });
+      }
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/system/backup/restore') {
+      if (backupRestoreInFlight) {
+        sendApiError(deps.sendJson, res, 409, {
+          errorCode: 'RESTORE_IN_PROGRESS',
+          error: 'A workspace restore is already in progress.',
+          retryable: true,
+        });
+        return true;
+      }
+      backupRestoreInFlight = true;
+      try {
+        const archiveBuf = await readBinaryBody(req, MAX_BACKUP_ARCHIVE_BYTES);
+        const result = await restoreWorkspaceBackupArchive(archiveBuf, buildBackupDeps());
+        deps.sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendApiError(deps.sendJson, res, 413, {
+            errorCode: 'ARCHIVE_TOO_LARGE',
+            error: 'Backup archive exceeds the maximum allowed size.',
+            retryable: false,
+          });
+          return true;
+        }
+        if (err instanceof WorkspaceBackupError) {
+          sendApiError(deps.sendJson, res, err.status, {
+            errorCode: err.code,
+            error: err.message,
+            retryable: err.status >= 500,
+          });
+          return true;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        sendApiError(deps.sendJson, res, 500, {
+          errorCode: 'BACKUP_RESTORE_FAILED',
+          error: redactSecretText(msg),
+          retryable: true,
+        });
+      } finally {
+        backupRestoreInFlight = false;
       }
       return true;
     }

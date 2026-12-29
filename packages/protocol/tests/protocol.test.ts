@@ -467,6 +467,7 @@ test('SETTINGS_ROUTES and SETTINGS_OPEN_TARGETS define the shared active Setting
   assert.deepEqual([...SETTINGS_ROUTES], [
     'general',
     'general/about',
+    'general/backup',
     'general/diagnostics',
     'general/licenses',
     'general/maintenance',

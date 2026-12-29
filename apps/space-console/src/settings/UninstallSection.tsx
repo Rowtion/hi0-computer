@@ -1,4 +1,4 @@
-import { AlertTriangle, Loader2, RotateCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Archive, Loader2, RotateCw, Trash2 } from 'lucide-react';
 import { m, useReducedMotion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -61,10 +61,15 @@ function formatSize(bytes: number): string {
 
 export interface UninstallSectionProps {
   disabled?: boolean;
+  onOpenBackup?: () => void;
   onUninstalled?: (opts: { removedRuntime: boolean; removedAppData: boolean }) => void;
 }
 
-export function UninstallSection({ disabled = false, onUninstalled }: UninstallSectionProps) {
+export function UninstallSection({
+  disabled = false,
+  onOpenBackup,
+  onUninstalled,
+}: UninstallSectionProps) {
   const { t, tp, locale } = useI18n();
   const { announce } = useLiveAnnouncer();
   const reducedMotion = useReducedMotion();
@@ -280,6 +285,38 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
 
   return (
     <>
+      {onOpenBackup ? (
+        <div
+          className="hi0-macset__row hi0-macset__uninstall-backup-row"
+          data-testid="pre-uninstall-backup-shortcut"
+        >
+          <div className="hi0-macset__row-left">
+            <span className="hi0-macset__row-icon" aria-hidden="true">
+              <Archive size={17} strokeWidth={1.9} />
+            </span>
+            <div className="hi0-macset__row-text">
+              <span className="hi0-macset__row-title">
+                {t('settings.general.uninstallBackupTitle')}
+              </span>
+              <span className="hi0-macset__row-sub">
+                {t('settings.general.uninstallBackupDesc')}
+              </span>
+            </div>
+          </div>
+          <div className="hi0-macset__row-right">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={disabled || submitting}
+              data-action="pre-uninstall-backup"
+              onClick={onOpenBackup}
+            >
+              <span>{t('settings.general.uninstallBackupAction')}</span>
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <div className="hi0-macset__row">
         <div className="hi0-macset__row-left">
           <span className="hi0-macset__row-icon" aria-hidden="true">
@@ -500,6 +537,28 @@ export function UninstallSection({ disabled = false, onUninstalled }: UninstallS
                       </div>
                     ) : null}
                   </div>
+                  {onOpenBackup && removeAppData ? (
+                    <div
+                      className="hi0-macset__uninstall-backup-callout"
+                      data-testid="uninstall-dialog-backup-callout"
+                    >
+                      <div className="hi0-macset__uninstall-backup-callout-copy">
+                        <Archive size={15} aria-hidden="true" />
+                        <span>{t('settings.general.uninstallBackupTitle')}</span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={submitting}
+                        onClick={() => {
+                          setOpen(false);
+                          onOpenBackup();
+                        }}
+                      >
+                        <span>{t('settings.general.uninstallBackupAction')}</span>
+                      </Button>
+                    </div>
+                  ) : null}
                   <TechnicalDetailsDisclosure compact details={planTechnicalDetails} />
                 </>
               ) : null}

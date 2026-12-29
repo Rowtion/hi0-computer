@@ -1,6 +1,7 @@
 export const SETTINGS_ROUTES = [
   'general',
   'general/about',
+  'general/backup',
   'general/diagnostics',
   'general/licenses',
   'general/maintenance',

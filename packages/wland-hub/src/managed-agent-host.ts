@@ -515,6 +515,8 @@ export interface ManagedAgentBackend {
   getRunningSessionId?(): string | null;
   startQueuedTaskTurn?(sessionId: string, prompt: string, taskId?: string): Promise<void>;
   migrateLegacyPlaintextSecrets?(): void;
+  exportSqliteSnapshot?(destPath: string): void;
+  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
   close(): Promise<void> | void;
 }
 
@@ -720,6 +722,8 @@ export interface ManagedAgentHost {
   isConfigured(): boolean;
   ensureVaultReady?(): Promise<boolean>;
   migrateLegacyPlaintextSecrets(): void;
+  exportSqliteSnapshot?(destPath: string): void;
+  restoreSqliteSnapshot?(srcPath: string): { conversations: number; providerProfiles: number };
   getStatus(): ManagedAgentStatusResponse;
   getProviders(): {
     ok: true;
@@ -4968,6 +4972,20 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     migrateLegacyPlaintextSecrets(): void {
       backend.migrateLegacyPlaintextSecrets?.();
     },
+    ...(backend.exportSqliteSnapshot
+      ? {
+          exportSqliteSnapshot(destPath: string): void {
+            backend.exportSqliteSnapshot!(destPath);
+          },
+        }
+      : {}),
+    ...(backend.restoreSqliteSnapshot
+      ? {
+          restoreSqliteSnapshot(srcPath: string): { conversations: number; providerProfiles: number } {
+            return backend.restoreSqliteSnapshot!(srcPath);
+          },
+        }
+      : {}),
     getStatus(): ManagedAgentStatusResponse {
       return {
         ok: true,

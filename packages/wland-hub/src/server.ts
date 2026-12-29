@@ -2529,10 +2529,15 @@ export async function createHubServer(options: HubServerOptions = {}) {
   });
 
   let managedLiveWsRef: ManagedLiveWebSocketController | null = null;
+  let connectorSubsystemRef: ReturnType<typeof createConnectorSubsystem> | null = null;
 
   const handleSystemRoutes = createSystemRouteHandler({
+    baseDataDir: options.baseDataDir ?? null,
     wallpaperDir,
     preferencesStorePath,
+    getConnectorVault: () => connectorSubsystemRef?.vault ?? null,
+    getArtifactService: () => artifactServiceRef,
+    getManagedAgentHost: () => managedAgentHostRef,
     hostCpuCores,
     hostMemoryGb,
     appUpdater,
@@ -2638,6 +2643,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
     autoConnectTelegramOnBoot: Boolean(options.baseDataDir),
     ...options.connectorOptions,
   });
+  connectorSubsystemRef = connectorSubsystem;
 
   const systemControlDeps: Hi0SystemControlDeps = {
     getSystemPreferences: () => systemPreferences,
