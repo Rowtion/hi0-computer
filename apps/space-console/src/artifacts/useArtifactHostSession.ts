@@ -6,11 +6,13 @@ import {
   getCurrentConsoleTheme,
   postAnnotateModeToArtifactIframe,
   postThemeToArtifactIframe,
+  restoreArtifactVersion,
   type ArtifactCommentAnchor,
   type ArtifactDetailResponse,
   type ArtifactLanShareState,
   type ArtifactViewportPreset,
 } from './artifact-api';
+import { notifyArtifactsChanged } from './artifacts-list-store';
 import type { ArtifactInspectorTab } from './ArtifactInspectorDrawer';
 
 export type ArtifactDetailStatus = 'loading' | 'ready' | 'not_found' | 'error';
@@ -51,6 +53,9 @@ export function useArtifactHostSession({
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(null);
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const [restoringVersion, setRestoringVersion] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const restoringRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -65,36 +70,40 @@ export function useArtifactHostSession({
     setViewportState(next);
   }, []);
 
-  const refreshDetail = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    if (!artifactId) {
-      setDetail(null);
-      setLanState(null);
-      setDetailStatus('ready');
+  const refreshDetail = useCallback(
+    async (versionOverride?: number | null) => {
+      const seq = ++requestSeqRef.current;
+      if (!artifactId) {
+        setDetail(null);
+        setLanState(null);
+        setDetailStatus('ready');
+        setDetailError(null);
+        return;
+      }
+      setDetailStatus('loading');
       setDetailError(null);
-      return;
-    }
-    setDetailStatus('loading');
-    setDetailError(null);
-    const res = await getArtifactDetail(artifactId, selectedVersion ?? undefined);
-    if (!mountedRef.current || seq !== requestSeqRef.current) return;
-    if (res.ok) {
-      setDetail(res.data);
-      setLanState(res.data.lan);
-      setDetailStatus('ready');
-      setDetailError(null);
-      return;
-    }
-    if (res.kind === 'not_found') {
-      setDetail(null);
-      setLanState(null);
-      setDetailStatus('not_found');
+      const targetVer = versionOverride !== undefined ? versionOverride : selectedVersion;
+      const res = await getArtifactDetail(artifactId, targetVer ?? undefined);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (res.ok) {
+        setDetail(res.data);
+        setLanState(res.data.lan);
+        setDetailStatus('ready');
+        setDetailError(null);
+        return;
+      }
+      if (res.kind === 'not_found') {
+        setDetail(null);
+        setLanState(null);
+        setDetailStatus('not_found');
+        setDetailError(res.error);
+        return;
+      }
+      setDetailStatus('error');
       setDetailError(res.error);
-      return;
-    }
-    setDetailStatus('error');
-    setDetailError(res.error);
-  }, [artifactId, selectedVersion]);
+    },
+    [artifactId, selectedVersion],
+  );
 
   useEffect(() => {
     requestSeqRef.current += 1;
@@ -110,7 +119,14 @@ export function useArtifactHostSession({
     setAnnotateMode(false);
     setPendingAnchor(null);
     setLanDialogOpen(false);
+    setRestoringVersion(false);
+    setRestoreError(null);
+    restoringRef.current = false;
   }, [artifactId]);
+
+  useEffect(() => {
+    setRestoreError(null);
+  }, [selectedVersion]);
 
   useEffect(() => {
     void refreshDetail();
@@ -186,6 +202,8 @@ export function useArtifactHostSession({
   const versions = detail?.artifact.versions ?? [];
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isViewingHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const effectivePreviewUrl = artifactId
     ? buildArtifactVersionPreviewUrl(
         detail?.previewUrl ?? basePreviewUrl ?? null,
@@ -194,14 +212,50 @@ export function useArtifactHostSession({
       )
     : (basePreviewUrl ?? null);
 
+  const restoreVersion = useCallback(
+    async (version?: number): Promise<boolean> => {
+      if (!artifactId || restoringRef.current) return false;
+      const target = version ?? selectedVersion;
+      if (typeof target !== 'number' || !Number.isInteger(target) || target <= 0) {
+        return false;
+      }
+      restoringRef.current = true;
+      setRestoringVersion(true);
+      setRestoreError(null);
+      try {
+        const res = await restoreArtifactVersion(artifactId, target);
+        if (!res.ok) {
+          setRestoreError(res.error);
+          return false;
+        }
+        setSelectedVersion(null);
+        await refreshDetail(null);
+        notifyArtifactsChanged();
+        return true;
+      } catch (err) {
+        setRestoreError((err as Error).message || 'Failed to restore version.');
+        return false;
+      } finally {
+        restoringRef.current = false;
+        setRestoringVersion(false);
+      }
+    },
+    [artifactId, refreshDetail, selectedVersion],
+  );
+
   return {
     detail,
     detailStatus,
     detailError,
     versions,
+    latestVersion,
     activeVersion,
     selectedVersion,
     setSelectedVersion,
+    isViewingHistoricalVersion,
+    restoringVersion,
+    restoreError,
+    restoreVersion,
     viewport,
     setViewport,
     hasExplicitViewport,

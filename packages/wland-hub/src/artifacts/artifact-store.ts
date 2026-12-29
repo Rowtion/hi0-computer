@@ -1402,6 +1402,111 @@ export class ArtifactStore {
     });
   }
 
+  restoreVersion(
+    id: string,
+    targetVersion: number,
+    options?: { agent?: string; label?: string },
+  ): PublishArtifactResult {
+    const meta = this.get(id);
+    if (!meta) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    const latest = this.getLatestVersion(meta);
+    if (!latest) throw new ArtifactStoreError('not_found', `Artifact "${id}" has no versions.`);
+    if (!Number.isInteger(targetVersion) || targetVersion <= 0) {
+      throw new ArtifactStoreError(
+        'not_found',
+        `Version v${targetVersion} not found for artifact "${id}".`,
+      );
+    }
+    const target = meta.versions.find((v) => v.n === targetVersion);
+    if (!target) {
+      throw new ArtifactStoreError(
+        'not_found',
+        `Version v${targetVersion} not found for artifact "${id}".`,
+      );
+    }
+
+    // Idempotent when target is already the latest version
+    if (target.n === latest.n) {
+      return { artifact: meta, version: latest };
+    }
+
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    const srcDir = join(artDir, `v${target.n}`);
+    const relPaths = [ARTIFACT_PAGE_FILE, ...target.files];
+
+    let totalSize = 0;
+    const sources: Array<{ rel: string; srcPath: string }> = [];
+    for (const rel of relPaths) {
+      const srcPath = join(srcDir, rel);
+      if (!existsSync(srcPath)) {
+        throw new ArtifactStoreError(
+          'not_found',
+          `File "${rel}" missing in version v${target.n} of artifact "${id}".`,
+        );
+      }
+      totalSize += statSync(srcPath).size;
+      sources.push({ rel, srcPath });
+    }
+
+    const nextVersionNum = latest.n + 1;
+    const stageDir = join(artDir, `.v${nextVersionNum}-${randomBytes(4).toString('hex')}`);
+    const finalDir = join(artDir, `v${nextVersionNum}`);
+    mkdirSync(stageDir, { recursive: true });
+
+    try {
+      for (const { rel, srcPath } of sources) {
+        const dest = join(stageDir, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        linkOrCopyFile(srcPath, dest);
+      }
+      if (existsSync(finalDir)) {
+        rmSync(finalDir, { recursive: true, force: true });
+      }
+      renameSync(stageDir, finalDir);
+    } catch (err) {
+      rmSync(stageDir, { recursive: true, force: true });
+      throw err;
+    }
+
+    const now = this.nextTimestampMs();
+    const restoredTitle = target.title?.trim().slice(0, 160) || meta.title;
+    const restoredLabel =
+      options?.label?.trim().slice(0, 80) || `Restored from v${target.n}`;
+    const restoredAgent = options?.agent?.trim().slice(0, 64);
+
+    const versionRec: ArtifactVersionRecord = {
+      n: nextVersionNum,
+      at: now,
+      label: restoredLabel,
+      ...(restoredAgent ? { agent: restoredAgent } : {}),
+      files: [...target.files],
+      size: totalSize,
+      ...(target.capabilities ? { capabilities: structuredClone(target.capabilities) } : {}),
+      title: restoredTitle,
+      ...(target.tsxSource && target.files.includes(target.tsxSource)
+        ? { tsxSource: target.tsxSource }
+        : {}),
+      ...(target.hasReference || target.files.includes(ARTIFACT_REFERENCE_FILE)
+        ? { hasReference: true }
+        : {}),
+    };
+
+    const nextMeta: ArtifactMeta = {
+      ...meta,
+      title: restoredTitle,
+      updatedAt: now,
+      versions: [...meta.versions, versionRec],
+    };
+
+    atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.clearThumbnail(id);
+    return {
+      artifact: nextMeta,
+      version: versionRec,
+    };
+  }
+
   delete(id: string): boolean {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return false;

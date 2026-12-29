@@ -17,6 +17,7 @@ import {
   MoreHorizontal,
   Pin,
   PinOff,
+  RotateCcw,
   Share2,
   Smartphone,
   Tablet,
@@ -43,6 +44,8 @@ export interface ArtifactToolbarExtrasProps {
   versions: readonly ArtifactVersionSummary[];
   selectedVersion: number | null;
   onSelectVersion: (version: number | null) => void;
+  onRestoreVersion?: (version: number) => void | Promise<boolean>;
+  restoringVersion?: boolean;
   viewport: ArtifactViewportPreset;
   onSelectViewport: (vp: ArtifactViewportPreset) => void;
   inspectorOpen: boolean;
@@ -73,6 +76,8 @@ export function ArtifactToolbarExtras({
   versions,
   selectedVersion,
   onSelectVersion,
+  onRestoreVersion,
+  restoringVersion = false,
   viewport,
   onSelectViewport,
   inspectorOpen,
@@ -114,6 +119,8 @@ export function ArtifactToolbarExtras({
   const menuContentRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const refCacheKey = `${artifactId}@${activeVersion}`;
   const contentAlign = menuAlign === 'left' ? 'start' : 'end';
 
@@ -257,6 +264,23 @@ export function ArtifactToolbarExtras({
       </DropdownMenu.Group>
       <DropdownMenu.Separator className="hi0-art-menu-divider" />
       <DropdownMenu.Group className="hi0-art-menu-section">
+        {isHistoricalVersion && selectedVersion !== null && onRestoreVersion ? (
+          <DropdownMenu.Item
+            className="hi0-art-menu-item tabular-nums"
+            data-action="artifact-restore-version"
+            disabled={restoringVersion}
+            onSelect={() => {
+              void onRestoreVersion(selectedVersion);
+            }}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            <span>
+              {restoringVersion
+                ? t('artifact.history.restoring')
+                : t('artifact.history.restoreVersion', { version: selectedVersion })}
+            </span>
+          </DropdownMenu.Item>
+        ) : null}
         <DropdownMenu.Item
           className="hi0-art-menu-item"
           onSelect={() => openInspector('diff', 'version')}
@@ -535,6 +559,7 @@ export function ArtifactToolbarExtras({
                 ref={versionTriggerRef}
                 className="hi0-art-version-pill tabular-nums"
                 data-open={versionMenuOpen ? 'true' : 'false'}
+                data-historical={isHistoricalVersion ? 'true' : undefined}
                 title={t('artifact.versions')}
                 aria-label={`${t('artifact.versions')} v${activeVersion}`}
                 onPointerDown={(ev) => ev.stopPropagation()}
@@ -543,7 +568,7 @@ export function ArtifactToolbarExtras({
                 <span>{t('artifact.versionLabel', { version: activeVersion })}</span>
               </ChromeButton>
             </DropdownMenu.Trigger>
-            {typeof document === 'undefined' ? (
+            {typeof document === 'undefined' || !document.body ? (
               versionMenuContent
             ) : (
               <DropdownMenu.Portal>{versionMenuContent}</DropdownMenu.Portal>

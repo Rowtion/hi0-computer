@@ -193,6 +193,24 @@ export class ArtifactService {
     };
   }
 
+  async restoreVersion(
+    id: string,
+    targetVersion: number,
+    options?: { agent?: string; label?: string },
+  ): Promise<ServicePublishResult> {
+    const result = this.store.restoreVersion(id, targetVersion, options);
+    if (result.version.n !== targetVersion) {
+      // Recycle any running VM backend and notify open preview clients to reload
+      await this.backend.stopArtifact(result.artifact.id).catch(() => undefined);
+      this.http.notifyVersionPublished(result.artifact.id, result.version.n);
+    }
+    return {
+      ...result,
+      previewUrl: this.getPreviewUrl(result.artifact.id),
+      openedOnStage: false,
+    };
+  }
+
   async check(options: ArtifactCheckOptions): Promise<ArtifactCheckReport> {
     return checkArtifactWithBrowser(
       {

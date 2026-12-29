@@ -408,6 +408,43 @@ export async function fetchArtifactDiff(
   return { ok: true, data: Array.isArray(body.diffs) ? body.diffs : [] };
 }
 
+export async function restoreArtifactVersion(
+  id: string,
+  version: number,
+): Promise<
+  | {
+      ok: true;
+      artifact?: ArtifactDetailResponse['artifact'];
+      version?: ArtifactVersionSummary;
+      previewUrl?: string | null;
+    }
+  | ArtifactApiError
+> {
+  const fetched = await safeHubFetch(`/api/artifacts/${encodeURIComponent(id)}/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version }),
+  });
+  if (!fetched.ok) return fetched;
+  const { res } = fetched;
+  const body = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    artifact?: ArtifactDetailResponse['artifact'];
+    version?: ArtifactVersionSummary;
+    previewUrl?: string | null;
+    error?: string;
+  } | null;
+  if (!res.ok || !body?.ok) {
+    return makeHttpError(res.status, body?.error);
+  }
+  return {
+    ok: true,
+    artifact: body.artifact,
+    version: body.version,
+    previewUrl: body.previewUrl,
+  };
+}
+
 export async function fetchArtifactComments(
   id: string,
 ): Promise<ArtifactApiResult<ArtifactCommentThread[]>> {
