@@ -1066,3 +1066,140 @@ export function matchBrowserTabBySourceUrl(
   }
   return samePageWithoutQueryId ?? pathMatchId ?? hostMatchId;
 }
+
+export interface SpatialFrameSnapshot {
+  camera: SpatialCanvasCamera;
+  cardsById: Map<string, SpatialWindowPlacement>;
+  activeTabId: string | null;
+}
+
+interface SpatialTransitionTargetElement {
+  style: {
+    transition: string;
+    transform: string;
+  };
+  readonly offsetWidth: number;
+}
+
+interface SpatialTransitionCardElement extends SpatialTransitionTargetElement {
+  dataset: { spatialCardId?: string };
+}
+
+type SpatialTransitionWorldElement =
+  | Pick<ParentNode, 'querySelectorAll'>
+  | { querySelectorAll(selectors: string): ArrayLike<SpatialTransitionCardElement> };
+
+interface SeedSpatialCardEnterTransitionsParams {
+  worldEl: SpatialTransitionWorldElement;
+  slotEl: SpatialTransitionTargetElement | null;
+  prev: SpatialFrameSnapshot;
+  cards: readonly SpatialWindowPlacement[];
+  activeCamera: SpatialCanvasCamera;
+  activeTabId: string | null;
+  activeSpatialCard: SpatialWindowPlacement | null;
+  skipSlotTransition: boolean;
+}
+
+export function formatCardScreenTransform(
+  card: SpatialWindowPlacement,
+  camera: SpatialCanvasCamera,
+): string {
+  const cScale = card.cardScale ?? 1;
+  const sx = camera.translateX + card.x * camera.scale;
+  const sy = camera.translateY + card.y * camera.scale;
+  const s = camera.scale * cScale;
+  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
+}
+
+export function formatBodyScreenTransform(
+  card: SpatialWindowPlacement,
+  camera: SpatialCanvasCamera,
+): string {
+  const cScale = card.cardScale ?? 1;
+  const sx = camera.translateX + card.x * camera.scale;
+  const sy = camera.translateY + card.bodyY * camera.scale;
+  const s = camera.scale * cScale;
+  return `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${s.toFixed(5)})`;
+}
+
+/**
+ * Batches DOM lookups and transform seeds for newly mounted spatial cards and the active
+ * live-browser viewport slot into at most one `querySelectorAll` scan and one synchronous
+ * layout flush (`offsetWidth`) per frame.
+ */
+export function seedSpatialCardEnterTransitions({
+  worldEl,
+  slotEl,
+  prev,
+  cards,
+  activeCamera,
+  activeTabId,
+  activeSpatialCard,
+  skipSlotTransition,
+}: SeedSpatialCardEnterTransitionsParams): number {
+  const pending: Array<{
+    el: SpatialTransitionTargetElement;
+    enterTransform: string;
+    targetTransform: string;
+  }> = [];
+
+  const newCards = cards.filter((card) => !prev.cardsById.has(card.tabId));
+  if (newCards.length > 0) {
+    const cardNodes = worldEl.querySelectorAll(
+      '[data-spatial-card-id]',
+    ) as ArrayLike<SpatialTransitionCardElement>;
+    const cardElementsById = new Map<string, SpatialTransitionCardElement>();
+    for (let i = 0; i < cardNodes.length; i += 1) {
+      const node = cardNodes[i];
+      const cardId = node?.dataset?.spatialCardId;
+      if (cardId && !cardElementsById.has(cardId)) {
+        cardElementsById.set(cardId, node);
+      }
+    }
+
+    for (const card of newCards) {
+      const cardEl = cardElementsById.get(card.tabId);
+      if (!cardEl) continue;
+      const enterTransform = formatCardScreenTransform(card, prev.camera);
+      const targetTransform = formatCardScreenTransform(card, activeCamera);
+      if (enterTransform !== targetTransform) {
+        pending.push({ el: cardEl, enterTransform, targetTransform });
+      }
+    }
+  }
+
+  if (
+    slotEl &&
+    activeTabId &&
+    activeSpatialCard &&
+    prev.activeTabId !== activeTabId &&
+    !skipSlotTransition
+  ) {
+    const prevTabCard = prev.cardsById.get(activeTabId);
+    const enterTransform = prevTabCard
+      ? formatBodyScreenTransform(prevTabCard, prev.camera)
+      : formatBodyScreenTransform(activeSpatialCard, prev.camera);
+    const targetTransform = formatBodyScreenTransform(activeSpatialCard, activeCamera);
+    if (enterTransform !== targetTransform) {
+      pending.push({ el: slotEl, enterTransform, targetTransform });
+    }
+  }
+
+  if (pending.length === 0) {
+    return 0;
+  }
+
+  for (const entry of pending) {
+    entry.el.style.transition = 'none';
+    entry.el.style.transform = entry.enterTransform;
+  }
+  // Single synchronous layout flush commits all initial enter transforms before transitioning.
+  void pending[0]!.el.offsetWidth;
+  for (const entry of pending) {
+    entry.el.style.transition = '';
+    entry.el.style.transform = entry.targetTransform;
+  }
+
+  return pending.length;
+}
+

@@ -16,7 +16,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r typecheck",
     "typecheck:only": "pnpm -r typecheck",
-    "test": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r test",
+    "test": "pnpm --filter @hi0/protocol build && pnpm --filter @hi0/managed-agent build && pnpm --filter @hi0/wland-hub build && pnpm -r test && node --test scripts/check-version-parity.test.mjs",
     "design:build": "node packages/design-system/scripts/build-tokens.mjs",
     "design:check": "node packages/design-system/scripts/check-design-system.mjs",
     "design:mcp": "node packages/design-system/scripts/mcp-design-registry.mjs",

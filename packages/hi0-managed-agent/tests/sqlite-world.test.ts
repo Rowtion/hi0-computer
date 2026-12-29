@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createFxAgent, type FxFetch } from 'libfx/node';
 import {
+  ManagedFxDriver,
   SqliteDurableWorld,
   WorldHttpError,
   createSqliteDurability,
@@ -1663,6 +1664,221 @@ test('SqliteDurableWorld bounds closedStreams cache size and still rejects evict
     assert.equal(internal.closedStreams.size, 1024);
   } finally {
     await world.close();
+  }
+});
+
+test('SqliteDurableWorld two-phase CallerIntent ledger marks orphaned in_flight intents as unknown across reboot and blocks blind replay', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-side-effect-ledger-'));
+  const dbPath = join(dir, 'ledger.sqlite');
+  const worldBoot1 = new SqliteDurableWorld({ dbPath, bootId: 'boot_1' });
+  try {
+    // 1. Record a side-effect intent that returns cleanly
+    const b1 = worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_ok_1',
+      sessionId: 'sess_1',
+      toolName: 'slack_send_message',
+      argsHash: 'hash_ok',
+      argsSummary: '{"channel":"#ops","text":"deployed"}',
+    });
+    assert.equal(b1.decision, 'execute');
+    assert.equal(b1.record.outcome, 'in_flight');
+
+    // Concurrent duplicate dispatch while still in_flight is blocked
+    const dupInFlight = worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_ok_1',
+      sessionId: 'sess_1',
+      toolName: 'slack_send_message',
+      argsHash: 'hash_ok',
+      argsSummary: '{"channel":"#ops","text":"deployed"}',
+    });
+    assert.equal(dupInFlight.decision, 'blocked_in_flight');
+
+    worldBoot1.recordSideEffectOutcome('exec_ok_1', 'returned', { resultSummary: '{"ok":true}' });
+    const replayReturned = worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_ok_1',
+      sessionId: 'sess_1',
+      toolName: 'slack_send_message',
+      argsHash: 'hash_ok',
+      argsSummary: '{"channel":"#ops","text":"deployed"}',
+    });
+    assert.equal(replayReturned.decision, 'already_returned');
+
+    // 2. Record a side-effect intent that was blocked pre-flight (`not_executed`) -> safe to retry
+    worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_preflight_1',
+      sessionId: 'sess_1',
+      toolName: 'hi0_execute',
+      argsHash: 'hash_pre',
+      argsSummary: '{"code":"..."}',
+    });
+    worldBoot1.recordSideEffectOutcome('exec_preflight_1', 'not_executed');
+    const retryPreflight = worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_preflight_1',
+      sessionId: 'sess_1',
+      toolName: 'hi0_execute',
+      argsHash: 'hash_pre',
+      argsSummary: '{"code":"..."}',
+    });
+    assert.equal(retryPreflight.decision, 'execute');
+    worldBoot1.recordSideEffectOutcome('exec_preflight_1', 'returned');
+
+    // 3. Simulate crash mid-tool: leave `exec_crashed_1` in `in_flight` on boot_1
+    const bCrash = worldBoot1.beginSideEffectIntent({
+      intentId: 'exec_crashed_1',
+      sessionId: 'sess_1',
+      toolName: 'github_push_branch',
+      argsHash: 'hash_crash',
+      argsSummary: '{"branch":"main"}',
+    });
+    assert.equal(bCrash.decision, 'execute');
+  } finally {
+    await worldBoot1.close();
+  }
+
+  // Simulate process restart with a fresh bootId
+  const worldBoot2 = new SqliteDurableWorld({ dbPath, bootId: 'boot_2' });
+  try {
+    const unknownRows = worldBoot2.listSideEffectIntents({ sessionId: 'sess_1', outcome: 'unknown' });
+    assert.equal(unknownRows.length, 1);
+    assert.equal(unknownRows[0]?.intentId, 'exec_crashed_1');
+    assert.equal(unknownRows[0]?.toolName, 'github_push_branch');
+
+    // Attempting blind replay on boot_2 MUST be blocked with `blocked_unknown`
+    const blocked = worldBoot2.beginSideEffectIntent({
+      intentId: 'exec_crashed_1',
+      sessionId: 'sess_1',
+      toolName: 'github_push_branch',
+      argsHash: 'hash_crash',
+      argsSummary: '{"branch":"main"}',
+    });
+    assert.equal(blocked.decision, 'blocked_unknown');
+
+    // Explicit human resolution authorizing retry unlocks execution
+    const resolved = worldBoot2.resolveUnknownSideEffectIntent('exec_crashed_1', 'allow_retry');
+    assert.equal(resolved?.outcome, 'not_executed');
+
+    const authorizedRetry = worldBoot2.beginSideEffectIntent({
+      intentId: 'exec_crashed_1',
+      sessionId: 'sess_1',
+      toolName: 'github_push_branch',
+      argsHash: 'hash_crash',
+      argsSummary: '{"branch":"main"}',
+    });
+    assert.equal(authorizedRetry.decision, 'execute');
+    worldBoot2.recordSideEffectOutcome('exec_crashed_1', 'returned', { resultSummary: 'pushed' });
+  } finally {
+    await worldBoot2.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('ManagedFxDriver enforces CallerIntent + Unknown replay guard on non-idempotent tools while allowing idempotent retries', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hi0-driver-side-effect-'));
+  const dbPath = join(dir, 'driver.sqlite');
+  const world1 = new SqliteDurableWorld({ dbPath, bootId: 'drv_boot_1' });
+  try {
+    // Seed an orphaned in-flight intent from boot_1 as if Hub died during `github_push_branch`
+    world1.beginSideEffectIntent({
+      intentId: 'call_orphaned_push',
+      sessionId: 'sess_drv',
+      toolName: 'github_push_branch',
+      argsHash: 'h1',
+      argsSummary: '{"branch":"release"}',
+    });
+  } finally {
+    await world1.close();
+  }
+
+  const world2 = new SqliteDurableWorld({ dbPath, bootId: 'drv_boot_2' });
+  try {
+    let pushExecutions = 0;
+    let readExecutions = 0;
+    const driver = new ManagedFxDriver({
+      durability: createSqliteDurability(world2),
+      sqliteWorld: world2,
+      resolveProviderConfig: () => ({
+        providerId: 'openai',
+        model: 'gpt-5',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        apiKey: 'sk-test',
+        effortMode: 'auto_fast',
+      }),
+      tools: [
+        {
+          name: 'github_push_branch',
+          description: 'Push branch',
+          inputSchema: { type: 'object', properties: {} },
+          idempotent: false,
+          writes: true,
+          execute: async () => {
+            pushExecutions += 1;
+            return { ok: true, pushed: true };
+          },
+        },
+        {
+          name: 'hi0_screenshot',
+          description: 'Take screenshot',
+          inputSchema: { type: 'object', properties: {} },
+          idempotent: true,
+          writes: false,
+          execute: async () => {
+            readExecutions += 1;
+            return { ok: true };
+          },
+        },
+      ],
+    });
+
+    const wrapped = await (
+      driver as unknown as {
+        resolveTools: () => Promise<
+          Array<{
+            name: string;
+            execute: (input: unknown, ctx: Record<string, unknown>) => Promise<unknown>;
+          }>
+        >;
+      }
+    ).resolveTools();
+    const pushTool = wrapped.find((t) => t.name === 'github_push_branch')!;
+    const readTool = wrapped.find((t) => t.name === 'hi0_screenshot')!;
+
+    const ac = new AbortController();
+    // 1. Orphaned `unknown` intent is blocked WITHOUT invoking underlying tool
+    const blockedRes = (await pushTool.execute(
+      { branch: 'release' },
+      { executionId: 'call_orphaned_push', sessionId: 'sess_drv', signal: ac.signal },
+    )) as Record<string, unknown>;
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.replayBlocked, true);
+    assert.equal(blockedRes.sideEffectOutcome, 'unknown');
+    assert.equal(pushExecutions, 0);
+
+    // 2. Fresh intent executes once, then second invocation with same executionId is blocked (`already_returned`)
+    const okRes = (await pushTool.execute(
+      { branch: 'feat/x' },
+      { executionId: 'call_fresh_push', sessionId: 'sess_drv', signal: ac.signal },
+    )) as Record<string, unknown>;
+    assert.equal(okRes.ok, true);
+    assert.equal(pushExecutions, 1);
+
+    const dupRes = (await pushTool.execute(
+      { branch: 'feat/x' },
+      { executionId: 'call_fresh_push', sessionId: 'sess_drv', signal: ac.signal },
+    )) as Record<string, unknown>;
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.replayBlocked, true);
+    assert.equal(dupRes.sideEffectOutcome, 'returned');
+    assert.equal(pushExecutions, 1);
+
+    // 3. Idempotent read tool bypasses side-effect replay guard cleanly
+    await readTool.execute({}, { executionId: 'call_read_1', sessionId: 'sess_drv', signal: ac.signal });
+    await readTool.execute({}, { executionId: 'call_read_1', sessionId: 'sess_drv', signal: ac.signal });
+    assert.equal(readExecutions, 2);
+
+    await driver.close();
+  } finally {
+    await world2.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
