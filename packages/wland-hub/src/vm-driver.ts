@@ -1754,18 +1754,30 @@ export abstract class BaseHttpGuestVmDriver {
     });
   }
 
-  protected async fetchGuestHealth(): Promise<{
-    waylandReady: boolean;
-    firewallActive: boolean;
-    blockedCidrs: string[];
-    mountIds?: { apps?: string; workspace?: string };
-    resources?: RuntimeResources;
-    gpu?: GpuAccelerationStatus;
-    apps: GuestAppInfo[];
-    recentLaunchIssues?: LaunchCompatibilityIssue[];
-  } | null> {
+  private static parseGuestMountIds(
+    raw: unknown,
+  ): { apps?: string; workspace?: string } | undefined {
+    const rawMountIds = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    if (!rawMountIds) return undefined;
+    const mountIds: { apps?: string; workspace?: string } = {
+      ...(typeof rawMountIds.apps === 'string' && rawMountIds.apps.trim()
+        ? { apps: rawMountIds.apps.trim() }
+        : {}),
+      ...(typeof rawMountIds.workspace === 'string' && rawMountIds.workspace.trim()
+        ? { workspace: rawMountIds.workspace.trim() }
+        : {}),
+    };
+    return mountIds.apps || mountIds.workspace ? mountIds : undefined;
+  }
+
+  private async fetchGuestHealthJson(
+    view?: 'live' | 'ready' | 'mounts',
+  ): Promise<Record<string, unknown> | null> {
     try {
-      const res = await fetch(`http://127.0.0.1:${this.launcherPort}/health`, {
+      const url = view
+        ? `http://127.0.0.1:${this.launcherPort}/health?view=${view}`
+        : `http://127.0.0.1:${this.launcherPort}/health`;
+      const res = await fetch(url, {
         headers: this.launcherHeaders(),
         signal: AbortSignal.timeout(4_000),
       });
@@ -1779,57 +1791,94 @@ export abstract class BaseHttpGuestVmDriver {
         return null;
       }
       this.legacyLauncherTokenMissing = false;
-      const body = (await res.json()) as {
-        ok?: boolean;
-        waylandReady?: boolean;
-        firewallActive?: boolean;
-        blockedCidrs?: unknown;
-        mountIds?: Record<string, unknown>;
-        resources?: RuntimeResources;
-        gpu?: GpuAccelerationStatus;
-        apps?: GuestAppInfo[];
-        recentLaunchIssues?: LaunchCompatibilityIssue[];
-      };
-      if (!body.ok) return null;
-      const rawMountIds = body.mountIds && typeof body.mountIds === 'object' ? body.mountIds : null;
-      const mountIds: { apps?: string; workspace?: string } | undefined = rawMountIds
-        ? {
-            ...(typeof rawMountIds.apps === 'string' && rawMountIds.apps.trim()
-              ? { apps: rawMountIds.apps.trim() }
-              : {}),
-            ...(typeof rawMountIds.workspace === 'string' && rawMountIds.workspace.trim()
-              ? { workspace: rawMountIds.workspace.trim() }
-              : {}),
-          }
-        : undefined;
-      return {
-        waylandReady: Boolean(body.waylandReady),
-        firewallActive: Boolean(body.firewallActive),
-        blockedCidrs: Array.isArray(body.blockedCidrs)
-          ? body.blockedCidrs.filter((c): c is string => typeof c === 'string' && c.length > 0)
-          : [],
-        ...(mountIds && (mountIds.apps || mountIds.workspace) ? { mountIds } : {}),
-        resources:
-          body.resources && typeof body.resources === 'object'
-            ? {
-                ...body.resources,
-                cpuCores:
-                  typeof body.resources.cpuCores === 'number' && body.resources.cpuCores > 0
-                    ? Math.min(body.resources.cpuCores, this.cpus)
-                    : this.cpus,
-              }
-            : undefined,
-        ...(body.gpu && typeof body.gpu === 'object' ? { gpu: body.gpu } : {}),
-        apps: Array.isArray(body.apps)
-          ? body.apps.filter((a) => (a as { kind?: string }).kind !== 'webapp')
-          : DEFAULT_APPS,
-        ...(Array.isArray(body.recentLaunchIssues) && body.recentLaunchIssues.length > 0
-          ? { recentLaunchIssues: body.recentLaunchIssues }
-          : {}),
-      };
+      const body = (await res.json()) as Record<string, unknown> | null;
+      if (!body || typeof body !== 'object' || !body.ok) return null;
+      return body;
     } catch {
       return null;
     }
+  }
+
+  protected async probeGuestLive(): Promise<boolean> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      return (await this.fetchGuestHealth()) !== null;
+    }
+    return (await this.fetchGuestHealthJson('live')) !== null;
+  }
+
+  protected async probeGuestReady(): Promise<{ waylandReady: boolean } | null> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      const health = await this.fetchGuestHealth();
+      return health ? { waylandReady: Boolean(health.waylandReady) } : null;
+    }
+    const body = await this.fetchGuestHealthJson('ready');
+    if (!body) return null;
+    return { waylandReady: Boolean(body.waylandReady) };
+  }
+
+  protected async fetchGuestMountIds(): Promise<{
+    mountIds?: { apps?: string; workspace?: string };
+  } | null> {
+    if (this.fetchGuestHealth !== BaseHttpGuestVmDriver.prototype.fetchGuestHealth) {
+      const health = await this.fetchGuestHealth();
+      if (!health) return null;
+      return health.mountIds ? { mountIds: health.mountIds } : {};
+    }
+    const body = await this.fetchGuestHealthJson('mounts');
+    if (!body) return null;
+    const mountIds = BaseHttpGuestVmDriver.parseGuestMountIds(body.mountIds);
+    return mountIds ? { mountIds } : {};
+  }
+
+  protected async fetchGuestHealth(): Promise<{
+    waylandReady: boolean;
+    firewallActive: boolean;
+    blockedCidrs: string[];
+    mountIds?: { apps?: string; workspace?: string };
+    resources?: RuntimeResources;
+    gpu?: GpuAccelerationStatus;
+    apps: GuestAppInfo[];
+    recentLaunchIssues?: LaunchCompatibilityIssue[];
+  } | null> {
+    const raw = await this.fetchGuestHealthJson();
+    if (!raw) return null;
+    const body = raw as {
+      ok?: boolean;
+      waylandReady?: boolean;
+      firewallActive?: boolean;
+      blockedCidrs?: unknown;
+      mountIds?: Record<string, unknown>;
+      resources?: RuntimeResources;
+      gpu?: GpuAccelerationStatus;
+      apps?: GuestAppInfo[];
+      recentLaunchIssues?: LaunchCompatibilityIssue[];
+    };
+    const mountIds = BaseHttpGuestVmDriver.parseGuestMountIds(body.mountIds);
+    return {
+      waylandReady: Boolean(body.waylandReady),
+      firewallActive: Boolean(body.firewallActive),
+      blockedCidrs: Array.isArray(body.blockedCidrs)
+        ? body.blockedCidrs.filter((c): c is string => typeof c === 'string' && c.length > 0)
+        : [],
+      ...(mountIds ? { mountIds } : {}),
+      resources:
+        body.resources && typeof body.resources === 'object'
+          ? {
+              ...body.resources,
+              cpuCores:
+                typeof body.resources.cpuCores === 'number' && body.resources.cpuCores > 0
+                  ? Math.min(body.resources.cpuCores, this.cpus)
+                  : this.cpus,
+            }
+          : undefined,
+      ...(body.gpu && typeof body.gpu === 'object' ? { gpu: body.gpu } : {}),
+      apps: Array.isArray(body.apps)
+        ? body.apps.filter((a) => (a as { kind?: string }).kind !== 'webapp')
+        : DEFAULT_APPS,
+      ...(Array.isArray(body.recentLaunchIssues) && body.recentLaunchIssues.length > 0
+        ? { recentLaunchIssues: body.recentLaunchIssues }
+        : {}),
+    };
   }
 
   invalidateStatusCache(): void {
@@ -2058,9 +2107,9 @@ export abstract class BaseHttpGuestVmDriver {
 
     try {
       while (Date.now() < deadline) {
-        const health = await this.fetchGuestHealth();
+        const readyProbe = await this.probeGuestReady();
         if (
-          !health &&
+          !readyProbe &&
           this.legacyLauncherTokenMissing &&
           !attemptedLegacyUpgrade &&
           !this.localMode
@@ -2077,61 +2126,64 @@ export abstract class BaseHttpGuestVmDriver {
             continue;
           }
         }
-        if (health?.waylandReady) {
-          if (!this.localMode) {
-            this.cleanupLauncherSecretFile();
-          }
-          let firewallActive = health.firewallActive;
-          let blockedCidrs = health.blockedCidrs;
-          if (!this.localMode) {
-            if (reusableVerifiedEgress && !activeFirewallPush) {
-              firewallActive = reusableVerifiedEgress.firewallActive;
-              if (
-                reusableVerifiedEgress.blockedCidrs &&
-                reusableVerifiedEgress.blockedCidrs.length > 0
-              ) {
-                blockedCidrs = reusableVerifiedEgress.blockedCidrs;
-              }
-            } else {
-              // Host-authoritative firewall push was started concurrently with health polling;
-              // await its completion before reporting ready (fail-closed if verification fails).
-              if (!activeFirewallPush) {
-                activeFirewallPush = this.startOverlappedFirewallPush(deadline);
-              }
-              activeFirewallPush.markWaylandReady();
-              const fwStatus = await activeFirewallPush.promise;
-              this.lastVerifiedEgressState = null;
-              if (fwStatus.ok) {
-                firewallActive = fwStatus.firewallActive;
-                if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
-                  blockedCidrs = fwStatus.blockedCidrs;
+        if (readyProbe?.waylandReady) {
+          const health = await this.fetchGuestHealth();
+          if (health) {
+            if (!this.localMode) {
+              this.cleanupLauncherSecretFile();
+            }
+            let firewallActive = health.firewallActive;
+            let blockedCidrs = health.blockedCidrs;
+            if (!this.localMode) {
+              if (reusableVerifiedEgress && !activeFirewallPush) {
+                firewallActive = reusableVerifiedEgress.firewallActive;
+                if (
+                  reusableVerifiedEgress.blockedCidrs &&
+                  reusableVerifiedEgress.blockedCidrs.length > 0
+                ) {
+                  blockedCidrs = reusableVerifiedEgress.blockedCidrs;
                 }
               } else {
-                firewallActive = false;
-                console.warn(
-                  `[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error || 'unknown error'}`,
-                );
+                // Host-authoritative firewall push was started concurrently with health polling;
+                // await its completion before reporting ready (fail-closed if verification fails).
+                if (!activeFirewallPush) {
+                  activeFirewallPush = this.startOverlappedFirewallPush(deadline);
+                }
+                activeFirewallPush.markWaylandReady();
+                const fwStatus = await activeFirewallPush.promise;
+                this.lastVerifiedEgressState = null;
+                if (fwStatus.ok) {
+                  firewallActive = fwStatus.firewallActive;
+                  if (fwStatus.blockedCidrs && fwStatus.blockedCidrs.length > 0) {
+                    blockedCidrs = fwStatus.blockedCidrs;
+                  }
+                } else {
+                  firewallActive = false;
+                  console.warn(
+                    `[hi0-vm] host-authoritative firewall push failed: ${fwStatus.error || 'unknown error'}`,
+                  );
+                }
               }
             }
+            this.setPausedState(false);
+            void this.warmupShellDispatcher({ keepAlive: false });
+            return this.recordCachedStatus({
+              runtime: this.runtime,
+              vmName: this.vmName,
+              image: this.image,
+              guestArch: this.guestArch,
+              vmRunning: true,
+              waylandReady: true,
+              lifecycleState: 'running',
+              firewallActive,
+              blockedCidrs,
+              ...(health.resources ? { resources: health.resources } : {}),
+              ...(health.gpu ? { gpu: health.gpu } : {}),
+              workspaceDir: this.workspaceDir,
+              linkedFolders: this.linkedFolders,
+              apps: health.apps,
+            });
           }
-          this.setPausedState(false);
-          void this.warmupShellDispatcher({ keepAlive: false });
-          return this.recordCachedStatus({
-            runtime: this.runtime,
-            vmName: this.vmName,
-            image: this.image,
-            guestArch: this.guestArch,
-            vmRunning: true,
-            waylandReady: true,
-            lifecycleState: 'running',
-            firewallActive,
-            blockedCidrs,
-            ...(health.resources ? { resources: health.resources } : {}),
-            ...(health.gpu ? { gpu: health.gpu } : {}),
-            workspaceDir: this.workspaceDir,
-            linkedFolders: this.linkedFolders,
-            apps: health.apps,
-          });
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
@@ -3799,7 +3851,7 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
 
   async inspectContainerState(opts?: { bypassCache?: boolean }): Promise<OciContainerState> {
     if (this.localMode) {
-      const running = (await this.fetchGuestHealth()) !== null;
+      const running = await this.probeGuestLive();
       return {
         exists: running,
         running,
@@ -4049,8 +4101,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
       }
     }
     if (already) {
-      const existingHealth = await this.fetchGuestHealth();
-      if (existingHealth === null) {
+      const existingMounts = await this.fetchGuestMountIds();
+      if (existingMounts === null) {
         already = false;
       } else {
         const mountChecks: Array<['apps' | 'workspace', string, string]> = [
@@ -4066,8 +4118,8 @@ export abstract class BaseOciContainerVmDriver extends BaseHttpGuestVmDriver {
           try {
             const expectedId = readFileSync(hostMountIdPath, 'utf8').trim();
             if (!expectedId) continue;
-            // Fast path: verify mount ID directly from `/health` JSON without spawning `container exec cat`!
-            const healthId = existingHealth.mountIds?.[mountKey];
+            // Fast path: verify mount ID directly from `/health?view=mounts` JSON without spawning `container exec cat`!
+            const healthId = existingMounts.mountIds?.[mountKey];
             if (healthId !== undefined) {
               if (healthId !== expectedId) {
                 already = false;

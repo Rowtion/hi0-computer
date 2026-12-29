@@ -84,7 +84,7 @@ async function startCountingHealthServer(initialHealthy = true): Promise<{
   let healthy = initialHealthy;
   let healthCalls = 0;
   const server = createServer((req, res) => {
-    if (req.url === '/health') {
+    if (req.url === '/health' || req.url?.startsWith('/health?')) {
       healthCalls += 1;
       if (!healthy) {
         res.writeHead(503, { 'Content-Type': 'application/json' });
