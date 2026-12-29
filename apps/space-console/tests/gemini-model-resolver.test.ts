@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   hasModernGoogleStackModels,
   resolveGeminiModelFromDiscovered,
+  resolveSupportsModernGoogleStack,
 } from '../src/onboarding/gemini-model-resolver';
 
 test('resolveGeminiModelFromDiscovered ranks public Gemini tool-capable models over gemma and legacy 2.0 models', () => {
@@ -72,5 +73,52 @@ test('resolveGeminiModelFromDiscovered falls back to gemini-2.5-pro for empty or
       model: 'gemini-2.5-pro',
       supportsFullGoogleStack: false,
     },
+  );
+});
+
+test('resolveSupportsModernGoogleStack consults savedModelInfos and savedModels when discoveredLive is empty', () => {
+  assert.equal(
+    resolveSupportsModernGoogleStack({
+      isGemini: true,
+      discoveredLive: [],
+      savedModelInfos: [{ id: 'gemini-2.5-pro' }, { id: 'gemini-2.5-flash' }],
+    }),
+    false,
+  );
+
+  assert.equal(
+    resolveSupportsModernGoogleStack({
+      isGemini: true,
+      discoveredLive: undefined,
+      savedModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    }),
+    false,
+  );
+
+  assert.equal(
+    resolveSupportsModernGoogleStack({
+      isGemini: true,
+      discoveredLive: [],
+      savedModelInfos: [{ id: 'gemini-4-neon' }, { id: 'gemini-2.5-pro' }],
+    }),
+    true,
+  );
+
+  assert.equal(
+    resolveSupportsModernGoogleStack({
+      isGemini: true,
+      discoveredLive: [],
+      savedModelInfos: [],
+      savedModels: [],
+    }),
+    true,
+  );
+
+  assert.equal(
+    resolveSupportsModernGoogleStack({
+      isGemini: false,
+      savedModels: ['gemini-4-neon'],
+    }),
+    false,
   );
 });

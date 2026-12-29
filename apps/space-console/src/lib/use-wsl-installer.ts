@@ -36,13 +36,18 @@ export interface DerivedWslInstallerState {
 }
 
 export function deriveWslInstallerState(options: {
+  enabled?: boolean;
   installer: WslInstallSnapshot | null;
   bootstrap?: WslBootstrapContext | null;
   localError?: string | null;
   localNeedsReboot?: boolean;
   starting?: boolean;
 }): DerivedWslInstallerState {
-  const { installer, bootstrap, localError = null, localNeedsReboot = false, starting = false } = options;
+  const { enabled = true, bootstrap } = options;
+  const installer = enabled ? options.installer : null;
+  const localError = enabled ? (options.localError ?? null) : null;
+  const localNeedsReboot = enabled ? Boolean(options.localNeedsReboot) : false;
+  const starting = enabled ? Boolean(options.starting) : false;
   const phase: WslInstallPhase = installer?.phase ?? 'idle';
   const percent = Math.max(0, Math.min(100, Math.round(installer?.percent ?? 0)));
   const speedBps = installer?.speedBps ?? 0;
@@ -180,6 +185,9 @@ export function useWslInstaller(options: UseWslInstallerOptions): UseWslInstalle
   const [localNeedsReboot, setLocalNeedsReboot] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const runSeqRef = useRef(0);
   const doneHandledRef = useRef(false);
   const errorNotifiedRef = useRef<string | null>(null);
   const onInstallDoneRef = useRef(onInstallDone);
@@ -189,6 +197,8 @@ export function useWslInstaller(options: UseWslInstallerOptions): UseWslInstalle
 
   useEffect(() => {
     if (!enabled) {
+      runSeqRef.current += 1;
+      setInstaller(null);
       setStarting(false);
       setLocalError(null);
       setLocalNeedsReboot(false);
@@ -233,16 +243,23 @@ export function useWslInstaller(options: UseWslInstallerOptions): UseWslInstalle
     const timer = window.setInterval(() => void pollWsl(), 450);
     return () => {
       cancelled = true;
+      runSeqRef.current += 1;
       window.clearInterval(timer);
     };
   }, [enabled]);
 
   const startInstall = useCallback(async (): Promise<RequestWslInstallResult> => {
-    setStarting(true);
-    setLocalError(null);
-    doneHandledRef.current = false;
-    errorNotifiedRef.current = null;
+    const seq = runSeqRef.current;
+    if (enabledRef.current) {
+      setStarting(true);
+      setLocalError(null);
+      doneHandledRef.current = false;
+      errorNotifiedRef.current = null;
+    }
     const result = await requestWslInstall();
+    if (!enabledRef.current || runSeqRef.current !== seq) {
+      return result;
+    }
     if (result.installer) {
       setInstaller(result.installer);
     }
@@ -271,13 +288,14 @@ export function useWslInstaller(options: UseWslInstallerOptions): UseWslInstalle
   const derived = useMemo(
     () =>
       deriveWslInstallerState({
+        enabled,
         installer,
         bootstrap,
         localError,
         localNeedsReboot,
         starting,
       }),
-    [installer, bootstrap?.needsReboot, bootstrap?.error, localError, localNeedsReboot, starting],
+    [enabled, installer, bootstrap?.needsReboot, bootstrap?.error, localError, localNeedsReboot, starting],
   );
 
   return {
