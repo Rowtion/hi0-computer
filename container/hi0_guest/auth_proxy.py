@@ -402,20 +402,24 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
                     with contextlib.suppress(OSError, HTTPException):
                         conn.close()
 
+        no_body_status = 100 <= resp_status < 200 or resp_status in (204, 304)
         self.send_response(resp_status, resp_reason)
         for k, v in resp_headers:
             self.send_header(k, v)
-        if method == "HEAD":
-            self.send_header(
-                "Content-Length",
-                backend_content_length if backend_content_length is not None else "0",
-            )
-        else:
-            self.send_header("Content-Length", str(len(resp_body)))
+        if not no_body_status:
+            if method == "HEAD":
+                self.send_header(
+                    "Content-Length",
+                    backend_content_length
+                    if backend_content_length is not None
+                    else "0",
+                )
+            else:
+                self.send_header("Content-Length", str(len(resp_body)))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
-        if method != "HEAD" and resp_body:
+        if method != "HEAD" and not no_body_status and resp_body:
             self.wfile.write(resp_body)
 
     def do_GET(self) -> None:

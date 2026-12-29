@@ -105,6 +105,60 @@ BUILTIN_APPS: tuple[dict, ...] = (
 
 PKG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
 SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+APP_ICON_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+APP_ICON_MAX_BYTES = 512 * 1024
+APP_ICON_EXT_ORDER: tuple[str, ...] = ("svg", "png", "webp", "jpg")
+APP_ICON_MIME_TYPES: dict[str, str] = {
+    "svg": "image/svg+xml",
+    "png": "image/png",
+    "webp": "image/webp",
+    "jpg": "image/jpeg",
+}
+APP_ICON_ALIASES: dict[str, tuple[str, ...]] = {
+    "eog": ("org.gnome.eog", "eog", "image-x-generic"),
+    "loupe": ("org.gnome.Loupe", "loupe", "image-x-generic"),
+    "gnome-text-editor": (
+        "org.gnome.TextEditor",
+        "gnome-text-editor",
+        "accessories-text-editor",
+    ),
+    "papers": (
+        "org.gnome.Papers",
+        "papers",
+        "org.gnome.Evince",
+        "accessories-document-viewer",
+    ),
+    "celluloid": (
+        "io.github.celluloid_player.Celluloid",
+        "celluloid",
+        "multimedia-video-player",
+    ),
+    "mousepad": ("org.xfce.mousepad", "mousepad", "accessories-text-editor"),
+    "galculator": ("galculator", "accessories-calculator"),
+    "ristretto": ("org.xfce.ristretto", "ristretto", "image-x-generic"),
+    "footclient": ("foot",),
+}
+APP_ICON_SEARCH_DIRS: tuple[str, ...] = (
+    "/opt/hi0-apps/user/icons",
+    "/home/guiuser/.local/share/icons",
+    "/usr/share/icons/hicolor/scalable/apps",
+    "/usr/share/icons/hicolor/256x256/apps",
+    "/usr/share/icons/hicolor/128x128/apps",
+    "/usr/share/icons/hicolor/96x96/apps",
+    "/usr/share/icons/hicolor/64x64/apps",
+    "/usr/share/icons/hicolor/48x48/apps",
+    "/usr/share/icons/Adwaita/scalable/apps",
+    "/usr/share/icons/Adwaita/scalable/places",
+    "/usr/share/pixmaps",
+)
+APP_ICON_ALLOWED_ROOTS: tuple[str, ...] = (
+    "/opt/hi0-apps/user",
+    "/home/guiuser/.local/share/icons",
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+    "/usr/local/share/icons",
+    "/usr/local/share/pixmaps",
+)
 DESKTOP_FIELD_CODE_RE = re.compile(r"^%[fFuUdDnNickvm]$")
 GENERIC_DESKTOP_CATEGORIES = {
     "application",
@@ -650,6 +704,7 @@ def parse_desktop_file(path: str) -> dict | None:
     description = fields.get("Comment") or fields.get("GenericName") or ""
     cwd = fields.get("Path") or None
     wm_class = (fields.get("StartupWMClass") or "").strip()
+    icon_name = (fields.get("Icon") or "").strip()
     entry: dict = {
         "id": slug,
         "title": title,
@@ -666,6 +721,8 @@ def parse_desktop_file(path: str) -> dict | None:
     }
     if wm_class:
         entry["wmAppIds"] = [wm_class]
+    if icon_name:
+        entry["icon"] = icon_name
     return entry
 
 
@@ -804,6 +861,117 @@ def _is_under_roots(path: str, roots: tuple[str, ...]) -> bool:
         if real == real_root or real.startswith(real_root + os.sep):
             return True
     return False
+
+
+def is_valid_app_icon_id(app_id: str) -> bool:
+    return bool(APP_ICON_ID_RE.match(app_id)) and ".." not in app_id
+
+
+def _normalize_icon_ext(ext: str) -> str | None:
+    clean = ext.lower().lstrip(".")
+    if clean == "jpeg":
+        return "jpg"
+    if clean in APP_ICON_MIME_TYPES:
+        return clean
+    return None
+
+
+def _read_confined_icon_file(
+    candidate_path: str,
+    ext: str,
+    allowed_roots: tuple[str, ...],
+) -> tuple[bytes, str] | None:
+    mime = APP_ICON_MIME_TYPES.get(ext)
+    if not mime:
+        return None
+    real_path = os.path.realpath(candidate_path)
+    if not _is_under_roots(real_path, allowed_roots):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(real_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size <= 0 or st.st_size > APP_ICON_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(APP_ICON_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if not data or len(data) > APP_ICON_MAX_BYTES:
+        return None
+    return data, mime
+
+
+def resolve_app_icon(app_id: str) -> tuple[bytes, str] | None:
+    """Resolve an app icon from cached .desktop metadata and approved icon directories."""
+    if not is_valid_app_icon_id(app_id):
+        return None
+
+    app_id_lower = app_id.lower()
+    names: list[str] = []
+
+    for entry in discover_desktop_apps():
+        icon_val = str(entry.get("icon") or "").strip()
+        if not icon_val:
+            continue
+        entry_id = str(entry.get("id") or "").lower()
+        desktop_path = str(entry.get("desktopPath") or "")
+        stem = (
+            os.path.splitext(os.path.basename(desktop_path))[0].lower()
+            if desktop_path
+            else ""
+        )
+        if (
+            entry_id == app_id_lower
+            or stem == app_id_lower
+            or stem.endswith("." + app_id_lower)
+        ) and icon_val not in names:
+            names.append(icon_val)
+
+    for extra in (app_id, *APP_ICON_ALIASES.get(app_id, ())):
+        if extra and extra not in names:
+            names.append(extra)
+
+    allowed_roots = tuple(APP_ICON_ALLOWED_ROOTS)
+    search_dirs = tuple(APP_ICON_SEARCH_DIRS)
+
+    for name in names:
+        if name.startswith("/"):
+            norm_ext = _normalize_icon_ext(os.path.splitext(name)[1])
+            if norm_ext is not None:
+                found = _read_confined_icon_file(name, norm_ext, allowed_roots)
+                if found is not None:
+                    return found
+            continue
+
+        if "/" in name or "\\" in name or ".." in name:
+            continue
+
+        direct_ext = _normalize_icon_ext(os.path.splitext(name)[1])
+        for directory in search_dirs:
+            if not os.path.isdir(directory):
+                continue
+            if direct_ext is not None:
+                cand = os.path.join(directory, name)
+                found = _read_confined_icon_file(cand, direct_ext, allowed_roots)
+                if found is not None:
+                    return found
+            for ext in APP_ICON_EXT_ORDER:
+                cand = os.path.join(directory, f"{name}.{ext}")
+                found = _read_confined_icon_file(cand, ext, allowed_roots)
+                if found is not None:
+                    return found
+    return None
 
 
 def _reject_self_console_loopback(url: str) -> None:
@@ -2604,10 +2772,54 @@ class Handler(LiteHTTPRequestHandler):
             return None, "JSON body must be an object", 400
         return body, None, 200
 
+    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                self.wfile.write(body)
+        except OSError:
+            self.close_connection = True
+
+    def _send_no_content(self) -> None:
+        self.send_response(204)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        try:
+            self.end_headers()
+        except OSError:
+            self.close_connection = True
+
     def do_GET(self) -> None:
         if not self._authorize_request():
             return
         path, _, query_str = self.path.partition("?")
+        if path.startswith("/apps/") and path.endswith("/icon"):
+            raw_id = path[len("/apps/") : -len("/icon")]
+            if "/" in raw_id:
+                self._send_json(400, {"ok": False, "error": "Invalid app ID"})
+                return
+            import urllib.parse
+
+            app_id = urllib.parse.unquote(raw_id)
+            if not is_valid_app_icon_id(app_id):
+                self._send_json(400, {"ok": False, "error": "Invalid app ID"})
+                return
+            try:
+                resolved = resolve_app_icon(app_id)
+            except (OSError, ValueError, RuntimeError) as err:
+                self._send_json(500, {"ok": False, "error": str(err)})
+                return
+            if resolved is None:
+                self._send_no_content()
+                return
+            data, content_type = resolved
+            self._send_bytes(200, data, content_type)
+            return
         if path == "/dev/ports":
             try:
                 self._send_json(
