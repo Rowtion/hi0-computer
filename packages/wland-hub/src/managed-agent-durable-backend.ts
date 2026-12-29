@@ -885,6 +885,7 @@ export function createDurableManagedAgentBackend(
 
   fxDriver = new ManagedFxDriver({
     durability,
+    sqliteWorld: worldInstance,
     agentName: 'hi0-managed',
     tools: wrappedDriverTools,
     effortPolicy,

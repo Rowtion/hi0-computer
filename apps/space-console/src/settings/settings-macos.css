@@ -1793,3 +1793,153 @@
   line-height: 1.45;
   color: var(--md-sys-color-tertiary);
 }
+
+/* Outbound Network Ledger (transparent egress audit inside Settings → Network) */
+.hi0-net-ledger {
+  gap: 10px !important;
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+
+.hi0-net-ledger__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hi0-net-ledger__controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hi0-net-ledger__empty {
+  font-size: 12.5px;
+  color: var(--md-sys-color-on-surface-variant);
+  padding: 12px 10px;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container-low);
+  text-align: center;
+}
+
+.hi0-net-ledger__table-wrap {
+  container-type: inline-size;
+  max-block-size: 240px;
+  overflow: auto;
+  border-radius: var(--md-sys-shape-corner-md);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 55%, transparent);
+}
+
+.hi0-net-ledger__table-wrap:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.hi0-net-ledger__table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.hi0-net-ledger__table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--md-sys-color-surface-container);
+  padding: 7px 10px;
+  border-bottom: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 60%, transparent);
+  white-space: nowrap;
+}
+
+.hi0-net-ledger__table tbody td {
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 32%, transparent);
+  vertical-align: middle;
+  color: var(--md-sys-color-on-surface);
+}
+
+.hi0-net-ledger__table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.hi0-net-ledger__time {
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.hi0-net-ledger__host {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hi0-net-ledger__port {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hi0-net-ledger__source {
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.hi0-net-ledger__status-cell {
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hi0-net-ledger__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--md-sys-shape-corner-full);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.5;
+}
+
+.hi0-net-ledger__pill--allowed {
+  background: color-mix(in oklab, var(--md-sys-color-primary) 13%, transparent);
+  color: var(--md-sys-color-primary);
+}
+
+.hi0-net-ledger__pill--blocked {
+  background: color-mix(in oklab, var(--md-sys-color-error) 14%, transparent);
+  color: var(--md-sys-color-error);
+}
+
+.hi0-net-ledger__allow-btn {
+  appearance: none;
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline) 65%, transparent);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+  padding: 2px 7px;
+  border-radius: var(--md-sys-shape-corner-full);
+  cursor: pointer;
+}
+
+.hi0-net-ledger__allow-btn:hover {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.hi0-net-ledger__allow-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 1px;
+}
