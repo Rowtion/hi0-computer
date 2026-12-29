@@ -684,6 +684,7 @@ const MAX_RESULT_BYTES = 48 * 1024;
 const MAX_SPILL_PREVIEW_CHARS = 2000;
 let nextId = 0;
 let sharedSock = null;
+let sharedSockPath = '';
 let sharedBuf = '';
 const pending = new Map();
 
@@ -694,16 +695,37 @@ function rejectAllPending(err) {
   pending.clear();
 }
 
-function getSharedSocket() {
-  if (sharedSock && !sharedSock.destroyed) {
-    sharedSock.ref();
-    return sharedSock;
+function resetRpcState() {
+  const sock = sharedSock;
+  sharedSock = null;
+  sharedSockPath = '';
+  sharedBuf = '';
+  if (pending.size > 0) {
+    rejectAllPending(new Error('RPC socket reset'));
   }
+  if (sock && !sock.destroyed) {
+    try {
+      sock.destroy();
+    } catch {
+      // Ignore socket destroy errors during reset
+    }
+  }
+}
+
+function getSharedSocket() {
   const sockPath = process.env.HI0_RPC_SOCK || '';
   if (!sockPath) {
     throw new Error('HI0_RPC_SOCK not configured');
   }
+  if (sharedSock && !sharedSock.destroyed && sharedSockPath === sockPath) {
+    sharedSock.ref();
+    return sharedSock;
+  }
+  if (sharedSock) {
+    resetRpcState();
+  }
   sharedBuf = '';
+  sharedSockPath = sockPath;
   const sock = sockPath.startsWith('tcp://')
     ? (() => {
         const u = new URL(sockPath);
@@ -714,6 +736,7 @@ function getSharedSocket() {
     : net.createConnection(sockPath);
 
   sock.on('data', (chunk) => {
+    if (sharedSock !== sock) return;
     sharedBuf += chunk.toString('utf8');
     let nl = sharedBuf.indexOf('\n');
     while (nl !== -1) {
@@ -744,14 +767,22 @@ function getSharedSocket() {
   });
 
   sock.on('error', (err) => {
-    if (sharedSock === sock) sharedSock = null;
-    rejectAllPending(err);
+    if (sharedSock === sock) {
+      sharedSock = null;
+      sharedSockPath = '';
+      sharedBuf = '';
+      rejectAllPending(err);
+    }
   });
 
   sock.on('close', () => {
-    if (sharedSock === sock) sharedSock = null;
-    if (pending.size > 0) {
-      rejectAllPending(new Error('RPC socket closed before response'));
+    if (sharedSock === sock) {
+      sharedSock = null;
+      sharedSockPath = '';
+      sharedBuf = '';
+      if (pending.size > 0) {
+        rejectAllPending(new Error('RPC socket closed before response'));
+      }
     }
   });
 
@@ -1047,7 +1078,7 @@ const hi0 = {
 };
 
 export default hi0;
-export { hi0 };
+export { hi0, resetRpcState };
 `;
 
 /**
@@ -1326,83 +1357,351 @@ if __name__ == "__main__":
     main()
 """
 
-_STANDBY_NODE_SOURCE = """import { closeSync, writeSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import hi0 from './hi0.mjs';
+_STANDBY_NODE_SOURCE = """import { ChildProcess } from 'node:child_process';
+import { dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker, isMainThread, parentPort } from 'node:worker_threads';
 
-globalThis.hi0 = hi0;
+const SELF_URL = new URL(import.meta.url);
+const TPL_DIR = dirname(fileURLToPath(SELF_URL));
 
-let buf = '';
-let started = false;
+if (!isMainThread) {
+  const { default: hi0, resetRpcState } = await import('./hi0.mjs');
+  globalThis.hi0 = hi0;
 
-async function runDescriptor(rawLine) {
-  started = true;
-  process.stdin.pause();
-  process.stdin.destroy();
-  let desc;
-  try {
-    desc = JSON.parse(rawLine);
-  } catch (err) {
-    console.error(err);
-    process.exitCode = 1;
-    return;
+  let spawnedChild = false;
+  const origSpawn = ChildProcess.prototype.spawn;
+  ChildProcess.prototype.spawn = function (...args) {
+    spawnedChild = true;
+    try {
+      parentPort?.postMessage({ type: 'worker_spawned_child' });
+    } catch {}
+    return origSpawn.apply(this, args);
+  };
+
+  parentPort.postMessage({ type: 'worker_ready' });
+  parentPort.once('message', async (desc) => {
+    if (!desc || desc.type !== 'run') {
+      parentPort.close();
+      return;
+    }
+    try {
+      const nextEnv = desc.env || {};
+      for (const k of Object.keys(process.env)) {
+        if (!Object.prototype.hasOwnProperty.call(nextEnv, k)) {
+          delete process.env[k];
+        }
+      }
+      for (const [k, v] of Object.entries(nextEnv)) {
+        process.env[k] = String(v);
+      }
+      await import(pathToFileURL(desc.entryPath).href);
+    } catch (err) {
+      console.error(err);
+      process.exitCode = 1;
+    } finally {
+      try {
+        resetRpcState();
+      } catch {}
+      try {
+        if (!spawnedChild && typeof process.getActiveResourcesInfo === 'function') {
+          if (process.getActiveResourcesInfo().includes('ProcessWrap')) {
+            spawnedChild = true;
+          }
+        }
+      } catch {}
+      try {
+        parentPort.postMessage({ type: 'worker_done', spawnedChild });
+      } catch {}
+      parentPort.close();
+    }
+  });
+} else {
+  const TARGET_IDLE_WORKERS = 3;
+  const idleWorkers = [];
+  const bootingWorkers = [];
+  let runCount = 0;
+  let busy = false;
+  let shuttingDown = false;
+  let stdinBuf = '';
+
+  function sendFrame(obj) {
+    if (shuttingDown && obj.type !== 'done') return;
+    process.stdout.write(JSON.stringify(obj) + '\\n');
   }
-  try {
-    const nextEnv = desc.env || {};
-    for (const k of Object.keys(process.env)) {
-      if (!Object.prototype.hasOwnProperty.call(nextEnv, k)) {
-        delete process.env[k];
+
+  function spawnIdleWorker() {
+    if (shuttingDown) return null;
+    const worker = new Worker(SELF_URL, { stdout: true, stderr: true });
+    let settled = false;
+    const entry = { worker, ready: false, promise: null };
+    entry.promise = new Promise((resolve, reject) => {
+      const onMessage = (msg) => {
+        if (msg && msg.type === 'worker_ready') {
+          if (settled) return;
+          settled = true;
+          worker.off('message', onMessage);
+          worker.off('error', onError);
+          worker.off('exit', onExit);
+          entry.ready = true;
+          const bIdx = bootingWorkers.indexOf(entry);
+          if (bIdx !== -1) bootingWorkers.splice(bIdx, 1);
+          if (shuttingDown) {
+            void worker.terminate();
+            reject(new Error('shutting down'));
+            return;
+          }
+          idleWorkers.push(worker);
+          worker.once('exit', () => {
+            const idx = idleWorkers.indexOf(worker);
+            if (idx !== -1) idleWorkers.splice(idx, 1);
+          });
+          resolve(worker);
+          if (!shuttingDown && idleWorkers.length < TARGET_IDLE_WORKERS && bootingWorkers.length === 0) {
+            setImmediate(topUpIdleWorkers);
+          }
+        }
+      };
+      const onError = (err) => {
+        if (settled) return;
+        settled = true;
+        const bIdx = bootingWorkers.indexOf(entry);
+        if (bIdx !== -1) bootingWorkers.splice(bIdx, 1);
+        reject(err);
+      };
+      const onExit = (code) => {
+        if (settled) return;
+        settled = true;
+        const bIdx = bootingWorkers.indexOf(entry);
+        if (bIdx !== -1) bootingWorkers.splice(bIdx, 1);
+        reject(new Error('Standby worker exited before ready: ' + code));
+      };
+      worker.on('message', onMessage);
+      worker.once('error', onError);
+      worker.once('exit', onExit);
+    });
+    entry.promise.catch(() => {});
+    bootingWorkers.push(entry);
+    return entry;
+  }
+
+  function topUpIdleWorkers() {
+    if (shuttingDown) return;
+    if (bootingWorkers.length === 0 && idleWorkers.length < TARGET_IDLE_WORKERS) {
+      spawnIdleWorker();
+    }
+  }
+
+  async function acquireWorker() {
+    if (idleWorkers.length > 0) {
+      return idleWorkers.shift();
+    }
+    if (bootingWorkers.length > 0) {
+      const pending = bootingWorkers[0];
+      await pending.promise;
+      if (idleWorkers.length > 0) {
+        return idleWorkers.shift();
       }
     }
-    for (const [k, v] of Object.entries(nextEnv)) {
-      process.env[k] = String(v);
+    const created = spawnIdleWorker();
+    if (!created) {
+      throw new Error('Worker pool shutting down');
     }
-    if (desc.cwd) {
-      process.chdir(desc.cwd);
+    await created.promise;
+    if (idleWorkers.length > 0) {
+      return idleWorkers.shift();
     }
-    await import(pathToFileURL(desc.entryPath).href);
-  } catch (err) {
-    console.error(err);
-    process.exitCode = 1;
+    throw new Error('Failed to acquire pre-warmed worker');
   }
-}
 
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  if (started) return;
-  buf += chunk;
-  const nl = buf.indexOf('\\n');
-  if (nl !== -1) {
-    const line = buf.slice(0, nl).trim();
-    if (line) {
-      void runDescriptor(line);
-    } else {
-      started = true;
-      process.stdin.pause();
-      process.stdin.destroy();
+  async function runJob(desc) {
+    const runId = String(desc.runId || '');
+    if (busy || !runId || !desc.entryPath) {
+      sendFrame({
+        type: 'done',
+        runId,
+        exitCode: 1,
+        dirty: true,
+        rssBytes: process.memoryUsage.rss(),
+        runCount,
+        idleReady: idleWorkers.length,
+      });
+      return;
+    }
+    busy = true;
+    let dirty = false;
+    let exitCode = 1;
+    let worker = null;
+    try {
+      worker = await acquireWorker();
+      if (desc.cwd) {
+        process.chdir(desc.cwd);
+      }
+      await new Promise((resolve) => {
+        let workerExited = false;
+        let stdoutEnded = !worker.stdout;
+        let stderrEnded = !worker.stderr;
+        let resolved = false;
+
+        const maybeFinish = () => {
+          if (!resolved && workerExited && stdoutEnded && stderrEnded) {
+            resolved = true;
+            resolve();
+          }
+        };
+
+        if (worker.stdout) {
+          worker.stdout.setEncoding('utf8');
+          worker.stdout.on('data', (chunk) => {
+            if (chunk) {
+              sendFrame({ type: 'stdout', runId, chunk });
+            }
+          });
+          worker.stdout.on('end', () => {
+            stdoutEnded = true;
+            maybeFinish();
+          });
+          worker.stdout.on('error', () => {
+            stdoutEnded = true;
+            maybeFinish();
+          });
+        }
+
+        if (worker.stderr) {
+          worker.stderr.setEncoding('utf8');
+          worker.stderr.on('data', (chunk) => {
+            if (chunk) {
+              sendFrame({ type: 'stderr', runId, chunk });
+            }
+          });
+          worker.stderr.on('end', () => {
+            stderrEnded = true;
+            maybeFinish();
+          });
+          worker.stderr.on('error', () => {
+            stderrEnded = true;
+            maybeFinish();
+          });
+        }
+
+        worker.on('message', (msg) => {
+          if (msg && msg.type === 'worker_spawned_child') {
+            dirty = true;
+          } else if (msg && msg.type === 'worker_done' && msg.spawnedChild) {
+            dirty = true;
+          }
+        });
+
+        worker.on('error', (err) => {
+          dirty = true;
+          exitCode = 1;
+          const text = err && err.stack ? String(err.stack) : String(err);
+          sendFrame({ type: 'stderr', runId, chunk: text + '\\n' });
+        });
+
+        worker.once('exit', (code) => {
+          workerExited = true;
+          exitCode = typeof code === 'number' ? code : 1;
+          if (exitCode !== 0) {
+            dirty = true;
+          }
+          maybeFinish();
+        });
+
+        worker.postMessage({
+          type: 'run',
+          runId,
+          entryPath: desc.entryPath,
+          env: desc.env || {},
+        });
+        if (!shuttingDown && bootingWorkers.length === 0 && idleWorkers.length < TARGET_IDLE_WORKERS) {
+          setImmediate(topUpIdleWorkers);
+        }
+      });
+    } catch (err) {
+      dirty = true;
+      exitCode = 1;
+      const text = err && err.stack ? String(err.stack) : String(err);
+      sendFrame({ type: 'stderr', runId, chunk: text + '\\n' });
+    } finally {
+      runCount += 1;
+      try {
+        process.chdir(TPL_DIR);
+      } catch {}
+      busy = false;
+      sendFrame({
+        type: 'done',
+        runId,
+        exitCode,
+        dirty,
+        rssBytes: process.memoryUsage.rss(),
+        runCount,
+        idleReady: idleWorkers.length,
+      });
+      if (!dirty && !shuttingDown) {
+        setImmediate(topUpIdleWorkers);
+      }
     }
   }
-});
-process.stdin.on('end', () => {
-  if (started) return;
-  const line = buf.trim();
-  if (line) {
-    void runDescriptor(line);
+
+  async function shutdownAll() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const toStop = idleWorkers.splice(0, idleWorkers.length);
+    for (const entry of bootingWorkers.splice(0, bootingWorkers.length)) {
+      toStop.push(entry.worker);
+    }
+    await Promise.allSettled(toStop.map((w) => w.terminate()));
+    process.exit(0);
   }
-});
-const readyFdRaw = process.env.HI0_STANDBY_READY_FD;
-delete process.env.HI0_STANDBY_READY_FD;
-const readyFd = readyFdRaw ? Number(readyFdRaw) : NaN;
-if (Number.isInteger(readyFd) && readyFd >= 3) {
-  try {
-    writeSync(readyFd, '__HI0_STANDBY_READY__\\n');
-  } finally {
+
+  function handleLine(line) {
+    if (!line || shuttingDown) return;
+    let msg;
     try {
-      closeSync(readyFd);
-    } catch {}
+      msg = JSON.parse(line);
+    } catch {
+      sendFrame({ type: 'done', runId: '', exitCode: 1, dirty: true, rssBytes: process.memoryUsage.rss(), runCount, idleReady: 0 });
+      void shutdownAll();
+      return;
+    }
+    if (msg.type === 'shutdown') {
+      void shutdownAll();
+      return;
+    }
+    if (msg.type === 'run') {
+      void runJob(msg);
+    }
   }
-} else {
-  process.stdout.write('__HI0_STANDBY_READY__\\n');
+
+  const firstWorker = spawnIdleWorker();
+  await firstWorker.promise;
+  sendFrame({ type: 'ready' });
+  setImmediate(topUpIdleWorkers);
+
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    stdinBuf += chunk;
+    let nl = stdinBuf.indexOf('\\n');
+    while (nl !== -1) {
+      const line = stdinBuf.slice(0, nl).trim();
+      stdinBuf = stdinBuf.slice(nl + 1);
+      if (line) {
+        handleLine(line);
+      }
+      nl = stdinBuf.indexOf('\\n');
+    }
+  });
+  process.stdin.on('end', () => {
+    const tail = stdinBuf.trim();
+    stdinBuf = '';
+    if (tail) {
+      handleLine(tail);
+    }
+    if (!busy) {
+      void shutdownAll();
+    }
+  });
 }
 """
 
@@ -1752,7 +2051,6 @@ class _ZygoteManager:
             _kill_proc(proc)
 
 
-_NODE_STANDBY_READY_SENTINEL = "__HI0_STANDBY_READY__"
 _NODE_STANDBY_READY_TIMEOUT_SEC = 5.0
 _NODE_STANDBY_DEFAULT_POOL_SIZE = 3
 _NODE_STANDBY_DEFAULT_BURST_POOL_SIZE = 8
@@ -1760,12 +2058,19 @@ _NODE_STANDBY_HARD_MAX_POOL_SIZE = 16
 _NODE_STANDBY_DEFAULT_IDLE_DECAY_SEC = 30.0
 _NODE_STANDBY_MIN_IDLE_DECAY_SEC = 0.05
 _NODE_STANDBY_MAX_IDLE_DECAY_SEC = 600.0
+_NODE_STANDBY_DEFAULT_IDLE_TTL_SEC = 300.0
+_NODE_STANDBY_MIN_IDLE_TTL_SEC = 0.1
+_NODE_STANDBY_MAX_IDLE_TTL_SEC = 3600.0
+_NODE_STANDBY_DEFAULT_MAX_RUNS = 100
+_NODE_STANDBY_DEFAULT_MAX_RSS_MB = 256
 _NODE_STANDBY_DEFAULT_TAKE_WAIT_MS = 120.0
-_NODE_STANDBY_MAX_TAKE_WAIT_MS = 200.0
+_NODE_STANDBY_INITIAL_TAKE_WAIT_SEC = 1.5
+_NODE_STANDBY_MAX_TAKE_WAIT_MS = 2000.0
 _NODE_STANDBY_BURST_WINDOW_SEC = 2.0
 _NODE_STANDBY_MAX_CONCURRENT_SPAWNS = 3
 _NODE_STANDBY_BURST_MAX_CONCURRENT_SPAWNS = 6
 _NODE_STANDBY_REPLENISH_COALESCE_SEC = 0.050
+_NODE_STANDBY_LAZY_PREWARM_DELAY_SEC = 0.250
 
 
 def _parse_node_standby_pool_size(base_env):
@@ -1806,6 +2111,44 @@ def _parse_node_standby_idle_decay_sec(base_env):
     return max(_NODE_STANDBY_MIN_IDLE_DECAY_SEC, min(_NODE_STANDBY_MAX_IDLE_DECAY_SEC, parsed))
 
 
+def _parse_node_standby_idle_ttl_sec(base_env):
+    raw = base_env.get("HI0_NODE_STANDBY_IDLE_TTL_SEC")
+    if raw is None or str(raw).strip() == "":
+        return _NODE_STANDBY_DEFAULT_IDLE_TTL_SEC
+    try:
+        parsed = float(str(raw).strip())
+    except (ValueError, TypeError):
+        return _NODE_STANDBY_DEFAULT_IDLE_TTL_SEC
+    if parsed != parsed:
+        return _NODE_STANDBY_DEFAULT_IDLE_TTL_SEC
+    return max(_NODE_STANDBY_MIN_IDLE_TTL_SEC, min(_NODE_STANDBY_MAX_IDLE_TTL_SEC, parsed))
+
+
+def _parse_node_standby_max_runs(base_env):
+    raw = base_env.get("HI0_NODE_STANDBY_MAX_RUNS")
+    if raw is None or str(raw).strip() == "":
+        return _NODE_STANDBY_DEFAULT_MAX_RUNS
+    try:
+        parsed = int(str(raw).strip())
+    except (ValueError, TypeError):
+        return _NODE_STANDBY_DEFAULT_MAX_RUNS
+    return max(1, min(10000, parsed))
+
+
+def _parse_node_standby_max_rss_bytes(base_env):
+    raw = base_env.get("HI0_NODE_STANDBY_MAX_RSS_MB")
+    if raw is None or str(raw).strip() == "":
+        parsed = _NODE_STANDBY_DEFAULT_MAX_RSS_MB
+    else:
+        try:
+            parsed = float(str(raw).strip())
+        except (ValueError, TypeError):
+            parsed = _NODE_STANDBY_DEFAULT_MAX_RSS_MB
+        if parsed != parsed:
+            parsed = _NODE_STANDBY_DEFAULT_MAX_RSS_MB
+    return int(max(32.0, min(4096.0, parsed)) * 1024 * 1024)
+
+
 def _parse_node_standby_take_wait_sec(base_env):
     raw = base_env.get("HI0_NODE_STANDBY_TAKE_WAIT_MS")
     if raw is None or str(raw).strip() == "":
@@ -1819,6 +2162,120 @@ def _parse_node_standby_take_wait_sec(base_env):
     return max(0.0, min(_NODE_STANDBY_MAX_TAKE_WAIT_MS, parsed)) / 1000.0
 
 
+def _has_live_children(pid):
+    if os.name == "nt" or not pid:
+        return False
+    task_dir = f"/proc/{pid}/task"
+    if not os.path.isdir(task_dir):
+        return False
+    try:
+        for tid in os.listdir(task_dir):
+            children_path = os.path.join(task_dir, tid, "children")
+            try:
+                with open(children_path, "r", encoding="utf-8", errors="ignore") as f:
+                    if f.read().strip():
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+class _NodeWorker:
+    def __init__(self, proc):
+        self.proc = proc
+        self.run_count = 0
+        self.idle_ready = 1
+        self.last_used_ts = time.monotonic()
+        self._stdout_buf = bytearray()
+        self._stderr_lock = threading.Lock()
+        self._active_run_id = None
+        self._closed = False
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+    def set_active_run(self, run_id):
+        with self._stderr_lock:
+            self._active_run_id = run_id
+
+    def _drain_stderr(self):
+        pipe = self.proc.stderr
+        if pipe is None:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            fd = pipe.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        with self._stderr_lock:
+                            rid = self._active_run_id
+                        if rid:
+                            emit(STDERR_PREFIX, {"runId": rid, "chunk": tail})
+                    break
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    with self._stderr_lock:
+                        rid = self._active_run_id
+                    if rid:
+                        emit(STDERR_PREFIX, {"runId": rid, "chunk": text})
+        except Exception:
+            pass
+
+    def read_frame(self, timeout_sec=None):
+        if self.proc.stdout is None:
+            return None
+        try:
+            fd = self.proc.stdout.fileno()
+        except Exception:
+            return None
+        deadline = None if timeout_sec is None else (time.monotonic() + timeout_sec)
+        while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(self._stdout_buf[:nl]).decode("utf-8", errors="replace").strip()
+                del self._stdout_buf[: nl + 1]
+                if not raw:
+                    continue
+                try:
+                    return json.loads(raw)
+                except Exception:
+                    return {"type": "__protocol_error__"}
+            if global_shutdown.is_set() or self._closed:
+                return None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if os.name != "nt":
+                    try:
+                        ready_r, _, _ = select.select([fd], [], [], min(0.1, remaining))
+                    except (OSError, ValueError):
+                        return None
+                    if not ready_r:
+                        if self.proc.poll() is not None:
+                            return None
+                        continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return None
+            if not chunk:
+                if self._stdout_buf:
+                    raw = bytes(self._stdout_buf).decode("utf-8", errors="replace").strip()
+                    self._stdout_buf.clear()
+                    if raw:
+                        try:
+                            return json.loads(raw)
+                        except Exception:
+                            return {"type": "__protocol_error__"}
+                return None
+            self._stdout_buf.extend(chunk)
+
+
 class _NodeStandbyManager:
     def __init__(self, tpl_dir, base_env):
         self.tpl_dir = tpl_dir
@@ -1827,19 +2284,51 @@ class _NodeStandbyManager:
         self._max_burst_size = _parse_node_standby_burst_pool_size(base_env, self._base_size)
         self._target_size = self._base_size
         self._idle_decay_sec = _parse_node_standby_idle_decay_sec(base_env)
+        self._idle_ttl_sec = _parse_node_standby_idle_ttl_sec(base_env)
+        self._max_runs = _parse_node_standby_max_runs(base_env)
+        self._max_rss_bytes = _parse_node_standby_max_rss_bytes(base_env)
         self._take_wait_sec = _parse_node_standby_take_wait_sec(base_env)
         self._ready_timeout_sec = _NODE_STANDBY_READY_TIMEOUT_SEC
         self._cond = threading.Condition(threading.Lock())
         self._ready = deque()
         self._inflight = set()
+        self._leased = set()
         self._inflight_slots = 0
         self._spawning_count = 0
         self._active_runs = 0
+        self._ever_ready = False
+        self._started = False
+        self._lazy_timer = None
         self._last_take_ts = 0.0
         self._decay_timer = None
         self._closed = False
 
-    def start(self):
+    def start(self, delay_sec=0.0):
+        if global_shutdown.is_set() or self._base_size <= 0:
+            return
+        with self._cond:
+            if self._closed or self._started:
+                return
+            if delay_sec and delay_sec > 0.0:
+                if self._lazy_timer is None:
+                    timer = threading.Timer(delay_sec, self._on_lazy_timer)
+                    timer.daemon = True
+                    self._lazy_timer = timer
+                    timer.start()
+                return
+            self._started = True
+            timer = self._lazy_timer
+            self._lazy_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._schedule_replenish()
+
+    def _on_lazy_timer(self):
+        with self._cond:
+            self._lazy_timer = None
+            if self._closed or global_shutdown.is_set() or self._started:
+                return
+            self._started = True
         self._schedule_replenish()
 
     def wait_ready(self, timeout_sec=None):
@@ -1858,6 +2347,13 @@ class _NodeStandbyManager:
                 if remaining <= 0:
                     break
                 self._cond.wait(timeout=remaining)
+
+    def _cleanup_worker(self, worker, close_output=True):
+        if worker is None:
+            return
+        worker._closed = True
+        worker.set_active_run(None)
+        self._cleanup_proc(worker.proc, close_output=close_output)
 
     def _cleanup_proc(self, proc, close_output=True):
         if proc is None:
@@ -1881,11 +2377,18 @@ class _NodeStandbyManager:
                     pass
 
     def _ensure_decay_timer_locked(self, delay_sec=None):
-        if self._closed or global_shutdown.is_set() or self._target_size <= self._base_size:
+        if self._closed or global_shutdown.is_set():
+            return
+        need_decay = self._target_size > self._base_size
+        need_ttl = len(self._ready) > 0 and self._idle_ttl_sec < _NODE_STANDBY_DEFAULT_IDLE_TTL_SEC
+        if not need_decay and not need_ttl:
             return
         if self._decay_timer is not None:
             return
-        delay = self._idle_decay_sec if delay_sec is None else max(0.01, delay_sec)
+        if delay_sec is None:
+            delay = self._idle_decay_sec if need_decay else self._idle_ttl_sec
+        else:
+            delay = max(0.01, delay_sec)
         timer = threading.Timer(delay, self._decay_idle)
         timer.daemon = True
         self._decay_timer = timer
@@ -1893,149 +2396,82 @@ class _NodeStandbyManager:
 
     def _decay_idle(self):
         retired = []
+        now = time.monotonic()
         with self._cond:
             self._decay_timer = None
-            if self._closed or global_shutdown.is_set() or self._target_size <= self._base_size:
+            if self._closed or global_shutdown.is_set():
                 return
-            elapsed = time.monotonic() - self._last_take_ts
-            remaining = self._idle_decay_sec - elapsed
-            if remaining > 0.005:
-                self._ensure_decay_timer_locked(remaining)
-                return
-            self._target_size = self._base_size
-            while len(self._ready) > self._target_size:
-                retired.append(self._ready.pop())
-        for p in retired:
-            self._cleanup_proc(p, close_output=True)
+            if self._target_size > self._base_size:
+                if self._active_runs > 0:
+                    self._ensure_decay_timer_locked(self._idle_decay_sec)
+                else:
+                    elapsed = now - self._last_take_ts
+                    remaining = self._idle_decay_sec - elapsed
+                    if remaining > 0.005:
+                        self._ensure_decay_timer_locked(remaining)
+                    else:
+                        self._target_size = self._base_size
+                        while len(self._ready) > self._target_size:
+                            retired.append(self._ready.pop())
+            live = deque()
+            while self._ready:
+                w = self._ready.popleft()
+                if w.proc.poll() is not None or (now - w.last_used_ts) >= self._idle_ttl_sec:
+                    retired.append(w)
+                else:
+                    live.append(w)
+            self._ready = live
+            if self._ready and self._idle_ttl_sec < _NODE_STANDBY_DEFAULT_IDLE_TTL_SEC:
+                next_due = min(max(0.01, self._idle_ttl_sec - (now - w.last_used_ts)) for w in self._ready)
+                self._ensure_decay_timer_locked(next_due)
+        for w in retired:
+            self._cleanup_worker(w, close_output=True)
 
     def _maybe_expand_locked(self, now, was_empty):
         if self._max_burst_size <= self._base_size:
             return
-        recent_burst = self._last_take_ts > 0.0 and (now - self._last_take_ts) <= _NODE_STANDBY_BURST_WINDOW_SEC
-        if was_empty or (recent_burst and len(self._ready) < self._target_size):
-            if was_empty:
-                next_target = max(self._target_size + 3, self._base_size * 2)
-            else:
-                next_target = self._target_size + 2
+        if was_empty and (self._active_runs >= self._target_size or self._ever_ready):
+            next_target = max(self._target_size + 2, self._active_runs + 1)
             self._target_size = min(self._max_burst_size, next_target)
         if self._target_size > self._base_size:
             self._ensure_decay_timer_locked()
 
-    def _wait_for_ready(self, proc, ready_fd=None):
-        expected = (_NODE_STANDBY_READY_SENTINEL + "\n").encode("utf-8")
-        buf = bytearray()
-        if ready_fd is not None:
-            deadline = time.monotonic() + self._ready_timeout_sec
-            while True:
-                if global_shutdown.is_set() or self._closed:
-                    return False
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                try:
-                    ready_r, _, _ = select.select([ready_fd], [], [], min(0.1, remaining))
-                except (OSError, ValueError):
-                    return False
-                if not ready_r:
-                    if proc.poll() is not None:
-                        return False
-                    continue
-                try:
-                    chunk = os.read(ready_fd, 64)
-                except OSError:
-                    return False
-                if not chunk:
-                    return bytes(buf) == expected
-                buf.extend(chunk)
-                nl = buf.find(b"\n")
-                if nl != -1:
-                    return bytes(buf[: nl + 1]) == expected
-                if len(buf) > len(expected):
-                    return False
-
-        if proc.stdout is None:
-            return False
-        if os.name != "nt":
-            deadline = time.monotonic() + self._ready_timeout_sec
-            try:
-                fd = proc.stdout.fileno()
-            except Exception:
-                return False
-            while True:
-                if global_shutdown.is_set() or self._closed:
-                    return False
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                try:
-                    ready_r, _, _ = select.select([fd], [], [], min(0.1, remaining))
-                except (OSError, ValueError):
-                    return False
-                if not ready_r:
-                    if proc.poll() is not None:
-                        return False
-                    continue
-                need = len(expected) - len(buf)
-                if need <= 0:
-                    return False
-                try:
-                    chunk = os.read(fd, need)
-                except OSError:
-                    return False
-                if not chunk:
-                    return False
-                buf.extend(chunk)
-                nl = buf.find(b"\n")
-                if nl != -1:
-                    return bytes(buf[: nl + 1]) == expected and nl + 1 == len(buf)
-                if len(buf) >= len(expected):
-                    return False
-        else:
+    def _wait_for_ready(self, worker):
+        if os.name == "nt":
             timed_out = threading.Event()
 
             def _on_timeout():
                 timed_out.set()
-                _kill_proc(proc)
+                _kill_proc(worker.proc)
 
             timer = threading.Timer(self._ready_timeout_sec, _on_timeout)
             timer.daemon = True
             timer.start()
             try:
-                fd = proc.stdout.fileno()
-                while True:
-                    if global_shutdown.is_set() or self._closed or timed_out.is_set():
-                        return False
-                    need = len(expected) - len(buf)
-                    if need <= 0:
-                        return False
-                    try:
-                        chunk = os.read(fd, need)
-                    except OSError:
-                        return False
-                    if not chunk:
-                        return False
-                    buf.extend(chunk)
-                    nl = buf.find(b"\n")
-                    if nl != -1:
-                        return bytes(buf[: nl + 1]) == expected and nl + 1 == len(buf)
-                    if len(buf) >= len(expected):
-                        return False
+                msg = worker.read_frame(timeout_sec=self._ready_timeout_sec)
+                return (not timed_out.is_set()) and isinstance(msg, dict) and msg.get("type") == "ready"
             finally:
                 timer.cancel()
+        msg = worker.read_frame(timeout_sec=self._ready_timeout_sec)
+        return isinstance(msg, dict) and msg.get("type") == "ready"
+
+    def _total_live_locked(self):
+        return len(self._ready) + len(self._leased) + self._inflight_slots
 
     def _compute_replenish_locked(self):
         dead = []
         if self._closed or global_shutdown.is_set() or self._target_size <= 0:
             return dead, 0
+        now = time.monotonic()
         live = deque()
         while self._ready:
             candidate = self._ready.popleft()
-            if candidate.poll() is None:
+            if candidate.proc.poll() is None and (now - candidate.last_used_ts) < self._idle_ttl_sec:
                 live.append(candidate)
             else:
                 dead.append(candidate)
         self._ready = live
-        deficit = self._target_size - (len(self._ready) + self._spawning_count)
+        deficit = self._target_size - (len(self._ready) + len(self._leased) + self._spawning_count)
         if deficit > 0:
             spawn_cap = (
                 min(
@@ -2058,85 +2494,53 @@ class _NodeStandbyManager:
             return
         with self._cond:
             dead, to_spawn = self._compute_replenish_locked()
-            if len(self._ready) + self._inflight_slots < self._target_size:
+            if self._total_live_locked() < self._target_size:
                 self._cond.notify_all()
-        for p in dead:
-            self._cleanup_proc(p)
+        for w in dead:
+            self._cleanup_worker(w)
         for _ in range(to_spawn):
             threading.Thread(target=self._replenish_bg, daemon=True).start()
 
     def _replenish_bg(self):
         try:
             while True:
-                proc = None
-                ready_r = None
-                ready_w = None
+                worker = None
                 reserved = False
                 try:
                     with self._cond:
                         if self._closed or global_shutdown.is_set():
                             return
-                        if len(self._ready) + self._inflight_slots >= self._target_size:
+                        if self._total_live_locked() >= self._target_size:
                             return
-                        is_burst_refill = (
-                            self._target_size > self._base_size
-                            and len(self._ready) + self._inflight_slots < self._target_size
-                        )
-                        if not is_burst_refill and (
-                            len(self._ready) >= self._base_size
-                            or (len(self._ready) >= 2 and self._active_runs >= 2)
-                        ):
-                            self._cond.wait(timeout=_NODE_STANDBY_REPLENISH_COALESCE_SEC)
-                            if (
-                                self._closed
-                                or global_shutdown.is_set()
-                                or len(self._ready) + self._inflight_slots >= self._target_size
-                            ):
-                                return
                         self._inflight_slots += 1
                         reserved = True
 
                     popen_kwargs = {
                         "cwd": self.tpl_dir,
+                        "env": self.base_env,
                         "stdin": subprocess.PIPE,
                         "stdout": subprocess.PIPE,
                         "stderr": subprocess.PIPE,
                         "start_new_session": (os.name != "nt"),
                     }
-                    if os.name != "nt":
-                        ready_r, ready_w = os.pipe()
-                        child_env = self.base_env.copy()
-                        child_env["HI0_STANDBY_READY_FD"] = str(ready_w)
-                        popen_kwargs["env"] = child_env
-                        popen_kwargs["pass_fds"] = (ready_w,)
-                    else:
-                        popen_kwargs["env"] = self.base_env
-
-                    try:
-                        proc = subprocess.Popen(
-                            ["node", os.path.join(self.tpl_dir, "standby_node.mjs")],
-                            **popen_kwargs,
-                        )
-                    finally:
-                        if ready_w is not None:
-                            try:
-                                os.close(ready_w)
-                            except OSError:
-                                pass
-                            ready_w = None
+                    proc = subprocess.Popen(
+                        ["node", os.path.join(self.tpl_dir, "standby_node.mjs")],
+                        **popen_kwargs,
+                    )
+                    worker = _NodeWorker(proc)
 
                     with self._cond:
                         if self._closed or global_shutdown.is_set():
                             should_abort = True
                         else:
-                            self._inflight.add(proc)
+                            self._inflight.add(worker)
                             should_abort = False
                     if should_abort:
                         return
 
-                    ready = self._wait_for_ready(proc, ready_fd=ready_r)
+                    ready = self._wait_for_ready(worker)
                     with self._cond:
-                        self._inflight.discard(proc)
+                        self._inflight.discard(worker)
                         if reserved:
                             self._inflight_slots = max(0, self._inflight_slots - 1)
                             reserved = False
@@ -2144,11 +2548,14 @@ class _NodeStandbyManager:
                             ready
                             and not self._closed
                             and not global_shutdown.is_set()
-                            and proc.poll() is None
-                            and len(self._ready) < self._target_size
+                            and worker.proc.poll() is None
+                            and (len(self._ready) + len(self._leased)) < self._target_size
                         ):
-                            self._ready.append(proc)
-                            proc = None
+                            worker.last_used_ts = time.monotonic()
+                            self._ever_ready = True
+                            self._ready.append(worker)
+                            self._ensure_decay_timer_locked()
+                            worker = None
                             self._cond.notify_all()
                         elif not ready:
                             return
@@ -2158,43 +2565,83 @@ class _NodeStandbyManager:
                     if reserved:
                         with self._cond:
                             self._inflight_slots = max(0, self._inflight_slots - 1)
-                    if ready_r is not None:
-                        try:
-                            os.close(ready_r)
-                        except OSError:
-                            pass
-                    if ready_w is not None:
-                        try:
-                            os.close(ready_w)
-                        except OSError:
-                            pass
-                    if proc is not None:
+                    if worker is not None:
                         with self._cond:
-                            self._inflight.discard(proc)
-                        self._cleanup_proc(proc)
+                            self._inflight.discard(worker)
+                        self._cleanup_worker(worker)
         finally:
             with self._cond:
                 self._spawning_count = max(0, self._spawning_count - 1)
                 self._cond.notify_all()
 
     def _pop_live_ready_locked(self, dead):
+        now = time.monotonic()
+        live = deque()
+        chosen = None
         while self._ready:
             candidate = self._ready.popleft()
-            if candidate.poll() is None:
-                return candidate
-            dead.append(candidate)
+            if candidate.proc.poll() is None and (now - candidate.last_used_ts) < self._idle_ttl_sec:
+                if chosen is None and candidate.idle_ready > 0:
+                    chosen = candidate
+                else:
+                    live.append(candidate)
+            else:
+                dead.append(candidate)
+        self._ready = live
+        if chosen is not None:
+            return chosen
+        if self._ready:
+            return self._ready.popleft()
         return None
 
-    def release_active(self):
+    def return_worker(self, worker, dirty=False, rss_bytes=0):
+        if worker is None:
+            return
+        worker.set_active_run(None)
+        retire = bool(dirty)
+        if not retire and worker.proc.poll() is not None:
+            retire = True
+        if not retire and worker.run_count >= self._max_runs:
+            retire = True
+        if not retire and rss_bytes and rss_bytes > self._max_rss_bytes:
+            retire = True
+        if not retire and _has_live_children(worker.proc.pid):
+            retire = True
+
+        need_replenish = False
         with self._cond:
+            self._leased.discard(worker)
             self._active_runs = max(0, self._active_runs - 1)
-            if self._active_runs < 2:
+            self._last_take_ts = time.monotonic()
+            if (
+                not retire
+                and not self._closed
+                and not global_shutdown.is_set()
+                and len(self._ready) < self._target_size
+            ):
+                worker.last_used_ts = time.monotonic()
+                self._ready.append(worker)
+                self._ensure_decay_timer_locked()
                 self._cond.notify_all()
+                worker = None
+            else:
+                retire = True
+                if not self._closed and not global_shutdown.is_set():
+                    need_replenish = True
+                self._cond.notify_all()
+
+        if retire and worker is not None:
+            self._cleanup_worker(worker, close_output=True)
+        if need_replenish:
+            self._schedule_replenish()
+
+    def retire_worker(self, worker):
+        self.return_worker(worker, dirty=True)
 
     def take(self):
         if self._base_size <= 0 or global_shutdown.is_set():
             return None
-        proc = None
+        worker = None
         dead = []
         to_spawn = 0
         waited_take = False
@@ -2202,30 +2649,41 @@ class _NodeStandbyManager:
         with self._cond:
             if self._closed or global_shutdown.is_set():
                 return None
-            proc = self._pop_live_ready_locked(dead)
-            if proc is not None:
+            self._started = True
+            lazy_timer = self._lazy_timer
+            self._lazy_timer = None
+            worker = self._pop_live_ready_locked(dead)
+            if worker is not None:
+                self._leased.add(worker)
                 self._active_runs += 1
-            self._maybe_expand_locked(now, was_empty=(proc is None))
+            else:
+                self._maybe_expand_locked(now, was_empty=True)
             self._last_take_ts = now
             replenish_dead, to_spawn = self._compute_replenish_locked()
             dead.extend(replenish_dead)
-            if len(self._ready) + self._inflight_slots < self._target_size:
+            wait_sec = self._take_wait_sec
+            if not self._ever_ready and wait_sec < _NODE_STANDBY_INITIAL_TAKE_WAIT_SEC:
+                wait_sec = _NODE_STANDBY_INITIAL_TAKE_WAIT_SEC
+            if self._total_live_locked() < self._target_size:
                 self._cond.notify_all()
 
+        if lazy_timer is not None:
+            lazy_timer.cancel()
         for _ in range(to_spawn):
             threading.Thread(target=self._replenish_bg, daemon=True).start()
 
-        if proc is None and self._take_wait_sec > 0.0:
-            deadline = time.monotonic() + self._take_wait_sec
+        if worker is None and wait_sec > 0.0:
+            deadline = time.monotonic() + wait_sec
             with self._cond:
                 while (
-                    proc is None
+                    worker is None
                     and not self._closed
                     and not global_shutdown.is_set()
-                    and self._spawning_count > 0
+                    and (len(self._ready) > 0 or self._spawning_count > 0 or len(self._leased) > 0)
                 ):
-                    proc = self._pop_live_ready_locked(dead)
-                    if proc is not None:
+                    worker = self._pop_live_ready_locked(dead)
+                    if worker is not None:
+                        self._leased.add(worker)
                         self._active_runs += 1
                         waited_take = True
                         break
@@ -2234,31 +2692,41 @@ class _NodeStandbyManager:
                         break
                     self._cond.wait(timeout=remaining)
 
-        for p in dead:
-            self._cleanup_proc(p)
+        for w in dead:
+            self._cleanup_worker(w)
         if waited_take:
             self._schedule_replenish()
-        return proc
+        return worker
 
     def close(self):
-        ready_procs = []
-        inflight_procs = []
+        ready_workers = []
+        inflight_workers = []
+        leased_workers = []
         timer = None
+        lazy_timer = None
         with self._cond:
             self._closed = True
             timer = self._decay_timer
             self._decay_timer = None
+            lazy_timer = self._lazy_timer
+            self._lazy_timer = None
             while self._ready:
-                ready_procs.append(self._ready.popleft())
-            inflight_procs = list(self._inflight)
+                ready_workers.append(self._ready.popleft())
+            inflight_workers = list(self._inflight)
             self._inflight.clear()
+            leased_workers = list(self._leased)
+            self._leased.clear()
             self._cond.notify_all()
         if timer is not None:
             timer.cancel()
-        for proc in ready_procs:
-            self._cleanup_proc(proc, close_output=True)
-        for proc in inflight_procs:
-            self._cleanup_proc(proc, close_output=False)
+        if lazy_timer is not None:
+            lazy_timer.cancel()
+        for w in ready_workers:
+            self._cleanup_worker(w, close_output=True)
+        for w in inflight_workers:
+            self._cleanup_worker(w, close_output=False)
+        for w in leased_workers:
+            self._cleanup_worker(w, close_output=False)
 
 
 def emit(prefix, obj):
@@ -2459,7 +2927,8 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
     exit_code = -1
     srv = None
     rpc_thread = None
-    took_node_standby = False
+    standby_worker = None
+    standby_returned = False
     try:
         if os.name != "nt" and hasattr(socket, "AF_UNIX"):
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -2504,12 +2973,12 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                 return
 
             standby = node_mgr.take() if node_mgr is not None else None
-            took_node_standby = standby is not None
             if state["aborted"]:
                 if standby is not None:
-                    node_mgr._cleanup_proc(standby)
+                    node_mgr.retire_worker(standby)
                 return
             if standby is not None:
+                standby_worker = standby
                 wrapper = (
                     "const hi0 = globalThis.hi0;\n"
                     + body + "\n"
@@ -2517,15 +2986,96 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                 )
                 with open(entry_path, "w", encoding="utf-8") as f:
                     f.write(wrapper)
+
+                with runs_lock:
+                    if state["aborted"]:
+                        aborted_before_send = True
+                    else:
+                        state["proc"] = standby.proc
+                        aborted_before_send = False
+                if aborted_before_send:
+                    node_mgr.retire_worker(standby)
+                    standby_returned = True
+                    return
+
+                standby.set_active_run(run_id)
+                dirty = False
+                rss_bytes = 0
+                sent_ok = False
                 try:
-                    desc = (json.dumps({"entryPath": entry_path, "cwd": work_cwd, "env": env}) + "\n").encode("utf-8")
-                    standby.stdin.write(desc)
-                    standby.stdin.flush()
-                    standby.stdin.close()
-                    proc = standby
+                    desc = (
+                        json.dumps({
+                            "type": "run",
+                            "runId": run_id,
+                            "entryPath": entry_path,
+                            "cwd": work_cwd,
+                            "env": env,
+                        }) + "\n"
+                    ).encode("utf-8")
+                    standby.proc.stdin.write(desc)
+                    standby.proc.stdin.flush()
+                    sent_ok = True
                 except Exception:
-                    _kill_proc(standby)
-                    proc = None
+                    dirty = True
+
+                if sent_ok:
+                    got_done = False
+                    while not state["aborted"] and not global_shutdown.is_set():
+                        frame = standby.read_frame()
+                        if frame is None or not isinstance(frame, dict):
+                            dirty = True
+                            break
+                        ftype = frame.get("type")
+                        if ftype == "stdout":
+                            if frame.get("runId") != run_id:
+                                dirty = True
+                                break
+                            chunk = frame.get("chunk")
+                            if chunk:
+                                emit(STDOUT_PREFIX, {"runId": run_id, "chunk": str(chunk)})
+                        elif ftype == "stderr":
+                            if frame.get("runId") != run_id:
+                                dirty = True
+                                break
+                            chunk = frame.get("chunk")
+                            if chunk:
+                                emit(STDERR_PREFIX, {"runId": run_id, "chunk": str(chunk)})
+                        elif ftype == "done":
+                            if frame.get("runId") != run_id:
+                                dirty = True
+                                break
+                            got_done = True
+                            raw_code = frame.get("exitCode", 1)
+                            exit_code = int(raw_code) if isinstance(raw_code, int) else 1
+                            dirty = bool(frame.get("dirty")) or exit_code != 0
+                            raw_rss = frame.get("rssBytes", 0)
+                            rss_bytes = int(raw_rss) if isinstance(raw_rss, (int, float)) else 0
+                            raw_idle = frame.get("idleReady", 0)
+                            standby.idle_ready = int(raw_idle) if isinstance(raw_idle, int) else 0
+                            standby.run_count += 1
+                            break
+                        else:
+                            dirty = True
+                            break
+                    if not got_done:
+                        dirty = True
+
+                    with runs_lock:
+                        if state["aborted"] or global_shutdown.is_set():
+                            dirty = True
+                        if not dirty:
+                            state["proc"] = None
+                    standby.set_active_run(None)
+                    node_mgr.return_worker(standby, dirty=dirty, rss_bytes=rss_bytes)
+                    standby_returned = True
+                    return
+                else:
+                    with runs_lock:
+                        state["proc"] = None
+                    standby.set_active_run(None)
+                    node_mgr.retire_worker(standby)
+                    standby_returned = True
+                    standby_worker = None
 
             if proc is None:
                 js_dst = os.path.join(run_dir, "hi0.mjs")
@@ -2574,8 +3124,10 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
                     start_new_session=(os.name != "nt"),
                 )
 
-        state["proc"] = proc
-        if state["aborted"]:
+        with runs_lock:
+            state["proc"] = proc
+            aborted_now = state["aborted"]
+        if aborted_now:
             _kill_proc(proc)
 
         t_out = threading.Thread(target=stream_pipe, args=(proc.stdout, STDOUT_PREFIX), daemon=True)
@@ -2596,8 +3148,10 @@ def _run_job(run_id, lang, code, cwd, tpl_dir, base_env, extra_env=None, zygote_
         emit(STDERR_PREFIX, {"runId": run_id, "chunk": f"{exc}\n"})
         exit_code = 1
     finally:
-        if took_node_standby and node_mgr is not None:
-            node_mgr.release_active()
+        if standby_worker is not None and not standby_returned and node_mgr is not None:
+            with runs_lock:
+                state["proc"] = None
+            node_mgr.retire_worker(standby_worker)
         run_shutdown.set()
         if srv is not None:
             try:
@@ -2666,12 +3220,11 @@ def main():
             pass
 
         base_env = _build_base_env(tpl_dir)
-        node_mgr = _NodeStandbyManager(tpl_dir, base_env)
-        node_mgr.start()
         zygote_mgr = _ZygoteManager(tpl_dir, base_env)
         zygote_mgr.start(wait=True)
-        node_mgr.wait_ready()
+        node_mgr = _NodeStandbyManager(tpl_dir, base_env)
         emit(READY_PREFIX, {"ok": True})
+        node_mgr.start(delay_sec=_NODE_STANDBY_LAZY_PREWARM_DELAY_SEC)
 
         while True:
             raw = _read_stdin_line()
@@ -2702,12 +3255,15 @@ def main():
                 ).start()
             elif mtype == "abort":
                 run_id = str(msg.get("runId") or "")
+                proc_to_kill = None
                 with runs_lock:
                     st = runs.get(run_id)
-                if st is not None:
-                    st["aborted"] = True
-                    st["shutdown"].set()
-                    _kill_proc(st.get("proc"))
+                    if st is not None:
+                        st["aborted"] = True
+                        st["shutdown"].set()
+                        proc_to_kill = st.get("proc")
+                if proc_to_kill is not None:
+                    _kill_proc(proc_to_kill)
             elif mtype == "rpc_reply":
                 run_id = str(msg.get("runId") or "")
                 req_id = msg.get("id")

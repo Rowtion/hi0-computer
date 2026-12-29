@@ -2499,16 +2499,19 @@ test('CodeModeDispatcher ready-gated Node standby pool handles back-to-back and 
     // Wait for initial standby pool to finish booting and emit readiness sentinel
     await waitForStandbyWorkers(3);
 
-    // 1. Back-to-back JS runs: verify stdout has no readiness sentinel leakage and each run uses a fresh worker PID
+    // 1. Back-to-back JS runs: verify stdout has no readiness sentinel leakage, workers are reused,
+    // and each run executes in a fresh isolated worker_threads context.
     const seqPids = new Set<number>();
+    const seqThreadIds = new Set<string>();
     for (let i = 0; i < 6; i += 1) {
       const res = await dispatcher.execute({
         language: 'javascript',
         cwd: tmp,
         timeoutMs: 15_000,
         code: `
+const { threadId } = await import('node:worker_threads');
 console.log('seq-run-${i}');
-return { index: ${i}, pid: process.pid };
+return { index: ${i}, pid: process.pid, threadId };
 `,
         onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
       });
@@ -2516,12 +2519,18 @@ return { index: ${i}, pid: process.pid };
       assert.equal(res.exitCode, 0);
       assert.equal(res.stdoutTail.trim(), `seq-run-${i}`);
       assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
-      const data = res.result as { index: number; pid: number };
+      const data = res.result as { index: number; pid: number; threadId: number };
       assert.equal(data.index, i);
       assert.equal(typeof data.pid, 'number');
+      assert.ok(data.threadId > 0, `Expected worker_threads isolate threadId > 0, got ${data.threadId}`);
       seqPids.add(data.pid);
+      seqThreadIds.add(`${data.pid}:${data.threadId}`);
     }
-    assert.equal(seqPids.size, 6, 'Each back-to-back JS run must execute in a distinct single-use process');
+    assert.ok(
+      seqPids.size >= 1 && seqPids.size <= 3,
+      `Expected 6 sequential JS runs to reuse baseline 3 standby OS processes, observed ${seqPids.size} PIDs`,
+    );
+    assert.equal(seqThreadIds.size, 6, 'Each back-to-back JS run must execute in a fresh worker_threads isolate');
 
     // Allow pool to replenish to full capacity before 3-way concurrent burst
     await waitForStandbyWorkers(3);
@@ -2732,16 +2741,26 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
     const standbyScriptPath = (probe.result as { argv1: string }).argv1;
     assert.match(standbyScriptPath, /standby_node\.mjs$/);
 
-    // Trigger a sequential burst to expand target pool size above baseline (2 -> up to 6)
+    // Trigger a concurrent burst to expand target pool size above baseline (2 -> up to 6)
+    // while enforcing exclusive 1-run-per-OS-process leasing.
+    const burstResults = await Promise.all(
+      [0, 1, 2, 3, 4].map((i) =>
+        dispatcher.execute({
+          language: 'javascript',
+          cwd: tmp,
+          timeoutMs: 15_000,
+          code: `
+await new Promise((r) => setTimeout(r, 250));
+console.log('burst-${i}');
+return { i: ${i}, pid: process.pid, argv1: process.argv[1] };
+`,
+          onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+        }),
+      ),
+    );
     const burstPids = new Set<number>();
-    for (let i = 0; i < 6; i += 1) {
-      const res = await dispatcher.execute({
-        language: 'javascript',
-        cwd: tmp,
-        timeoutMs: 15_000,
-        code: `console.log('burst-${i}'); return { i: ${i}, pid: process.pid, argv1: process.argv[1] };`,
-        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
-      });
+    for (let i = 0; i < burstResults.length; i += 1) {
+      const res = burstResults[i];
       assert.equal(res.ok, true, `Burst call ${i} failed: ${res.stderrTail}`);
       assert.equal(res.stdoutTail.trim(), `burst-${i}`);
       assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
@@ -2749,7 +2768,7 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
       assert.equal(data.i, i);
       burstPids.add(data.pid);
     }
-    assert.equal(burstPids.size, 6, 'Each burst JS call must run in a distinct OS process');
+    assert.equal(burstPids.size, 5, 'All 5 concurrent burst JS calls must execute in distinct OS processes');
 
     if (process.platform !== 'win32') {
       // Wait for burst replenishment to push active standby worker count above the 2-process baseline
@@ -2786,7 +2805,7 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
   }
 });
 
-test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby workers with distinct PIDs and clean idle decay', async () => {
+test('CodeModeDispatcher 15-call 0ms-spaced JS burst reuses warm standby workers with isolated per-run contexts, dirty eviction, and clean idle decay', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst15-'));
   const dispatcher = new CodeModeDispatcher(
     (runnerPyCode) => ({
@@ -2802,25 +2821,53 @@ test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby
     { idleTimeoutMs: 60_000 },
   );
   try {
-    // Do NOT manually sleep/poll for standby workers: warmup() must wait for baseline Node readiness
     await dispatcher.warmup();
 
     const burstPids = new Set<number>();
+    const burstIsolates = new Set<string>();
     let standbyScriptPath = '';
     for (let i = 0; i < 15; i += 1) {
       const res = await dispatcher.execute({
         language: 'javascript',
         cwd: tmp,
         timeoutMs: 15_000,
-        code: `console.log('burst15-${i}'); return { i: ${i}, pid: process.pid, argv1: process.argv[1] };`,
+        extraEnv: { HI0_BURST_ITER: String(i) },
+        code: `
+const { threadId } = await import('node:worker_threads');
+const prevGlobal = globalThis.__hi0BurstLeak ?? null;
+const prevMutatedEnv = process.env.HI0_BURST_MUTATED ?? null;
+globalThis.__hi0BurstLeak = 'run-${i}';
+process.env.HI0_BURST_MUTATED = 'mutated-${i}';
+console.log('burst15-${i}');
+return {
+  i: ${i},
+  pid: process.pid,
+  threadId,
+  argv1: process.argv[1],
+  prevGlobal,
+  prevMutatedEnv,
+  iterEnv: process.env.HI0_BURST_ITER ?? null,
+};
+`,
         onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
       });
       assert.equal(res.ok, true, `Burst call ${i} failed: ${res.stderrTail}`);
       assert.equal(res.exitCode, 0);
       assert.equal(res.stdoutTail.trim(), `burst15-${i}`);
       assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
-      const data = res.result as { i: number; pid: number; argv1: string };
+      const data = res.result as {
+        i: number;
+        pid: number;
+        threadId: number;
+        argv1: string;
+        prevGlobal: string | null;
+        prevMutatedEnv: string | null;
+        iterEnv: string | null;
+      };
       assert.equal(data.i, i);
+      assert.equal(data.prevGlobal, null, `Global leaked into burst call ${i}`);
+      assert.equal(data.prevMutatedEnv, null, `Mutated env leaked into burst call ${i}`);
+      assert.equal(data.iterEnv, String(i));
       assert.match(
         data.argv1,
         /standby_node\.mjs$/,
@@ -2828,8 +2875,59 @@ test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby
       );
       if (!standbyScriptPath) standbyScriptPath = data.argv1;
       burstPids.add(data.pid);
+      burstIsolates.add(`${data.pid}:${data.threadId}`);
     }
-    assert.equal(burstPids.size, 15, 'All 15 back-to-back JS burst calls must execute in distinct OS processes');
+    assert.ok(
+      burstPids.size >= 1 && burstPids.size <= 3,
+      `Expected 15 sequential JS burst calls to reuse baseline 3 standby OS processes, observed ${burstPids.size} PIDs`,
+    );
+    assert.equal(
+      burstIsolates.size,
+      15,
+      'All 15 back-to-back JS burst calls must execute in distinct worker_threads isolates',
+    );
+
+    // Dirty-worker eviction on abort: aborting a run discards its OS worker process so it is never reused
+    const abortPidFile = join(tmp, 'aborted-worker.pid');
+    const ac = new AbortController();
+    const abortedRun = dispatcher.execute({
+      language: 'javascript',
+      cwd: tmp,
+      timeoutMs: 15_000,
+      signal: ac.signal,
+      code: `
+const { writeFileSync } = await import('node:fs');
+writeFileSync(${JSON.stringify(abortPidFile)}, String(process.pid), 'utf8');
+await new Promise((r) => setTimeout(r, 30000));
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    const pidWaitDeadline = Date.now() + 3_000;
+    while (Date.now() < pidWaitDeadline && !existsSync(abortPidFile)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(abortPidFile), true, 'Expected aborted run to record its worker PID');
+    const abortedPid = Number(readFileSync(abortPidFile, 'utf8').trim());
+    ac.abort();
+    const abortedRes = await abortedRun;
+    assert.equal(abortedRes.ok, false);
+    assert.equal(abortedRes.aborted, true);
+
+    for (let i = 0; i < 4; i += 1) {
+      const followUp = await dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `return { pid: process.pid };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(followUp.ok, true, followUp.stderrTail);
+      assert.notEqual(
+        (followUp.result as { pid: number }).pid,
+        abortedPid,
+        'Aborted worker process must be evicted and never reused',
+      );
+    }
 
     if (process.platform !== 'win32') {
       let decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
@@ -2845,6 +2943,202 @@ test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby
         `Expected idle standby pool to decay back to baseline 3 workers, found ${decayedCount}`,
       );
     }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('CodeModeDispatcher reused single Node worker isolates globals, env, cwd, ESM imports, and RPC sockets, and retires on non-zero exit, grandchild spawn, or max runs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-reuse-iso-'));
+  const cwdA = join(tmp, 'dir-a');
+  const cwdB = join(tmp, 'dir-b');
+  mkdirSync(cwdA, { recursive: true });
+  mkdirSync(cwdB, { recursive: true });
+  const statefulModPath = join(tmp, 'stateful-mod.mjs');
+  writeFileSync(
+    statefulModPath,
+    'export let count = 0;\nexport function bump() { count += 1; return count; }\n',
+    'utf8',
+  );
+
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode) => ({
+      command: PYTHON_BIN,
+      args: ['-u', '-c', runnerPyCode],
+      env: {
+        ...process.env,
+        HI0_NODE_STANDBY_POOL_SIZE: '1',
+        HI0_NODE_STANDBY_BURST_POOL_SIZE: '1',
+        HI0_NODE_STANDBY_MAX_RUNS: '3',
+        HI0_NODE_STANDBY_TAKE_WAIT_MS: '1500',
+      },
+    }),
+    { idleTimeoutMs: 60_000 },
+  );
+
+  try {
+    await dispatcher.warmup();
+
+    // Run 1 & Run 2 reuse the EXACT same Node OS PID (pool size = 1)
+    const run1 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_RUN_TOKEN: 'token-1' },
+      code: `
+const { threadId } = await import('node:worker_threads');
+const { pathToFileURL } = await import('node:url');
+const mod = await import(pathToFileURL(${JSON.stringify(statefulModPath)}).href);
+globalThis.__hi0CrossRun = 'from-run-1';
+process.env.HI0_EXTRA_MUT = 'mut-1';
+const rpcReply = await hi0.app.list();
+return {
+  pid: process.pid,
+  threadId,
+  cwd: process.cwd(),
+  sock: process.env.HI0_RPC_SOCK,
+  token: process.env.HI0_RUN_TOKEN,
+  modCount: mod.bump(),
+  rpcTag: rpcReply?.tag ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: 'rpc-1' } }),
+    });
+    assert.equal(run1.ok, true, run1.stderrTail);
+    const d1 = run1.result as {
+      pid: number;
+      threadId: number;
+      cwd: string;
+      sock: string;
+      token: string;
+      modCount: number;
+      rpcTag: string;
+    };
+    assert.equal(d1.cwd, cwdA);
+    assert.equal(d1.token, 'token-1');
+    assert.equal(d1.modCount, 1);
+    assert.equal(d1.rpcTag, 'rpc-1');
+
+    const run2 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdB,
+      timeoutMs: 15_000,
+      extraEnv: { HI0_RUN_TOKEN: 'token-2' },
+      code: `
+const { threadId } = await import('node:worker_threads');
+const { pathToFileURL } = await import('node:url');
+const mod = await import(pathToFileURL(${JSON.stringify(statefulModPath)}).href);
+const rpcReply = await hi0.app.list();
+return {
+  pid: process.pid,
+  threadId,
+  cwd: process.cwd(),
+  sock: process.env.HI0_RPC_SOCK,
+  token: process.env.HI0_RUN_TOKEN,
+  leakedGlobal: globalThis.__hi0CrossRun ?? null,
+  leakedEnv: process.env.HI0_EXTRA_MUT ?? null,
+  modCount: mod.bump(),
+  rpcTag: rpcReply?.tag ?? null,
+};
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: { tag: 'rpc-2' } }),
+    });
+    assert.equal(run2.ok, true, run2.stderrTail);
+    const d2 = run2.result as {
+      pid: number;
+      threadId: number;
+      cwd: string;
+      sock: string;
+      token: string;
+      leakedGlobal: string | null;
+      leakedEnv: string | null;
+      modCount: number;
+      rpcTag: string;
+    };
+    assert.equal(d2.pid, d1.pid, 'Run 2 must reuse the single warm Node OS process');
+    assert.notEqual(d2.threadId, d1.threadId, 'Run 2 must execute in a fresh worker_threads isolate');
+    assert.equal(d2.cwd, cwdB, 'process.cwd() must switch strictly per run');
+    assert.notEqual(d2.sock, d1.sock, 'Each run must connect to its own per-run HI0_RPC_SOCK');
+    assert.equal(d2.token, 'token-2');
+    assert.equal(d2.leakedGlobal, null, 'globalThis must not leak across runs on a reused worker');
+    assert.equal(d2.leakedEnv, null, 'process.env mutations must not leak across runs on a reused worker');
+    assert.equal(d2.modCount, 1, 'ESM module cache must be isolated per run');
+    assert.equal(d2.rpcTag, 'rpc-2', 'hi0.mjs RPC must reconnect cleanly to run 2 socket');
+
+    // Run 3 hits HI0_NODE_STANDBY_MAX_RUNS=3 -> worker retires after Run 3, so Run 4 gets a new OS PID
+    const run3 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `return { pid: process.pid };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(run3.ok, true, run3.stderrTail);
+    assert.equal((run3.result as { pid: number }).pid, d1.pid);
+
+    const run4 = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `return { pid: process.pid };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(run4.ok, true, run4.stderrTail);
+    const pidAfterMaxRuns = (run4.result as { pid: number }).pid;
+    assert.notEqual(pidAfterMaxRuns, d1.pid, 'Worker must retire after reaching HI0_NODE_STANDBY_MAX_RUNS');
+
+    // Non-zero exit retires the worker OS PID
+    const failRun = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `throw new Error('intentional failure');`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(failRun.ok, false);
+    assert.equal(failRun.exitCode, 1);
+
+    const runAfterFail = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `return { pid: process.pid };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(runAfterFail.ok, true, runAfterFail.stderrTail);
+    const pidAfterFail = (runAfterFail.result as { pid: number }).pid;
+    assert.notEqual(pidAfterFail, pidAfterMaxRuns, 'Worker must retire after non-zero exit');
+
+    // Spawning a grandchild process retires the worker OS PID even when the script exits 0
+    const spawnRun = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `
+const { spawn } = await import('node:child_process');
+const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+await new Promise((r) => child.once('exit', r));
+return { pid: process.pid };
+`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(spawnRun.ok, true, spawnRun.stderrTail);
+    assert.equal((spawnRun.result as { pid: number }).pid, pidAfterFail);
+
+    const runAfterSpawn = await dispatcher.execute({
+      language: 'javascript',
+      cwd: cwdA,
+      timeoutMs: 15_000,
+      code: `return { pid: process.pid };`,
+      onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+    });
+    assert.equal(runAfterSpawn.ok, true, runAfterSpawn.stderrTail);
+    assert.notEqual(
+      (runAfterSpawn.result as { pid: number }).pid,
+      pidAfterFail,
+      'Worker must retire after grandchild process spawn activity',
+    );
   } finally {
     dispatcher.close();
     rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
