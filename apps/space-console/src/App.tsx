@@ -4600,7 +4600,7 @@ export function App() {
       }
       onContextMenu={handleDesktopContextMenu}
     >
-      {!setupModalOpen ? (
+      {!setupModalOpen && !onboardingChecking ? (
         <a
           href="#hi0-main-content"
           className="hi0-skip-link"
@@ -4611,22 +4611,26 @@ export function App() {
       ) : null}
 
       {/* Layer 0: Local Atmospheric Wallpaper */}
-      <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
-      <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+      {!onboardingChecking ? (
+        <>
+          <WallpaperLayer theme={theme} overviewActive={browserCanvasSummary.overviewActive} />
+          <div className="hi0-wallpaper-scrim" aria-hidden="true" />
+        </>
+      ) : null}
 
       <div
-        id={setupModalOpen ? undefined : 'hi0-main-content'}
-        role={setupModalOpen ? undefined : 'main'}
+        id={setupModalOpen || onboardingChecking ? undefined : 'hi0-main-content'}
+        role={setupModalOpen || onboardingChecking ? undefined : 'main'}
         className="hi0-desktop-main"
-        aria-label={setupModalOpen ? undefined : 'Hi0 Computer workspace'}
-        tabIndex={setupModalOpen ? undefined : -1}
-        aria-hidden={setupModalOpen || undefined}
-        inert={setupModalOpen ? true : undefined}
+        aria-label={setupModalOpen || onboardingChecking ? undefined : 'Hi0 Computer workspace'}
+        tabIndex={setupModalOpen || onboardingChecking ? undefined : -1}
+        aria-hidden={setupModalOpen || onboardingChecking || undefined}
+        inert={setupModalOpen || onboardingChecking ? true : undefined}
       >
-        {!setupModalOpen ? (
+        {!setupModalOpen && !onboardingChecking ? (
           <VisuallyHidden as="h1">{t('shell.desktopHeading')}</VisuallyHidden>
         ) : null}
-        {!setupModalOpen && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
+        {!setupModalOpen && !onboardingChecking && voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null}
 
         {/* Layer 0.5: Hi0 Material Design 3 Navigation Rail, Companion Sheet & Artifacts Library */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
@@ -5773,6 +5777,8 @@ export function App() {
         </SurfaceErrorBoundary>
       ) : null}
 
+      {onboardingChecking ? <ModalSuspenseFallback variant="fullscreen" /> : null}
+
       {setupModalOpen ? (
         <SurfaceErrorBoundary
           surfaceName={t('onboarding.os.cardTitle')}
@@ -5786,7 +5792,7 @@ export function App() {
             void managedActions.refreshStatus();
           }}
         >
-          <Suspense fallback={<ModalSuspenseFallback />}>
+          <Suspense fallback={<ModalSuspenseFallback variant="fullscreen" />}>
             <Hi0Onboarding
               open
               workspaceDir={workspaceDir}

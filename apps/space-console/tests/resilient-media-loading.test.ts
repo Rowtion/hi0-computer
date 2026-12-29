@@ -119,6 +119,29 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   assert.match(inlineHtml, /role="status"/);
   assert.match(inlineHtml, /hi0-suspense-fallback--inline/);
 
+  // Fullscreen variant mounts opaque container immediately while delaying inner pill
+  const fullscreenDelayedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ModalSuspenseFallback, { variant: 'fullscreen' }),
+    ),
+  );
+  assert.match(fullscreenDelayedHtml, /role="status"/);
+  assert.match(fullscreenDelayedHtml, /aria-live="polite"/);
+  assert.match(fullscreenDelayedHtml, /hi0-suspense-fallback--fullscreen/);
+  assert.doesNotMatch(fullscreenDelayedHtml, /hi0-suspense-fallback__pill/);
+
+  const fullscreenRevealedHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ModalSuspenseFallback, { delayMs: 0, variant: 'fullscreen' }),
+    ),
+  );
+  assert.match(fullscreenRevealedHtml, /hi0-suspense-fallback--fullscreen/);
+  assert.match(fullscreenRevealedHtml, /hi0-suspense-fallback__pill/);
+
   // Verify App.tsx, WlandStage.tsx, Hi0BrowserWindow.tsx, and NativeAppManager.tsx use ModalSuspenseFallback instead of fallback={null},
   // while SettingsModal is statically imported for 0ms instant open (zero loading pill).
   const appSrc = readFileSync(resolve(consoleRoot, 'src/App.tsx'), 'utf8');
@@ -126,7 +149,7 @@ test('ModalSuspenseFallback enforces 150ms reveal delay and renders accessible r
   assert.match(appSrc, /import\s*\{\s*SettingsModal\s*\}\s*from\s*'\.\/settings\/SettingsModal'/);
   assert.doesNotMatch(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>\s*<SettingsModal/);
   assert.match(appSrc, /void loadI18nNamespace\('settings'\)/);
-  assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback \/>\}>[\s\S]*?<Hi0Onboarding/);
+  assert.match(appSrc, /<Suspense fallback=\{<ModalSuspenseFallback variant="fullscreen" \/>\}>[\s\S]*?<Hi0Onboarding/);
   assert.doesNotMatch(appSrc, /<Suspense fallback=\{null\}>/);
 
   const wlandSrc = readFileSync(resolve(consoleRoot, 'src/WlandStage.tsx'), 'utf8');
