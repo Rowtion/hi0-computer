@@ -8,6 +8,7 @@ export {
 export { createArtifactHubRouteHandler } from './artifact-hub-routes.js';
 export {
   listArtifactLibs,
+  listVirtualEsmArtifactLibs,
   readArtifactLib,
   getArtifactImportMapJson,
 } from './artifact-libs.js';

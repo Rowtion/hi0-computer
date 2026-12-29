@@ -13,11 +13,8 @@ import {
 import {
   formatRollingLiveCaption,
   LIVE_CAPTION_COMPLETED_TTL_MS,
-  resolveVisibleDualTrackCaptions,
 } from './live-duplex-timeline';
 import {
-  computeRmsEnergy,
-  downsampleFloat32ToInt16Pcm,
   startLiveMicCapture,
   type LiveMicCaptureController,
 } from './live-mic-capture';
@@ -28,6 +25,7 @@ import {
   LiveTransportSupervisor,
   WebSocketReadinessTracker,
 } from './live-transport-supervisor';
+import { LiveControlStateReconciler } from './live-control-state-reconciler';
 import {
   getPreferredLiveVoice,
   normalizeClientLiveVoiceId,
@@ -71,15 +69,7 @@ import {
   type PreferredLiveVoiceModel,
 } from './live-voice-preferences';
 
-export {
-  computeRmsEnergy,
-  createVoiceLevelChannel,
-  downsampleFloat32ToInt16Pcm,
-  formatRollingLiveCaption,
-  LIVE_CAPTION_COMPLETED_TTL_MS,
-  resolveVisibleDualTrackCaptions,
-  type LiveVoiceCaption,
-};
+export type { LiveVoiceCaption };
 
 import {
   accumulateAssistantTranscriptOutput,
@@ -88,17 +78,14 @@ import {
   AssistantCaptionSyncScheduler,
   attachAudioContextResumeGuard,
   attachMicDisconnectRecovery,
-  buildActiveDeliverableContextPayload,
   buildManagedLiveWebSocketUrl,
   coalesceLiveOutputUpdates,
   decodePcm16ToFloat32,
   DEFAULT_OUTPUT_SAMPLE_RATE_HZ,
-  isResumableAudioContextState,
   LIVE_MIC_AUDIO_CONSTRAINTS,
   LiveOutputFrameBatcher,
   LiveTranscriptFrameBatcher,
   mapAndSmoothVocalLevel,
-  MAX_PREOPEN_MIC_BUFFER_BYTES,
   MAX_WS_BUFFERED_BYTES,
   normalizeLiveSpeechTranscript,
   PreOpenMicAudioBuffer,
@@ -120,31 +107,10 @@ import {
   type UseLiveDuplexVoiceResult,
 } from "./live-voice-helpers";
 
-export {
-  accumulateAssistantTranscriptOutput,
-  ActiveDeliverableContextSync,
-  applyLiveOutputUpdate,
-  attachAudioContextResumeGuard,
-  attachMicDisconnectRecovery,
-  buildActiveDeliverableContextPayload,
-  buildManagedLiveWebSocketUrl,
-  coalesceLiveOutputUpdates,
-  decodePcm16ToFloat32,
-  isResumableAudioContextState,
-  LIVE_MIC_AUDIO_CONSTRAINTS,
-  LiveOutputFrameBatcher,
-  LiveTranscriptFrameBatcher,
-  mapAndSmoothVocalLevel,
-  MAX_PREOPEN_MIC_BUFFER_BYTES,
-  normalizeLiveSpeechTranscript,
-  PreOpenMicAudioBuffer,
-  reduceLiveVoiceToolCallEvent,
-  resolveLiveVoiceErrorMessage,
-  shouldSendBootstrapAudioReady,
-  syncGracefulHangupOnPlaybackTransition,
-  type LiveVoiceDesktopSpawnedInfo,
-  type UseLiveDuplexVoiceOptions,
-  type UseLiveDuplexVoiceResult,
+export type {
+  LiveVoiceDesktopSpawnedInfo,
+  UseLiveDuplexVoiceOptions,
+  UseLiveDuplexVoiceResult,
 };
 
 export function hasActiveLiveVoiceTakeoverResources(refs: {
@@ -177,7 +143,6 @@ export function useLiveDuplexVoice(
   const { sessionId, configured, onOpenAgentSettings, onDesktopSpawned } = options;
   const onDesktopSpawnedRef = useRef(onDesktopSpawned);
   onDesktopSpawnedRef.current = onDesktopSpawned;
-  const serverBoundSessionIdRef = useRef<string | null>(null);
   const { locale } = useI18n();
 
   const [status, setStatus] = useState<LiveVoiceStatus>('idle');
@@ -207,6 +172,15 @@ export function useLiveDuplexVoice(
     experimentalDuplexEnabled,
   );
   const preferredVoice = usePreferredLiveVoice();
+  const controlReconcilerRef = useRef<LiveControlStateReconciler<Hi0ClientVoiceId> | null>(null);
+  if (!controlReconcilerRef.current) {
+    controlReconcilerRef.current = new LiveControlStateReconciler<Hi0ClientVoiceId>({
+      sessionId,
+      voice: preferredVoice,
+    });
+  }
+  controlReconcilerRef.current.setDesiredSessionId(sessionId);
+  controlReconcilerRef.current.setDesiredVoice(preferredVoice);
   const subtitleStyle = useLiveSubtitleStyle();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -359,10 +333,29 @@ export function useLiveDuplexVoice(
       sink ? sink.getEstimatedPlayoutLatencyMs() : 0,
     );
   }, []);
-  const serverConfirmedVoiceRef = useRef<Hi0ClientVoiceId>(getPreferredLiveVoice());
   const [silentMode, setSilentMode] = useState(false);
   const silentModeRef = useRef(false);
   const bootstrapActiveRef = useRef(false);
+
+  const reconcileControlState = useCallback(() => {
+    const sock = wsRef.current;
+    if (!sock || sock.readyState !== WebSocket.OPEN) return;
+    controlReconcilerRef.current?.reconcile(
+      {
+        socketOpen: true,
+        bootstrapActive: bootstrapActiveRef.current,
+      },
+      (cmd) => {
+        if (wsRef.current !== sock || sock.readyState !== WebSocket.OPEN) return false;
+        try {
+          sock.send(JSON.stringify(cmd));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    );
+  }, []);
   const [bootstrapSignal, setBootstrapSignal] = useState<LiveVoiceBootstrapSignal>({
     identitySavedAt: null,
     dawnAppliedAt: null,
@@ -906,7 +899,6 @@ export function useLiveDuplexVoice(
       if (wsRef.current) {
         const sock = wsRef.current;
         wsRef.current = null;
-        serverBoundSessionIdRef.current = null;
         appContextSyncRef.current?.reset();
         try {
           sock.onopen = null;
@@ -920,6 +912,7 @@ export function useLiveDuplexVoice(
           // Ignore
         }
       }
+      controlReconcilerRef.current?.resetConnection();
 
       if (fallbackCtxRef.current) {
         const ctx = fallbackCtxRef.current;
@@ -1333,7 +1326,7 @@ export function useLiveDuplexVoice(
 
       // Open Hub Live control/signaling WebSocket immediately at t=0ms in parallel with mic wake
       const initialVoice = getPreferredLiveVoice();
-      serverConfirmedVoiceRef.current = initialVoice;
+      controlReconcilerRef.current?.setDesiredVoice(initialVoice);
       const reportTerminalTransportError = (code: string, message: string) => {
         if (startEpochRef.current !== myEpoch || !mountedRef.current) return;
         releaseAllResources();
@@ -1817,9 +1810,12 @@ export function useLiveDuplexVoice(
 
         upstreamReadyRef.current = false;
         const stillInBootstrap = bootstrapActiveRef.current;
+        const connectParams = controlReconcilerRef.current!.beginConnection({
+          bootstrapActive: stillInBootstrap,
+        });
         const wsUrl = buildManagedLiveWebSocketUrl(window.location.origin, {
-          sessionId: stillInBootstrap ? null : sessionId,
-          voice: serverConfirmedVoiceRef.current,
+          sessionId: connectParams.sessionId,
+          voice: connectParams.voice ?? getPreferredLiveVoice(),
           model: targetModel,
           binary: true,
           transport: transportForAttempt,
@@ -1868,6 +1864,7 @@ export function useLiveDuplexVoice(
           }
           appContextSyncRef.current?.reset();
           sendActiveDeliverableContext();
+          reconcileControlState();
         };
 
         nextWs.onmessage = (ev: MessageEvent) => {
@@ -1912,9 +1909,13 @@ export function useLiveDuplexVoice(
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
               const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
               if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
+                const shouldSyncPreference = controlReconcilerRef.current?.confirmVoice(normVoice, {
+                  serverInitiated: false,
+                });
+                if (shouldSyncPreference) {
+                  setPreferredLiveVoice(normVoice);
+                }
               }
-              setPreferredLiveVoice(msg.voice.trim());
             }
             if (answerSdp) {
               void webrtcClientRef.current.handleAnswer({
@@ -1944,9 +1945,21 @@ export function useLiveDuplexVoice(
               !Array.isArray(msg.payload)
             ) {
               const client = webrtcClientRef.current;
+              const payloadObj = msg.payload as Record<string, unknown>;
+              const eventType =
+                typeof payloadObj.event_type === 'string' ? payloadObj.event_type : 'unknown';
               dispatchWebRtcDataChannelSend({
                 sendEvent: (payload) => client.sendEvent(payload),
-                payload: msg.payload as Record<string, unknown>,
+                payload: payloadObj,
+                onDeferred: () => {
+                  sendClientAudioDiag('webrtc_dc_send_deferred', `event=${eventType}`);
+                },
+                onOversized: (result) => {
+                  sendClientAudioDiag(
+                    'webrtc_dc_send_oversized',
+                    `event=${eventType} bytes=${result.byteLength ?? 0} max=${result.maxBytes ?? 0}`,
+                  );
+                },
                 onFallback: (reason) => {
                   if (fallbackActivated || !supervisor.beginFallbackToWebSocket(reason)) {
                     return false;
@@ -1963,6 +1976,18 @@ export function useLiveDuplexVoice(
           }
           case 'webrtc.renegotiate': {
             if (transportModeRef.current !== 'webrtc' || !webrtcClientRef.current) return;
+            const handshakeEpoch =
+              typeof msg.handshakeEpoch === 'number' &&
+              Number.isInteger(msg.handshakeEpoch) &&
+              msg.handshakeEpoch > 0
+                ? msg.handshakeEpoch
+                : undefined;
+            if (
+              handshakeEpoch !== undefined &&
+              handshakeEpoch < webrtcClientRef.current.handshakeEpoch
+            ) {
+              return;
+            }
             const interactionId =
               typeof msg.interactionId === 'string' ? msg.interactionId.trim() : '';
             const announcePrompt =
@@ -1970,6 +1995,7 @@ export function useLiveDuplexVoice(
             if (interactionId) {
               void webrtcClientRef.current.renegotiate({
                 interactionId,
+                ...(handshakeEpoch !== undefined ? { handshakeEpoch } : {}),
                 ...(announcePrompt ? { announcePrompt } : {}),
               });
             }
@@ -1979,9 +2005,18 @@ export function useLiveDuplexVoice(
             lastLiveErrorRef.current = null;
             upstreamReadyRef.current = true;
             supervisor.markLiveReady();
-            if (typeof msg.sessionId === 'string' && msg.sessionId.trim()) {
-              serverBoundSessionIdRef.current = msg.sessionId.trim();
-            }
+            const readySessionId =
+              typeof msg.sessionId === 'string' && msg.sessionId.trim()
+                ? msg.sessionId.trim()
+                : null;
+            const readyVoice =
+              typeof msg.voice === 'string' && msg.voice.trim()
+                ? normalizeClientLiveVoiceId(msg.voice.trim())
+                : null;
+            const readyConfirm = controlReconcilerRef.current?.confirmLiveReady({
+              sessionId: readySessionId,
+              voice: readyVoice,
+            });
             const confirmedTransport: LiveVoiceTransportMode =
               msg.transport === 'webrtc' ? 'webrtc' : 'websocket';
             setActiveTransport(confirmedTransport);
@@ -2002,13 +2037,10 @@ export function useLiveDuplexVoice(
             if (typeof msg.model === 'string') {
               setActiveModel(msg.model);
             }
-            if (typeof msg.voice === 'string' && msg.voice.trim()) {
-              const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
-              if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
-              }
-              setPreferredLiveVoice(msg.voice.trim());
+            if (readyVoice && readyConfirm?.shouldSyncVoicePreference) {
+              setPreferredLiveVoice(readyVoice);
             }
+            reconcileControlState();
             sendClientAudioDiag('live_ready', `transport=${confirmedTransport}`);
             if (
               bootstrapAudioReadySentEpochRef.current !== myEpoch &&
@@ -2200,9 +2232,14 @@ export function useLiveDuplexVoice(
             if (typeof msg.voice === 'string' && msg.voice.trim()) {
               const normVoice = normalizeClientLiveVoiceId(msg.voice.trim());
               if (normVoice) {
-                serverConfirmedVoiceRef.current = normVoice;
+                const shouldSyncPreference = controlReconcilerRef.current?.confirmVoice(normVoice, {
+                  serverInitiated: true,
+                });
+                if (shouldSyncPreference) {
+                  setPreferredLiveVoice(normVoice);
+                }
+                reconcileControlState();
               }
-              setPreferredLiveVoice(msg.voice.trim());
             }
             return;
           }
@@ -2323,7 +2360,7 @@ export function useLiveDuplexVoice(
               ...(outputAttempt !== undefined ? { attempt: outputAttempt } : {}),
               ...(outputSources.length > 0 ? { sources: outputSources } : {}),
               final: isFinal,
-              sessionId,
+              sessionId: controlReconcilerRef.current?.resolveDeliverableSessionId(msg.sessionId) ?? null,
               savedOutputPath,
               updatedAt: now,
             });
@@ -2464,7 +2501,7 @@ export function useLiveDuplexVoice(
           case 'session.switched': {
             const switchedId = typeof msg.sessionId === 'string' ? msg.sessionId.trim() : '';
             if (switchedId) {
-              serverBoundSessionIdRef.current = switchedId;
+              controlReconcilerRef.current?.confirmSessionSwitched(switchedId);
             }
             return;
           }
@@ -2895,8 +2932,8 @@ export function useLiveDuplexVoice(
       sampleCurrentSpeakerRms,
       scheduleSyncedAssistantCaption,
       sendActiveDeliverableContext,
+      reconcileControlState,
       sendClientAudioDiag,
-      sessionId,
       status,
       teardownWebRtcPrimaryOnly,
       updateAssistantCaption,
@@ -2952,39 +2989,19 @@ export function useLiveDuplexVoice(
     void start();
   }, [start, status, stop]);
 
-  // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call
+  // Keep active Live Voice persona hot-synced whenever changed from Settings UI mid-call.
+  // Non-OPEN changes remain in the reconciler and replay automatically on socket open / live.ready.
   useEffect(() => {
-    const sock = wsRef.current;
-    if (!sock || sock.readyState !== WebSocket.OPEN) return;
-    if (preferredVoice === serverConfirmedVoiceRef.current) return;
-    serverConfirmedVoiceRef.current = preferredVoice;
-    try {
-      sock.send(
-        JSON.stringify({
-          type: 'voice.switch',
-          voice: preferredVoice,
-          announce: true,
-        }),
-      );
-    } catch {
-      // Ignore send race
-    }
-  }, [preferredVoice]);
+    controlReconcilerRef.current?.setDesiredVoice(preferredVoice);
+    reconcileControlState();
+  }, [preferredVoice, reconcileControlState]);
 
   // Keep active Live Voice target session synchronized ONLY when switching to a genuinely
   // different session than the one already bound on the server (avoids destructive state resets).
   useEffect(() => {
-    const sock = wsRef.current;
-    const cleanId = sessionId?.trim() ?? '';
-    if (!cleanId || !sock || sock.readyState !== WebSocket.OPEN) return;
-    if (serverBoundSessionIdRef.current === cleanId) return;
-    try {
-      sock.send(JSON.stringify({ type: 'session.switch', sessionId: cleanId }));
-      serverBoundSessionIdRef.current = cleanId;
-    } catch {
-      // Ignore send race
-    }
-  }, [sessionId]);
+    controlReconcilerRef.current?.setDesiredSessionId(sessionId);
+    reconcileControlState();
+  }, [sessionId, reconcileControlState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -3092,23 +3109,27 @@ export function useLiveDuplexVoice(
     [],
   );
 
-  const completeBootstrap = useCallback((opts?: { userTranscript?: string }) => {
-    bootstrapActiveRef.current = false;
-    const sock = wsRef.current;
-    if (sock && sock.readyState === WebSocket.OPEN) {
-      const cleanTranscript = opts?.userTranscript?.trim();
-      try {
-        sock.send(
-          JSON.stringify({
-            type: 'bootstrap.complete',
-            ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
-          }),
-        );
-      } catch {
-        // Ignore send race
+  const completeBootstrap = useCallback(
+    (opts?: { userTranscript?: string }) => {
+      bootstrapActiveRef.current = false;
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        const cleanTranscript = opts?.userTranscript?.trim();
+        try {
+          sock.send(
+            JSON.stringify({
+              type: 'bootstrap.complete',
+              ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
+            }),
+          );
+        } catch {
+          // Ignore send race
+        }
       }
-    }
-  }, []);
+      reconcileControlState();
+    },
+    [reconcileControlState],
+  );
 
   const active =
     status === 'connecting' || status === 'listening' || status === 'speaking';

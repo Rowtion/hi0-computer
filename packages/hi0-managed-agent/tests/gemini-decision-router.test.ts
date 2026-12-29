@@ -13,6 +13,7 @@ import {
   isGoogleIntelligentRoutingEnabled,
   ManagedFxDriver,
   probeProviderConnection,
+  resolveAuxiliaryGeminiModels,
   resolveEffectiveGoogleFallbackModel,
   type ManagedResolvedProviderConfig,
   type ManagedDriverEvent,
@@ -1078,5 +1079,116 @@ describe('Context-aware, Prefix-Cache-clean GeminiDecisionRouter', () => {
       resolveEffectiveGoogleFallbackModel('auto', GOOGLE_ROUTED_FAST_MODEL, []),
       GOOGLE_ROUTED_FAST_MODEL,
     );
+  });
+
+  it('resolves auxiliary Gemini models and thinkingLevel capabilities by role and discoveredModels', () => {
+    const public25 = ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'];
+    const public3 = ['gemini-3-pro-preview', 'gemini-3-flash-preview'];
+    const internalStack = ['gemini-helium', 'gemini-4-neon', 'gemini-4-carbon'];
+
+    // 1. Public Gemini 2.5 key: selects public models and omits thinkingLevel
+    const voicePub = resolveAuxiliaryGeminiModels({
+      role: 'voice_grounding',
+      discoveredModels: public25,
+    });
+    assert.equal(voicePub.useInternalGoogleStack, false);
+    assert.equal(voicePub.primary.model, 'gemini-2.5-flash');
+    assert.equal(voicePub.primary.supportsThinkingLevel, false);
+    assert.equal(voicePub.primary.thinkingLevel, undefined);
+    assert.ok(voicePub.candidates.every((c) => !c.isInternalGoogleStack));
+
+    const searchPub = resolveAuxiliaryGeminiModels({
+      role: 'web_search',
+      discoveredModels: public25,
+    });
+    assert.equal(searchPub.useInternalGoogleStack, false);
+    assert.deepEqual(
+      searchPub.candidates.map((c) => c.model),
+      ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'],
+    );
+    assert.ok(searchPub.candidates.every((c) => !c.supportsThinkingLevel && c.thinkingLevel === undefined));
+
+    const compactPub = resolveAuxiliaryGeminiModels({
+      role: 'compaction',
+      discoveredModels: public25,
+    });
+    assert.equal(compactPub.primary.model, 'gemini-2.5-flash');
+    assert.equal(compactPub.primary.supportsThinkingLevel, false);
+
+    const synthPub = resolveAuxiliaryGeminiModels({
+      role: 'ui_synthesis',
+      discoveredModels: public25,
+    });
+    assert.equal(synthPub.primary.model, 'gemini-2.5-pro');
+    assert.equal(synthPub.primary.supportsThinkingLevel, false);
+
+    // 2. Public Gemini 3 preview key: keeps thinkingLevel enabled
+    const voicePub3 = resolveAuxiliaryGeminiModels({
+      role: 'voice_grounding',
+      discoveredModels: public3,
+    });
+    assert.equal(voicePub3.primary.model, 'gemini-3-flash-preview');
+    assert.equal(voicePub3.primary.supportsThinkingLevel, true);
+    assert.equal(voicePub3.primary.thinkingLevel, 'MINIMAL');
+
+    const synthPub3 = resolveAuxiliaryGeminiModels({
+      role: 'ui_synthesis',
+      discoveredModels: public3,
+    });
+    assert.equal(synthPub3.primary.model, 'gemini-3-pro-preview');
+    assert.equal(synthPub3.primary.supportsThinkingLevel, true);
+    assert.equal(synthPub3.primary.thinkingLevel, 'LOW');
+
+    // 3. Internal Google-stack key: preserves exact internal models and thinkingLevel
+    const voiceInternal = resolveAuxiliaryGeminiModels({
+      role: 'voice_grounding',
+      discoveredModels: internalStack,
+    });
+    assert.equal(voiceInternal.useInternalGoogleStack, true);
+    assert.equal(voiceInternal.primary.model, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(voiceInternal.primary.thinkingLevel, 'MINIMAL');
+
+    const searchInternal = resolveAuxiliaryGeminiModels({
+      role: 'web_search',
+      discoveredModels: internalStack,
+    });
+    assert.equal(searchInternal.useInternalGoogleStack, true);
+    assert.deepEqual(
+      searchInternal.candidates.map((c) => [c.model, c.thinkingLevel]),
+      [
+        ['gemini-3.5-flash-lite', 'MINIMAL'],
+        ['gemini-3.1-flash-lite', 'MINIMAL'],
+        [GOOGLE_ROUTED_FAST_MODEL, 'LOW'],
+      ],
+    );
+
+    const compactInternal = resolveAuxiliaryGeminiModels({
+      role: 'compaction',
+      discoveredModels: internalStack,
+    });
+    assert.equal(compactInternal.primary.model, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(compactInternal.primary.thinkingLevel, 'LOW');
+
+    const synthInternal = resolveAuxiliaryGeminiModels({
+      role: 'ui_synthesis',
+      discoveredModels: internalStack,
+    });
+    assert.equal(synthInternal.primary.model, GOOGLE_ROUTED_DEEP_MODEL);
+
+    // 4. Empty discoveredModels (env-only key): safe public defaults / 404 fallbacks
+    const voiceEmpty = resolveAuxiliaryGeminiModels({ role: 'voice_grounding', discoveredModels: [] });
+    assert.equal(voiceEmpty.primary.model, GOOGLE_ROUTED_FAST_MODEL);
+    assert.equal(voiceEmpty.fallbackOnNotFound?.model, 'gemini-2.5-flash');
+    assert.equal(voiceEmpty.fallbackOnNotFound?.supportsThinkingLevel, false);
+
+    const searchEmpty = resolveAuxiliaryGeminiModels({ role: 'web_search', discoveredModels: [] });
+    assert.equal(searchEmpty.candidates[searchEmpty.candidates.length - 1]?.model, 'gemini-2.5-flash');
+    assert.equal(searchEmpty.candidates[searchEmpty.candidates.length - 1]?.thinkingLevel, undefined);
+
+    const compactEmpty = resolveAuxiliaryGeminiModels({ role: 'compaction', discoveredModels: [] });
+    assert.equal(compactEmpty.fallbackOnNotFound?.model, 'gemini-2.5-flash');
+
+    const synthEmpty = resolveAuxiliaryGeminiModels({ role: 'ui_synthesis', discoveredModels: [] });
+    assert.equal(synthEmpty.primary.model, 'gemini-2.5-pro');
   });
 });

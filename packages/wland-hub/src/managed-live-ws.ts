@@ -1,4 +1,4 @@
-import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
   buildGeminiInteractionsRestBaseUrl,
@@ -15,7 +15,7 @@ import {
   type LiveVoiceEngineMode,
 } from '@hi0/managed-agent';
 import { WebSocketServer } from 'ws';
-import { attachServerErrorGuard, guardProxySocket } from './emitter-lifecycle.js';
+import { attachServerErrorGuard } from './emitter-lifecycle.js';
 import { proxyFetch } from './proxy-fetch.js';
 import {
   authorizeLiveUpgradeRequest,
@@ -32,35 +32,17 @@ import {
   type ManagedLiveRequestAuth,
 } from './live/live-ws-gateway.js';
 import {
-  canonicalizeReflexKey,
-  isExplicitWindowCloseIntent,
-  isExplicitWorkerStopIntent,
-  matchInstantCasualPlayReflex,
-  matchInstantInteractiveControlReflex,
-  parseInstantDirectionalKeys,
-  type InstantInteractiveControlMatch,
-} from './live/live-action-arbiter.js';
-import {
   runLiveClientSession,
   type ManagedLiveWebSocketDeps,
 } from './live/live-session-controller.js';
 import { buildLiveStageExtras } from './live/live-session-helpers.js';
-import { downscaleJpegForLiveVision } from './live/live-vision-streamer.js';
 
 export {
   MANAGED_LIVE_WS_PATH,
   isLoopbackRemoteAddress,
   isAllowedLiveWebSocketOrigin,
-  canonicalizeReflexKey,
-  parseInstantDirectionalKeys,
-  matchInstantCasualPlayReflex,
-  matchInstantInteractiveControlReflex,
-  isExplicitWindowCloseIntent,
-  isExplicitWorkerStopIntent,
-  downscaleJpegForLiveVision,
   type ManagedLiveRequestAuth,
   type ManagedLiveWebSocketDeps,
-  type InstantInteractiveControlMatch,
 };
 
 interface LivePrewarmRequestOptions {
@@ -585,25 +567,4 @@ export function createManagedLiveWebSocketController(
       });
     },
   };
-}
-
-export function attachManagedLiveWebSocketUpgrade(
-  httpServer: HttpServer,
-  deps: ManagedLiveWebSocketDeps,
-): ManagedLiveWebSocketController {
-  const controller = createManagedLiveWebSocketController(deps);
-  httpServer.on('upgrade', (req, socket, head) => {
-    guardProxySocket(socket, {
-      subsystem: 'managed-live-ws',
-      operation: 'upgrade-socket',
-    });
-    let url: URL;
-    try {
-      url = new URL(req.url ?? '/', `http://127.0.0.1:${deps.getServerPort() || 80}`);
-    } catch {
-      return;
-    }
-    controller.handleUpgrade(req, socket, head, url);
-  });
-  return controller;
 }

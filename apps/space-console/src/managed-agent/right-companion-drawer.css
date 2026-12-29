@@ -46,10 +46,30 @@
   pointer-events: auto;
 }
 
+@starting-style {
+  .hi0-companion-sheet[data-open='true'] {
+    transform: translate3d(calc(100% + 28px), 0, 0);
+    opacity: 0;
+  }
+
+  .hi0-companion-sheet[data-dock-side='left'][data-open='true'] {
+    transform: translate3d(calc(-100% - 28px), 0, 0);
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .hi0-companion-sheet {
     transition: opacity 120ms linear;
     transform: none;
+  }
+
+  @starting-style {
+    .hi0-companion-sheet[data-open='true'],
+    .hi0-companion-sheet[data-dock-side='left'][data-open='true'] {
+      transform: none;
+      opacity: 0;
+    }
   }
 }
 
