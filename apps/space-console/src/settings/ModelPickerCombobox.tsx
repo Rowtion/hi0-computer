@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Brain, Check, ChevronDown, Eye, RefreshCw, Search, X } from 'lucide-react';
-import { Badge, Button, Combobox } from '../ui';
+import { Badge, Button, Combobox, useOverlayDialogPortalContainer } from '../ui';
 import { useI18n } from '../i18n';
 import {
   formatContextWindowTag,
@@ -21,6 +21,36 @@ export interface ModelPickerComboboxProps {
   defaultOpen?: boolean;
   compactTrigger?: boolean;
   hideLabel?: boolean;
+  /** Optional portal container override; defaults to the enclosing OverlayDialog container or document.body. */
+  portalContainer?: HTMLElement | null;
+}
+
+function findFixedContainingBlock(startNode: HTMLElement | null): HTMLElement | null {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  let current: HTMLElement | null = startNode;
+  while (current && current !== document.body && current !== document.documentElement) {
+    const style = window.getComputedStyle(current);
+    const willChange = style.willChange || '';
+    const contain = style.contain || '';
+    const webkitBackdropFilter = (
+      style as CSSStyleDeclaration & { webkitBackdropFilter?: string }
+    ).webkitBackdropFilter;
+    const hasBackdropFilter =
+      (Boolean(style.backdropFilter) && style.backdropFilter !== 'none') ||
+      (Boolean(webkitBackdropFilter) && webkitBackdropFilter !== 'none');
+    if (
+      style.transform !== 'none' ||
+      style.perspective !== 'none' ||
+      style.filter !== 'none' ||
+      hasBackdropFilter ||
+      /\b(layout|paint|strict|content)\b/.test(contain) ||
+      /\b(transform|perspective|filter|backdrop-filter)\b/.test(willChange)
+    ) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
 }
 
 interface PortalPosition {
@@ -71,8 +101,10 @@ export function ModelPickerCombobox({
   defaultOpen = false,
   compactTrigger = false,
   hideLabel = false,
+  portalContainer,
 }: ModelPickerComboboxProps) {
   const { t } = useI18n();
+  const dialogPortalContainer = useOverlayDialogPortalContainer();
   const triggerId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -130,6 +162,11 @@ export function ModelPickerCombobox({
     return items;
   }, [customCandidate, filteredModels]);
 
+  const canPortal = typeof document !== 'undefined';
+  const resolvedPortalContainer = canPortal
+    ? (portalContainer ?? dialogPortalContainer ?? document.body)
+    : null;
+
   const updatePortalPosition = useCallback(() => {
     if (typeof window === 'undefined' || !triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
@@ -137,32 +174,59 @@ export function ModelPickerCombobox({
     const gap = 6;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const width = Math.min(Math.max(rect.width, 320), vw - pad * 2);
-    const left = Math.max(pad, Math.min(rect.left, vw - width - pad));
+    const viewportWidth = Math.min(Math.max(rect.width, 320), vw - pad * 2);
+    const viewportLeft = Math.max(pad, Math.min(rect.left, vw - viewportWidth - pad));
     const spaceBelow = vh - rect.bottom - pad - gap;
     const spaceAbove = rect.top - pad - gap;
     const flipTop = spaceBelow < 248 && spaceAbove > spaceBelow;
     const available = Math.max(170, flipTop ? spaceAbove : spaceBelow);
     const listMaxHeight = Math.max(120, Math.min(256, available - 68));
 
+    const cb = findFixedContainingBlock(resolvedPortalContainer);
+    let cbLeft = 0;
+    let cbTop = 0;
+    let cbBottom = vh;
+    let cbScrollLeft = 0;
+    let cbScrollTop = 0;
+    let scaleX = 1;
+    let scaleY = 1;
+    if (cb) {
+      const cbRect = cb.getBoundingClientRect();
+      const cbStyle = window.getComputedStyle(cb);
+      cbLeft = cbRect.left + (parseFloat(cbStyle.borderLeftWidth) || 0);
+      cbTop = cbRect.top + (parseFloat(cbStyle.borderTopWidth) || 0);
+      cbBottom = cbRect.bottom - (parseFloat(cbStyle.borderBottomWidth) || 0);
+      cbScrollLeft = cb.scrollLeft;
+      cbScrollTop = cb.scrollTop;
+      if (cb.offsetWidth > 0 && cbRect.width > 0) {
+        scaleX = cbRect.width / cb.offsetWidth;
+      }
+      if (cb.offsetHeight > 0 && cbRect.height > 0) {
+        scaleY = cbRect.height / cb.offsetHeight;
+      }
+    }
+
+    const left = (viewportLeft - cbLeft) / scaleX + cbScrollLeft;
+    const width = viewportWidth / scaleX;
+
     setPortalPos(
       flipTop
         ? {
             left,
             width,
-            bottom: Math.max(pad, vh - rect.top + gap),
+            bottom: (cbBottom - (vh - Math.max(pad, vh - rect.top + gap))) / scaleY - cbScrollTop,
             placement: 'top',
             listMaxHeight,
           }
         : {
             left,
             width,
-            top: Math.max(pad, rect.bottom + gap),
+            top: (Math.max(pad, rect.bottom + gap) - cbTop) / scaleY + cbScrollTop,
             placement: 'bottom',
             listMaxHeight,
           },
     );
-  }, []);
+  }, [resolvedPortalContainer]);
 
   useLayoutEffect(() => {
     if (!open || typeof window === 'undefined') {
@@ -202,10 +266,20 @@ export function ModelPickerCombobox({
       }
       updatePortalPosition();
     };
+    const onEscapeCapture = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+    };
     if (typeof document !== 'undefined') {
       document.addEventListener('mousedown', onPointerDown);
     }
     if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onEscapeCapture, { capture: true });
       window.addEventListener('scroll', onScrollOrResize, true);
       window.addEventListener('resize', onScrollOrResize);
     }
@@ -217,6 +291,7 @@ export function ModelPickerCombobox({
         document.removeEventListener('mousedown', onPointerDown);
       }
       if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onEscapeCapture, { capture: true });
         window.removeEventListener('scroll', onScrollOrResize, true);
         window.removeEventListener('resize', onScrollOrResize);
       }
@@ -236,8 +311,6 @@ export function ModelPickerCombobox({
     () => models.filter((m) => m.source === 'live').length,
     [models],
   );
-
-  const canPortal = typeof document !== 'undefined';
 
   const popoverNode = open ? (
     <div
@@ -422,7 +495,11 @@ export function ModelPickerCombobox({
           </span>
         </Combobox.Trigger>
 
-        {popoverNode ? (canPortal ? createPortal(popoverNode, document.body) : popoverNode) : null}
+        {popoverNode
+          ? resolvedPortalContainer
+            ? createPortal(popoverNode, resolvedPortalContainer)
+            : popoverNode
+          : null}
       </div>
     </Combobox.Root>
   );
