@@ -395,20 +395,70 @@ export function findAccessibleNameViolations(src) {
     return -1;
   };
 
+  const extractJsxExprAttr = (attrs, attrName) => {
+    const startRe = new RegExp(`\\b${attrName}\\s*=\\s*\\{`);
+    const m = startRe.exec(attrs);
+    if (!m) return null;
+    const exprStart = m.index + m[0].length;
+    const stack = ['brace'];
+    let quote = null;
+    for (let i = exprStart; i < attrs.length; i++) {
+      const ch = attrs[i];
+      const top = stack[stack.length - 1];
+      if (quote) {
+        if (ch === '\\' && i + 1 < attrs.length) {
+          i++;
+        } else if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (top === 'template') {
+        if (ch === '\\' && i + 1 < attrs.length) {
+          i++;
+        } else if (ch === '`') {
+          stack.pop();
+        } else if (ch === '$' && attrs[i + 1] === '{') {
+          stack.push('brace');
+          i++;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '`') {
+        stack.push('template');
+      } else if (ch === '{') {
+        stack.push('brace');
+      } else if (ch === '}') {
+        stack.pop();
+        if (stack.length === 0) {
+          return attrs.slice(exprStart, i).trim();
+        }
+      }
+    }
+    return null;
+  };
+
   const extractAriaLabelValue = (attrs) => {
     const strMatch = attrs.match(/\baria-label\s*=\s*(?:"([^"]*)"|'([^']*)')/);
     if (strMatch) {
       return { kind: 'literal', value: strMatch[1] ?? strMatch[2] ?? '' };
     }
-    const exprLiteralMatch = attrs.match(
-      /\baria-label\s*=\s*\{\s*(?:"([^"]*)"|'([^']*)')\s*\}/,
-    );
-    if (exprLiteralMatch) {
-      return { kind: 'literal', value: exprLiteralMatch[1] ?? exprLiteralMatch[2] ?? '' };
-    }
-    const identMatch = attrs.match(/\baria-label\s*=\s*\{\s*([A-Za-z_$][\w$]*)\s*\}/);
-    if (identMatch) {
-      return { kind: 'ident', value: identMatch[1] };
+    const expr = extractJsxExprAttr(attrs, 'aria-label');
+    if (expr !== null) {
+      const exprLiteralMatch = expr.match(/^(?:"([^"]*)"|'([^']*)')$/);
+      if (exprLiteralMatch) {
+        return { kind: 'literal', value: exprLiteralMatch[1] ?? exprLiteralMatch[2] ?? '' };
+      }
+      const identMatch = expr.match(/^([A-Za-z_$][\w$]*)$/);
+      if (identMatch) {
+        return { kind: 'ident', value: identMatch[1] };
+      }
+      if (expr.startsWith('`') && expr.endsWith('`')) {
+        return { kind: 'template', value: expr };
+      }
+      return { kind: 'expr', value: expr };
     }
     if (/\baria-label\s*=/.test(attrs)) {
       return { kind: 'expr', value: '' };
@@ -487,6 +537,17 @@ export function findAccessibleNameViolations(src) {
     // Check WCAG 2.5.3 Label in Name: aria-label must not hide/mismatch visible button text
     if (ariaLabel && inner && !isExplicitIconOnly && !/\bVisuallyHidden\b/.test(inner)) {
       const visibleMarkup = stripHiddenElements(inner);
+      const extractI18nKeys = (text) =>
+        [...text.matchAll(/\bt\(\s*(?:"([^"]+)"|'([^']+)')/g)].map((m) => m[1] ?? m[2]);
+      const extractTernaryLiterals = (text) => {
+        const literals = [];
+        for (const m of text.matchAll(
+          /\?\s*(?:"([^"]+)"|'([^']+)')\s*:\s*(?:"([^"]+)"|'([^']+)')/g,
+        )) {
+          literals.push(m[1] ?? m[2], m[3] ?? m[4]);
+        }
+        return literals;
+      };
       if (ariaLabel.kind === 'literal' && ariaLabel.value.trim()) {
         // Only check when visible markup contains plain text and no dynamic `{...}` expressions
         if (!/\{/.test(visibleMarkup)) {
@@ -523,6 +584,62 @@ export function findAccessibleNameViolations(src) {
               code: 'A11Y LABEL IN NAME',
               line,
               message: `<${tagName}> aria-label={${ariaLabel.value}} may hide visible label {${visIdent}} (WCAG 2.5.3).`,
+            });
+          }
+        }
+      } else if (
+        (ariaLabel.kind === 'template' || ariaLabel.kind === 'expr') &&
+        ariaLabel.value.trim()
+      ) {
+        const visibleTextMarkup = visibleMarkup.replace(/<[^>]+>/g, ' ');
+        const visibleKeys = [...new Set(extractI18nKeys(visibleTextMarkup))];
+        const ariaKeys = [...new Set(extractI18nKeys(ariaLabel.value))];
+        const hasVisibleConditional = /\?[\s\S]*:/.test(visibleTextMarkup);
+        const isKeyCovered = (visKey) =>
+          ariaKeys.some(
+            (ak) => ak === visKey || ak.toLowerCase().startsWith(visKey.toLowerCase()),
+          );
+        const missingKeys = visibleKeys.filter((k) => !isKeyCovered(k));
+
+        if (
+          missingKeys.length > 0 &&
+          (ariaLabel.kind === 'template' || hasVisibleConditional || ariaKeys.length > 0)
+        ) {
+          const isSingleAriaKeyExpr =
+            ariaLabel.kind === 'expr' &&
+            !hasVisibleConditional &&
+            ariaKeys.length === 1 &&
+            ariaKeys.every((k) => /aria$/i.test(k));
+          if (!isSingleAriaKeyExpr) {
+            violations.push({
+              code: 'A11Y LABEL IN NAME',
+              line,
+              message: `<${tagName}> aria-label expression omits visible i18n key(s) ${missingKeys.map((k) => `'${k}'`).join(', ')} (WCAG 2.5.3).`,
+            });
+          }
+        } else if (hasVisibleConditional) {
+          const ternaryLiterals = extractTernaryLiterals(visibleTextMarkup);
+          const missingLiterals = ternaryLiterals.filter(
+            (lit) =>
+              lit.trim().length >= 2 && !ariaLabel.value.toLowerCase().includes(lit.toLowerCase()),
+          );
+          if (missingLiterals.length > 0) {
+            violations.push({
+              code: 'A11Y LABEL IN NAME',
+              line,
+              message: `<${tagName}> aria-label expression omits conditional visible label(s) ${missingLiterals.map((l) => `"${l}"`).join(', ')} (WCAG 2.5.3).`,
+            });
+          }
+        } else if (ariaLabel.kind === 'template' && !/\{/.test(visibleTextMarkup)) {
+          const visibleText = visibleTextMarkup.replace(/\s+/g, ' ').trim();
+          if (
+            visibleText.length >= 2 &&
+            !ariaLabel.value.toLowerCase().includes(visibleText.toLowerCase())
+          ) {
+            violations.push({
+              code: 'A11Y LABEL IN NAME',
+              line,
+              message: `<${tagName}> aria-label template hides visible button text "${visibleText}" (WCAG 2.5.3).`,
             });
           }
         }

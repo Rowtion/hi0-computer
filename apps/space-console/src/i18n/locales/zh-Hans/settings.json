@@ -660,5 +660,6 @@
   "settings.voice.rowDescShort": "语音音色与屏幕实时字幕",
   "settings.connectors.connectedCountBadge": "已连接 {{count}} 项",
   "settings.about.rowTitleUnified": "关于 Hi0",
-  "settings.about.rowDescUnified": "软件更新、环境诊断、开源许可与文档反馈"
+  "settings.about.rowDescUnified": "软件更新、环境诊断、开源许可与文档反馈",
+  "settings.actionContextSuffix": "，{{name}}"
 }

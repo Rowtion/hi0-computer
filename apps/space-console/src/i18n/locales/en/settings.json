@@ -660,5 +660,6 @@
   "settings.voice.rowDescShort": "Voice persona and live spoken subtitles",
   "settings.connectors.connectedCountBadge": "{{count}} Connected",
   "settings.about.rowTitleUnified": "About Hi0",
-  "settings.about.rowDescUnified": "Software updates, diagnostics, open source licenses, and support"
+  "settings.about.rowDescUnified": "Software updates, diagnostics, open source licenses, and support",
+  "settings.actionContextSuffix": ", {{name}}"
 }

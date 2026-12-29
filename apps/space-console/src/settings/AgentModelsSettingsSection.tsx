@@ -1158,14 +1158,17 @@ export function AgentModelsSettingsSection({
             <div className="hi0-macset__row-block">{renderInlineEditor('add')}</div>
           ) : null}
 
-          {connectedCards.map((card) => {
-            const cardErr = cardFeedbackById[card.id]?.error;
-            const displayName = resolveProviderLabel(card.id, card.label);
-            const isConfirmingRemove = confirmRemoveId === card.id;
-            const isEditingCard = editorTarget === card.id;
+          {connectedCards.length > 0 ? (
+            <ul className="hi0-macset__group" role="list">
+              {connectedCards.map((card) => {
+                const cardErr = cardFeedbackById[card.id]?.error;
+                const displayName = resolveProviderLabel(card.id, card.label);
+                const providerContext = t('settings.actionContextSuffix', { name: displayName });
+                const isConfirmingRemove = confirmRemoveId === card.id;
+                const isEditingCard = editorTarget === card.id;
 
-            return (
-              <div key={card.id} className="hi0-macset__row-block" data-provider-id={card.id}>
+                return (
+                  <li key={card.id} className="hi0-macset__row-block" data-provider-id={card.id}>
                 <div className="hi0-macset__row">
                   <div className="hi0-macset__row-left">
                     <span className="hi0-macset__row-icon" aria-hidden="true">
@@ -1210,6 +1213,7 @@ export function AgentModelsSettingsSection({
                       <Button
                         size="sm"
                         variant="secondary"
+                        accessibleContext={providerContext}
                         data-action="use-provider"
                         loading={switchingId === card.id}
                         onClick={() => void handleQuickUseCard(card)}
@@ -1221,6 +1225,7 @@ export function AgentModelsSettingsSection({
                     <Button
                       size="sm"
                       variant="secondary"
+                      accessibleContext={providerContext}
                       data-action="edit-provider"
                       onClick={() => toggleEditCard(card)}
                     >
@@ -1234,6 +1239,7 @@ export function AgentModelsSettingsSection({
                     <Button
                       size="sm"
                       variant="secondary"
+                      accessibleContext={providerContext}
                       data-action="test-provider"
                       loading={testingId === card.id}
                       onClick={() => void handleTestCard(card)}
@@ -1321,9 +1327,11 @@ export function AgentModelsSettingsSection({
                     />
                   </div>
                 ) : null}
-              </div>
-            );
-          })}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
         </div>
       </div>
     </div>
