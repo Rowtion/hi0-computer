@@ -3173,6 +3173,23 @@ export function createMcpRuntime(options: {
 
         // Default T1: Chromium / WebApp / Multi-port Electron CDP semantic observation
         const effectiveCdpPort = reqCdpPort ?? cdpRoute.cdpPort;
+        // Read-only `ui_observe` must NEVER cold-launch Host Chrome on a clean empty desktop.
+        if (
+          effectiveCdpPort === undefined &&
+          !matchedWin &&
+          hostBrowser?.shouldRouteDefaultCdp() &&
+          !hostBrowser.isRunning()
+        ) {
+          const vmTargets = canProbeVmCdpTargets()
+            ? await getCachedVmCdpTargets().catch(() => [])
+            : [];
+          if (vmTargets.length === 0) {
+            return makeFail(
+              'SEMANTIC_UNAVAILABLE',
+              'No browser tab or desktop window is open. Open a URL or app first.',
+            );
+          }
+        }
         let effectiveTargetId: string | undefined;
         let evaluated!: {
           targetId?: string | null;

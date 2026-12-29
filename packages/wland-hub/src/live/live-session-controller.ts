@@ -1335,6 +1335,12 @@ export async function runLiveClientSession(
             dedupeWindowMs: 300,
           },
           async () => {
+            if (!input.app && deps.hostBrowser && !deps.hostBrowser.isRunning()) {
+              const openWins = await buildStageOpenWindows().catch(() => []);
+              if (openWins.length === 0) {
+                return { ok: true, emptyDesktop: true, openWindowsCount: 0, nodes: [] };
+              }
+            }
             const raw = await executeMcpComputerUse('ui_observe', {
               ...(input.query ? { query: input.query } : {}),
               ...(input.app ? { app: input.app } : {}),
@@ -2069,25 +2075,31 @@ export async function runLiveClientSession(
       if (isSuperseded()) return;
 
       const browserRunning = Boolean(deps.hostBrowser?.isRunning());
+      const liveOpenWindows = await buildStageOpenWindows().catch(() => []);
+      if (isSuperseded()) return;
+
+      // Never invoke `ui_observe` or capture stage screenshots on a clean empty desktop:
+      // calling default-CDP `ui_observe` when no browser/window is open would cold-launch
+      // Host Chrome (and attach the Wayland shadow viewer) on any casual greeting!
+      const hasAnyOpenWindow = browserRunning || liveOpenWindows.length > 0;
       const hasMcpRuntime = Boolean(deps.getMcpRuntime?.());
-      const [observedRaw, liveOpenWindows, liveFrame] = await Promise.all([
-        hasMcpRuntime
-          ? executeMcpComputerUse('ui_observe', { maxNodes: 60 }).catch(() => null)
-          : browserRunning
-            ? reflexActuators.probeActivePageState().catch(() => null)
-            : Promise.resolve(null),
-        buildStageOpenWindows().catch(() => []),
-        browserRunning || hasMcpRuntime
-          ? (async (): Promise<string | null> => {
+      const [observedRaw, liveFrame] = hasAnyOpenWindow
+        ? await Promise.all([
+            hasMcpRuntime
+              ? executeMcpComputerUse('ui_observe', { maxNodes: 60 }).catch(() => null)
+              : browserRunning
+                ? reflexActuators.probeActivePageState().catch(() => null)
+                : Promise.resolve(null),
+            (async (): Promise<string | null> => {
               const cached = deps.hostBrowser?.getLatestScreencastJpeg?.();
               if (cached?.buffer && cached.buffer.byteLength > 0 && cached.buffer.byteLength <= 180 * 1024) {
                 return cached.buffer.toString('base64');
               }
               const compact = await visionStreamer.captureCompactStageJpeg(activeSessionId).catch(() => null);
               return compact?.data || null;
-            })()
-          : Promise.resolve(null),
-      ]);
+            })(),
+          ])
+        : [null, null];
       if (isSuperseded()) return;
 
       const observedUi =

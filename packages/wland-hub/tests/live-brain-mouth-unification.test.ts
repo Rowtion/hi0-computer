@@ -24,6 +24,7 @@ import {
 import { LiveImBridge } from '../src/live/live-im-bridge.js';
 import { buildReflexSearchUrl } from '../src/managed-live-reflex.js';
 import { createManagedLiveWebSocketController } from '../src/managed-live-ws.js';
+import { createMcpRuntime } from '../src/mcp-runtime.js';
 import { createHubServer } from '../src/server.js';
 
 const tempDirs: string[] = [];
@@ -1426,5 +1427,144 @@ describe('Brain-Mouth Unification (10-scenario PR 1.3 regression suite)', () => 
     assert.ok(statusJson.previewOrigin, 'previewOrigin should be exposed on /api/status');
     const favRes = await fetch(`${statusJson.previewOrigin}/favicon.ico`);
     assert.equal(favRes.status, 204, 'Artifact preview server must return 204 for /favicon.ico');
+  });
+
+  it('Scenario 14: speaking casually on an empty desktop NEVER invokes ui_observe or cold-launches Host Browser', async () => {
+    const baseDir = makeTempDir('empty-greet');
+    const workspaceDir = makeTempDir('empty-greet-work');
+    let sidecarFetchCalls = 0;
+    let hostBrowserCdpCalls = 0;
+    let hostBrowserNewTabCalls = 0;
+    let mcpObserveCalls = 0;
+
+    // 1. Direct mcp-runtime invariant: read-only `ui_observe` must fail cleanly without calling
+    // `hostBrowser.cdpCommand` (which would cold-launch Chrome) when Host Browser is stopped.
+    const directRuntime = createMcpRuntime({
+      arbiter: new InputArbiter(),
+      workspaceDir,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => false,
+        getActiveSurface: () => 'wayland',
+        launchApp: async () => null,
+        markWaylandActive: () => {},
+        shouldPreferForDesktopScreenshot: () => false,
+        shouldRouteDefaultCdp: () => true,
+        hasTrackedTarget: () => false,
+        cdpTargets: async () => [],
+        cdpCommand: async <T = unknown>() => {
+          hostBrowserCdpCalls += 1;
+          return { ok: true, result: {} as T };
+        },
+        cdpBatch: async () => {
+          hostBrowserCdpCalls += 1;
+          return { ok: true, results: [] };
+        },
+      },
+    });
+    const directObs = await directRuntime.executeTool('ui_observe', {});
+    assert.equal(directObs.ok, false);
+    assert.equal(directObs.error?.code, 'SEMANTIC_UNAVAILABLE');
+    assert.equal(
+      hostBrowserCdpCalls,
+      0,
+      'Read-only ui_observe must NEVER invoke hostBrowser.cdpCommand / cold-launch Chrome on empty desktop',
+    );
+
+    // 2. End-to-end Live Voice greeting ("你好") on an empty desktop must NOT invoke ui_observe or open a browser
+    const upstreamServer = createServer();
+    const upstreamWss = new WebSocketServer({ server: upstreamServer });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+        if (msg.event_type === 'interaction.create') {
+          ws.send(JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_empty_1' }));
+          setTimeout(() => {
+            ws.send(JSON.stringify({ event_type: 'output.transcript.start', transcript_id: 'tr_hi', source: 'user', transcription_type: 'final' }));
+            ws.send(JSON.stringify({ event_type: 'output.transcript.delta', transcript_id: 'tr_hi', source: 'user', transcription_type: 'final', text: '你好' }));
+            ws.send(JSON.stringify({ event_type: 'output.transcript.stop', transcript_id: 'tr_hi', source: 'user', transcription_type: 'final' }));
+          }, 20);
+        }
+      });
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, '127.0.0.1', r));
+    const upstreamPort = (upstreamServer.address() as AddressInfo).port;
+    closers.push(async () => {
+      for (const c of upstreamWss.clients) c.terminate();
+      await new Promise<void>((r) => upstreamWss.close(() => r()));
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+    });
+
+    const hub = await createHubServer({ port: 0, baseDataDir: baseDir, workspaceDir });
+    closers.push(() => hub.close());
+    await hub.managedAgentHost.updateProviderConfig({
+      provider: 'gemini',
+      apiKey: 'AIzaSyEmptyGreetKey_01',
+      baseUrl: `http://127.0.0.1:${upstreamPort}/v1beta`,
+      setActive: true,
+    });
+
+    const liveHttp = createServer();
+    await new Promise<void>((r) => liveHttp.listen(0, '127.0.0.1', r));
+    const livePort = (liveHttp.address() as AddressInfo).port;
+    const liveCtrl = createManagedLiveWebSocketController({
+      host: hub.managedAgentHost,
+      getServerPort: () => livePort,
+      authenticateRequest: () => ({ kind: 'session', canControl: true }),
+      arbiter: new InputArbiter(),
+      heartbeatIntervalMs: 0,
+      heliumSidecarGraceMs: 0,
+      hostBrowser: {
+        isEnabled: () => true,
+        isRunning: () => false,
+        getStatus: () => ({ screencastActive: false }),
+        getActiveTabId: () => null,
+        launchApp: async () => {
+          hostBrowserNewTabCalls += 1;
+          return null;
+        },
+        openTab: async () => {
+          hostBrowserNewTabCalls += 1;
+          return { ok: true, activeTabId: 'unexpected' };
+        },
+        cdpCommand: async <T = unknown>() => {
+          hostBrowserCdpCalls += 1;
+          return { ok: true, result: {} as T };
+        },
+        cdpTargets: async () => [],
+      },
+      getMcpRuntime: () => ({
+        executeTool: async (tool) => {
+          if (tool === 'ui_observe') mcpObserveCalls += 1;
+          return { ok: true, data: {} };
+        },
+      }),
+      fetchImpl: (async () => {
+        sidecarFetchCalls += 1;
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'NOOP' }] } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    liveHttp.on('upgrade', (req, sock, head) => {
+      liveCtrl.handleUpgrade(req, sock, head, new URL(req.url ?? '/', `http://127.0.0.1:${livePort}`));
+    });
+    closers.push(async () => {
+      await liveCtrl.close();
+      await new Promise<void>((r) => liveHttp.close(() => r()));
+    });
+
+    const clientWs = new WebSocket(`ws://127.0.0.1:${livePort}/api/managed/live`, {
+      headers: { Origin: `http://127.0.0.1:${livePort}` },
+    });
+    closers.push(() => {
+      if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+    });
+
+    await waitForCondition(() => sidecarFetchCalls >= 1, 2_500, 'sidecar evaluated greeting');
+    assert.equal(mcpObserveCalls, 0, 'Empty desktop greeting must NEVER call ui_observe');
+    assert.equal(hostBrowserCdpCalls, 0, 'Empty desktop greeting must NEVER call hostBrowser.cdpCommand');
+    assert.equal(hostBrowserNewTabCalls, 0, 'Empty desktop greeting must NEVER open a browser tab');
   });
 });
