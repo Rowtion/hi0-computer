@@ -920,7 +920,7 @@
   opacity: 1;
   pointer-events: none;
   animation: hi0-abyss-veil-in 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-  transition: opacity 1050ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hi0-abyss-veil[data-revealing='true'] {
@@ -933,7 +933,7 @@
   transform: translate3d(0, 0, 0) scale(1);
   transform-origin: center center;
   will-change: transform, opacity;
-  transition: transform 1050ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hi0-spirit-orb-stage-transform[data-onboarding-hero='true'] {
@@ -1020,12 +1020,12 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hi0-abyss-veil {
-    animation-duration: 140ms;
-    transition-duration: 140ms;
+    animation-duration: 120ms;
+    transition-duration: 120ms;
   }
 
   .hi0-spirit-orb-stage-transform {
-    transition-duration: 140ms;
+    transition-duration: 120ms;
   }
 
   .hi0-spirit-orb-stage-transform[data-bootstrap-phase='abyss'],

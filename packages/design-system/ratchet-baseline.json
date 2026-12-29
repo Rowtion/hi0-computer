@@ -5,7 +5,7 @@
     "apps/space-console/src/App.tsx": {
       "rawButtons": 10,
       "rawInputs": 1,
-      "tsxColors": 4
+      "tsxColors": 3
     },
     "apps/space-console/src/WlandStage.tsx": {
       "rawButtons": 6

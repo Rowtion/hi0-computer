@@ -4,13 +4,10 @@ import type { MessageKey } from '../i18n';
 export type { VoiceBootstrapPhase };
 
 /** Duration of the abyss veil opacity fade and orb dock return transition (ms). */
-export const DAWN_REVEAL_DURATION_MS = 1_050;
+export const DAWN_REVEAL_DURATION_MS = 240;
 
-/** Brief opening-speech beat in the dark abyss before unveiling smoothly mid-greeting once runtime is ready (ms). */
-export const DAWN_ABYSS_GREETING_BEAT_MS = 3_200;
-
-/** Bounded wait in `abyss` before allowing non-speech dawn reveal if Live Voice never starts speaking (ms). */
-export const DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS = 8_000;
+/** Duration of the abyss veil fade and orb dock return under prefers-reduced-motion (ms). */
+export const DAWN_REVEAL_REDUCED_MOTION_DURATION_MS = 120;
 
 /** Quiet pause in `docked_missions` before gently hinting at the try-me mission capsules (ms). */
 export const DOCKED_QUIET_PAUSE_MS = 6_500;
@@ -18,29 +15,21 @@ export const DOCKED_QUIET_PAUSE_MS = 6_500;
 interface DawnReadinessInput {
   phase: VoiceBootstrapPhase;
   runtimeReady: boolean;
-  greetingBeatElapsed: boolean;
-  firstTurnCompleted: boolean;
-  identitySaved: boolean;
-  dawnApplied: boolean;
+  greetingBeatElapsed?: boolean;
+  firstTurnCompleted?: boolean;
+  identitySaved?: boolean;
+  dawnApplied?: boolean;
   voiceFallbackReady?: boolean;
 }
 
 /**
  * Pure gate controlling the Act 1 (`abyss`) -> Act 2 (`revealing`) dawn transition.
- * Once `runtimeReady` is true and the opening greeting has played for its initial abyss beat
- * (or finished / triggered `dawn_applied` / `identity_saved` / `voiceFallbackReady`), smoothly
- * lifts the black veil and docks the orb to the bottom bar without interrupting ongoing speech.
+ * Triggers immediately as soon as `phase === 'abyss'` and `runtimeReady === true`,
+ * lifting the black veil and docking the orb to the bottom bar without interrupting
+ * ongoing Live Voice speech or waiting on fixed greeting/fallback timers.
  */
 export function shouldTriggerDawnReveal(input: DawnReadinessInput): boolean {
-  if (input.phase !== 'abyss') return false;
-  if (!input.runtimeReady) return false;
-  return (
-    input.greetingBeatElapsed ||
-    input.firstTurnCompleted ||
-    input.identitySaved ||
-    input.dawnApplied ||
-    Boolean(input.voiceFallbackReady)
-  );
+  return input.phase === 'abyss' && input.runtimeReady;
 }
 
 interface FirstTurnCompletionInput {

@@ -3466,6 +3466,14 @@ export function App() {
   useEffect(() => {
     if (voiceBootstrapPhase !== 'abyss') return;
     if (waylandReady || voiceBootstrapRuntime.ready) {
+      if (onboardingWakeExitTimerRef.current !== null) {
+        window.clearTimeout(onboardingWakeExitTimerRef.current);
+        onboardingWakeExitTimerRef.current = null;
+        if (spaceInitializedRef.current) {
+          setOsOnboardingOpen(false);
+          setOnboardingDefaultDir(null);
+        }
+      }
       setVoiceBootstrapRuntime((prev) =>
         prev.ready && prev.percent === 100 ? prev : { ready: true, percent: 100 },
       );
@@ -3548,6 +3556,7 @@ export function App() {
   }, [
     controlWsOpen,
     handleAbortVoiceBootstrapToOnboarding,
+    setOsOnboardingOpen,
     voiceBootstrapPhase,
     voiceBootstrapRuntime.ready,
     waylandReady,
@@ -3627,24 +3636,28 @@ export function App() {
         silent: Boolean(opts.silent),
         skipLiveVoice: Boolean(opts.skipLiveVoice),
       });
-      // Allow Hi0Onboarding's `data-waking="true"` theater-dim dissolve (560ms) to crossfade
-      // smoothly into `#05070B` before unmounting, avoiding an abrupt 0ms white-to-black flash.
       if (onboardingWakeExitTimerRef.current !== null) {
         window.clearTimeout(onboardingWakeExitTimerRef.current);
+        onboardingWakeExitTimerRef.current = null;
       }
-      const prefersReduce =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      onboardingWakeExitTimerRef.current = window.setTimeout(
-        () => {
-          onboardingWakeExitTimerRef.current = null;
-          if (!spaceInitializedRef.current) return;
-          setOsOnboardingOpen(false);
-          setOnboardingDefaultDir(null);
-        },
-        prefersReduce ? 150 : 560,
-      );
+      if (readyNow) {
+        setOsOnboardingOpen(false);
+        setOnboardingDefaultDir(null);
+      } else {
+        const prefersReduce =
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        onboardingWakeExitTimerRef.current = window.setTimeout(
+          () => {
+            onboardingWakeExitTimerRef.current = null;
+            if (!spaceInitializedRef.current) return;
+            setOsOnboardingOpen(false);
+            setOnboardingDefaultDir(null);
+          },
+          prefersReduce ? 120 : 150,
+        );
+      }
       void refreshMcpClients();
       void refreshStatus();
       void managedActions.refreshStatus();
@@ -4157,7 +4170,7 @@ export function App() {
 
   const workspaceStripVisible =
     !embedMode &&
-    voiceBootstrapPhase === 'inactive' &&
+    voiceBootstrapPhase !== 'abyss' &&
     !setupModalOpen &&
     !onboardingChecking;
 
@@ -4719,7 +4732,7 @@ export function App() {
         {/* Layer 0.5: Hi0 Material Design 3 Navigation Rail, Companion Sheet & Artifacts Library */}
         {!embedMode && !setupModalOpen && !onboardingChecking ? (
           <>
-            {!embedMode && voiceBootstrapPhase === 'inactive' ? (
+            {!embedMode && voiceBootstrapPhase !== 'abyss' ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0WorkspaceStrip
                   visible={workspaceStripVisible}
@@ -4750,7 +4763,7 @@ export function App() {
               </Suspense>
             ) : null}
 
-            {!embedMode && voiceBootstrapPhase === 'inactive' ? (
+            {!embedMode && voiceBootstrapPhase !== 'abyss' ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <Hi0ShellRail
                   visible={!setupModalOpen && !onboardingChecking}
@@ -4808,7 +4821,7 @@ export function App() {
             ) : null}
 
             {!embedMode &&
-            voiceBootstrapPhase === 'inactive' &&
+            voiceBootstrapPhase !== 'abyss' &&
             !setupModalOpen &&
             !onboardingChecking &&
             !companionDrawerOpen ? (
@@ -4827,7 +4840,7 @@ export function App() {
             {companionDrawerOpen || companionDrawerMounted ? (
               <Suspense fallback={<ModalSuspenseFallback variant="inline" />}>
                 <RightCompanionDrawer
-                  visible={!embedMode && voiceBootstrapPhase === 'inactive'}
+                  visible={!embedMode && voiceBootstrapPhase !== 'abyss'}
                   open={companionDrawerOpen}
                   hideHandle
                   shellEdge={desktopCustom.shellStyle.edge}
@@ -6070,7 +6083,7 @@ export function App() {
       </Dialog>
     </div>
 
-    {/* Pure black abyss veil (#05070B, zero blur, opacity-only 900ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
+    {/* Pure black abyss veil (#05070B, zero blur, opacity-only 240ms fade) sitting ABOVE desktop & BELOW the single SpiritOrbDock */}
     {voiceBootstrapPhase === 'abyss' || voiceBootstrapPhase === 'revealing' ? (
       <div
         className="hi0-abyss-veil"

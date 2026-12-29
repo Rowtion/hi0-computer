@@ -6,9 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   BOOTSTRAP_TRY_MISSIONS,
-  DAWN_ABYSS_GREETING_BEAT_MS,
-  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
   DAWN_REVEAL_DURATION_MS,
+  DAWN_REVEAL_REDUCED_MOTION_DURATION_MS,
   canStartDirectWake,
   evaluateAbyssBootstrapPoll,
   hasCompletedBootstrapFirstTurn,
@@ -49,8 +48,8 @@ register(`data:text/javascript,${encodeURIComponent(assetLoaderSource)}`);
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = resolve(HERE, '../src');
 
-test('shouldTriggerDawnReveal smoothly unveils mid-greeting once runtimeReady and initial abyss speech beat complete', () => {
-  // Never unveil before opening speech beat has played if turn/tools have not fired yet
+test('shouldTriggerDawnReveal unveils immediately on runtimeReady without waiting for speech or fallback timers', () => {
+  // Unveil immediately as soon as phase === 'abyss' and runtimeReady === true, even before speech/turn/fallback signals
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
@@ -59,11 +58,19 @@ test('shouldTriggerDawnReveal smoothly unveils mid-greeting once runtimeReady an
       firstTurnCompleted: false,
       identitySaved: false,
       dawnApplied: false,
+      voiceFallbackReady: false,
     }),
-    false,
+    true,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'abyss',
+      runtimeReady: true,
+    }),
+    true,
   );
 
-  // Never unveil while runtime is not ready even after greeting beat & tools
+  // Never unveil while runtime is not ready even if speech/tool/fallback flags are true
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
@@ -72,56 +79,9 @@ test('shouldTriggerDawnReveal smoothly unveils mid-greeting once runtimeReady an
       firstTurnCompleted: true,
       identitySaved: true,
       dawnApplied: true,
+      voiceFallbackReady: true,
     }),
     false,
-  );
-
-  // Smoothly unveil mid-greeting once runtimeReady + greetingBeatElapsed (without waiting for sentence end)
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      greetingBeatElapsed: true,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: false,
-    }),
-    true,
-  );
-
-  // Also unveil if firstTurnCompleted, identitySaved, or dawnApplied finishes early with runtimeReady
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: true,
-      identitySaved: false,
-      dawnApplied: false,
-    }),
-    true,
-  );
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: true,
-      dawnApplied: false,
-    }),
-    true,
-  );
-  assert.equal(
-    shouldTriggerDawnReveal({
-      phase: 'abyss',
-      runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: true,
-    }),
-    true,
   );
 
   // Never re-trigger outside abyss phase
@@ -129,16 +89,26 @@ test('shouldTriggerDawnReveal smoothly unveils mid-greeting once runtimeReady an
     shouldTriggerDawnReveal({
       phase: 'revealing',
       runtimeReady: true,
-      greetingBeatElapsed: true,
-      firstTurnCompleted: true,
-      identitySaved: true,
-      dawnApplied: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'docked_missions',
+      runtimeReady: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldTriggerDawnReveal({
+      phase: 'inactive',
+      runtimeReady: true,
     }),
     false,
   );
 
-  assert.equal(DAWN_REVEAL_DURATION_MS, 1_050);
-  assert.equal(DAWN_ABYSS_GREETING_BEAT_MS, 3_200);
+  assert.equal(DAWN_REVEAL_DURATION_MS, 240);
+  assert.equal(DAWN_REVEAL_REDUCED_MOTION_DURATION_MS, 120);
   assert.equal(BOOTSTRAP_TRY_MISSIONS.length, 3);
 });
 
@@ -238,17 +208,48 @@ test('Single-Orb / Single-Voice-Hook architecture invariants hold across App, Sp
   assert.ok(appSrc.includes('stripOnboardingQueryParam'));
   assert.ok(appSrc.includes('history.replaceState'));
 
-  // Video audit polish: styled & abyss-hidden wallpaper credit, mid-greeting dawn beat, speaking-only anti-false-barge-in gate, and 100% shared native renderNativeCapsuleForm
+  // Video audit polish: styled & abyss-hidden wallpaper credit, readiness-driven 240ms dawn reveal (no blocking timers), speaking-only anti-false-barge-in gate, and 100% shared native renderNativeCapsuleForm
   const consoleCss = readFileSync(resolve(SRC, 'console.css'), 'utf8');
   assert.ok(consoleCss.includes('.hi0-wallpaper-credit'));
   assert.ok(appSrc.includes("voiceBootstrapPhase !== 'abyss' ? <WallpaperCredit /> : null"));
-  assert.ok(dockSrc.includes('DAWN_ABYSS_GREETING_BEAT_MS'));
+  assert.equal(dockSrc.includes('DAWN_ABYSS_GREETING_BEAT_MS'), false);
+  assert.equal(dockSrc.includes('DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS'), false);
+  assert.ok(dockSrc.includes('DAWN_REVEAL_DURATION_MS'));
+  assert.ok(dockSrc.includes('DAWN_REVEAL_REDUCED_MOTION_DURATION_MS'));
+  assert.ok(abyssSection.includes('transition: opacity 240ms'));
+  assert.ok(stageCss.includes('transition: transform 240ms'));
   assert.ok(dockSrc.includes('const renderNativeCapsuleForm = () => ('));
   assert.equal(dockSrc.includes('hi0-spirit-bootstrap-capsule'), false);
   assert.equal(stageCss.includes('hi0-spirit-bootstrap-capsule'), false);
   assert.ok(voiceSrc.includes('const inSpeakerGuardWindow ='));
   assert.ok(voiceSrc.includes('if (!inSpeakerGuardWindow)'));
   assert.ok(voiceSrc.includes('dispatchGatedMicPcm'));
+
+  // Shell navigation mounts whenever voiceBootstrapPhase !== 'abyss' and handleStartVoiceBootstrap immediately unlocks ready desktop
+  const stripVisIdx = appSrc.indexOf('const workspaceStripVisible =');
+  assert.ok(stripVisIdx >= 0);
+  assert.ok(appSrc.slice(stripVisIdx, stripVisIdx + 160).includes("voiceBootstrapPhase !== 'abyss'"));
+  const stripMountIdx = appSrc.indexOf('<Hi0WorkspaceStrip');
+  assert.ok(stripMountIdx >= 0);
+  assert.ok(appSrc.slice(stripMountIdx - 160, stripMountIdx).includes("voiceBootstrapPhase !== 'abyss'"));
+  const railMountIdx = appSrc.indexOf('<Hi0ShellRail');
+  assert.ok(railMountIdx >= 0);
+  assert.ok(appSrc.slice(railMountIdx - 160, railMountIdx).includes("voiceBootstrapPhase !== 'abyss'"));
+  const companionHandleIdx = appSrc.indexOf('className="hi0-companion-handle"');
+  assert.ok(companionHandleIdx >= 0);
+  assert.ok(appSrc.slice(companionHandleIdx - 220, companionHandleIdx).includes("voiceBootstrapPhase !== 'abyss'"));
+  const drawerMountIdx = appSrc.indexOf('<RightCompanionDrawer');
+  assert.ok(drawerMountIdx >= 0);
+  assert.ok(
+    appSrc
+      .slice(drawerMountIdx, drawerMountIdx + 160)
+      .includes("visible={!embedMode && voiceBootstrapPhase !== 'abyss'}"),
+  );
+  const startWakeIdx = appSrc.indexOf('const handleStartVoiceBootstrap = useCallback(');
+  assert.ok(startWakeIdx >= 0);
+  const startWakeSlice = appSrc.slice(startWakeIdx, startWakeIdx + 1_400);
+  assert.ok(startWakeSlice.includes('if (readyNow) {'));
+  assert.equal(startWakeSlice.includes('560'), false);
 });
 
 test('isAct0EngineCheckPending and canStartDirectWake gate Act 0 wake on verified engine readiness', () => {
@@ -626,47 +627,33 @@ test('Inactive-voice bottom capsule submit exits abyss, and recovery controls & 
   assert.ok(dockSrc.includes('liveVoice.bootstrapSignal.micDeniedAt !== null'));
 });
 
-test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-error, and startup-timeout fallback', () => {
+test('shouldTriggerDawnReveal depends solely on abyss phase and runtimeReady regardless of voice fallback state', () => {
   // Never unveil before runtimeReady even when voiceFallbackReady is true
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: false,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: false,
       voiceFallbackReady: true,
     }),
     false,
   );
 
-  // Unveil as soon as runtimeReady becomes true when voiceFallbackReady is true (without speech/turn signals)
+  // Unveil immediately as soon as runtimeReady becomes true regardless of voiceFallbackReady
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: false,
       voiceFallbackReady: true,
     }),
     true,
   );
-
-  // Still waits for greeting beat / turn / tool signals when voiceFallbackReady is false
   assert.equal(
     shouldTriggerDawnReveal({
       phase: 'abyss',
       runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: false,
       voiceFallbackReady: false,
     }),
-    false,
+    true,
   );
 
   // Never re-triggers outside abyss phase
@@ -674,16 +661,10 @@ test('shouldTriggerDawnReveal supports voiceFallbackReady for no-voice, voice-er
     shouldTriggerDawnReveal({
       phase: 'revealing',
       runtimeReady: true,
-      greetingBeatElapsed: false,
-      firstTurnCompleted: false,
-      identitySaved: false,
-      dawnApplied: false,
       voiceFallbackReady: true,
     }),
     false,
   );
-
-  assert.ok(DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS > DAWN_ABYSS_GREETING_BEAT_MS);
 });
 
 test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gated error toast exit are wired', () => {
@@ -716,19 +697,13 @@ test('No-voice Act 1 entry, voice-error fallback reveal, progress ring, and gate
   const skipReturnIdx = dockStartSlice.indexOf('if (skipLiveVoice)');
   const liveStartIdx = dockStartSlice.indexOf('void liveStartVoice(');
   assert.ok(skipReturnIdx >= 0 && liveStartIdx > skipReturnIdx);
-  assert.ok(dockStartSlice.includes('setBootstrapVoiceFallbackReady(skipLiveVoice)'));
 
-  // SpiritOrbDock arms voiceFallbackReady on skipLiveVoice, voice error, or bounded timeout and passes it to shouldTriggerDawnReveal
-  assert.ok(dockSrc.includes('DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS'));
-  assert.ok(dockSrc.includes('voiceFallbackReady: bootstrapVoiceFallbackReady'));
-
-  // Runtime progress ring shows during unready abyss in no-voice mode or on voice error / fallback
+  // Runtime progress ring shows during unready abyss in no-voice mode or on voice error
   const progressIdx = dockSrc.indexOf('const showBootstrapProgressRing =');
   assert.ok(progressIdx >= 0);
   const progressSlice = dockSrc.slice(progressIdx, progressIdx + 260);
   assert.ok(progressSlice.includes('bootstrapSkipLiveVoice'));
   assert.ok(progressSlice.includes('visibleVoiceError'));
-  assert.ok(progressSlice.includes('bootstrapVoiceFallbackReady'));
 
   // Voice error toast Continue to desktop button routes through handleBootstrapExitAction (resolveBootstrapEscapeAction),
   // never calling onCompleteVoiceBootstrap directly before runtime readiness

@@ -111,6 +111,9 @@
   opacity: 0;
   transform: scale(0.972) translate3d(0, 8px, 0);
   pointer-events: none;
+  transition:
+    opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .hi0-os-ob[data-waking='true'] {
@@ -118,8 +121,8 @@
   opacity: 0;
   pointer-events: none;
   transition:
-    background-color 420ms cubic-bezier(0.22, 1, 0.36, 1) 0ms,
-    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1) 300ms;
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1) 0ms,
+    opacity 150ms cubic-bezier(0.22, 1, 0.36, 1) 0ms;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -139,7 +142,7 @@
   }
 
   .hi0-os-ob[data-waking='true'] {
-    transition: background-color 140ms ease, opacity 140ms ease;
+    transition: background-color 120ms ease, opacity 120ms ease;
   }
 }
 

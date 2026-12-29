@@ -33,9 +33,8 @@ import { useDocumentTheme } from '../lib/use-document-theme';
 import { ChromeButton, InertLayer, Textarea, useLiveAnnouncer } from '../ui';
 import {
   BOOTSTRAP_TRY_MISSIONS,
-  DAWN_ABYSS_GREETING_BEAT_MS,
-  DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS,
   DAWN_REVEAL_DURATION_MS,
+  DAWN_REVEAL_REDUCED_MOTION_DURATION_MS,
   DOCKED_QUIET_PAUSE_MS,
   hasCompletedBootstrapFirstTurn,
   resolveBootstrapCapsuleSubmitAction,
@@ -807,11 +806,9 @@ export function SpiritOrbDock({
     [effectiveSubtitleStyle, isAbyssOrRevealing],
   );
 
-  // First-boot single-orb voice awakening progression state (zero blind 4.2s timers)
+  // First-boot single-orb voice awakening progression state (readiness-driven reveal, zero blocking timers)
   const [bootstrapFirstTurnDone, setBootstrapFirstTurnDone] = useState(false);
-  const [bootstrapGreetingBeatElapsed, setBootstrapGreetingBeatElapsed] = useState(false);
   const [bootstrapSkipLiveVoice, setBootstrapSkipLiveVoice] = useState(false);
-  const [bootstrapVoiceFallbackReady, setBootstrapVoiceFallbackReady] = useState(false);
   const bootstrapHasSpokenRef = useRef(false);
   const bootstrapDawnTriggeredRef = useRef(false);
   const bootstrapQuietPauseSentRef = useRef(false);
@@ -834,10 +831,8 @@ export function SpiritOrbDock({
         bootstrapQuietPauseSentRef.current = false;
         lastSentBootstrapReadyRef.current = null;
         setBootstrapFirstTurnDone(false);
-        setBootstrapGreetingBeatElapsed(false);
         setAbyssComposerOpen(silent || skipLiveVoice);
         setBootstrapSkipLiveVoice(skipLiveVoice);
-        setBootstrapVoiceFallbackReady(skipLiveVoice);
         setStage('orb');
         if (skipLiveVoice) {
           liveCancelBootstrapAudioPrep();
@@ -887,10 +882,8 @@ export function SpiritOrbDock({
       bootstrapQuietPauseSentRef.current = false;
       lastSentBootstrapReadyRef.current = null;
       setBootstrapFirstTurnDone(false);
-      setBootstrapGreetingBeatElapsed(false);
       setAbyssComposerOpen(false);
       setBootstrapSkipLiveVoice(false);
-      setBootstrapVoiceFallbackReady(false);
     } else if (bootstrapPhase === 'abyss') {
       bootstrapDawnTriggeredRef.current = false;
       bootstrapQuietPauseSentRef.current = false;
@@ -916,12 +909,10 @@ export function SpiritOrbDock({
     }
   }, [bootstrapPhase, bootstrapRuntimeReady, liveSendBootstrapProgress, liveVoice.active]);
 
-  // Track opening speech start & first-turn completion (used for the subtle runtime progress ring when
-  // cold-booting a container, and for the smooth mid-greeting dawn transition once `runtimeReady` is true).
-  const [bootstrapSpeechStarted, setBootstrapSpeechStarted] = useState(false);
+  // Track opening speech start & first-turn completion (used for the subtle runtime progress ring
+  // while cold-booting an unready container during `abyss`).
   useEffect(() => {
     if (bootstrapPhase !== 'abyss') {
-      setBootstrapSpeechStarted(false);
       return;
     }
     if (
@@ -930,7 +921,6 @@ export function SpiritOrbDock({
       liveVoice.bootstrapSignal.assistantTurnCompletedCount >= 1
     ) {
       bootstrapHasSpokenRef.current = true;
-      setBootstrapSpeechStarted(true);
     }
     if (
       hasCompletedBootstrapFirstTurn({
@@ -956,48 +946,12 @@ export function SpiritOrbDock({
     liveVoice.status,
   ]);
 
-  // Let the dark-abyss awakening breathe for ~3.2s after speech starts, then unveil smoothly mid-greeting
-  // as soon as the isolated computer (`bootstrapRuntimeReady`) is ready without interrupting ongoing speech.
-  useEffect(() => {
-    if (bootstrapPhase !== 'abyss' || !bootstrapSpeechStarted) {
-      setBootstrapGreetingBeatElapsed(false);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setBootstrapGreetingBeatElapsed(true);
-    }, DAWN_ABYSS_GREETING_BEAT_MS);
-    return () => window.clearTimeout(timer);
-  }, [bootstrapPhase, bootstrapSpeechStarted]);
-
-  // Allow non-speech dawn reveal immediately in no-voice mode or on Live Voice error,
-  // or after a bounded startup timeout if Live Voice never starts speaking during `abyss`.
-  const hasBootstrapVoiceError =
-    Boolean(controlledLiveVoiceError !== undefined ? controlledLiveVoiceError : liveVoice.error) ||
-    liveVoice.status === 'error';
-  useEffect(() => {
-    if (bootstrapPhase !== 'abyss') return;
-    if (bootstrapSkipLiveVoice || hasBootstrapVoiceError) {
-      setBootstrapVoiceFallbackReady(true);
-      return;
-    }
-    if (bootstrapSpeechStarted) return;
-    const timer = window.setTimeout(() => {
-      setBootstrapVoiceFallbackReady(true);
-    }, DAWN_ABYSS_VOICE_FALLBACK_TIMEOUT_MS);
-    return () => window.clearTimeout(timer);
-  }, [bootstrapPhase, bootstrapSkipLiveVoice, bootstrapSpeechStarted, hasBootstrapVoiceError]);
-
-  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) on runtimeReady + opening greeting beat (or voice fallback)
+  // Gate Act 1 (`abyss`) -> Act 2 (`revealing`) directly on runtimeReady without blocking timers
   useEffect(() => {
     if (bootstrapDawnTriggeredRef.current) return;
     const readyForDawn = shouldTriggerDawnReveal({
       phase: bootstrapPhase,
       runtimeReady: bootstrapRuntimeReady,
-      greetingBeatElapsed: bootstrapGreetingBeatElapsed,
-      firstTurnCompleted: bootstrapFirstTurnDone,
-      identitySaved: liveVoice.bootstrapSignal.identitySavedAt !== null,
-      dawnApplied: liveVoice.bootstrapSignal.dawnAppliedAt !== null,
-      voiceFallbackReady: bootstrapVoiceFallbackReady,
     });
     if (!readyForDawn) return;
     bootstrapDawnTriggeredRef.current = true;
@@ -1014,20 +968,18 @@ export function SpiritOrbDock({
 
     onBootstrapPhaseChange?.('revealing');
   }, [
-    bootstrapFirstTurnDone,
-    bootstrapGreetingBeatElapsed,
     bootstrapPhase,
     bootstrapRuntimeReady,
-    bootstrapVoiceFallbackReady,
     liveVoice.bootstrapSignal.dawnAppliedAt,
-    liveVoice.bootstrapSignal.identitySavedAt,
     onBootstrapPhaseChange,
   ]);
 
-  // Transition Act 2 (`revealing`) -> Act 3 (`docked_missions`) once the 900ms veil & orb-dock animation finishes
+  // Transition Act 2 (`revealing`) -> Act 3 (`docked_missions`) once the 240ms veil & orb-dock animation finishes
   useEffect(() => {
     if (bootstrapPhase !== 'revealing') return;
-    const durationMs = reducedMotion ? 140 : DAWN_REVEAL_DURATION_MS;
+    const durationMs = reducedMotion
+      ? DAWN_REVEAL_REDUCED_MOTION_DURATION_MS
+      : DAWN_REVEAL_DURATION_MS;
     const timer = window.setTimeout(() => {
       onBootstrapPhaseChange?.('docked_missions');
     }, durationMs);
@@ -2850,10 +2802,7 @@ export function SpiritOrbDock({
   const showBootstrapProgressRing =
     bootstrapPhase === 'abyss' &&
     !bootstrapRuntimeReady &&
-    (bootstrapFirstTurnDone ||
-      bootstrapSkipLiveVoice ||
-      Boolean(visibleVoiceError) ||
-      bootstrapVoiceFallbackReady);
+    (bootstrapFirstTurnDone || bootstrapSkipLiveVoice || Boolean(visibleVoiceError));
   const clampedBootstrapPercent = Math.max(
     4,
     Math.min(99, Math.round(bootstrapRuntimePercent || 0)),
