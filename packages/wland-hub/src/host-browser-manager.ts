@@ -1,12 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, rmSync, type Stats } from 'node:fs';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import WebSocket, { type RawData } from 'ws';
 import type { CftInstallerLike, CftInstallSnapshot } from './cft-installer.js';
 import type { OffscreenPageVerificationResult } from './deliverable-quality-gate.js';
 import type { HostEgressProxy } from './egress-proxy.js';
+import {
+  hasBlockedLocalHostnameSuffix,
+  isDeniedIpAddress,
+  normalizeNetworkHostname,
+} from './network-blocklist.js';
 import { redactSecretText } from './redaction.js';
 import {
   HostBrowserDiagnosticsStore,
@@ -250,67 +255,14 @@ export interface HostBrowserNavigationUrlOptions {
   isAllowedLoopbackUrl?: (url: URL) => boolean;
 }
 
-const DENIED_NAV_V4 = (() => {
-  const bl = new BlockList();
-  bl.addSubnet('0.0.0.0', 8, 'ipv4');
-  bl.addSubnet('10.0.0.0', 8, 'ipv4'); // RFC 1918
-  bl.addSubnet('100.64.0.0', 10, 'ipv4'); // RFC 6598 CGNAT
-  bl.addSubnet('127.0.0.0', 8, 'ipv4'); // Loopback
-  bl.addSubnet('169.254.0.0', 16, 'ipv4'); // Link-local & cloud IMDS
-  bl.addSubnet('172.16.0.0', 12, 'ipv4'); // RFC 1918
-  bl.addSubnet('192.0.0.0', 24, 'ipv4');
-  bl.addSubnet('192.0.2.0', 24, 'ipv4');
-  bl.addSubnet('192.168.0.0', 16, 'ipv4'); // RFC 1918
-  bl.addSubnet('198.18.0.0', 15, 'ipv4'); // Benchmark / Fake-IP
-  bl.addSubnet('198.51.100.0', 24, 'ipv4');
-  bl.addSubnet('203.0.113.0', 24, 'ipv4');
-  bl.addSubnet('224.0.0.0', 4, 'ipv4'); // Multicast
-  bl.addSubnet('240.0.0.0', 4, 'ipv4'); // Reserved
-  bl.addAddress('168.63.129.16', 'ipv4'); // Azure WireServer
-  return bl;
-})();
-
-const DENIED_NAV_V6 = (() => {
-  const bl = new BlockList();
-  bl.addAddress('::', 'ipv6');
-  bl.addAddress('::1', 'ipv6');
-  bl.addSubnet('::ffff:0:0', 96, 'ipv6'); // IPv4-mapped IPv6
-  bl.addSubnet('64:ff9b::', 96, 'ipv6');
-  bl.addSubnet('64:ff9b:1::', 48, 'ipv6');
-  bl.addSubnet('100::', 64, 'ipv6');
-  bl.addSubnet('2001::', 32, 'ipv6');
-  bl.addSubnet('2002::', 16, 'ipv6');
-  bl.addSubnet('fc00::', 7, 'ipv6'); // Unique Local
-  bl.addSubnet('fe80::', 10, 'ipv6'); // Link-local
-  bl.addSubnet('ff00::', 8, 'ipv6'); // Multicast
-  return bl;
-})();
-
-const BLOCKED_NAV_LOCAL_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.lan',
-  '.internal',
-  '.home',
-  '.corp',
-  '.intranet',
-] as const;
-
 function isLoopbackOrLocalHostname(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%', 1)[0]?.replace(/\.+$/, '') ?? '';
+  const host = normalizeNetworkHostname(rawHost);
   if (!host) return true;
-  if (
-    host === 'localhost' ||
-    BLOCKED_NAV_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
-  ) {
+  if (host === 'localhost' || hasBlockedLocalHostnameSuffix(host)) {
     return true;
   }
-  const ipVer = isIP(host);
-  if (ipVer === 4) {
-    return DENIED_NAV_V4.check(host, 'ipv4');
-  }
-  if (ipVer === 6) {
-    return DENIED_NAV_V6.check(host, 'ipv6');
+  if (isIP(host) !== 0) {
+    return isDeniedIpAddress(host);
   }
   if (!host.includes('.')) {
     return true;
