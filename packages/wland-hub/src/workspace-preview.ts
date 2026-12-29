@@ -1402,13 +1402,45 @@ export function createWorkspacePreviewController(
     srv.on('upgrade', (req, socket, head) => {
       const accepted = resolveAcceptedRequestHost(req.headers.host);
       if (!accepted) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
+      }
+      // CSWSH & DNS-rebinding defense: enforce exact same-origin check on preview WebSockets.
+      const rawOrigin = req.headers.origin;
+      const secFetchSite =
+        typeof req.headers['sec-fetch-site'] === 'string'
+          ? req.headers['sec-fetch-site'].trim().toLowerCase()
+          : '';
+      if (secFetchSite === 'cross-site') {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (typeof rawOrigin === 'string' && rawOrigin.trim() !== '') {
+        if (rawOrigin.trim().toLowerCase() !== `http://${accepted.host}`) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } else {
+        const remote = (req.socket?.remoteAddress ?? '').trim().toLowerCase();
+        if (
+          remote !== '127.0.0.1' &&
+          remote !== '::1' &&
+          remote !== '::ffff:127.0.0.1' &&
+          remote !== '0:0:0:0:0:0:0:1'
+        ) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
       let url: URL;
       try {
         url = new URL(req.url ?? '/', `http://${accepted.host}`);
       } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
         socket.destroy();
         return;
       }
