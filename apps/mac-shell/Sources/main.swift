@@ -689,7 +689,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         containerView.onEffectiveAppearanceChanged = { [weak self] in
             self?.syncShellBackgroundLayers()
         }
-        ensureWebViewCreated()
 
         window = FullBleedWindow(
             contentRect: initialRect,
@@ -714,12 +713,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.contentView = containerView
         syncShellBackgroundLayers()
 
-        if let pendingError = pendingStartupError {
-            pendingStartupError = nil
-            showStartupErrorPage(title: pendingError.title, detail: pendingError.detail)
-        } else if showWindowOnLaunch || pendingShowMainWindow {
+        switch planLaunchWindowAction(
+            hasPendingStartupError: pendingStartupError != nil,
+            showWindowOnLaunch: showWindowOnLaunch,
+            pendingShowMainWindow: pendingShowMainWindow
+        ) {
+        case .showStartupError:
+            if let pendingError = pendingStartupError {
+                pendingStartupError = nil
+                showStartupErrorPage(title: pendingError.title, detail: pendingError.detail)
+            }
+        case .showMainWindow:
             pendingShowMainWindow = false
             showMainWindow()
+        case .stayHiddenWithoutWebView:
+            break
         }
     }
 
@@ -785,9 +793,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if fullScreen && container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            webView.frame = container.bounds
+            webView?.frame = container.bounds
             container.needsLayout = true
-            webView.needsLayout = true
+            webView?.needsLayout = true
         }
         syncFullScreenStateToDOM(fullScreen)
     }
@@ -801,7 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if container.frame != targetBounds {
                 container.frame = targetBounds
             }
-            if webView.frame != container.bounds {
+            if let webView, webView.frame != container.bounds {
                 webView.frame = container.bounds
             }
         }
@@ -1297,7 +1305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let pathLiteral = path.flatMap { jsonStringLiteral($0) } ?? "null"
         let js = "window.__hi0ResolvePickFolder && window.__hi0ResolvePickFolder(\(idLiteral), \(pathLiteral));"
         DispatchQueue.main.async { [weak self] in
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -2307,11 +2315,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     return
                 }
                 self.webViewLoadInFlight = true
-                self.webView.load(URLRequest(url: self.hubAuthURL))
+                self.webView?.load(URLRequest(url: self.hubAuthURL))
             }
             return
         }
-        webView.load(URLRequest(url: hubAuthURL))
+        webView?.load(URLRequest(url: hubAuthURL))
     }
 
     @objc private func openInBrowser() {
@@ -3457,7 +3465,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 hubReady = true
                 logShell("external hub ready url=\(hubURL.absoluteString) authRequired=false")
                 refreshStatusMenuTitles()
-                if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+                if shouldRevealMainWindowOnHubReady(
+                    isWindowVisible: window?.isVisible == true,
+                    userHidWindow: userHidWindow,
+                    needsOnboarding: needsOnboarding,
+                    showWindowOnLaunch: showWindowOnLaunch
+                ) {
                     showMainWindow()
                 }
                 return
@@ -3486,7 +3499,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.hubReady = true
                 self.logShell("external hub attached url=\(self.hubURL.absoluteString) needsOnboarding=\(needsOnboarding)")
                 self.refreshStatusMenuTitles()
-                if self.window?.isVisible == true || (!self.userHidWindow && (needsOnboarding || self.showWindowOnLaunch)) {
+                if shouldRevealMainWindowOnHubReady(
+                    isWindowVisible: self.window?.isVisible == true,
+                    userHidWindow: self.userHidWindow,
+                    needsOnboarding: needsOnboarding,
+                    showWindowOnLaunch: self.showWindowOnLaunch
+                ) {
                     self.showMainWindow()
                 }
             }
@@ -3501,7 +3519,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 startHubLivenessMonitor(for: proc)
             }
             refreshStatusMenuTitles()
-            if window?.isVisible == true || (!userHidWindow && (needsOnboarding || showWindowOnLaunch)) {
+            if shouldRevealMainWindowOnHubReady(
+                isWindowVisible: window?.isVisible == true,
+                userHidWindow: userHidWindow,
+                needsOnboarding: needsOnboarding,
+                showWindowOnLaunch: showWindowOnLaunch
+            ) {
                 showMainWindow()
             }
         }

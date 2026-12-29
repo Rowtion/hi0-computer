@@ -233,3 +233,37 @@ public struct HubStopCoordinator {
         return (bridgeGeneration: generation, completions: completions)
     }
 }
+
+public enum LaunchWindowAction: Equatable {
+    case showStartupError
+    case showMainWindow
+    case stayHiddenWithoutWebView
+}
+
+/// Determines whether `applicationDidFinishLaunching` should immediately reveal the main window
+/// (creating `WKWebView` lazily) or remain hidden without spawning a WebKit renderer process
+/// until the first reveal or startup error.
+public func planLaunchWindowAction(
+    hasPendingStartupError: Bool,
+    showWindowOnLaunch: Bool,
+    pendingShowMainWindow: Bool
+) -> LaunchWindowAction {
+    if hasPendingStartupError {
+        return .showStartupError
+    }
+    if showWindowOnLaunch || pendingShowMainWindow {
+        return .showMainWindow
+    }
+    return .stayHiddenWithoutWebView
+}
+
+/// Determines whether a ready Hub probe should reveal the main window (and lazily create
+/// `WKWebView`), keeping hidden background launches headless unless onboarding is required.
+public func shouldRevealMainWindowOnHubReady(
+    isWindowVisible: Bool,
+    userHidWindow: Bool,
+    needsOnboarding: Bool,
+    showWindowOnLaunch: Bool
+) -> Bool {
+    isWindowVisible || (!userHidWindow && (needsOnboarding || showWindowOnLaunch))
+}

@@ -143,4 +143,64 @@ final class LifecycleGuardsTests: XCTestCase {
         XCTAssertEqual(events, ["queued-retry-1", "queued-retry-2"])
         XCTAssertNil(coordinator.finishStop(id: stopID))
     }
+
+    func testHiddenLaunchSkipsWebViewCreationUntilRevealOrStartupError() {
+        // Hidden launch with no pending error or show request stays hidden without creating WKWebView
+        XCTAssertEqual(
+            planLaunchWindowAction(
+                hasPendingStartupError: false,
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: false
+            ),
+            .stayHiddenWithoutWebView
+        )
+
+        // Hub becoming ready on a hidden launch without onboarding keeps window hidden and skips WebView creation
+        XCTAssertFalse(
+            shouldRevealMainWindowOnHubReady(
+                isWindowVisible: false,
+                userHidWindow: false,
+                needsOnboarding: false,
+                showWindowOnLaunch: false
+            )
+        )
+
+        // Onboarding on a hidden launch reveals the window (triggering lazy WebView creation)
+        XCTAssertTrue(
+            shouldRevealMainWindowOnHubReady(
+                isWindowVisible: false,
+                userHidWindow: false,
+                needsOnboarding: true,
+                showWindowOnLaunch: false
+            )
+        )
+
+        // Visible launch or queued reveal request immediately shows the main window (lazily creating WKWebView)
+        XCTAssertEqual(
+            planLaunchWindowAction(
+                hasPendingStartupError: false,
+                showWindowOnLaunch: true,
+                pendingShowMainWindow: false
+            ),
+            .showMainWindow
+        )
+        XCTAssertEqual(
+            planLaunchWindowAction(
+                hasPendingStartupError: false,
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: true
+            ),
+            .showMainWindow
+        )
+
+        // Pending startup error takes precedence over hidden launch so the error page is shown lazily
+        XCTAssertEqual(
+            planLaunchWindowAction(
+                hasPendingStartupError: true,
+                showWindowOnLaunch: false,
+                pendingShowMainWindow: false
+            ),
+            .showStartupError
+        )
+    }
 }
