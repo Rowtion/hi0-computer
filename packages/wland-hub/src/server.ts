@@ -227,6 +227,7 @@ import {
 import type { UninstallerDeps } from './uninstaller.js';
 import type { checkForHi0Update } from './update-checker.js';
 import {
+  isReservedSystemUserId,
   normalizeUserIdentity,
   OsUserManager,
   toPublicOsUser,
@@ -562,7 +563,9 @@ function parseCsvList(raw: string | undefined): string[] {
 
 function matchesHostPattern(hostname: string, extraPatterns: readonly string[]): boolean {
   const lower = hostname.toLowerCase();
-  if (lower === '127.0.0.1' || lower === 'localhost' || lower === 'hi0.localhost') return true;
+  if (lower === '127.0.0.1' || lower === 'localhost' || lower === '::1' || lower === 'hi0.localhost') {
+    return true;
+  }
   for (const pat of extraPatterns) {
     if (pat === '*') return true;
     if (pat.startsWith('.')) {
@@ -572,6 +575,52 @@ function matchesHostPattern(hostname: string, extraPatterns: readonly string[]):
     }
   }
   return false;
+}
+
+function parseStrictHostHeader(
+  rawHost: string | undefined,
+): { hostname: string; port: number | null; isLoopback: boolean } | null {
+  if (typeof rawHost !== 'string') return null;
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed || /[\s@/\\?#]/.test(trimmed)) return null;
+
+  let hostname: string;
+  let portStr: string | null = null;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx <= 1) return null;
+    hostname = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return null;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const firstColon = trimmed.indexOf(':');
+    const lastColon = trimmed.lastIndexOf(':');
+    if (firstColon !== lastColon) return null;
+    if (firstColon >= 0) {
+      hostname = trimmed.slice(0, firstColon);
+      portStr = trimmed.slice(firstColon + 1);
+    } else {
+      hostname = trimmed;
+    }
+  }
+
+  if (!hostname) return null;
+  let port: number | null = null;
+  if (portStr !== null) {
+    if (!/^\d{1,5}$/.test(portStr)) return null;
+    const parsedPort = Number(portStr);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) return null;
+    port = parsedPort;
+  }
+  const isLoopback =
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === 'hi0.localhost';
+  return { hostname, port, isLoopback };
 }
 
 function isAllowedOrigin(
@@ -584,7 +633,7 @@ function isAllowedOrigin(
   try {
     const url = new URL(origin);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    const lowerHost = url.hostname.toLowerCase();
+    const lowerHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const effectivePort = url.port
       ? Number(url.port)
       : url.protocol === 'https:'
@@ -592,7 +641,12 @@ function isAllowedOrigin(
         : 80;
     // Localhost origins MUST match this Hub's exact bound port (prevents cross-port CSRF/WS hijacking
     // from untrusted dev servers running on other local ports, e.g. 127.0.0.1:3000).
-    if (lowerHost === '127.0.0.1' || lowerHost === 'localhost' || lowerHost === 'hi0.localhost') {
+    if (
+      lowerHost === '127.0.0.1' ||
+      lowerHost === 'localhost' ||
+      lowerHost === '::1' ||
+      lowerHost === 'hi0.localhost'
+    ) {
       if (serverPort > 0 && effectivePort === serverPort) return true;
       const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
       if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
@@ -618,13 +672,42 @@ function isAllowedOrigin(
   }
 }
 
+/**
+ * Strict DNS-rebinding & host-header-smuggling guard (explicit Host allowlist + exact port check):
+ * - Rejects missing/empty/malformed Host headers (fail-closed, never relies on `Origin == Host`).
+ * - Built-in loopback hosts (`127.0.0.1`, `localhost`, `[::1]`, `hi0.localhost`) must match
+ *   this Hub's exact bound port (or `HI0_CONSOLE_PORT` / explicit `extraAllowedHosts`).
+ */
 function isAllowedHost(
   host: string | undefined,
+  serverPort: number,
   extraAllowedHosts: readonly string[] = [],
 ): boolean {
-  if (!host) return true;
-  const hostname = host.split(':')[0];
-  return matchesHostPattern(hostname, extraAllowedHosts);
+  const parsed = parseStrictHostHeader(host);
+  if (!parsed) return false;
+  if (parsed.isLoopback) {
+    if (serverPort <= 0) return true;
+    const effectivePort = parsed.port ?? 80;
+    if (effectivePort === serverPort) return true;
+    const devConsolePort = Number(process.env.HI0_CONSOLE_PORT ?? '');
+    if (Number.isInteger(devConsolePort) && devConsolePort > 0 && effectivePort === devConsolePort) {
+      return true;
+    }
+    const hostWithPort = `${parsed.hostname}:${effectivePort}`;
+    return extraAllowedHosts.some(
+      (pat) => pat === '*' || pat === hostWithPort || pat === parsed.hostname,
+    );
+  }
+  const hostWithPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  for (const pat of extraAllowedHosts) {
+    if (pat === '*') return true;
+    if (pat.includes(':')) {
+      if (hostWithPort === pat) return true;
+    } else if (matchesHostPattern(parsed.hostname, [pat])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const HUB_SESSION_COOKIE_NAME = 'hi0_session';
@@ -2876,6 +2959,9 @@ export async function createHubServer(options: HubServerOptions = {}) {
         ...(ev.sessionId ? { sessionId: ev.sessionId } : {}),
         ...(ev.client ? { client: ev.client } : {}),
         ...(ev.targetId ? { targetId: ev.targetId } : {}),
+        ...(ev.refLabel ? { refLabel: ev.refLabel } : {}),
+        ...(ev.deltaY !== undefined ? { deltaY: ev.deltaY } : {}),
+        ...(ev.keyLabel ? { keyLabel: ev.keyLabel } : {}),
       },
     });
   };
@@ -3284,18 +3370,27 @@ export async function createHubServer(options: HubServerOptions = {}) {
   const handleHttpRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // Portless-style `<name|port>.hi0.localhost:<hubPort>` requests bypass Hub control APIs
     // and proxy directly to the matching guest dev server over the loopback CONNECT tunnel.
+    const activePort = actualPort ?? port;
     const portlessTarget = parsePortlessHost(req.headers.host);
     if (portlessTarget) {
+      if (
+        activePort > 0 &&
+        typeof portlessTarget.hostPort === 'number' &&
+        portlessTarget.hostPort !== activePort
+      ) {
+        sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
+        return;
+      }
       await devPortProxy.handlePortlessHttp(req, res, portlessTarget);
       return;
     }
 
-    if (!isAllowedHost(req.headers.host, extraAllowedHosts)) {
+    if (!isAllowedHost(req.headers.host, activePort, extraAllowedHosts)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
       return;
     }
 
-    if (!isAllowedOrigin(req.headers.origin, actualPort ?? port, extraAllowedOrigins)) {
+    if (!isAllowedOrigin(req.headers.origin, activePort, extraAllowedOrigins)) {
       sendJson(res, 403, { ok: false, error: 'Forbidden host or origin' });
       return;
     }
@@ -4624,8 +4719,8 @@ export async function createHubServer(options: HubServerOptions = {}) {
           autoNamePending = true;
         }
         const normalizedTarget = normalizeUserIdentity(id || displayName);
-        if (normalizedTarget.id === 'admin') {
-          sendJson(res, 403, { ok: false, error: 'Cannot create or overwrite built-in admin user' });
+        if (isReservedSystemUserId(normalizedTarget.id) || isReservedSystemUserId(id || displayName)) {
+          sendJson(res, 403, { ok: false, error: 'Cannot create or overwrite reserved system user' });
           return;
         }
         const alreadyExisted = Boolean(osUsers.get(normalizedTarget.id));
@@ -5584,15 +5679,37 @@ export async function createHubServer(options: HubServerOptions = {}) {
       operation: 'http-upgrade',
     });
     // Route WebSocket upgrades (e.g. Vite / Next.js HMR) for `<name|port>.hi0.localhost` directly to guest dev server
+    const activePort = actualPort ?? port;
     const portlessTarget = parsePortlessHost(req.headers.host);
     if (portlessTarget) {
+      if (
+        activePort > 0 &&
+        typeof portlessTarget.hostPort === 'number' &&
+        portlessTarget.hostPort !== activePort
+      ) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       void devPortProxy.handlePortlessUpgrade(req, socket, head, portlessTarget);
       return;
     }
 
-    if (!isAllowedHost(req.headers.host, extraAllowedHosts)) {
+    if (!isAllowedHost(req.headers.host, activePort, extraAllowedHosts)) {
       console.error(
         `[hi0-hub] WS upgrade rejected 403 host=${String(req.headers.host)} origin=${String(req.headers.origin)}`,
+      );
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const wsSecFetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (wsSecFetchSite === 'cross-site' && extraAllowedOrigins.length === 0) {
+      console.error(
+        `[hi0-hub] WS upgrade rejected 403 sec-fetch-site=cross-site host=${String(req.headers.host)}`,
       );
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
@@ -5601,7 +5718,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
 
     let url: URL;
     try {
-      url = new URL(req.url ?? '/', `http://${host}:${actualPort ?? port}`);
+      url = new URL(req.url ?? '/', `http://${host}:${activePort}`);
     } catch {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
@@ -5612,7 +5729,7 @@ export async function createHubServer(options: HubServerOptions = {}) {
       return;
     }
 
-    if (!isAllowedOrigin(req.headers.origin, actualPort ?? port, extraAllowedOrigins)) {
+    if (!isAllowedOrigin(req.headers.origin, activePort, extraAllowedOrigins)) {
       console.error(
         `[hi0-hub] WS upgrade rejected 403 host=${String(req.headers.host)} origin=${String(req.headers.origin)}`,
       );

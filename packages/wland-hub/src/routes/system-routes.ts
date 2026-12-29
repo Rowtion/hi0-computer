@@ -1019,6 +1019,34 @@ export function createSystemRouteHandler(deps: {
       return true;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/system/egress/ledger') {
+      const rawLimit = Number(url.searchParams.get('limit'));
+      const limit =
+        Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 80;
+      const rawAction = url.searchParams.get('action')?.trim();
+      const action =
+        rawAction === 'allowed' || rawAction === 'blocked' ? rawAction : undefined;
+      const rawSource = url.searchParams.get('source')?.trim();
+      const source =
+        rawSource === 'container' || rawSource === 'browser' ? rawSource : undefined;
+      deps.sendJson(res, 200, {
+        ok: true,
+        entries: deps.egressProxy
+          ? deps.egressProxy.getLedger({ limit, action, source })
+          : [],
+        counts: deps.egressProxy
+          ? deps.egressProxy.getLedgerCounts()
+          : { total: 0, allowed: 0, blocked: 0 },
+      });
+      return true;
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/system/egress/ledger') {
+      deps.egressProxy?.clearLedger();
+      deps.sendJson(res, 200, { ok: true });
+      return true;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/system/theme') {
       const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
       const theme: 'light' | 'dark' = body.theme === 'light' ? 'light' : 'dark';
