@@ -323,6 +323,36 @@ fn plan_ensure_webview_loaded(
     }
 }
 
+fn should_handle_window_focus(is_window_visible: bool, webview_recovery_blocked: bool) -> bool {
+    is_window_visible && !webview_recovery_blocked
+}
+
+fn should_auto_recover_webview_on_focus(
+    is_window_visible: bool,
+    webview_recovery_blocked: bool,
+    webview_loaded_hub: bool,
+    webview_present: bool,
+    webview_invalidated: bool,
+) -> bool {
+    should_handle_window_focus(is_window_visible, webview_recovery_blocked)
+        && (!webview_loaded_hub || !webview_present || webview_invalidated)
+}
+
+fn should_reveal_window(webview_present: bool, webview_invalidated: bool) -> bool {
+    webview_present && !webview_invalidated
+}
+
+fn reset_webview_recovery_for_explicit_retry(
+    webview_recovery_blocked: &mut bool,
+    crash_tracker: &mut WebViewCrashTracker,
+    always_reset_crash_tracker: bool,
+) {
+    if always_reset_crash_tracker || *webview_recovery_blocked {
+        crash_tracker.reset();
+    }
+    *webview_recovery_blocked = false;
+}
+
 /// Sliding-window crash loop guard for WebView2 `ProcessFailed` events: allows up to 3 automatic
 /// reloads within 30 seconds before surfacing the branded error screen so crashes recover cleanly
 /// without entering an infinite reload loop.
@@ -2607,6 +2637,7 @@ fn main() {
     let mut dismissed_wake_session_key: Option<String> = None;
     let mut webview_loaded_hub = false;
     let mut webview_invalidated = false;
+    let mut webview_recovery_blocked = false;
     let mut hub_url: Option<String> = None;
     let mut active_error_page: Option<ActiveErrorPage> = None;
     let mut webview_crash_tracker = WebViewCrashTracker::new();
@@ -2614,12 +2645,39 @@ fn main() {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
+        let handle_webview_failure = |webview: &mut Option<wry::WebView>,
+                                      webview_invalidated: &mut bool,
+                                      webview_loaded_hub: &mut bool,
+                                      webview_recovery_blocked: &mut bool,
+                                      active_error_page: &mut Option<ActiveErrorPage>,
+                                      is_window_visible: &mut bool,
+                                      user_hid_window: &mut bool,
+                                      loc: &str,
+                                      detail: &str| {
+            *webview = None;
+            *webview_invalidated = true;
+            *webview_loaded_hub = false;
+            *webview_recovery_blocked = true;
+            if let Some(ref mut err) = active_error_page {
+                err.loaded = false;
+            }
+            hide_unload.cancel();
+            window.set_visible(false);
+            *is_window_visible = false;
+            *user_hid_window = true;
+            item_toggle.set_text(ShellStrings::for_locale(loc).open_space);
+            show_webview2_error_dialog(loc, detail);
+        };
+
         let ensure_webview_loaded = |webview: &mut Option<wry::WebView>,
                                      webview_invalidated: &mut bool,
                                      webview_loaded_hub: &mut bool,
+                                     webview_recovery_blocked: &mut bool,
                                      webview_factory: &mut WebViewFactory,
                                      hub_url: &Option<String>,
                                      active_error_page: &mut Option<ActiveErrorPage>,
+                                     is_window_visible: &mut bool,
+                                     user_hid_window: &mut bool,
                                      loc: &str,
                                      is_dark: bool| {
             let needs_rebuild = webview.is_none() || *webview_invalidated;
@@ -2641,9 +2699,18 @@ fn main() {
                             log_shell("rebuilt WebView2 controller in-process");
                         }
                         Err(err) => {
-                            *webview_loaded_hub = false;
                             log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
+                            handle_webview_failure(
+                                webview,
+                                webview_invalidated,
+                                webview_loaded_hub,
+                                webview_recovery_blocked,
+                                active_error_page,
+                                is_window_visible,
+                                user_hid_window,
+                                loc,
+                                &err.to_string(),
+                            );
                         }
                     }
                 }
@@ -2662,12 +2729,18 @@ fn main() {
                             log_shell("rebuilt WebView2 controller in-process");
                         }
                         Err(err) => {
-                            *webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
-                                err.loaded = false;
-                            }
                             log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
+                            handle_webview_failure(
+                                webview,
+                                webview_invalidated,
+                                webview_loaded_hub,
+                                webview_recovery_blocked,
+                                active_error_page,
+                                is_window_visible,
+                                user_hid_window,
+                                loc,
+                                &err.to_string(),
+                            );
                         }
                     }
                 }
@@ -2683,9 +2756,18 @@ fn main() {
                             log_shell("rebuilt WebView2 controller in-process");
                         }
                         Err(err) => {
-                            *webview_loaded_hub = false;
                             log_shell(&format!("failed to rebuild WebView2: {err}"));
-                            show_webview2_error_dialog(loc, &err.to_string());
+                            handle_webview_failure(
+                                webview,
+                                webview_invalidated,
+                                webview_loaded_hub,
+                                webview_recovery_blocked,
+                                active_error_page,
+                                is_window_visible,
+                                user_hid_window,
+                                loc,
+                                &err.to_string(),
+                            );
                         }
                     }
                 }
@@ -2715,6 +2797,7 @@ fn main() {
         let restore_and_focus_window = |webview: &mut Option<wry::WebView>,
                                         webview_invalidated: &mut bool,
                                         webview_loaded_hub: &mut bool,
+                                        webview_recovery_blocked: &mut bool,
                                         webview_factory: &mut WebViewFactory,
                                         hub_url: &Option<String>,
                                         active_error_page: &mut Option<ActiveErrorPage>,
@@ -2730,19 +2813,24 @@ fn main() {
                 webview,
                 webview_invalidated,
                 webview_loaded_hub,
+                webview_recovery_blocked,
                 webview_factory,
                 hub_url,
                 active_error_page,
+                is_window_visible,
+                user_hid_window,
                 loc,
                 is_dark,
             );
-            window.set_minimized(false);
-            window.set_visible(true);
-            window.set_focus();
-            #[cfg(windows)]
-            request_window_attention(window.hwnd());
-            *is_window_visible = true;
-            item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+            if should_reveal_window(webview.is_some(), *webview_invalidated) {
+                window.set_minimized(false);
+                window.set_visible(true);
+                window.set_focus();
+                #[cfg(windows)]
+                request_window_attention(window.hwnd());
+                *is_window_visible = true;
+                item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+            }
         };
 
         match event {
@@ -2803,11 +2891,13 @@ fn main() {
                 event: WindowEvent::Focused(true),
                 ..
             } => {
-                // Cancel any pending hide-unload timer and restore if awakened from tray/minimize
+                if !should_handle_window_focus(is_window_visible, webview_recovery_blocked) {
+                    return;
+                }
+                // Cancel any pending hide-unload timer and restore if awakened from minimize
                 hide_unload.cancel();
                 user_hid_window = false;
                 dismissed_wake_session_key = None;
-                is_window_visible = true;
                 let loc = *locale_ref.lock().unwrap();
                 let s = ShellStrings::for_locale(loc);
                 item_toggle.set_text(if should_label_hide(is_window_visible, window.is_minimized()) {
@@ -2815,15 +2905,24 @@ fn main() {
                 } else {
                     s.open_space
                 });
-                if !webview_loaded_hub || webview.is_none() || webview_invalidated {
+                if should_auto_recover_webview_on_focus(
+                    is_window_visible,
+                    webview_recovery_blocked,
+                    webview_loaded_hub,
+                    webview.is_some(),
+                    webview_invalidated,
+                ) {
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     ensure_webview_loaded(
                         &mut webview,
                         &mut webview_invalidated,
                         &mut webview_loaded_hub,
+                        &mut webview_recovery_blocked,
                         &mut webview_factory,
                         &hub_url,
                         &mut active_error_page,
+                        &mut is_window_visible,
+                        &mut user_hid_window,
                         loc,
                         is_dark,
                     );
@@ -2851,12 +2950,18 @@ fn main() {
                         return;
                     }
                     log_shell("single-instance IPC wake received; restoring window");
+                    reset_webview_recovery_for_explicit_retry(
+                        &mut webview_recovery_blocked,
+                        &mut webview_crash_tracker,
+                        false,
+                    );
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     restore_and_focus_window(
                         &mut webview,
                         &mut webview_invalidated,
                         &mut webview_loaded_hub,
+                        &mut webview_recovery_blocked,
                         &mut webview_factory,
                         &hub_url,
                         &mut active_error_page,
@@ -2868,7 +2973,7 @@ fn main() {
                     );
                 }
                 UserEvent::WakeWindow(cmd) => {
-                    if terminating.load(Ordering::SeqCst) {
+                    if terminating.load(Ordering::SeqCst) || webview_recovery_blocked {
                         return;
                     }
                     if let Some(ref key) = cmd.session_key {
@@ -2902,29 +3007,34 @@ fn main() {
                         &mut webview,
                         &mut webview_invalidated,
                         &mut webview_loaded_hub,
+                        &mut webview_recovery_blocked,
                         &mut webview_factory,
                         &hub_url,
                         &mut active_error_page,
+                        &mut is_window_visible,
+                        &mut user_hid_window,
                         loc,
                         is_dark,
                     );
-                    if cmd.focus {
-                        window.set_minimized(false);
-                        window.set_visible(true);
-                        window.set_focus();
-                        #[cfg(windows)]
-                        request_window_attention(window.hwnd());
-                    } else {
-                        #[cfg(windows)]
-                        show_window_no_activate(window.hwnd());
-                        #[cfg(not(windows))]
-                        {
+                    if should_reveal_window(webview.is_some(), webview_invalidated) {
+                        if cmd.focus {
                             window.set_minimized(false);
                             window.set_visible(true);
+                            window.set_focus();
+                            #[cfg(windows)]
+                            request_window_attention(window.hwnd());
+                        } else {
+                            #[cfg(windows)]
+                            show_window_no_activate(window.hwnd());
+                            #[cfg(not(windows))]
+                            {
+                                window.set_minimized(false);
+                                window.set_visible(true);
+                            }
                         }
+                        is_window_visible = true;
+                        item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
                     }
-                    is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
                 }
                 UserEvent::HubReady {
                     url,
@@ -2955,11 +3065,20 @@ fn main() {
                                     webview_loaded_hub = true;
                                 }
                                 Err(err) => {
-                                    webview_loaded_hub = false;
                                     log_shell(&format!(
                                         "failed to rebuild WebView2 on HubReady: {err}"
                                     ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
+                                    handle_webview_failure(
+                                        &mut webview,
+                                        &mut webview_invalidated,
+                                        &mut webview_loaded_hub,
+                                        &mut webview_recovery_blocked,
+                                        &mut active_error_page,
+                                        &mut is_window_visible,
+                                        &mut user_hid_window,
+                                        loc,
+                                        &err.to_string(),
+                                    );
                                     return;
                                 }
                             }
@@ -2967,7 +3086,9 @@ fn main() {
                             webview_loaded_hub = true;
                             let _ = wv.load_url(&url);
                         }
-                        if !is_window_visible || window.is_minimized() {
+                        if should_reveal_window(webview.is_some(), webview_invalidated)
+                            && (!is_window_visible || window.is_minimized())
+                        {
                             window.set_minimized(false);
                             window.set_visible(true);
                             window.set_focus();
@@ -3078,24 +3199,38 @@ fn main() {
                                     log_shell(&format!(
                                         "failed to rebuild WebView2 after fatal browser exit kind={kind_code}: {err}"
                                     ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
+                                    handle_webview_failure(
+                                        &mut webview,
+                                        &mut webview_invalidated,
+                                        &mut webview_loaded_hub,
+                                        &mut webview_recovery_blocked,
+                                        &mut active_error_page,
+                                        &mut is_window_visible,
+                                        &mut user_hid_window,
+                                        loc,
+                                        &err.to_string(),
+                                    );
                                 }
                             }
                         }
                         WebViewFailureAction::ShowNativeErrorDialog => {
-                            webview = None;
-                            webview_invalidated = true;
-                            webview_loaded_hub = false;
-                            if let Some(ref mut err) = active_error_page {
-                                err.loaded = false;
-                            }
                             log_shell(&format!(
                                 "WebView2 fatal browser exit exceeded crash budget kind={kind_code}; showing native error dialog"
                             ));
                             let detail = format!(
                                 "WebView2 browser process exited repeatedly (kind {kind_code})."
                             );
-                            show_webview2_error_dialog(loc, &detail);
+                            handle_webview_failure(
+                                &mut webview,
+                                &mut webview_invalidated,
+                                &mut webview_loaded_hub,
+                                &mut webview_recovery_blocked,
+                                &mut active_error_page,
+                                &mut is_window_visible,
+                                &mut user_hid_window,
+                                loc,
+                                &detail,
+                            );
                         }
                         WebViewFailureAction::ReloadInPlace => {
                             active_error_page = None;
@@ -3109,9 +3244,12 @@ fn main() {
                                     &mut webview,
                                     &mut webview_invalidated,
                                     &mut webview_loaded_hub,
+                                    &mut webview_recovery_blocked,
                                     &mut webview_factory,
                                     &hub_url,
                                     &mut active_error_page,
+                                    &mut is_window_visible,
+                                    &mut user_hid_window,
                                     loc,
                                     is_dark,
                                 );
@@ -3168,7 +3306,17 @@ fn main() {
                                 ));
                                 true
                             } else {
-                                show_webview2_error_dialog(loc, &detail);
+                                handle_webview_failure(
+                                    &mut webview,
+                                    &mut webview_invalidated,
+                                    &mut webview_loaded_hub,
+                                    &mut webview_recovery_blocked,
+                                    &mut active_error_page,
+                                    &mut is_window_visible,
+                                    &mut user_hid_window,
+                                    loc,
+                                    &detail,
+                                );
                                 false
                             };
                             active_error_page = Some(ActiveErrorPage {
@@ -3205,7 +3353,17 @@ fn main() {
                                 log_shell(&format!(
                                     "failed to rebuild WebView2 for startup error view: {err}"
                                 ));
-                                show_webview2_error_dialog(loc, &detail);
+                                handle_webview_failure(
+                                    &mut webview,
+                                    &mut webview_invalidated,
+                                    &mut webview_loaded_hub,
+                                    &mut webview_recovery_blocked,
+                                    &mut active_error_page,
+                                    &mut is_window_visible,
+                                    &mut user_hid_window,
+                                    loc,
+                                    &detail,
+                                );
                                 false
                             }
                         }
@@ -3220,11 +3378,13 @@ fn main() {
                         detail,
                         loaded,
                     });
-                    window.set_minimized(false);
-                    window.set_visible(true);
-                    window.set_focus();
-                    is_window_visible = true;
-                    item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    if should_reveal_window(webview.is_some(), webview_invalidated) {
+                        window.set_minimized(false);
+                        window.set_visible(true);
+                        window.set_focus();
+                        is_window_visible = true;
+                        item_toggle.set_text(ShellStrings::for_locale(loc).hide_window);
+                    }
                 }
                 UserEvent::ResolvePickFolder { id, path } => {
                     let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
@@ -3338,7 +3498,11 @@ fn main() {
                     }
                     IpcMessage::Retry => {
                         hide_unload.cancel();
-                        webview_crash_tracker.reset();
+                        reset_webview_recovery_for_explicit_retry(
+                            &mut webview_recovery_blocked,
+                            &mut webview_crash_tracker,
+                            true,
+                        );
                         active_error_page = None;
                         let request_gen = {
                             let mut g = hub_state.lock().unwrap();
@@ -3366,7 +3530,17 @@ fn main() {
                                     log_shell(&format!(
                                         "failed to rebuild WebView2 on IPC Retry: {err}"
                                     ));
-                                    show_webview2_error_dialog(loc, &err.to_string());
+                                    handle_webview_failure(
+                                        &mut webview,
+                                        &mut webview_invalidated,
+                                        &mut webview_loaded_hub,
+                                        &mut webview_recovery_blocked,
+                                        &mut active_error_page,
+                                        &mut is_window_visible,
+                                        &mut user_hid_window,
+                                        loc,
+                                        &err.to_string(),
+                                    );
                                     return;
                                 }
                             }
@@ -3423,12 +3597,18 @@ fn main() {
                     }
                 },
                 UserEvent::TrayClick => {
+                    reset_webview_recovery_for_explicit_retry(
+                        &mut webview_recovery_blocked,
+                        &mut webview_crash_tracker,
+                        false,
+                    );
                     let loc = *locale_ref.lock().unwrap();
                     let is_dark = theme_preference.resolve_is_dark(system_dark);
                     restore_and_focus_window(
                         &mut webview,
                         &mut webview_invalidated,
                         &mut webview_loaded_hub,
+                        &mut webview_recovery_blocked,
                         &mut webview_factory,
                         &hub_url,
                         &mut active_error_page,
@@ -3457,11 +3637,17 @@ fn main() {
                             }
                             item_toggle.set_text(s.open_space);
                         } else {
+                            reset_webview_recovery_for_explicit_retry(
+                                &mut webview_recovery_blocked,
+                                &mut webview_crash_tracker,
+                                false,
+                            );
                             let is_dark = theme_preference.resolve_is_dark(system_dark);
                             restore_and_focus_window(
                                 &mut webview,
                                 &mut webview_invalidated,
                                 &mut webview_loaded_hub,
+                                &mut webview_recovery_blocked,
                                 &mut webview_factory,
                                 &hub_url,
                                 &mut active_error_page,
@@ -3485,7 +3671,11 @@ fn main() {
                     }
                     "reload" => {
                         hide_unload.cancel();
-                        webview_crash_tracker.reset();
+                        reset_webview_recovery_for_explicit_retry(
+                            &mut webview_recovery_blocked,
+                            &mut webview_crash_tracker,
+                            true,
+                        );
                         active_error_page = None;
                         user_hid_window = false;
                         dismissed_wake_session_key = None;
@@ -3511,11 +3701,20 @@ fn main() {
                                         log_shell("rebuilt WebView2 on tray reload");
                                     }
                                     Err(err) => {
-                                        webview_loaded_hub = false;
                                         log_shell(&format!(
                                             "failed to rebuild WebView2 on tray reload: {err}"
                                         ));
-                                        show_webview2_error_dialog(loc, &err.to_string());
+                                        handle_webview_failure(
+                                            &mut webview,
+                                            &mut webview_invalidated,
+                                            &mut webview_loaded_hub,
+                                            &mut webview_recovery_blocked,
+                                            &mut active_error_page,
+                                            &mut is_window_visible,
+                                            &mut user_hid_window,
+                                            loc,
+                                            &err.to_string(),
+                                        );
                                         return;
                                     }
                                 }
@@ -3547,7 +3746,17 @@ fn main() {
                                         log_shell(&format!(
                                             "failed to rebuild WebView2 on tray reload: {err}"
                                         ));
-                                        show_webview2_error_dialog(loc, &err.to_string());
+                                        handle_webview_failure(
+                                            &mut webview,
+                                            &mut webview_invalidated,
+                                            &mut webview_loaded_hub,
+                                            &mut webview_recovery_blocked,
+                                            &mut active_error_page,
+                                            &mut is_window_visible,
+                                            &mut user_hid_window,
+                                            loc,
+                                            &err.to_string(),
+                                        );
                                         return;
                                     }
                                 }
@@ -3564,12 +3773,14 @@ fn main() {
                                 Arc::clone(&terminating),
                             );
                         }
-                        // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
-                        window.set_minimized(false);
-                        window.set_visible(true);
-                        window.set_focus();
-                        is_window_visible = true;
-                        item_toggle.set_text(s.hide_window);
+                        if should_reveal_window(webview.is_some(), webview_invalidated) {
+                            // Mirror macOS reloadPage(): reveal window if hidden/minimized instead of loading invisibly
+                            window.set_minimized(false);
+                            window.set_visible(true);
+                            window.set_focus();
+                            is_window_visible = true;
+                            item_toggle.set_text(s.hide_window);
+                        }
                     }
                     "quit" => {
                         log_shell("quitting Hi0 via tray");
@@ -3627,13 +3838,15 @@ mod tests {
         compute_initial_window_bounds, decide_pre_spawn_hub_action, ensure_hub_child_started,
         is_allowed_ipc_request, is_trusted_ipc_sender_uri, is_trusted_media_permission_uri,
         plan_ensure_webview_loaded, plan_hub_crash_recovery, plan_webview_failure_action,
-        run_end_session_teardown, should_apply_shell_wake, should_label_hide,
-        should_reclaim_existing_hub, should_show_window_on_launch, shutdown_hub,
-        startup_error_html, stop_hub_for_restart_if_generation, wait_for_hub_readiness,
-        ActiveErrorPage, EnsureWebViewAction, HideUnloadScheduler, HubCrashAction,
-        HubReadinessOutcome, HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage,
-        MainFrameNavPolicy, NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker,
-        WebViewFailureAction, HIDE_UNLOAD_GRACE, NATIVE_BRIDGE_INIT_SCRIPT,
+        reset_webview_recovery_for_explicit_retry, run_end_session_teardown,
+        should_apply_shell_wake, should_auto_recover_webview_on_focus, should_handle_window_focus,
+        should_label_hide, should_reclaim_existing_hub, should_reveal_window,
+        should_show_window_on_launch, shutdown_hub, startup_error_html,
+        stop_hub_for_restart_if_generation, wait_for_hub_readiness, ActiveErrorPage,
+        EnsureWebViewAction, HideUnloadScheduler, HubCrashAction, HubReadinessOutcome,
+        HubSpawnTransition, HubState, InitialWindowBounds, IpcMessage, MainFrameNavPolicy,
+        NewWindowPolicy, PreSpawnHubAction, WebViewCrashTracker, WebViewFailureAction,
+        HIDE_UNLOAD_GRACE, MAX_WEBVIEW_CRASH_RELOADS, NATIVE_BRIDGE_INIT_SCRIPT,
     };
     use crate::runtime::{
         build_hub_auth_url, build_hub_process_command, build_terminate_stale_hub_ps_script,
@@ -4094,6 +4307,87 @@ mod tests {
             plan_ensure_webview_loaded(true, false, None, None),
             EnsureWebViewAction::RebuildWithBootHtml
         );
+    }
+
+    #[test]
+    fn focus_recovery_blocks_when_recovery_blocked_or_window_hidden() {
+        // Blocked focus recovery must skip focus handling and auto-recovery even if window visibility has not settled
+        assert!(!should_handle_window_focus(true, true));
+        assert!(!should_auto_recover_webview_on_focus(
+            true, true, false, false, true
+        ));
+
+        // Queued focus events while hidden to tray must be ignored even when recovery is not blocked
+        assert!(!should_handle_window_focus(false, false));
+        assert!(!should_auto_recover_webview_on_focus(
+            false, false, false, false, true
+        ));
+        assert!(!should_auto_recover_webview_on_focus(
+            false, false, false, true, false
+        ));
+
+        // Visible, unblocked window auto-recovers only when WebView needs reload or rebuild
+        assert!(should_handle_window_focus(true, false));
+        assert!(!should_auto_recover_webview_on_focus(
+            true, false, true, true, false
+        ));
+        assert!(should_auto_recover_webview_on_focus(
+            true, false, false, true, false
+        ));
+        assert!(should_auto_recover_webview_on_focus(
+            true, false, true, false, false
+        ));
+        assert!(should_auto_recover_webview_on_focus(
+            true, false, true, true, true
+        ));
+    }
+
+    #[test]
+    fn window_reveal_suppressed_when_webview_absent_or_invalidated() {
+        assert!(!should_reveal_window(false, false));
+        assert!(!should_reveal_window(false, true));
+        assert!(!should_reveal_window(true, true));
+        assert!(should_reveal_window(true, false));
+    }
+
+    #[test]
+    fn explicit_user_retry_clears_blocked_recovery_and_resets_crash_budget() {
+        let now = Instant::now();
+        let mut tracker = WebViewCrashTracker::new();
+        for i in 0..MAX_WEBVIEW_CRASH_RELOADS {
+            assert!(tracker.record_and_should_reload(now + Duration::from_secs(i as u64)));
+        }
+        // Exhaust crash budget
+        assert!(!tracker.record_and_should_reload(now + Duration::from_secs(5)));
+
+        // Normal tray restore while not blocked preserves crash budget
+        let mut blocked = false;
+        reset_webview_recovery_for_explicit_retry(&mut blocked, &mut tracker, false);
+        assert!(!blocked);
+        assert!(!tracker.record_and_should_reload(now + Duration::from_secs(6)));
+
+        // After WebView2 failure blocks recovery, focus auto-recovery stays disabled until explicit retry
+        blocked = true;
+        assert!(!should_auto_recover_webview_on_focus(
+            true, blocked, false, false, true
+        ));
+
+        // Explicit tray click / toggle / single-instance wake while blocked clears block and resets crash budget
+        reset_webview_recovery_for_explicit_retry(&mut blocked, &mut tracker, false);
+        assert!(!blocked);
+        assert!(should_auto_recover_webview_on_focus(
+            true, blocked, false, false, true
+        ));
+        assert!(tracker.record_and_should_reload(now + Duration::from_secs(7)));
+
+        // Explicit tray reload / IPC retry always resets crash budget even when not blocked
+        for i in 0..MAX_WEBVIEW_CRASH_RELOADS {
+            let _ = tracker.record_and_should_reload(now + Duration::from_secs(8 + i as u64));
+        }
+        assert!(!tracker.record_and_should_reload(now + Duration::from_secs(12)));
+        reset_webview_recovery_for_explicit_retry(&mut blocked, &mut tracker, true);
+        assert!(!blocked);
+        assert!(tracker.record_and_should_reload(now + Duration::from_secs(13)));
     }
 
     #[test]
