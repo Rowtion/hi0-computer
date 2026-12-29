@@ -2427,7 +2427,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
     }
   });
 
-  it('smokeTestInteractiveHtmlApp pre-warms two default workers with synchronous refill, isolates consecutive single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
+  it('smokeTestInteractiveHtmlApp pre-warms two default workers, prefers ready workers, scales burst refill up to 6 and resets when spaced, isolates single-use workers, falls back to cold spawn when empty, and leaves zero processes after disposeSmokeTestWorkerPool', async () => {
     const listSmokeWorkerPids = async (): Promise<number[]> => {
       const psOutput = await new Promise<string>((resolve) => {
         execFile(
@@ -2455,9 +2455,9 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       disposeSmokeTestWorkerPool();
 
       // 1. Default warmSmokeTestWorkerPool() pre-warms two standby workers and
-      //    back-to-back checkouts stay isolated while consuming pre-warmed workers with sync refill
+      //    single checkout maintains 2 workers while keeping 1 pre-warmed worker ready
       warmSmokeTestWorkerPool();
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 200));
 
       const initialStandbyPids = process.platform !== 'win32' ? await listSmokeWorkerPids() : [];
       if (process.platform !== 'win32') {
@@ -2480,6 +2480,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       const mutatorCheck = await smokeTestInteractiveHtmlApp(mutatorHtml);
       assert.equal(mutatorCheck.ok, true);
 
+      let firstRefillPids: number[] = [];
       if (process.platform !== 'win32') {
         const afterFirstPids = await listSmokeWorkerPids();
         assert.equal(
@@ -2495,8 +2496,16 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
           1,
           `Expected first checkout to consume 1 pre-warmed worker and keep 1 warm standby ready (initial: ${initialStandbyPids.join(', ')}, after first: ${afterFirstPids.join(', ')})`,
         );
+        firstRefillPids = afterFirstPids.filter((pid) => !initialStandbyPids.includes(pid));
+        assert.equal(
+          firstRefillPids.length,
+          1,
+          `Expected 1 newly spawned refill worker after first checkout, found: ${firstRefillPids.join(', ')}`,
+        );
       }
 
+      // 2. Back-to-back checkout within the burst window stays isolated, prefers the remaining
+      //    ready pre-warmed worker over the newly spawned refill worker, and scales pool up to 6
       const verifierHtml = [
         '<!DOCTYPE html><html><head><title>Fresh</title></head><body>',
         '<script>',
@@ -2513,8 +2522,8 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         const afterSecondPids = await listSmokeWorkerPids();
         assert.equal(
           afterSecondPids.length,
-          2,
-          `Expected synchronous refill to maintain 2 standby workers after second checkout, found: ${afterSecondPids.join(', ')}`,
+          6,
+          `Expected rapid burst checkout to scale standby pool to max size 6, found: ${afterSecondPids.join(', ')}`,
         );
         const remainingInitialAfterSecond = initialStandbyPids.filter((pid) =>
           afterSecondPids.includes(pid),
@@ -2522,11 +2531,30 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
         assert.equal(
           remainingInitialAfterSecond.length,
           0,
-          `Expected back-to-back checkouts to consume both pre-warmed workers without cold fallback (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+          `Expected back-to-back checkouts to consume both ready pre-warmed workers (initial: ${initialStandbyPids.join(', ')}, after second: ${afterSecondPids.join(', ')})`,
+        );
+        assert.equal(
+          afterSecondPids.includes(firstRefillPids[0]!),
+          true,
+          `Expected ready-first checkout to keep the newly spawned refill worker (${firstRefillPids[0]}) in standby while consuming the ready pre-warmed worker`,
         );
       }
 
-      // 2. Cold-spawn fallback when pool is empty and under concurrent burst
+      // 3. Once checkout spacing exceeds the burst window, refill target resets to 2 (does not
+      //    spawn a 6th replacement worker when 5 ready standby workers remain)
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      const spacedCheck = await smokeTestInteractiveHtmlApp(verifierHtml);
+      assert.equal(spacedCheck.ok, true, spacedCheck.error);
+      if (process.platform !== 'win32') {
+        const afterSpacedPids = await listSmokeWorkerPids();
+        assert.equal(
+          afterSpacedPids.length,
+          5,
+          `Expected spaced checkout after burst window to reset refill target to 2 without refilling back to 6, found: ${afterSpacedPids.join(', ')}`,
+        );
+      }
+
+      // 4. Cold-spawn fallback when pool is empty and under concurrent burst
       disposeSmokeTestWorkerPool();
       const burstOkHtml =
         '<!DOCTYPE html><html><body><canvas id="c"></canvas><script>const ctx = document.getElementById("c").getContext("2d"); ctx.fillRect(0, 0, 10, 10);</script></body></html>';
@@ -2544,7 +2572,7 @@ describe('GeminiLiveDuplexTransport (Pure gemini-live-duplex-1 Interactions Live
       assert.match(r2.error ?? '', /script line 2/);
       assert.equal(r3.ok, true);
 
-      // 3. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
+      // 5. Zero leftover standby worker processes after disposeSmokeTestWorkerPool()
       warmSmokeTestWorkerPool();
       disposeSmokeTestWorkerPool();
       await new Promise((resolve) => setTimeout(resolve, 100));
