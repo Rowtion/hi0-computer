@@ -432,6 +432,7 @@ jobs:
           HI0_EXPORT_ENGINE: docker
           HI0_EXPORT_FORMAT: all
           HI0_OCI_COMPRESSION: zstd
+          HI0_ZSTD_LEVEL: '19'
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist/release/runtime/v1
