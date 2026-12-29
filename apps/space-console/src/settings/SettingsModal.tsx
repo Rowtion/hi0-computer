@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  Archive,
   BookOpen,
   Bug,
   Check,
@@ -66,6 +67,7 @@ import type { OnboardingSetupStep, ThemePreference } from '../onboarding/Hi0Onbo
 import { lazyWithReload } from '../lib/lazy-with-reload';
 import { AgentCursorSettingsSection } from './AgentCursorSettingsSection';
 import { AgentModelsSettingsSection } from './AgentModelsSettingsSection';
+import { DataBackupSettingsSection } from './DataBackupSettingsSection';
 import { buildPrefilledIssueUrl, HI0_DOCS_URL } from './diagnostics-helpers';
 import { ExternalAgentAccessRow } from './ExternalAgentAccessRow';
 import { ExternalMcpSettingsSection } from './ExternalMcpSettingsSection';
@@ -118,6 +120,7 @@ export interface RuntimeGpuInfo {
 const ROUTE_TITLE_KEYS: Record<SettingsRouteId, MessageKey> = {
   general: 'settings.route.general',
   'general/about': 'settings.about.rowTitleUnified',
+  'general/backup': 'settings.route.generalBackup',
   'general/diagnostics': 'settings.route.generalDiagnostics',
   'general/licenses': 'settings.route.generalLicenses',
   'general/maintenance': 'settings.route.generalMaintenance',
@@ -836,6 +839,30 @@ export function SettingsModal({
                             <ChromeButton
                               type="button"
                               className="hi0-macset__row hi0-macset__row--drill"
+                              data-route-link="general/backup"
+                              onClick={() => navigate('general/backup')}
+                            >
+                              <span className="hi0-macset__row-left">
+                                <span className="hi0-macset__row-icon" aria-hidden="true">
+                                  <Archive size={17} strokeWidth={1.9} />
+                                </span>
+                                <span className="hi0-macset__row-text">
+                                  <span className="hi0-macset__row-title">
+                                    {t('settings.backup.rowTitle')}
+                                  </span>
+                                  <span className="hi0-macset__row-sub">
+                                    {t('settings.backup.rowDesc')}
+                                  </span>
+                                </span>
+                              </span>
+                              <span className="hi0-macset__row-right">
+                                <ChevronRight size={15} aria-hidden="true" />
+                              </span>
+                            </ChromeButton>
+
+                            <ChromeButton
+                              type="button"
+                              className="hi0-macset__row hi0-macset__row--drill"
                               data-route-link="general/maintenance"
                               onClick={() => navigate('general/maintenance')}
                             >
@@ -892,6 +919,16 @@ export function SettingsModal({
                         </SurfaceErrorBoundary>
                       </section>
                     </>
+                  ) : null}
+
+                  {/* Data & Backup */}
+                  {currentRoute === 'general/backup' ? (
+                    <DataBackupSettingsSection
+                      active={open && currentRoute === 'general/backup'}
+                      onOpenProviderSettings={() => navigate('agent')}
+                      onOpenConnectorSettings={() => navigate('connectors')}
+                      onWorkspaceRestored={onAgentChanged}
+                    />
                   ) : null}
 
                   {/* Network & Firewall */}
@@ -1291,6 +1328,7 @@ export function SettingsModal({
 
                         <UninstallSection
                           disabled={maintenanceBusy}
+                          onOpenBackup={() => navigate('general/backup')}
                           onUninstalled={onUninstalled}
                         />
                       </div>

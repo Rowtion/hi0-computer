@@ -684,6 +684,12 @@ export class ArtifactStore {
     this.metaCache.delete(artDir);
   }
 
+  /** Clear all cached artifact metadata (e.g. after external bulk restore on disk). */
+  invalidateCache(): void {
+    this.metaMutationEpoch += 1;
+    this.metaCache.clear();
+  }
+
   private nextTimestampMs(): number {
     const now = Date.now();
     this.lastStampMs = now > this.lastStampMs ? now : this.lastStampMs + 1;

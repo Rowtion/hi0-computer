@@ -1110,4 +1110,173 @@ export class HostConnectorVault {
     this.persistToDisk();
     return this.getApprovalPolicy();
   }
+
+  /**
+   * Exports non-secret connector metadata and approval policy for local workspace backups.
+   * Strictly excludes all sealed secrets (`pem`, `clientSecret`, `webhookSecret`, `xappToken`,
+   * `xoxbToken`, `botToken`), vault master keys, and transient runtime health fields.
+   */
+  exportNonSecretMetadata(): PersistedConnectorSnapshot {
+    return {
+      github: {
+        ...this.metadata.github,
+        connected: false,
+        gitAuthor: this.metadata.github.gitAuthor ? { ...this.metadata.github.gitAuthor } : null,
+        allowedRepos: [...this.metadata.github.allowedRepos],
+        processedMentionIds: [...this.metadata.github.processedMentionIds],
+      },
+      slack: {
+        ...this.metadata.slack,
+        connected: false,
+        socketConnected: false,
+        allowedChannels: [...this.metadata.slack.allowedChannels],
+      },
+      telegram: {
+        ...this.metadata.telegram,
+        connected: false,
+        pollingActive: false,
+        pairingCodeExpiresAt: null,
+        allowedChatIds: [...this.metadata.telegram.allowedChatIds],
+      },
+      policy: { ...this.metadata.policy },
+    };
+  }
+
+  /**
+   * Restores non-secret connector metadata and approval policy from a verified backup archive.
+   * Reconciles `connected` strictly against locally present secrets so unconfigured machines
+   * prompt the user to reconnect credentials.
+   */
+  restoreNonSecretMetadata(raw: Partial<PersistedConnectorSnapshot> | null | undefined): ConnectorPublicSnapshot {
+    const rawMeta = raw && typeof raw === 'object' ? raw : {};
+    const ghRaw =
+      rawMeta.github && typeof rawMeta.github === 'object'
+        ? (rawMeta.github as Partial<PersistedGitHubStatus>)
+        : {};
+    const slackRaw =
+      rawMeta.slack && typeof rawMeta.slack === 'object'
+        ? (rawMeta.slack as Partial<PersistedSlackStatus>)
+        : {};
+    const tgRaw =
+      rawMeta.telegram && typeof rawMeta.telegram === 'object'
+        ? (rawMeta.telegram as Partial<PersistedTelegramStatus>)
+        : {};
+    const policyRaw =
+      rawMeta.policy && typeof rawMeta.policy === 'object'
+        ? (rawMeta.policy as Partial<ConnectorApprovalPolicy>)
+        : {};
+
+    const nextGithub: PersistedGitHubStatus = {
+      ...createDefaultGitHubStatus(),
+      identityLabel: typeof ghRaw.identityLabel === 'string' ? ghRaw.identityLabel : null,
+      appId: typeof ghRaw.appId === 'number' && Number.isInteger(ghRaw.appId) ? ghRaw.appId : null,
+      appSlug: typeof ghRaw.appSlug === 'string' ? ghRaw.appSlug : null,
+      htmlUrl: typeof ghRaw.htmlUrl === 'string' ? ghRaw.htmlUrl : null,
+      gitAuthor:
+        ghRaw.gitAuthor &&
+        typeof ghRaw.gitAuthor.name === 'string' &&
+        typeof ghRaw.gitAuthor.email === 'string'
+          ? { name: ghRaw.gitAuthor.name, email: ghRaw.gitAuthor.email }
+          : null,
+      installationId:
+        typeof ghRaw.installationId === 'number' && Number.isInteger(ghRaw.installationId)
+          ? ghRaw.installationId
+          : null,
+      allowedRepos: normalizeAllowlistRepos(ghRaw.allowedRepos),
+      etagPollerEnabled: Boolean(ghRaw.etagPollerEnabled),
+      autoTriageMentions: Boolean(ghRaw.autoTriageMentions),
+      processedMentionIds: normalizeProcessedMentionIds(ghRaw.processedMentionIds),
+      lastEtag: typeof ghRaw.lastEtag === 'string' ? ghRaw.lastEtag : null,
+      lastVerifiedAt:
+        typeof ghRaw.lastVerifiedAt === 'number' && Number.isFinite(ghRaw.lastVerifiedAt)
+          ? ghRaw.lastVerifiedAt
+          : null,
+      updatedAt:
+        typeof ghRaw.updatedAt === 'number' && Number.isFinite(ghRaw.updatedAt)
+          ? ghRaw.updatedAt
+          : null,
+      connected: false,
+    };
+    nextGithub.connected = Boolean(
+      this.secrets.github?.pem && nextGithub.appId && nextGithub.appSlug,
+    );
+
+    const nextSlack: PersistedSlackStatus = {
+      ...createDefaultSlackStatus(),
+      identityLabel: typeof slackRaw.identityLabel === 'string' ? slackRaw.identityLabel : null,
+      botUserId: typeof slackRaw.botUserId === 'string' ? slackRaw.botUserId : null,
+      teamName: typeof slackRaw.teamName === 'string' ? slackRaw.teamName : null,
+      socketConnected: false,
+      allowedChannels: normalizeAllowlistChannels(slackRaw.allowedChannels),
+      lastVerifiedAt:
+        typeof slackRaw.lastVerifiedAt === 'number' && Number.isFinite(slackRaw.lastVerifiedAt)
+          ? slackRaw.lastVerifiedAt
+          : null,
+      updatedAt:
+        typeof slackRaw.updatedAt === 'number' && Number.isFinite(slackRaw.updatedAt)
+          ? slackRaw.updatedAt
+          : null,
+      connected: false,
+    };
+    nextSlack.connected = Boolean(
+      this.secrets.slack?.xappToken && this.secrets.slack?.xoxbToken,
+    );
+
+    const nextTelegram: PersistedTelegramStatus = {
+      ...createDefaultTelegramStatus(),
+      identityLabel: typeof tgRaw.identityLabel === 'string' ? tgRaw.identityLabel : null,
+      botUsername: typeof tgRaw.botUsername === 'string' ? tgRaw.botUsername : null,
+      botId: typeof tgRaw.botId === 'number' && Number.isInteger(tgRaw.botId) ? tgRaw.botId : null,
+      allowedChatIds: normalizeAllowlistChatIds(tgRaw.allowedChatIds),
+      pollingActive: false,
+      lastUpdateOffset:
+        typeof tgRaw.lastUpdateOffset === 'number' &&
+        Number.isInteger(tgRaw.lastUpdateOffset) &&
+        tgRaw.lastUpdateOffset >= 0
+          ? tgRaw.lastUpdateOffset
+          : 0,
+      pairingCodeExpiresAt: null,
+      lastVerifiedAt:
+        typeof tgRaw.lastVerifiedAt === 'number' && Number.isFinite(tgRaw.lastVerifiedAt)
+          ? tgRaw.lastVerifiedAt
+          : null,
+      updatedAt:
+        typeof tgRaw.updatedAt === 'number' && Number.isFinite(tgRaw.updatedAt)
+          ? tgRaw.updatedAt
+          : null,
+      connected: false,
+    };
+    nextTelegram.connected = Boolean(
+      this.telegramSecrets?.botToken && nextTelegram.botId && nextTelegram.botUsername,
+    );
+
+    const defaults = createDefaultApprovalPolicy();
+    const nextPolicy: ConnectorApprovalPolicy = {
+      requireApprovalForMergePr:
+        typeof policyRaw.requireApprovalForMergePr === 'boolean'
+          ? policyRaw.requireApprovalForMergePr
+          : defaults.requireApprovalForMergePr,
+      requireApprovalForPushBranch:
+        typeof policyRaw.requireApprovalForPushBranch === 'boolean'
+          ? policyRaw.requireApprovalForPushBranch
+          : defaults.requireApprovalForPushBranch,
+      requireApprovalForUninvitedChannel:
+        typeof policyRaw.requireApprovalForUninvitedChannel === 'boolean'
+          ? policyRaw.requireApprovalForUninvitedChannel
+          : defaults.requireApprovalForUninvitedChannel,
+      requireApprovalForAllWrites:
+        typeof policyRaw.requireApprovalForAllWrites === 'boolean'
+          ? policyRaw.requireApprovalForAllWrites
+          : defaults.requireApprovalForAllWrites,
+    };
+
+    this.metadata = {
+      github: nextGithub,
+      slack: nextSlack,
+      telegram: nextTelegram,
+      policy: nextPolicy,
+    };
+    this.persistToDisk();
+    return this.getPublicSnapshot();
+  }
 }
