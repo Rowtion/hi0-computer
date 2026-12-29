@@ -1,7 +1,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
+  constants as fsConstants,
   copyFileSync,
+  createReadStream,
   existsSync,
   linkSync,
   lstatSync,
@@ -14,7 +16,19 @@ import {
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
 import {
@@ -30,6 +44,7 @@ const MAX_ARTIFACT_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_ARTIFACT_VERSION_BYTES = 512 * 1024 * 1024;
 const MAX_ARTIFACT_FILES = 512;
 const MAX_META_CACHE_ENTRIES = 512;
+const ASYNC_FS_CONCURRENCY = 16;
 const DIR_PUBLISH_IGNORED_NAMES = new Set([
   '.git',
   '.hg',
@@ -332,6 +347,190 @@ function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
 }
 
+function sha256FileAsync(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+    });
+    stream.on('end', () => {
+      resolveHash(hash.digest('hex'));
+    });
+    stream.on('error', rejectHash);
+  });
+}
+
+async function atomicWriteFileAsync(
+  filePath: string,
+  data: string | Buffer,
+  mode?: number,
+): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, data, { flag: 'wx', ...(mode ? { mode } : {}) });
+    await rename(tmp, filePath);
+  } catch (err) {
+    try {
+      await rm(tmp, { force: true });
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+async function linkOrCopyFileAsync(src: string, dest: string): Promise<void> {
+  await mkdir(dirname(dest), { recursive: true });
+  try {
+    await link(src, dest);
+  } catch {
+    await copyFile(src, dest);
+  }
+}
+
+const NOFOLLOW_READ_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+async function readRegularFileBoundedNoFollowAsync(
+  srcPath: string,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  const fh = await open(srcPath, NOFOLLOW_READ_FLAGS);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new ArtifactStoreError('invalid_content', `Source path is not a regular file: ${label}`);
+    }
+    if (st.size > maxBytes) {
+      throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
+  } catch (err) {
+    if (err instanceof ArtifactStoreError) throw err;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Symbolic link rejected while reading artifact file: ${label}`,
+      );
+    }
+    throw err;
+  } finally {
+    await fh.close();
+  }
+}
+
+async function copyRegularFileBoundedNoFollowAsync(
+  srcPath: string,
+  destPath: string,
+  maxBytes: number,
+  label: string,
+): Promise<number> {
+  const srcFh = await open(srcPath, NOFOLLOW_READ_FLAGS);
+  try {
+    const st = await srcFh.stat();
+    if (!st.isFile()) {
+      throw new ArtifactStoreError('invalid_content', `Source path is not a regular file: ${label}`);
+    }
+    if (st.size > maxBytes) {
+      throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+    }
+    const dstFh = await open(destPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600);
+    try {
+      let total = 0;
+      const buf = Buffer.allocUnsafe(64 * 1024);
+      while (true) {
+        const { bytesRead } = await srcFh.read(buf, 0, buf.length, null);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+        if (total > maxBytes) {
+          throw new ArtifactStoreError('too_large', `File "${label}" exceeds ${maxBytes >> 20} MiB limit.`);
+        }
+        let written = 0;
+        while (written < bytesRead) {
+          const res = await dstFh.write(buf, written, bytesRead - written, null);
+          written += res.bytesWritten;
+        }
+      }
+      return total;
+    } finally {
+      await dstFh.close();
+    }
+  } catch (err) {
+    if (err instanceof ArtifactStoreError) throw err;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP') {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Symbolic link rejected while publishing directory: ${label}`,
+      );
+    }
+    throw err;
+  } finally {
+    await srcFh.close();
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  let firstError: unknown = null;
+  let hasError = false;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+
+  const runWorker = async () => {
+    while (!hasError) {
+      const idx = nextIdx;
+      if (idx >= items.length) return;
+      nextIdx += 1;
+      try {
+        await worker(items[idx]!);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (hasError) {
+    throw firstError;
+  }
+}
+
+type StagedFileEntry =
+  | { kind: 'buf'; data: Buffer }
+  | { kind: 'link'; srcPath: string; size: number }
+  | { kind: 'copy'; srcPath: string; size: number };
+
+interface CachedMetaEntry {
+  meta: ArtifactMeta;
+  mtimeMs: number;
+  size: number;
+}
+
 function isLikelyTextBuffer(buf: Buffer): boolean {
   const sample = Math.min(buf.byteLength, 4096);
   for (let i = 0; i < sample; i += 1) {
@@ -427,11 +626,43 @@ export class ArtifactStore {
     return root;
   }
 
+  private async ensureRootDirAsync(): Promise<string> {
+    const root = this.getArtifactsRootDir();
+    if (!root) {
+      throw new ArtifactStoreError('unavailable', 'Active Space directory is not initialized.');
+    }
+    await mkdir(root, { recursive: true });
+    return root;
+  }
+
   private readonly secretCache = new Map<string, Buffer>();
-  private readonly metaCache = new Map<string, ArtifactMeta>();
+  private readonly metaCache = new Map<string, CachedMetaEntry>();
+  private readonly publishLocks = new Map<string, Promise<void>>();
   private metaMutationEpoch = 0;
 
-  private getCachedMeta(artDir: string): ArtifactMeta | undefined {
+  private async withArtifactLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.publishLocks.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate;
+    });
+    const tail = prev.then(
+      () => gate,
+      () => gate,
+    );
+    this.publishLocks.set(id, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.publishLocks.get(id) === tail) {
+        this.publishLocks.delete(id);
+      }
+    }
+  }
+
+  private getCachedMetaEntry(artDir: string): CachedMetaEntry | undefined {
     const cached = this.metaCache.get(artDir);
     if (!cached) return undefined;
     this.metaCache.delete(artDir);
@@ -439,14 +670,14 @@ export class ArtifactStore {
     return cached;
   }
 
-  private setCachedMeta(artDir: string, meta: ArtifactMeta): void {
+  private setCachedMeta(artDir: string, meta: ArtifactMeta, mtimeMs: number, size: number): void {
     if (this.metaCache.has(artDir)) {
       this.metaCache.delete(artDir);
     } else if (this.metaCache.size >= MAX_META_CACHE_ENTRIES) {
       const oldestKey = this.metaCache.keys().next().value;
       if (oldestKey !== undefined) this.metaCache.delete(oldestKey);
     }
-    this.metaCache.set(artDir, meta);
+    this.metaCache.set(artDir, { meta, mtimeMs, size });
   }
 
   private invalidateCachedMeta(artDir: string): void {
@@ -569,17 +800,35 @@ export class ArtifactStore {
     }
   }
 
+  private async clearThumbnailAsync(id: string): Promise<void> {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return;
+    try {
+      await rm(join(artDir, THUMB_FILENAME), { force: true });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   get(id: string): ArtifactMeta | null {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return null;
-    const cached = this.getCachedMeta(artDir);
-    if (cached) return cached;
     const metaPath = join(artDir, META_FILENAME);
-    if (!existsSync(metaPath)) return null;
+    let st: Stats;
+    try {
+      st = statSync(metaPath);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+      return null;
+    }
+    const cached = this.getCachedMetaEntry(artDir);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.meta;
+    }
     try {
       const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as ArtifactMeta;
       if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
-      this.setCachedMeta(artDir, parsed);
+      this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
       return parsed;
     } catch {
       return null;
@@ -589,16 +838,27 @@ export class ArtifactStore {
   async getAsync(id: string): Promise<ArtifactMeta | null> {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return null;
-    const cached = this.getCachedMeta(artDir);
-    if (cached) return cached;
     const metaPath = join(artDir, META_FILENAME);
     const epochBefore = this.metaMutationEpoch;
+    let st: Stats;
+    try {
+      st = await stat(metaPath);
+    } catch {
+      if (this.metaMutationEpoch === epochBefore) {
+        this.invalidateCachedMeta(artDir);
+      }
+      return null;
+    }
+    const cached = this.getCachedMetaEntry(artDir);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.meta;
+    }
     try {
       const raw = await readFile(metaPath, 'utf8');
       const parsed = JSON.parse(raw) as ArtifactMeta;
       if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
       if (this.metaMutationEpoch === epochBefore) {
-        this.setCachedMeta(artDir, parsed);
+        this.setCachedMeta(artDir, parsed, st.mtimeMs, st.size);
       }
       return parsed;
     } catch {
@@ -680,11 +940,12 @@ export class ArtifactStore {
     id: string,
     versionNum: number | undefined,
     relPath: string,
+    knownMeta?: ArtifactMeta,
   ): Promise<
     | { ok: true; absPath: string; size: number; version: ArtifactVersionRecord }
     | { ok: false; error: string }
   > {
-    const meta = await this.getAsync(id);
+    const meta = knownMeta ?? (await this.getAsync(id));
     if (!meta) return { ok: false, error: 'Artifact not found' };
     const ver = this.getVersion(meta, versionNum);
     if (!ver) return { ok: false, error: 'Artifact version not found' };
@@ -710,6 +971,25 @@ export class ArtifactStore {
     return { ok: true, absPath: abs, size: st.size, version: ver };
   }
 
+  async readVersionFileAsync(
+    id: string,
+    versionNum: number | undefined,
+    relPath: string,
+    knownMeta?: ArtifactMeta,
+  ): Promise<
+    | { ok: true; data: Buffer; absPath: string; version: ArtifactVersionRecord }
+    | { ok: false; error: string }
+  > {
+    const resolved = await this.resolveVersionFileAsync(id, versionNum, relPath, knownMeta);
+    if (!resolved.ok) return resolved;
+    try {
+      const data = await readFile(resolved.absPath);
+      return { ok: true, data, absPath: resolved.absPath, version: resolved.version };
+    } catch {
+      return { ok: false, error: `File not found in v${resolved.version.n}: ${relPath}` };
+    }
+  }
+
   readVersionFile(
     id: string,
     versionNum: number | undefined,
@@ -726,7 +1006,7 @@ export class ArtifactStore {
     if (!vDir) return { ok: false, error: 'Version directory unavailable' };
 
     const abs = resolve(vDir, clean);
-    if (!abs.startsWith(vDir + '/') && abs !== vDir) {
+    if (!abs.startsWith(vDir + '/') && !abs.startsWith(vDir + sep) && abs !== vDir) {
       return { ok: false, error: 'Path escapes version directory' };
     }
     if (!existsSync(abs)) {
@@ -828,6 +1108,122 @@ export class ArtifactStore {
     return collected;
   }
 
+  private async resolveExternalFileAsync(rawPath: string): Promise<Buffer> {
+    if (!this.resolveAllowedSourceFile) {
+      throw new ArtifactStoreError('invalid_content', 'Local file reading is disabled.');
+    }
+    const resolved = this.resolveAllowedSourceFile(rawPath);
+    if (!resolved) {
+      throw new ArtifactStoreError('not_found', `Source file not found or forbidden: ${rawPath}`);
+    }
+    let st: Stats;
+    try {
+      st = await stat(resolved);
+    } catch {
+      throw new ArtifactStoreError('not_found', `Source file not found or forbidden: ${rawPath}`);
+    }
+    if (!st.isFile()) {
+      throw new ArtifactStoreError('invalid_content', `Source path is not a regular file: ${rawPath}`);
+    }
+    if (st.size > MAX_ARTIFACT_FILE_BYTES) {
+      throw new ArtifactStoreError('too_large', `Source file exceeds ${MAX_ARTIFACT_FILE_BYTES >> 20} MiB.`);
+    }
+    return readFile(resolved);
+  }
+
+  private async resolveExternalDirectoryAsync(
+    rawPath: string,
+  ): Promise<Map<string, { srcPath: string; size: number }>> {
+    if (!this.resolveAllowedSourceFile) {
+      throw new ArtifactStoreError('invalid_content', 'Local directory publishing is disabled.');
+    }
+    const resolved = this.resolveAllowedSourceFile(rawPath);
+    if (!resolved) {
+      throw new ArtifactStoreError('not_found', `Source directory not found or forbidden: ${rawPath}`);
+    }
+    let rootLstat: Stats;
+    try {
+      rootLstat = await lstat(resolved);
+    } catch {
+      throw new ArtifactStoreError('not_found', `Source directory not found or forbidden: ${rawPath}`);
+    }
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new ArtifactStoreError('invalid_content', `Source path is not a regular directory: ${rawPath}`);
+    }
+
+    const collected = new Map<string, { srcPath: string; size: number }>();
+    let totalBytes = 0;
+
+    // Breadth-first traversal with bounded concurrency (ASYNC_FS_CONCURRENCY = 16)
+    let pendingDirs: Array<{ absDir: string; relPrefix: string }> = [
+      { absDir: resolved, relPrefix: '' },
+    ];
+
+    while (pendingDirs.length > 0) {
+      const currentBatch = pendingDirs;
+      pendingDirs = [];
+      const childChecks: Array<{ absChild: string; relPath: string }> = [];
+
+      await runWithConcurrency(currentBatch, ASYNC_FS_CONCURRENCY, async ({ absDir, relPrefix }) => {
+        const entries = await readdir(absDir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (DIR_PUBLISH_IGNORED_NAMES.has(ent.name)) continue;
+          const absChild = join(absDir, ent.name);
+          const relPath = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+          childChecks.push({ absChild, relPath });
+        }
+      });
+
+      await runWithConcurrency(childChecks, ASYNC_FS_CONCURRENCY, async ({ absChild, relPath }) => {
+        const st = await lstat(absChild);
+        if (st.isSymbolicLink()) {
+          throw new ArtifactStoreError(
+            'invalid_content',
+            `Symbolic link rejected while publishing directory: ${relPath}`,
+          );
+        }
+        if (st.isDirectory()) {
+          pendingDirs.push({ absDir: absChild, relPrefix: relPath });
+          return;
+        }
+        if (!st.isFile()) return;
+        const allowIndex = relPath.toLowerCase() === ARTIFACT_PAGE_FILE;
+        const clean = cleanArtifactRelPath(relPath, allowIndex);
+        if (!clean) {
+          throw new ArtifactStoreError('invalid_content', `Invalid file path in directory: "${relPath}".`);
+        }
+        if (collected.size > MAX_ARTIFACT_FILES) {
+          throw new ArtifactStoreError(
+            'invalid_content',
+            `Directory exceeds maximum ${MAX_ARTIFACT_FILES} files.`,
+          );
+        }
+        if (st.size > MAX_ARTIFACT_FILE_BYTES) {
+          throw new ArtifactStoreError(
+            'too_large',
+            `File "${clean}" exceeds ${MAX_ARTIFACT_FILE_BYTES >> 20} MiB limit.`,
+          );
+        }
+        totalBytes += st.size;
+        if (totalBytes > MAX_ARTIFACT_VERSION_BYTES) {
+          throw new ArtifactStoreError(
+            'too_large',
+            `Directory total size exceeds ${MAX_ARTIFACT_VERSION_BYTES >> 20} MiB limit.`,
+          );
+        }
+        collected.set(clean, { srcPath: absChild, size: st.size });
+      });
+    }
+
+    if (!collected.has(ARTIFACT_PAGE_FILE)) {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Directory "${rawPath}" must contain a root "${ARTIFACT_PAGE_FILE}".`,
+      );
+    }
+    return collected;
+  }
+
   updateMetadata(
     id: string,
     patch: {
@@ -862,9 +1258,76 @@ export class ArtifactStore {
       updatedAt: this.nextTimestampMs(),
     };
     const artDir = this.getArtifactDir(id)!;
-    atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(next, null, 2)}\n`);
+    const metaPath = join(artDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`);
     this.metaMutationEpoch += 1;
-    this.setCachedMeta(artDir, next);
+    try {
+      const st = statSync(metaPath);
+      this.setCachedMeta(artDir, next, st.mtimeMs, st.size);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+    }
+    return next;
+  }
+
+  async updateMetadataAsync(
+    id: string,
+    patch: {
+      title?: string;
+      description?: string;
+      icon?: string;
+      folder?: string | null;
+      pinned?: boolean;
+      archived?: boolean;
+    },
+  ): Promise<ArtifactMeta> {
+    return this.withArtifactLock(id, () => this.updateMetadataUnlockedAsync(id, patch));
+  }
+
+  private async updateMetadataUnlockedAsync(
+    id: string,
+    patch: {
+      title?: string;
+      description?: string;
+      icon?: string;
+      folder?: string | null;
+      pinned?: boolean;
+      archived?: boolean;
+    },
+    knownMeta?: ArtifactMeta,
+  ): Promise<ArtifactMeta> {
+    const meta = knownMeta ?? (await this.getAsync(id));
+    if (!meta) {
+      throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    }
+    const next: ArtifactMeta = {
+      ...meta,
+      ...(typeof patch.title === 'string' && patch.title.trim()
+        ? { title: patch.title.trim().slice(0, 160) }
+        : {}),
+      ...(typeof patch.description === 'string'
+        ? { description: patch.description.trim().slice(0, 1000) || undefined }
+        : {}),
+      ...(typeof patch.icon === 'string' ? { icon: patch.icon.trim().slice(0, 32) || undefined } : {}),
+      ...(patch.folder === null
+        ? { folder: undefined }
+        : typeof patch.folder === 'string'
+          ? { folder: patch.folder.trim().slice(0, 64) || undefined }
+          : {}),
+      ...(typeof patch.pinned === 'boolean' ? { pinned: patch.pinned } : {}),
+      ...(typeof patch.archived === 'boolean' ? { archived: patch.archived } : {}),
+      updatedAt: this.nextTimestampMs(),
+    };
+    const artDir = this.getArtifactDir(id)!;
+    const metaPath = join(artDir, META_FILENAME);
+    await atomicWriteFileAsync(metaPath, `${JSON.stringify(next, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    try {
+      const st = await stat(metaPath);
+      this.setCachedMeta(artDir, next, st.mtimeMs, st.size);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+    }
     return next;
   }
 
@@ -1365,10 +1828,581 @@ export class ArtifactStore {
       versions: [...(existing?.versions ?? []), versionRec],
     };
 
-    atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(nextMeta, null, 2)}\n`);
+    const metaPath = join(artDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
     this.metaMutationEpoch += 1;
-    this.setCachedMeta(artDir, nextMeta);
+    try {
+      const st = statSync(metaPath);
+      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+    }
     this.clearThumbnail(id);
+    return {
+      artifact: nextMeta,
+      version: versionRec,
+      ...(hadIfMatch ? { shas } : {}),
+    };
+  }
+
+  async publishAsync(input: PublishArtifactInput): Promise<PublishArtifactResult> {
+    const allowExternalRefs = input.allowExternalRefs !== false && input.agent !== 'page';
+    if (!allowExternalRefs) {
+      if (input.dirPath !== undefined) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          'External directory references (dirPath) are not permitted for this publish request.',
+        );
+      }
+      if (input.pageFromPath !== undefined) {
+        throw new ArtifactStoreError(
+          'invalid_content',
+          'External file references (pageFromPath) are not permitted for this publish request.',
+        );
+      }
+    }
+
+    const root = await this.ensureRootDirAsync();
+    const isUpdate = Boolean(input.id && input.id.trim());
+    let id: string;
+    if (isUpdate) {
+      id = input.id!.trim();
+      if (!isValidArtifactId(id)) {
+        throw new ArtifactStoreError('invalid_content', `Invalid artifact id: "${id}".`);
+      }
+    } else {
+      id = generateArtifactId();
+    }
+
+    return this.withArtifactLock(id, () => this.publishUnlockedAsync(input, root, id, isUpdate, allowExternalRefs));
+  }
+
+  private async publishUnlockedAsync(
+    input: PublishArtifactInput,
+    root: string,
+    id: string,
+    isUpdate: boolean,
+    allowExternalRefs: boolean,
+  ): Promise<PublishArtifactResult> {
+    let existing: ArtifactMeta | null = null;
+    if (isUpdate) {
+      existing = await this.getAsync(id);
+      if (!existing) {
+        throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+      }
+      const latest = this.getLatestVersion(existing);
+      if (
+        typeof input.baseVersion === 'number' &&
+        latest &&
+        input.baseVersion !== latest.n
+      ) {
+        throw new ArtifactStoreError(
+          'conflict',
+          `Artifact "${id}" is at v${latest.n}, not baseVersion v${input.baseVersion}. Read latest version before publishing.`,
+        );
+      }
+    }
+
+    const prevVer = existing ? this.getLatestVersion(existing) : null;
+    const prevDir = existing && prevVer ? this.getVersionDir(id, prevVer.n) : null;
+
+    // Metadata-only update without creating a new version
+    const hasContentChange =
+      input.html !== undefined ||
+      input.tsx !== undefined ||
+      input.pageFromPath !== undefined ||
+      input.dirPath !== undefined ||
+      input.reference !== undefined ||
+      (input.files && Object.keys(input.files).length > 0) ||
+      (input.edits && input.edits.length > 0) ||
+      input.capabilities !== undefined;
+
+    if (existing && prevVer && !hasContentChange) {
+      const updatedMeta = await this.updateMetadataUnlockedAsync(
+        id,
+        {
+          title: input.title,
+          description: input.description,
+          icon: input.icon,
+          folder: input.folder,
+          pinned: input.pinned,
+          archived: input.archived,
+        },
+        existing,
+      );
+      return { artifact: updatedMeta, version: prevVer };
+    }
+
+    const nextCapabilities = normalizeCapabilities(
+      input.capabilities,
+      prevVer?.capabilities,
+    );
+
+    // Prepare file map for new version
+    const nextFiles = new Map<string, StagedFileEntry>();
+
+    // Carry forward previous version's files by default (skip if dirPath replaces all files)
+    const hasDirPath = typeof input.dirPath === 'string' && Boolean(input.dirPath.trim());
+    if (prevDir && prevVer && !hasDirPath) {
+      const carryPaths = [ARTIFACT_PAGE_FILE, ...prevVer.files];
+      await runWithConcurrency(carryPaths, ASYNC_FS_CONCURRENCY, async (rel) => {
+        const src = join(prevDir, rel);
+        try {
+          const st = await lstat(src);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            nextFiles.set(rel, { kind: 'link', srcPath: src, size: st.size });
+          }
+        } catch {
+          // Skip missing file
+        }
+      });
+    }
+
+    let activeTsxSource: string | undefined = prevVer?.tsxSource;
+    let tsxSourceMutated = false;
+
+    // Determine main index.html content (or whole built directory)
+    if (hasDirPath) {
+      const dirFiles = await this.resolveExternalDirectoryAsync(input.dirPath!.trim());
+      nextFiles.clear();
+      activeTsxSource = undefined;
+      for (const [rel, info] of dirFiles.entries()) {
+        if (rel === ARTIFACT_PAGE_FILE) {
+          const rawBuf = await readRegularFileBoundedNoFollowAsync(
+            info.srcPath,
+            MAX_ARTIFACT_PAGE_BYTES,
+            rel,
+          );
+          const doc = ensureHtmlDocument(rawBuf.toString('utf8'), input.title ?? existing?.title);
+          nextFiles.set(rel, { kind: 'buf', data: Buffer.from(doc, 'utf8') });
+        } else {
+          nextFiles.set(rel, { kind: 'copy', srcPath: info.srcPath, size: info.size });
+        }
+      }
+    } else if (typeof input.tsx === 'string' && input.tsx.trim()) {
+      const tsxRel = cleanArtifactRelPath(input.tsxFilename || 'App.tsx') || 'App.tsx';
+      const wrapped = wrapStandaloneReactArtifact({
+        filename: tsxRel,
+        source: input.tsx,
+        title: input.title ?? existing?.title,
+        theme: input.theme,
+      });
+      if (!wrapped.ok) {
+        throw new ArtifactStoreError('invalid_content', wrapped.error);
+      }
+      nextFiles.set(tsxRel, {
+        kind: 'buf',
+        data: Buffer.from(input.tsx, 'utf8'),
+      });
+      nextFiles.set(ARTIFACT_PAGE_FILE, {
+        kind: 'buf',
+        data: Buffer.from(wrapped.html, 'utf8'),
+      });
+      activeTsxSource = tsxRel;
+    } else if (typeof input.html === 'string' && input.html.trim()) {
+      const doc = ensureHtmlDocument(input.html, input.title ?? existing?.title);
+      nextFiles.set(ARTIFACT_PAGE_FILE, { kind: 'buf', data: Buffer.from(doc, 'utf8') });
+      activeTsxSource = undefined;
+    } else if (typeof input.pageFromPath === 'string' && input.pageFromPath.trim()) {
+      const rawBuf = await this.resolveExternalFileAsync(input.pageFromPath);
+      const ext = extname(input.pageFromPath).toLowerCase();
+      if (ext === '.tsx' || ext === '.jsx') {
+        const tsxRel =
+          cleanArtifactRelPath(input.tsxFilename || basename(input.pageFromPath)) || 'App.tsx';
+        const tsxStr = rawBuf.toString('utf8');
+        const wrapped = wrapStandaloneReactArtifact({
+          filename: tsxRel,
+          source: tsxStr,
+          title: input.title ?? existing?.title,
+          theme: input.theme,
+        });
+        if (!wrapped.ok) {
+          throw new ArtifactStoreError('invalid_content', wrapped.error);
+        }
+        nextFiles.set(tsxRel, { kind: 'buf', data: Buffer.from(tsxStr, 'utf8') });
+        nextFiles.set(ARTIFACT_PAGE_FILE, { kind: 'buf', data: Buffer.from(wrapped.html, 'utf8') });
+        activeTsxSource = tsxRel;
+      } else {
+        const doc = ensureHtmlDocument(rawBuf.toString('utf8'), input.title ?? existing?.title);
+        nextFiles.set(ARTIFACT_PAGE_FILE, { kind: 'buf', data: Buffer.from(doc, 'utf8') });
+        activeTsxSource = undefined;
+      }
+    }
+
+    const shas: Record<string, string> = {};
+    let hadIfMatch = false;
+
+    // Write or clear the Dual-Surface `agent.md` reference brief if explicitly specified
+    if (input.reference !== undefined) {
+      if (input.reference === null || !input.reference.trim()) {
+        nextFiles.delete(ARTIFACT_REFERENCE_FILE);
+      } else {
+        const sanitizedRef = sanitizeAgentReferenceMarkdown(input.reference);
+        if (sanitizedRef) {
+          nextFiles.set(ARTIFACT_REFERENCE_FILE, {
+            kind: 'buf',
+            data: Buffer.from(`${sanitizedRef}\n`, 'utf8'),
+          });
+        } else {
+          nextFiles.delete(ARTIFACT_REFERENCE_FILE);
+        }
+      }
+    }
+
+    // Apply `files` updates/deletions
+    if (input.files) {
+      const backendCap =
+        input.agent === 'page' && nextCapabilities?.backend && typeof nextCapabilities.backend === 'object'
+          ? (nextCapabilities.backend as ArtifactBackendCapabilityConfig)
+          : null;
+      const protectedBackendEntry =
+        backendCap && typeof backendCap.entry === 'string'
+          ? cleanArtifactRelPath(backendCap.entry, true)?.toLowerCase() ?? null
+          : null;
+      const needsShas = Object.values(input.files).some(
+        (spec) => spec !== null && typeof spec === 'object' && 'content' in spec && spec.ifMatch !== undefined,
+      );
+
+      for (const [rawRel, spec] of Object.entries(input.files)) {
+        const allowIndex = rawRel.trim().toLowerCase() === ARTIFACT_PAGE_FILE;
+        const clean = cleanArtifactRelPath(rawRel, allowIndex);
+        if (!clean) {
+          throw new ArtifactStoreError('invalid_content', `Invalid file path: "${rawRel}".`);
+        }
+        if (protectedBackendEntry && clean.toLowerCase() === protectedBackendEntry) {
+          throw new ArtifactStoreError(
+            'invalid_content',
+            'Page cannot modify its own backend handler script.',
+          );
+        }
+        if (spec === null || (typeof spec === 'object' && 'delete' in spec && spec.delete)) {
+          if (clean === ARTIFACT_PAGE_FILE) {
+            throw new ArtifactStoreError('invalid_content', 'index.html cannot be deleted.');
+          }
+          nextFiles.delete(clean);
+          continue;
+        }
+        // Guard case-insensitive collisions on macOS/Windows
+        for (const existingKey of nextFiles.keys()) {
+          if (existingKey !== clean && existingKey.toLowerCase() === clean.toLowerCase()) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              `Case-colliding filename "${clean}" conflicts with existing "${existingKey}".`,
+            );
+          }
+        }
+        if (typeof spec === 'string') {
+          const buf = Buffer.from(spec, 'utf8');
+          nextFiles.set(clean, { kind: 'buf', data: buf });
+          if (needsShas) shas[clean] = sha256Hex(buf);
+        } else if (typeof spec !== 'object' || Array.isArray(spec)) {
+          throw new ArtifactStoreError('invalid_content', `Unsupported file spec for "${clean}".`);
+        } else if ('text' in spec) {
+          const buf = Buffer.from(spec.text, 'utf8');
+          nextFiles.set(clean, { kind: 'buf', data: buf });
+          if (needsShas) shas[clean] = sha256Hex(buf);
+        } else if ('content' in spec) {
+          if (spec.ifMatch !== undefined) {
+            hadIfMatch = true;
+            const curEntry = nextFiles.get(clean);
+            const curSha = curEntry
+              ? curEntry.kind === 'buf'
+                ? sha256Hex(curEntry.data)
+                : await sha256FileAsync(curEntry.srcPath)
+              : null;
+            if (curSha !== spec.ifMatch) {
+              throw new ArtifactStoreError(
+                'conflict',
+                `ifMatch conflict on "${clean}": expected ${spec.ifMatch ?? 'null'}, actual ${curSha ?? 'null'}.`,
+              );
+            }
+          }
+          const buf = Buffer.from(spec.content, 'utf8');
+          nextFiles.set(clean, { kind: 'buf', data: buf });
+          if (needsShas) shas[clean] = sha256Hex(buf);
+        } else if ('base64' in spec) {
+          const buf = Buffer.from(spec.base64, 'base64');
+          nextFiles.set(clean, { kind: 'buf', data: buf });
+          if (needsShas) shas[clean] = sha256Hex(buf);
+        } else if ('fromPath' in spec) {
+          if (!allowExternalRefs) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              `External file reference "fromPath" is not permitted for "${clean}".`,
+            );
+          }
+          const buf = await this.resolveExternalFileAsync(spec.fromPath);
+          nextFiles.set(clean, { kind: 'buf', data: buf });
+          if (needsShas) shas[clean] = sha256Hex(buf);
+        } else if ('artifact' in spec) {
+          if (!allowExternalRefs) {
+            throw new ArtifactStoreError(
+              'invalid_content',
+              `Cross-artifact reference "artifact" is not permitted for "${clean}".`,
+            );
+          }
+          const other = await this.resolveVersionFileAsync(spec.artifact, spec.version, spec.path);
+          if (!other.ok) {
+            throw new ArtifactStoreError('not_found', other.error);
+          }
+          nextFiles.set(clean, { kind: 'copy', srcPath: other.absPath, size: other.size });
+          if (needsShas) shas[clean] = await sha256FileAsync(other.absPath);
+        } else {
+          throw new ArtifactStoreError('invalid_content', `Unsupported file spec for "${clean}".`);
+        }
+        if (activeTsxSource && clean === activeTsxSource) {
+          tsxSourceMutated = true;
+        }
+      }
+    }
+
+    // Apply targeted search-and-replace `edits` against existing files
+    if (input.edits && input.edits.length > 0) {
+      for (const edit of input.edits) {
+        if (!edit.oldText) {
+          throw new ArtifactStoreError('invalid_content', 'Edit oldText must not be empty.');
+        }
+        let target: string | null;
+        if (edit.path) {
+          target = cleanArtifactRelPath(edit.path, true);
+          if (!target) {
+            throw new ArtifactStoreError('invalid_content', `Invalid edit target path: "${edit.path}".`);
+          }
+        } else if (activeTsxSource && nextFiles.has(activeTsxSource)) {
+          const tsxEntry = nextFiles.get(activeTsxSource)!;
+          const tsxText =
+            tsxEntry.kind === 'buf'
+              ? tsxEntry.data.toString('utf8')
+              : await readFile(tsxEntry.srcPath, 'utf8');
+          if (tsxText.includes(edit.oldText)) {
+            target = activeTsxSource;
+          } else {
+            const idxEntry = nextFiles.get(ARTIFACT_PAGE_FILE);
+            const idxText = idxEntry
+              ? idxEntry.kind === 'buf'
+                ? idxEntry.data.toString('utf8')
+                : await readFile(idxEntry.srcPath, 'utf8')
+              : '';
+            target = idxText.includes(edit.oldText) ? ARTIFACT_PAGE_FILE : activeTsxSource;
+          }
+        } else {
+          target = ARTIFACT_PAGE_FILE;
+        }
+        const entry = nextFiles.get(target);
+        if (!entry) {
+          throw new ArtifactStoreError('not_found', `Cannot edit missing file "${target}".`);
+        }
+        const currentText =
+          entry.kind === 'buf'
+            ? entry.data.toString('utf8')
+            : await readFile(entry.srcPath, 'utf8');
+        if (!currentText.includes(edit.oldText)) {
+          throw new ArtifactStoreError(
+            'conflict',
+            `Edit oldText not found in "${target}". Read latest version and retry.`,
+          );
+        }
+        const replaced = edit.replaceAll
+          ? currentText.split(edit.oldText).join(edit.newText)
+          : currentText.replace(edit.oldText, edit.newText);
+        nextFiles.set(target, { kind: 'buf', data: Buffer.from(replaced, 'utf8') });
+        if (activeTsxSource && target === activeTsxSource) {
+          tsxSourceMutated = true;
+        }
+      }
+    }
+
+    // Recompile `index.html` automatically whenever a TSX artifact's retained source file changed
+    if (
+      tsxSourceMutated &&
+      activeTsxSource &&
+      input.html === undefined &&
+      input.tsx === undefined
+    ) {
+      const updatedTsxEntry = nextFiles.get(activeTsxSource);
+      if (updatedTsxEntry) {
+        const updatedTsxText =
+          updatedTsxEntry.kind === 'buf'
+            ? updatedTsxEntry.data.toString('utf8')
+            : await readFile(updatedTsxEntry.srcPath, 'utf8');
+        const rewrapped = wrapStandaloneReactArtifact({
+          filename: activeTsxSource,
+          source: updatedTsxText,
+          title: input.title ?? existing?.title,
+          theme: input.theme,
+        });
+        if (!rewrapped.ok) {
+          throw new ArtifactStoreError('invalid_content', rewrapped.error);
+        }
+        nextFiles.set(ARTIFACT_PAGE_FILE, {
+          kind: 'buf',
+          data: Buffer.from(rewrapped.html, 'utf8'),
+        });
+      }
+    }
+
+    const indexEntry = nextFiles.get(ARTIFACT_PAGE_FILE);
+    if (!indexEntry) {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        'A new artifact requires html, tsx, pageFromPath, or dirPath.',
+      );
+    }
+
+    // Enforce size and file count bounds before writing to disk
+    const auxCount = nextFiles.size - 1;
+    if (auxCount > MAX_ARTIFACT_FILES) {
+      throw new ArtifactStoreError(
+        'invalid_content',
+        `Artifact exceeds maximum ${MAX_ARTIFACT_FILES} supporting files.`,
+      );
+    }
+
+    let totalSize = 0;
+    for (const [rel, entry] of nextFiles.entries()) {
+      const sz = entry.kind === 'buf' ? entry.data.byteLength : entry.size;
+      const isHtml = rel.toLowerCase().endsWith('.html') || rel.toLowerCase().endsWith('.htm');
+      if (isHtml && sz > MAX_ARTIFACT_PAGE_BYTES) {
+        throw new ArtifactStoreError(
+          'too_large',
+          `HTML file "${rel}" exceeds ${MAX_ARTIFACT_PAGE_BYTES >> 20} MiB limit.`,
+        );
+      }
+      if (sz > MAX_ARTIFACT_FILE_BYTES) {
+        throw new ArtifactStoreError(
+          'too_large',
+          `File "${rel}" exceeds ${MAX_ARTIFACT_FILE_BYTES >> 20} MiB limit.`,
+        );
+      }
+      totalSize += sz;
+    }
+    if (totalSize > MAX_ARTIFACT_VERSION_BYTES) {
+      throw new ArtifactStoreError(
+        'too_large',
+        `Total artifact version size exceeds ${MAX_ARTIFACT_VERSION_BYTES >> 20} MiB.`,
+      );
+    }
+
+    // Write new immutable version directory atomically with bounded concurrency
+    const nextVersionNum = prevVer ? prevVer.n + 1 : 1;
+    const artDir = join(root, id);
+    await mkdir(artDir, { recursive: true });
+    const stageDir = join(artDir, `.v${nextVersionNum}-${randomBytes(4).toString('hex')}`);
+    const finalDir = join(artDir, `v${nextVersionNum}`);
+    await mkdir(stageDir, { recursive: true });
+
+    let actualTotalSize = 0;
+    try {
+      const stagedItems = Array.from(nextFiles.entries());
+      await runWithConcurrency(stagedItems, ASYNC_FS_CONCURRENCY, async ([rel, entry]) => {
+        const dest = join(stageDir, rel);
+        await mkdir(dirname(dest), { recursive: true });
+        if (entry.kind === 'buf') {
+          await writeFile(dest, entry.data);
+          actualTotalSize += entry.data.byteLength;
+        } else if (entry.kind === 'link') {
+          await linkOrCopyFileAsync(entry.srcPath, dest);
+          actualTotalSize += entry.size;
+        } else {
+          const copied = await copyRegularFileBoundedNoFollowAsync(
+            entry.srcPath,
+            dest,
+            MAX_ARTIFACT_FILE_BYTES,
+            rel,
+          );
+          actualTotalSize += copied;
+        }
+        if (actualTotalSize > MAX_ARTIFACT_VERSION_BYTES) {
+          throw new ArtifactStoreError(
+            'too_large',
+            `Total artifact version size exceeds ${MAX_ARTIFACT_VERSION_BYTES >> 20} MiB.`,
+          );
+        }
+      });
+      await rm(finalDir, { recursive: true, force: true });
+      await rename(stageDir, finalDir);
+    } catch (err) {
+      await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+    totalSize = actualTotalSize;
+
+    const indexHtmlStr =
+      indexEntry.kind === 'buf'
+        ? indexEntry.data.toString('utf8')
+        : await readFile(indexEntry.srcPath, 'utf8');
+    const derivedTitle =
+      input.title?.trim().slice(0, 160) ||
+      extractHtmlTitle(indexHtmlStr) ||
+      existing?.title ||
+      'Untitled Artifact';
+
+    const now = this.nextTimestampMs();
+    const auxFileList = Array.from(nextFiles.keys())
+      .filter((k) => k !== ARTIFACT_PAGE_FILE)
+      .sort();
+
+    const versionRec: ArtifactVersionRecord = {
+      n: nextVersionNum,
+      at: now,
+      ...(input.label?.trim() ? { label: input.label.trim().slice(0, 80) } : {}),
+      ...(input.agent?.trim() ? { agent: input.agent.trim().slice(0, 64) } : {}),
+      files: auxFileList,
+      size: totalSize,
+      ...(nextCapabilities ? { capabilities: nextCapabilities } : {}),
+      title: derivedTitle,
+      ...(activeTsxSource && nextFiles.has(activeTsxSource) ? { tsxSource: activeTsxSource } : {}),
+      ...(nextFiles.has(ARTIFACT_REFERENCE_FILE) ? { hasReference: true } : {}),
+    };
+
+    const nextMeta: ArtifactMeta = {
+      id,
+      title: derivedTitle,
+      ...(input.description !== undefined
+        ? { description: input.description.trim().slice(0, 1000) || undefined }
+        : existing?.description
+          ? { description: existing.description }
+          : {}),
+      ...(input.icon !== undefined
+        ? { icon: input.icon.trim().slice(0, 32) || undefined }
+        : existing?.icon
+          ? { icon: existing.icon }
+          : {}),
+      ...(input.folder !== undefined
+        ? { folder: input.folder.trim().slice(0, 64) || undefined }
+        : existing?.folder
+          ? { folder: existing.folder }
+          : {}),
+      ...(input.pinned !== undefined
+        ? { pinned: input.pinned }
+        : existing?.pinned
+          ? { pinned: existing.pinned }
+          : {}),
+      ...(input.archived !== undefined
+        ? { archived: input.archived }
+        : existing?.archived
+          ? { archived: existing.archived }
+          : {}),
+      ...(typeof input.sessionId === 'string' && input.sessionId.trim()
+        ? { sessionId: input.sessionId.trim().slice(0, 128) }
+        : existing?.sessionId
+          ? { sessionId: existing.sessionId }
+          : {}),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      versions: [...(existing?.versions ?? []), versionRec],
+    };
+
+    const metaPath = join(artDir, META_FILENAME);
+    await atomicWriteFileAsync(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    try {
+      const st = await stat(metaPath);
+      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+    }
+    await this.clearThumbnailAsync(id);
     return {
       artifact: nextMeta,
       version: versionRec,
@@ -1400,6 +2434,157 @@ export class ArtifactStore {
       agent: latest.agent,
       label: `Duplicated from ${id}@v${latest.n}`,
     });
+  }
+
+  restoreVersion(
+    id: string,
+    targetVersion: number,
+    options?: { agent?: string; label?: string },
+  ): PublishArtifactResult {
+    const meta = this.get(id);
+    if (!meta) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    const latest = this.getLatestVersion(meta);
+    if (!latest) throw new ArtifactStoreError('not_found', `Artifact "${id}" has no versions.`);
+    if (!Number.isInteger(targetVersion) || targetVersion <= 0) {
+      throw new ArtifactStoreError(
+        'not_found',
+        `Version v${targetVersion} not found for artifact "${id}".`,
+      );
+    }
+    const target = meta.versions.find((v) => v.n === targetVersion);
+    if (!target) {
+      throw new ArtifactStoreError(
+        'not_found',
+        `Version v${targetVersion} not found for artifact "${id}".`,
+      );
+    }
+
+    // Idempotent when target is already the latest version
+    if (target.n === latest.n) {
+      return { artifact: meta, version: latest };
+    }
+
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    const srcDir = join(artDir, `v${target.n}`);
+    const relPaths = [ARTIFACT_PAGE_FILE, ...target.files];
+
+    let totalSize = 0;
+    const sources: Array<{ rel: string; srcPath: string }> = [];
+    for (const rel of relPaths) {
+      const srcPath = join(srcDir, rel);
+      if (!existsSync(srcPath)) {
+        throw new ArtifactStoreError(
+          'not_found',
+          `File "${rel}" missing in version v${target.n} of artifact "${id}".`,
+        );
+      }
+      totalSize += statSync(srcPath).size;
+      sources.push({ rel, srcPath });
+    }
+
+    const nextVersionNum = latest.n + 1;
+    const stageDir = join(artDir, `.v${nextVersionNum}-${randomBytes(4).toString('hex')}`);
+    const finalDir = join(artDir, `v${nextVersionNum}`);
+    mkdirSync(stageDir, { recursive: true });
+
+    try {
+      for (const { rel, srcPath } of sources) {
+        const dest = join(stageDir, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        linkOrCopyFile(srcPath, dest);
+      }
+      if (existsSync(finalDir)) {
+        rmSync(finalDir, { recursive: true, force: true });
+      }
+      renameSync(stageDir, finalDir);
+    } catch (err) {
+      rmSync(stageDir, { recursive: true, force: true });
+      throw err;
+    }
+
+    const now = this.nextTimestampMs();
+    const restoredTitle = target.title?.trim().slice(0, 160) || meta.title;
+    const restoredLabel =
+      options?.label?.trim().slice(0, 80) || `Restored from v${target.n}`;
+    const restoredAgent = options?.agent?.trim().slice(0, 64);
+
+    const versionRec: ArtifactVersionRecord = {
+      n: nextVersionNum,
+      at: now,
+      label: restoredLabel,
+      ...(restoredAgent ? { agent: restoredAgent } : {}),
+      files: [...target.files],
+      size: totalSize,
+      ...(target.capabilities ? { capabilities: structuredClone(target.capabilities) } : {}),
+      title: restoredTitle,
+      ...(target.tsxSource && target.files.includes(target.tsxSource)
+        ? { tsxSource: target.tsxSource }
+        : {}),
+      ...(target.hasReference || target.files.includes(ARTIFACT_REFERENCE_FILE)
+        ? { hasReference: true }
+        : {}),
+    };
+
+    const nextMeta: ArtifactMeta = {
+      ...meta,
+      title: restoredTitle,
+      updatedAt: now,
+      versions: [...meta.versions, versionRec],
+    };
+
+    const metaPath = join(artDir, META_FILENAME);
+    atomicWriteFile(metaPath, `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    try {
+      const st = statSync(metaPath);
+      this.setCachedMeta(artDir, nextMeta, st.mtimeMs, st.size);
+    } catch {
+      this.invalidateCachedMeta(artDir);
+    }
+    this.clearThumbnail(id);
+    return {
+      artifact: nextMeta,
+      version: versionRec,
+    };
+  }
+
+  async restoreVersionAsync(
+    id: string,
+    targetVersion: number,
+    options?: { agent?: string; label?: string },
+  ): Promise<PublishArtifactResult> {
+    return this.withArtifactLock(id, async () => this.restoreVersion(id, targetVersion, options));
+  }
+
+  async duplicateAsync(id: string, newTitle?: string): Promise<PublishArtifactResult> {
+    const meta = await this.getAsync(id);
+    if (!meta) throw new ArtifactStoreError('not_found', `Artifact "${id}" not found.`);
+    const latest = this.getLatestVersion(meta);
+    if (!latest) throw new ArtifactStoreError('not_found', `Artifact "${id}" has no versions.`);
+
+    const pageRes = await this.readVersionFileAsync(id, latest.n, ARTIFACT_PAGE_FILE, meta);
+    if (!pageRes.ok) throw new ArtifactStoreError('not_found', pageRes.error);
+
+    const files: Record<string, ArtifactFileSpec> = {};
+    for (const rel of latest.files) {
+      files[rel] = { artifact: id, path: rel, version: latest.n };
+    }
+    return this.publishAsync({
+      title: newTitle?.trim() || `${meta.title} (Copy)`,
+      description: meta.description,
+      icon: meta.icon,
+      folder: meta.folder,
+      html: pageRes.data.toString('utf8'),
+      files,
+      capabilities: latest.capabilities,
+      agent: latest.agent,
+      label: `Duplicated from ${id}@v${latest.n}`,
+    });
+  }
+
+  async deleteAsync(id: string): Promise<boolean> {
+    return this.withArtifactLock(id, async () => this.delete(id));
   }
 
   delete(id: string): boolean {

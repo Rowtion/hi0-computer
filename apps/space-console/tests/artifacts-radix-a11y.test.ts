@@ -80,10 +80,12 @@ test('StandaloneArtifactViewer empty state renders a single anchor styled as But
   const html = renderToStaticMarkup(
     React.createElement(StandaloneArtifactViewer, { artifactId: 'missing-art' }),
   );
-  const emptyMatch = html.match(/<div class="hi0-art-viewer__empty">([\s\S]*?)<\/div>/);
-  assert.ok(emptyMatch, 'Expected .hi0-art-viewer__empty container');
-  assert.match(emptyMatch[1], /<a\b[^>]*href="\/"[^>]*class="[^"]*arc-ui[^"]*"/);
-  assert.doesNotMatch(emptyMatch[1], /<button\b/);
+  const emptyIdx = html.indexOf('<div class="hi0-art-viewer__empty"');
+  assert.ok(emptyIdx >= 0, 'Expected .hi0-art-viewer__empty container');
+  const emptySlice = html.slice(emptyIdx);
+  assert.match(emptySlice, /<a\b[^>]*href="\/"[^>]*class="[^"]*arc-ui[^"]*"/);
+  assert.doesNotMatch(emptySlice, /<a\b[^>]*>[\s\S]*?<button\b/);
+  assert.doesNotMatch(emptySlice, /<button\b[^>]*>[\s\S]*?<a\b/);
 });
 
 test('ArtifactsLibraryWindow renders Radix Tabs and item-specific copy-link aria-labels', async () => {
@@ -126,7 +128,6 @@ test('ArtifactToolbarExtras removes capture pointerdown dismissal and uses Radix
   assert.match(src, /<DropdownMenu\.Root\b/);
   assert.match(src, /<DropdownMenu\.RadioGroup\b/);
   assert.match(src, /<DropdownMenu\.RadioItem\b/);
-  assert.match(src, /<DropdownMenu\.Sub\b/);
   assert.match(src, /<DropdownMenu\.Item asChild/);
 });
 
@@ -278,10 +279,13 @@ test('Artifacts menus, tabs, pointer cancellation, and labels pass real Chromium
   const harnessCode = `
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { setLocale } from '/src/i18n/index.tsx';
 import { ArtifactToolbarExtras } from '/src/artifacts/ArtifactToolbarExtras.tsx';
 import { ArtifactInspectorDrawer } from '/src/artifacts/ArtifactInspectorDrawer.tsx';
 import { ArtifactsLibraryWindow } from '/src/artifacts/ArtifactsLibraryWindow.tsx';
 import { ArtifactLanShareDialog } from '/src/artifacts/ArtifactLanShareDialog.tsx';
+
+setLocale('en');
 
 // Mock artifact fetch calls so drawer DB docs and share state load deterministically
 const origFetch = window.fetch.bind(window);
@@ -465,6 +469,7 @@ createRoot(document.getElementById('root')).render(<ArtifactsA11yHarness />);
       chromeBin,
       [
         '--headless=new',
+        '--lang=en-US',
         '--no-sandbox',
         '--disable-gpu',
         '--disable-dev-shm-usage',

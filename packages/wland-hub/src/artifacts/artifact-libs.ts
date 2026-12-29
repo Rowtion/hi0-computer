@@ -1,8 +1,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gunzipSync } from 'node:zlib';
 import { lookupArtifactMime } from '@hi0/protocol/artifact-mime';
+
+const gunzipAsync = promisify(gunzip);
 
 export const HI0_ARTIFACT_LIBS_PREFIX = '/__hi0_libs/';
 export const COMPAT_ARTIFACT_LIBS_PREFIX = '/a/_libs/';
@@ -783,6 +787,103 @@ export function readArtifactLib(
   }
 
   const raw = readRawBundledLib(clean);
+  if (!raw) return null;
+  return {
+    ok: true,
+    data: raw,
+    contentType: lookupArtifactMime(clean),
+    cacheable: true,
+  };
+}
+
+async function resolveArtifactLibsDirAsync(): Promise<string> {
+  if (cachedLibsDir) {
+    try {
+      await access(cachedLibsDir);
+      return cachedLibsDir;
+    } catch {
+      cachedLibsDir = null;
+    }
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..', 'artifact-libs'),
+    resolve(here, '..', '..', 'dist', 'artifact-libs'),
+    resolve(here, '..', '..', 'assets', 'artifact-libs'),
+  ];
+  for (const dir of candidates) {
+    try {
+      await access(dir);
+      cachedLibsDir = dir;
+      return dir;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return candidates[candidates.length - 1]!;
+}
+
+async function readRawBundledLibAsync(canonical: string): Promise<Buffer | null> {
+  const cached = decompressedCache.get(canonical);
+  if (cached) return cached;
+
+  const libsDir = await resolveArtifactLibsDirAsync();
+  const physicalCanon = canonical === 'three-188.js' ? 'three.js' : canonical;
+
+  const plainPath = join(libsDir, physicalCanon);
+  try {
+    const raw = await readFile(plainPath);
+    decompressedCache.set(canonical, raw);
+    return raw;
+  } catch {
+    // Fall through to .gz
+  }
+
+  const gzPath = join(libsDir, `${physicalCanon}.gz`);
+  let gzData: Buffer;
+  try {
+    gzData = await readFile(gzPath);
+  } catch {
+    return null;
+  }
+
+  let raw = (await gunzipAsync(gzData)) as Buffer;
+  if (physicalCanon === 'marked.js') {
+    raw = Buffer.concat([raw, Buffer.from(MARKED_SAFE_GUARD_JS, 'utf8')]);
+  } else if (physicalCanon === 'jsx.js') {
+    raw = Buffer.concat([raw, Buffer.from(BROWSER_JSX_RUNNER_JS, 'utf8')]);
+  } else if (physicalCanon === 'tailwind.js') {
+    raw = Buffer.concat([raw, Buffer.from(TWIND_V34_PALETTE_TRAILER_JS, 'utf8')]);
+  }
+  decompressedCache.set(canonical, raw);
+  return raw;
+}
+
+export async function readArtifactLibAsync(
+  rawName: string,
+  prefix = HI0_ARTIFACT_LIBS_PREFIX,
+): Promise<ReadArtifactLibResult | null> {
+  const clean = cleanArtifactLibName(rawName);
+  if (!clean || clean === 'three-exports.json') return null;
+
+  if (clean === 'manifest.json' || clean === 'importmap.json' || clean === 'importmap-three-188.json') {
+    return readArtifactLib(clean, prefix);
+  }
+
+  const normalizedEsm = clean === 'esm-three-188.mjs' ? 'esm-three.mjs' : clean;
+  if (OFFLINE_ESM_LIBS.some((item) => item.esmFile === normalizedEsm)) {
+    const esmBuf = buildVirtualEsmModule(normalizedEsm);
+    if (esmBuf) {
+      return {
+        ok: true,
+        data: esmBuf,
+        contentType: 'text/javascript; charset=utf-8',
+        cacheable: true,
+      };
+    }
+  }
+
+  const raw = await readRawBundledLibAsync(clean);
   if (!raw) return null;
   return {
     ok: true,

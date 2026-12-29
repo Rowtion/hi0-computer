@@ -158,7 +158,7 @@ test('ArtifactsLibraryWindow exposes polite live region on empty state and toggl
   // Both grid and list copy-link buttons must toggle aria-label on isCopied
   const ariaLabelMatches =
     src.match(
-      /aria-label=\{\s*isCopied\s*\?\s*t\('artifactsLibrary\.copied' as never\)\s*:\s*(?:copyLinkLabel|t\('artifactsLibrary\.copyLinkAria' as never(?:,\s*\{\s*title:\s*item\.title,?\s*\})?\))\s*\}/g,
+      /aria-label=\{\s*isCopied\s*\?\s*t\('artifactsLibrary\.copied' as never\)\s*:\s*(?:copyLinkLabel|t\('artifactsLibrary\.copyLinkAria' as never(?:,\s*\{[^}]*\})?\))\s*\}/g,
     ) ?? [];
   assert.equal(
     ariaLabelMatches.length,
@@ -167,7 +167,7 @@ test('ArtifactsLibraryWindow exposes polite live region on empty state and toggl
   );
 });
 
-test('ArtifactInspectorDrawer binds Textarea errors for comments and DB JSON, adds polite live region to commentNotice, and gates fallback dbError alert', () => {
+test('ArtifactInspectorDrawer binds Textarea errors for comments and DB JSON, adds polite live region to commentNotice, and renders Alert for dbError', () => {
   const src = readFileSync(
     resolve(consoleRoot, 'src/artifacts/ArtifactInspectorDrawer.tsx'),
     'utf8',
@@ -176,7 +176,7 @@ test('ArtifactInspectorDrawer binds Textarea errors for comments and DB JSON, ad
   // Comment composer Textarea receives error prop and redundant plain error div is removed
   assert.match(
     src,
-    /<Textarea[\s\S]{0,220}placeholder=\{t\('artifact\.comments\.placeholder'\)\}[\s\S]{0,120}error=\{commentError \?\? undefined\}/,
+    /<Textarea[\s\S]{0,220}placeholder=\{t\('artifact\.comments\.placeholder'\)\}[\s\S]{0,120}error=\{commentError\?\.detail\}/,
   );
   assert.doesNotMatch(
     src,
@@ -190,14 +190,14 @@ test('ArtifactInspectorDrawer binds Textarea errors for comments and DB JSON, ad
     /<div className="hi0-art-status-msg" role="status" aria-live="polite">[\s\S]{0,60}\{commentNotice\}/,
   );
 
-  // DB JSON Textarea receives error prop and fallback dbError banner only renders with role="alert" when no row is editing
+  // DB JSON Textarea receives error prop and dbError renders a danger Alert banner
   assert.match(
     src,
-    /<Textarea[\s\S]{0,180}value=\{editingDocJson\}[\s\S]{0,80}error=\{dbError \?\? undefined\}/,
+    /<Textarea[\s\S]{0,180}value=\{editingDocJson\}[\s\S]{0,80}error=\{dbError\?\.detail\}/,
   );
   assert.match(
     src,
-    /\{dbError && !editingRowActive \? \(\s*<div className="hi0-art-error-msg" role="alert">/,
+    /\{dbError \? \(\s*<Alert[\s\S]{0,120}tone="danger"[\s\S]{0,120}title=\{dbError\.title\}/,
   );
 });
 
@@ -225,7 +225,7 @@ test('ArtifactWorkbenchOverlay and StandaloneArtifactViewer expose polite live r
   );
   assert.match(
     workbenchHtml,
-    /<div class="hi0-art-viewer__empty" role="status" aria-live="polite">/,
+    /<div class="hi0-art-viewer__empty"[^>]*role="status"[^>]*aria-live="polite"[^>]*>/,
     'ArtifactWorkbenchOverlay loading placeholder must expose role="status" and aria-live="polite"',
   );
 
@@ -244,7 +244,7 @@ test('ArtifactWorkbenchOverlay and StandaloneArtifactViewer expose polite live r
   );
   assert.match(
     standaloneHtml,
-    /<div class="hi0-art-viewer__empty"><span role="status" aria-live="polite">/,
+    /<div class="hi0-art-viewer__empty"[^>]*role="status"[^>]*aria-live="polite"[^>]*>/,
     'StandaloneArtifactViewer loading/not-found placeholder must expose role="status" and aria-live="polite"',
   );
 });

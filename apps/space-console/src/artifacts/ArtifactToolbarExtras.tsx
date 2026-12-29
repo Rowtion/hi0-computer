@@ -1,8 +1,10 @@
 import {
+  Archive,
+  ArchiveRestore,
   Bot,
   Check,
-  ChevronRight,
   Code2,
+  Copy,
   Crosshair,
   Database,
   ExternalLink,
@@ -15,14 +17,16 @@ import {
   MoreHorizontal,
   Pin,
   PinOff,
+  RotateCcw,
   Share2,
   Smartphone,
   Tablet,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, DropdownMenu, ToggleButton } from '../ui';
 import {
   fetchArtifactReference,
@@ -40,11 +44,14 @@ export interface ArtifactToolbarExtrasProps {
   versions: readonly ArtifactVersionSummary[];
   selectedVersion: number | null;
   onSelectVersion: (version: number | null) => void;
+  onRestoreVersion?: (version: number) => void | Promise<boolean>;
+  restoringVersion?: boolean;
   viewport: ArtifactViewportPreset;
   onSelectViewport: (vp: ArtifactViewportPreset) => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onOpenInspectorTab?: (tab: ArtifactInspectorTab) => void;
+  inspectorTriggerRef?: MutableRefObject<HTMLElement | null>;
   annotateMode: boolean;
   onToggleAnnotate: () => void;
   lanShared?: boolean;
@@ -55,6 +62,9 @@ export interface ArtifactToolbarExtrasProps {
   onToggleDesktopPin?: () => void;
   pinned?: boolean;
   onTogglePin?: () => void;
+  archived?: boolean;
+  onDuplicate?: () => void;
+  onToggleArchive?: () => void;
   onDelete?: () => void;
   compact?: boolean;
   hideAnnotate?: boolean;
@@ -66,11 +76,14 @@ export function ArtifactToolbarExtras({
   versions,
   selectedVersion,
   onSelectVersion,
+  onRestoreVersion,
+  restoringVersion = false,
   viewport,
   onSelectViewport,
   inspectorOpen,
   onToggleInspector,
   onOpenInspectorTab,
+  inspectorTriggerRef,
   annotateMode,
   onToggleAnnotate,
   lanShared = false,
@@ -81,6 +94,9 @@ export function ArtifactToolbarExtras({
   onToggleDesktopPin,
   pinned = false,
   onTogglePin,
+  archived = false,
+  onDuplicate,
+  onToggleArchive,
   onDelete,
   compact = false,
   hideAnnotate = false,
@@ -101,9 +117,10 @@ export function ArtifactToolbarExtras({
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const versionContentRef = useRef<HTMLDivElement | null>(null);
   const menuContentRef = useRef<HTMLDivElement | null>(null);
-  const versionSubContentRef = useRef<HTMLDivElement | null>(null);
   const latestVersion = versions[versions.length - 1]?.n ?? 1;
   const activeVersion = selectedVersion ?? latestVersion;
+  const isHistoricalVersion =
+    selectedVersion !== null && selectedVersion !== latestVersion;
   const refCacheKey = `${artifactId}@${activeVersion}`;
   const contentAlign = menuAlign === 'left' ? 'start' : 'end';
 
@@ -134,6 +151,18 @@ export function ArtifactToolbarExtras({
     });
   };
 
+  useEscapeLayer(
+    menuOpen || versionMenuOpen,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2,
+    () => {
+      const returnTarget = versionMenuOpen ? versionTriggerRef.current : menuTriggerRef.current;
+      setMenuOpen(false);
+      setVersionMenuOpen(false);
+      returnTarget?.focus({ preventScroll: true });
+      return true;
+    },
+  );
+
   // Dismiss open toolbar menus on pointerup outside the menu/triggers (WCAG 2.2 SC 2.5.2)
   // rather than on pointerdown, so accidental down-events can be aborted or released inside.
   useEffect(() => {
@@ -145,7 +174,6 @@ export function ArtifactToolbarExtras({
       if (
         isInside(menuContentRef.current) ||
         isInside(versionContentRef.current) ||
-        isInside(versionSubContentRef.current) ||
         isInside(menuTriggerRef.current) ||
         isInside(versionTriggerRef.current)
       ) {
@@ -160,7 +188,12 @@ export function ArtifactToolbarExtras({
     };
   }, [menuOpen, versionMenuOpen]);
 
-  const openInspector = (tab: ArtifactInspectorTab) => {
+  const openInspector = (tab: ArtifactInspectorTab, source: 'menu' | 'version' = 'menu') => {
+    const triggerEl = source === 'version' ? versionTriggerRef.current : menuTriggerRef.current;
+    if (inspectorTriggerRef) {
+      inspectorTriggerRef.current = triggerEl;
+    }
+    triggerEl?.focus({ preventScroll: true });
     if (onOpenInspectorTab) {
       onOpenInspectorTab(tab);
     } else if (!inspectorOpen) {
@@ -231,35 +264,32 @@ export function ArtifactToolbarExtras({
       </DropdownMenu.Group>
       <DropdownMenu.Separator className="hi0-art-menu-divider" />
       <DropdownMenu.Group className="hi0-art-menu-section">
+        {isHistoricalVersion && selectedVersion !== null && onRestoreVersion ? (
+          <DropdownMenu.Item
+            className="hi0-art-menu-item tabular-nums"
+            data-action="artifact-restore-version"
+            disabled={restoringVersion}
+            onSelect={() => {
+              void onRestoreVersion(selectedVersion);
+            }}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            <span>
+              {restoringVersion
+                ? t('artifact.history.restoring')
+                : t('artifact.history.restoreVersion', { version: selectedVersion })}
+            </span>
+          </DropdownMenu.Item>
+        ) : null}
         <DropdownMenu.Item
           className="hi0-art-menu-item"
-          onSelect={() => openInspector('diff')}
+          onSelect={() => openInspector('diff', 'version')}
         >
           <GitCompare size={14} aria-hidden="true" />
           <span>{t('artifact.tabs.diff')}</span>
         </DropdownMenu.Item>
       </DropdownMenu.Group>
     </DropdownMenu.Content>
-  );
-
-  const versionSubContent = (
-    <DropdownMenu.SubContent
-      ref={versionSubContentRef}
-      className="hi0-art-menu-popover hi0-art-version-popover arc-ui"
-      aria-label={t('artifact.versions')}
-      sideOffset={6}
-      collisionPadding={10}
-      onPointerDown={(ev) => ev.stopPropagation()}
-      onClick={(ev) => ev.stopPropagation()}
-      onPointerDownOutside={(ev) => ev.preventDefault()}
-    >
-      <DropdownMenu.RadioGroup
-        value={String(activeVersion)}
-        onValueChange={handleSelectVersionValue}
-      >
-        {renderVersionRadioItems()}
-      </DropdownMenu.RadioGroup>
-    </DropdownMenu.SubContent>
   );
 
   const overflowMenuContent = (
@@ -296,7 +326,10 @@ export function ArtifactToolbarExtras({
         <DropdownMenu.Item
           className="hi0-art-menu-item"
           data-active={lanShared ? 'true' : 'false'}
-          onSelect={() => onOpenLanShare()}
+          onSelect={() => {
+            menuTriggerRef.current?.focus({ preventScroll: true });
+            onOpenLanShare();
+          }}
         >
           <Share2 size={14} aria-hidden="true" />
           <span>{t('artifact.share')}</span>
@@ -331,28 +364,6 @@ export function ArtifactToolbarExtras({
           <span>{linkCopied ? t('artifact.linkCopied') : t('artifact.copyLink')}</span>
         </DropdownMenu.Item>
       </DropdownMenu.Group>
-
-      {versions.length > 1 ? (
-        <>
-          <DropdownMenu.Separator className="hi0-art-menu-divider" />
-          <DropdownMenu.Group className="hi0-art-menu-section">
-            <DropdownMenu.Sub>
-              <DropdownMenu.SubTrigger className="hi0-art-menu-item hi0-art-menu-subtrigger">
-                <span className="hi0-art-menu-item__label">{t('artifact.versions')}</span>
-                <span className="hi0-art-menu-subvalue tabular-nums">
-                  {t('artifact.versionLabel', { version: activeVersion })}
-                </span>
-                <ChevronRight size={13} aria-hidden="true" />
-              </DropdownMenu.SubTrigger>
-              {typeof document === 'undefined' ? (
-                versionSubContent
-              ) : (
-                <DropdownMenu.Portal>{versionSubContent}</DropdownMenu.Portal>
-              )}
-            </DropdownMenu.Sub>
-          </DropdownMenu.Group>
-        </>
-      ) : null}
 
       {!compact ? (
         <>
@@ -412,15 +423,6 @@ export function ArtifactToolbarExtras({
           <Code2 size={14} aria-hidden="true" />
           <span>{t('artifact.tabs.source')}</span>
         </DropdownMenu.Item>
-        {versions.length > 1 ? (
-          <DropdownMenu.Item
-            className="hi0-art-menu-item"
-            onSelect={() => openInspector('diff')}
-          >
-            <GitCompare size={14} aria-hidden="true" />
-            <span>{t('artifact.tabs.diff')}</span>
-          </DropdownMenu.Item>
-        ) : null}
         {hasDbCapability ? (
           <DropdownMenu.Item
             className="hi0-art-menu-item"
@@ -473,7 +475,7 @@ export function ArtifactToolbarExtras({
         </div>
       </DropdownMenu.Group>
 
-      {onDelete || (!onToggleDesktopPin && onTogglePin) ? (
+      {onDelete || onDuplicate || onToggleArchive || (!onToggleDesktopPin && onTogglePin) ? (
         <>
           <DropdownMenu.Separator className="hi0-art-menu-divider" />
           <DropdownMenu.Group className="hi0-art-menu-section">
@@ -491,6 +493,32 @@ export function ArtifactToolbarExtras({
                 )}
                 <span>
                   {pinned ? t('artifact.unpinFromDesktop') : t('artifact.pinToDesktop')}
+                </span>
+              </DropdownMenu.Item>
+            ) : null}
+            {onDuplicate ? (
+              <DropdownMenu.Item
+                className="hi0-art-menu-item"
+                data-action="artifact-duplicate"
+                onSelect={() => onDuplicate()}
+              >
+                <Copy size={14} aria-hidden="true" />
+                <span>{t('artifact.gallery.duplicate')}</span>
+              </DropdownMenu.Item>
+            ) : null}
+            {onToggleArchive ? (
+              <DropdownMenu.Item
+                className="hi0-art-menu-item"
+                data-action={archived ? 'artifact-unarchive' : 'artifact-archive'}
+                onSelect={() => onToggleArchive()}
+              >
+                {archived ? (
+                  <ArchiveRestore size={14} aria-hidden="true" />
+                ) : (
+                  <Archive size={14} aria-hidden="true" />
+                )}
+                <span>
+                  {archived ? t('artifact.gallery.unarchive') : t('artifact.gallery.archive')}
                 </span>
               </DropdownMenu.Item>
             ) : null}
@@ -531,6 +559,7 @@ export function ArtifactToolbarExtras({
                 ref={versionTriggerRef}
                 className="hi0-art-version-pill tabular-nums"
                 data-open={versionMenuOpen ? 'true' : 'false'}
+                data-historical={isHistoricalVersion ? 'true' : undefined}
                 title={t('artifact.versions')}
                 aria-label={`${t('artifact.versions')} v${activeVersion}`}
                 onPointerDown={(ev) => ev.stopPropagation()}
@@ -539,7 +568,7 @@ export function ArtifactToolbarExtras({
                 <span>{t('artifact.versionLabel', { version: activeVersion })}</span>
               </ChromeButton>
             </DropdownMenu.Trigger>
-            {typeof document === 'undefined' ? (
+            {typeof document === 'undefined' || !document.body ? (
               versionMenuContent
             ) : (
               <DropdownMenu.Portal>{versionMenuContent}</DropdownMenu.Portal>
@@ -610,7 +639,7 @@ export function ArtifactToolbarExtras({
               <MoreHorizontal size={15} aria-hidden="true" />
             </ChromeButton>
           </DropdownMenu.Trigger>
-          {typeof document === 'undefined' ? (
+          {typeof document === 'undefined' || !document.body ? (
             overflowMenuContent
           ) : (
             <DropdownMenu.Portal>{overflowMenuContent}</DropdownMenu.Portal>
