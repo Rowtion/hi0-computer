@@ -40,6 +40,7 @@ import {
   type ManagedTaskPriority,
   type ManagedTaskSchedule,
   type ManagedTaskScheduleType,
+  type ManagedToolTrace,
   type ManagedTurnHeartbeat,
 } from './types';
 
@@ -101,6 +102,17 @@ interface ManagedAgentStreamingSnapshot {
   streamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>;
   sidecarBySession: Readonly<Record<string, readonly ManagedSidecarStreamEntry[]>>;
 }
+
+interface ManagedAgentProgressSnapshot {
+  bySession: Readonly<Record<string, ManagedStreamingTurnState>>;
+  sigBySession: Readonly<Record<string, string>>;
+}
+
+const EMPTY_MANAGED_TOOLS: ManagedToolTrace[] = [];
+const EMPTY_PROGRESS_SNAPSHOT: ManagedAgentProgressSnapshot = Object.freeze({
+  bySession: Object.freeze({}),
+  sigBySession: Object.freeze({}),
+});
 
 interface ManagedAgentActions {
   sendPrompt: (
@@ -325,6 +337,119 @@ function buildStreamingSnapshot(snap: ManagedAgentSnapshot): ManagedAgentStreami
   };
 }
 
+function computeSessionProgressEntry(
+  raw: ManagedStreamingTurnState,
+): { sig: string; entry: ManagedStreamingTurnState } {
+  let latestHeading = raw.latestThoughtHeading ?? '';
+  if (!latestHeading && raw.thought) {
+    const thought = raw.thought;
+    const tail = thought.length > 240 ? thought.slice(-240) : thought;
+    const headingMatches = tail.match(/\*\*([^*\n]{2,80})\*\*/g);
+    if (headingMatches && headingMatches.length > 0) {
+      latestHeading = headingMatches[headingMatches.length - 1]!
+        .replace(/^\*\*|\*\*$/g, '')
+        .trim();
+    } else if (thought.trim()) {
+      latestHeading = thought.trim().slice(0, 64);
+    }
+  }
+  const tools = raw.tools && raw.tools.length > 0 ? raw.tools : EMPTY_MANAGED_TOOLS;
+  const toolsSig = tools
+    .map((tr) => `${tr.callId}:${tr.status}:${tr.isError ? '1' : '0'}`)
+    .join('|');
+  const sig = `${raw.startedAt}:${latestHeading}:${toolsSig}`;
+  return {
+    sig,
+    entry: {
+      ...raw,
+      text: '',
+      thought: latestHeading ? `**${latestHeading}**` : '',
+      latestThoughtHeading: latestHeading,
+      tools,
+    },
+  };
+}
+
+function reconcileProgressSnapshot(
+  prevStreamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>,
+  nextStreamingBySession: Readonly<Record<string, ManagedStreamingTurnState>>,
+  prevProgress: ManagedAgentProgressSnapshot,
+): { next: ManagedAgentProgressSnapshot; changed: boolean } {
+  const nextIds = Object.keys(nextStreamingBySession);
+  const prevIds = Object.keys(prevProgress.bySession);
+
+  if (nextIds.length === 0) {
+    if (prevIds.length === 0) {
+      return { next: prevProgress, changed: false };
+    }
+    return { next: EMPTY_PROGRESS_SNAPSHOT, changed: true };
+  }
+
+  let changed = false;
+  let nextBySession: Record<string, ManagedStreamingTurnState> | null = null;
+  let nextSigBySession: Record<string, string> | null = null;
+
+  const ensureCloned = () => {
+    if (!nextBySession) {
+      nextBySession = { ...prevProgress.bySession };
+      nextSigBySession = { ...prevProgress.sigBySession };
+    }
+  };
+
+  for (const sid of prevIds) {
+    if (!(sid in nextStreamingBySession)) {
+      ensureCloned();
+      delete nextBySession![sid];
+      delete nextSigBySession![sid];
+      changed = true;
+    }
+  }
+
+  for (const sid of nextIds) {
+    const nextRaw = nextStreamingBySession[sid]!;
+    const prevRaw = prevStreamingBySession[sid];
+    const prevEntry = prevProgress.bySession[sid];
+    const prevSig = prevProgress.sigBySession[sid];
+
+    if (prevRaw === nextRaw && prevEntry !== undefined) {
+      continue;
+    }
+
+    // Fast path: pure text.delta only mutates `text`; skip regex scans and allocations.
+    if (
+      prevRaw !== undefined &&
+      prevEntry !== undefined &&
+      prevRaw.startedAt === nextRaw.startedAt &&
+      prevRaw.tools === nextRaw.tools &&
+      (prevRaw.latestThoughtHeading === nextRaw.latestThoughtHeading &&
+        (Boolean(nextRaw.latestThoughtHeading) || prevRaw.thought === nextRaw.thought))
+    ) {
+      continue;
+    }
+
+    const computed = computeSessionProgressEntry(nextRaw);
+    if (prevSig === computed.sig && prevEntry !== undefined && prevEntry.tools === computed.entry.tools) {
+      continue;
+    }
+
+    ensureCloned();
+    nextBySession![sid] = computed.entry;
+    nextSigBySession![sid] = computed.sig;
+    changed = true;
+  }
+
+  if (!changed || !nextBySession || !nextSigBySession) {
+    return { next: prevProgress, changed: false };
+  }
+  return {
+    next: {
+      bySession: nextBySession,
+      sigBySession: nextSigBySession,
+    },
+    changed: true,
+  };
+}
+
 function hasShellSnapshotChanged(
   prev: ManagedAgentSnapshot,
   next: ManagedAgentSnapshot,
@@ -357,9 +482,11 @@ function hasShellSnapshotChanged(
 let snapshot: ManagedAgentSnapshot = INITIAL_SNAPSHOT;
 let shellSnapshot: ManagedAgentShellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
 let streamingSnapshot: ManagedAgentStreamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
+let progressSnapshot: ManagedAgentProgressSnapshot = EMPTY_PROGRESS_SNAPSHOT;
 const listeners = new Set<() => void>();
 const shellListeners = new Set<() => void>();
 const streamingListeners = new Set<() => void>();
+const progressListeners = new Set<() => void>();
 let activeLeases = 0;
 let sseAbortController: AbortController | null = null;
 let activeSseEventBatcher: ManagedSseEventBatcher | null = null;
@@ -564,12 +691,24 @@ function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapsh
   const streamingChanged =
     prev.streamingBySession !== next.streamingBySession ||
     prev.sidecarBySession !== next.sidecarBySession;
+  let progressChanged = false;
 
   if (shellChanged) {
     shellSnapshot = buildShellSnapshot(next);
   }
   if (streamingChanged) {
     streamingSnapshot = buildStreamingSnapshot(next);
+  }
+  if (prev.streamingBySession !== next.streamingBySession) {
+    const reconciled = reconcileProgressSnapshot(
+      prev.streamingBySession,
+      next.streamingBySession,
+      progressSnapshot,
+    );
+    if (reconciled.changed) {
+      progressSnapshot = reconciled.next;
+      progressChanged = true;
+    }
   }
 
   emitListeners(listeners);
@@ -578,6 +717,9 @@ function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapsh
   }
   if (streamingChanged) {
     emitListeners(streamingListeners);
+  }
+  if (progressChanged) {
+    emitListeners(progressListeners);
   }
 }
 
@@ -619,9 +761,11 @@ export function resetManagedAgentStoreForTest(): void {
   snapshot = INITIAL_SNAPSHOT;
   shellSnapshot = buildShellSnapshot(INITIAL_SNAPSHOT);
   streamingSnapshot = buildStreamingSnapshot(INITIAL_SNAPSHOT);
+  progressSnapshot = EMPTY_PROGRESS_SNAPSHOT;
   emitListeners(listeners);
   emitListeners(shellListeners);
   emitListeners(streamingListeners);
+  emitListeners(progressListeners);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -642,6 +786,13 @@ export function subscribeManagedAgentStreaming(listener: () => void): () => void
   streamingListeners.add(listener);
   return () => {
     streamingListeners.delete(listener);
+  };
+}
+
+export function subscribeManagedAgentProgress(listener: () => void): () => void {
+  progressListeners.add(listener);
+  return () => {
+    progressListeners.delete(listener);
   };
 }
 
@@ -3150,50 +3301,54 @@ export function useManagedRunningSessionsLiveProgress(
       }
       return undefined;
     }
-    const sigParts: string[] = [];
-    const nextMap: Record<string, ManagedStreamingTurnState> = {};
-    let count = 0;
 
+    let sig = '';
     for (const sid of stableIds) {
-      const raw = streamingSnapshot.streamingBySession[sid];
-      if (!raw) continue;
-      let latestHeading = raw.latestThoughtHeading ?? '';
-      if (!latestHeading && raw.thought) {
-        const thought = raw.thought;
-        const tail = thought.length > 240 ? thought.slice(-240) : thought;
-        const headingMatches = tail.match(/\*\*([^*\n]{2,80})\*\*/g);
-        if (headingMatches && headingMatches.length > 0) {
-          latestHeading = headingMatches[headingMatches.length - 1]!
-            .replace(/^\*\*|\*\*$/g, '')
-            .trim();
-        } else if (thought.trim()) {
-          latestHeading = thought.trim().slice(0, 64);
-        }
-      }
-      const toolsSig = (raw.tools ?? [])
-        .map((tr) => `${tr.callId}:${tr.status}:${tr.isError ? '1' : '0'}`)
-        .join('|');
-      sigParts.push(`${sid}=${raw.startedAt}:${latestHeading}:${toolsSig}`);
-      nextMap[sid] = {
-        ...raw,
-        text: '',
-        thought: latestHeading ? `**${latestHeading}**` : '',
-        latestThoughtHeading: latestHeading,
-      };
-      count += 1;
+      const entrySig = progressSnapshot.sigBySession[sid];
+      if (entrySig === undefined) continue;
+      sig = sig ? `${sig};;${sid}=${entrySig}` : `${sid}=${entrySig}`;
     }
 
-    const sig = sigParts.join(';;');
     if (cacheRef.current.sig === sig) {
       return cacheRef.current.value;
     }
-    const nextValue = count > 0 ? nextMap : undefined;
-    cacheRef.current = { sig, value: nextValue };
-    return nextValue;
+
+    if (!sig) {
+      cacheRef.current = { sig: '', value: undefined };
+      return undefined;
+    }
+
+    const nextMap: Record<string, ManagedStreamingTurnState> = {};
+    for (const sid of stableIds) {
+      const entry = progressSnapshot.bySession[sid];
+      if (entry) {
+        nextMap[sid] = entry;
+      }
+    }
+
+    cacheRef.current = { sig, value: nextMap };
+    return nextMap;
   }, [stableIds]);
 
   return useSyncExternalStore(
-    stableIds.length > 0 ? subscribeManagedAgentStreaming : noopSubscribe,
+    stableIds.length > 0 ? subscribeManagedAgentProgress : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
+}
+
+/**
+ * Subscribe ONLY to tool traces for a single session via the store-level progress channel.
+ * Skips notifications on `text.delta`, `sidecar.delta`, and non-tool `thought.delta` ticks,
+ * and preserves the exact `tools` array reference across thought-heading changes.
+ */
+export function useManagedSessionTools(sessionId: string | null): readonly ManagedToolTrace[] {
+  const getSnapshot = useCallback(
+    () => (sessionId ? progressSnapshot.bySession[sessionId]?.tools ?? EMPTY_MANAGED_TOOLS : EMPTY_MANAGED_TOOLS),
+    [sessionId],
+  );
+  return useSyncExternalStore(
+    sessionId ? subscribeManagedAgentProgress : noopSubscribe,
     getSnapshot,
     getSnapshot,
   );

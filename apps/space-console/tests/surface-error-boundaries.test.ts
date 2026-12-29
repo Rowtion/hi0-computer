@@ -1045,6 +1045,15 @@ const MOCK_MANAGED_STATE = {
 export function useManagedAgent() {
   return MOCK_MANAGED_STATE;
 }
+export function useManagedAgentShell() {
+  return MOCK_MANAGED_STATE;
+}
+export function useManagedAgentActions() {
+  return MOCK_MANAGED_STATE;
+}
+export function useManagedSessionStreaming(sessionId) {
+  return sessionId ? MOCK_MANAGED_STATE.streamingBySession[sessionId] ?? null : null;
+}
 `;
           }
           if (id === '/__mock_managed_session_detail__.tsx') {
