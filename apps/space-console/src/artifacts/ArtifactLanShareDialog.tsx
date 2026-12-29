@@ -1,9 +1,9 @@
 import { Bot, Check, Copy, ExternalLink, Globe, QrCode, RefreshCw, Wifi } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Alert, Button, ChromeButton, Dialog, DialogContent, Input } from '../ui';
+import { Alert, Button, ChromeButton, Dialog, DialogContent, Input, Tabs } from '../ui';
 import {
   getArtifactPublicShare,
   mutateArtifactPublicShare,
@@ -40,7 +40,6 @@ export function ArtifactLanShareDialog({
 }: ArtifactLanShareDialogProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
-  const tabIdPrefix = useId();
   const [mode, setMode] = useState<'lan' | 'web'>('lan');
   const [lanState, setLanState] = useState<ArtifactLanShareState | null>(initialState);
   const [pubState, setPubState] = useState<ArtifactPublicShareState | null>(null);
@@ -174,18 +173,6 @@ export function ArtifactLanShareDialog({
     isWebShared && slugInput.trim().toLowerCase() && slugInput.trim().toLowerCase() !== pubState?.slug,
   );
 
-  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
-    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
-      ev.preventDefault();
-      setMode((prev) => (prev === 'lan' ? 'web' : 'lan'));
-      setErrorMsg(null);
-      setEndpointError(null);
-    }
-  };
-
-  const lanTabId = `${tabIdPrefix}-tab-lan`;
-  const webTabId = `${tabIdPrefix}-tab-web`;
-
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -193,50 +180,30 @@ export function ArtifactLanShareDialog({
         closeLabel={t('common.cancel')}
         className="hi0-art-share-dialog"
       >
-        <div className="hi0-art-lan-box">
-          <div
+        <Tabs.Root
+          value={mode}
+          onValueChange={(next) => {
+            setMode(next as 'lan' | 'web');
+            setErrorMsg(null);
+            setEndpointError(null);
+          }}
+          className="hi0-art-lan-box"
+        >
+          <Tabs.List
             className="hi0-art-share-tabs"
-            role="tablist"
             aria-label={t('artifact.shareDialogTitle')}
-            onKeyDown={handleTabKeyDown}
           >
-            <ChromeButton
-              id={lanTabId}
-              role="tab"
-              aria-selected={mode === 'lan'}
-              tabIndex={mode === 'lan' ? 0 : -1}
-              className="hi0-art-share-tab"
-              onClick={() => {
-                setMode('lan');
-                setErrorMsg(null);
-                setEndpointError(null);
-              }}
-            >
+            <Tabs.Trigger value="lan" className="hi0-art-share-tab">
               <Wifi size={14} aria-hidden="true" />
               <span>{t('artifact.shareTabLan')}</span>
-            </ChromeButton>
-            <ChromeButton
-              id={webTabId}
-              role="tab"
-              aria-selected={mode === 'web'}
-              tabIndex={mode === 'web' ? 0 : -1}
-              className="hi0-art-share-tab"
-              onClick={() => {
-                setMode('web');
-                setErrorMsg(null);
-              }}
-            >
+            </Tabs.Trigger>
+            <Tabs.Trigger value="web" className="hi0-art-share-tab">
               <Globe size={14} aria-hidden="true" />
               <span>{t('artifact.shareTabWeb')}</span>
-            </ChromeButton>
-          </div>
+            </Tabs.Trigger>
+          </Tabs.List>
 
-          {mode === 'lan' ? (
-            <div
-              role="tabpanel"
-              aria-labelledby={lanTabId}
-              className="hi0-art-share-panel"
-            >
+          <Tabs.Content value="lan" className="hi0-art-share-panel">
               <p className="hi0-art-share-lead">{t('artifact.shareLanDesc')}</p>
 
               <div className="hi0-art-share-status-card">
@@ -299,19 +266,14 @@ export function ArtifactLanShareDialog({
                   <p className="hi0-art-lan-notice">{t('artifact.shareLanVisitorNotice')}</p>
                 </div>
               ) : null}
+            {errorMsg ? (
+              <Alert tone="danger" title={t('artifact.shareErrorTitle')}>
+                {errorMsg}
+              </Alert>
+            ) : null}
+          </Tabs.Content>
 
-              {errorMsg ? (
-                <Alert tone="danger" title={t('artifact.shareErrorTitle')}>
-                  {errorMsg}
-                </Alert>
-              ) : null}
-            </div>
-          ) : (
-            <div
-              role="tabpanel"
-              aria-labelledby={webTabId}
-              className="hi0-art-share-panel"
-            >
+          <Tabs.Content value="web" className="hi0-art-share-panel">
               <p className="hi0-art-share-lead">{t('artifact.shareWebDesc')}</p>
 
               {isWebShared ? (
@@ -533,9 +495,8 @@ export function ArtifactLanShareDialog({
                   {errorMsg}
                 </Alert>
               ) : null}
-            </div>
-          )}
-        </div>
+          </Tabs.Content>
+        </Tabs.Root>
       </DialogContent>
     </Dialog>
   );

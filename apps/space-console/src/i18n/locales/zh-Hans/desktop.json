@@ -766,7 +766,7 @@
   "artifactsLibrary.emptyFiltered": "没有匹配的作品。",
   "artifactsLibrary.clearFilters": "清除筛选",
   "artifactsLibrary.sharedBadge": "已上线",
-  "artifactsLibrary.copyLinkAria": "复制公开链接",
+  "artifactsLibrary.copyLinkAria": "复制 {{title}} 的公开链接",
   "artifactsLibrary.copied": "已复制",
   "artifactsLibrary.openDesktopAria": "打开 {{title}}",
   "artifactsLibrary.loading": "正在加载作品…",

@@ -142,12 +142,12 @@ export function patchArtifactPinnedLocally(id: string, pinned: boolean): void {
 }
 
 export function patchArtifactArchivedLocally(id: string, archived: boolean): void {
-  const idx = snapshot.findIndex((a) => a.id === id);
+  const idx = storeSnapshot.items.findIndex((a) => a.id === id);
   if (idx < 0) return;
-  if (Boolean(snapshot[idx]!.archived) === archived) return;
-  const next = snapshot.slice();
+  if (Boolean(storeSnapshot.items[idx]!.archived) === archived) return;
+  const next = storeSnapshot.items.slice();
   next[idx] = { ...next[idx]!, archived };
-  snapshot = next;
+  storeSnapshot = { ...storeSnapshot, items: next };
   emit();
 }
 

@@ -766,7 +766,7 @@
   "artifactsLibrary.emptyFiltered": "No matching artifacts.",
   "artifactsLibrary.clearFilters": "Clear filters",
   "artifactsLibrary.sharedBadge": "Live",
-  "artifactsLibrary.copyLinkAria": "Copy share link",
+  "artifactsLibrary.copyLinkAria": "Copy share link for {{title}}",
   "artifactsLibrary.copied": "Copied",
   "artifactsLibrary.openDesktopAria": "Open {{title}}",
   "artifactsLibrary.loading": "Loading artifacts…",

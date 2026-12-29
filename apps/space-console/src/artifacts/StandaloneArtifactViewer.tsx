@@ -120,11 +120,11 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                   description={t('artifact.notFoundDesc')}
                   action={
                     <div className="hi0-art-empty-actions">
-                      <a href={homeHref} className="hi0-art-empty-link">
-                        <Button size="sm" variant="primary">
+                      <Button asChild size="sm" variant="primary">
+                        <a href={homeHref} className="hi0-art-empty-link">
                           {t('artifact.home')}
-                        </Button>
-                      </a>
+                        </a>
+                      </Button>
                     </div>
                   }
                 />
@@ -145,11 +145,11 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                         <RefreshCw size={14} aria-hidden="true" />
                         <span>{t('artifact.retry')}</span>
                       </Button>
-                      <a href={homeHref} className="hi0-art-empty-link">
-                        <Button size="sm" variant="secondary">
+                      <Button asChild size="sm" variant="secondary">
+                        <a href={homeHref} className="hi0-art-empty-link">
                           {t('artifact.home')}
-                        </Button>
-                      </a>
+                        </a>
+                      </Button>
                     </div>
                   }
                 />
@@ -190,11 +190,11 @@ export function StandaloneArtifactViewer({ artifactId }: StandaloneArtifactViewe
                   title={t('artifact.loading')}
                   action={
                     <div className="hi0-art-empty-actions">
-                      <a href={homeHref} className="hi0-art-empty-link">
-                        <Button size="sm" variant="secondary">
+                      <Button asChild size="sm" variant="secondary">
+                        <a href={homeHref} className="hi0-art-empty-link">
                           {t('artifact.home')}
-                        </Button>
-                      </a>
+                        </a>
+                      </Button>
                     </div>
                   }
                 />

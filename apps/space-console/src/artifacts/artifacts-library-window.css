@@ -235,12 +235,14 @@
   color: var(--md-sys-color-on-surface);
 }
 
-.hi0-artlib-tab[data-active='true'] {
+.hi0-artlib-tab[data-active='true'],
+.hi0-artlib-tab[data-state='active'] {
   color: var(--md-sys-color-on-surface);
   font-weight: 600;
 }
 
-.hi0-artlib-tab[data-active='true']::after {
+.hi0-artlib-tab[data-active='true']::after,
+.hi0-artlib-tab[data-state='active']::after {
   content: '';
   position: absolute;
   left: 0;
@@ -292,6 +294,10 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.hi0-artlib-body-wrap[hidden] {
+  display: none;
 }
 
 .hi0-artlib-body {
