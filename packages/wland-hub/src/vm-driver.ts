@@ -33,6 +33,80 @@ import {
   type GuestArch,
   type VmRuntimeKind,
 } from './platform.js';
+export const MAX_GUEST_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
+export const MAX_GUEST_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
+const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+export function isValidPngBuffer(data: Uint8Array): boolean {
+  if (data.byteLength < PNG_SIGNATURE_BYTES.length) return false;
+  for (let i = 0; i < PNG_SIGNATURE_BYTES.length; i += 1) {
+    if (data[i] !== PNG_SIGNATURE_BYTES[i]) return false;
+  }
+  return true;
+}
+
+async function readResponseBytesBounded(
+  res: Response,
+  maxBytes: number,
+  tooLargeMessage: string,
+): Promise<Buffer> {
+  const contentLength = Number(res.headers.get('content-length') || '');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    throw new GuestClipboardPayloadTooLargeError(tooLargeMessage);
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const data = Buffer.from(await res.arrayBuffer());
+    if (data.byteLength > maxBytes) {
+      throw new GuestClipboardPayloadTooLargeError(tooLargeMessage);
+    }
+    return data;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        throw new GuestClipboardPayloadTooLargeError(tooLargeMessage);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors
+    }
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export type GuestClipboardPayload =
+  | { kind: 'text'; text: string; sha256?: string }
+  | { kind: 'image'; mimeType: 'image/png'; data: Buffer; sha256?: string };
+
+export class GuestClipboardPayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(message: string) {
+    super(message);
+    this.name = 'GuestClipboardPayloadTooLargeError';
+  }
+}
+
 export { trimIncompleteUtf8Tail };
 import {
   ensureSpaceSubdirs,
@@ -2934,11 +3008,68 @@ export abstract class BaseHttpGuestVmDriver {
       headers: this.launcherHeaders(),
       signal: AbortSignal.timeout(4_000),
     });
+    if (res.status === 413) {
+      throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
+    }
     if (!res.ok) {
       throw new Error(`Failed to read guest clipboard (${res.status})`);
     }
     const body = (await res.json()) as { text?: string };
-    return typeof body.text === 'string' ? body.text : '';
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+      throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
+    }
+    return text;
+  }
+
+  async getGuestClipboardPayload(options?: {
+    acceptImage?: boolean;
+  }): Promise<GuestClipboardPayload> {
+    const acceptImage = options?.acceptImage !== false;
+    const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
+      method: 'GET',
+      headers: this.launcherHeaders({
+        Accept: acceptImage ? 'image/png, application/json' : 'application/json',
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 413) {
+      throw new GuestClipboardPayloadTooLargeError(
+        acceptImage
+          ? 'Guest clipboard payload exceeds size limit'
+          : 'Guest clipboard payload exceeds 1 MiB limit',
+      );
+    }
+    if (!res.ok) {
+      throw new Error(`Failed to read guest clipboard (${res.status})`);
+    }
+    const contentType = (res.headers.get('content-type') || '')
+      .split(';', 1)[0]
+      .trim()
+      .toLowerCase();
+    const sha256 = (res.headers.get('x-hi0-clipboard-sha256') || '').trim() || undefined;
+    if (contentType === 'image/png') {
+      const data = await readResponseBytesBounded(
+        res,
+        MAX_GUEST_CLIPBOARD_IMAGE_BYTES,
+        'Guest clipboard image exceeds 16 MiB limit',
+      );
+      if (!isValidPngBuffer(data)) {
+        throw new Error('Guest clipboard returned invalid PNG data');
+      }
+      return { kind: 'image', mimeType: 'image/png', data, sha256 };
+    }
+    const rawJson = await readResponseBytesBounded(
+      res,
+      MAX_GUEST_CLIPBOARD_TEXT_BYTES * 2,
+      'Guest clipboard payload exceeds 1 MiB limit',
+    );
+    const body = JSON.parse(rawJson.toString('utf8')) as { text?: string };
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+      throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
+    }
+    return { kind: 'text', text, sha256 };
   }
 
   async getGuestSystemStatus(): Promise<Record<string, unknown>> {
@@ -2954,15 +3085,53 @@ export abstract class BaseHttpGuestVmDriver {
   }
 
   async setGuestClipboard(text: string): Promise<void> {
+    if (Buffer.byteLength(text, 'utf8') > MAX_GUEST_CLIPBOARD_TEXT_BYTES) {
+      throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
+    }
     const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
       method: 'POST',
       headers: this.launcherHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ text }),
       signal: AbortSignal.timeout(4_000),
     });
+    if (res.status === 413) {
+      throw new GuestClipboardPayloadTooLargeError('Guest clipboard payload exceeds 1 MiB limit');
+    }
     if (!res.ok) {
       throw new Error(`Failed to set guest clipboard (${res.status})`);
     }
+  }
+
+  async setGuestClipboardPayload(payload: GuestClipboardPayload): Promise<void> {
+    if (payload.kind === 'image') {
+      if (payload.mimeType !== 'image/png') {
+        throw new Error(`Unsupported guest clipboard image MIME type: ${String(payload.mimeType)}`);
+      }
+      if (payload.data.byteLength > MAX_GUEST_CLIPBOARD_IMAGE_BYTES) {
+        throw new GuestClipboardPayloadTooLargeError(
+          'Guest clipboard image exceeds 16 MiB limit',
+        );
+      }
+      if (!isValidPngBuffer(payload.data)) {
+        throw new Error('Invalid image/png signature');
+      }
+      const res = await fetch(`http://127.0.0.1:${this.launcherPort}/clipboard`, {
+        method: 'POST',
+        headers: this.launcherHeaders({ 'Content-Type': 'image/png' }),
+        body: new Uint8Array(payload.data),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.status === 413) {
+        throw new GuestClipboardPayloadTooLargeError(
+          'Guest clipboard image exceeds 16 MiB limit',
+        );
+      }
+      if (!res.ok) {
+        throw new Error(`Failed to set guest clipboard (${res.status})`);
+      }
+      return;
+    }
+    await this.setGuestClipboard(payload.text);
   }
 
   private async readAppIconViaExec(

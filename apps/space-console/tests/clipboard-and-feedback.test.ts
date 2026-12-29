@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { copyTextToClipboard } from '../src/lib/clipboard';
+import {
+  copyImageToClipboard,
+  copyTextToClipboard,
+  extractPastedImageBlob,
+  MAX_CLIPBOARD_IMAGE_BYTES,
+} from '../src/lib/clipboard';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = join(__dirname, '../src');
@@ -177,6 +182,94 @@ test('copyTextToClipboard returns false without throwing when both Clipboard API
   }
 });
 
+test('copyImageToClipboard writes image/png via navigator.clipboard.write and enforces 16 MiB cap', async () => {
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origClipboardItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
+  let writtenItems: unknown[] = [];
+
+  class FakeClipboardItem {
+    readonly items: Record<string, Blob>;
+    constructor(items: Record<string, Blob>) {
+      this.items = items;
+    }
+  }
+
+  Object.defineProperty(globalThis, 'ClipboardItem', {
+    configurable: true,
+    value: FakeClipboardItem,
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        write: async (items: unknown[]) => {
+          writtenItems = items;
+        },
+      },
+    },
+  });
+
+  try {
+    const emptyOk = await copyImageToClipboard(new Blob([], { type: 'image/png' }));
+    assert.equal(emptyOk, false);
+    assert.equal(writtenItems.length, 0);
+
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const ok = await copyImageToClipboard(pngBlob);
+    assert.equal(ok, true);
+    assert.equal(writtenItems.length, 1);
+    const writtenItem = writtenItems[0] as FakeClipboardItem;
+    assert.ok(writtenItem.items['image/png']);
+    assert.equal(writtenItem.items['image/png'].type, 'image/png');
+
+    const oversized = { size: MAX_CLIPBOARD_IMAGE_BYTES + 1, type: 'image/png' } as Blob;
+    const tooLargeOk = await copyImageToClipboard(oversized);
+    assert.equal(tooLargeOk, false);
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+    else delete (globalThis as Record<string, unknown>).navigator;
+    if (origClipboardItem) Object.defineProperty(globalThis, 'ClipboardItem', origClipboardItem);
+    else delete (globalThis as Record<string, unknown>).ClipboardItem;
+  }
+});
+
+test('extractPastedImageBlob prefers image/png over other image MIME types and ignores text-only clipboardData', () => {
+  const jpegBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' });
+  const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+
+  const mixedData = {
+    items: [
+      { kind: 'string', type: 'text/plain', getAsFile: () => null },
+      { kind: 'file', type: 'image/jpeg', getAsFile: () => jpegBlob },
+      { kind: 'file', type: 'image/png', getAsFile: () => pngBlob },
+    ],
+    files: [],
+  } as unknown as DataTransfer;
+  assert.equal(extractPastedImageBlob(mixedData), pngBlob);
+
+  const jpegOnly = {
+    items: [{ kind: 'file', type: 'image/jpeg', getAsFile: () => jpegBlob }],
+    files: [],
+  } as unknown as DataTransfer;
+  assert.equal(extractPastedImageBlob(jpegOnly), jpegBlob);
+
+  const textOnly = {
+    items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }],
+    files: [],
+  } as unknown as DataTransfer;
+  assert.equal(extractPastedImageBlob(textOnly), null);
+
+  // Security: reject image/svg+xml to prevent SVG script/foreignObject decoding inside canvas
+  const svgBlob = new Blob(['<svg xmlns="http://www.w3.org/2000/svg"></svg>'], {
+    type: 'image/svg+xml',
+  });
+  const svgOnly = {
+    items: [{ kind: 'file', type: 'image/svg+xml', getAsFile: () => svgBlob }],
+    files: [svgBlob],
+  } as unknown as DataTransfer;
+  assert.equal(extractPastedImageBlob(svgOnly), null);
+});
+
 test('all clipboard writes in space-console go through src/lib/clipboard.ts', () => {
   const files = walkSourceFiles(SRC_DIR);
   const normSrcDir = SRC_DIR.replace(/\\/g, '/');
@@ -185,7 +278,7 @@ test('all clipboard writes in space-console go through src/lib/clipboard.ts', ()
     const norm = file.replace(/\\/g, '/');
     if (norm.endsWith('/lib/clipboard.ts')) continue;
     const src = readFileSync(file, 'utf8');
-    if (/navigator\.clipboard\??\.writeText/.test(src)) {
+    if (/navigator\.clipboard\??\.write(?:Text)?\b/.test(src)) {
       offenders.push(norm.replace(`${normSrcDir}/`, ''));
     }
   }
@@ -248,32 +341,47 @@ test('WlandStage bridges guest clipboard reads through copyTextToClipboard and s
     'WlandStage must preserve onExplicitPaste listener',
   );
 
-  // Route all host clipboard writes through copyTextToClipboard (single-writer invariant)
+  // Route all host clipboard writes through lib/clipboard helpers (single-writer invariant)
   assert.match(
     stageSrc,
-    /import\s*\{\s*copyTextToClipboard\s*\}\s*from\s*'\.\/lib\/clipboard'/,
-    'WlandStage must import copyTextToClipboard from ./lib/clipboard',
+    /import\s*\{[\s\S]*\bcopyImageToClipboard\b[\s\S]*\bcopyTextToClipboard\b[\s\S]*\}\s*from\s*'\.\/lib\/clipboard'/,
+    'WlandStage must import copyImageToClipboard and copyTextToClipboard from ./lib/clipboard',
   );
   assert.match(
     stageSrc,
     /await copyTextToClipboard\(text\)/,
     'WlandStage must write guest clipboard text via copyTextToClipboard',
   );
+  assert.match(
+    stageSrc,
+    /await copyImageToClipboard\(blob\)/,
+    'WlandStage must write guest clipboard images via copyImageToClipboard',
+  );
   assert.doesNotMatch(
     stageSrc,
-    /navigator\.clipboard\??\.writeText/,
-    'WlandStage must not call navigator.clipboard.writeText directly',
+    /navigator\.clipboard\??\.write(?:Text)?\b/,
+    'WlandStage must not call navigator.clipboard.write/writeText directly',
   );
 
-  // Fetch /api/clipboard with cache: no-store and retry once on empty/unchanged text
+  // Fetch /api/clipboard with cache: no-store and Accept: image/png, application/json, and POST image/png on paste
   assert.match(
     stageSrc,
-    /hubFetch\('\/api\/clipboard',\s*\{\s*cache:\s*'no-store'\s*\}\)/,
-    'WlandStage must fetch /api/clipboard with cache: no-store',
+    /CLIPBOARD_ACCEPT_HEADER\s*=\s*'image\/png,\s*application\/json'/,
+    'WlandStage must negotiate image/png and application/json on /api/clipboard',
   );
   assert.match(
     stageSrc,
-    /attempt === 0 && \(!text \|\| text === lastSyncedGuestClipboard\)/,
+    /hubFetch\('\/api\/clipboard',\s*\{\s*cache:\s*'no-store',\s*headers:\s*\{\s*Accept:\s*CLIPBOARD_ACCEPT_HEADER\s*\},?\s*\}\)/,
+    'WlandStage must fetch /api/clipboard with cache: no-store and Accept header',
+  );
+  assert.match(
+    stageSrc,
+    /hubFetch\('\/api\/clipboard',\s*\{\s*method:\s*'POST',\s*headers:\s*\{\s*'Content-Type':\s*'image\/png'\s*\},\s*body:\s*pngBlob,?\s*\}\)/,
+    'WlandStage must upload pasted PNG images to POST /api/clipboard',
+  );
+  assert.match(
+    stageSrc,
+    /if \(attempt === 0 && unchanged\)/,
     'WlandStage must retry once when guest clipboard text is empty or unchanged',
   );
 
