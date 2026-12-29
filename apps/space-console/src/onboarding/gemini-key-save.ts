@@ -29,6 +29,8 @@ interface RunDirectWakeWithGeminiActivationOptions {
   reconfigureMode: boolean;
   geminiVoiceAlreadyReady: boolean;
   activeProviderConfigured: boolean;
+  spaceInitialized?: boolean;
+  ensureSpaceInitialized?: () => Promise<boolean>;
   onPrepareVoiceBootstrap?: (opts?: { silent?: boolean }) => void;
   onCancelVoiceBootstrapPrep?: () => void;
   onStartSaving: () => void;
@@ -93,6 +95,8 @@ export async function runDirectWakeWithGeminiActivation(
     reconfigureMode,
     geminiVoiceAlreadyReady,
     activeProviderConfigured,
+    spaceInitialized,
+    ensureSpaceInitialized,
     onPrepareVoiceBootstrap,
     onCancelVoiceBootstrapPrep,
     onStartSaving,
@@ -106,7 +110,10 @@ export async function runDirectWakeWithGeminiActivation(
     onProceed,
   } = options;
 
-  if (!geminiVoiceAlreadyReady || activeProviderConfigured) {
+  const needsGeminiActivation = geminiVoiceAlreadyReady && !activeProviderConfigured;
+  const needsSpaceInit = !reconfigureMode && !spaceInitialized && Boolean(ensureSpaceInitialized);
+
+  if (!needsGeminiActivation && !needsSpaceInit) {
     onProceed();
     return true;
   }
@@ -118,25 +125,38 @@ export async function runDirectWakeWithGeminiActivation(
 
   onStartSaving();
   try {
-    const probeRes = await fetchModels();
-    const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
-      probeRes.ok ? probeRes.models : [],
-    );
+    if (needsGeminiActivation) {
+      const probeRes = await fetchModels();
+      const { model: resolvedModel } = resolveGeminiModelFromDiscovered(
+        probeRes.ok ? probeRes.models : [],
+      );
 
-    const saveResult = await saveOnboardingGeminiKey(
-      resolvedModel,
-      fetchFn,
-      fallbackError,
-    );
-    if (!saveResult.ok) {
-      if (!reconfigureMode) {
-        onCancelVoiceBootstrapPrep?.();
+      const saveResult = await saveOnboardingGeminiKey(
+        resolvedModel,
+        fetchFn,
+        fallbackError,
+      );
+      if (!saveResult.ok) {
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
+        onError(saveResult.error, null);
+        return false;
       }
-      onError(saveResult.error, null);
-      return false;
+
+      await onActivated(resolvedModel);
     }
 
-    await onActivated(resolvedModel);
+    if (needsSpaceInit && ensureSpaceInitialized) {
+      const spaceReady = await ensureSpaceInitialized();
+      if (!spaceReady) {
+        if (!reconfigureMode) {
+          onCancelVoiceBootstrapPrep?.();
+        }
+        return false;
+      }
+    }
+
     onProceed();
     return true;
   } catch {
