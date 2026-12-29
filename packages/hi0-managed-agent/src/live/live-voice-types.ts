@@ -364,6 +364,7 @@ export interface GeminiLiveDuplexTransportOptions {
     interactionId: string;
     model: string;
     voice: string;
+    handshakeEpoch: number;
     announcePrompt?: string;
   }) => void;
 }
