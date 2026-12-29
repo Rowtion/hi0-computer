@@ -1077,7 +1077,7 @@ export abstract class BaseHttpGuestVmDriver {
     return join(this.getLauncherSecretDirPath(), 'token');
   }
 
-  protected writeLauncherSecretFile(): string {
+  protected ensureLauncherSecretDir(): string {
     const secretDir = this.getLauncherSecretDirPath();
     mkdirSync(secretDir, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') {
@@ -1087,6 +1087,11 @@ export abstract class BaseHttpGuestVmDriver {
         // Non-fatal on filesystems that disallow chmod
       }
     }
+    return secretDir;
+  }
+
+  protected writeLauncherSecretFile(): string {
+    const secretDir = this.ensureLauncherSecretDir();
     const secretFile = this.getLauncherSecretFilePath();
     if (this.launcherToken) {
       writeFileSync(secretFile, `${this.launcherToken}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -4497,7 +4502,10 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     return result;
   }
 
-  buildContainerRunArgs(imageOverride?: string): string[] {
+  private buildContainerCreationArgs(
+    subcommand: readonly string[],
+    imageOverride?: string,
+  ): string[] {
     const launcherSecretDir = this.launcherToken ? this.getLauncherSecretDirPath() : null;
     const coreMountPaths: Array<[string, string]> = [
       ['workspaceDir', this.workspaceDir],
@@ -4516,8 +4524,7 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     }
 
     const args = [
-      'run',
-      '-d',
+      ...subcommand,
       '--name',
       this.vmName,
       '--cap-add',
@@ -4556,6 +4563,14 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
     }
     args.push(imageOverride ?? this.activeImageOverride ?? this.image);
     return args;
+  }
+
+  buildContainerRunArgs(imageOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['run', '-d'], imageOverride);
+  }
+
+  buildContainerCreateArgs(imageOverride?: string): string[] {
+    return this.buildContainerCreationArgs(['create'], imageOverride);
   }
 
   private getSnapshotImageRef(snapshotId: string): string {
@@ -4709,7 +4724,19 @@ export class AppleContainerVmDriver extends BaseOciContainerVmDriver {
             await removeRollbackImage();
           }
         } else {
-          await removeRollbackImage();
+          try {
+            if (this.launcherToken) {
+              this.ensureLauncherSecretDir();
+            }
+            const rollbackFingerprint = this.computeContainerConfigFingerprint();
+            await this.execContainerCli(this.buildContainerCreateArgs(rollbackImageRef), 60_000);
+            this.writePersistedContainerConfigFingerprint(rollbackFingerprint);
+            this.invalidateContainerStateCache();
+            await removeRollbackImage();
+          } catch {
+            this.clearPersistedContainerConfigFingerprint();
+            this.invalidateProbeCache();
+          }
         }
       }
     };
