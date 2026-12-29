@@ -2782,6 +2782,71 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
   }
 });
 
+test('CodeModeDispatcher 15-call 0ms-spaced JS burst after warmup reuses standby workers with distinct PIDs and clean idle decay', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst15-'));
+  const dispatcher = new CodeModeDispatcher(
+    (runnerPyCode) => ({
+      command: 'python3',
+      args: ['-u', '-c', runnerPyCode],
+      env: {
+        ...process.env,
+        HI0_NODE_STANDBY_POOL_SIZE: '3',
+        HI0_NODE_STANDBY_BURST_POOL_SIZE: '8',
+        HI0_NODE_STANDBY_IDLE_DECAY_SEC: '0.6',
+      },
+    }),
+    { idleTimeoutMs: 60_000 },
+  );
+  try {
+    // Do NOT manually sleep/poll for standby workers: warmup() must wait for baseline Node readiness
+    await dispatcher.warmup();
+
+    const burstPids = new Set<number>();
+    let standbyScriptPath = '';
+    for (let i = 0; i < 15; i += 1) {
+      const res = await dispatcher.execute({
+        language: 'javascript',
+        cwd: tmp,
+        timeoutMs: 15_000,
+        code: `console.log('burst15-${i}'); return { i: ${i}, pid: process.pid, argv1: process.argv[1] };`,
+        onRpcCall: async (req) => ({ id: req.id, ok: true, data: {} }),
+      });
+      assert.equal(res.ok, true, `Burst call ${i} failed: ${res.stderrTail}`);
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.stdoutTail.trim(), `burst15-${i}`);
+      assert.doesNotMatch(res.stdoutTail, /__HI0_STANDBY_READY__/);
+      const data = res.result as { i: number; pid: number; argv1: string };
+      assert.equal(data.i, i);
+      assert.match(
+        data.argv1,
+        /standby_node\.mjs$/,
+        `Expected burst call ${i} to reuse a Node standby worker, got ${data.argv1}`,
+      );
+      if (!standbyScriptPath) standbyScriptPath = data.argv1;
+      burstPids.add(data.pid);
+    }
+    assert.equal(burstPids.size, 15, 'All 15 back-to-back JS burst calls must execute in distinct OS processes');
+
+    if (process.platform !== 'win32') {
+      let decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
+      const decayDeadline = Date.now() + 4_000;
+      while (Date.now() < decayDeadline) {
+        decayedCount = listStandbyWorkerPids(standbyScriptPath).length;
+        if (decayedCount === 3) break;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      assert.equal(
+        decayedCount,
+        3,
+        `Expected idle standby pool to decay back to baseline 3 workers, found ${decayedCount}`,
+      );
+    }
+  } finally {
+    dispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('CodeModeDispatcher creates 0o700 NODE_COMPILE_CACHE inside tpl_dir and removes it on close()', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-cache-'));
   const dispatcher = new CodeModeDispatcher(localPythonSpawnSpec, { idleTimeoutMs: 60_000 });
