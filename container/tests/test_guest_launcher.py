@@ -5941,6 +5941,149 @@ print(json.dumps({{"loaded": loaded, "has_handler": hasattr(auth_proxy, "AuthPro
             server.server_close()
             echo_srv.close()
 
+    def test_set_clipboard_normal_real_pipe_and_empty_string(self) -> None:
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+        out_path = os.path.join(self.tmp.name, "clipboard_out.bin")
+
+        def _spawn_reader(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; "
+                        "data = sys.stdin.buffer.read(); "
+                        "open(sys.argv[1], 'wb').write(data)"
+                    ),
+                    out_path,
+                ],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        large_text = "é" * (128 * 1024)  # 256 KiB UTF-8 (> 64 KiB pipe buffer)
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_reader):
+                res = guest_launcher.set_clipboard(large_text, timeout=2.5)
+                self.assertEqual(
+                    res, {"ok": True, "bytes": len(large_text.encode("utf-8"))}
+                )
+                proc_large = spawned[-1]
+                self.assertIsNotNone(proc_large.stdin)
+                assert proc_large.stdin is not None
+                self.assertTrue(proc_large.stdin.closed)
+                self.assertIn(proc_large, guest_launcher.RETIRED_PROCS)
+                self.assertEqual(proc_large.wait(timeout=5.0), 0)
+                with open(out_path, "rb") as f:
+                    self.assertEqual(f.read(), large_text.encode("utf-8"))
+
+                res_empty = guest_launcher.set_clipboard("", timeout=2.5)
+                self.assertEqual(res_empty, {"ok": True, "bytes": 0})
+                proc_empty = spawned[-1]
+                self.assertIsNotNone(proc_empty.stdin)
+                assert proc_empty.stdin is not None
+                self.assertTrue(proc_empty.stdin.closed)
+                self.assertIn(proc_empty, guest_launcher.RETIRED_PROCS)
+                self.assertEqual(proc_empty.wait(timeout=5.0), 0)
+                with open(out_path, "rb") as f:
+                    self.assertEqual(f.read(), b"")
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_set_clipboard_stalled_pipe_times_out_and_cleans_up(self) -> None:
+        import time
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_stalled(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        payload = "x" * (256 * 1024)  # > 64 KiB Linux pipe buffer
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_stalled):
+                started = time.monotonic()
+                res = guest_launcher.set_clipboard(payload, timeout=0.2)
+                elapsed = time.monotonic() - started
+
+            self.assertFalse(res["ok"])
+            self.assertIn("timed out", str(res.get("error", "")).lower())
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.assertIsNotNone(proc.stdin)
+            assert proc.stdin is not None
+            self.assertTrue(proc.stdin.closed)
+            self.assertIsNotNone(proc.poll())
+            self.assertIn(proc, guest_launcher.RETIRED_PROCS)
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
+    def test_set_clipboard_broken_pipe_closes_stdin_terminates_and_retires_proc(
+        self,
+    ) -> None:
+        # 1. Mocked BrokenPipeError where stdin.close() also raises OSError:
+        # close error must be suppressed and not mask the write error.
+        fake_proc = mock.MagicMock()
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.stdin.write.side_effect = BrokenPipeError("broken pipe during write")
+        fake_proc.stdin.close.side_effect = OSError("close failed")
+        fake_proc.poll.return_value = None
+
+        with mock.patch.object(subprocess, "Popen", return_value=fake_proc):
+            res = guest_launcher.set_clipboard("hello", timeout=1.0)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("broken pipe during write", str(res.get("error", "")))
+        fake_proc.stdin.close.assert_called_once()
+        fake_proc.terminate.assert_called_once()
+        self.assertIn(fake_proc, guest_launcher.RETIRED_PROCS)
+
+        # 2. Real pipe whose reader exits immediately without draining stdin.
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _spawn_early_exit(cmd, **kwargs):
+            self.assertEqual(cmd, ["wl-copy"])
+            proc = real_popen(
+                [sys.executable, "-c", "import sys; sys.exit(1)"],
+                **kwargs,
+            )
+            spawned.append(proc)
+            return proc
+
+        try:
+            with mock.patch.object(subprocess, "Popen", side_effect=_spawn_early_exit):
+                res_real = guest_launcher.set_clipboard("y" * (256 * 1024), timeout=2.0)
+            self.assertFalse(res_real["ok"])
+            self.assertEqual(len(spawned), 1)
+            proc = spawned[0]
+            self.assertIsNotNone(proc.stdin)
+            assert proc.stdin is not None
+            self.assertTrue(proc.stdin.closed)
+            self.assertIn(proc, guest_launcher.RETIRED_PROCS)
+            proc.wait(timeout=2.0)
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
