@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { inflateRawSync } from 'node:zlib';
 import { ArtifactBackendSupervisor } from '../src/artifacts/artifact-backend-supervisor.js';
-import { buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
+import { ArtifactService, buildZipArchive, renderUrlQrSvg } from '../src/artifacts/index.js';
 import { createHubServer } from '../src/server.js';
 
 test('Unified Artifact Platform e2e: isolated preview runtime, PageToken auth, DB/Assets/Export/LAN Share, and external+builtin MCP tools (VM offline)', async () => {
@@ -363,4 +363,176 @@ test('Pure-Node ZIP builder and QR SVG encoder produce valid output with zero ex
   const svg = renderUrlQrSvg('http://192.168.1.42:54321/s/abcdef1234567890/');
   assert.match(svg, /^<svg[^>]+viewBox="0 0 \d+ \d+"[^>]*>[\s\S]*<path d="M/);
   assert.match(svg, /<\/svg>$/);
+});
+
+test('ArtifactHttpController enforces strict CSP on active SVG and XML artifact responses while preserving HTML CSP', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'hi0-art-csp-'));
+  const hub = await createHubServer({
+    port: 0,
+    workspaceDir: wsDir,
+    initialControlState: 'AGENT_CONTROL',
+  });
+
+  const httpGetRaw = (
+    targetUrl: string,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<{
+    status: number;
+    headers: Record<string, string | string[] | undefined>;
+    body: string;
+  }> =>
+    new Promise((resolve, reject) => {
+      const parsed = new URL(targetUrl);
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: parsed.port,
+          path: parsed.pathname + parsed.search,
+          method: 'GET',
+          headers: {
+            Host: parsed.host,
+            ...extraHeaders,
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          );
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    const pub = await hub.runMcpTool(
+      'hi0_artifact_publish',
+      {
+        title: 'CSP Header Verification Artifact',
+        html: '<!doctype html><html><body><img src="./diagram.svg" alt="diagram" /></body></html>',
+        files: {
+          'diagram.svg': '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:red}</style><rect width="10" height="10"/></svg>',
+          'data.xml': '<?xml version="1.0" encoding="UTF-8"?><root>ok</root>',
+          'notes.txt': 'plain text asset',
+        },
+      },
+      { client: 'hi0-builtin', trustedInternalAdmin: true },
+    );
+    assert.equal(pub.ok, true);
+    const pubData = pub.data as { id: string; url: string };
+    const artifactOrigin = new URL(pubData.url).origin;
+    const expectedActiveCsp =
+      `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' ${artifactOrigin} data: blob:; font-src 'self' ${artifactOrigin} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*`;
+
+    // 1. SVG navigation & inline <img> fetch both return image/svg+xml with strict script/egress-blocking CSP
+    const svgNavRes = await httpGetRaw(`${pubData.url}diagram.svg`, { 'Sec-Fetch-Mode': 'navigate' });
+    assert.equal(svgNavRes.status, 200);
+    assert.equal(svgNavRes.headers['content-type'], 'image/svg+xml');
+    assert.equal(svgNavRes.headers['content-security-policy'], expectedActiveCsp);
+
+    const svgImgRes = await httpGetRaw(`${pubData.url}diagram.svg`, { 'Sec-Fetch-Mode': 'no-cors' });
+    assert.equal(svgImgRes.status, 200);
+    assert.equal(svgImgRes.headers['content-type'], 'image/svg+xml');
+    assert.equal(svgImgRes.headers['content-security-policy'], expectedActiveCsp);
+
+    // 2. XML navigation returns application/xml with strict script/egress-blocking CSP
+    const xmlNavRes = await httpGetRaw(`${pubData.url}data.xml`, { 'Sec-Fetch-Mode': 'navigate' });
+    assert.equal(xmlNavRes.status, 200);
+    assert.equal(xmlNavRes.headers['content-type'], 'application/xml; charset=utf-8');
+    assert.equal(xmlNavRes.headers['content-security-policy'], expectedActiveCsp);
+
+    // 3. Entry HTML retains interactive artifact CSP and Permissions-Policy
+    const htmlNavRes = await httpGetRaw(pubData.url, { 'Sec-Fetch-Mode': 'navigate' });
+    assert.equal(htmlNavRes.status, 200);
+    assert.equal(htmlNavRes.headers['content-type'], 'text/html; charset=utf-8');
+    const htmlCsp = String(htmlNavRes.headers['content-security-policy'] ?? '');
+    assert.match(htmlCsp, /script-src 'unsafe-inline' 'wasm-unsafe-eval'/);
+    assert.match(htmlCsp, /worker-src/);
+    assert.match(htmlCsp, /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
+    assert.match(String(htmlNavRes.headers['permissions-policy'] ?? ''), /fullscreen=/);
+
+    // 4. Plain non-HTML, non-XML static file omits CSP when no extra frame ancestors are configured
+    const txtRes = await httpGetRaw(`${pubData.url}notes.txt`);
+    assert.equal(txtRes.status, 200);
+    assert.equal(txtRes.headers['content-type'], 'text/plain; charset=utf-8');
+    assert.equal(txtRes.headers['content-security-policy'], undefined);
+  } finally {
+    await hub.close();
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactHttpController applies configured extra frame-ancestors to active SVG/XML and non-HTML static files', async () => {
+  const spaceDir = mkdtempSync(join(tmpdir(), 'hi0-art-ancestors-'));
+  let extraAncestors: string[] = [];
+  let serverPort = 0;
+
+  const service = new ArtifactService({
+    getSpaceDir: () => spaceDir,
+    getPreviewOrigin: () => `http://127.0.0.1:${serverPort}`,
+    getTheme: () => 'dark',
+    getAllowedFrameAncestors: () => extraAncestors,
+  });
+
+  const server = createHttpServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? `127.0.0.1:${serverPort}`}`);
+    if (!service.handlePreviewHttp(req, res, url)) {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  serverPort = (server.address() as net.AddressInfo).port;
+
+  try {
+    const pub = await service.publish({
+      title: 'Frame Ancestor Verification',
+      html: '<!doctype html><html><body>ok</body></html>',
+      files: {
+        'icon.svg': '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>',
+        'feed.xml': '<?xml version="1.0"?><feed/>',
+        'readme.txt': 'hello',
+      },
+    });
+    const base = `http://127.0.0.1:${serverPort}/a/${pub.artifact.id}`;
+
+    // Without extra ancestors: plain text omits CSP
+    const txtNoExtra = await fetch(`${base}/readme.txt`);
+    assert.equal(txtNoExtra.status, 200);
+    assert.equal(txtNoExtra.headers.get('content-security-policy'), null);
+
+    // With extra ancestors: SVG/XML keep strict CSP + extra ancestor, and plain text gets frame-ancestors
+    extraAncestors = ['https://claude.ai'];
+    const expectedAncestors = "'self' http://127.0.0.1:* http://localhost:* https://claude.ai";
+    const expectedOriginSrc = `'self' http://127.0.0.1:${serverPort}`;
+    const expectedActiveCsp =
+      `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${expectedOriginSrc} data: blob:; font-src ${expectedOriginSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${expectedAncestors}`;
+
+    const svgRes = await fetch(`${base}/icon.svg`);
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
+    assert.equal(svgRes.headers.get('content-security-policy'), expectedActiveCsp);
+
+    const xmlRes = await fetch(`${base}/feed.xml`);
+    assert.equal(xmlRes.status, 200);
+    assert.equal(xmlRes.headers.get('content-type'), 'application/xml; charset=utf-8');
+    assert.equal(xmlRes.headers.get('content-security-policy'), expectedActiveCsp);
+
+    const txtWithExtra = await fetch(`${base}/readme.txt`);
+    assert.equal(txtWithExtra.status, 200);
+    assert.equal(
+      txtWithExtra.headers.get('content-security-policy'),
+      `frame-ancestors ${expectedAncestors}`,
+    );
+  } finally {
+    await service.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(spaceDir, { recursive: true, force: true });
+  }
 });
