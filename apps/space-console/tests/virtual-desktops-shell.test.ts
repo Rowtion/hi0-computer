@@ -120,8 +120,21 @@ test('Hi0ShellRail supports Outlined form, right edge, split layout, and defense
   assert.doesNotMatch(html, /evil\.test/i);
 });
 
-test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders semantic Agent-Task tabs + Option A Execution Flow & Mission Control triggers', async () => {
+test('Hi0WorkspaceStrip renders serene idle Dynamic Island + left switcher orb on Home, hides when visible=false, and morphs on active tasks', async () => {
   const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+
+  const hiddenHtml = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: false,
+      activeDesktopId: 'home',
+      taskDesktops: [],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+  assert.equal(hiddenHtml, '', 'Top Dynamic Island must stay hidden when visible=false');
 
   const idleHtml = renderToStaticMarkup(
     React.createElement(Hi0WorkspaceStrip, {
@@ -134,7 +147,11 @@ test('Hi0WorkspaceStrip hides when idle, stays strictly centered, and renders se
       onCloseTaskDesktop: () => undefined,
     }),
   );
-  assert.equal(idleHtml, '', 'Top agent-spaces bar must stay hidden when idle on Home');
+  assert.match(idleHtml, /data-workspace-strip="true"/);
+  assert.match(idleHtml, /data-serene="true"/);
+  assert.match(idleHtml, /data-state="ready"/);
+  assert.match(idleHtml, /data-mission-control-trigger="true"/);
+  assert.match(idleHtml, /data-execution-flow-trigger="true"/);
 
   const runningTask = makeTaskDesktop({
     id: 'task_run',

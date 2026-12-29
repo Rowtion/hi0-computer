@@ -229,10 +229,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const [confirmCloseSessionId, setConfirmCloseSessionId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const hasMainActive = Boolean(mainRunningTask && isRunningOrWaitingStatus(mainRunningTask.status));
-  const hasDynamicDesktops =
-    taskDesktops.length > 0 || externalDesktops.length > 0 || hasMainActive;
-
   const flowPool = useMemo(() => {
     const out: ManagedSessionSummary[] = [...taskDesktops];
     if (mainRunningTask && !out.some((s) => s.id === mainRunningTask.id)) {
@@ -268,12 +264,12 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [activeDesktopId, externalDesktops],
   );
 
-  // Auto-close expanded island only when no spaces remain
+  // Auto-close expanded island when hidden
   useEffect(() => {
-    if (!hasDynamicDesktops && flowPopoverOpen) {
+    if (!visible && flowPopoverOpen) {
       setFlowPopoverOpen(false);
     }
-  }, [flowPopoverOpen, hasDynamicDesktops]);
+  }, [flowPopoverOpen, visible]);
 
   // Live 1s elapsed clock ONLY while expanded or overview is open and tasks are running
   useEffect(() => {
@@ -307,7 +303,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
   // Ctrl+ArrowUp toggles macOS Mission Control Spaces Overview
   useEffect(() => {
-    if (!visible || receded || !hasDynamicDesktops) return;
+    if (!visible || receded) return;
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === 'ArrowUp') {
         if (shouldYieldGlobalShortcut(ev)) return;
@@ -319,7 +315,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasDynamicDesktops, receded, visible]);
+  }, [receded, visible]);
 
   useEscapeLayer(
     !receded && (overviewOpen || flowPopoverOpen || Boolean(confirmCloseSessionId)),
@@ -369,7 +365,6 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
   const anyTopPopoverOpen = Boolean(
     visible &&
       !receded &&
-      hasDynamicDesktops &&
       (effectiveFlowPopoverOpen || effectiveConfirmTargetTask || effectiveOverviewOpen),
   );
 
@@ -387,7 +382,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [],
   );
 
-  if (!visible || !hasDynamicDesktops) return null;
+  if (!visible) return null;
 
   const homeActive = activeDesktopId === 'home';
   const flowStatus = resolvedFlowTask
@@ -413,15 +408,19 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     resolvedFlowTask && isFlowActive
       ? resolveLiveTaskPhaseLabel(flowStreaming, flowHeartbeat, translate)
       : '';
+  const isEmptyIdleHome =
+    !isFlowActive && taskDesktops.length === 0 && externalDesktops.length === 0;
   const flowPillLabel = activeExternalDesktop
     ? activeExternalDesktop.status === 'running'
       ? translate('workspaceStrip.runningLabel')
       : translate('workspaceStrip.flowIdleLabel')
-    : flowStatus
-      ? isFlowActive
-        ? flowPhaseLabel
-        : flowStatus.shortLabel
-      : translate('workspaceStrip.flowIdleLabel');
+    : isEmptyIdleHome
+      ? t('drawer.state.hi0Ready')
+      : flowStatus
+        ? isFlowActive
+          ? flowPhaseLabel
+          : flowStatus.shortLabel
+        : t('drawer.state.hi0Ready');
   const flowStartedAt = flowStreaming?.startedAt || resolvedFlowTask?.updatedAt || nowMs;
   const flowElapsedMs = Math.max(flowHeartbeat?.elapsedMs ?? 0, nowMs - flowStartedAt);
   const flowSteps = isFlowActive
