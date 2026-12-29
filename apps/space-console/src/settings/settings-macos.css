@@ -1793,3 +1793,45 @@
   line-height: 1.45;
   color: var(--md-sys-color-tertiary);
 }
+
+/* Outbound Proxy action bar & inline test status (NetworkSettingsSection) */
+.hi0-macset__proxy-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.hi0-macset__proxy-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.hi0-macset__proxy-status--ok {
+  color: var(--md-sys-color-secondary);
+}
+
+.hi0-macset__proxy-status--error {
+  color: var(--md-sys-color-error);
+}
+
+.hi0-macset__proxy-status-icon {
+  flex-shrink: 0;
+}
+
+.hi0-macset__proxy-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+

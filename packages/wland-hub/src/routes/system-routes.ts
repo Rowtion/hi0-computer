@@ -22,12 +22,23 @@ import type { MacAppUpdater } from '../app-updater.js';
 import type { DevPortProxyManager } from '../dev-port-proxy.js';
 import type { HostEgressProxy } from '../egress-proxy.js';
 import { runDoctor, type DoctorReport, type Hi0CliDeps } from '../hi0-cli.js';
-import type {
-  NetworkEgressApplyStatus,
-  NetworkEgressMode,
-  NetworkEgressPolicy,
+import {
+  normalizeAllowedDomains,
+  normalizeNetworkEgressMode,
+  type NetworkEgressApplyStatus,
+  type NetworkEgressMode,
+  type NetworkEgressPolicy,
 } from '../network-egress.js';
 import { openExternalUrlOnHost, resolvePlatformLogsDir } from '../platform.js';
+import {
+  DEFAULT_PROXY_BYPASS,
+  redactProxyCredentials,
+  testProxyConnection,
+  validateProxyUrl,
+  type ProxyConnectionTestResult,
+  type RuntimeProxyMode,
+  type TestProxyConnectionOptions,
+} from '../proxy-fetch.js';
 import { redactSecretText, redactStructuredValue } from '../redaction.js';
 import type { RuntimeBootstrapManager } from '../runtime-bootstrap.js';
 import type { ShadowCompositor } from '../shadow-compositor.js';
@@ -385,6 +396,9 @@ export interface SystemPreferences {
     allowedDomains: string[];
     followHostProxy: boolean;
     cnMirror: boolean;
+    proxyMode?: RuntimeProxyMode;
+    proxyUrl?: string;
+    proxyBypass?: string;
   };
   scenes: OnboardingSceneId[];
   wallpaper?: SharedWallpaperState | null;
@@ -401,6 +415,72 @@ export interface SystemPreferences {
       placement: 'top' | 'bottom';
     };
   } | null;
+}
+
+export function normalizeNetworkPrefs(
+  value: unknown,
+  fallback: SystemPreferences['network'],
+): SystemPreferences['network'] {
+  if (!value || typeof value !== 'object') {
+    const fallbackProxyMode: RuntimeProxyMode =
+      fallback.proxyMode === 'custom' || fallback.proxyMode === 'off' || fallback.proxyMode === 'system'
+        ? fallback.proxyMode
+        : 'system';
+    return {
+      ...fallback,
+      allowedDomains: [...fallback.allowedDomains],
+      proxyMode: fallbackProxyMode,
+      proxyUrl: typeof fallback.proxyUrl === 'string' ? fallback.proxyUrl.trim() : '',
+      proxyBypass:
+        typeof fallback.proxyBypass === 'string'
+          ? fallback.proxyBypass.trim()
+          : DEFAULT_PROXY_BYPASS,
+    };
+  }
+  const raw = value as Record<string, unknown>;
+  const hasExplicitProxyMode =
+    raw.proxyMode === 'system' || raw.proxyMode === 'custom' || raw.proxyMode === 'off';
+  const fallbackProxyMode: RuntimeProxyMode =
+    fallback.proxyMode === 'custom' || fallback.proxyMode === 'off' || fallback.proxyMode === 'system'
+      ? fallback.proxyMode
+      : 'system';
+  const proxyMode: RuntimeProxyMode = hasExplicitProxyMode
+    ? (raw.proxyMode as RuntimeProxyMode)
+    : typeof raw.followHostProxy === 'boolean' && fallback.proxyMode === undefined
+      ? raw.followHostProxy
+        ? 'system'
+        : 'off'
+      : fallbackProxyMode;
+  const followHostProxy = hasExplicitProxyMode
+    ? proxyMode === 'system'
+    : typeof raw.followHostProxy === 'boolean'
+      ? raw.followHostProxy
+      : fallback.followHostProxy;
+  const proxyUrl =
+    typeof raw.proxyUrl === 'string'
+      ? raw.proxyUrl.trim()
+      : typeof fallback.proxyUrl === 'string'
+        ? fallback.proxyUrl.trim()
+        : '';
+  const proxyBypass =
+    typeof raw.proxyBypass === 'string'
+      ? raw.proxyBypass.trim()
+      : typeof fallback.proxyBypass === 'string'
+        ? fallback.proxyBypass.trim()
+        : DEFAULT_PROXY_BYPASS;
+
+  return {
+    mode: normalizeNetworkEgressMode(raw.mode, fallback.mode),
+    allowedDomains:
+      raw.allowedDomains !== undefined
+        ? normalizeAllowedDomains(raw.allowedDomains)
+        : [...fallback.allowedDomains],
+    followHostProxy,
+    cnMirror: typeof raw.cnMirror === 'boolean' ? raw.cnMirror : fallback.cnMirror,
+    proxyMode,
+    proxyUrl,
+    proxyBypass,
+  };
 }
 
 export async function saveCustomWallpaperFromBuffer(
@@ -495,6 +575,7 @@ export function createSystemRouteHandler(deps: {
   getLastEgressStatus: () => NetworkEgressApplyStatus;
   isQuotaRestartRequired: () => boolean;
   applyAndRecordEgressPolicy: (policy: NetworkEgressPolicy) => Promise<NetworkEgressApplyStatus>;
+  testProxyConnection?: (opts: TestProxyConnectionOptions) => Promise<ProxyConnectionTestResult>;
   buildUninstallerDeps: () => UninstallerDeps;
   abortActiveCodeModeRuns: () => void;
   setCurrentSpaceState: (next: SpaceState) => void;
@@ -1234,6 +1315,27 @@ export function createSystemRouteHandler(deps: {
           : currentPrefs.resourceQuota.memoryGb;
 
       const nextNetwork = deps.normalizeNetworkPrefs(body.network, currentPrefs.network);
+      const rawNetwork =
+        body.network && typeof body.network === 'object' && !Array.isArray(body.network)
+          ? (body.network as Record<string, unknown>)
+          : null;
+      const proxyFieldTouched = Boolean(
+        rawNetwork &&
+          (rawNetwork.proxyMode !== undefined ||
+            rawNetwork.proxyUrl !== undefined ||
+            rawNetwork.proxyBypass !== undefined),
+      );
+      if (proxyFieldTouched && nextNetwork.proxyMode === 'custom') {
+        const validation = validateProxyUrl(nextNetwork.proxyUrl ?? '');
+        if (!validation.ok) {
+          deps.sendJson(res, 400, {
+            ok: false,
+            error: redactProxyCredentials(validation.message),
+            category: validation.category,
+          });
+          return true;
+        }
+      }
       const networkChanged =
         nextNetwork.mode !== currentPrefs.network.mode ||
         nextNetwork.allowedDomains.join(',') !== currentPrefs.network.allowedDomains.join(',');
@@ -1301,6 +1403,43 @@ export function createSystemRouteHandler(deps: {
           hostCpuCores: deps.hostCpuCores,
           hostMemoryGb: deps.hostMemoryGb,
         },
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/system/network/proxy-test') {
+      const body = (await deps.readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
+      const savedNetwork = deps.getSystemPreferences().network;
+      const rawMode = body.proxyMode;
+      const mode: RuntimeProxyMode =
+        rawMode === 'system' || rawMode === 'custom' || rawMode === 'off'
+          ? rawMode
+          : savedNetwork.proxyMode === 'custom' ||
+              savedNetwork.proxyMode === 'off' ||
+              savedNetwork.proxyMode === 'system'
+            ? savedNetwork.proxyMode
+            : 'system';
+      const proxyUrl =
+        typeof body.proxyUrl === 'string' ? body.proxyUrl.trim() : (savedNetwork.proxyUrl ?? '');
+      const bypass =
+        typeof body.proxyBypass === 'string'
+          ? body.proxyBypass.trim()
+          : (savedNetwork.proxyBypass ?? DEFAULT_PROXY_BYPASS);
+      const targetUrl =
+        typeof body.targetUrl === 'string' && body.targetUrl.trim()
+          ? body.targetUrl.trim()
+          : undefined;
+      const runProxyTest = deps.testProxyConnection ?? testProxyConnection;
+      const result = await runProxyTest({
+        mode,
+        proxyUrl,
+        bypass,
+        targetUrl,
+      });
+      deps.sendJson(res, 200, {
+        ...result,
+        ...(result.message ? { message: redactProxyCredentials(result.message) } : {}),
+        ...(result.detail ? { detail: redactProxyCredentials(result.detail) } : {}),
       });
       return true;
     }

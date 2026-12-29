@@ -8,6 +8,190 @@ import WebSocket, { type ClientOptions } from 'ws';
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_FOLLOW_REDIRECTS = 20;
 
+export type RuntimeProxyMode = 'system' | 'custom' | 'off';
+
+export interface RuntimeProxyConfig {
+  mode: RuntimeProxyMode;
+  proxyUrl?: string;
+  bypass?: string;
+}
+
+export const DEFAULT_PROXY_BYPASS = 'localhost, 127.0.0.1, ::1';
+const PROXY_TEST_TIMEOUT_MS = 8_000;
+const DEFAULT_PROXY_TEST_TARGET_URL = 'https://www.gstatic.com/generate_204';
+
+type ProxyTestErrorCategory =
+  | 'invalid_url'
+  | 'unsupported_scheme'
+  | 'auth_failed'
+  | 'timeout'
+  | 'unreachable'
+  | 'proxy_error';
+
+export interface ProxyConnectionTestResult {
+  ok: boolean;
+  mode: RuntimeProxyMode;
+  usedProxy: boolean;
+  latencyMs: number;
+  proxyHost?: string | null;
+  statusCode?: number;
+  category?: ProxyTestErrorCategory;
+  message?: string;
+  detail?: string;
+}
+
+export type ProxyUrlValidationResult =
+  | {
+      ok: true;
+      normalizedUrl: string;
+      proxyHost: string;
+      parsed: URL;
+    }
+  | {
+      ok: false;
+      category: 'invalid_url' | 'unsupported_scheme';
+      message: string;
+    };
+
+let activeRuntimeProxyConfig: RuntimeProxyConfig = {
+  mode: 'system',
+  proxyUrl: '',
+  bypass: DEFAULT_PROXY_BYPASS,
+};
+
+const registeredProxyAgentPools = new Set<WeakRef<Map<string, http.Agent>>>();
+
+function registerProxyAgentPool(pool: Map<string, http.Agent>): void {
+  registeredProxyAgentPools.add(new WeakRef(pool));
+}
+
+/**
+ * Destroys and clears all pooled keep-alive proxy agents across active proxy-aware fetch instances.
+ */
+export function clearPooledProxyAgents(): void {
+  for (const ref of registeredProxyAgentPools) {
+    const pool = ref.deref();
+    if (!pool) {
+      registeredProxyAgentPools.delete(ref);
+      continue;
+    }
+    for (const agent of pool.values()) {
+      try {
+        agent.destroy();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    pool.clear();
+  }
+}
+
+/**
+ * Updates the live runtime proxy configuration used by `proxyFetch` and `createProxyAwareWebSocket`.
+ * Destroys and clears pooled keep-alive proxy agents whenever the effective proxy configuration changes.
+ */
+export function setRuntimeProxyConfig(config: RuntimeProxyConfig): void {
+  const next: RuntimeProxyConfig = {
+    mode:
+      config.mode === 'custom' || config.mode === 'off' || config.mode === 'system'
+        ? config.mode
+        : 'system',
+    proxyUrl: typeof config.proxyUrl === 'string' ? config.proxyUrl.trim() : '',
+    bypass:
+      typeof config.bypass === 'string' ? config.bypass.trim() : DEFAULT_PROXY_BYPASS,
+  };
+  const changed =
+    next.mode !== activeRuntimeProxyConfig.mode ||
+    next.proxyUrl !== activeRuntimeProxyConfig.proxyUrl ||
+    next.bypass !== activeRuntimeProxyConfig.bypass;
+  activeRuntimeProxyConfig = next;
+  if (changed) {
+    clearPooledProxyAgents();
+  }
+}
+
+/**
+ * Returns the active live runtime proxy configuration.
+ */
+export function getRuntimeProxyConfig(): RuntimeProxyConfig {
+  return { ...activeRuntimeProxyConfig };
+}
+
+/**
+ * Strips embedded credentials (`user:pass@`) from URLs in error messages and logs so raw proxy
+ * passwords are never logged or returned to clients.
+ */
+export function redactProxyCredentials(text: string): string {
+  if (!text) return text;
+  return text.replace(
+    /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:?#]+(?::[^\s/@?#]*)?)@/gi,
+    '$1***@',
+  );
+}
+
+/**
+ * Validates a user-supplied custom proxy URL. Only `http://` and `https://` schemes are accepted.
+ */
+export function validateProxyUrl(raw: string): ProxyUrlValidationResult {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) {
+    return {
+      ok: false,
+      category: 'invalid_url',
+      message: 'Enter a proxy URL starting with http:// or https://.',
+    };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      category: 'invalid_url',
+      message: 'Proxy URL is not valid. Use http://host:port or https://host:port.',
+    };
+  }
+
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') {
+    return {
+      ok: false,
+      category: 'unsupported_scheme',
+      message: `Unsupported proxy scheme "${proto.replace(/:$/, '')}". Only http:// and https:// proxies are supported.`,
+    };
+  }
+
+  if (!parsed.hostname) {
+    return {
+      ok: false,
+      category: 'invalid_url',
+      message: 'Proxy URL must include a hostname.',
+    };
+  }
+
+  const effectivePort = parsed.port || (proto === 'https:' ? '443' : '80');
+  const proxyHost = `${parsed.hostname}:${effectivePort}`;
+  return {
+    ok: true,
+    normalizedUrl: parsed.toString(),
+    proxyHost,
+    parsed,
+  };
+}
+
+class ProxyConnectError extends Error {
+  statusCode?: number;
+  errorCode?: string;
+
+  constructor(message: string, opts?: { statusCode?: number; errorCode?: string }) {
+    super(message);
+    this.name = 'ProxyConnectError';
+    this.statusCode = opts?.statusCode;
+    this.errorCode = opts?.errorCode;
+  }
+}
+
 function normalizeHostname(raw: string): string {
   const trimmed = raw.trim().toLowerCase();
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
@@ -62,8 +246,11 @@ export function isNoProxyMatch(
       continue;
     }
 
-    const normalizedRule = normalizeHostname(ruleHost);
-    if (!normalizedRule) continue;
+    const rawNormalizedRule = normalizeHostname(ruleHost);
+    if (!rawNormalizedRule) continue;
+    const normalizedRule = rawNormalizedRule.startsWith('*.')
+      ? rawNormalizedRule.slice(1)
+      : rawNormalizedRule;
 
     if (normalizedRule.startsWith('.')) {
       const suffix = normalizedRule.slice(1);
@@ -87,14 +274,16 @@ function firstNonEmptyEnv(...values: Array<string | undefined>): string {
 }
 
 /**
- * Resolves the effective proxy URL for `targetUrl` from `HTTP_PROXY`, `HTTPS_PROXY`,
- * `ALL_PROXY`, and `NO_PROXY` (supporting both uppercase and lowercase variants).
+ * Resolves the effective proxy URL for `targetUrl` using the live runtime proxy configuration
+ * (`system`, `custom`, or `off`) and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+ * environment variables.
  * Supports `http:`, `https:`, `ws:`, and `wss:` target URLs.
- * Returns `null` when no proxy is configured or when the target host is excluded by `NO_PROXY`.
+ * Returns `null` when proxy mode is `off`, no proxy is configured, or the target host is excluded by bypass rules.
  */
 export function resolveProxyUrlForTarget(
   targetUrl: string | URL,
   env: NodeJS.ProcessEnv = process.env,
+  runtimeConfig?: RuntimeProxyConfig,
 ): string | null {
   let parsed: URL;
   try {
@@ -111,8 +300,24 @@ export function resolveProxyUrlForTarget(
     return null;
   }
 
+  const effectiveConfig: RuntimeProxyConfig =
+    runtimeConfig ?? (env === process.env ? activeRuntimeProxyConfig : { mode: 'system' });
+
+  if (effectiveConfig.mode === 'off') {
+    return null;
+  }
+
   const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
   const effectivePort = parsed.port || (isSecure ? '443' : '80');
+
+  if (effectiveConfig.mode === 'custom') {
+    if (isNoProxyMatch(parsed.hostname, effectivePort, effectiveConfig.bypass ?? '')) {
+      return null;
+    }
+    const validated = validateProxyUrl(effectiveConfig.proxyUrl ?? '');
+    return validated.ok ? validated.normalizedUrl : null;
+  }
+
   const noProxyRaw = env.NO_PROXY ?? env.no_proxy ?? '';
   if (isNoProxyMatch(parsed.hostname, effectivePort, noProxyRaw)) {
     return null;
@@ -345,8 +550,9 @@ async function openProxyConnectTunnel(params: {
             ? `Proxy authentication required — check ${proxyEnvLabel} credentials.`
             : `Check ${proxyEnvLabel} and NO_PROXY settings.`;
         rejectSocket(
-          new Error(
+          new ProxyConnectError(
             `Proxy CONNECT to ${connectAuthority} via ${proxyUrl.hostname}:${proxyPort} failed (HTTP ${connectRes.statusCode ?? 0}). ${hint}`,
+            { statusCode: connectRes.statusCode ?? 0 },
           ),
         );
         return;
@@ -362,9 +568,11 @@ async function openProxyConnectTunnel(params: {
       if (connectSettled) return;
       connectSettled = true;
       cleanup();
+      const errCode = (err as NodeJS.ErrnoException).code;
       rejectSocket(
-        new Error(
-          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+        new ProxyConnectError(
+          `Proxy CONNECT via ${proxyUrl.hostname}:${proxyPort} failed: ${redactProxyCredentials(err.message)}. Check ${proxyEnvLabel} / NO_PROXY settings.`,
+          { errorCode: errCode },
         ),
       );
     });
@@ -406,7 +614,11 @@ function getOrCreatePooledProxyAgent(
     tlsOptions?: tls.ConnectionOptions;
   },
 ): http.Agent {
-  const key = `${params.proxyUrl.origin}\0${params.targetUrl.origin}`;
+  const authKey =
+    params.proxyUrl.username || params.proxyUrl.password
+      ? `${params.proxyUrl.username}:${params.proxyUrl.password}`
+      : '';
+  const key = `${params.proxyUrl.origin}\0${authKey}\0${params.targetUrl.origin}`;
   const existing = pool.get(key);
   if (existing) {
     // Refresh LRU order
@@ -567,9 +779,11 @@ async function sendSingleProxiedRequest(params: {
         if (settled) return;
         settled = true;
         cleanup();
+        const errCode = (err as NodeJS.ErrnoException).code;
         rejectPromise(
-          new Error(
-            `Proxy request via ${proxyUrl.hostname}:${proxyPort} failed: ${err.message}. Check HTTP_PROXY / NO_PROXY settings.`,
+          new ProxyConnectError(
+            `Proxy request via ${proxyUrl.hostname}:${proxyPort} failed: ${redactProxyCredentials(err.message)}. Check HTTP_PROXY / NO_PROXY settings.`,
+            { errorCode: errCode },
           ),
         );
       });
@@ -752,21 +966,34 @@ interface CreateProxyAwareFetchOptions {
   baseFetch?: typeof fetch;
   /** Optional TLS options (e.g. custom CA) used when tunneling HTTPS requests through a proxy. */
   tlsOptions?: tls.ConnectionOptions;
+  /** Optional runtime proxy config override (defaults to live runtime proxy config when `env` is omitted). */
+  runtimeConfig?: RuntimeProxyConfig | (() => RuntimeProxyConfig);
 }
 
 /**
- * Creates a `fetch`-compatible function that honors `HTTP_PROXY`, `HTTPS_PROXY`,
- * `ALL_PROXY`, and `NO_PROXY` environment variables, falling back to `baseFetch` (default `globalThis.fetch`)
- * for direct requests.
+ * Creates a `fetch`-compatible function that honors the live runtime proxy configuration
+ * (`system`, `custom`, or `off`) and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+ * environment variables, falling back to `baseFetch` (default `globalThis.fetch`) for direct requests.
  */
 export function createProxyAwareFetch(
   options: CreateProxyAwareFetchOptions = {},
 ): typeof fetch {
   const baseFetch = options.baseFetch ?? fetch;
   const proxyAgentPool = new Map<string, http.Agent>();
+  registerProxyAgentPool(proxyAgentPool);
 
   return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const env = options.env ?? process.env;
+    const effectiveConfig: RuntimeProxyConfig =
+      typeof options.runtimeConfig === 'function'
+        ? options.runtimeConfig()
+        : options.runtimeConfig ??
+          (options.env ? { mode: 'system' } : activeRuntimeProxyConfig);
+
+    if (effectiveConfig.mode === 'off') {
+      return baseFetch(input, init);
+    }
+
     const rawUrl =
       typeof input === 'string'
         ? input
@@ -776,20 +1003,23 @@ export function createProxyAwareFetch(
     const redirectMode = init?.redirect ?? (typeof Request !== 'undefined' && input instanceof Request ? input.redirect : 'follow');
     const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : undefined);
 
-    const hasAnyProxyEnv = Boolean(
-      firstNonEmptyEnv(
-        env.HTTPS_PROXY,
-        env.https_proxy,
-        env.HTTP_PROXY,
-        env.http_proxy,
-        env.ALL_PROXY,
-        env.all_proxy,
-      ),
-    );
-    if (!hasAnyProxyEnv) {
+    const hasPotentialProxy =
+      effectiveConfig.mode === 'custom'
+        ? Boolean(effectiveConfig.proxyUrl && effectiveConfig.proxyUrl.trim())
+        : Boolean(
+            firstNonEmptyEnv(
+              env.HTTPS_PROXY,
+              env.https_proxy,
+              env.HTTP_PROXY,
+              env.http_proxy,
+              env.ALL_PROXY,
+              env.all_proxy,
+            ),
+          );
+    if (!hasPotentialProxy) {
       return baseFetch(input, init);
     }
-    const initialProxy = resolveProxyUrlForTarget(rawUrl, env);
+    const initialProxy = resolveProxyUrlForTarget(rawUrl, env, effectiveConfig);
     if (!initialProxy && redirectMode !== 'follow') {
       return baseFetch(input, init);
     }
@@ -803,7 +1033,7 @@ export function createProxyAwareFetch(
     let currentBody = await resolveBodyBuffer(input, init);
 
     for (let hop = 0; hop <= MAX_FOLLOW_REDIRECTS; hop += 1) {
-      const proxyStr = resolveProxyUrlForTarget(currentUrl, env);
+      const proxyStr = resolveProxyUrlForTarget(currentUrl, env, effectiveConfig);
       const response = proxyStr
         ? await sendSingleProxiedRequest({
             targetUrl: currentUrl,
@@ -869,12 +1099,14 @@ interface CreateProxyWebSocketOptions {
   tlsOptions?: tls.ConnectionOptions;
   /** Optional `ws` client options forwarded to `new WebSocket(url, options)`. */
   wsOptions?: ClientOptions;
+  /** Optional runtime proxy config override. */
+  runtimeConfig?: RuntimeProxyConfig;
 }
 
 /**
  * Constructs an `http.Agent` that establishes an HTTP `CONNECT` tunnel (with `Proxy-Authorization`
  * when configured) for `ws:` and `wss:` WebSocket connections.
- * Returns `undefined` when no proxy is configured or when `NO_PROXY` matches the target host,
+ * Returns `undefined` when no proxy is configured, proxy mode is `off`, or `NO_PROXY` matches the target host,
  * allowing `ws` to dial directly.
  */
 export function createProxyWebSocketAgent(
@@ -882,7 +1114,9 @@ export function createProxyWebSocketAgent(
   options: Omit<CreateProxyWebSocketOptions, 'wsOptions'> = {},
 ): http.Agent | undefined {
   const env = options.env ?? process.env;
-  const proxyStr = resolveProxyUrlForTarget(targetUrl, env);
+  const effectiveConfig =
+    options.runtimeConfig ?? (options.env ? { mode: 'system' as const } : activeRuntimeProxyConfig);
+  const proxyStr = resolveProxyUrlForTarget(targetUrl, env, effectiveConfig);
   if (!proxyStr) {
     return undefined;
   }
@@ -997,6 +1231,7 @@ export function createProxyAwareWebSocket(
   const agent = createProxyWebSocketAgent(targetUrl, {
     env: options.env,
     tlsOptions: options.tlsOptions,
+    runtimeConfig: options.runtimeConfig,
   });
   if (!agent) {
     return options.wsOptions ? new WebSocket(targetUrl, options.wsOptions) : new WebSocket(targetUrl);
@@ -1009,4 +1244,271 @@ export function createProxyAwareWebSocket(
     agent.destroy();
   });
   return ws;
+}
+
+const UNREACHABLE_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ECONNRESET',
+  'EPIPE',
+]);
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  if (err instanceof ProxyConnectError && err.errorCode) return err.errorCode;
+  const direct = (err as NodeJS.ErrnoException).code;
+  if (typeof direct === 'string' && direct) return direct;
+  const cause = (err as { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const causeCode = (cause as NodeJS.ErrnoException).code;
+    if (typeof causeCode === 'string' && causeCode) return causeCode;
+  }
+  return undefined;
+}
+
+function classifyProxyTestError(
+  err: unknown,
+  timedOut: boolean,
+): {
+  category: ProxyTestErrorCategory;
+  statusCode?: number;
+  message: string;
+  detail: string;
+} {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeDetail = redactProxyCredentials(rawMessage);
+  const statusCode = err instanceof ProxyConnectError ? err.statusCode : undefined;
+  const errCode = extractErrorCode(err);
+
+  if (statusCode === 407 || /\bHTTP 407\b/i.test(safeDetail)) {
+    return {
+      category: 'auth_failed',
+      statusCode: 407,
+      message: 'Proxy requires authentication (HTTP 407). Check the username and password.',
+      detail: safeDetail,
+    };
+  }
+
+  if (
+    timedOut ||
+    (err instanceof Error && err.name === 'AbortError') ||
+    errCode === 'ETIMEDOUT' ||
+    errCode === 'UND_ERR_CONNECT_TIMEOUT' ||
+    /\btimed?\s*out\b/i.test(safeDetail)
+  ) {
+    return {
+      category: 'timeout',
+      message: 'Proxy connection timed out. Verify the proxy host, port, and network reachability.',
+      detail: safeDetail,
+    };
+  }
+
+  if (
+    (errCode && UNREACHABLE_ERROR_CODES.has(errCode)) ||
+    /\b(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNRESET)\b/i.test(safeDetail)
+  ) {
+    return {
+      category: 'unreachable',
+      message: 'Could not reach the proxy server. Check the hostname, port, and firewall rules.',
+      detail: safeDetail,
+    };
+  }
+
+  if (typeof statusCode === 'number' && statusCode > 0) {
+    return {
+      category: 'proxy_error',
+      statusCode,
+      message: `Proxy rejected the connection (HTTP ${statusCode}).`,
+      detail: safeDetail,
+    };
+  }
+
+  return {
+    category: 'proxy_error',
+    message: 'Proxy connection test failed.',
+    detail: safeDetail,
+  };
+}
+
+export interface TestProxyConnectionOptions {
+  mode: RuntimeProxyMode;
+  proxyUrl?: string;
+  bypass?: string;
+  targetUrl?: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  tlsOptions?: tls.ConnectionOptions;
+  baseFetch?: typeof fetch;
+}
+
+/**
+ * Tests a draft or active proxy configuration with a bounded timeout (default 8s)
+ * without mutating runtime proxy settings or polluting keep-alive agent pools.
+ */
+export async function testProxyConnection(
+  options: TestProxyConnectionOptions,
+): Promise<ProxyConnectionTestResult> {
+  const startedAt = Date.now();
+  const mode: RuntimeProxyMode =
+    options.mode === 'custom' || options.mode === 'off' || options.mode === 'system'
+      ? options.mode
+      : 'system';
+  const timeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.min(PROXY_TEST_TIMEOUT_MS, Math.round(options.timeoutMs))
+      : PROXY_TEST_TIMEOUT_MS;
+  const targetUrlStr = options.targetUrl?.trim() || DEFAULT_PROXY_TEST_TARGET_URL;
+
+  let parsedTarget: URL;
+  try {
+    parsedTarget = new URL(targetUrlStr);
+    if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+      throw new Error('Target URL must use http:// or https://');
+    }
+  } catch {
+    return {
+      ok: false,
+      mode,
+      usedProxy: false,
+      latencyMs: Date.now() - startedAt,
+      category: 'invalid_url',
+      message: 'Invalid test target URL.',
+    };
+  }
+
+  let effectiveProxyUrl: URL | null = null;
+  let proxyHost: string | null = null;
+
+  if (mode === 'custom') {
+    const validated = validateProxyUrl(options.proxyUrl ?? '');
+    if (!validated.ok) {
+      return {
+        ok: false,
+        mode,
+        usedProxy: false,
+        latencyMs: Date.now() - startedAt,
+        category: validated.category,
+        message: validated.message,
+      };
+    }
+    effectiveProxyUrl = validated.parsed;
+    proxyHost = validated.proxyHost;
+  } else if (mode === 'system') {
+    const env = options.env ?? process.env;
+    const resolved = resolveProxyUrlForTarget(parsedTarget, env, { mode: 'system' });
+    if (resolved) {
+      const validated = validateProxyUrl(resolved);
+      if (validated.ok) {
+        effectiveProxyUrl = validated.parsed;
+        proxyHost = validated.proxyHost;
+      }
+    }
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Proxy connection test timed out after ${timeoutMs} ms`));
+  }, timeoutMs);
+  timer.unref?.();
+
+  try {
+    if (effectiveProxyUrl) {
+      if (parsedTarget.protocol === 'https:') {
+        const socket = await openProxyConnectTunnel({
+          targetUrl: parsedTarget,
+          proxyUrl: effectiveProxyUrl,
+          signal: controller.signal,
+          tlsOptions: options.tlsOptions,
+        });
+        socket.destroy();
+        return {
+          ok: true,
+          mode,
+          usedProxy: true,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          proxyHost,
+        };
+      }
+
+      const response = await sendSingleProxiedRequest({
+        targetUrl: parsedTarget,
+        proxyUrl: effectiveProxyUrl,
+        method: 'HEAD',
+        headers: {},
+        body: null,
+        signal: controller.signal,
+        tlsOptions: options.tlsOptions,
+      });
+      await response.body?.cancel().catch(() => undefined);
+
+      if (response.status === 407) {
+        return {
+          ok: false,
+          mode,
+          usedProxy: true,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          proxyHost,
+          statusCode: 407,
+          category: 'auth_failed',
+          message: 'Proxy requires authentication (HTTP 407). Check the username and password.',
+        };
+      }
+      if (response.status >= 500) {
+        return {
+          ok: false,
+          mode,
+          usedProxy: true,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          proxyHost,
+          statusCode: response.status,
+          category: 'proxy_error',
+          message: `Proxy returned HTTP ${response.status}.`,
+        };
+      }
+      return {
+        ok: true,
+        mode,
+        usedProxy: true,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        proxyHost,
+        statusCode: response.status,
+      };
+    }
+
+    const directFetch = options.baseFetch ?? fetch;
+    const response = await directFetch(parsedTarget.toString(), {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      ok: true,
+      mode,
+      usedProxy: false,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      proxyHost: null,
+      statusCode: response.status,
+    };
+  } catch (err) {
+    const classified = classifyProxyTestError(err, timedOut);
+    return {
+      ok: false,
+      mode,
+      usedProxy: Boolean(effectiveProxyUrl),
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      proxyHost,
+      ...(classified.statusCode !== undefined ? { statusCode: classified.statusCode } : {}),
+      category: classified.category,
+      message: classified.message,
+      detail: classified.detail,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

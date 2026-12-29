@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Shield, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Globe, Shield, X } from 'lucide-react';
 import { TechnicalDetailsDisclosure } from '../components/TechnicalDetailsDisclosure';
 import { Alert, Button, Input, SegmentedControl, useLiveAnnouncer } from '../ui';
 import { useI18n, type LocaleId } from '../i18n';
@@ -8,6 +8,19 @@ import { formatUserError, type FormattedUserError } from '../lib/error-format';
 import { hubFetch } from '../lib/hub-auth';
 import { setHubEgressMode, type NetworkEgressMode } from '../stores/hub-status-store';
 import './settings-macos.css';
+
+type ProxyMode = 'system' | 'custom' | 'off';
+
+type ProxyTestErrorCategory =
+  | 'invalid_url'
+  | 'unsupported_scheme'
+  | 'auth_failed'
+  | 'timeout'
+  | 'unreachable'
+  | 'proxy_error';
+
+const DEFAULT_PROXY_BYPASS = 'localhost, 127.0.0.1, ::1';
+const PROXY_TEST_CLIENT_TIMEOUT_MS = 8_500;
 
 interface NetworkEgressStatus {
   ok?: boolean;
@@ -27,16 +40,77 @@ interface PreferencesResponse {
       allowedDomains?: string[];
       followHostProxy?: boolean;
       cnMirror?: boolean;
+      proxyMode?: ProxyMode;
+      proxyUrl?: string;
+      proxyBypass?: string;
     };
   };
   egressStatus?: NetworkEgressStatus;
   restartRequired?: boolean;
+  error?: string;
+  category?: ProxyTestErrorCategory;
+}
+
+interface ProxyTestResponse {
+  ok?: boolean;
+  mode?: ProxyMode;
+  usedProxy?: boolean;
+  latencyMs?: number;
+  proxyHost?: string | null;
+  statusCode?: number;
+  category?: ProxyTestErrorCategory;
+  message?: string;
+  detail?: string;
+  error?: string;
+}
+
+interface ProxyFeedbackState {
+  tone: 'ok' | 'error';
+  message: string;
+  technicalDetail?: string | null;
 }
 
 function normalizeClientEgressMode(raw: string | undefined): NetworkEgressMode {
   if (raw === 'allowlist') return 'allowlist';
   if (raw === 'none' || raw === 'offline') return 'none';
   return 'all';
+}
+
+function normalizeClientProxyMode(raw: string | undefined): ProxyMode {
+  if (raw === 'custom') return 'custom';
+  if (raw === 'off') return 'off';
+  return 'system';
+}
+
+function redactProxyUrlCredentials(text: string): string {
+  if (!text) return text;
+  return text.replace(
+    /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:?#]+(?::[^\s/@?#]*)?)@/gi,
+    '$1***@',
+  );
+}
+
+function validateClientProxyUrl(
+  raw: string,
+): { ok: true } | { ok: false; category: 'required' | 'invalid_url' | 'unsupported_scheme' } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, category: 'required' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, category: 'invalid_url' };
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') {
+    return { ok: false, category: 'unsupported_scheme' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, category: 'invalid_url' };
+  }
+  return { ok: true };
 }
 
 export interface NetworkSettingsSectionProps {
@@ -59,7 +133,20 @@ export function NetworkSettingsSection({
   const [egressError, setEgressError] = useState<FormattedUserError | null>(null);
   const [savingNetwork, setSavingNetwork] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
+
+  const [proxyMode, setProxyMode] = useState<ProxyMode>('system');
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [proxyBypass, setProxyBypass] = useState(DEFAULT_PROXY_BYPASS);
+  const [proxyUrlError, setProxyUrlError] = useState<string | undefined>(undefined);
+  const [proxyFeedback, setProxyFeedback] = useState<ProxyFeedbackState | null>(null);
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [testingProxy, setTestingProxy] = useState(false);
+
   const domainInputRef = useRef<HTMLInputElement>(null);
+  const proxyUrlInputRef = useRef<HTMLInputElement>(null);
+  const proxyTestAbortRef = useRef<AbortController | null>(null);
+  const proxyTestInFlightRef = useRef(false);
+
   const errorBoundToDomainField = egressMode === 'allowlist';
   const domainFieldError =
     errorBoundToDomainField && egressError
@@ -67,6 +154,39 @@ export function NetworkSettingsSection({
         ? `${egressError.summary} ${egressError.hint}`
         : egressError.summary
       : undefined;
+
+  const getProxyValidationMessage = useCallback(
+    (category: 'required' | 'invalid_url' | 'unsupported_scheme'): string => {
+      if (category === 'required') return t('settings.network.proxyValidationRequired');
+      if (category === 'unsupported_scheme') {
+        return t('settings.network.proxyValidationUnsupportedScheme');
+      }
+      return t('settings.network.proxyValidationInvalid');
+    },
+    [t],
+  );
+
+  const getProxyTestErrorMessage = useCallback(
+    (category?: ProxyTestErrorCategory, fallback?: string): string => {
+      switch (category) {
+        case 'auth_failed':
+          return t('settings.network.proxyErrorAuth');
+        case 'timeout':
+          return t('settings.network.proxyErrorTimeout');
+        case 'unreachable':
+          return t('settings.network.proxyErrorUnreachable');
+        case 'unsupported_scheme':
+          return t('settings.network.proxyValidationUnsupportedScheme');
+        case 'invalid_url':
+          return t('settings.network.proxyValidationInvalid');
+        default:
+          return fallback
+            ? redactProxyUrlCredentials(fallback)
+            : t('settings.network.proxyErrorGeneric');
+      }
+    },
+    [t],
+  );
 
   const loadPreferences = useCallback(async () => {
     try {
@@ -82,6 +202,19 @@ export function NetworkSettingsSection({
             ? data.preferences.network.allowedDomains
             : [],
         );
+        setProxyMode(normalizeClientProxyMode(data.preferences.network?.proxyMode));
+        setProxyUrl(
+          typeof data.preferences.network?.proxyUrl === 'string'
+            ? data.preferences.network.proxyUrl
+            : '',
+        );
+        setProxyBypass(
+          typeof data.preferences.network?.proxyBypass === 'string' &&
+            data.preferences.network.proxyBypass.trim().length > 0
+            ? data.preferences.network.proxyBypass
+            : DEFAULT_PROXY_BYPASS,
+        );
+        setProxyUrlError(undefined);
         setEgressError(
           data.egressStatus?.error
             ? formatUserError(data.egressStatus.error, {
@@ -102,6 +235,14 @@ export function NetworkSettingsSection({
     if (!active) return;
     void loadPreferences();
   }, [active, loadPreferences]);
+
+  useEffect(() => {
+    return () => {
+      proxyTestAbortRef.current?.abort();
+      proxyTestAbortRef.current = null;
+      proxyTestInFlightRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (egressError && !errorBoundToDomainField) {
@@ -160,9 +301,7 @@ export function NetworkSettingsSection({
         rollback(`HTTP ${res.status}`);
         return false;
       }
-      const data = (await res.json().catch(() => ({}))) as PreferencesResponse & {
-        error?: string;
-      };
+      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
       if (data.ok && data.preferences?.network) {
         const applied = normalizeClientEgressMode(data.preferences.network.mode);
         setEgressMode(applied);
@@ -193,6 +332,207 @@ export function NetworkSettingsSection({
       return false;
     } finally {
       setSavingNetwork(false);
+    }
+  };
+
+  const saveProxySettings = async (
+    overrides?: Partial<{ proxyMode: ProxyMode; proxyUrl: string; proxyBypass: string }>,
+    opts?: { silentSavedStatus?: boolean },
+  ): Promise<boolean> => {
+    if (savingProxy) return false;
+    const targetMode = overrides?.proxyMode ?? proxyMode;
+    const targetUrl = (overrides?.proxyUrl ?? proxyUrl).trim();
+    const targetBypass = (overrides?.proxyBypass ?? proxyBypass).trim();
+
+    if (targetMode === 'custom') {
+      const check = validateClientProxyUrl(targetUrl);
+      if (!check.ok) {
+        const msg = getProxyValidationMessage(check.category);
+        setProxyUrlError(msg);
+        setProxyFeedback(null);
+        proxyUrlInputRef.current?.focus();
+        return false;
+      }
+    }
+
+    const prevMode = proxyMode;
+    setProxyUrlError(undefined);
+    setSavingProxy(true);
+    try {
+      const res = await hubFetch('/api/system/preferences', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          language: locale,
+          network: {
+            proxyMode: targetMode,
+            proxyUrl: targetUrl,
+            proxyBypass: targetBypass,
+          },
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as PreferencesResponse;
+      if (!res.ok || !data.ok || !data.preferences?.network) {
+        if (targetMode === 'custom' && (data.category === 'invalid_url' || data.category === 'unsupported_scheme')) {
+          const msg = getProxyValidationMessage(data.category);
+          setProxyUrlError(msg);
+          proxyUrlInputRef.current?.focus();
+        } else {
+          setProxyMode(prevMode);
+          const safeMsg = data.error
+            ? redactProxyUrlCredentials(data.error)
+            : t('settings.network.proxySaveError');
+          setProxyFeedback({ tone: 'error', message: safeMsg });
+          notifyWarning(t('settings.network.proxySaveError'), safeMsg);
+        }
+        return false;
+      }
+
+      setProxyMode(normalizeClientProxyMode(data.preferences.network.proxyMode));
+      setProxyUrl(data.preferences.network.proxyUrl ?? '');
+      setProxyBypass(data.preferences.network.proxyBypass ?? DEFAULT_PROXY_BYPASS);
+      if (!opts?.silentSavedStatus) {
+        setProxyFeedback({
+          tone: 'ok',
+          message: t('settings.network.proxySaved'),
+        });
+        announce(t('settings.network.proxySaved'), { politeness: 'polite' });
+      }
+      return true;
+    } catch (err) {
+      setProxyMode(prevMode);
+      const safeDetail = redactProxyUrlCredentials(
+        err instanceof Error ? err.message : String(err),
+      );
+      setProxyFeedback({
+        tone: 'error',
+        message: t('settings.network.proxySaveError'),
+        technicalDetail: safeDetail,
+      });
+      notifyWarning(t('settings.network.proxySaveError'));
+      return false;
+    } finally {
+      setSavingProxy(false);
+    }
+  };
+
+  const handleProxyModeChange = (nextRaw: string) => {
+    const nextMode = normalizeClientProxyMode(nextRaw);
+    if (nextMode === proxyMode || savingProxy) return;
+
+    if (proxyTestAbortRef.current) {
+      proxyTestAbortRef.current.abort();
+      proxyTestAbortRef.current = null;
+      proxyTestInFlightRef.current = false;
+      setTestingProxy(false);
+    }
+
+    setProxyMode(nextMode);
+    setProxyUrlError(undefined);
+    setProxyFeedback(null);
+
+    if (nextMode === 'custom') {
+      if (!proxyBypass.trim()) {
+        setProxyBypass(DEFAULT_PROXY_BYPASS);
+      }
+      return;
+    }
+
+    void saveProxySettings({ proxyMode: nextMode }, { silentSavedStatus: true });
+  };
+
+  const handleTestProxyConnection = async () => {
+    if (proxyTestInFlightRef.current || testingProxy) return;
+
+    if (proxyMode === 'custom') {
+      const check = validateClientProxyUrl(proxyUrl);
+      if (!check.ok) {
+        const msg = getProxyValidationMessage(check.category);
+        setProxyUrlError(msg);
+        setProxyFeedback(null);
+        proxyUrlInputRef.current?.focus();
+        return;
+      }
+    }
+
+    setProxyUrlError(undefined);
+    setProxyFeedback(null);
+    proxyTestInFlightRef.current = true;
+    setTestingProxy(true);
+
+    const controller = new AbortController();
+    proxyTestAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, PROXY_TEST_CLIENT_TIMEOUT_MS);
+
+    try {
+      const res = await hubFetch('/api/system/network/proxy-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          proxyMode,
+          ...(proxyMode === 'custom'
+            ? {
+                proxyUrl: proxyUrl.trim(),
+                proxyBypass: proxyBypass.trim(),
+              }
+            : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as ProxyTestResponse;
+      if (res.ok && data.ok) {
+        const ms = typeof data.latencyMs === 'number' ? Math.max(1, Math.round(data.latencyMs)) : 1;
+        const message = data.usedProxy
+          ? t('settings.network.proxyConnected', { ms })
+          : t('settings.network.proxyConnectedDirect', { ms });
+        setProxyFeedback({ tone: 'ok', message });
+        announce(message, { politeness: 'polite' });
+        return;
+      }
+
+      if (
+        proxyMode === 'custom' &&
+        (data.category === 'invalid_url' || data.category === 'unsupported_scheme')
+      ) {
+        setProxyUrlError(getProxyValidationMessage(data.category));
+        proxyUrlInputRef.current?.focus();
+        return;
+      }
+
+      const errorMessage = getProxyTestErrorMessage(data.category, data.message ?? data.error);
+      const safeDetail = data.detail ? redactProxyUrlCredentials(data.detail) : null;
+      setProxyFeedback({
+        tone: 'error',
+        message: errorMessage,
+        technicalDetail: safeDetail,
+      });
+      announce(errorMessage, { politeness: 'assertive' });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        const msg = t('settings.network.proxyErrorTimeout');
+        setProxyFeedback({ tone: 'error', message: msg });
+        announce(msg, { politeness: 'assertive' });
+      } else {
+        const safeDetail = redactProxyUrlCredentials(
+          err instanceof Error ? err.message : String(err),
+        );
+        const msg = t('settings.network.proxyErrorGeneric');
+        setProxyFeedback({
+          tone: 'error',
+          message: msg,
+          technicalDetail: safeDetail,
+        });
+        announce(msg, { politeness: 'assertive' });
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (proxyTestAbortRef.current === controller) {
+        proxyTestAbortRef.current = null;
+      }
+      proxyTestInFlightRef.current = false;
+      setTestingProxy(false);
     }
   };
 
@@ -229,126 +569,284 @@ export function NetworkSettingsSection({
   };
 
   return (
-    <section className="hi0-macset__section" data-section="network-egress">
-      <h3 className="hi0-macset__section-label">{t('settings.network.section')}</h3>
+    <>
+      <section className="hi0-macset__section" data-section="network-egress">
+        <h3 className="hi0-macset__section-label">{t('settings.network.section')}</h3>
 
-      <div className="hi0-macset__group">
-        <div className="hi0-macset__row">
-          <div className="hi0-macset__row-left">
-            <span className="hi0-macset__row-icon" aria-hidden="true">
-              <Shield size={17} strokeWidth={1.9} />
-            </span>
-            <span className="hi0-macset__row-title">{t('settings.network.egressLabel')}</span>
-          </div>
-          <SegmentedControl
-            label={t('settings.network.egressLabel')}
-            value={egressMode}
-            options={[
-              { value: 'all', label: t('settings.network.modeAll') },
-              { value: 'allowlist', label: t('settings.network.modeAllowlist') },
-              { value: 'none', label: t('settings.network.modeNone') },
-            ]}
-            onValueChange={(next) => {
-              const mode = next as NetworkEgressMode;
-              if (!savingNetwork && mode !== egressMode) {
-                void saveNetworkPolicy({ mode });
-              }
-            }}
-          />
-        </div>
-
-        {egressMode === 'allowlist' ? (
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <form
-              noValidate
-              style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                void handleAddDomains();
+        <div className="hi0-macset__group">
+          <div className="hi0-macset__row">
+            <div className="hi0-macset__row-left">
+              <span className="hi0-macset__row-icon" aria-hidden="true">
+                <Shield size={17} strokeWidth={1.9} />
+              </span>
+              <span className="hi0-macset__row-title">{t('settings.network.egressLabel')}</span>
+            </div>
+            <SegmentedControl
+              label={t('settings.network.egressLabel')}
+              value={egressMode}
+              options={[
+                { value: 'all', label: t('settings.network.modeAll') },
+                { value: 'allowlist', label: t('settings.network.modeAllowlist') },
+                { value: 'none', label: t('settings.network.modeNone') },
+              ]}
+              onValueChange={(next) => {
+                const mode = next as NetworkEgressMode;
+                if (!savingNetwork && mode !== egressMode) {
+                  void saveNetworkPolicy({ mode });
+                }
               }}
-            >
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <Input
-                  ref={domainInputRef}
-                  label={t('settings.network.allowedDomainsAria')}
-                  description={t('settings.network.domainDelimiterHint')}
-                  error={domainFieldError}
-                  value={domainDraft}
+            />
+          </div>
+
+          {egressMode === 'allowlist' ? (
+            <div className="hi0-macset__row hi0-macset__row--col">
+              <form
+                noValidate
+                style={{ display: 'flex', alignItems: 'flex-end', gap: 8, width: '100%' }}
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  void handleAddDomains();
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Input
+                    ref={domainInputRef}
+                    label={t('settings.network.allowedDomainsAria')}
+                    description={t('settings.network.domainDelimiterHint')}
+                    error={domainFieldError}
+                    value={domainDraft}
+                    disabled={savingNetwork}
+                    placeholder={t('settings.network.domainPlaceholder')}
+                    onChange={(ev) => {
+                      setDomainDraft(ev.currentTarget.value);
+                      if (egressError) {
+                        setEgressError(null);
+                      }
+                    }}
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="secondary"
                   disabled={savingNetwork}
-                  placeholder={t('settings.network.domainPlaceholder')}
+                >
+                  {t('settings.network.addDomain')}
+                </Button>
+              </form>
+              {allowedDomains.length > 0 ? (
+                <div className="hi0-mcp-caps__chips" style={{ marginTop: 8 }}>
+                  {allowedDomains.map((domain) => (
+                    <span
+                      key={domain}
+                      className="hi0-mcp-caps__chip hi0-mcp-caps__chip--removable hi0-macset__mono"
+                    >
+                      <span>{domain}</span>
+                      <button
+                        type="button"
+                        className="hi0-mcp-caps__chip-remove"
+                        aria-label={t('settings.network.removeDomainAria', { domain })}
+                        disabled={savingNetwork}
+                        onClick={() => handleRemoveDomain(domain)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {restartRequired && onRestartVm ? (
+            <div className="hi0-macset__row">
+              <Alert tone="warning" role="" title={t('settings.resources.restartNotice')} />
+              <div className="hi0-macset__row-right">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={restarting}
+                  disabled={restarting}
+                  onClick={() => onRestartVm()}
+                >
+                  {restarting
+                    ? t('settings.general.restarting')
+                    : t('settings.resources.applyAndRestart')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
+          {egressError && !errorBoundToDomainField ? (
+            <div className="hi0-macset__row hi0-macset__row--col">
+              <Alert tone="danger" role="" title={egressError.summary}>
+                {egressError.hint}
+              </Alert>
+              <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
+            </div>
+          ) : egressError && egressError.technicalDetail ? (
+            <div className="hi0-macset__row hi0-macset__row--col">
+              <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      <section className="hi0-macset__section" data-section="network-proxy">
+        <h3 className="hi0-macset__section-label">{t('settings.network.proxySection')}</h3>
+
+        <div className="hi0-macset__group">
+          <div className="hi0-macset__row">
+            <div className="hi0-macset__row-left">
+              <span className="hi0-macset__row-icon" aria-hidden="true">
+                <Globe size={17} strokeWidth={1.9} />
+              </span>
+              <span className="hi0-macset__row-title">{t('settings.network.proxyModeLabel')}</span>
+            </div>
+            <SegmentedControl
+              label={t('settings.network.proxyModeLabel')}
+              value={proxyMode}
+              options={[
+                { value: 'system', label: t('settings.network.proxyModeSystem') },
+                { value: 'custom', label: t('settings.network.proxyModeCustom') },
+                { value: 'off', label: t('settings.network.proxyModeOff') },
+              ]}
+              onValueChange={handleProxyModeChange}
+            />
+          </div>
+
+          {proxyMode === 'custom' ? (
+            <>
+              <div className="hi0-macset__row hi0-macset__row--col">
+                <Input
+                  ref={proxyUrlInputRef}
+                  label={t('settings.network.proxyUrlLabel')}
+                  description={t('settings.network.proxyUrlHint')}
+                  error={proxyUrlError}
+                  className="hi0-macset__mono"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={proxyUrl}
+                  disabled={savingProxy}
+                  placeholder={t('settings.network.proxyUrlPlaceholder')}
                   onChange={(ev) => {
-                    setDomainDraft(ev.currentTarget.value);
-                    if (egressError) {
-                      setEgressError(null);
+                    setProxyUrl(ev.currentTarget.value);
+                    if (proxyUrlError) {
+                      setProxyUrlError(undefined);
+                    }
+                    if (proxyFeedback) {
+                      setProxyFeedback(null);
                     }
                   }}
                 />
               </div>
-              <Button
-                type="submit"
-                size="sm"
-                variant="secondary"
-                disabled={savingNetwork}
-              >
-                {t('settings.network.addDomain')}
-              </Button>
-            </form>
-            {allowedDomains.length > 0 ? (
-              <div className="hi0-mcp-caps__chips" style={{ marginTop: 8 }}>
-                {allowedDomains.map((domain) => (
-                  <span
-                    key={domain}
-                    className="hi0-mcp-caps__chip hi0-mcp-caps__chip--removable hi0-macset__mono"
-                  >
-                    <span>{domain}</span>
-                    <button
-                      type="button"
-                      className="hi0-mcp-caps__chip-remove"
-                      aria-label={t('settings.network.removeDomainAria', { domain })}
-                      disabled={savingNetwork}
-                      onClick={() => handleRemoveDomain(domain)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
+
+              <div className="hi0-macset__row hi0-macset__row--col">
+                <Input
+                  label={t('settings.network.proxyBypassLabel')}
+                  description={t('settings.network.proxyBypassHint')}
+                  className="hi0-macset__mono"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={proxyBypass}
+                  disabled={savingProxy}
+                  placeholder={t('settings.network.proxyBypassPlaceholder')}
+                  onChange={(ev) => {
+                    setProxyBypass(ev.currentTarget.value);
+                    if (proxyFeedback) {
+                      setProxyFeedback(null);
+                    }
+                  }}
+                />
               </div>
-            ) : null}
-          </div>
-        ) : null}
+            </>
+          ) : null}
 
-        {restartRequired && onRestartVm ? (
-          <div className="hi0-macset__row">
-            <Alert tone="warning" role="" title={t('settings.resources.restartNotice')} />
-            <div className="hi0-macset__row-right">
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={restarting}
-                disabled={restarting}
-                onClick={() => onRestartVm()}
-              >
-                {restarting
-                  ? t('settings.general.restarting')
-                  : t('settings.resources.applyAndRestart')}
-              </Button>
+          {proxyMode === 'system' || proxyMode === 'custom' ? (
+            <div className="hi0-macset__row hi0-macset__row--col">
+              <div className="hi0-macset__proxy-footer">
+                {proxyFeedback ? (
+                  <div
+                    className={`hi0-macset__proxy-status ${
+                      proxyFeedback.tone === 'ok'
+                        ? 'hi0-macset__proxy-status--ok'
+                        : 'hi0-macset__proxy-status--error'
+                    }`}
+                    role={proxyFeedback.tone === 'error' ? 'alert' : 'status'}
+                  >
+                    {proxyFeedback.tone === 'ok' ? (
+                      <CheckCircle2
+                        size={15}
+                        className="hi0-macset__proxy-status-icon"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <AlertCircle
+                        size={15}
+                        className="hi0-macset__proxy-status-icon"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{proxyFeedback.message}</span>
+                  </div>
+                ) : null}
+
+                <div className="hi0-macset__proxy-actions">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    loading={testingProxy}
+                    disabled={testingProxy || savingProxy}
+                    onClick={() => {
+                      void handleTestProxyConnection();
+                    }}
+                  >
+                    {testingProxy
+                      ? t('settings.network.proxyTesting')
+                      : t('settings.network.proxyTestAction')}
+                  </Button>
+                  {proxyMode === 'custom' ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      loading={savingProxy}
+                      disabled={savingProxy || testingProxy}
+                      onClick={() => {
+                        void saveProxySettings();
+                      }}
+                    >
+                      {savingProxy
+                        ? t('settings.network.proxySaving')
+                        : t('settings.network.proxySaveAction')}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              {proxyFeedback?.technicalDetail ? (
+                <TechnicalDetailsDisclosure
+                  compact
+                  details={redactProxyUrlCredentials(proxyFeedback.technicalDetail)}
+                />
+              ) : null}
             </div>
-          </div>
-        ) : null}
-
-        {egressError && !errorBoundToDomainField ? (
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <Alert tone="danger" role="" title={egressError.summary}>
-              {egressError.hint}
-            </Alert>
-            <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
-          </div>
-        ) : egressError && egressError.technicalDetail ? (
-          <div className="hi0-macset__row hi0-macset__row--col">
-            <TechnicalDetailsDisclosure compact details={egressError.technicalDetail} />
-          </div>
-        ) : null}
-      </div>
-    </section>
+          ) : proxyFeedback?.tone === 'error' ? (
+            <div className="hi0-macset__row hi0-macset__row--col">
+              <Alert tone="danger" role="alert" title={proxyFeedback.message} />
+              {proxyFeedback.technicalDetail ? (
+                <TechnicalDetailsDisclosure
+                  compact
+                  details={redactProxyUrlCredentials(proxyFeedback.technicalDetail)}
+                />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </section>
+    </>
   );
 }
