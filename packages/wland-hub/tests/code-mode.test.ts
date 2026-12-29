@@ -25,9 +25,11 @@ import {
 } from '../src/tool-result-spill.js';
 import { OsUserManager } from '../src/users.js';
 
+const PYTHON_BIN = process.platform === 'win32' ? 'python' : 'python3';
+
 function localPythonSpawnSpec(runnerPyCode: string, _cwd: string) {
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', runnerPyCode],
     env: process.env,
   };
@@ -2030,7 +2032,7 @@ print(json.dumps({"dropResults": drop_results, "after": after}))
 `;
 
     const runResult = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn('python3', ['-u', '-c', script], {
+      const child = spawn(PYTHON_BIN, ['-u', '-c', script], {
         env: {
           ...process.env,
           PYTHONPATH: tmp,
@@ -2654,7 +2656,7 @@ test('CodeModeDispatcher.close() terminates all ready and in-flight Node standby
 
     // Verify HI0_NODE_STANDBY_POOL_SIZE=0 disables standby pool and falls back cleanly to cold spawn
     const coldDispatcher = new CodeModeDispatcher((runnerPyCode) => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-u', '-c', runnerPyCode],
       env: { ...process.env, HI0_NODE_STANDBY_POOL_SIZE: '0' },
     }));
@@ -2699,7 +2701,7 @@ test('CodeModeDispatcher Node standby pool scales up under burst load and decays
   const tmp = mkdtempSync(join(tmpdir(), 'hi0-cm-js-burst-'));
   const dispatcher = new CodeModeDispatcher(
     (runnerPyCode) => ({
-      command: 'python3',
+      command: PYTHON_BIN,
       args: ['-u', '-c', runnerPyCode],
       env: {
         ...process.env,
@@ -3288,7 +3290,7 @@ while True:
         continue
 `;
   return {
-    command: 'python3',
+    command: PYTHON_BIN,
     args: ['-u', '-c', script],
     env: process.env,
   };
