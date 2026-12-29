@@ -11,9 +11,11 @@ import {
   renameSync,
   rmSync,
   statSync,
+  type Stats,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, join, posix, resolve } from 'node:path';
+import { lstat, readFile } from 'node:fs/promises';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { wrapStandaloneReactArtifact } from './artifact-jsx.js';
 import {
   ARTIFACT_REFERENCE_FILE,
@@ -27,6 +29,7 @@ const MAX_ARTIFACT_PAGE_BYTES = 16 * 1024 * 1024;
 const MAX_ARTIFACT_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_ARTIFACT_VERSION_BYTES = 512 * 1024 * 1024;
 const MAX_ARTIFACT_FILES = 512;
+const MAX_META_CACHE_ENTRIES = 512;
 const DIR_PUBLISH_IGNORED_NAMES = new Set([
   '.git',
   '.hg',
@@ -419,6 +422,30 @@ export class ArtifactStore {
   }
 
   private readonly secretCache = new Map<string, Buffer>();
+  private readonly metaCache = new Map<string, ArtifactMeta>();
+  private metaMutationEpoch = 0;
+
+  private getCachedMeta(artDir: string): ArtifactMeta | undefined {
+    const cached = this.metaCache.get(artDir);
+    if (!cached) return undefined;
+    this.metaCache.delete(artDir);
+    this.metaCache.set(artDir, cached);
+    return cached;
+  }
+
+  private setCachedMeta(artDir: string, meta: ArtifactMeta): void {
+    if (this.metaCache.has(artDir)) {
+      this.metaCache.delete(artDir);
+    } else if (this.metaCache.size >= MAX_META_CACHE_ENTRIES) {
+      const oldestKey = this.metaCache.keys().next().value;
+      if (oldestKey !== undefined) this.metaCache.delete(oldestKey);
+    }
+    this.metaCache.set(artDir, meta);
+  }
+
+  private invalidateCachedMeta(artDir: string): void {
+    this.metaCache.delete(artDir);
+  }
 
   private nextTimestampMs(): number {
     const now = Date.now();
@@ -539,11 +566,34 @@ export class ArtifactStore {
   get(id: string): ArtifactMeta | null {
     const artDir = this.getArtifactDir(id);
     if (!artDir) return null;
+    const cached = this.getCachedMeta(artDir);
+    if (cached) return cached;
     const metaPath = join(artDir, META_FILENAME);
     if (!existsSync(metaPath)) return null;
     try {
       const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as ArtifactMeta;
       if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
+      this.setCachedMeta(artDir, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async getAsync(id: string): Promise<ArtifactMeta | null> {
+    const artDir = this.getArtifactDir(id);
+    if (!artDir) return null;
+    const cached = this.getCachedMeta(artDir);
+    if (cached) return cached;
+    const metaPath = join(artDir, META_FILENAME);
+    const epochBefore = this.metaMutationEpoch;
+    try {
+      const raw = await readFile(metaPath, 'utf8');
+      const parsed = JSON.parse(raw) as ArtifactMeta;
+      if (!parsed || parsed.id !== id || !Array.isArray(parsed.versions)) return null;
+      if (this.metaMutationEpoch === epochBefore) {
+        this.setCachedMeta(artDir, parsed);
+      }
       return parsed;
     } catch {
       return null;
@@ -618,6 +668,40 @@ export class ArtifactStore {
 
     const limit = Math.max(1, Math.min(200, options?.limit ?? 100));
     return filtered.slice(0, limit);
+  }
+
+  async resolveVersionFileAsync(
+    id: string,
+    versionNum: number | undefined,
+    relPath: string,
+  ): Promise<
+    | { ok: true; absPath: string; size: number; version: ArtifactVersionRecord }
+    | { ok: false; error: string }
+  > {
+    const meta = await this.getAsync(id);
+    if (!meta) return { ok: false, error: 'Artifact not found' };
+    const ver = this.getVersion(meta, versionNum);
+    if (!ver) return { ok: false, error: 'Artifact version not found' };
+
+    const clean = cleanArtifactRelPath(relPath, true);
+    if (!clean) return { ok: false, error: 'Invalid artifact file path' };
+    const vDir = this.getVersionDir(id, ver.n);
+    if (!vDir) return { ok: false, error: 'Version directory unavailable' };
+
+    const abs = resolve(vDir, clean);
+    if (!abs.startsWith(vDir + '/') && !abs.startsWith(vDir + sep) && abs !== vDir) {
+      return { ok: false, error: 'Path escapes version directory' };
+    }
+    let st: Stats;
+    try {
+      st = await lstat(abs);
+    } catch {
+      return { ok: false, error: `File not found in v${ver.n}: ${clean}` };
+    }
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return { ok: false, error: 'Not a regular file' };
+    }
+    return { ok: true, absPath: abs, size: st.size, version: ver };
   }
 
   readVersionFile(
@@ -773,6 +857,8 @@ export class ArtifactStore {
     };
     const artDir = this.getArtifactDir(id)!;
     atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(next, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    this.setCachedMeta(artDir, next);
     return next;
   }
 
@@ -1244,6 +1330,8 @@ export class ArtifactStore {
     };
 
     atomicWriteFile(join(artDir, META_FILENAME), `${JSON.stringify(nextMeta, null, 2)}\n`);
+    this.metaMutationEpoch += 1;
+    this.setCachedMeta(artDir, nextMeta);
     this.clearThumbnail(id);
     return {
       artifact: nextMeta,
@@ -1280,7 +1368,10 @@ export class ArtifactStore {
 
   delete(id: string): boolean {
     const artDir = this.getArtifactDir(id);
-    if (!artDir || !existsSync(artDir)) return false;
+    if (!artDir) return false;
+    this.metaMutationEpoch += 1;
+    this.invalidateCachedMeta(artDir);
+    if (!existsSync(artDir)) return false;
     rmSync(artDir, { recursive: true, force: true });
     return true;
   }
