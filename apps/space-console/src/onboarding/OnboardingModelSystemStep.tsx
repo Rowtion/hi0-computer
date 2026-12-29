@@ -318,7 +318,13 @@ export function OnboardingModelSystemStep({
   };
 
   return (
-    <div className="hi0-os-ob__msys">
+    <form
+      className="hi0-os-ob__msys"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        void handleFinish();
+      }}
+    >
       <div className="hi0-os-ob__msys-list">
         {/* Layer 1: Decision & Routing */}
         <div className="hi0-os-ob__msys-row">
@@ -506,14 +512,13 @@ export function OnboardingModelSystemStep({
       ) : null}
 
       <button
-        type="button"
+        type="submit"
         className="hi0-os-ob__email-submit"
         disabled={submitting || finishDisabled}
         data-action="finish-model-system"
-        onClick={() => void handleFinish()}
       >
         {submitting ? t('onboarding.os.ctaSavingKey') : t('onboarding.os.modelSysFinishCta')}
       </button>
-    </div>
+    </form>
   );
 }
