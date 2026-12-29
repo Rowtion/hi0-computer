@@ -827,9 +827,7 @@ export function createDurableManagedAgentBackend(
       role: 'compaction',
       discoveredModels: cfg.discoveredModels,
     });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
-    timer.unref?.();
+    const signal = AbortSignal.timeout(8_000);
     const fetchFn = options.fetchImpl ?? globalThis.fetch;
     const apiKey = cfg.apiKey.trim();
 
@@ -853,7 +851,7 @@ export function createDurableManagedAgentBackend(
                 : {}),
             },
           }),
-          signal: controller.signal,
+          signal,
         },
       );
       if (!res.ok) return null;
@@ -893,13 +891,13 @@ export function createDurableManagedAgentBackend(
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify(interactionBody),
-        signal: controller.signal,
+        signal,
       });
       if (!res.ok) {
         if (
           !candidate.isInternalGoogleStack &&
           (res.status === 400 || res.status === 404 || res.status === 405 || res.status === 501) &&
-          !controller.signal.aborted
+          !signal.aborted
         ) {
           const fallbackSummary = await tryGenerateContent(candidate);
           return { summary: fallbackSummary, status: res.status };
@@ -933,7 +931,7 @@ export function createDurableManagedAgentBackend(
         primaryAttempt.status === 404 &&
         resolved.fallbackOnNotFound &&
         resolved.fallbackOnNotFound.model.toLowerCase() !== resolved.primary.model.toLowerCase() &&
-        !controller.signal.aborted
+        !signal.aborted
       ) {
         const fallbackAttempt = await tryCandidate(resolved.fallbackOnNotFound);
         return fallbackAttempt.summary;
@@ -941,8 +939,6 @@ export function createDurableManagedAgentBackend(
       return null;
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
     }
   };
 
