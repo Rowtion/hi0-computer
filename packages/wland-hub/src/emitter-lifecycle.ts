@@ -219,6 +219,91 @@ export function guardProxySocket(
   };
 }
 
+interface TunnelHandoffSocket extends DestroyableEmitter {
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+  once(event: 'close', listener: () => void): unknown;
+  off?(event: 'error', listener: (err: Error) => void): unknown;
+  off?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+  removeListener?(event: 'error', listener: (err: Error) => void): unknown;
+  removeListener?(event: 'newListener', listener: (event: string | symbol, listener: (...args: unknown[]) => void) => void): unknown;
+}
+
+interface TunnelHandoffState {
+  capturedError: Error | null;
+}
+
+const tunnelHandoffStates = new WeakMap<object, TunnelHandoffState>();
+
+function removeErrorListener(emitter: TunnelHandoffSocket, listener: (err: Error) => void): void {
+  if (typeof emitter.off === 'function') {
+    emitter.off('error', listener);
+  } else if (typeof emitter.removeListener === 'function') {
+    emitter.removeListener('error', listener);
+  }
+}
+
+function removeNewListener(
+  emitter: TunnelHandoffSocket,
+  listener: (event: string | symbol, added: (...args: unknown[]) => void) => void,
+): void {
+  if (typeof emitter.off === 'function') {
+    emitter.off('newListener', listener);
+  } else if (typeof emitter.removeListener === 'function') {
+    emitter.removeListener('newListener', listener);
+  }
+}
+
+/**
+ * Attach a temporary `'error'` guard to a newly-handshaken tunnel socket before
+ * resolving a promise, eliminating the microtask gap before the caller attaches
+ * its own `'error'` listener. Automatically detaches as soon as any replacement
+ * `'error'` listener is added to the socket.
+ */
+export function attachTunnelHandoffGuard(socket: TunnelHandoffSocket): void {
+  const state: TunnelHandoffState = { capturedError: null };
+  tunnelHandoffStates.set(socket, state);
+
+  const onHandoffError = (err: Error) => {
+    if (!state.capturedError) {
+      state.capturedError = err;
+    }
+    if (!socket.destroyed) {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore destroy failure on already-errored socket
+      }
+    }
+  };
+
+  const onNewListener = (event: string | symbol, listener: (...args: unknown[]) => void) => {
+    if (event === 'error' && listener !== onHandoffError) {
+      removeNewListener(socket, onNewListener);
+      removeErrorListener(socket, onHandoffError);
+    }
+  };
+
+  socket.on('error', onHandoffError);
+  socket.on('newListener', onNewListener);
+  socket.once('close', () => {
+    removeNewListener(socket, onNewListener);
+  });
+}
+
+/**
+ * Retrieve and clear any error captured by `attachTunnelHandoffGuard` during
+ * the microtask handoff window. Returns `null` if no error occurred or if the
+ * socket was not guarded.
+ */
+export function consumeTunnelHandoffError(socket: object): Error | null {
+  const state = tunnelHandoffStates.get(socket);
+  if (!state || !state.capturedError) return null;
+  const err = state.capturedError;
+  state.capturedError = null;
+  return err;
+}
+
 /**
  * Spawn a detached child process safely by attaching `child.once('error', ...)`
  * before calling `child.unref()`, ensuring asynchronous spawn failures such as

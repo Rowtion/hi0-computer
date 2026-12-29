@@ -1,6 +1,7 @@
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type * as net from 'node:net';
+import { consumeTunnelHandoffError } from '../emitter-lifecycle.js';
 import type { ArtifactBackendCapabilityConfig } from './artifact-store.js';
 
 interface RunningArtifactBackend {
@@ -120,7 +121,11 @@ export class ArtifactBackendSupervisor {
     while (Date.now() < deadlineMs) {
       try {
         const tunnel = await this.options.openGuestTunnel(port);
+        const handoffErr = consumeTunnelHandoffError(tunnel.socket);
         tunnel.socket.destroy();
+        if (handoffErr) {
+          throw handoffErr;
+        }
         return;
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));
@@ -251,6 +256,11 @@ export class ArtifactBackendSupervisor {
     let tunnel: { socket: net.Socket; initialData: Buffer };
     try {
       tunnel = await this.options.openGuestTunnel!(backend.port);
+      const handoffErr = consumeTunnelHandoffError(tunnel.socket);
+      if (handoffErr) {
+        if (!tunnel.socket.destroyed) tunnel.socket.destroy();
+        throw handoffErr;
+      }
     } catch (err) {
       await this.stopArtifact(artifactId);
       const payload = JSON.stringify({
@@ -328,6 +338,15 @@ export class ArtifactBackendSupervisor {
           });
           proxyRes.on('error', () => {
             if (!res.writableEnded) res.end();
+            if (!proxyRes.complete && !res.destroyed) res.destroy();
+            upstream.destroy();
+            done();
+          });
+          proxyRes.on('close', () => {
+            if (settled) return;
+            if (!res.writableEnded) res.end();
+            if (!proxyRes.complete && !res.destroyed) res.destroy();
+            proxyReq.destroy();
             upstream.destroy();
             done();
           });
