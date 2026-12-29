@@ -25,7 +25,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LOCALES_DIR = join(__dirname, '../src/i18n/locales');
-const NAMESPACES = ['core', 'desktop', 'settings', 'apps'] as const;
+const NAMESPACES = ['core', 'desktop', 'settings', 'apps', 'artifacts'] as const;
 const FLAG_EMOJI_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
 const HAN_CHAR_RE = /[\u4e00-\u9fff]/;
 const NON_HAN_LOCALES = new Set<LocaleId>(['en']);
@@ -34,21 +34,14 @@ const PLURAL_SUFFIX_RE = /_(zero|one|two|few|many|other)$/;
 // Explicit allowlist of keys whose zh-Hans value is intentionally identical to en
 // (brand names, model identifiers, numeric/format placeholders, or protocol tokens).
 const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>([
-  // core: step counters, brand badges, and intentionally English choice subtitles
+  // core: step counters and brand badges
   'onboarding.os.stepBadge1',
   'onboarding.os.stepBadge2of2',
-  'onboarding.os.stepBadge2of3',
   'onboarding.os.stepBadge3of3',
-  'onboarding.os.choiceAgentEn',
-  'onboarding.os.choiceKeyEn',
   'onboarding.os.geminiGuideBadge',
   // desktop: pure variable templates, brand/app/model names
   'activity.tool.pointerCoords',
   'activity.tool.pointerAction',
-  'managed.voice.agentBadge',
-  'managed.voice.modelDuplex1',
-  'managed.voice.modelLive1',
-  'managed.sidebar.duplicateCount',
   'catalog.app.browser',
   'humanCopy.connector.github',
   'humanCopy.connector.slack',
@@ -92,11 +85,10 @@ const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>([
   'settings.connectors.telegram.sectionTitle',
   'settings.connectors.telegram.tokenPlaceholder',
   'settings.connectors.telegram.allowlistPlaceholder',
-  'settings.sidebar.accountTitle',
-  'settings.sidebar.mcpSub',
-  'settings.agent.voiceReadyName',
   // apps: brand role name
   'activity.managed.roleAssistant',
+  // artifacts: version template
+  'artifact.versionLabel',
 ]);
 
 function readNamespace(locale: LocaleId, ns: (typeof NAMESPACES)[number]): Record<string, string> {
@@ -139,7 +131,7 @@ test('normalizeLocale maps Chinese variants to zh-Hans, English variants to en, 
   assert.equal(normalizeLocale(null), null);
 });
 
-test('both locales have 100% key parity, placeholder parity, and neutrality compliance across all 4 namespaces (chat.json removed)', () => {
+test('both locales have 100% key parity, placeholder parity, and neutrality compliance across all 5 namespaces (chat.json removed)', () => {
   for (const { id: locale } of SUPPORTED_LOCALES) {
     assert.equal(existsSync(join(LOCALES_DIR, locale, 'chat.json')), false, `${locale}/chat.json must stay deleted`);
   }
@@ -473,10 +465,12 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
   // Also flag zh-Hans entries identical to en unless explicitly allowlisted as brand/protocol tokens.
   const trailingSpaceKeys: string[] = [];
   const untranslatedZhKeys: string[] = [];
+  const allLocaleKeys = new Set<string>();
   for (const ns of NAMESPACES) {
     const zhDict = readNamespace('zh-Hans', ns);
     const enDict = readNamespace('en', ns);
     for (const [key, zhVal] of Object.entries(zhDict)) {
+      allLocaleKeys.add(key);
       if (enDict[key] === zhVal && !IDENTICAL_ZH_EN_ALLOWLIST.has(key)) {
         untranslatedZhKeys.push(`${ns}.json[${key}] = ${JSON.stringify(zhVal)}`);
       }
@@ -490,6 +484,7 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
       }
     }
   }
+  const staleAllowlistKeys = [...IDENTICAL_ZH_EN_ALLOWLIST].filter((k) => !allLocaleKeys.has(k));
   assert.deepEqual(
     trailingSpaceKeys,
     [],
@@ -500,12 +495,74 @@ test('static i18n bypass guardrails: zero inline getLocale()/startsWith(zh) bran
     [],
     `zh-Hans entries identical to en must be translated or explicitly allowlisted: ${untranslatedZhKeys.join(', ')}`,
   );
+  assert.deepEqual(
+    staleAllowlistKeys,
+    [],
+    `IDENTICAL_ZH_EN_ALLOWLIST contains deleted locale keys that should be removed: ${staleAllowlistKeys.join(', ')}`,
+  );
+});
+
+const DYNAMIC_KEY_PREFIXES = [
+  'mcpTool.',
+  'activity.pointerVerb.',
+  'humanCopy.approval.field.',
+  'activity.queue.priority.',
+  'activity.queue.status.',
+  'activity.queue.scheduleStatus.',
+  'settings.connectors.approvals.status.',
+] as const;
+
+test('all locale keys across all 5 namespaces are referenced in space-console or wland-hub activity summaries', () => {
+  const srcRoot = join(__dirname, '../src');
+  const testsRoot = __dirname;
+  const hubActivityFile = join(__dirname, '../../../packages/wland-hub/src/activity.ts');
+
+  const scanFiles = [
+    ...walkSourceFiles(srcRoot).filter((f) => {
+      const rel = relative(srcRoot, f).replace(/\\/g, '/');
+      return !rel.startsWith('i18n/locales/');
+    }),
+    ...walkSourceFiles(testsRoot),
+    hubActivityFile,
+  ];
+
+  const referencedLiterals = new Set<string>();
+  for (const file of scanFiles) {
+    let content = readFileSync(file, 'utf8');
+    if (file === fileURLToPath(import.meta.url)) {
+      // Exclude IDENTICAL_ZH_EN_ALLOWLIST entries so stale allowlist entries cannot mask dead keys.
+      content = content.replace(/const IDENTICAL_ZH_EN_ALLOWLIST = new Set<string>\(\[[\s\S]*?\]\);/, '');
+    }
+    for (const match of content.matchAll(/['"`]([a-zA-Z0-9_.-]+)['"`]/g)) {
+      referencedLiterals.add(match[1]);
+    }
+  }
+
+  const unreferencedKeys: string[] = [];
+  for (const ns of NAMESPACES) {
+    const enDict = readNamespace('en', ns);
+    for (const key of Object.keys(enDict)) {
+      if (DYNAMIC_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+      if (referencedLiterals.has(key)) continue;
+      if (PLURAL_SUFFIX_RE.test(key)) {
+        const base = key.replace(PLURAL_SUFFIX_RE, '');
+        if (referencedLiterals.has(base)) continue;
+      }
+      unreferencedKeys.push(`${ns}.json[${key}]`);
+    }
+  }
+
+  assert.deepEqual(
+    unreferencedKeys,
+    [],
+    `Found ${unreferencedKeys.length} unreferenced locale key(s): ${unreferencedKeys.join(', ')}`,
+  );
 });
 
 test('voice error codes, deliverable fallback titles, onboarding/picker/orb labels, and formatNumber localize cleanly across en and zh-Hans', async () => {
   const originalLocale = getLocale();
   try {
-    const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/useLiveDuplexVoice');
+    const { resolveLiveVoiceErrorMessage } = await import('../src/managed-agent/live-voice-helpers');
     for (const code of ['mic_unavailable', 'mic_permission_denied', 'audiocontext_failed']) {
       const zhMsg = resolveLiveVoiceErrorMessage(code, undefined, 'zh-Hans');
       const enMsg = resolveLiveVoiceErrorMessage(code, undefined, 'en');

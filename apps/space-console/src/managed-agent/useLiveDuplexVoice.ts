@@ -13,11 +13,8 @@ import {
 import {
   formatRollingLiveCaption,
   LIVE_CAPTION_COMPLETED_TTL_MS,
-  resolveVisibleDualTrackCaptions,
 } from './live-duplex-timeline';
 import {
-  computeRmsEnergy,
-  downsampleFloat32ToInt16Pcm,
   startLiveMicCapture,
   type LiveMicCaptureController,
 } from './live-mic-capture';
@@ -72,15 +69,7 @@ import {
   type PreferredLiveVoiceModel,
 } from './live-voice-preferences';
 
-export {
-  computeRmsEnergy,
-  createVoiceLevelChannel,
-  downsampleFloat32ToInt16Pcm,
-  formatRollingLiveCaption,
-  LIVE_CAPTION_COMPLETED_TTL_MS,
-  resolveVisibleDualTrackCaptions,
-  type LiveVoiceCaption,
-};
+export type { LiveVoiceCaption };
 
 import {
   accumulateAssistantTranscriptOutput,
@@ -89,17 +78,14 @@ import {
   AssistantCaptionSyncScheduler,
   attachAudioContextResumeGuard,
   attachMicDisconnectRecovery,
-  buildActiveDeliverableContextPayload,
   buildManagedLiveWebSocketUrl,
   coalesceLiveOutputUpdates,
   decodePcm16ToFloat32,
   DEFAULT_OUTPUT_SAMPLE_RATE_HZ,
-  isResumableAudioContextState,
   LIVE_MIC_AUDIO_CONSTRAINTS,
   LiveOutputFrameBatcher,
   LiveTranscriptFrameBatcher,
   mapAndSmoothVocalLevel,
-  MAX_PREOPEN_MIC_BUFFER_BYTES,
   MAX_WS_BUFFERED_BYTES,
   normalizeLiveSpeechTranscript,
   PreOpenMicAudioBuffer,
@@ -121,31 +107,10 @@ import {
   type UseLiveDuplexVoiceResult,
 } from "./live-voice-helpers";
 
-export {
-  accumulateAssistantTranscriptOutput,
-  ActiveDeliverableContextSync,
-  applyLiveOutputUpdate,
-  attachAudioContextResumeGuard,
-  attachMicDisconnectRecovery,
-  buildActiveDeliverableContextPayload,
-  buildManagedLiveWebSocketUrl,
-  coalesceLiveOutputUpdates,
-  decodePcm16ToFloat32,
-  isResumableAudioContextState,
-  LIVE_MIC_AUDIO_CONSTRAINTS,
-  LiveOutputFrameBatcher,
-  LiveTranscriptFrameBatcher,
-  mapAndSmoothVocalLevel,
-  MAX_PREOPEN_MIC_BUFFER_BYTES,
-  normalizeLiveSpeechTranscript,
-  PreOpenMicAudioBuffer,
-  reduceLiveVoiceToolCallEvent,
-  resolveLiveVoiceErrorMessage,
-  shouldSendBootstrapAudioReady,
-  syncGracefulHangupOnPlaybackTransition,
-  type LiveVoiceDesktopSpawnedInfo,
-  type UseLiveDuplexVoiceOptions,
-  type UseLiveDuplexVoiceResult,
+export type {
+  LiveVoiceDesktopSpawnedInfo,
+  UseLiveDuplexVoiceOptions,
+  UseLiveDuplexVoiceResult,
 };
 
 export function hasActiveLiveVoiceTakeoverResources(refs: {

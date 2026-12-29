@@ -48,9 +48,9 @@ export async function load(url, context, nextLoad) {
 register(`data:text/javascript;base64,${Buffer.from(assetLoaderSource, 'utf8').toString('base64')}`);
 
 test('createManagedSseEventBatcher coalesces 100 consecutive text.delta events into one frame flush with identical final snapshot', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
+  const { createManagedSseEventBatcher } = await import('../src/managed-agent/managed-agent-sse');
   const {
-    applyManagedEventToSnapshot,
-    createManagedSseEventBatcher,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -142,9 +142,9 @@ test('createManagedSseEventBatcher coalesces 100 consecutive text.delta events i
 });
 
 test('createManagedSseEventBatcher flushes buffered deltas strictly before lifecycle events (tool.started, turn.completed)', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
+  const { createManagedSseEventBatcher } = await import('../src/managed-agent/managed-agent-sse');
   const {
-    applyManagedEventToSnapshot,
-    createManagedSseEventBatcher,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -211,7 +211,7 @@ test('createManagedSseEventBatcher flushes buffered deltas strictly before lifec
 });
 
 test('createManagedSseEventBatcher flushes via timer fallback in hidden tabs and Node environments without rAF, and on stream close', async () => {
-  const { createManagedSseEventBatcher } = await import('../src/managed-agent/useManagedAgent');
+  const { createManagedSseEventBatcher } = await import('../src/managed-agent/managed-agent-sse');
 
   // 1. Hidden tab uses timer fallback without scheduling rAF
   let rafCalled = 0;
@@ -268,8 +268,8 @@ test('createManagedSseEventBatcher flushes via timer fallback in hidden tabs and
 });
 
 test('applyManagedEventToSnapshot preserves sessionDetails[sid] reference and avoids sorting sessions on text.delta', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
   const {
-    applyManagedEventToSnapshot,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');
@@ -487,9 +487,9 @@ test('renderManagedMarkdownBlocks incremental cache matches full renderToStaticM
 });
 
 test('createManagedSseEventBatcher coalesces consecutive sidecar.delta events into one frame flush and flushes in order before sidecar.completed', async () => {
+  const { applyManagedEventToSnapshot } = await import('../src/managed-agent/managed-agent-reducer');
+  const { createManagedSseEventBatcher } = await import('../src/managed-agent/managed-agent-sse');
   const {
-    applyManagedEventToSnapshot,
-    createManagedSseEventBatcher,
     getManagedAgentSnapshot,
     resetManagedAgentStoreForTest,
   } = await import('../src/managed-agent/useManagedAgent');

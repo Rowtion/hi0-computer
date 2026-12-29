@@ -556,6 +556,110 @@ export function Demo({ appsLabel, launchpadLabel }: { appsLabel: string; launchp
   );
 });
 
+test('check-design-system.mjs orphaned .hi0-* CSS selector gate allows active/dynamic/vendor selectors and fails on orphaned selectors', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { compileTokensTargets } = await import('../scripts/build-tokens.mjs');
+  const { findOrphanedCssSelectors, runDesignSystemChecks } = await import(
+    '../scripts/check-design-system.mjs'
+  );
+
+  const compiled = compileTokensTargets();
+  const tmpRepo = mkdtempSync(join(tmpdir(), 'hi0-orphaned-css-gate-'));
+  try {
+    for (const [rel, content] of Object.entries(compiled)) {
+      const full = join(tmpRepo, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, 'utf8');
+    }
+    const srcDir = join(tmpRepo, 'apps/space-console/src');
+    mkdirSync(join(srcDir, 'ui'), { recursive: true });
+    mkdirSync(join(srcDir, 'vendor/arc'), { recursive: true });
+    mkdirSync(join(srcDir, 'feature'), { recursive: true });
+    writeFileSync(
+      join(srcDir, 'ui/index.tsx'),
+      'export { Button, IconButton, DisclosureButton, Badge, Alert, Input, Select, Textarea, PasswordField, Switch, Checkbox, SegmentedControl, Tooltip, Dialog, DialogContent, EmptyState, motionTokens } from "./x";',
+      'utf8',
+    );
+    writeFileSync(join(srcDir, 'vendor/arc/LICENSE'), 'MIT', 'utf8');
+    writeFileSync(
+      join(srcDir, 'vendor/arc/vendor.css'),
+      '.hi0-vendor-unreferenced { display: block; }\n',
+      'utf8',
+    );
+    for (const ns of ['core', 'desktop', 'settings', 'apps']) {
+      mkdirSync(join(srcDir, 'i18n/locales/zh-Hans'), { recursive: true });
+      mkdirSync(join(srcDir, 'i18n/locales/en'), { recursive: true });
+      writeFileSync(join(srcDir, `i18n/locales/zh-Hans/${ns}.json`), JSON.stringify({ a: '一' }), 'utf8');
+      writeFileSync(join(srcDir, `i18n/locales/en/${ns}.json`), JSON.stringify({ a: 'One' }), 'utf8');
+    }
+
+    writeFileSync(
+      join(tmpRepo, 'apps/space-console/index.html'),
+      '<!doctype html><html><body class="hi0-html-root"><div id="root"></div></body></html>\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(srcDir, 'feature/Panel.tsx'),
+      'export function Panel({ edge }: { edge: string }) { return <div className={`hi0-active-panel hi0-win-resize--${edge}`} />; }\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(srcDir, 'feature/panel.css'),
+      [
+        '/* .hi0-commented-out-class { color: red; } */',
+        '.hi0-active-panel { display: flex; }',
+        '.hi0-html-root { margin: 0; }',
+        '.hi0-win-resize--se { cursor: nwse-resize; }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 1. Active TSX selector, index.html selector, allowlisted dynamic prefix, and vendor CSS all pass
+    assert.deepEqual(findOrphanedCssSelectors(tmpRepo), []);
+    const cleanResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot, ratchetBaseline: {} });
+    assert.deepEqual(
+      cleanResult.failures,
+      [],
+      `Expected active + allowlisted dynamic + vendor selectors to pass, got: ${cleanResult.failures.join('; ')}`,
+    );
+
+    // 2. Introducing an unreferenced .hi0-* selector fails the gate with file path and line number
+    writeFileSync(
+      join(srcDir, 'feature/panel.css'),
+      [
+        '.hi0-active-panel { display: flex; }',
+        '.hi0-win-resize--se { cursor: nwse-resize; }',
+        '.hi0-dead-legacy-card { opacity: 0.5; }',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const orphaned = findOrphanedCssSelectors(tmpRepo);
+    assert.deepEqual(orphaned, [
+      {
+        file: 'apps/space-console/src/feature/panel.css',
+        line: 3,
+        className: 'hi0-dead-legacy-card',
+      },
+    ]);
+
+    const failResult = runDesignSystemChecks({ repoRoot: tmpRepo, pkgRoot, ratchetBaseline: {} });
+    assert.ok(
+      failResult.failures.some(
+        (f) =>
+          f.includes('[ORPHANED CSS]') &&
+          f.includes('apps/space-console/src/feature/panel.css:3') &&
+          f.includes('.hi0-dead-legacy-card'),
+      ),
+      `Expected [ORPHANED CSS] failure for .hi0-dead-legacy-card, got: ${failResult.failures.join('; ')}`,
+    );
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
 test('check-design-system.mjs flags template-literal and expression aria-label mismatches over conditional visible text and allows accessibleContext/VisuallyHidden', async () => {
   const { findAccessibleNameViolations } = await import('../scripts/check-design-system.mjs');
 

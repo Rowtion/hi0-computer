@@ -565,15 +565,6 @@
   flex-shrink: 0;
 }
 
-.hi0-macset__status-text {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 480;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
 .hi0-macset__mono {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -958,29 +949,6 @@
   gap: 8px;
 }
 
-.hi0-macset__wp-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  text-align: left;
-  cursor: pointer;
-  outline: none;
-}
-
-.hi0-macset__wp-thumb {
-  position: relative;
-  overflow: hidden;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  border-radius: var(--md-sys-shape-corner-md);
-  border: 2px solid transparent;
-  box-shadow: inset 0 0 0 1px var(--md-sys-color-outline-variant);
-  transition:
-    border-color 140ms var(--md-sys-motion-easing-standard),
-    box-shadow 140ms var(--md-sys-motion-easing-standard),
-    transform 140ms var(--md-sys-motion-easing-standard);
-}
-
 .hi0-macset__wp-random-bg {
   position: absolute;
   inset: 0;
@@ -1013,36 +981,6 @@
   gap: 4px;
   background: color-mix(in oklab, var(--md-sys-color-scrim) 54%, transparent);
   font-size: 11px;
-  font-weight: 600;
-}
-
-.hi0-macset__wp-card:hover .hi0-macset__wp-thumb,
-.hi0-macset__wp-card:focus-visible .hi0-macset__wp-thumb {
-  transform: translateY(-1px);
-  border-color: var(--md-sys-color-outline);
-}
-
-.hi0-macset__wp-card:focus-visible .hi0-macset__wp-thumb {
-  outline: var(--hi0-focus-ring-width, 2px) solid var(--hi0-focus-ring);
-  outline-offset: var(--hi0-focus-ring-offset, 2px);
-}
-
-.hi0-macset__wp-card[data-selected='true'] .hi0-macset__wp-thumb {
-  border-color: var(--md-sys-color-primary);
-  box-shadow: 0 0 0 2px var(--md-sys-color-secondary-container);
-}
-
-.hi0-macset__wp-name {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--md-sys-color-on-surface-variant);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hi0-macset__wp-card[data-selected='true'] .hi0-macset__wp-name {
-  color: var(--md-sys-color-on-surface);
   font-weight: 600;
 }
 
@@ -1676,10 +1614,9 @@
   }
 
   .hi0-macset__voice-card,
-  .hi0-macset__theme-preview,
-  .hi0-macset__wp-thumb,
-  .hi0-macset__wp-photo-tile,
-  .hi0-macset__wp-more-tile {
+.hi0-macset__theme-preview,
+.hi0-macset__wp-photo-tile,
+.hi0-macset__wp-more-tile {
     transition:
       opacity 120ms ease,
       background-color 120ms ease,
@@ -1687,8 +1624,7 @@
   }
 
   .hi0-macset__theme-card:hover .hi0-macset__theme-preview,
-  .hi0-macset__wp-card:hover .hi0-macset__wp-thumb,
-  .hi0-macset__wp-photo-tile:hover {
+.hi0-macset__wp-photo-tile:hover {
     transform: none;
   }
 }
@@ -1700,83 +1636,6 @@
 
 .hi0-macset__status-dot--stopped {
   background: var(--md-sys-color-outline);
-}
-
-.hi0-macset__checkpoint-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  flex-wrap: wrap;
-}
-
-.hi0-macset__checkpoint-usage {
-  color: var(--md-sys-color-on-surface-variant);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.hi0-macset__checkpoint-warn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--md-sys-shape-corner-sm);
-  background: var(--md-sys-color-error-container);
-  color: var(--md-sys-color-on-error-container);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.hi0-macset__checkpoint-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-}
-
-.hi0-macset__checkpoint-input-wrap {
-  flex: 1;
-  min-width: 0;
-}
-
-.hi0-macset__checkpoint-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-}
-
-.hi0-macset__checkpoint-item {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--md-sys-shape-corner-md);
-  background: var(--md-sys-color-surface-container-low);
-  border: 1px solid var(--md-sys-color-outline-variant);
-}
-
-.hi0-macset__checkpoint-item-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.hi0-macset__checkpoint-meta {
-  font-size: 11.5px;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
-.hi0-macset__section-head-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* External AI Apps (MCP) drill-in rows */

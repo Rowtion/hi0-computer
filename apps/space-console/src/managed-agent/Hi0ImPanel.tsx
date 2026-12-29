@@ -498,6 +498,10 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
   onOpenAgentSettings,
 }: Hi0ImPanelProps) {
   const { t, locale } = useI18n();
+  const translate = useCallback(
+    (key: string, params?: Record<string, string | number>) => t(key as never, params),
+    [t],
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const prevQuestionIdRef = useRef<string>('');
@@ -586,7 +590,7 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
             <p className="hi0-im__empty-hint">{t('companionDrawer.unconfiguredHint' as never)}</p>
             {onOpenAgentSettings ? (
               <Button size="sm" variant="primary" onClick={onOpenAgentSettings}>
-                {t('shellRail.settingsAria' as never)}
+                {t('activity.managed.configureAction')}
               </Button>
             ) : null}
           </div>
@@ -736,10 +740,6 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
             {isMainRunning ? (() => {
               const tools = streaming?.tools ?? [];
               const hasActiveTool = tools.some((tr) => tr.status === 'running');
-              const translate = t as unknown as (
-                key: string,
-                params?: Record<string, string | number>,
-              ) => string;
               const localizedPhase = hasActiveTool
                 ? resolveLiveTaskPhaseLabel(streaming, null, translate)
                 : streaming?.latestThoughtHeading?.trim() ||

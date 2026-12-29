@@ -558,9 +558,15 @@
 }
 
 @media (max-width: 760px) {
-  .hi0-live-subtitles {
+  .hi0-live-subtitles,
+  .hi0-live-subtitles[data-companion-open='true'][data-companion-side='right'],
+  .hi0-live-subtitles[data-companion-open='true'][data-companion-side='left'] {
     left: 24px;
     right: 24px;
+  }
+
+  .hi0-live-subtitles[data-companion-open='true'] {
+    z-index: var(--z-overlay-subtitles, 4550);
   }
 }
 

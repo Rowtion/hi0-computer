@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pipeline } from 'node:stream/promises';
 import type { ArtifactService } from './artifact-service.js';
 import type { ArtifactCommentAnchor } from './artifact-comments.js';
 import { ArtifactPublicShareError } from './artifact-public-share.js';
 import { sendArtifactMarkdownResponse } from './artifact-reference.js';
-import { isValidArtifactId } from './artifact-store.js';
+import { ArtifactStoreError, isValidArtifactId } from './artifact-store.js';
 
 function classifyPublicShareErrorStatus(err: unknown): number {
   if (err instanceof ArtifactPublicShareError) {
@@ -215,7 +216,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       }
       try {
         const body = await readJsonBody(req);
-        const updated = service.store.updateMetadata(id, {
+        const updated = await service.store.updateMetadataAsync(id, {
           title: typeof body.title === 'string' ? body.title : undefined,
           description: typeof body.description === 'string' ? body.description : undefined,
           icon: typeof body.icon === 'string' ? body.icon : undefined,
@@ -350,6 +351,31 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       return true;
     }
 
+    // POST /api/artifacts/<id>/restore — non-destructively restore a prior version as a new head
+    if (action === 'restore' && method === 'POST') {
+      if (!canControl) {
+        sendJson(res, 403, { ok: false, error: 'Read-only viewer cannot restore artifact versions.' });
+        return true;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const version = body.version;
+        if (typeof version !== 'number' || !Number.isInteger(version) || version <= 0) {
+          sendJson(res, 400, { ok: false, error: 'A positive integer version is required.' });
+          return true;
+        }
+        const restored = await service.restoreVersion(id, version, {
+          agent: typeof body.agent === 'string' ? body.agent : 'user',
+          label: typeof body.label === 'string' ? body.label : undefined,
+        });
+        sendJson(res, 200, { ok: true, ...restored });
+      } catch (err) {
+        const status = err instanceof ArtifactStoreError && err.code === 'not_found' ? 404 : 400;
+        sendJson(res, status, { ok: false, error: (err as Error).message });
+      }
+      return true;
+    }
+
     // GET/POST /api/artifacts/<id>/comments
     if (action === 'comments') {
       if (method === 'GET') {
@@ -468,7 +494,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
       }
       try {
         const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, unknown>;
-        const resDup = service.store.duplicate(
+        const resDup = await service.store.duplicateAsync(
           id,
           typeof body.title === 'string' ? body.title : undefined,
         );
@@ -568,7 +594,7 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
         const vParam = Number(url.searchParams.get('version') ?? 0);
         const vNum = vParam > 0 ? vParam : undefined;
         if (format === 'html') {
-          const { filename, html } = service.exportHtml(id, vNum);
+          const { filename, html } = await service.exportHtmlAsync(id, vNum);
           const buf = Buffer.from(html, 'utf8');
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
@@ -578,17 +604,20 @@ export function createArtifactHubRouteHandler(deps: ArtifactHubRouteDeps) {
           });
           res.end(buf);
         } else {
-          const { filename, buffer } = service.exportZip(id, vNum);
+          const { filename, stream } = await service.exportZipStream(id, vNum);
           res.writeHead(200, {
             'Content-Type': 'application/zip',
-            'Content-Length': String(buffer.byteLength),
             'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
             'Cache-Control': 'no-store',
           });
-          res.end(buffer);
+          await pipeline(stream, res);
         }
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: (err as Error).message });
+        if (!res.headersSent) {
+          sendJson(res, 400, { ok: false, error: (err as Error).message });
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
       }
       return true;
     }

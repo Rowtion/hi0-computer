@@ -1777,4 +1777,294 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
     );
     assert.match(grepSafe, /\/workspace\/src\/target\/file\.ts/);
   });
+
+  it('caches canonical roots with in-flight deduplication, TTL expiry, and skips linked roots on /workspace reads and default-cwd shell', async (t) => {
+    const ws = makeTempDir('cache-ws');
+    const deepDir = join(ws, 'a', 'b', 'c', 'd', 'e');
+    mkdirSync(deepDir, { recursive: true });
+    writeFileSync(join(deepDir, 'target.txt'), 'hello cached root\n', 'utf8');
+
+    const linkedDirs = [
+      makeTempDir('cache-proj-0'),
+      makeTempDir('cache-proj-1'),
+      makeTempDir('cache-proj-2'),
+    ];
+    const linked: SandboxLinkedRoot[] = linkedDirs.map((dir, i) => ({
+      mountName: `proj_${i}`,
+      hostPath: dir,
+    }));
+
+    let linkedCalls = 0;
+    let fakeNow = Date.now();
+    t.mock.method(Date, 'now', () => fakeNow);
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        getLinkedRoots: () => {
+          linkedCalls += 1;
+          return linked;
+        },
+        isContainerAvailable: () => true,
+        execInContainer: async (_cmd, opts) => ({ exitCode: 0, stdout: opts.cwd, stderr: '' }),
+      }),
+    );
+    const ctx = makeToolContext();
+
+    const statMock = t.mock.method(fsPromises, 'stat');
+    const lstatMock = t.mock.method(fsPromises, 'lstat');
+    const realpathMock = t.mock.method(fsPromises, 'realpath');
+    const accessMock = t.mock.method(fsPromises, 'access');
+
+    // 1. Cold parallel batch: workspace root resolved once via in-flight dedup,
+    // fast path uses 1 lstat + 1 realpath per read, linked roots untouched.
+    const batchResults = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        tools.read_file!.execute({ path: 'a/b/c/d/e/target.txt' }, ctx),
+      ),
+    );
+    for (const res of batchResults) {
+      assert.equal(isErrorResult(res), false);
+      assert.match(asText(res), /hello cached root/);
+    }
+    assert.equal(linkedCalls, 0, 'workspace reads must not call getLinkedRoots()');
+    assert.equal(accessMock.mock.callCount(), 0, 'must not call fsPromises.access');
+    assert.equal(statMock.mock.callCount(), 1, 'in-flight dedup must stat /workspace once');
+    assert.equal(lstatMock.mock.callCount(), 8, 'fast path must lstat once per read');
+    assert.equal(
+      realpathMock.mock.callCount(),
+      9,
+      '1 realpath for /workspace root + 1 fast-path realpath per read',
+    );
+    for (const call of statMock.mock.calls) {
+      const arg = String(call.arguments[0]);
+      for (const dir of linkedDirs) {
+        assert.equal(arg.startsWith(dir), false, `must not stat linked root ${dir}`);
+      }
+    }
+
+    // 2. Warm cache hit for read_file and default-cwd shell: 0 root stats, 0 linked calls.
+    statMock.mock.resetCalls();
+    lstatMock.mock.resetCalls();
+    realpathMock.mock.resetCalls();
+
+    const warmRead = await tools.read_file!.execute({ path: 'a/b/c/d/e/target.txt' }, ctx);
+    assert.equal(isErrorResult(warmRead), false);
+    assert.equal(statMock.mock.callCount(), 0, 'warm read_file must hit workspace root cache');
+    assert.equal(lstatMock.mock.callCount(), 1);
+    assert.equal(realpathMock.mock.callCount(), 1);
+    assert.equal(linkedCalls, 0);
+
+    statMock.mock.resetCalls();
+    lstatMock.mock.resetCalls();
+    realpathMock.mock.resetCalls();
+
+    const shellRes = await tools.shell!.execute({ command: 'pwd' }, ctx);
+    assert.equal(isErrorResult(shellRes), false);
+    assert.match(asText(shellRes), /cwd: \/workspace/);
+    assert.equal(statMock.mock.callCount(), 0, 'warm default-cwd shell must not stat');
+    assert.equal(lstatMock.mock.callCount(), 0);
+    assert.equal(realpathMock.mock.callCount(), 0);
+    assert.equal(linkedCalls, 0, 'default-cwd shell must not call getLinkedRoots()');
+
+    // 3. TTL expiry re-canonicalizes /workspace on next call.
+    fakeNow += 2_500;
+    const afterTtl = await tools.read_file!.execute({ path: 'a/b/c/d/e/target.txt' }, ctx);
+    assert.equal(isErrorResult(afterTtl), false);
+    assert.equal(statMock.mock.callCount(), 1, 'expired root cache must re-stat /workspace');
+    assert.equal(linkedCalls, 0);
+  });
+
+  it('applies live linked-root additions, removals, and readOnly toggles immediately despite caching', async () => {
+    const ws = makeTempDir('live-roots-ws');
+    const projA = makeTempDir('live-roots-a');
+    const projB = makeTempDir('live-roots-b');
+    writeFileSync(join(projA, 'a.txt'), 'alpha-v1\n', 'utf8');
+    writeFileSync(join(projB, 'b.txt'), 'beta-v1\n', 'utf8');
+
+    let linked: SandboxLinkedRoot[] = [{ mountName: 'alpha', hostPath: projA, readOnly: false }];
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        getLinkedRoots: () => linked,
+        isContainerAvailable: () => true,
+        execInContainer: async (_cmd, opts) => ({ exitCode: 0, stdout: opts.cwd, stderr: '' }),
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // Populate cache for alpha
+    const readA = await tools.read_file!.execute({ path: '/projects/alpha/a.txt' }, ctx);
+    assert.equal(isErrorResult(readA), false);
+    assert.match(asText(readA), /alpha-v1/);
+
+    // Toggle readOnly -> true immediately blocks writes & edits
+    linked = [{ mountName: 'alpha', hostPath: projA, readOnly: true }];
+    const blockedWrite = await tools.write_file!.execute(
+      { path: '/projects/alpha/new.txt', content: 'nope' },
+      ctx,
+    );
+    assert.equal(isErrorResult(blockedWrite), true);
+    assert.match(asText(blockedWrite), /READ_ONLY_ROOT/);
+
+    const blockedEdit = await tools.edit_file!.execute(
+      { path: '/projects/alpha/a.txt', old_string: 'alpha-v1', new_string: 'alpha-v2' },
+      ctx,
+    );
+    assert.equal(isErrorResult(blockedEdit), true);
+    assert.match(asText(blockedEdit), /READ_ONLY_ROOT/);
+
+    // Toggle readOnly -> false immediately permits edits
+    linked = [{ mountName: 'alpha', hostPath: projA, readOnly: false }];
+    const allowedEdit = await tools.edit_file!.execute(
+      { path: '/projects/alpha/a.txt', old_string: 'alpha-v1', new_string: 'alpha-v2' },
+      ctx,
+    );
+    assert.equal(isErrorResult(allowedEdit), false);
+    assert.equal(readFileSync(join(projA, 'a.txt'), 'utf8'), 'alpha-v2\n');
+
+    // Add beta dynamically
+    linked = [
+      { mountName: 'alpha', hostPath: projA, readOnly: false },
+      { mountName: 'beta', hostPath: projB, readOnly: false },
+    ];
+    const readB = await tools.read_file!.execute({ path: '/projects/beta/b.txt' }, ctx);
+    assert.equal(isErrorResult(readB), false);
+    assert.match(asText(readB), /beta-v1/);
+
+    // Remove alpha dynamically
+    linked = [{ mountName: 'beta', hostPath: projB, readOnly: false }];
+    const removedRead = await tools.read_file!.execute({ path: '/projects/alpha/a.txt' }, ctx);
+    assert.equal(isErrorResult(removedRead), true);
+    assert.match(asText(removedRead), /SANDBOX_PATH_ESCAPED/);
+
+    const removedShell = await tools.shell!.execute(
+      { command: 'pwd', cwd: '/projects/alpha' },
+      ctx,
+    );
+    assert.equal(isErrorResult(removedShell), true);
+    assert.match(asText(removedShell), /SANDBOX_PATH_ESCAPED/);
+  });
+
+  it('lazily loads all roots for cross-root symlinks, rejects escaping symlinks, and rejects invalid prefixes before filesystem I/O', async (t) => {
+    const ws = makeTempDir('cross-root-ws');
+    const proj = makeTempDir('cross-root-proj');
+    const outside = makeTempDir('cross-root-outside');
+
+    writeFileSync(join(proj, 'shared.txt'), 'from-linked-project\n', 'utf8');
+    writeFileSync(join(outside, 'secret.txt'), 'outside-secret\n', 'utf8');
+
+    symlinkSync(proj, join(ws, 'to_proj'));
+    symlinkSync(outside, join(ws, 'to_outside'));
+    symlinkSync(join(outside, 'secret.txt'), join(ws, 'escape_leaf.txt'));
+
+    let projReadOnly = false;
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        getLinkedRoots: () => [{ mountName: 'proj', hostPath: proj, readOnly: projReadOnly }],
+        isContainerAvailable: () => true,
+        execInContainer: async () => ({ exitCode: 0, stdout: 'ok', stderr: '' }),
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // 1. Invalid path prefixes rejected before touching the filesystem
+    const statMock = t.mock.method(fsPromises, 'stat');
+    const lstatMock = t.mock.method(fsPromises, 'lstat');
+    const realpathMock = t.mock.method(fsPromises, 'realpath');
+
+    for (const badPath of ['/etc/passwd', '../escape.txt', '~/secret.txt', 'C:\\Windows\\win.ini']) {
+      const res = await tools.read_file!.execute({ path: badPath }, ctx);
+      assert.equal(isErrorResult(res), true);
+      assert.match(asText(res), /SANDBOX_PATH_ESCAPED/);
+    }
+    const badShell = await tools.shell!.execute({ command: 'pwd', cwd: '/etc' }, ctx);
+    assert.equal(isErrorResult(badShell), true);
+    assert.match(asText(badShell), /SANDBOX_PATH_ESCAPED/);
+
+    assert.equal(statMock.mock.callCount(), 0, 'invalid paths must not stat');
+    assert.equal(lstatMock.mock.callCount(), 0, 'invalid paths must not lstat');
+    assert.equal(realpathMock.mock.callCount(), 0, 'invalid paths must not realpath');
+
+    // 2. Cross-root symlink from /workspace into linked /projects/proj succeeds
+    const crossRead = await tools.read_file!.execute({ path: 'to_proj/shared.txt' }, ctx);
+    assert.equal(isErrorResult(crossRead), false);
+    assert.match(asText(crossRead), /from-linked-project/);
+
+    const crossWrite = await tools.write_file!.execute(
+      { path: 'to_proj/written.txt', content: 'cross-root-ok\n' },
+      ctx,
+    );
+    assert.equal(isErrorResult(crossWrite), false);
+    assert.equal(readFileSync(join(proj, 'written.txt'), 'utf8'), 'cross-root-ok\n');
+
+    // When linked project becomes read-only, writing through the cross-root symlink is rejected
+    projReadOnly = true;
+    const crossRoWrite = await tools.write_file!.execute(
+      { path: 'to_proj/blocked.txt', content: 'nope\n' },
+      ctx,
+    );
+    assert.equal(isErrorResult(crossRoWrite), true);
+    assert.match(asText(crossRoWrite), /SANDBOX_SYMLINK_ESCAPED/);
+
+    // 3. Escaping symlinks (both ancestor dir and leaf) remain strictly rejected
+    const escapeAncestor = await tools.read_file!.execute({ path: 'to_outside/secret.txt' }, ctx);
+    assert.equal(isErrorResult(escapeAncestor), true);
+    assert.match(asText(escapeAncestor), /SANDBOX_SYMLINK_ESCAPED/);
+
+    const escapeLeaf = await tools.read_file!.execute({ path: 'escape_leaf.txt' }, ctx);
+    assert.equal(isErrorResult(escapeLeaf), true);
+    assert.match(asText(escapeLeaf), /SANDBOX_SYMLINK_ESCAPED/);
+  });
+
+  it('invalidates cached roots when a root directory is deleted or replaced on disk before TTL expiry', async () => {
+    const parent = makeTempDir('invalidate-root-parent');
+    const ws = join(parent, 'ws');
+    const proj = join(parent, 'proj');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(ws, 'ok.txt'), 'ws-ok\n', 'utf8');
+    writeFileSync(join(proj, 'ok.txt'), 'proj-ok\n', 'utf8');
+
+    const tools = getToolMap(
+      createSandboxKernelTools({
+        checkControlGate: () => 'AGENT_CONTROL',
+        getWorkspaceRoot: () => ws,
+        getLinkedRoots: () => [{ mountName: 'temp', hostPath: proj, readOnly: false }],
+      }),
+    );
+    const ctx = makeToolContext();
+
+    // Warm both caches
+    assert.equal(isErrorResult(await tools.read_file!.execute({ path: 'ok.txt' }, ctx)), false);
+    assert.equal(
+      isErrorResult(await tools.read_file!.execute({ path: '/projects/temp/ok.txt' }, ctx)),
+      false,
+    );
+
+    // Delete linked root on disk before TTL expiry
+    rmSync(proj, { recursive: true, force: true });
+    const deletedRead = await tools.read_file!.execute({ path: '/projects/temp/ok.txt' }, ctx);
+    assert.equal(isErrorResult(deletedRead), true);
+    assert.match(asText(deletedRead), /SANDBOX_PATH_ESCAPED/);
+
+    const deletedWrite = await tools.write_file!.execute(
+      { path: '/projects/temp/new.txt', content: 'should-fail' },
+      ctx,
+    );
+    assert.equal(isErrorResult(deletedWrite), true);
+    assert.match(asText(deletedWrite), /SANDBOX_PATH_ESCAPED/);
+    assert.equal(existsSync(proj), false, 'must not recreate deleted linked project root');
+
+    // Replace workspace root directory with a regular file before TTL expiry
+    rmSync(ws, { recursive: true, force: true });
+    writeFileSync(ws, 'not-a-directory', 'utf8');
+    const replacedWsRead = await tools.read_file!.execute({ path: 'ok.txt' }, ctx);
+    assert.equal(isErrorResult(replacedWsRead), true);
+    assert.match(asText(replacedWsRead), /SANDBOX_UNINITIALIZED/);
+  });
 });

@@ -137,9 +137,10 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
     }
 
     // 2. End-to-end handoff, silent-start cleanup, and bootstrap.audio_ready gating in useLiveDuplexVoice
-    const { shouldSendBootstrapAudioReady, useLiveDuplexVoice } = await import(
-      '../src/managed-agent/useLiveDuplexVoice'
+    const { shouldSendBootstrapAudioReady } = await import(
+      '../src/managed-agent/live-voice-helpers'
     );
+    const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
 
     // Pure gate unit checks for playbackBlocked, silentMode, and audioContextState
     assert.equal(
@@ -546,12 +547,14 @@ test('Cold-start SpiritOrbDock AudioContext pre-unlock, handoff, silent-start cl
 test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz PCM16 decode, vocal RMS smoothing, and binary=1 WS URL builder', async () => {
   const { setMcpViewerTokenForTest } = await import('../src/lib/hub-auth');
   const {
-    buildManagedLiveWebSocketUrl,
     computeRmsEnergy,
-    decodePcm16ToFloat32,
     downsampleFloat32ToInt16Pcm,
+  } = await import('../src/managed-agent/live-mic-capture');
+  const {
+    buildManagedLiveWebSocketUrl,
+    decodePcm16ToFloat32,
     mapAndSmoothVocalLevel,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
 
   // 1. WebSocket URL builder defaults to binary=1 (zero-base64 downstream 24kHz PCM) + viewerToken + model
   setMcpViewerTokenForTest(null);
@@ -614,7 +617,7 @@ test('useLiveDuplexVoice DSP helpers: 48kHz -> 16kHz PCM16 downsampling, 24kHz P
     LIVE_MIC_AUDIO_CONSTRAINTS,
     MAX_PREOPEN_MIC_BUFFER_BYTES,
     PreOpenMicAudioBuffer,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
   assert.deepEqual(LIVE_MIC_AUDIO_CONSTRAINTS, {
     channelCount: 1,
     echoCancellation: true,
@@ -982,7 +985,7 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
     LIVE_CAPTION_COMPLETED_TTL_MS,
     formatRollingLiveCaption,
     resolveVisibleDualTrackCaptions,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-duplex-timeline');
 
   // 0. Verify intra-CJK space cleanup, natural multi-line wrap (no `…` truncation on normal 2-line replies),
   // and clean sentence-boundary page flip only when an unusually long multi-sentence reply exceeds ~3 lines
@@ -1148,13 +1151,13 @@ test('ZeroSpiritOrb & SpiritOrbDock render single-track and concurrent 2-track o
 
 test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal capsule composer, CJK ASR normalizer, and Spatial Deliverable Store guardrails', async () => {
   const { I18nProvider } = await import('../src/i18n');
+  const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
   const {
     ORB_RADIUS_PX,
     SPIRIT_ORB_MAGNETIC_ANCHORS,
-    SpiritOrbDock,
     anchorToRailPosition,
     resolveSafeRailPoint,
-  } = await import('../src/managed-agent/SpiritOrbDock');
+  } = await import('../src/managed-agent/spirit-orb-geometry');
   const {
     DEFAULT_LIVE_SUBTITLE_STYLE,
     patchLiveSubtitleStyle,
@@ -1474,7 +1477,7 @@ test('Independent Skydive-style LiveSubtitleOverlay voice styling, Q2 minimal ca
   }
 
   // 4. CJK ASR space normalizer collapses 3+ consecutive single-char tokens while preserving Latin spacing
-  const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/live-voice-helpers');
   assert.equal(
     normalizeLiveSpeechTranscript('今 天 科 技 圈 有 什 么 事'),
     '今天科技圈有什么事',
@@ -1620,7 +1623,7 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
     resetLiveSubtitleStyle,
     setPreferredLiveVoice,
   } = await import('../src/managed-agent/live-subtitle-style');
-  const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { buildManagedLiveWebSocketUrl } = await import('../src/managed-agent/live-voice-helpers');
 
   assert.equal(DEFAULT_CLIENT_LIVE_VOICE, 'Aoede');
   assert.equal(LIVE_VOICE_PERSONA_STORAGE_KEY, 'hi0.liveVoice.voice.v2');
@@ -1652,9 +1655,8 @@ test('Live voice persona store and bilingual subtitle style patch normalization 
 
 test('Live captions strip <hidden> control tags and SpatialDeliverableCard renders sandboxed interactive HTML apps cleanly without duplicate buttons', async () => {
   const { I18nProvider } = await import('../src/i18n');
-  const { formatRollingLiveCaption, normalizeLiveSpeechTranscript } = await import(
-    '../src/managed-agent/useLiveDuplexVoice'
-  );
+  const { formatRollingLiveCaption } = await import('../src/managed-agent/live-duplex-timeline');
+  const { normalizeLiveSpeechTranscript } = await import('../src/managed-agent/live-voice-helpers');
   const {
     abortUnfinishedSpatialDeliverable,
     dismissSpatialDeliverable,
@@ -2175,7 +2177,7 @@ test('GeminiLiveWebRtcClient preserves native NetEQ jitter buffer, never mutes n
 });
 
 test('Live Voice tool.call progress stays visible while started and puts SpiritOrb into scanning state', async () => {
-  const { reduceLiveVoiceToolCallEvent } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { reduceLiveVoiceToolCallEvent } = await import('../src/managed-agent/live-voice-helpers');
   const { resolveZeroOrbState } = await import('../src/managed-agent/ZeroSpiritOrb');
 
   const started = reduceLiveVoiceToolCallEvent(
@@ -3225,7 +3227,7 @@ test('useLiveDuplexVoice recovery helpers: mic disconnect/devicechange, AudioCon
     attachMicDisconnectRecovery,
     isResumableAudioContextState,
     syncGracefulHangupOnPlaybackTransition,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
 
   // 1. AudioContext resume guard handles both 'suspended' and 'interrupted' states
   assert.equal(isResumableAudioContextState('suspended'), true);
@@ -3462,7 +3464,7 @@ test('useLiveDuplexVoice accumulates delta-only transcript.output frames in turn
   const {
     accumulateAssistantTranscriptOutput,
     buildManagedLiveWebSocketUrl,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
 
   setMcpViewerTokenForTest(null);
   assert.equal(
@@ -3957,7 +3959,7 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
   const { readFileSync } = await import('node:fs');
   const { dirname, resolve } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
-  const { shouldSendBootstrapAudioReady } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { shouldSendBootstrapAudioReady } = await import('../src/managed-agent/live-voice-helpers');
 
   // WebRTC: must wait for BOTH liveReady AND webrtcReadyToListen
   assert.equal(
@@ -4076,7 +4078,7 @@ test('shouldSendBootstrapAudioReady defers bootstrap.audio_ready on WebRTC until
 });
 
 test('createVoiceLevelChannel clamps values, deduplicates updates, and manages listener lifecycles cleanly', async () => {
-  const { createVoiceLevelChannel } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { createVoiceLevelChannel } = await import('../src/managed-agent/live-voice-preferences');
 
   const ch = createVoiceLevelChannel(0.25);
   assert.equal(ch.current, 0.25);
@@ -4121,7 +4123,7 @@ test('LiveOutputFrameBatcher coalesces non-final deltas per animation frame, flu
   const {
     applyLiveOutputUpdate,
     LiveOutputFrameBatcher,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
 
   type Update = Parameters<typeof applyLiveOutputUpdate>[1];
   type Output = ReturnType<typeof applyLiveOutputUpdate>;
@@ -4247,7 +4249,7 @@ test('Imperative voiceLevelChannel powers ZeroSpiritOrb and LiveVoiceAmbientOver
   const { readFileSync } = await import('node:fs');
   const { dirname, resolve } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
-  const { createVoiceLevelChannel } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { createVoiceLevelChannel } = await import('../src/managed-agent/live-voice-preferences');
   const { LiveVoiceAmbientOverlay } = await import('../src/managed-agent/LiveVoiceAmbientOverlay');
   const { ZeroSpiritOrb } = await import('../src/managed-agent/ZeroSpiritOrb');
   const { SpiritOrbDock } = await import('../src/managed-agent/SpiritOrbDock');
@@ -5538,7 +5540,7 @@ test('resumeBlockedVoicePlayback invokes fallbackSink and AudioContext.resume sy
 
 test('AudioContext stall recovery detects stalled suspended contexts and clears on running state', async () => {
   const { probeStalledAudioContext } = await import('../src/managed-agent/live-audio-output');
-  const { attachAudioContextResumeGuard } = await import('../src/managed-agent/useLiveDuplexVoice');
+  const { attachAudioContextResumeGuard } = await import('../src/managed-agent/live-voice-helpers');
   const { readFileSync } = await import('node:fs');
   const { dirname, resolve } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
@@ -6950,8 +6952,8 @@ test('useLiveDuplexVoice batches live.output spatial deliverable upserts per rAF
   const {
     coalesceLiveOutputUpdates,
     LiveOutputFrameBatcher,
-    useLiveDuplexVoice,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
+  const { useLiveDuplexVoice } = await import('../src/managed-agent/useLiveDuplexVoice');
   const {
     getSpatialDeliverables,
     resetSpatialDeliverableForTest,
@@ -7320,7 +7322,7 @@ test('ActiveDeliverableContextSync deduplicates unchanged app.context frames dur
   const {
     ActiveDeliverableContextSync,
     buildActiveDeliverableContextPayload,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
   const {
     dismissSpatialDeliverable,
     getSpatialDeliverables,
@@ -7491,7 +7493,7 @@ test('LiveTranscriptFrameBatcher coalesces burst transcript deltas per animation
   const {
     accumulateAssistantTranscriptOutput,
     LiveTranscriptFrameBatcher,
-  } = await import('../src/managed-agent/useLiveDuplexVoice');
+  } = await import('../src/managed-agent/live-voice-helpers');
 
   const rafQueue: Array<{ id: number; cb: () => void }> = [];
   const cancelledIds: number[] = [];
@@ -7705,7 +7707,7 @@ test('LiveVoiceRuntimeBridge isolates caption strings from SpiritOrbDock state a
   const { dirname, resolve } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const { accumulateAssistantTranscriptOutput } = await import(
-    '../src/managed-agent/useLiveDuplexVoice'
+    '../src/managed-agent/live-voice-helpers'
   );
 
   const here = dirname(fileURLToPath(import.meta.url));
