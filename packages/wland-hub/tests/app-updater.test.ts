@@ -1553,18 +1553,23 @@ test('MacAppUpdater on Linux verifies signed manifest + SHA-256, blocks unsigned
     assert.equal(spawnedScripts.length, 1);
 
     // Execute generated swap script and verify atomic replacement
-    execFileSync('/bin/sh', [spawnedScripts[0]!], {
-      env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
-      stdio: 'pipe',
-    });
-    assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
-    assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    if (process.platform !== 'win32') {
+      execFileSync('/bin/sh', [spawnedScripts[0]!], {
+        env: { ...process.env, HI0_SKIP_RELAUNCH: '1' },
+        stdio: 'pipe',
+      });
+      assert.deepEqual(readFileSync(targetAppImage), newAppImageBytes);
+      assert.equal(existsSync(`${targetAppImage}.hi0-prev`), false);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('buildLinuxAtomicSwapScript restores backup automatically if swap fails', () => {
+test(
+  'buildLinuxAtomicSwapScript restores backup automatically if swap fails',
+  { skip: process.platform === 'win32' ? 'POSIX /bin/sh and chmod semantics required' : false },
+  () => {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     return;
   }
