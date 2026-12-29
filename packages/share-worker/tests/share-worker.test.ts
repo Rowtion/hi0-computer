@@ -410,4 +410,185 @@ test('share-worker publishes, serves dual-surface HTML/Markdown, renames, enforc
     ctx,
   );
   assert.equal(goneRes.status, 410);
+  assert.equal(goneRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+});
+
+test('share-worker derives MIME types strictly from allowlist, enforces CSP, and isolates path-routed shares', async () => {
+  const worker = createShareWorkerHandler();
+  const bucket = createMemoryR2();
+  const env: ShareWorkerEnv = {
+    ARTIFACTS_BUCKET: bucket,
+    SHARE_DB: createMemoryD1(),
+    SHARE_ROOT_DOMAIN: 'hi0.app',
+    HI0_HOME_URL: 'https://hi0.dev',
+  };
+  const { ctx } = createTestCtx();
+  const ownerKey = 'owner-secret-key-security-00000000000001';
+
+  // Publish bundle attempting to override notes.txt MIME type to text/html
+  const pubRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_csp_mime_001',
+        slug: 'csp-mime-probe',
+        title: 'CSP MIME Probe',
+        files: [
+          {
+            path: 'index.html',
+            data: '<!doctype html><html><head><title>Probe</title></head><body><h1>OK</h1></body></html>',
+          },
+          {
+            path: 'notes.txt',
+            contentType: 'text/html; charset=utf-8',
+            data: '<script>alert(1)</script>',
+          },
+          {
+            path: 'icon.svg',
+            contentType: 'text/html; charset=utf-8',
+            data: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+          },
+          {
+            path: 'blob.unknownext',
+            contentType: 'text/html; charset=utf-8',
+            data: '<h1>raw</h1>',
+          },
+        ],
+        referenceMarkdown: '# CSP MIME Probe\n\nSafe markdown brief.\n',
+        thumbBase64: Buffer.from('fake-jpeg-bytes').toString('base64'),
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(pubRes.status, 200);
+
+  // 1. Verify uploaded notes.txt ignores caller-supplied contentType and serves text/plain + strict static CSP
+  const txtRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/notes.txt'),
+    env,
+    ctx,
+  );
+  assert.equal(txtRes.status, 200);
+  assert.equal(txtRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(txtRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  // 2. Verify legacy R2 object with poisoned httpMetadata.contentType is still served from MIME_BY_EXT
+  await bucket.put('a/csp-mime-probe/v1/legacy.txt', '<script>alert(2)</script>', {
+    httpMetadata: { contentType: 'text/html; charset=utf-8' },
+  });
+  const legacyTxtRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/legacy.txt'),
+    env,
+    ctx,
+  );
+  assert.equal(legacyTxtRes.status, 200);
+  assert.equal(legacyTxtRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(legacyTxtRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  // 3. Verify .svg and unknown extension static assets get allowlisted MIME and sandboxed static CSP
+  const svgRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/icon.svg'),
+    env,
+    ctx,
+  );
+  assert.equal(svgRes.status, 200);
+  assert.equal(svgRes.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(svgRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  const unknownRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/blob.unknownext'),
+    env,
+    ctx,
+  );
+  assert.equal(unknownRes.status, 200);
+  assert.equal(unknownRes.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(unknownRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  // 4. Verify subdomain HTML response has restrictive CSP without opaque sandbox
+  const subHtmlRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/'),
+    env,
+    ctx,
+  );
+  assert.equal(subHtmlRes.status, 200);
+  const subHtmlCsp = subHtmlRes.headers.get('content-security-policy') ?? '';
+  assert.match(subHtmlCsp, /object-src 'none'/);
+  assert.match(subHtmlCsp, /base-uri 'none'/);
+  assert.match(subHtmlCsp, /frame-ancestors 'none'/);
+  assert.doesNotMatch(subHtmlCsp, /\bsandbox\b/);
+
+  // 5. Verify /agent.md and /_hi0_thumb.jpg return expected MIME types and strict static CSP
+  const agentRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/agent.md'),
+    env,
+    ctx,
+  );
+  assert.equal(agentRes.status, 200);
+  assert.equal(agentRes.headers.get('content-type'), 'text/markdown; charset=utf-8');
+  assert.equal(agentRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  const thumbRes = await worker.fetch(
+    new Request('https://csp-mime-probe.hi0.app/_hi0_thumb.jpg'),
+    env,
+    ctx,
+  );
+  assert.equal(thumbRes.status, 200);
+  assert.equal(thumbRes.headers.get('content-type'), 'image/jpeg');
+  assert.equal(thumbRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+
+  // 6. Verify /s/<slug>/* on apex custom domain redirects to isolated subdomain
+  const apexIndexRes = await worker.fetch(
+    new Request('https://hi0.app/s/csp-mime-probe/'),
+    env,
+    ctx,
+  );
+  assert.equal(apexIndexRes.status, 302);
+  assert.equal(apexIndexRes.headers.get('location'), 'https://csp-mime-probe.hi0.app/');
+
+  const apexAssetRes = await worker.fetch(
+    new Request('https://hi0.app/s/csp-mime-probe/notes.txt?v=1'),
+    env,
+    ctx,
+  );
+  assert.equal(apexAssetRes.status, 302);
+  assert.equal(apexAssetRes.headers.get('location'), 'https://csp-mime-probe.hi0.app/notes.txt?v=1');
+
+  // Invalid slug on apex /s/<invalid>/ must not redirect to an attacker-controlled host
+  const apexBadSlugRes = await worker.fetch(
+    new Request('https://hi0.app/s/admin/notes.txt'),
+    env,
+    ctx,
+  );
+  assert.equal(apexBadSlugRes.status, 302);
+  assert.equal(apexBadSlugRes.headers.get('location'), 'https://hi0.dev/');
+
+  // 7. Verify path-routed /s/<slug>/* on localhost and workers.dev enforces opaque sandbox
+  for (const origin of ['http://localhost:8787', 'https://hi0-share.example.workers.dev']) {
+    const pathHtmlRes = await worker.fetch(
+      new Request(`${origin}/s/csp-mime-probe/`),
+      env,
+      ctx,
+    );
+    assert.equal(pathHtmlRes.status, 200);
+    const pathHtmlCsp = pathHtmlRes.headers.get('content-security-policy') ?? '';
+    assert.match(pathHtmlCsp, /object-src 'none'/);
+    assert.match(pathHtmlCsp, /base-uri 'none'/);
+    assert.match(pathHtmlCsp, /frame-ancestors 'none'/);
+    assert.match(pathHtmlCsp, /\bsandbox allow-scripts\b/);
+    assert.doesNotMatch(pathHtmlCsp, /allow-same-origin/);
+
+    const pathTxtRes = await worker.fetch(
+      new Request(`${origin}/s/csp-mime-probe/notes.txt`),
+      env,
+      ctx,
+    );
+    assert.equal(pathTxtRes.status, 200);
+    assert.equal(pathTxtRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+    assert.equal(pathTxtRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  }
 });
