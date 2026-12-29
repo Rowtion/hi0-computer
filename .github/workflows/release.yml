@@ -114,47 +114,14 @@ jobs:
             echo "is_draft=$IS_DRAFT"
           } >> "$GITHUB_OUTPUT"
 
-  verify-workspace:
-    name: Verify Workspace (Build, Typecheck, Checks & Tests)
+  verify-gates:
+    name: Verify Gates
     needs: [validate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build workspace
-        run: pnpm build
-
-      - name: Typecheck workspace
-        run: pnpm typecheck:only
-
-      - name: Verify design system tokens
-        run: pnpm design:check
-
-      - name: Check dead code, cycles & duplicates
-        run: pnpm deadcode:check
-
-      - name: Allow Chromium user-namespace sandbox on Ubuntu 24.04 runners
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Run unit tests
-        env:
-          HI0_WLAND_TEST_CONCURRENCY: '2'
-        run: pnpm -r test
+    uses: ./.github/workflows/verify-gates.yml
 
   package-macos:
     name: Package macOS DMG (arm64)
-    needs: [validate, verify-workspace]
+    needs: [validate, verify-gates]
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -169,6 +136,14 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/mac-shell/.build
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('apps/mac-shell/Package.swift', 'apps/mac-shell/Sources/**/*.swift', 'apps/mac-shell/Tests/**/*.swift') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
 
       - name: Test Swift mac-shell unit tests
         shell: bash
@@ -307,7 +282,7 @@ jobs:
 
   package-windows:
     name: Package Windows Installer (${{ matrix.arch }})
-    needs: [validate, verify-workspace]
+    needs: [validate, verify-gates]
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:

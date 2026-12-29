@@ -149,6 +149,20 @@ function lookupStaticMime(filePath: string): string {
   }
 }
 
+function normalizeBaseMimeType(mimeType: string): string {
+  return (mimeType.split(';', 1)[0] ?? '').trim().toLowerCase();
+}
+
+function isActiveXmlOrSvgMimeType(mimeType: string): boolean {
+  const base = normalizeBaseMimeType(mimeType);
+  return (
+    base === 'image/svg+xml' ||
+    base === 'application/xml' ||
+    base === 'application/xhtml+xml' ||
+    base === 'text/xml'
+  );
+}
+
 function sendJsonResponse(
   res: ServerResponse,
   status: number,
@@ -479,23 +493,38 @@ export class ArtifactHttpController {
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !/[\r\n;'"<>]/.test(s));
     const frameAncestors = ["'self'", 'http://127.0.0.1:*', 'http://localhost:*', ...extraAncestors].join(' ');
+    const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
+    const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
 
     const isHtml =
       relPath === ARTIFACT_PAGE_FILE ||
       lowerRel.endsWith('.html') ||
       lowerRel.endsWith('.htm');
 
-    const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => ({
-      'Content-Type': contentType,
-      'Content-Length': String(contentLength),
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
-      'Cross-Origin-Resource-Policy': 'cross-origin',
-      'Access-Control-Allow-Origin': '*',
-      'Vary': 'Accept, Sec-Fetch-Mode',
-      'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
-      'ETag': `"${ref.id}-v${resolved.version.n}"`,
-    });
+    const buildHeaders = (contentType: string, contentLength: number): Record<string, string> => {
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+        'Content-Length': String(contentLength),
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
+        'Vary': 'Accept, Sec-Fetch-Mode',
+        'Cache-Control': ref.version ? 'public, max-age=31536000, immutable' : 'no-cache',
+        'ETag': `"${ref.id}-v${resolved.version.n}"`,
+      };
+      if (isHtml) {
+        headers['Content-Security-Policy'] =
+          `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
+        headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
+      } else if (isActiveXmlOrSvgMimeType(contentType)) {
+        headers['Content-Security-Policy'] =
+          `default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors ${frameAncestors}`;
+      } else if (extraAncestors.length > 0) {
+        headers['Content-Security-Policy'] = `frame-ancestors ${frameAncestors}`;
+      }
+      return headers;
+    };
 
     if (isHtml) {
       let htmlOut = await readFile(resolved.absPath, 'utf8');
@@ -528,11 +557,6 @@ export class ArtifactHttpController {
       }
       const payloadBuf = Buffer.from(htmlOut, 'utf8');
       const headers = buildHeaders('text/html; charset=utf-8', payloadBuf.byteLength);
-      const docOrigin = url.origin && url.origin !== 'null' ? url.origin : previewOrigin;
-      const originSrc = docOrigin === "'self'" ? "'self'" : `'self' ${docOrigin}`;
-      headers['Content-Security-Policy'] =
-        `default-src ${originSrc} data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' ${originSrc} blob:; worker-src ${originSrc} blob:; style-src 'unsafe-inline' ${originSrc}; img-src ${originSrc} data: blob:; font-src ${originSrc} data:; media-src ${originSrc} data: blob:; connect-src ${originSrc} data: blob:; object-src 'none'; base-uri 'self'; frame-ancestors ${frameAncestors}`;
-      headers['Permissions-Policy'] = 'fullscreen=*, autoplay=*, clipboard-write=*';
 
       res.writeHead(200, headers);
       if (method === 'HEAD') res.end();

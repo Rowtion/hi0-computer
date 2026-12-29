@@ -280,7 +280,7 @@ test('Hub Code Mode SDK + RPC expose hi0.app.expose, unexpose, allow_oauth_callb
     workspaceDir: spaceDir,
     initialControlState: 'AGENT_CONTROL',
     codeModeSpawnSpec: (runnerPyCode: string) => ({
-      command: 'python3',
+      command: process.platform === 'win32' ? 'python' : 'python3',
       args: ['-u', '-c', runnerPyCode],
       env: process.env,
     }),

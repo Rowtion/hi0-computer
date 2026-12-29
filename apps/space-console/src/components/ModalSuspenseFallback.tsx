@@ -5,8 +5,8 @@ import './modal-suspense-fallback.css';
 export const MODAL_SUSPENSE_DELAY_MS = 150;
 
 export interface ModalSuspenseFallbackProps {
-  /** 'modal' renders a centered non-blocking floating pill; 'inline' fills its container. */
-  variant?: 'modal' | 'inline';
+  /** 'modal' renders a centered non-blocking floating pill; 'inline' fills its container; 'fullscreen' paints an immediate opaque canvas backdrop with a delayed pill. */
+  variant?: 'modal' | 'inline' | 'fullscreen';
   /** Delay in milliseconds before revealing the indicator to avoid flashing on cached chunks. */
   delayMs?: number;
   /** Optional custom status label (defaults to localized `quickLook.loading`). */
@@ -35,7 +35,7 @@ export function ModalSuspenseFallback({
     };
   }, [delayMs]);
 
-  if (!revealed) {
+  if (!revealed && variant !== 'fullscreen') {
     return null;
   }
 
@@ -47,7 +47,14 @@ export function ModalSuspenseFallback({
       role="status"
       aria-live="polite"
     >
-      {variant === 'modal' ? (
+      {variant === 'fullscreen' ? (
+        revealed ? (
+          <span className="hi0-suspense-fallback__pill">
+            <span className="hi0-suspense-fallback__dot" aria-hidden="true" />
+            <span>{text}</span>
+          </span>
+        ) : null
+      ) : variant === 'modal' ? (
         <span className="hi0-suspense-fallback__pill">
           <span className="hi0-suspense-fallback__dot" aria-hidden="true" />
           <span>{text}</span>

@@ -21,16 +21,32 @@ function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-if (parentPort) {
-  const port = parentPort;
+interface ShadowWorkerPortLike {
+  on(event: 'message', listener: (msg: ShadowWorkerInboundMessage) => void): unknown;
+  postMessage(msg: ShadowWorkerOutboundMessage, transferList?: ArrayBuffer[]): void;
+  close(): void;
+}
+
+export function attachShadowCompositorWorker(
+  port: ShadowWorkerPortLike,
+  createEngine: (options: ConstructorParameters<typeof ShadowCompositor>[0]) => ShadowCompositor = (options) =>
+    new ShadowCompositor(options),
+): void {
   let engine: ShadowCompositor | null = null;
+  let sessionEpoch = 0;
+  let closed = false;
   let digestTimer: ReturnType<typeof setTimeout> | null = null;
 
   const post = (msg: ShadowWorkerOutboundMessage, transferList?: ArrayBuffer[]): void => {
-    if (transferList && transferList.length > 0) {
-      port.postMessage(msg, transferList);
-    } else {
-      port.postMessage(msg);
+    if (closed) return;
+    try {
+      if (transferList && transferList.length > 0) {
+        port.postMessage(msg, transferList);
+      } else {
+        port.postMessage(msg);
+      }
+    } catch {
+      // Ignore postMessage errors if port closed concurrently
     }
   };
 
@@ -41,8 +57,11 @@ if (parentPort) {
     }
   };
 
-  const buildState = (includeDigest: boolean): ShadowWorkerStateSync => {
-    if (!engine) {
+  const isSessionActive = (activeEngine: ShadowCompositor, epoch: number): boolean =>
+    !closed && engine === activeEngine && sessionEpoch === epoch;
+
+  const buildState = (targetEngine: ShadowCompositor | null, includeDigest: boolean): ShadowWorkerStateSync => {
+    if (!targetEngine) {
       return {
         windows: [],
         focused: null,
@@ -55,17 +74,17 @@ if (parentPort) {
         digest: null,
       };
     }
-    return engine.exportWorkerState(includeDigest);
+    return targetEngine.exportWorkerState(includeDigest);
   };
 
-  const scheduleCoalescedDigest = (): void => {
-    if (digestTimer || !engine) return;
+  const scheduleCoalescedDigest = (targetEngine: ShadowCompositor, targetEpoch: number): void => {
+    if (digestTimer || !isSessionActive(targetEngine, targetEpoch)) return;
     digestTimer = setTimeout(() => {
       digestTimer = null;
-      if (!engine || !engine.isConnected()) return;
+      if (!isSessionActive(targetEngine, targetEpoch) || !targetEngine.isConnected()) return;
       try {
-        const digest = engine.getDesktopFrameDigest();
-        if (digest) {
+        const digest = targetEngine.getDesktopFrameDigest();
+        if (digest && isSessionActive(targetEngine, targetEpoch)) {
           post({ type: 'digest', digest });
         }
       } catch {
@@ -77,39 +96,62 @@ if (parentPort) {
 
   const handleMessage = async (msg: ShadowWorkerInboundMessage): Promise<void> => {
     if (msg.type === 'disconnect') {
+      sessionEpoch += 1;
       clearDigestTimer();
       const prev = engine;
       engine = null;
-      prev?.disconnect();
-      port.close();
+      let disconnectErr: unknown = null;
+      try {
+        prev?.disconnect();
+      } catch (err) {
+        disconnectErr = err;
+      }
+      if (disconnectErr !== null) {
+        const detail = disconnectErr instanceof Error ? disconnectErr.message : String(disconnectErr);
+        post({ type: 'error', detail });
+      }
+      if (!closed) {
+        closed = true;
+        port.close();
+      }
       return;
     }
 
+    if (closed) return;
+
     if (msg.type === 'connect') {
+      sessionEpoch += 1;
+      const epoch = sessionEpoch;
       clearDigestTimer();
-      engine?.disconnect();
-      const nextEngine = new ShadowCompositor({
+      const prev = engine;
+      engine = null;
+      try {
+        prev?.disconnect();
+      } catch {
+        // Best-effort cleanup of previous session before starting next session
+      }
+      const nextEngine = createEngine({
         upstreamWsUrl: msg.upstreamWsUrl,
         idleDisconnectMs: 0,
         frameIntervalMs: msg.frameIntervalMs,
         disableWorker: true,
         inWorkerEncode: true,
         onWindowsSync: () => {
-          if (engine !== nextEngine) return;
-          post({ type: 'windowsChange', state: buildState(false) });
+          if (!isSessionActive(nextEngine, epoch)) return;
+          post({ type: 'windowsChange', state: buildState(nextEngine, false) });
         },
         onCommitPush: (seq, at) => {
-          if (engine !== nextEngine) return;
+          if (!isSessionActive(nextEngine, epoch)) return;
           post({ type: 'commit', commitSeq: seq, at });
-          scheduleCoalescedDigest();
+          scheduleCoalescedDigest(nextEngine, epoch);
         },
         onLinkClose: (takenOver) => {
-          if (engine !== nextEngine) return;
+          if (!isSessionActive(nextEngine, epoch)) return;
           clearDigestTimer();
           post({ type: 'close', ...(takenOver ? { takenOver: true } : {}) });
         },
         onLinkError: (detail) => {
-          if (engine !== nextEngine) return;
+          if (!isSessionActive(nextEngine, epoch)) return;
           post({ type: 'error', detail });
         },
       });
@@ -118,10 +160,10 @@ if (parentPort) {
       engine = nextEngine;
       try {
         await nextEngine.ensureConnected(msg.timeoutMs);
-        if (engine !== nextEngine) return;
-        post({ type: 'synced', state: buildState(true) });
+        if (!isSessionActive(nextEngine, epoch)) return;
+        post({ type: 'synced', state: buildState(nextEngine, true) });
       } catch (err) {
-        if (engine !== nextEngine) return;
+        if (!isSessionActive(nextEngine, epoch)) return;
         const detail = err instanceof Error ? err.message : String(err);
         post({ type: 'error', detail });
       }
@@ -131,7 +173,7 @@ if (parentPort) {
     if (msg.type === 'setViewport') {
       if (!engine) return;
       engine.setViewport(msg.width, msg.height);
-      post({ type: 'state', state: buildState(true) });
+      post({ type: 'state', state: buildState(engine, true) });
       return;
     }
 
@@ -143,7 +185,7 @@ if (parentPort) {
     if (msg.type === 'arrangeStrip') {
       if (!engine) return;
       engine.arrangeStrip(msg.preferredFocusKey);
-      post({ type: 'state', state: buildState(false) });
+      post({ type: 'state', state: buildState(engine, false) });
       return;
     }
 
@@ -161,59 +203,76 @@ if (parentPort) {
     }
 
     if (msg.type === 'rpc') {
-      if (!engine || !engine.isConnected()) {
+      const activeEngine = engine;
+      const epoch = sessionEpoch;
+      if (!activeEngine || !activeEngine.isConnected()) {
         post({ type: 'reply', id: msg.id, ok: false, error: 'ShadowCompositor worker not connected' });
         return;
       }
+      const abortIfStale = (): boolean => {
+        if (isSessionActive(activeEngine, epoch)) return false;
+        if (!closed) {
+          post({
+            type: 'reply',
+            id: msg.id,
+            ok: false,
+            error: 'ShadowCompositor worker session changed during RPC',
+          });
+        }
+        return true;
+      };
       try {
         if (msg.op === 'windowAction') {
-          const win = await engine.windowAction(msg.query, msg.action, msg.params);
+          const win = await activeEngine.windowAction(msg.query, msg.action, msg.params);
+          if (abortIfStale()) return;
           post({
             type: 'reply',
             id: msg.id,
             ok: true,
             result: win,
-            state: buildState(true),
+            state: buildState(activeEngine, true),
           });
           return;
         }
         if (msg.op === 'pointerAction') {
-          await engine.pointerAction(msg.params);
+          await activeEngine.pointerAction(msg.params);
+          if (abortIfStale()) return;
           post({
             type: 'reply',
             id: msg.id,
             ok: true,
             result: null,
-            state: buildState(false),
+            state: buildState(activeEngine, false),
           });
           return;
         }
         if (msg.op === 'pointerStrokeSingle') {
-          const res = await engine.pointerStroke([msg.stroke], {
+          const res = await activeEngine.pointerStroke([msg.stroke], {
             button: msg.button,
             stepDelayMs: msg.stepDelayMs,
             stepsPerSegment: msg.stepsPerSegment,
           });
+          if (abortIfStale()) return;
           post({ type: 'reply', id: msg.id, ok: true, result: res });
           return;
         }
         if (msg.op === 'typeLine') {
-          const typed = engine.workerTypeLine(msg.text, msg.windowKey);
+          const typed = activeEngine.workerTypeLine(msg.text, msg.windowKey);
           post({ type: 'reply', id: msg.id, ok: true, result: { typed } });
           return;
         }
         if (msg.op === 'pasteFromClipboard') {
-          engine.workerPasteFromClipboard(msg.terminalPaste, msg.windowKey);
+          activeEngine.workerPasteFromClipboard(msg.terminalPaste, msg.windowKey);
           post({ type: 'reply', id: msg.id, ok: true, result: null });
           return;
         }
         if (msg.op === 'pressEnter') {
-          engine.workerPressEnter(msg.windowKey);
+          activeEngine.workerPressEnter(msg.windowKey);
           post({ type: 'reply', id: msg.id, ok: true, result: null });
           return;
         }
         if (msg.op === 'screenshotEncoded') {
-          const shot = await engine.screenshotEncoded(msg.windowRef, {
+          const shot = await activeEngine.screenshotEncoded(msg.windowRef, {
             scale: msg.scale,
             format: msg.format,
             quality: msg.quality,
@@ -221,6 +280,7 @@ if (parentPort) {
             redactRects: msg.redactRects,
             redactPad: msg.redactPad,
           });
+          if (abortIfStale()) return;
           const buffer = toOwnedArrayBuffer(shot.data);
           const result: ShadowWorkerScreenshotEncodedResult = {
             buffer,
@@ -231,13 +291,14 @@ if (parentPort) {
             fullHeight: shot.fullHeight,
             ...(shot.croppedRegion ? { croppedRegion: shot.croppedRegion } : {}),
             redactedCount: shot.redactedCount,
-            seqAtCapture: engine.getCommitSeq(),
+            seqAtCapture: activeEngine.getCommitSeq(),
           };
           post({ type: 'reply', id: msg.id, ok: true, result }, [buffer]);
           return;
         }
         if (msg.op === 'captureActiveWindowJpeg') {
-          const res = await engine.captureActiveWindowJpegAsync(msg.options);
+          const res = await activeEngine.captureActiveWindowJpegAsync(msg.options);
+          if (abortIfStale()) return;
           if (!res) {
             post({ type: 'reply', id: msg.id, ok: true, result: null });
             return;
@@ -258,6 +319,7 @@ if (parentPort) {
           return;
         }
       } catch (err) {
+        if (closed) return;
         post({
           type: 'reply',
           id: msg.id,
@@ -269,6 +331,14 @@ if (parentPort) {
   };
 
   port.on('message', (msg: ShadowWorkerInboundMessage) => {
-    void handleMessage(msg);
+    void handleMessage(msg).catch((err: unknown) => {
+      if (closed) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      post({ type: 'error', detail });
+    });
   });
+}
+
+if (parentPort) {
+  attachShadowCompositorWorker(parentPort);
 }

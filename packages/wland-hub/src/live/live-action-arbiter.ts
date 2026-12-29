@@ -290,10 +290,69 @@ export interface LiveArbitratedActionResult extends Record<string, unknown> {
 }
 
 const DEFAULT_IDEMPOTENCY_WINDOW_MS = 1_200;
+const STRIPPED_DEDUPE_FIELDS = new Set(['sessionId', 'confirm']);
+
+function canonicalizeForDedupe(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    return (value as { toJSON: () => unknown }).toJSON();
+  }
+  if (seen.has(value)) {
+    throw new TypeError('Circular structure in dedupe args');
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalizeForDedupe(item, seen));
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key];
+      if (entry === undefined) continue;
+      sorted[key] = canonicalizeForDedupe(entry, seen);
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function normalizeArgsForDedupe(
+  tool: LiveArbitratedToolName,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (STRIPPED_DEDUPE_FIELDS.has(key) || value === undefined) continue;
+    normalized[key] = value;
+  }
+  if (
+    tool === 'ui_act' &&
+    typeof normalized.action === 'string' &&
+    normalized.action.trim().toLowerCase() === 'scroll'
+  ) {
+    normalized.action = 'scroll';
+    if (typeof normalized.deltaY !== 'number' || !Number.isFinite(normalized.deltaY)) {
+      const direction = normalized.direction === 'up' ? 'up' : 'down';
+      const amount =
+        typeof normalized.amount === 'number' && Number.isFinite(normalized.amount)
+          ? normalized.amount
+          : 520;
+      normalized.deltaY = (direction === 'up' ? -1 : 1) * Math.max(120, Math.round(amount));
+    }
+    delete normalized.direction;
+    delete normalized.amount;
+  }
+  return normalized;
+}
 
 function computeDefaultDedupeKey(tool: LiveArbitratedToolName, args: Record<string, unknown>): string {
   try {
-    return `${tool}:${JSON.stringify(args)}`;
+    const normalized = normalizeArgsForDedupe(tool, args);
+    return `${tool}:${JSON.stringify(canonicalizeForDedupe(normalized))}`;
   } catch {
     return `${tool}:unserializable`;
   }
@@ -348,6 +407,10 @@ export class LiveActionArbiter {
   private readonly recentExecutions = new Map<
     string,
     { at: number; actionId: string; result: LiveArbitratedActionResult }
+  >();
+  private readonly inFlightExecutions = new Map<
+    string,
+    { actionId: string; promise: Promise<LiveArbitratedActionResult> }
   >();
   private nextActionSeq = 0;
 
@@ -406,7 +469,7 @@ export class LiveActionArbiter {
       }
     }
 
-    // 3. Short-window idempotent deduplication
+    // 3. Short-window idempotent deduplication (completed + active in-flight)
     const dedupeWindow =
       call.dedupeWindowMs !== undefined
         ? call.dedupeWindowMs
@@ -426,96 +489,145 @@ export class LiveActionArbiter {
           origin,
         };
       }
+      const inFlight = this.inFlightExecutions.get(dedupeKey);
+      if (inFlight) {
+        const prevResult = await inFlight.promise;
+        return {
+          ...prevResult,
+          actionId,
+          dedupedOfActionId: inFlight.actionId,
+          alreadyAppliedImmediately: true,
+          status: 'deduped',
+          elapsedMs: Math.round(performance.now() - startedPerf),
+          origin,
+        };
+      }
     }
 
-    // Capture pre-action clean-frame digest when objective visual verification is enabled
-    const needsVisualVerify = isVisualVerificationAction(call);
-    const beforeDigest =
-      needsVisualVerify && this.options.getCleanFrameDigest
-        ? await Promise.resolve(this.options.getCleanFrameDigest()).catch(() => null)
-        : null;
+    let inFlightEntry: {
+      actionId: string;
+      promise: Promise<LiveArbitratedActionResult>;
+      resolve: (result: LiveArbitratedActionResult) => void;
+    } | null = null;
+    if (dedupeWindow > 0 && dedupeKey) {
+      let resolveFn!: (result: LiveArbitratedActionResult) => void;
+      const promise = new Promise<LiveArbitratedActionResult>((resolve) => {
+        resolveFn = resolve;
+      });
+      inFlightEntry = { actionId, promise, resolve: resolveFn };
+      this.inFlightExecutions.set(dedupeKey, inFlightEntry);
+    }
 
-    let rawResult: Record<string, unknown>;
+    let resolvedResult: LiveArbitratedActionResult | null = null;
     try {
-      rawResult = await executor();
-    } catch (err) {
-      return {
+      // Capture pre-action clean-frame digest when objective visual verification is enabled
+      const needsVisualVerify = isVisualVerificationAction(call);
+      const beforeDigest =
+        needsVisualVerify && this.options.getCleanFrameDigest
+          ? await Promise.resolve(this.options.getCleanFrameDigest()).catch(() => null)
+          : null;
+
+      let rawResult: Record<string, unknown>;
+      try {
+        rawResult = await executor();
+      } catch (err) {
+        resolvedResult = {
+          actionId,
+          ok: false,
+          status: 'failed',
+          error: err instanceof Error ? err.message : String(err),
+          elapsedMs: Math.round(performance.now() - startedPerf),
+          origin,
+        };
+        return resolvedResult;
+      }
+
+      let status: LiveArbitratedActionResult['status'] =
+        rawResult.ok === false
+          ? rawResult.blocked === true
+            ? 'blocked'
+            : 'failed'
+          : 'verified';
+
+      // 4. Objective Evidence Gate: never allow silent "done" when DOM/AX/frame shows zero change!
+      if (status === 'verified' && needsVisualVerify && rawResult.alreadyAppliedImmediately !== true) {
+        let uiChanged: boolean | undefined =
+          typeof rawResult.uiChanged === 'boolean' ? rawResult.uiChanged : undefined;
+        if (uiChanged === undefined && beforeDigest && this.options.getCleanFrameDigest) {
+          const afterDigest = await Promise.resolve(this.options.getCleanFrameDigest()).catch(() => null);
+          if (afterDigest) {
+            uiChanged = afterDigest !== beforeDigest;
+          }
+        }
+        if (uiChanged === false) {
+          status = 'unverified';
+        }
+      }
+
+      const finalResult: LiveArbitratedActionResult = {
+        ...rawResult,
         actionId,
-        ok: false,
-        status: 'failed',
-        error: err instanceof Error ? err.message : String(err),
+        ok: rawResult.ok !== false,
+        status,
+        ...(status === 'unverified'
+          ? {
+              unverifiedHint:
+                'Action executed but no DOM or visual state change was observed. Report honestly to the user and check activeDialog or visibleButtons before claiming completion.',
+            }
+          : {}),
         elapsedMs: Math.round(performance.now() - startedPerf),
         origin,
       };
-    }
 
-    let status: LiveArbitratedActionResult['status'] =
-      rawResult.ok === false
-        ? rawResult.blocked === true
-          ? 'blocked'
-          : 'failed'
-        : 'verified';
+      if (dedupeWindow > 0 && dedupeKey && finalResult.ok) {
+        this.recentExecutions.set(dedupeKey, {
+          at: this.now(),
+          actionId,
+          result: finalResult,
+        });
+      }
 
-    // 4. Objective Evidence Gate: never allow silent "done" when DOM/AX/frame shows zero change!
-    if (status === 'verified' && needsVisualVerify && rawResult.alreadyAppliedImmediately !== true) {
-      let uiChanged: boolean | undefined =
-        typeof rawResult.uiChanged === 'boolean' ? rawResult.uiChanged : undefined;
-      if (uiChanged === undefined && beforeDigest && this.options.getCleanFrameDigest) {
-        const afterDigest = await Promise.resolve(this.options.getCleanFrameDigest()).catch(() => null);
-        if (afterDigest) {
-          uiChanged = afterDigest !== beforeDigest;
+      // 5. Post-action immediate fresh frame push so the voice model sees ground-truth post-action state
+      if (finalResult.ok && shouldPushFreshFrameAfterAction(call) && this.options.onAfterVisualMutation) {
+        await Promise.resolve(this.options.onAfterVisualMutation()).catch(() => undefined);
+      }
+
+      // 6. Passively sync local/sidecar action receipts into Live voice context without triggering unsolicited turns
+      if (
+        (origin === 'tier0_local_fast_path' || origin === 'helium_sidecar') &&
+        finalResult.ok &&
+        this.options.onLocalActionReceipt
+      ) {
+        const summary = formatLocalReceipt(call, finalResult);
+        if (summary) {
+          this.options.onLocalActionReceipt(summary, call);
         }
       }
-      if (uiChanged === false) {
-        status = 'unverified';
+
+      resolvedResult = finalResult;
+      return finalResult;
+    } finally {
+      if (inFlightEntry) {
+        if (this.inFlightExecutions.get(dedupeKey) === inFlightEntry) {
+          this.inFlightExecutions.delete(dedupeKey);
+        }
+        inFlightEntry.resolve(
+          resolvedResult ?? {
+            actionId,
+            ok: false,
+            status: 'failed',
+            error: 'execution_aborted',
+            elapsedMs: Math.round(performance.now() - startedPerf),
+            origin,
+          },
+        );
       }
     }
-
-    const finalResult: LiveArbitratedActionResult = {
-      ...rawResult,
-      actionId,
-      ok: rawResult.ok !== false,
-      status,
-      ...(status === 'unverified'
-        ? {
-            unverifiedHint:
-              'Action executed but no DOM or visual state change was observed. Report honestly to the user and check activeDialog or visibleButtons before claiming completion.',
-          }
-        : {}),
-      elapsedMs: Math.round(performance.now() - startedPerf),
-      origin,
-    };
-
-    if (dedupeWindow > 0 && dedupeKey && finalResult.ok) {
-      this.recentExecutions.set(dedupeKey, {
-        at: this.now(),
-        actionId,
-        result: finalResult,
-      });
-    }
-
-    // 5. Post-action immediate fresh frame push so the voice model sees ground-truth post-action state
-    if (finalResult.ok && shouldPushFreshFrameAfterAction(call) && this.options.onAfterVisualMutation) {
-      await Promise.resolve(this.options.onAfterVisualMutation()).catch(() => undefined);
-    }
-
-    // 6. Passively sync local/sidecar action receipts into Live voice context without triggering unsolicited turns
-    if (
-      (origin === 'tier0_local_fast_path' || origin === 'helium_sidecar') &&
-      finalResult.ok &&
-      this.options.onLocalActionReceipt
-    ) {
-      const summary = formatLocalReceipt(call, finalResult);
-      if (summary) {
-        this.options.onLocalActionReceipt(summary, call);
-      }
-    }
-
-    return finalResult;
   }
 
   reset(): void {
     this.recentExecutions.clear();
+    this.inFlightExecutions.clear();
   }
 }
 
