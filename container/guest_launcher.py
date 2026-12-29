@@ -27,6 +27,7 @@ if _SELF_DIR not in sys.path:
 from hi0_guest.http_lite import (
     CLIENT_SOCKET_TIMEOUT_SEC,
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
+    MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_JSON_BODY_BYTES,
     LiteHTTPRequestHandler,
     ThreadingHTTPServer,
@@ -42,6 +43,7 @@ from hi0_guest.http_lite import (
 )
 
 WAYLAND_PROBE_TIMEOUT_SEC = 0.25
+MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024  # 1 MiB UTF-8 text clipboard cap
 
 PROC_ROOT = "/proc"
 DPKG_STATUS_PATH = "/var/lib/dpkg/status"
@@ -2445,14 +2447,63 @@ def is_wayland_socket_ready(
         return False
 
 
-def set_clipboard(text: str) -> dict:
+def _parse_content_type(raw: str | None) -> str:
+    return (raw or "").split(";", 1)[0].strip().lower()
+
+
+def _accepts_png(accept_header: str | None) -> bool:
+    if not accept_header:
+        return False
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = [seg.strip() for seg in part.split(";")]
+        media_type = segments[0].lower()
+        if media_type != "image/png":
+            continue
+        q_val = 1.0
+        for param in segments[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q_val = float(param[2:].strip())
+                except ValueError:
+                    q_val = 0.0
+        if q_val > 0.0:
+            return True
+    return False
+
+
+def set_clipboard(data: str | bytes, mime_type: str | None = None) -> dict:
     import subprocess
 
     env = _gui_env()
     reap_retired_procs(scan_orphans=False)
+    raw_bytes = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    if len(raw_bytes) == 0:
+        try:
+            clear_proc = subprocess.run(
+                ["wl-copy", "--clear"],
+                check=False,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.5,
+            )
+            if clear_proc.returncode == 0:
+                return {"ok": True, "bytes": 0, "cleared": True}
+            return {
+                "ok": False,
+                "error": f"wl-copy --clear exited with {clear_proc.returncode}",
+            }
+        except (OSError, subprocess.SubprocessError) as err:
+            return {"ok": False, "error": str(err)}
+
+    cmd = ["wl-copy", "--type", mime_type] if mime_type else ["wl-copy"]
     try:
         proc = subprocess.Popen(
-            ["wl-copy"],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -2460,11 +2511,14 @@ def set_clipboard(text: str) -> dict:
             start_new_session=True,
         )
         assert proc.stdin is not None
-        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.write(raw_bytes)
         proc.stdin.close()
         with PROC_LOCK:
             RETIRED_PROCS.append(proc)
-        return {"ok": True, "bytes": len(text.encode("utf-8"))}
+        res: dict[str, object] = {"ok": True, "bytes": len(raw_bytes)}
+        if mime_type:
+            res["mimeType"] = mime_type
+        return res
     except (OSError, subprocess.SubprocessError) as err:
         return {"ok": False, "error": str(err)}
 
@@ -2585,6 +2639,40 @@ class Handler(LiteHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_SOCKET_TIMEOUT_SEC
 
+    def _read_raw_body(self, max_bytes: int) -> tuple[bytes | None, str | None, int]:
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return None, "Transfer-Encoding is not supported", 501
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return b"", None, 200
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length < 0:
+            self.close_connection = True
+            return None, "Invalid Content-Length header", 400
+        if length > max_bytes:
+            self.close_connection = True
+            return (
+                None,
+                f"Request body too large (max {max_bytes} bytes)",
+                413,
+            )
+        if length == 0:
+            return b"", None, 200
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            self.close_connection = True
+            return None, "Request body read timed out", 408
+        if len(raw) < length:
+            self.close_connection = True
+            return None, "Incomplete request body", 400
+        return raw, None, 200
+
     def _read_json_body(self) -> tuple[dict | None, str | None, int]:
         if (self.headers.get("Transfer-Encoding") or "").strip():
             self.close_connection = True
@@ -2675,10 +2763,59 @@ class Handler(LiteHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": str(err), "apps": []})
             return
         if path == "/clipboard":
+            import hashlib
             import subprocess
 
             try:
                 env = _gui_env()
+                if _accepts_png(self.headers.get("Accept")):
+                    types_proc = subprocess.run(
+                        ["wl-paste", "--list-types"],
+                        check=False,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=2.5,
+                    )
+                    if types_proc.returncode == 0:
+                        offered_types = {
+                            line.strip().lower()
+                            for line in types_proc.stdout.splitlines()
+                            if line.strip()
+                        }
+                        if "image/png" in offered_types:
+                            img_proc = subprocess.run(
+                                ["wl-paste", "--no-newline", "--type", "image/png"],
+                                check=False,
+                                env=env,
+                                capture_output=True,
+                                text=False,
+                                timeout=4.0,
+                            )
+                            if img_proc.returncode == 0 and img_proc.stdout:
+                                png_bytes = img_proc.stdout
+                                if len(png_bytes) > MAX_CLIPBOARD_IMAGE_BYTES:
+                                    self._send_json(
+                                        413,
+                                        {
+                                            "ok": False,
+                                            "error": "Guest clipboard image exceeds 16 MiB limit",
+                                        },
+                                        extra_headers={"Cache-Control": "no-store"},
+                                    )
+                                    return
+                                digest = hashlib.sha256(png_bytes).hexdigest()
+                                self._send_bytes(
+                                    200,
+                                    "image/png",
+                                    png_bytes,
+                                    extra_headers={
+                                        "Cache-Control": "no-store",
+                                        "X-Hi0-Clipboard-Sha256": digest,
+                                    },
+                                )
+                                return
+
                 proc = subprocess.run(
                     ["wl-paste", "--no-newline"],
                     check=False,
@@ -2688,9 +2825,31 @@ class Handler(LiteHTTPRequestHandler):
                     timeout=2.5,
                 )
                 text = proc.stdout if proc.returncode == 0 else ""
-                self._send_json(200, {"ok": True, "text": text})
+                text_bytes = text.encode("utf-8")
+                if len(text_bytes) > MAX_CLIPBOARD_TEXT_BYTES:
+                    self._send_json(
+                        413,
+                        {
+                            "ok": False,
+                            "error": "Guest clipboard payload exceeds 1 MiB limit",
+                        },
+                        extra_headers={"Cache-Control": "no-store"},
+                    )
+                    return
+                extra_headers = {"Cache-Control": "no-store"}
+                if text_bytes:
+                    extra_headers["X-Hi0-Clipboard-Sha256"] = hashlib.sha256(
+                        text_bytes
+                    ).hexdigest()
+                self._send_json(
+                    200, {"ok": True, "text": text}, extra_headers=extra_headers
+                )
             except (OSError, subprocess.SubprocessError) as err:
-                self._send_json(200, {"ok": True, "text": "", "note": str(err)})
+                self._send_json(
+                    200,
+                    {"ok": True, "text": "", "note": str(err)},
+                    extra_headers={"Cache-Control": "no-store"},
+                )
             return
         if path == "/system/status":
             try:
@@ -2761,6 +2920,28 @@ class Handler(LiteHTTPRequestHandler):
         if not self._authorize_request():
             return
         path = self.path.partition("?")[0]
+        if (
+            path == "/clipboard"
+            and _parse_content_type(self.headers.get("Content-Type")) == "image/png"
+        ):
+            raw_body, raw_err, raw_status = self._read_raw_body(
+                MAX_CLIPBOARD_IMAGE_BYTES
+            )
+            if raw_err is not None or raw_body is None:
+                self._send_json(
+                    raw_status,
+                    {"ok": False, "error": raw_err or "Invalid image payload"},
+                )
+                return
+            if len(raw_body) == 0:
+                self._send_json(400, {"ok": False, "error": "Empty image/png payload"})
+                return
+            try:
+                res = set_clipboard(raw_body, mime_type="image/png")
+                self._send_json(200 if res.get("ok") else 500, res)
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
         body, err, err_status = self._read_json_body()
         if err is not None or body is None:
             self._send_json(err_status, {"ok": False, "error": err or "Invalid JSON"})
@@ -2861,6 +3042,15 @@ class Handler(LiteHTTPRequestHandler):
             text = body.get("text")
             if not isinstance(text, str):
                 self._send_json(400, {"ok": False, "error": "Missing text string"})
+                return
+            if len(text.encode("utf-8")) > MAX_CLIPBOARD_TEXT_BYTES:
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": "Guest clipboard payload exceeds 1 MiB limit",
+                    },
+                )
                 return
             try:
                 res = set_clipboard(text)

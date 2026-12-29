@@ -99,7 +99,13 @@ import {
   hubFetch,
   requestMcpViewerTokenRefresh,
 } from './lib/hub-auth';
-import { copyTextToClipboard } from './lib/clipboard';
+import {
+  convertImageBlobToPng,
+  copyImageToClipboard,
+  copyTextToClipboard,
+  extractPastedImageBlob,
+  MAX_CLIPBOARD_IMAGE_BYTES,
+} from './lib/clipboard';
 import { useWslInstaller } from './lib/use-wsl-installer';
 import {
   hasDraggedFiles,
@@ -3307,6 +3313,38 @@ export const WlandStage = memo(function WlandStage({
 
     const onExplicitPaste = (ev: ClipboardEvent) => {
       if (cancelled || !instance || isAgentControlRef.current) return;
+      const imageBlob = extractPastedImageBlob(ev.clipboardData);
+      if (imageBlob) {
+        ev.preventDefault();
+        void (async () => {
+          try {
+            const pngBlob = await convertImageBlobToPng(imageBlob);
+            if (
+              cancelled ||
+              !instance ||
+              isAgentControlRef.current ||
+              !pngBlob ||
+              pngBlob.size === 0 ||
+              pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES
+            ) {
+              return;
+            }
+            const res = await hubFetch('/api/clipboard', {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/png' },
+              body: pngBlob,
+            });
+            if (!res.ok || cancelled) return;
+            const body = (await res.json()) as { ok?: boolean; sha256?: unknown };
+            if (!cancelled && typeof body?.sha256 === 'string' && body.sha256) {
+              lastSyncedGuestDigest = `image/png:${body.sha256}`;
+            }
+          } catch {
+            // Fail silently if image conversion or guest clipboard upload fails.
+          }
+        })();
+        return;
+      }
       const text = ev.clipboardData?.getData('text/plain');
       if (text) {
         lastSyncedGuestClipboard = text;
@@ -3315,23 +3353,39 @@ export const WlandStage = memo(function WlandStage({
     };
     el.addEventListener('paste', onExplicitPaste, true);
 
-    // Bridge guest-to-host plain-text copy on explicit user copy/cut gestures
-    // without re-enabling focus-triggered navigator.clipboard.readText() polling.
+    // Bridge guest-to-host clipboard copy (image/png and plain text) on explicit user copy/cut
+    // gestures without re-enabling focus-triggered navigator.clipboard.readText() polling.
     const GUEST_CLIPBOARD_SYNC_DELAY_MS = 100;
     const GUEST_CLIPBOARD_RETRY_DELAY_MS = 150;
+    const CLIPBOARD_ACCEPT_HEADER = 'image/png, application/json';
     let clipboardSyncTimer: number | undefined;
     let clipboardSyncSeq = 0;
     let lastSyncedGuestClipboard = '';
+    let lastSyncedGuestDigest = '';
     let isSyncingHostClipboard = false;
 
-    // Seed baseline guest clipboard text on mount without modifying the host clipboard so an early
-    // terminal Ctrl+C (SIGINT) never overwrites host clipboard contents with pre-existing guest text.
-    void hubFetch('/api/clipboard', { cache: 'no-store' })
+    // Seed baseline guest clipboard state on mount without modifying the host clipboard so an early
+    // terminal Ctrl+C (SIGINT) never overwrites host clipboard contents with pre-existing guest data.
+    void hubFetch('/api/clipboard', {
+      cache: 'no-store',
+      headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
+    })
       .then(async (res) => {
         if (cancelled || clipboardSyncSeq !== 0 || !res.ok) return;
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        if (contentType.startsWith('image/png')) {
+          if (!cancelled && clipboardSyncSeq === 0 && digestHeader) {
+            lastSyncedGuestDigest = `image/png:${digestHeader}`;
+          }
+          return;
+        }
         const body = (await res.json()) as { ok?: boolean; text?: unknown };
         if (!cancelled && clipboardSyncSeq === 0 && typeof body?.text === 'string') {
           lastSyncedGuestClipboard = body.text;
+          if (digestHeader) {
+            lastSyncedGuestDigest = `text/plain:${digestHeader}`;
+          }
         }
       })
       .catch(() => {});
@@ -3341,29 +3395,77 @@ export const WlandStage = memo(function WlandStage({
         return;
       }
       try {
-        const res = await hubFetch('/api/clipboard', { cache: 'no-store' });
+        const res = await hubFetch('/api/clipboard', {
+          cache: 'no-store',
+          headers: { Accept: CLIPBOARD_ACCEPT_HEADER },
+        });
         if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
           return;
         }
         if (!res.ok) return;
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const digestHeader = (res.headers.get('x-hi0-clipboard-sha256') || '').trim();
+        if (contentType.startsWith('image/png')) {
+          const imageDigest = digestHeader ? `image/png:${digestHeader}` : '';
+          if (attempt === 0 && imageDigest && imageDigest === lastSyncedGuestDigest) {
+            clipboardSyncTimer = window.setTimeout(() => {
+              clipboardSyncTimer = undefined;
+              void runGuestClipboardSync(seq, 1);
+            }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+            return;
+          }
+          if (imageDigest && imageDigest === lastSyncedGuestDigest) return;
+          const blob = await res.blob();
+          if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
+            return;
+          }
+          if (blob.size === 0) {
+            if (attempt === 0) {
+              clipboardSyncTimer = window.setTimeout(() => {
+                clipboardSyncTimer = undefined;
+                void runGuestClipboardSync(seq, 1);
+              }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
+            }
+            return;
+          }
+          if (blob.size > MAX_CLIPBOARD_IMAGE_BYTES) return;
+          isSyncingHostClipboard = true;
+          try {
+            const ok = await copyImageToClipboard(blob);
+            if (ok && imageDigest) {
+              lastSyncedGuestDigest = imageDigest;
+            }
+          } finally {
+            isSyncingHostClipboard = false;
+          }
+          return;
+        }
         const body = (await res.json()) as { ok?: boolean; text?: unknown };
         if (cancelled || !instance || isAgentControlRef.current || seq !== clipboardSyncSeq) {
           return;
         }
         const text = typeof body?.text === 'string' ? body.text : '';
-        if (attempt === 0 && (!text || text === lastSyncedGuestClipboard)) {
+        const textDigest = digestHeader ? `text/plain:${digestHeader}` : '';
+        const unchanged =
+          !text ||
+          text === lastSyncedGuestClipboard ||
+          (Boolean(textDigest) && textDigest === lastSyncedGuestDigest);
+        if (attempt === 0 && unchanged) {
           clipboardSyncTimer = window.setTimeout(() => {
             clipboardSyncTimer = undefined;
             void runGuestClipboardSync(seq, 1);
           }, GUEST_CLIPBOARD_RETRY_DELAY_MS);
           return;
         }
-        if (!text || text === lastSyncedGuestClipboard) return;
+        if (unchanged) return;
         isSyncingHostClipboard = true;
         try {
           const ok = await copyTextToClipboard(text);
           if (ok) {
             lastSyncedGuestClipboard = text;
+            if (textDigest) {
+              lastSyncedGuestDigest = textDigest;
+            }
           }
         } finally {
           isSyncingHostClipboard = false;

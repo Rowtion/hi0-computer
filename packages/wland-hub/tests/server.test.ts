@@ -981,7 +981,7 @@ test('hub /api/status reports boolean agentConfigured for managed BYOK and exter
 test('hub GET /api/clipboard returns guest clipboard text, rejects read-only viewers, and handles missing/failing VM drivers', async () => {
   assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', true), true);
   assert.equal(isAllowedViewerApiRoute('GET', '/api/clipboard', false), false);
-  assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', true), false);
+  assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', true), true);
   assert.equal(isAllowedViewerApiRoute('POST', '/api/clipboard', false), false);
 
   // 1. Missing VM driver returns 503 with Cache-Control: no-store
@@ -1142,6 +1142,358 @@ test('hub GET /api/clipboard returns guest clipboard text, rejects read-only vie
       await hub.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  }
+});
+
+test('hub GET/POST /api/clipboard supports image/png MIME negotiation, 16 MiB cap, privacy takeover locks, and vm-driver payload roundtrip', async () => {
+  const { createHash } = await import('node:crypto');
+  const { createServer } = await import('node:http');
+  const {
+    AppleContainerVmDriver,
+    GuestClipboardPayloadTooLargeError,
+    MAX_GUEST_CLIPBOARD_IMAGE_BYTES,
+  } = await import('../src/vm-driver.js');
+  type GuestClipboardPayload = import('../src/vm-driver.js').GuestClipboardPayload;
+
+  const pngBytes = Buffer.from('\x89PNG\r\n\x1a\nfake-png-body', 'binary');
+  const expectedSha256 = createHash('sha256').update(pngBytes).digest('hex');
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'hi0-clipboard-mime-'));
+  const wsDir = join(tmpDir, 'space');
+  mkdirSync(wsDir, { recursive: true });
+
+  let currentPayload: GuestClipboardPayload = {
+    kind: 'image',
+    mimeType: 'image/png',
+    data: pngBytes,
+    sha256: expectedSha256,
+  };
+  let nextReadError: Error | null = null;
+  const writtenPayloads: GuestClipboardPayload[] = [];
+
+  const stubVm = {
+    async status() {
+      return {
+        runtime: 'apple-container' as const,
+        vmName: 'hi0-test',
+        image: 'hi0-runtime:v1',
+        vmRunning: true,
+        waylandReady: true,
+        firewallActive: true,
+        blockedCidrs: ['10.0.0.0/8'],
+        workspaceDir: wsDir,
+        apps: [],
+      };
+    },
+    async ensureRunning() {
+      return this.status();
+    },
+    async launchApp() {
+      return { ok: true, pid: 1 };
+    },
+    async reset() {
+      return this.status();
+    },
+    async getGuestClipboard() {
+      return currentPayload.kind === 'text' ? currentPayload.text : '';
+    },
+    async setGuestClipboard(text: string) {
+      currentPayload = { kind: 'text', text };
+      writtenPayloads.push(currentPayload);
+    },
+    async getGuestClipboardPayload(opts?: { acceptImage?: boolean }) {
+      if (nextReadError) throw nextReadError;
+      if (currentPayload.kind === 'image' && opts?.acceptImage === false) {
+        return { kind: 'text' as const, text: '' };
+      }
+      return currentPayload;
+    },
+    async setGuestClipboardPayload(payload: GuestClipboardPayload) {
+      currentPayload = payload;
+      writtenPayloads.push(payload);
+    },
+  };
+
+  const hub = await createHubServer({
+    port: 0,
+    baseDataDir: join(tmpDir, 'data'),
+    workspaceDir: wsDir,
+    usersStorePath: join(tmpDir, 'users.json'),
+    vm: stubVm,
+  });
+
+  try {
+    const adminHeaders = {
+      'Content-Type': 'application/json',
+      'X-Hi0-Session-Token': hub.sessionToken,
+    };
+
+    // 1. GET /api/clipboard with Accept: image/png returns raw PNG bytes + SHA-256 header
+    const imgRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal(imgRes.headers.get('cache-control'), 'no-store');
+    assert.equal(imgRes.headers.get('x-hi0-clipboard-sha256'), expectedSha256);
+    assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), pngBytes);
+
+    // 2. GET /api/clipboard without Accept: image/png returns JSON (backwards compatible)
+    const jsonOnlyRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: { 'X-Hi0-Session-Token': hub.sessionToken },
+    });
+    assert.equal(jsonOnlyRes.status, 200);
+    assert.match(jsonOnlyRes.headers.get('content-type') || '', /application\/json/);
+    assert.deepEqual(await jsonOnlyRes.json(), { ok: true, text: '' });
+
+    // 3. GET /api/clipboard maps GuestClipboardPayloadTooLargeError to HTTP 413
+    nextReadError = new GuestClipboardPayloadTooLargeError('Guest clipboard image exceeds 16 MiB limit');
+    const getTooLargeRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(getTooLargeRes.status, 413);
+    nextReadError = null;
+
+    // 4. POST /api/clipboard with image/png writes raw PNG bytes and returns sha256
+    const uploadedPng = Buffer.from('\x89PNG\r\n\x1a\nuploaded-from-host', 'binary');
+    const uploadedSha256 = createHash('sha256').update(uploadedPng).digest('hex');
+    const postImgRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'image/png',
+      },
+      body: uploadedPng,
+    });
+    assert.equal(postImgRes.status, 200);
+    assert.equal(postImgRes.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await postImgRes.json(), {
+      ok: true,
+      mimeType: 'image/png',
+      bytes: uploadedPng.byteLength,
+      sha256: uploadedSha256,
+    });
+    assert.equal(currentPayload.kind, 'image');
+    if (currentPayload.kind === 'image') {
+      assert.deepEqual(currentPayload.data, uploadedPng);
+    }
+
+    // 5. POST /api/clipboard rejects > 16 MiB image/png with 413
+    const oversizedImgRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'image/png',
+      },
+      body: Buffer.alloc(MAX_GUEST_CLIPBOARD_IMAGE_BYTES + 1, 0x41),
+    });
+    assert.equal(oversizedImgRes.status, 413);
+
+    // 6. POST /api/clipboard with JSON text > 1 MiB returns 413, valid text returns 200
+    const oversizedTextRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ text: 'a'.repeat(1024 * 1024 + 1) }),
+    });
+    assert.equal(oversizedTextRes.status, 413);
+
+    const postTextRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ text: 'plain text sync' }),
+    });
+    assert.equal(postTextRes.status, 200);
+
+    // 7. Unsupported Content-Type returns 415
+    const badMimeRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Session-Token': hub.sessionToken,
+        'Content-Type': 'image/jpeg',
+      },
+      body: Buffer.from([0xff, 0xd8, 0xff]),
+    });
+    assert.equal(badMimeRes.status, 415);
+
+    // 8. Collaborator viewer can POST /api/clipboard normally, readonly viewer gets 403,
+    //    and during owner privacy takeover collaborator viewer gets 403 on BOTH GET and POST.
+    const mintViewerToken = async (id: string, trustLevel: 'collaborator' | 'readonly'): Promise<string> => {
+      const uRes = await fetch(`${hub.url}/api/users`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ id, displayName: id, trustLevel }),
+      });
+      const { token } = (await uRes.json()) as { token: string };
+      const initRes = await fetch(`${hub.url}/mcp?user=${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            clientInfo: { name: 'antigravity' },
+            capabilities: {
+              extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+            },
+          },
+        }),
+      });
+      const sid = initRes.headers.get('mcp-session-id')!;
+      const callRes = await fetch(`${hub.url}/mcp?user=${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'Mcp-Session-Id': sid,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'hi0_execute', arguments: {} },
+        }),
+      });
+      const callJson = (await callRes.json()) as {
+        result: { _meta?: { 'hi0/viewer'?: { token: string } } };
+      };
+      const vt = callJson.result._meta?.['hi0/viewer']?.token;
+      assert.ok(vt);
+      return vt;
+    };
+
+    const rwToken = await mintViewerToken('clip-img-rw', 'collaborator');
+    const roToken = await mintViewerToken('clip-img-ro', 'readonly');
+
+    const rwPostRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Viewer-Token': rwToken,
+        'Content-Type': 'image/png',
+      },
+      body: uploadedPng,
+    });
+    assert.equal(rwPostRes.status, 200);
+
+    const roPostRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Viewer-Token': roToken,
+        'Content-Type': 'image/png',
+      },
+      body: uploadedPng,
+    });
+    assert.equal(roPostRes.status, 403);
+
+    // Owner privacy takeover locks both GET and POST for viewers with HTTP 403
+    const takeoverRes = await fetch(`${hub.url}/api/control/takeover`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ clientId: 'local-owner', locked: true }),
+    });
+    assert.equal(takeoverRes.status, 200);
+
+    const lockedGetRes = await fetch(`${hub.url}/api/clipboard`, {
+      headers: {
+        'X-Hi0-Viewer-Token': rwToken,
+        Accept: 'image/png, application/json',
+      },
+    });
+    assert.equal(lockedGetRes.status, 403);
+
+    const lockedPostRes = await fetch(`${hub.url}/api/clipboard`, {
+      method: 'POST',
+      headers: {
+        'X-Hi0-Viewer-Token': rwToken,
+        'Content-Type': 'image/png',
+      },
+      body: uploadedPng,
+    });
+    assert.equal(lockedPostRes.status, 403);
+
+    // 9. Verify AppleContainerVmDriver getGuestClipboardPayload & setGuestClipboardPayload
+    let lastLauncherBody: Buffer | null = null;
+    let lastLauncherContentType = '';
+    const launcherToken = 'd'.repeat(64);
+    const mockLauncher = createServer((req, res) => {
+      assert.equal(req.headers['x-hi0-launcher-token'], launcherToken);
+      if (req.method === 'POST' && req.url === '/clipboard') {
+        lastLauncherContentType = String(req.headers['content-type'] || '');
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          lastLauncherBody = Buffer.concat(chunks);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, bytes: lastLauncherBody.byteLength }));
+        });
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/clipboard') {
+        if (String(req.headers.accept || '').includes('image/png') && lastLauncherBody) {
+          res.writeHead(200, {
+            'Content-Type': 'image/png',
+            'X-Hi0-Clipboard-Sha256': uploadedSha256,
+          });
+          res.end(lastLauncherBody);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, text: 'fallback' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => mockLauncher.listen(0, '127.0.0.1', r));
+    const launcherAddr = mockLauncher.address();
+    assert.ok(launcherAddr && typeof launcherAddr === 'object');
+    try {
+      const vm = new AppleContainerVmDriver({
+        baseDataDir: join(tmpDir, 'vm-driver'),
+        launcherPort: launcherAddr.port,
+        launcherToken,
+      });
+      await vm.setGuestClipboardPayload({
+        kind: 'image',
+        mimeType: 'image/png',
+        data: uploadedPng,
+      });
+      assert.equal(lastLauncherContentType, 'image/png');
+      assert.deepEqual(lastLauncherBody, uploadedPng);
+
+      const roundtrip = await vm.getGuestClipboardPayload({ acceptImage: true });
+      assert.equal(roundtrip.kind, 'image');
+      if (roundtrip.kind === 'image') {
+        assert.equal(roundtrip.mimeType, 'image/png');
+        assert.equal(roundtrip.sha256, uploadedSha256);
+        assert.deepEqual(roundtrip.data, uploadedPng);
+      }
+
+      const textFallback = await vm.getGuestClipboardPayload({ acceptImage: false });
+      assert.deepEqual(textFallback, { kind: 'text', text: 'fallback', sha256: undefined });
+
+      await assert.rejects(
+        () =>
+          vm.setGuestClipboardPayload({
+            kind: 'image',
+            mimeType: 'image/png',
+            data: Buffer.alloc(MAX_GUEST_CLIPBOARD_IMAGE_BYTES + 1),
+          }),
+        GuestClipboardPayloadTooLargeError,
+      );
+    } finally {
+      await new Promise<void>((r) => mockLauncher.close(() => r()));
+    }
+  } finally {
+    await hub.close();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

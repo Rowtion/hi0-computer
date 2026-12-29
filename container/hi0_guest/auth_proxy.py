@@ -20,6 +20,7 @@ if _PARENT_DIR not in sys.path:
 from hi0_guest.http_lite import (
     DEFAULT_LAUNCHER_BACKEND_SOCKET,
     HOP_BY_HOP_HEADERS,
+    MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_JSON_BODY_BYTES,
     UNIX_BACKEND_TIMEOUT_SEC,
     UNIX_POOL_IDLE_TTL_SEC,
@@ -265,13 +266,27 @@ class AuthProxyHandler(LiteHTTPRequestHandler):
                     400, {"ok": False, "error": "Invalid Content-Length header"}
                 )
                 return
-            if length > MAX_JSON_BODY_BYTES:
+            req_path = self.path.partition("?")[0]
+            req_content_type = (
+                (self.headers.get("Content-Type") or "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            max_body_bytes = (
+                MAX_CLIPBOARD_IMAGE_BYTES
+                if method == "POST"
+                and req_path == "/clipboard"
+                and req_content_type == "image/png"
+                else MAX_JSON_BODY_BYTES
+            )
+            if length > max_body_bytes:
                 self.close_connection = True
                 self._send_json(
                     413,
                     {
                         "ok": False,
-                        "error": f"Request body too large (max {MAX_JSON_BODY_BYTES} bytes)",
+                        "error": f"Request body too large (max {max_body_bytes} bytes)",
                     },
                 )
                 return

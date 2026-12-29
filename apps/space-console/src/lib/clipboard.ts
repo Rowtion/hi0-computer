@@ -2,6 +2,140 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { useActionFeedback } from './action-feedback';
 
+export const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Copy a PNG image blob to the system clipboard using the Async Clipboard API.
+ * Never throws or rejects.
+ */
+export async function copyImageToClipboard(blob: Blob): Promise<boolean> {
+  if (!blob || blob.size === 0 || blob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+    return false;
+  }
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      typeof navigator.clipboard?.write === 'function' &&
+      typeof ClipboardItem !== 'undefined'
+    ) {
+      const pngBlob =
+        blob.type === 'image/png' ? blob : new Blob([blob], { type: 'image/png' });
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      return true;
+    }
+  } catch {
+    // Fail silently when browser denies image clipboard write
+  }
+  return false;
+}
+
+/**
+ * Extract the first pasted image blob from a browser ClipboardEvent DataTransfer,
+ * preferring image/png when multiple image items are present.
+ */
+export function extractPastedImageBlob(clipboardData: DataTransfer | null): Blob | null {
+  if (!clipboardData) return null;
+  const items = clipboardData.items;
+  if (items && items.length > 0) {
+    let fallbackBlob: Blob | null = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (!item || item.kind !== 'file') continue;
+      const mime = (item.type || '').toLowerCase();
+      if (!mime.startsWith('image/')) continue;
+      const file = item.getAsFile();
+      if (!file || file.size === 0) continue;
+      if (mime === 'image/png') return file;
+      if (!fallbackBlob) fallbackBlob = file;
+    }
+    if (fallbackBlob) return fallbackBlob;
+  }
+  const files = clipboardData.files;
+  if (files && files.length > 0) {
+    let fallbackFile: Blob | null = null;
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      if (!file || file.size === 0) continue;
+      const mime = (file.type || '').toLowerCase();
+      if (!mime.startsWith('image/')) continue;
+      if (mime === 'image/png') return file;
+      if (!fallbackFile) fallbackFile = file;
+    }
+    if (fallbackFile) return fallbackFile;
+  }
+  return null;
+}
+
+/**
+ * Convert a browser image Blob to image/png when it is not already PNG.
+ * Returns null if conversion fails in the current runtime.
+ */
+export async function convertImageBlobToPng(blob: Blob): Promise<Blob | null> {
+  if (!blob || blob.size === 0) return null;
+  if (blob.type.toLowerCase() === 'image/png') {
+    return blob;
+  }
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(blob);
+      try {
+        if (typeof OffscreenCanvas !== 'undefined') {
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(bitmap, 0, 0);
+          return await canvas.convertToBlob({ type: 'image/png' });
+        }
+        if (typeof document !== 'undefined') {
+          const canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.drawImage(bitmap, 0, 0);
+          return await new Promise<Blob | null>((resolve) => {
+            canvas.toBlob((out) => resolve(out), 'image/png');
+          });
+        }
+      } finally {
+        bitmap.close();
+      }
+    }
+  } catch {
+    // Fall through to HTMLImageElement path
+  }
+  if (
+    typeof document === 'undefined' ||
+    typeof Image === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return null;
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode pasted image'));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0);
+    return await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((out) => resolve(out), 'image/png');
+    });
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 /**
  * Copy text to the system clipboard.
  * Tries the async Clipboard API first and falls back to a temporary readonly
