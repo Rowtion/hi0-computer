@@ -603,6 +603,18 @@ test('Goal 2: LiveSubtitleOverlay stays unified borderless across light/dark wal
   assert.match(emptyLight, /font-size:24px/);
   assert.match(browserLight, /font-size:24px/);
   assert.match(emptyLight, /color:rgb\(14 17 24 \/ 0\.96\)/);
+
+  // Guard: `.hi0-live-subtitles__token` MUST stay `display: inline` (never `inline-block`),
+  // otherwise CSS collapses trailing spaces between English word tokens ("Heythere!What'son...").
+  const overlayCss = readFileSync(
+    new URL('../src/managed-agent/live-voice-overlays.css', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    overlayCss,
+    /\.hi0-live-subtitles__token\s*\{[^}]*display:\s*inline\s*;/,
+    '.hi0-live-subtitles__token must stay display: inline to preserve inter-word spaces',
+  );
   assert.match(browserLight, /color:rgb\(14 17 24 \/ 0\.96\)/);
   assert.match(browserWithStripDark, /color:rgb\(255 255 255 \/ 0\.96\)/);
   const extractLineStyle = (html: string) =>
