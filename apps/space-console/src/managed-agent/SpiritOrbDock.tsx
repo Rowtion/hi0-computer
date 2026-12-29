@@ -2461,10 +2461,60 @@ export function SpiritOrbDock({
     setDragOffset(null);
   };
 
-  const handleOrbPointerCancel = () => {
-    liveVoice.cancelPrewarmMic();
-    dragStateRef.current = null;
-    setDragOffset(null);
+  const abortOrbDrag = useCallback(
+    (pointerId?: number) => {
+      const st = dragStateRef.current;
+      if (!st) return;
+      if (pointerId !== undefined && st.pointerId !== pointerId) return;
+      dragStateRef.current = null;
+      liveCancelPrewarmMic();
+      const orbBtn = orbBtnRef.current;
+      if (orbBtn) {
+        try {
+          if (orbBtn.hasPointerCapture?.(st.pointerId)) {
+            orbBtn.releasePointerCapture(st.pointerId);
+          }
+        } catch {
+          // Ignore NotFoundError if pointer capture was already released or invalidated.
+        }
+      }
+      setDragOffset(null);
+    },
+    [liveCancelPrewarmMic],
+  );
+
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      abortOrbDrag();
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        abortOrbDrag();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleWindowBlur);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleWindowBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      abortOrbDrag();
+    };
+  }, [abortOrbDrag]);
+
+  const handleOrbPointerCancel = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
+  };
+
+  const handleOrbLostPointerCapture = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    abortOrbDrag(ev.pointerId);
   };
 
   const handleOrbClick = (ev: React.MouseEvent<HTMLButtonElement>) => {
@@ -3737,6 +3787,7 @@ export function SpiritOrbDock({
                   onPointerMove={handleOrbPointerMove}
                   onPointerUp={handleOrbPointerUp}
                   onPointerCancel={handleOrbPointerCancel}
+                  onLostPointerCapture={handleOrbLostPointerCapture}
                   onClick={handleOrbClick}
                 >
                   <ZeroSpiritOrb
