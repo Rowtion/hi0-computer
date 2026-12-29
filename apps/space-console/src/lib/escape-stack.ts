@@ -137,7 +137,7 @@ export function createEscapeStack(
       if (
         top.priority < ESCAPE_LAYER_PRIORITY.DIALOG_MODAL &&
         document.querySelector(
-          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
+          '[role="dialog"]:not(.hi0-macset-shell):not(.hi0-macset__confirm-modal):not(.hi0-ql-backdrop):not(.hi0-stmp__popover):not(.hi0-os-ob-dialog):not(.hi0-artlib-backdrop):not(.hi0-art-workbench-backdrop):not(.hi0-art-drawer), [role="alertdialog"]:not(.hi0-macset__confirm-modal)',
         )
       ) {
         return false;

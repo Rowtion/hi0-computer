@@ -81,6 +81,7 @@ export function DialogContent({
   className,
   closeLabel = "Close dialog",
   onOpenAutoFocus,
+  onCloseAutoFocus,
   onPointerDownOutside,
   ...props
 }: DialogContentProps) {
@@ -90,7 +91,34 @@ export function DialogContent({
   // When the open state last changed. Radix waits for the click before treating a press as outside, and a press on the trigger
   // while the dialog leaves reopens it first, so that press must not close it again.
   const change = useRef({ open, at: 0 });
-  useLayoutEffect(() => { change.current = { open, at: performance.now() }; }, [open]);
+  const wasOpenRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    change.current = { open, at: performance.now() };
+    if (open && !wasOpenRef.current) {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement
+          ? active
+          : null;
+    }
+    wasOpenRef.current = Boolean(open);
+  }, [open]);
+  const closeAutoFocus: DialogContentProps["onCloseAutoFocus"] = event => {
+    onCloseAutoFocus?.(event);
+    if (event.defaultPrevented) return;
+    const target =
+      previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null;
+    previousFocusRef.current = null;
+    if (target) {
+      event.preventDefault();
+      target.focus({ preventScroll: true });
+    }
+  };
   const pressOutside: DialogContentProps["onPointerDownOutside"] = event => {
     const target = (event.detail?.originalEvent?.target ?? event.target) as Element | null;
     if (target?.closest?.(".hi0-overlay-drag-strip")) {
@@ -152,7 +180,7 @@ export function DialogContent({
     <>
       {showOverlay ? <DialogPrimitive.Overlay className={`${overlayClasses} ${styles.keyframes}`}/> : null}
       {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-      <DialogPrimitive.Content {...props} ref={setPortalContainer} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>
+      <DialogPrimitive.Content {...props} ref={setPortalContainer} onOpenAutoFocus={openAutoFocus} onCloseAutoFocus={closeAutoFocus} onPointerDownOutside={pressOutside} className={`${classes} ${styles.keyframes}`}>
         <DialogPortalContainerContext.Provider value={portalContainer}>
           {inner}
         </DialogPortalContainerContext.Provider>
@@ -166,7 +194,7 @@ export function DialogContent({
       <>
         {showOverlay ? <DialogPrimitive.Overlay asChild forceMount><m.div className={overlayClasses} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, transition: reduced ? fade : leave }} transition={reduced ? fade : { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] }}/></DialogPrimitive.Overlay> : null}
         {showOverlay ? <OverlayDragStrip zIndex={dragStripZIndex} /> : null}
-        <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
+        <DialogPrimitive.Content {...props} onOpenAutoFocus={openAutoFocus} onCloseAutoFocus={closeAutoFocus} onPointerDownOutside={pressOutside} asChild forceMount>
           <m.div
             ref={setPortalContainer}
             className={classes}
@@ -284,7 +312,7 @@ export function OverlayDialog({
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={modal}>
       <AnimatePresence>
         {open ? (
-          typeof document === "undefined" ? (
+          typeof document === "undefined" || !document.body ? (
             content
           ) : (
             <DialogPrimitive.Portal key="overlay-dialog" container={container} forceMount={forceMount}>

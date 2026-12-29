@@ -19,9 +19,10 @@ import {
   Tablet,
   Trash2,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
 import { ChromeButton, DropdownMenu, ToggleButton } from '../ui';
 import {
   fetchArtifactReference,
@@ -44,6 +45,7 @@ export interface ArtifactToolbarExtrasProps {
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onOpenInspectorTab?: (tab: ArtifactInspectorTab) => void;
+  inspectorTriggerRef?: MutableRefObject<HTMLElement | null>;
   annotateMode: boolean;
   onToggleAnnotate: () => void;
   lanShared?: boolean;
@@ -70,6 +72,7 @@ export function ArtifactToolbarExtras({
   inspectorOpen,
   onToggleInspector,
   onOpenInspectorTab,
+  inspectorTriggerRef,
   annotateMode,
   onToggleAnnotate,
   lanShared = false,
@@ -132,6 +135,18 @@ export function ArtifactToolbarExtras({
     });
   };
 
+  useEscapeLayer(
+    menuOpen || versionMenuOpen,
+    ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR + 2,
+    () => {
+      const returnTarget = versionMenuOpen ? versionTriggerRef.current : menuTriggerRef.current;
+      setMenuOpen(false);
+      setVersionMenuOpen(false);
+      returnTarget?.focus({ preventScroll: true });
+      return true;
+    },
+  );
+
   // Dismiss open toolbar menus on pointerup outside the menu/triggers (WCAG 2.2 SC 2.5.2)
   // rather than on pointerdown, so accidental down-events can be aborted or released inside.
   useEffect(() => {
@@ -157,7 +172,12 @@ export function ArtifactToolbarExtras({
     };
   }, [menuOpen, versionMenuOpen]);
 
-  const openInspector = (tab: ArtifactInspectorTab) => {
+  const openInspector = (tab: ArtifactInspectorTab, source: 'menu' | 'version' = 'menu') => {
+    const triggerEl = source === 'version' ? versionTriggerRef.current : menuTriggerRef.current;
+    if (inspectorTriggerRef) {
+      inspectorTriggerRef.current = triggerEl;
+    }
+    triggerEl?.focus({ preventScroll: true });
     if (onOpenInspectorTab) {
       onOpenInspectorTab(tab);
     } else if (!inspectorOpen) {
@@ -230,7 +250,7 @@ export function ArtifactToolbarExtras({
       <DropdownMenu.Group className="hi0-art-menu-section">
         <DropdownMenu.Item
           className="hi0-art-menu-item"
-          onSelect={() => openInspector('diff')}
+          onSelect={() => openInspector('diff', 'version')}
         >
           <GitCompare size={14} aria-hidden="true" />
           <span>{t('artifact.tabs.diff')}</span>
@@ -273,7 +293,10 @@ export function ArtifactToolbarExtras({
         <DropdownMenu.Item
           className="hi0-art-menu-item"
           data-active={lanShared ? 'true' : 'false'}
-          onSelect={() => onOpenLanShare()}
+          onSelect={() => {
+            menuTriggerRef.current?.focus({ preventScroll: true });
+            onOpenLanShare();
+          }}
         >
           <Share2 size={14} aria-hidden="true" />
           <span>{t('artifact.share')}</span>

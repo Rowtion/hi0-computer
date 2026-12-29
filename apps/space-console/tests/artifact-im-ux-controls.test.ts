@@ -174,7 +174,7 @@ test('ArtifactToolbarExtras keeps version switching and Diff only in the top-lev
   );
   assert.match(toolbarSrc, /hi0-art-version-popover/);
   assert.doesNotMatch(toolbarSrc, /hi0-art-menu-select/);
-  const diffMatches = toolbarSrc.match(/openInspector\('diff'\)/g) ?? [];
+  const diffMatches = toolbarSrc.match(/openInspector\('diff'/g) ?? [];
   assert.equal(diffMatches.length, 1, 'Diff should only appear once (inside the vN version popover)');
 
   const html = renderToStaticMarkup(

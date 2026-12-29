@@ -11,11 +11,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useI18n, useI18nNamespace } from '../i18n';
 import { useCopyFeedback } from '../lib/clipboard';
-import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
-import { Alert, Badge, Button, ChromeButton, Select, Tabs, Textarea } from '../ui';
+import { ESCAPE_LAYER_PRIORITY, hasHigherEscapeLayer, useEscapeLayer } from '../lib/escape-stack';
+import { Alert, Badge, Button, ChromeButton, OverlayDialog, Select, Tabs, Textarea } from '../ui';
 import {
   createArtifactComment,
   deleteArtifactComment,
@@ -51,6 +51,7 @@ function formatAnchorDisplay(anchor?: ArtifactCommentAnchor | null): string | nu
 }
 
 export interface ArtifactInspectorDrawerProps {
+  open?: boolean;
   artifactId: string;
   activeVersion: number;
   versions: readonly ArtifactVersionSummary[];
@@ -58,10 +59,13 @@ export interface ArtifactInspectorDrawerProps {
   pendingAnchor?: ArtifactCommentAnchor | null;
   onClearPendingAnchor?: () => void;
   overlayMode?: boolean;
+  overlayContainer?: HTMLElement | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 }
 
 export function ArtifactInspectorDrawer({
+  open = true,
   artifactId,
   activeVersion,
   versions,
@@ -69,11 +73,64 @@ export function ArtifactInspectorDrawer({
   pendingAnchor = null,
   onClearPendingAnchor,
   overlayMode = false,
+  overlayContainer,
+  returnFocusRef,
   onClose,
 }: ArtifactInspectorDrawerProps) {
   const { t } = useI18n();
   useI18nNamespace('artifacts');
   const [tab, setTab] = useState<ArtifactInspectorTab>(initialTab);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const focusDrawer = useCallback(() => {
+    const el = drawerRef.current;
+    if (!el) return;
+    const activeTab = el.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    (activeTab ?? el).focus({ preventScroll: true });
+  }, []);
+
+  const restoreFocus = useCallback(() => {
+    const target =
+      (previousFocusRef.current && previousFocusRef.current.isConnected
+        ? previousFocusRef.current
+        : null) ??
+      (returnFocusRef?.current && returnFocusRef.current.isConnected
+        ? returnFocusRef.current
+        : null);
+    previousFocusRef.current = null;
+    target?.focus({ preventScroll: true });
+  }, [returnFocusRef]);
+
+  useLayoutEffect(() => {
+    if (open && !wasOpenRef.current) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      previousFocusRef.current =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        !drawerRef.current?.contains(active)
+          ? active
+          : null;
+      if (!overlayMode) {
+        focusDrawer();
+      }
+    } else if (!open && wasOpenRef.current) {
+      if (!overlayMode) {
+        restoreFocus();
+      }
+    }
+    wasOpenRef.current = open;
+  }, [focusDrawer, open, overlayMode, restoreFocus]);
+
+  useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        restoreFocus();
+      }
+    };
+  }, [restoreFocus]);
 
   useEffect(() => {
     setTab(initialTab);
@@ -86,7 +143,7 @@ export function ArtifactInspectorDrawer({
   }, [pendingAnchor]);
 
   useEscapeLayer(
-    true,
+    open,
     ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR,
     () => {
       onClose();
@@ -236,11 +293,12 @@ export function ArtifactInspectorDrawer({
   }, [artifactId]);
 
   useEffect(() => {
+    if (!open) return;
     if (tab === 'source') void loadSources();
     else if (tab === 'diff') void loadDiff();
     else if (tab === 'comments') void loadComments();
     else if (tab === 'db') void loadDb();
-  }, [tab, loadSources, loadDiff, loadComments, loadDb]);
+  }, [open, tab, loadSources, loadDiff, loadComments, loadDb]);
 
   const currentSource = sourceFiles.find((f) => f.path === selectedFile) ?? sourceFiles[0];
 
@@ -371,16 +429,18 @@ export function ArtifactInspectorDrawer({
     await loadDb();
   };
 
-  return (
-    <Tabs.Root
-      asChild
-      value={tab}
-      onValueChange={(next) => setTab(next as ArtifactInspectorTab)}
+  const drawerContent = (
+    <aside
+      ref={drawerRef}
+      className="hi0-art-drawer"
+      data-overlay={overlayMode ? 'true' : undefined}
+      tabIndex={-1}
+      aria-label={t('artifact.inspect')}
     >
-      <aside
-        className="hi0-art-drawer"
-        data-overlay={overlayMode ? 'true' : undefined}
-        aria-label={t('artifact.inspect')}
+      <Tabs.Root
+        value={tab}
+        onValueChange={(next) => setTab(next as ArtifactInspectorTab)}
+        style={{ display: 'contents' }}
       >
         <div className="hi0-art-drawer__head">
           <Tabs.List className="hi0-art-drawer__tabs" aria-label={t('artifact.inspect')}>
@@ -855,7 +915,44 @@ export function ArtifactInspectorDrawer({
               </div>
             )}
         </Tabs.Content>
-      </aside>
-    </Tabs.Root>
+      </Tabs.Root>
+    </aside>
   );
+
+  if (overlayMode) {
+    return (
+      <OverlayDialog
+        open={open}
+        modal={true}
+        asChild
+        container={overlayContainer}
+        aria-label={t('artifact.inspect')}
+        returnFocusRef={returnFocusRef}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) onClose();
+        }}
+        onEscapeKeyDown={(ev) => {
+          if (hasHigherEscapeLayer(ESCAPE_LAYER_PRIORITY.ARTIFACT_INSPECTOR)) {
+            ev.preventDefault();
+          }
+        }}
+        onPointerDownOutside={(ev) => {
+          const target = (ev.detail?.originalEvent?.target ?? ev.target) as Element | null;
+          if (
+            target?.closest?.(
+              '.hi0-art-menu-trigger, .hi0-art-version-pill, [data-artifact-inspector-toggle="true"]',
+            )
+          ) {
+            ev.preventDefault();
+          }
+        }}
+      >
+        {open ? drawerContent : null}
+      </OverlayDialog>
+    );
+  }
+
+  if (!open) return null;
+
+  return drawerContent;
 }
