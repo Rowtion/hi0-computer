@@ -951,6 +951,8 @@ test('missing-key voice error toast preserves retry, bootstrap exit, and close b
   assert.ok(handlerSlice.includes("setVoiceBootstrapPhase('inactive')"));
   assert.ok(handlerSlice.includes("openSettingsAt('agent')"));
   assert.ok(handlerSlice.includes("openOnboardingSetup('login')"));
+});
+
 test('abyss dock root scopes dark theme and bootstrap exit button uses canonical focus ring token', () => {
   const dockSrc = readFileSync(resolve(SRC, 'managed-agent/SpiritOrbDock.tsx'), 'utf8');
   const stageCss = readFileSync(resolve(SRC, 'managed-agent/managed-stage.css'), 'utf8');

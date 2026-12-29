@@ -3695,6 +3695,10 @@ test('CodeModeDispatcher tears down stalled startup on bootTimeoutMs and recover
     assert.equal(recoveringDispatcher.stats().alive, true);
   } finally {
     recoveringDispatcher.close();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('CODE_MODE_ALLOWED_RPC_TOOLS allows __hi0_ui_batch__ and both Python and JS hi0.ui.batch() dispatch 1 RPC with step normalization and maxRpcCalls accounting', async () => {
   assert.equal(CODE_MODE_ALLOWED_RPC_TOOLS.has('__hi0_ui_batch__'), true);
   assert.equal(isAllowedCodeModeRpcMethod('__hi0_ui_batch__'), true);

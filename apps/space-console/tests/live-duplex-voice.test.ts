@@ -8666,6 +8666,8 @@ test('AssistantCaptionSyncScheduler enforces monotonic release order, turn isola
       'transcript.input must call clearAssistantCaptionSync() when clearCompletedPrevAssistant is true',
     );
   }
+});
+
 test('hasActiveLiveVoiceTakeoverResources and stopSilentlyForTakeover tear down retry-backoff supervisors, silent-mode trackers, and prewarm refs', async () => {
   const { hasActiveLiveVoiceTakeoverResources } = await import(
     '../src/managed-agent/useLiveDuplexVoice'
