@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useRef, useState } from 'react';
 import {
   DEFAULT_ORB_STYLE,
   hexToRgb01,
@@ -694,7 +694,7 @@ function readDocumentTheme(): 'light' | 'dark' {
   return 'light';
 }
 
-export function ZeroSpiritOrb({
+export const ZeroSpiritOrb = memo(function ZeroSpiritOrb({
   state,
   orbStyle,
   hovered = false,
@@ -1817,4 +1817,4 @@ export function ZeroSpiritOrb({
       </svg>
     </span>
   );
-}
+});

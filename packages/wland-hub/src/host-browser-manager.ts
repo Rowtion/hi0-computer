@@ -76,7 +76,7 @@ export {
  * `options.idleShutdownMs` to opt into automatic idle process reaping.
  */
 export const DEFAULT_HOST_BROWSER_IDLE_MS = 0;
-export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 95;
+export const DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY = 82;
 const SCREENCAST_RESTART_DEBOUNCE_MS = 100;
 const MAX_IN_FLIGHT_SCREENCAST_DECODES = 2;
 
@@ -1123,7 +1123,7 @@ export class HostBrowserManager {
   private readonly tabViewportSig = new Map<string, string>();
   private readonly tabSnapshots = new Map<
     string,
-    { buffer: Buffer; updatedAt: number; url: string; seq: number }
+    { buffer: Buffer; updatedAt: number; url: string; seq: number; hash: string }
   >();
   private readonly tabSnapshotInFlight = new Map<
     string,
@@ -1662,6 +1662,9 @@ export class HostBrowserManager {
       this.clearTabSnapshotSettleTimer(targetId);
       return;
     }
+    // Capture an initial thumbnail right away if none exists yet (maxAgeMs dedupes
+    // back-to-back frameStoppedLoading + loadEventFired), then at most ONE 750ms
+    // settle pass for background tabs (eliminating the redundant 3rd +2.2s readback).
     void this.getTabSnapshot(targetId, {
       forceRefresh: !this.tabSnapshots.has(targetId),
       maxAgeMs: 450,
@@ -1681,27 +1684,23 @@ export class HostBrowserManager {
       const cur = this.tabs.get(targetId);
       if (!cur || !cur.url || cur.url === 'about:blank') return;
       void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
-      // Second late-hydration settle pass (~2.2s post-load) so slower SPAs render full cards on Spatial Canvas
-      const lateTimer = setTimeout(() => {
-        if (this.tabSnapshotSettleTimers.get(targetId) === lateTimer) {
-          this.tabSnapshotSettleTimers.delete(targetId);
-        }
-        if (
-          !this.isRunning() ||
-          !this.hasActiveUiSubscribers() ||
-          targetId === this.screencastTargetId
-        ) {
-          return;
-        }
-        const latest = this.tabs.get(targetId);
-        if (!latest || !latest.url || latest.url === 'about:blank') return;
-        void this.getTabSnapshot(targetId, { forceRefresh: true }).catch(() => undefined);
-      }, 1_450);
-      lateTimer.unref?.();
-      this.tabSnapshotSettleTimers.set(targetId, lateTimer);
     }, 750);
     timer.unref?.();
     this.tabSnapshotSettleTimers.set(targetId, timer);
+  }
+
+  private computeFastBufferHash(buf: Buffer): string {
+    // Fast FNV-1a 64-bit sampled digest (<0.02ms even on 500KB JPEGs) for O(1) frame checkpoints.
+    let h = 0xcbf29ce484222325n;
+    const prime = 0x100000001b3n;
+    const mask = 0xffffffffffffffffn;
+    const len = buf.length;
+    h = ((h ^ BigInt(len)) * prime) & mask;
+    const stride = len > 4096 ? Math.floor(len / 4096) : 1;
+    for (let i = 0; i < len; i += stride) {
+      h = ((h ^ BigInt(buf[i]!)) * prime) & mask;
+    }
+    return h.toString(16).padStart(16, '0');
   }
 
   private recordTabSnapshot(
@@ -1714,12 +1713,14 @@ export class HostBrowserManager {
     const prev = this.tabSnapshots.get(targetId);
     const urlChanged = !prev || prev.url !== tab.url;
     const seq = ++this.nextSnapshotSeq;
+    const hash = this.computeFastBufferHash(jpegBuf);
     tab.snapshotSeq = seq;
     this.tabSnapshots.set(targetId, {
       buffer: jpegBuf,
       updatedAt: Date.now(),
       url: tab.url,
       seq,
+      hash,
     });
     if (this.screencastFrameListeners.size > 0) {
       const info = { targetId, seq };
@@ -1767,6 +1768,7 @@ export class HostBrowserManager {
     capturedAt: number;
     targetId: string;
     seq: number;
+    hash: string;
   } | null {
     if (!this.isRunning()) return null;
     const id = (targetId && targetId.trim()) || this.activeTabId || this.screencastTargetId || '';
@@ -1789,6 +1791,7 @@ export class HostBrowserManager {
       capturedAt: cached.updatedAt,
       targetId: id,
       seq: cached.seq,
+      hash: cached.hash,
     };
   }
 
@@ -2754,7 +2757,6 @@ export class HostBrowserManager {
           {
             format: 'png',
             fromSurface: true,
-            clip: { x: 0, y: 0, width, height, scale: 1 },
           },
           sessionId,
           2_500,
@@ -4792,16 +4794,9 @@ export class HostBrowserManager {
       const params: Record<string, unknown> = {
         format,
         fromSurface: true,
-        clip: {
-          x: 0,
-          y: 0,
-          width: this.viewport.width,
-          height: this.viewport.height,
-          scale: 1,
-        },
       };
       if (format === 'jpeg') {
-        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 94)));
+        params.quality = Math.max(10, Math.min(100, Math.round(options?.quality ?? 86)));
       }
       const res = (await this.sendRaw('Page.captureScreenshot', params, resolved.sessionId)) as {
         data?: string;

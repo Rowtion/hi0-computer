@@ -516,10 +516,47 @@ function emitListeners(target: Set<() => void>): void {
   }
 }
 
+const MAX_CACHED_SESSION_DETAILS = 16;
+
+function pruneSessionDetailsLru(snap: ManagedAgentSnapshot): ManagedAgentSnapshot {
+  const keys = Object.keys(snap.sessionDetails);
+  if (keys.length <= MAX_CACHED_SESSION_DETAILS) return snap;
+
+  const protectedIds = new Set<string>();
+  if (snap.mainSessionId) protectedIds.add(snap.mainSessionId);
+  if (snap.selectedSessionId) protectedIds.add(snap.selectedSessionId);
+  if (snap.stageSessionId) protectedIds.add(snap.stageSessionId);
+  if (snap.activeSession?.id) protectedIds.add(snap.activeSession.id);
+  for (const sid of Object.keys(snap.streamingBySession)) {
+    protectedIds.add(sid);
+  }
+
+  const evictable = keys
+    .filter((id) => !protectedIds.has(id))
+    .sort(
+      (a, b) =>
+        (snap.sessionDetails[a]?.updatedAt ?? 0) - (snap.sessionDetails[b]?.updatedAt ?? 0),
+    );
+  const toDropCount = Math.min(evictable.length, keys.length - MAX_CACHED_SESSION_DETAILS);
+  if (toDropCount <= 0) return snap;
+
+  const nextDetails = { ...snap.sessionDetails };
+  for (let i = 0; i < toDropCount; i += 1) {
+    const id = evictable[i]!;
+    delete nextDetails[id];
+    hydratedSessionIds.delete(id);
+  }
+  return { ...snap, sessionDetails: nextDetails };
+}
+
 function setSnapshot(updater: (prev: ManagedAgentSnapshot) => ManagedAgentSnapshot): void {
   const prev = snapshot;
-  const next = updater(prev);
-  if (next === prev) return;
+  const rawNext = updater(prev);
+  if (rawNext === prev) return;
+  const next =
+    rawNext.sessionDetails !== prev.sessionDetails
+      ? pruneSessionDetailsLru(rawNext)
+      : rawNext;
   snapshot = next;
 
   const shellChanged = hasShellSnapshotChanged(prev, next);
@@ -3129,13 +3166,18 @@ export function useManagedRunningSessionsLiveProgress(
     for (const sid of stableIds) {
       const raw = streamingSnapshot.streamingBySession[sid];
       if (!raw) continue;
-      const thought = raw.thought ?? '';
-      let latestHeading = '';
-      const headingMatches = thought.match(/\*\*([^*\n]{2,80})\*\*/g);
-      if (headingMatches && headingMatches.length > 0) {
-        latestHeading = headingMatches[headingMatches.length - 1]!.replace(/^\*\*|\*\*$/g, '').trim();
-      } else if (thought.trim()) {
-        latestHeading = thought.trim().slice(0, 64);
+      let latestHeading = raw.latestThoughtHeading ?? '';
+      if (!latestHeading && raw.thought) {
+        const thought = raw.thought;
+        const tail = thought.length > 240 ? thought.slice(-240) : thought;
+        const headingMatches = tail.match(/\*\*([^*\n]{2,80})\*\*/g);
+        if (headingMatches && headingMatches.length > 0) {
+          latestHeading = headingMatches[headingMatches.length - 1]!
+            .replace(/^\*\*|\*\*$/g, '')
+            .trim();
+        } else if (thought.trim()) {
+          latestHeading = thought.trim().slice(0, 64);
+        }
       }
       const toolsSig = (raw.tools ?? [])
         .map((tr) => `${tr.callId}:${tr.status}:${tr.isError ? '1' : '0'}`)
@@ -3145,6 +3187,7 @@ export function useManagedRunningSessionsLiveProgress(
         ...raw,
         text: '',
         thought: latestHeading ? `**${latestHeading}**` : '',
+        latestThoughtHeading: latestHeading,
       };
       count += 1;
     }

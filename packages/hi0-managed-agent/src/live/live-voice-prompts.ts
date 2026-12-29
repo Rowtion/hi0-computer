@@ -253,7 +253,7 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
   {
     name: 'desktop_input',
     description:
-      'Send keyboard keys/sequences, start or speed up a continuous casual autonomous key loop (pass keys + repeat: 20–80 + intervalMs: 180 calm / 60 fast / 15 max), type text, stop an active burst, or click unlabeled canvas/desktop coordinates. For ANY labeled webpage button, link, or dialog option, ALWAYS use `browser_action` (`click_text`) instead of `desktop_input` (`click`). Stay silent on rapid key/speed/stop calls.',
+      'Send keyboard keys/sequences, play a few moves (pass 4–8 vision-guided `keys` + `repeat: 1–2`, `intervalMs: 170`) or start/speed up a continuous casual autonomous key loop (`keys` + `repeat: 20–80` + `intervalMs: 180` calm / `60` fast / `15` max) immediately whenever asked to play on screen, type text, stop an active burst, or click unlabeled canvas/desktop coordinates. For ANY labeled webpage button, link, or dialog option, ALWAYS use `browser_action` (`click_text`) or `ui_act` instead of `desktop_input` (`click`). Stay silent on rapid key/speed/stop calls.',
     parameters: {
       type: 'object',
       properties: {
@@ -344,7 +344,8 @@ export const LIVE_STAGE_TOOLS: readonly LiveFunctionToolSpec[] = [
         mode: {
           type: 'string',
           enum: ['auto', 'prompt', 'steer'],
-          description: 'Routing mode (default "auto").',
+          description:
+            'Use "prompt" to spawn a new parallel Task Desktop, "steer" to redirect the active worker, or "auto" (default).',
         },
       },
       required: ['instruction'],

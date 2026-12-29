@@ -16,8 +16,12 @@ const managedPromptOverlayStorage = new AsyncLocalStorage<string>();
 
 /**
  * Attaches a request-scoped dynamic prompt overlay (such as recent cross-channel
- * Live Voice <-> Text IM turns) to `composeManagedAgentInstructions` for the
- * duration of `fn`, with full concurrency isolation across sessions and tests.
+ * Live Voice <-> Text IM turns or active browser page snapshots) for the duration
+ * of `fn`, with full concurrency isolation across sessions and tests.
+ *
+ * NOTE: The overlay is read by `ManagedFxDriver` and attached to the per-turn user
+ * prompt (`<hi0_turn_context>`) rather than `system_instruction`, preserving static
+ * prompt prefix KV-cache hit rates across turns.
  */
 export function runWithManagedPromptOverlay<T>(
   overlay: string | undefined,
@@ -28,6 +32,15 @@ export function runWithManagedPromptOverlay<T>(
     return fn();
   }
   return managedPromptOverlayStorage.run(clean, fn);
+}
+
+/**
+ * Returns the active request-scoped dynamic turn overlay attached via
+ * `runWithManagedPromptOverlay`, if any.
+ */
+export function getActiveManagedPromptOverlay(): string | undefined {
+  const dynamicOverlay = managedPromptOverlayStorage.getStore()?.trim();
+  return dynamicOverlay || undefined;
 }
 
 /**
@@ -71,11 +84,6 @@ export function composeManagedAgentInstructions(context: ManagedPromptContext = 
 
   if (context.extraInstructions?.trim()) {
     sections.push('', context.extraInstructions.trim());
-  }
-
-  const dynamicOverlay = managedPromptOverlayStorage.getStore()?.trim();
-  if (dynamicOverlay) {
-    sections.push('', dynamicOverlay);
   }
 
   return sections.join('\n');

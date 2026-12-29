@@ -6,15 +6,22 @@
 class Hi0JitterBufferProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.capacity = 9600; // 200 ms @ 48 kHz
-    this.targetFrames = 1920; // 40 ms cushion
-    this.maxFrames = 6720; // 140 ms cap
+    // Scale ring capacity and jitter thresholds dynamically from actual hardware `sampleRate`
+    // (supports 44.1 kHz, 48 kHz, and 96 kHz audio interfaces without drift or premature clamping).
+    const rate = typeof sampleRate === 'number' && sampleRate >= 8000 ? sampleRate : 48000;
+    this.capacity = Math.max(4096, Math.round(rate * 0.2)); // 200 ms
+    this.targetFrames = Math.max(256, Math.round(rate * 0.04)); // 40 ms cushion
+    this.maxFrames = Math.max(this.targetFrames * 2, Math.round(rate * 0.14)); // 140 ms cap
+    this.fadeRampSamples = Math.max(32, Math.round(rate * 0.002)); // 2 ms click-free underrun ramp
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
     this.readIdx = 0;
     this.writeIdx = 0;
     this.available = 0;
     this.primed = false;
+    this.lastL = 0;
+    this.lastR = 0;
+    this.underrunRampRemaining = 0;
 
     this.port.onmessage = (event) => {
       const msg = event.data;
@@ -24,6 +31,9 @@ class Hi0JitterBufferProcessor extends AudioWorkletProcessor {
         this.writeIdx = 0;
         this.available = 0;
         this.primed = false;
+        this.lastL = 0;
+        this.lastR = 0;
+        this.underrunRampRemaining = 0;
         return;
       }
       if (msg.type === 'pcm' && msg.left && msg.right) {
@@ -56,15 +66,41 @@ class Hi0JitterBufferProcessor extends AudioWorkletProcessor {
     const n = outL.length;
 
     if (!this.primed || this.available < n) {
-      outL.fill(0);
-      if (outR !== outL) outR.fill(0);
+      if (this.primed && (Math.abs(this.lastL) > 1e-6 || Math.abs(this.lastR) > 1e-6)) {
+        this.underrunRampRemaining = this.fadeRampSamples;
+      }
+      if (this.underrunRampRemaining > 0) {
+        for (let i = 0; i < n; i++) {
+          if (this.underrunRampRemaining > 0) {
+            const gain = (this.underrunRampRemaining - 1) / this.fadeRampSamples;
+            outL[i] = this.lastL * gain;
+            if (outR !== outL) outR[i] = this.lastR * gain;
+            this.underrunRampRemaining -= 1;
+          } else {
+            outL[i] = 0;
+            if (outR !== outL) outR[i] = 0;
+          }
+        }
+        if (this.underrunRampRemaining === 0) {
+          this.lastL = 0;
+          this.lastR = 0;
+        }
+      } else {
+        outL.fill(0);
+        if (outR !== outL) outR.fill(0);
+      }
       if (this.available === 0) this.primed = false;
       return true;
     }
 
+    this.underrunRampRemaining = 0;
     for (let i = 0; i < n; i++) {
-      outL[i] = this.left[this.readIdx];
-      if (outR !== outL) outR[i] = this.right[this.readIdx];
+      const l = this.left[this.readIdx];
+      const r = this.right[this.readIdx];
+      outL[i] = l;
+      if (outR !== outL) outR[i] = r;
+      this.lastL = l;
+      this.lastR = r;
       this.readIdx = (this.readIdx + 1) % this.capacity;
     }
     this.available -= n;

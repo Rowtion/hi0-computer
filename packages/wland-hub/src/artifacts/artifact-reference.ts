@@ -170,8 +170,9 @@ function buildFallbackAgentReferenceBody(params: {
   version: ArtifactVersionRecord;
   html: string;
   dbSnapshot?: Record<string, Record<string, unknown>>;
+  dbTotalCount?: number;
 }): string {
-  const { artifact, version, html, dbSnapshot } = params;
+  const { artifact, version, html, dbSnapshot, dbTotalCount } = params;
   const stripped = stripNonContentHtml(html);
   const lines: string[] = [`# ${artifact.title}`];
 
@@ -248,7 +249,8 @@ function buildFallbackAgentReferenceBody(params: {
   // Include DB snapshot summary if present
   const dbEntries = dbSnapshot ? Object.entries(dbSnapshot) : [];
   if (dbEntries.length > 0) {
-    lines.push('', `## Structured Data Snapshot (${dbEntries.length} records)`, '', '```json');
+    const totalRecords = Math.max(dbEntries.length, dbTotalCount ?? dbEntries.length);
+    lines.push('', `## Structured Data Snapshot (${totalRecords} records)`, '', '```json');
     const previewObj = Object.fromEntries(dbEntries.slice(0, 20));
     const jsonStr = JSON.stringify(previewObj, null, 2);
     lines.push(jsonStr.length > 4000 ? `${jsonStr.slice(0, 4000)}\n...` : jsonStr);
@@ -296,13 +298,14 @@ export function formatAgentReferenceDocument(params: {
   rawReference?: string | null;
   html: string;
   dbSnapshot?: Record<string, Record<string, unknown>>;
+  dbTotalCount?: number;
 }): ResolvedAgentReference {
-  const { artifact, version, rawReference, html, dbSnapshot } = params;
+  const { artifact, version, rawReference, html, dbSnapshot, dbTotalCount } = params;
   const trimmedRaw = typeof rawReference === 'string' ? rawReference.trim() : '';
   const explicit = trimmedRaw.length > 0;
   const rawBody = explicit
     ? stripLeadingYamlFrontmatter(trimmedRaw)
-    : buildFallbackAgentReferenceBody({ artifact, version, html, dbSnapshot });
+    : buildFallbackAgentReferenceBody({ artifact, version, html, dbSnapshot, dbTotalCount });
 
   const safeBody = sanitizeAgentReferenceMarkdown(rawBody);
   const safeTitle = sanitizeAgentReferenceMarkdown(artifact.title || 'Untitled Artifact');
