@@ -296,9 +296,7 @@ export class DesktopAudioPlayer {
   private ensureAudioContextSync(): AudioContext | null {
     if (this.audioCtx) return this.audioCtx;
     if (typeof window === 'undefined') return null;
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtxCtor = window.AudioContext;
     if (!AudioCtxCtor) return null;
     const ctx = new AudioCtxCtor({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
     const gain = ctx.createGain();
