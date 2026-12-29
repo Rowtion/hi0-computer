@@ -1,3 +1,4 @@
+import { collapseIntraCjkWhitespace, sanitizeLiveTranscriptText } from "@hi0/protocol";
 import type { MutableRefObject } from "react";
 import { t, type LocaleId, type MessageKey } from "../i18n";
 import { appendViewerTokenToUrl } from "../lib/hub-auth";
@@ -1050,19 +1051,12 @@ export function mapAndSmoothVocalLevel(prevLevel: number, rawRms: number): numbe
   return next < 0.008 ? 0 : Math.min(1, next);
 }
 
-const LIVE_TRANSCRIPT_CONTROL_TAG_RE =
-  /<\/?(?:hidden|noise|silence|inaudible|music|laughter|cough|applause|breathing|sigh|ctrl\d+)>/gi;
-
 /**
  * Strips Gemini Live internal control markers (`<hidden>`, `<noise>`, `<ctrl46>`, etc.)
  * and collapses spurious ASR spaces between adjacent CJK characters while preserving Latin spacing.
  */
 export function normalizeLiveSpeechTranscript(raw: string): string {
-  return raw
-    .replace(LIVE_TRANSCRIPT_CONTROL_TAG_RE, '')
-    .replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim();
+  return collapseIntraCjkWhitespace(sanitizeLiveTranscriptText(raw, { trim: true }));
 }
 
 const MIC_DEVICE_CHANGE_DEBOUNCE_MS = 250;
