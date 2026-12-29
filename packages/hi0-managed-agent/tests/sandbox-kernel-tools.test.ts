@@ -634,6 +634,11 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       const chunkEvents: Array<{ stream?: string; chunk?: string }> = [];
       const deferredRejects: Array<(err: Error) => void> = [];
       let capturedOnChunk: SandboxShellExecOptions['onChunk'];
+      let notifyExecStarted: (() => void) | null = null;
+      const waitForExecStarted = () =>
+        new Promise<void>((resolve) => {
+          notifyExecStarted = resolve;
+        });
 
       const tools = getToolMap(
         createSandboxKernelTools({
@@ -666,6 +671,9 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
                 },
                 { once: true },
               );
+              const notify = notifyExecStarted;
+              notifyExecStarted = null;
+              notify?.();
             });
           },
         }),
@@ -674,11 +682,13 @@ describe('sandbox-kernel-tools (6 fx coding primitives + strict security jail)',
       // 1. Caller abort: delayed backend rejection must not trigger unhandledRejection,
       //    and synchronous + async late chunks must be dropped.
       const abortCtrl = new AbortController();
+      const abortExecStarted = waitForExecStarted();
       const abortPromise = tools.shell!.execute(
         { command: 'hang-abort', timeout_ms: 30_000 },
         makeToolContext(abortCtrl.signal),
       );
-      setTimeout(() => abortCtrl.abort(), 15);
+      await abortExecStarted;
+      abortCtrl.abort();
       const abortRes = await abortPromise;
       assert.equal(isErrorResult(abortRes), true);
       assert.match(asText(abortRes), /exit_code: 130/);
