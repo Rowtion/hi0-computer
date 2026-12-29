@@ -1596,7 +1596,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   };
 
   assert.equal(DEFAULT_HOST_BROWSER_IDLE_MS, 0);
-  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 82);
+  assert.equal(DEFAULT_HOST_BROWSER_SCREENCAST_QUALITY, 95);
 
   const mgr = new HostBrowserManager({
     profileDir: profileA,
@@ -1610,7 +1610,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
   });
 
   try {
-    // 1. Start with 2 tabs, verify all-tab resize sync + screencast q=82 + unclipped DPR height cap (3200 > 2560!)
+    // 1. Start with 2 tabs, verify all-tab resize sync + screencast q=95 + unclipped DPR height cap (3200 > 2560!)
     await mgr.newTab('https://example.com');
     await mgr.newTab('https://example.org');
     assert.equal(mgr.isRunning(), true);
@@ -1642,7 +1642,7 @@ test('Wave 1 HostBrowserManager: switchProfileDir, idle shutdown timer, screenca
 
     const startSc = cdpSent.find((c) => c.method === 'Page.startScreencast');
     assert.ok(startSc, 'Expected Page.startScreencast to be sent');
-    assert.equal(startSc.params?.quality, 82);
+    assert.equal(startSc.params?.quality, 95);
     assert.equal(startSc.params?.maxWidth, 1200);
     assert.equal(startSc.params?.maxHeight, 3200, 'Tall narrow sidebar @2x must NOT be truncated to 2560');
 
