@@ -732,3 +732,136 @@ test('share-worker serves canonical MIME types for JS, glTF, and previously drop
   assert.equal(crlfRes.status, 200);
   assert.equal(crlfRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
 });
+
+test('share-worker serves root and slug-scoped libraries consistently with decoding, validation, and HEAD support', async () => {
+  const worker = createShareWorkerHandler();
+  const bucket = createMemoryR2();
+  const env: ShareWorkerEnv = {
+    ARTIFACTS_BUCKET: bucket,
+    SHARE_DB: createMemoryD1(),
+    SHARE_ROOT_DOMAIN: 'hi0.app',
+    HI0_HOME_URL: 'https://hi0.dev',
+    LIBS_VERSION: 'v1',
+    ADMIN_SECRET: 'super-secret-admin-key-1234',
+  };
+  const { ctx, flush } = createTestCtx();
+  const ownerKey = 'owner-secret-key-libs-0000000000000001';
+
+  // Seed v1 library (used by root route via defaultLibsVersion) with explicit contentEncoding
+  await bucket.put('_libs/v1/esm-recharts.mjs', 'export default { version: "v1" };', {
+    httpMetadata: {
+      contentType: 'text/javascript; charset=utf-8',
+      contentEncoding: 'gzip',
+    },
+  });
+  // Seed v2 library (used by slug-scoped route via row.libs_version)
+  await bucket.put('_libs/v2/esm-recharts.mjs', 'export default { version: "v2" };', {
+    httpMetadata: {
+      contentType: 'text/javascript; charset=utf-8',
+    },
+  });
+
+  // Publish an artifact pinned to libsVersion v2
+  const pubRes = await worker.fetch(
+    new Request('https://hi0.app/api/v1/shares', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hi0-owner-key': ownerKey,
+      },
+      body: JSON.stringify({
+        artifactId: 'art_libs_test_001',
+        slug: 'charts-demo',
+        title: 'Charts Demo',
+        libsVersion: 'v2',
+        files: [{ path: 'index.html', data: '<!doctype html><html><body>Charts</body></html>' }],
+      }),
+    }),
+    env,
+    ctx,
+  );
+  assert.equal(pubRes.status, 200);
+  await flush();
+
+  // 1. Root routes (/__hi0_libs/ and /a/_libs/) serve v1 with immutable CORS headers + content-encoding
+  for (const url of [
+    'https://hi0.app/__hi0_libs/esm-recharts.mjs',
+    'https://hi0.app/a/_libs/esm-recharts.mjs',
+    'https://hi0.app/__hi0_libs/esm-recharts%2Emjs',
+  ]) {
+    const res = await worker.fetch(new Request(url), env, ctx);
+    assert.equal(res.status, 200, `Expected 200 for ${url}`);
+    assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('content-encoding'), 'gzip');
+    assert.match(await res.text(), /version: "v1"/);
+  }
+
+  // 2. Slug-scoped routes (/s/<slug>/__hi0_libs/ and /s/<slug>/a/_libs/) serve row.libs_version (v2)
+  // including percent-encoded library names
+  for (const url of [
+    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts.mjs',
+    'https://hi0.app/s/charts-demo/a/_libs/esm-recharts.mjs',
+    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts%2Emjs',
+    'https://hi0.app/s/charts-demo/a/_libs/esm-recharts%2Emjs',
+  ]) {
+    const res = await worker.fetch(new Request(url), env, ctx);
+    assert.equal(res.status, 200, `Expected 200 for ${url}`);
+    assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('content-encoding'), null);
+    assert.match(await res.text(), /version: "v2"/);
+  }
+
+  // 3. HEAD requests return 200 with identical headers and empty body on both root and slug-scoped routes
+  for (const url of [
+    'https://hi0.app/__hi0_libs/esm-recharts.mjs',
+    'https://hi0.app/s/charts-demo/__hi0_libs/esm-recharts.mjs',
+  ]) {
+    const headRes = await worker.fetch(new Request(url, { method: 'HEAD' }), env, ctx);
+    assert.equal(headRes.status, 200, `Expected 200 HEAD for ${url}`);
+    assert.equal(headRes.headers.get('content-type'), 'text/javascript; charset=utf-8');
+    assert.equal(headRes.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(headRes.headers.get('access-control-allow-origin'), '*');
+    assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await headRes.text(), '');
+  }
+
+  // 4. Malformed percent-encoding returns HTTP 400 Invalid library name instead of throwing URIError
+  for (const url of [
+    'https://hi0.app/__hi0_libs/%E0%A4%A',
+    'https://hi0.app/a/_libs/%ZZ',
+    'https://hi0.app/s/charts-demo/__hi0_libs/%E0%A4%A',
+    'https://hi0.app/s/charts-demo/a/_libs/%ZZ',
+  ]) {
+    const badEncodingRes = await worker.fetch(new Request(url), env, ctx);
+    assert.equal(badEncodingRes.status, 400, `Expected 400 for malformed encoding ${url}`);
+    assert.equal(await badEncodingRes.text(), 'Invalid library name');
+  }
+
+  // 5. Path traversal attempts are rejected with HTTP 400 Invalid library name
+  for (const url of [
+    'https://hi0.app/__hi0_libs/..%2Fsecret.js',
+    'https://hi0.app/__hi0_libs/foo..bar.js',
+    'https://hi0.app/s/charts-demo/__hi0_libs/..%2Fsecret.js',
+    'https://hi0.app/s/charts-demo/a/_libs/foo..bar.js',
+  ]) {
+    const traversalRes = await worker.fetch(new Request(url), env, ctx);
+    assert.equal(traversalRes.status, 400, `Expected 400 for traversal ${url}`);
+    assert.equal(await traversalRes.text(), 'Invalid library name');
+  }
+
+  // 6. Missing library returns HTTP 404 Library not found
+  for (const url of [
+    'https://hi0.app/__hi0_libs/does-not-exist.mjs',
+    'https://hi0.app/s/charts-demo/__hi0_libs/does-not-exist.mjs',
+  ]) {
+    const notFoundRes = await worker.fetch(new Request(url), env, ctx);
+    assert.equal(notFoundRes.status, 404, `Expected 404 for ${url}`);
+    assert.equal(await notFoundRes.text(), 'Library not found');
+  }
+});

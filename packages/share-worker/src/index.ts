@@ -533,6 +533,37 @@ function publicArtifactSecurityHeaders(
   };
 }
 
+async function serveSharedLibrary(
+  bucket: R2BucketLike,
+  libsVersion: string,
+  rawEncodedLibName: string,
+  method: string,
+): Promise<Response> {
+  let libName: string;
+  try {
+    libName = decodeURIComponent(rawEncodedLibName).trim();
+  } catch {
+    return new Response('Invalid library name', { status: 400 });
+  }
+  if (!LIB_NAME_RE.test(libName) || libName.includes('..')) {
+    return new Response('Invalid library name', { status: 400 });
+  }
+  const obj = await bucket.get(`_libs/${libsVersion}/${libName}`);
+  if (!obj) {
+    return new Response('Library not found', { status: 404 });
+  }
+  const headers: Record<string, string> = {
+    'content-type': obj.httpMetadata?.contentType || guessContentType(libName),
+    'cache-control': 'public, max-age=31536000, immutable',
+    'access-control-allow-origin': '*',
+    'x-content-type-options': 'nosniff',
+  };
+  if (obj.httpMetadata?.contentEncoding) {
+    headers['content-encoding'] = obj.httpMetadata.contentEncoding;
+  }
+  return new Response(method === 'HEAD' ? null : obj.body, { status: 200, headers });
+}
+
 export function createShareWorkerHandler() {
   return {
     async fetch(
@@ -562,24 +593,12 @@ export function createShareWorkerHandler() {
         (method === 'GET' || method === 'HEAD')
       ) {
         const prefix = reqUrl.pathname.startsWith('/__hi0_libs/') ? '/__hi0_libs/' : '/a/_libs/';
-        const rawLibName = decodeURIComponent(reqUrl.pathname.slice(prefix.length)).trim();
-        if (!LIB_NAME_RE.test(rawLibName) || rawLibName.includes('..')) {
-          return new Response('Invalid library name', { status: 400 });
-        }
-        const obj = await env.ARTIFACTS_BUCKET.get(`_libs/${defaultLibsVersion}/${rawLibName}`);
-        if (!obj) {
-          return new Response('Library not found', { status: 404 });
-        }
-        const headers: Record<string, string> = {
-          'content-type': obj.httpMetadata?.contentType || guessContentType(rawLibName),
-          'cache-control': 'public, max-age=31536000, immutable',
-          'access-control-allow-origin': '*',
-          'x-content-type-options': 'nosniff',
-        };
-        if (obj.httpMetadata?.contentEncoding) {
-          headers['content-encoding'] = obj.httpMetadata.contentEncoding;
-        }
-        return new Response(method === 'HEAD' ? null : obj.body, { status: 200, headers });
+        return serveSharedLibrary(
+          env.ARTIFACTS_BUCKET,
+          defaultLibsVersion,
+          reqUrl.pathname.slice(prefix.length),
+          method,
+        );
       }
 
       // 3. Admin APIs (protected by constant-time `ADMIN_SECRET` Worker secret)
@@ -1199,25 +1218,9 @@ export function createShareWorkerHandler() {
 
       // 5c. Sub-path shared libs when accessed via `/s/<slug>/__hi0_libs/<name>`
       if (assetPath.startsWith('__hi0_libs/') || assetPath.startsWith('a/_libs/')) {
-        const libName = assetPath.replace(/^(?:__hi0_libs|a\/_libs)\//, '').trim();
-        if (!LIB_NAME_RE.test(libName) || libName.includes('..')) {
-          return new Response('Invalid library name', { status: 400 });
-        }
-        const libObj = await env.ARTIFACTS_BUCKET.get(`_libs/${row.libs_version}/${libName}`);
-        if (!libObj) {
-          return new Response('Library not found', { status: 404 });
-        }
-        const headers: Record<string, string> = {
-          'content-type': libObj.httpMetadata?.contentType || guessContentType(libName),
-          'cache-control': 'public, max-age=31536000, immutable',
-          'access-control-allow-origin': '*',
-          'x-content-type-options': 'nosniff',
-        };
-        if (libObj.httpMetadata?.contentEncoding) {
-          headers['content-encoding'] = libObj.httpMetadata.contentEncoding;
-        }
+        const rawLibName = assetPath.replace(/^(?:__hi0_libs|a\/_libs)\//, '');
         return cacheAndReturn(
-          new Response(method === 'HEAD' ? null : libObj.body, { status: 200, headers }),
+          await serveSharedLibrary(env.ARTIFACTS_BUCKET, row.libs_version, rawLibName, method),
         );
       }
 
