@@ -122,6 +122,19 @@ test(
       return res.result?.result?.value as T;
     };
 
+    const waitForPageReady = async (tabId: string, expectedPath: string): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const ready = await evalValue<boolean>(
+          tabId,
+          `location.pathname === ${JSON.stringify(expectedPath)} && document.readyState === 'complete'`,
+        );
+        if (ready) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Timed out waiting for ${expectedPath} to finish loading`);
+    };
+
     try {
       await mgr.ensureStarted();
       const tabs = await mgr.listTabs();
@@ -130,6 +143,7 @@ test(
       // 1. Navigate to 3,268-node page
       const navLarge = await mgr.navigate(tabId, `${baseUrl}/large.html`);
       assert.equal(navLarge.ok, true);
+      await waitForPageReady(tabId, '/large.html');
 
       // 1a. Immediate synchronous match attaches zero observers, timers, or window listeners
       const immediateRes = await evalValue<{
@@ -597,6 +611,7 @@ test(
       //    at most 1 querySelectorAll('*') call, 0 body.innerText reads, < 25ms shadow wake latency, full cleanup
       const navLargeShadow = await mgr.navigate(tabId, `${baseUrl}/large-shadow.html`);
       assert.equal(navLargeShadow.ok, true);
+      await waitForPageReady(tabId, '/large-shadow.html');
 
       const idleShadowRes = await evalValue<{
         nodeCount: number;
