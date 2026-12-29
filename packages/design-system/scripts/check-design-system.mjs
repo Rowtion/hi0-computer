@@ -639,6 +639,19 @@ export function runDesignSystemChecks(opts = {}) {
             ['m3.outline on m3.surface', t.m3.outline, t.m3.surface, 3.0],
             ['m3.outline on m3.surfaceContainerLowest', t.m3.outline, t.m3.surfaceContainerLowest, 3.0],
             ['m3.outline on m3.surfaceContainer', t.m3.outline, t.m3.surfaceContainer, 3.0],
+            // WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) — focus.ring on M3 surfaces and containers
+            ['focus.ring on m3.surface', t.focus.ring, t.m3.surface, 3.0],
+            ['focus.ring on m3.surfaceDim', t.focus.ring, t.m3.surfaceDim, 3.0],
+            ['focus.ring on m3.surfaceBright', t.focus.ring, t.m3.surfaceBright, 3.0],
+            ['focus.ring on m3.surfaceContainerLowest', t.focus.ring, t.m3.surfaceContainerLowest, 3.0],
+            ['focus.ring on m3.surfaceContainerLow', t.focus.ring, t.m3.surfaceContainerLow, 3.0],
+            ['focus.ring on m3.surfaceContainer', t.focus.ring, t.m3.surfaceContainer, 3.0],
+            ['focus.ring on m3.surfaceContainerHigh', t.focus.ring, t.m3.surfaceContainerHigh, 3.0],
+            ['focus.ring on m3.surfaceContainerHighest', t.focus.ring, t.m3.surfaceContainerHighest, 3.0],
+            ['focus.ring on m3.primaryContainer', t.focus.ring, t.m3.primaryContainer, 3.0],
+            ['focus.ring on m3.secondaryContainer', t.focus.ring, t.m3.secondaryContainer, 3.0],
+            ['focus.ring on m3.tertiaryContainer', t.focus.ring, t.m3.tertiaryContainer, 3.0],
+            ['focus.ring on m3.errorContainer', t.focus.ring, t.m3.errorContainer, 3.0],
           ]
         : []),
     ];

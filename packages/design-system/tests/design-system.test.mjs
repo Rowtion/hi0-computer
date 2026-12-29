@@ -53,6 +53,22 @@ test('tokens.json strictly converges typography locales to zh-Hans/en and meets 
       ['focus.ring on surface.card', t.focus.ring, t.surface.card, 3.0],
       ['focus.ring on surface.control', t.focus.ring, t.surface.control, 3.0],
       ['focus.ring on surface.overlay', t.focus.ring, t.surface.overlay, 3.0],
+      ...(t.m3
+        ? [
+            ['focus.ring on m3.surface', t.focus.ring, t.m3.surface, 3.0],
+            ['focus.ring on m3.surfaceDim', t.focus.ring, t.m3.surfaceDim, 3.0],
+            ['focus.ring on m3.surfaceBright', t.focus.ring, t.m3.surfaceBright, 3.0],
+            ['focus.ring on m3.surfaceContainerLowest', t.focus.ring, t.m3.surfaceContainerLowest, 3.0],
+            ['focus.ring on m3.surfaceContainerLow', t.focus.ring, t.m3.surfaceContainerLow, 3.0],
+            ['focus.ring on m3.surfaceContainer', t.focus.ring, t.m3.surfaceContainer, 3.0],
+            ['focus.ring on m3.surfaceContainerHigh', t.focus.ring, t.m3.surfaceContainerHigh, 3.0],
+            ['focus.ring on m3.surfaceContainerHighest', t.focus.ring, t.m3.surfaceContainerHighest, 3.0],
+            ['focus.ring on m3.primaryContainer', t.focus.ring, t.m3.primaryContainer, 3.0],
+            ['focus.ring on m3.secondaryContainer', t.focus.ring, t.m3.secondaryContainer, 3.0],
+            ['focus.ring on m3.tertiaryContainer', t.focus.ring, t.m3.tertiaryContainer, 3.0],
+            ['focus.ring on m3.errorContainer', t.focus.ring, t.m3.errorContainer, 3.0],
+          ]
+        : []),
     ];
     for (const [label, fg, bg, min] of pairs) {
       const ratio = contrastRatio(fg, bg);
@@ -238,6 +254,26 @@ test('runDesignSystemChecks fails CI with exact pair and ratio on synthetic fail
     ),
     `Expected darkObsidian border failure, got: ${obsidianResult.failures.join('; ')}`,
   );
+
+  // 5. Synthetic failing dark focus.ring (#2474DB fails < 3.0:1 on 6 dark M3 surfaces/containers)
+  const failingFocusRingTokens = structuredClone(baseTokens);
+  failingFocusRingTokens.themes.dark.focus.ring = '#2474DB';
+  const focusRingResult = runDesignSystemChecks({ tokens: failingFocusRingTokens });
+  for (const role of [
+    'm3.surfaceContainerHighest',
+    'm3.surfaceBright',
+    'm3.primaryContainer',
+    'm3.secondaryContainer',
+    'm3.tertiaryContainer',
+    'm3.errorContainer',
+  ]) {
+    assert.ok(
+      focusRingResult.failures.some(
+        (f) => f.includes('[WCAG dark]') && f.includes(`focus.ring on ${role}`) && f.includes('< 3:1'),
+      ),
+      `Expected dark focus.ring failure on ${role}, got: ${focusRingResult.failures.join('; ')}`,
+    );
+  }
 });
 
 test('check-design-system.mjs flags dark-capable foreground --hi0-accent misuse and allows fills and light-only selectors', async () => {

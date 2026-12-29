@@ -1784,6 +1784,12 @@
   object-fit: contain;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .hi0-macset__mcp-brand-img--invert {
+    filter: invert(1);
+  }
+}
+
 :root[data-theme='dark'] .hi0-macset__mcp-brand-img--invert {
   filter: invert(1);
 }
