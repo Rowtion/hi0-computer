@@ -1,11 +1,5 @@
 /* Hi0 v2 Live Desktop: Wallpaper Backdrop + Rootless wland Canvas + Floating Dock + App Launcher */
 
-@property --hi0-wallpaper-accent {
-  syntax: '<color>';
-  inherits: true;
-  initial-value: #3888f0;
-}
-
 :root {
   --hi0-win-caption-height: 0px;
   --hi0-win-caption-width: 0px;
@@ -27,7 +21,6 @@
   overscroll-behavior: none;
   user-select: none;
   background: var(--hi0-canvas);
-  transition: --hi0-wallpaper-accent 280ms ease;
 }
 
 .hi0-desktop-main {
@@ -169,7 +162,6 @@
   filter: blur(24px) saturate(1.14) brightness(0.82);
 }
 
-:root[data-theme='light'] .hi0-desktop-root[data-spatial-overview='true'] .hi0-wallpaper,
 :root[data-theme='light'] .hi0-desktop-root[data-windows-foreground='true'] .hi0-wallpaper {
   transform: scale(1.075);
   filter: blur(22px) saturate(1.08) brightness(0.95);

@@ -456,6 +456,7 @@ public struct ShellWakeCommand: Decodable, Equatable, Sendable {
     public let action: String
     public let focus: Bool?
     public let force: Bool?
+    public let active: Bool?
     public let reason: String?
     public let sessionKey: String?
 
@@ -463,12 +464,14 @@ public struct ShellWakeCommand: Decodable, Equatable, Sendable {
         action: String,
         focus: Bool? = nil,
         force: Bool? = nil,
+        active: Bool? = nil,
         reason: String? = nil,
         sessionKey: String? = nil
     ) {
         self.action = action
         self.focus = focus
         self.force = force
+        self.active = active
         self.reason = reason
         self.sessionKey = sessionKey
     }

@@ -57,6 +57,35 @@ function formatElapsedClock(ms: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+/**
+ * Compresses verbose prompt-derived task titles (e.g. `"现在全力以最快速度冲击最高分，把 2048 刷爆"`)
+ * into a crisp, scan-friendly desktop tag (`"2048"`, `"Hacker News"`, `"竞品调研"`) for the
+ * left desktop tab strip while preserving the full title on hover tooltips and popovers.
+ */
+function summarizeCompactDesktopLabel(rawTitle: string): string {
+  const clean = rawTitle.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  // Prefer crisp known app/game/product token when embedded inside a verbose Chinese/English prompt
+  const tokenMatch = clean.match(
+    /\b(2048|Tetris|Chess|Snake|Spotify|GitHub|Figma|Notion|Linear|Slack|YouTube|Twitter|X|PDF|CSV|SQL|JSON|React|Python|Docker|Hacker\s*News|YouTube\s*Music)\b/i,
+  );
+  if (tokenMatch?.[1] && clean.length > 10) {
+    return tokenMatch[1].trim();
+  }
+  const stripped = clean
+    .replace(
+      /^(?:现在|请|帮我|帮忙|麻烦|立刻|马上|赶紧|全力以最快速度|开个?(?:新|后台)?(?:任务)?桌面|新建一个?(?:桌面)?|写(?:个|一个)?脚本|把|去|用)\s*/g,
+      '',
+    )
+    .replace(/[，。！？,.!?;；：:]+.*$/, '')
+    .trim();
+  const base = stripped || clean;
+  // Compact to <= 8 CJK chars or <= 14 Latin chars
+  const hasCjk = /[\u4e00-\u9fff]/.test(base);
+  const maxLen = hasCjk ? 8 : 14;
+  return base.length > maxLen ? `${base.slice(0, maxLen - 1)}…` : base;
+}
+
 function isRunningOrWaitingStatus(status: string | undefined): boolean {
   return status === 'running' || status === 'waiting_human' || status === 'waiting_question';
 }
@@ -132,23 +161,25 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     [taskDesktops],
   );
 
-  // Keep a valid focused task for the Execution Flow Popover
+  // Keep a valid focused task for the Execution Flow Popover even when all tasks have finished
+  // so the user can always inspect recent execution flow logs from the persistent center segment.
   const resolvedFlowTask = useMemo(() => {
-    if (activeTasks.length === 0) return null;
+    const pool = activeTasks.length > 0 ? activeTasks : taskDesktops;
+    if (pool.length === 0) return null;
     if (selectedFlowSessionId) {
-      const exact = activeTasks.find((s) => s.id === selectedFlowSessionId);
+      const exact = pool.find((s) => s.id === selectedFlowSessionId);
       if (exact) return exact;
     }
-    const viewingActive = activeTasks.find((s) => s.id === activeDesktopId);
-    return viewingActive ?? activeTasks[0] ?? null;
-  }, [activeDesktopId, activeTasks, selectedFlowSessionId]);
+    const viewing = pool.find((s) => s.id === activeDesktopId);
+    return viewing ?? pool[0] ?? null;
+  }, [activeDesktopId, activeTasks, selectedFlowSessionId, taskDesktops]);
 
-  // Auto-close popover when no running/waiting tasks remain
+  // Auto-close popover only when all task desktops are closed
   useEffect(() => {
-    if (activeTasks.length === 0 && flowPopoverOpen) {
+    if (taskDesktops.length === 0 && flowPopoverOpen) {
       setFlowPopoverOpen(false);
     }
-  }, [activeTasks.length, flowPopoverOpen]);
+  }, [flowPopoverOpen, taskDesktops.length]);
 
   // Live 1s elapsed clock ONLY while popover or overview is open and tasks are running
   useEffect(() => {
@@ -385,7 +416,9 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
                       data-status={dotStatus}
                       aria-hidden="true"
                     />
-                    <span className="hi0-workspace-strip__label">{label}</span>
+                    <span className="hi0-workspace-strip__label">
+                      {summarizeCompactDesktopLabel(label)}
+                    </span>
                   </ChromeButton>
 
                   <ChromeButton
@@ -459,28 +492,54 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
 
             <span className="hi0-workspace-strip__divider" aria-hidden="true" />
 
-            {activeTasks.length > 0 ? (
+            {resolvedFlowTask ? (
               <ChromeButton
-                className="hi0-workspace-strip__icon-btn"
+                className="hi0-workspace-strip__flow-pill"
                 data-execution-flow-trigger="true"
+                data-running={isRunningOrWaitingStatus(resolvedFlowTask.status) ? 'true' : undefined}
                 data-open={flowPopoverOpen ? 'true' : undefined}
                 aria-label={t('workspaceStrip.executionFlowAria' as never)}
                 aria-expanded={flowPopoverOpen}
-                title={t('workspaceStrip.executionFlowAria' as never)}
+                title={flowPhaseLabel || getTaskDisplayTitle(resolvedFlowTask)}
                 onClick={() => {
                   setConfirmCloseSessionId(null);
                   setOverviewOpen(false);
                   setFlowPopoverOpen((prev) => !prev);
                 }}
               >
-                <ChevronDown size={14} strokeWidth={2.1} aria-hidden="true" />
+                <span
+                  className="hi0-workspace-strip__dot"
+                  data-status={
+                    resolvedFlowTask.status === 'running'
+                      ? 'running'
+                      : resolvedFlowTask.status === 'waiting_human' ||
+                          resolvedFlowTask.status === 'waiting_question'
+                        ? 'waiting_human'
+                        : resolvedFlowTask.status === 'error'
+                          ? 'error'
+                          : artifactSessionIds.has(resolvedFlowTask.id)
+                            ? 'delivered'
+                            : 'idle'
+                  }
+                  aria-hidden="true"
+                />
+                <span className="hi0-workspace-strip__flow-text">
+                  {isRunningOrWaitingStatus(resolvedFlowTask.status)
+                    ? flowPhaseLabel
+                    : artifactSessionIds.has(resolvedFlowTask.id)
+                      ? t('workspaceStrip.deliveredLabel' as never)
+                      : t('workspaceStrip.completedLabel' as never)}
+                </span>
                 {activeTasks.length > 1 ? (
                   <span className="hi0-workspace-strip__count tabular-nums">
                     {activeTasks.length}
                   </span>
                 ) : null}
+                <ChevronDown size={13} strokeWidth={2.1} aria-hidden="true" />
               </ChromeButton>
             ) : null}
+
+            <span className="hi0-workspace-strip__divider" aria-hidden="true" />
 
             <ChromeButton
               className="hi0-workspace-strip__icon-btn"

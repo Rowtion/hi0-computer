@@ -661,8 +661,61 @@ class LiteHTTPRequestHandler(socketserver.StreamRequestHandler):
         return True
 
 
-class ThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+_DEFAULT_HTTP_MAX_WORKERS = 32
+
+
+class _BoundedThreadingMixIn:
+    """Bounded worker pool replacement for unbounded `socketserver.ThreadingMixIn`.
+
+    Caps concurrent handler threads at 32 so burst traffic or stalled clients cannot
+    exhaust guest VM memory or thread limits, while lazily importing `concurrent.futures`
+    only when the server actually starts accepting requests.
+    """
+
     daemon_threads = True
+    max_workers: int = _DEFAULT_HTTP_MAX_WORKERS
+
+    def _get_executor(self):
+        executor = getattr(self, "_hi0_executor", None)
+        if executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            executor = ThreadPoolExecutor(
+                max_workers=max(4, int(self.max_workers)),
+                thread_name_prefix="hi0-http",
+            )
+            self._hi0_executor = executor
+        return executor
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            self.finish_request(request, client_address)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            self.handle_error(request, client_address)  # type: ignore[attr-defined]
+        finally:
+            self.shutdown_request(request)  # type: ignore[attr-defined]
+
+    def process_request(self, request, client_address) -> None:
+        try:
+            self._get_executor().submit(
+                self.process_request_thread, request, client_address
+            )
+        except RuntimeError:
+            self.shutdown_request(request)  # type: ignore[attr-defined]
+
+    def server_close(self) -> None:
+        executor = getattr(self, "_hi0_executor", None)
+        if executor is not None:
+            delattr(self, "_hi0_executor")
+        try:
+            super().server_close()  # type: ignore[misc]
+        finally:
+            if executor is not None:
+                with contextlib.suppress(RuntimeError, OSError):
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+
+class ThreadingHTTPServer(_BoundedThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
     def server_bind(self) -> None:
@@ -673,9 +726,8 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 class ThreadingUnixStreamHTTPServer(
-    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+    _BoundedThreadingMixIn, socketserver.UnixStreamServer
 ):
-    daemon_threads = True
     allow_reuse_address = True
     allowed_peer_uid: int | None = None
 
