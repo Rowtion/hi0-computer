@@ -445,6 +445,14 @@ describe('Hub shared runtime capabilities', () => {
       assert.ok(cardId.startsWith('iui_'));
       assert.ok(bundle.canvasArtifacts.getArtifact(cardId), 'Artifact must be cached in shared cross-modal store');
       assert.equal(broadcasts[0]?.status, 'synthesizing');
+      const streamingFrame = broadcasts.find((b) => b.status === 'streaming');
+      assert.ok(streamingFrame, 'Streaming delta frame must be emitted');
+      assert.equal(typeof streamingFrame?.delta, 'string');
+      assert.equal(
+        streamingFrame?.text,
+        undefined,
+        'Incremental streaming frame must omit redundant full text to keep WS traffic O(N)',
+      );
       assert.equal(broadcasts[broadcasts.length - 1]?.status, 'completed');
       assert.match(String(broadcasts[broadcasts.length - 1]?.text ?? ''), /"unit": "°C"/);
 

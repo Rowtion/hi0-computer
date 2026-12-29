@@ -88,6 +88,7 @@ export class ArtifactService {
   readonly http: ArtifactHttpController;
   private readonly options: ArtifactServiceOptions;
   private readonly pendingThumbnails = new Map<string, Promise<{ data: Buffer; mtimeMs: number } | null>>();
+  private readonly agentReferenceCache = new Map<string, ResolvedAgentReference>();
 
   constructor(options: ArtifactServiceOptions) {
     this.options = options;
@@ -98,7 +99,7 @@ export class ArtifactService {
     this.db = new ArtifactDbManager((id) => this.store.getArtifactDir(id));
     this.assets = new ArtifactAssetManager({
       getArtifactDir: (id) => this.store.getArtifactDir(id),
-      listArtifactIds: () => this.store.list({ limit: 500 }).map((a) => a.id),
+      listArtifactIds: () => this.store.listAllIds(),
     });
     this.comments = new ArtifactCommentsManager((id) => this.store.getArtifactDir(id));
     this.backend = new ArtifactBackendSupervisor({
@@ -244,16 +245,47 @@ export class ArtifactService {
     if (!meta) return null;
     const ver = this.store.getVersion(meta, versionNum);
     if (!ver) return null;
+    const dbRev = this.db.getRevision(id);
+    const cacheKey = `${id}@${ver.n}:${dbRev}:${meta.updatedAt}:${meta.title}`;
+    const cached = this.agentReferenceCache.get(cacheKey);
+    if (cached) {
+      this.agentReferenceCache.delete(cacheKey);
+      this.agentReferenceCache.set(cacheKey, cached);
+      return cached;
+    }
+
     const pageRead = this.store.readVersionFile(id, ver.n, ARTIFACT_PAGE_FILE);
     if (!pageRead.ok) return null;
     const refRead = this.store.readVersionFile(id, ver.n, ARTIFACT_REFERENCE_FILE);
-    return formatAgentReferenceDocument({
+    const rawRef = refRead.ok ? refRead.data.toString('utf8') : null;
+    // Skip touching SQLite completely when an authored `agent.md` exists; otherwise fetch only
+    // the 20 preview records + O(1) count instead of dumping up to 10,000 JSON rows!
+    let dbSnapshot: Record<string, Record<string, unknown>> | undefined;
+    let dbTotalCount: number | undefined;
+    if (!rawRef || !rawRef.trim()) {
+      const previewDocs = this.db.listAll(id, 20);
+      if (previewDocs.length > 0) {
+        dbSnapshot = {};
+        for (const doc of previewDocs) {
+          dbSnapshot[doc.path] = doc.data;
+        }
+        dbTotalCount =
+          previewDocs.length < 20 ? previewDocs.length : this.db.stats(id).docs;
+      }
+    }
+    const formatted = formatAgentReferenceDocument({
       artifact: meta,
       version: ver,
-      rawReference: refRead.ok ? refRead.data.toString('utf8') : null,
+      rawReference: rawRef,
       html: pageRead.data.toString('utf8'),
-      dbSnapshot: this.db.dumpSnapshot(id),
+      ...(dbSnapshot ? { dbSnapshot, dbTotalCount } : {}),
     });
+    if (this.agentReferenceCache.size >= 64) {
+      const oldestKey = this.agentReferenceCache.keys().next().value;
+      if (oldestKey !== undefined) this.agentReferenceCache.delete(oldestKey);
+    }
+    this.agentReferenceCache.set(cacheKey, formatted);
+    return formatted;
   }
 
   getReferenceUrl(id: string, version?: number): string | null {

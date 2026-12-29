@@ -5345,16 +5345,30 @@ export function createMcpRuntime(options: {
     if (arbiter.guardMcpTool('ui_screenshot')) {
       return { status: 'blocked' };
     }
-    if (!shadow || !shadow.isConnected()) {
-      return { status: 'unavailable' };
-    }
     if (hostBrowser?.isRunning()) {
-      const visibleWaylandWins = shadow
-        .windows()
-        .filter((w) => !w.minimized && w.width > 0 && w.height > 0);
+      const visibleWaylandWins =
+        shadow && shadow.isConnected()
+          ? shadow.windows().filter((w) => !w.minimized && w.width > 0 && w.height > 0)
+          : [];
       if (hostBrowser.shouldPreferForDesktopScreenshot(visibleWaylandWins.length)) {
+        const latest = hostBrowser.getLatestScreencastJpeg?.();
+        if (
+          latest &&
+          typeof latest.seq === 'number' &&
+          typeof latest.hash === 'string' &&
+          Date.now() - latest.updatedAt <= 10_000
+        ) {
+          return {
+            status: 'ok',
+            commitSeq: latest.seq,
+            hash: latest.hash,
+          };
+        }
         return { status: 'unavailable' };
       }
+    }
+    if (!shadow || !shadow.isConnected()) {
+      return { status: 'unavailable' };
     }
     if (typeof shadow.getDesktopFrameDigest !== 'function') {
       return { status: 'unavailable' };

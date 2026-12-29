@@ -2525,7 +2525,8 @@ export function createHubSharedCapabilities(
               ...(cleanTitle ? { title: cleanTitle } : {}),
               status: 'streaming',
               delta: deltaChunk,
-              text: lastFencedText,
+              // Omit redundant full `text` on incremental append chunks to avoid O(N^2) WS bandwidth;
+              // the client store concatenates `delta`, and `final: true` carries canonical `text`.
               ...(cardSources.length > 0 ? { sources: cardSources } : {}),
               final: false,
               timestamp: nowMs,

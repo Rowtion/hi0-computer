@@ -420,6 +420,8 @@ export interface ManagedAgentBackend {
     budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
+  getSessionSummary?(sessionId: string): ManagedSessionSummary | null;
+  listRecentMessages?(sessionId: string, limit: number): ManagedMessage[];
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   updateSessionBudget?(
     sessionId: string,
@@ -628,6 +630,8 @@ export interface ManagedAgentHostDeps {
     ) => Promise<ShellExecResult>;
   };
   getShadow?: () => ShadowCompositor | undefined;
+  /** Returns true when Host GPU Browser currently has a live non-blank page tab open. */
+  hasLiveHostBrowserTab?: () => boolean;
   tryLaunchHostBrowser?: (
     app: string,
     args?: string[],
@@ -809,6 +813,8 @@ export interface ManagedAgentHost {
     budget?: ManagedSessionBudget;
   }): ManagedSessionDetail;
   getSession(sessionId: string): ManagedSessionDetail | null;
+  getSessionSummary?(sessionId: string): ManagedSessionSummary | null;
+  listRecentMessages?(sessionId: string, limit: number): ManagedMessage[];
   renameSession(sessionId: string, title: string): ManagedSessionSummary | null;
   updateSessionBudget(
     sessionId: string,
@@ -2240,6 +2246,16 @@ function createDefaultInMemoryBackend(
       const rec = sessions.get(sessionId);
       return rec ? toDetail(rec) : null;
     },
+    getSessionSummary(sessionId) {
+      const rec = sessions.get(sessionId);
+      return rec ? toSummary(rec) : null;
+    },
+    listRecentMessages(sessionId, limit) {
+      const rec = sessions.get(sessionId);
+      if (!rec) return [];
+      const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+      return rec.messages.slice(-safeLimit).map((m) => ({ ...m }));
+    },
     renameSession(sessionId, title) {
       const normalized = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : '';
       const cleaned = scrubInMemoryText(normalized).trim().slice(0, 120);
@@ -3375,11 +3391,20 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         deps.activityLog.length = MAX_ACTIVITY_ENTRIES;
       }
 
-      const wsBefore = isMutatingKernelTool
-        ? snapshotWorkspaceTree(wsRoot).catch(
-            () => new Map<string, { mtimeMs: number; size: number }>(),
-          )
-        : null;
+      // Skip full recursive workspace walk on `write_file`/`edit_file` when an explicit
+      // relative `/workspace` path is already supplied in `ev.input.path` — `applyExplicitWrittenPath`
+      // records exact `savedPath` & `workspaceDiff` in O(1) without walking thousands of files.
+      const hasExplicitWritePath =
+        (ev.toolName === 'write_file' || ev.toolName === 'edit_file') &&
+        typeof ev.input?.path === 'string' &&
+        ev.input.path.trim().length > 0 &&
+        (!ev.input.path.trim().startsWith('/') || ev.input.path.trim().startsWith('/workspace/'));
+      const wsBefore =
+        isMutatingKernelTool && !hasExplicitWritePath
+          ? snapshotWorkspaceTree(wsRoot).catch(
+              () => new Map<string, { mtimeMs: number; size: number }>(),
+            )
+          : null;
       const shellRunId = ev.toolName === 'shell' && commandText ? actionId : null;
       if (shellRunId && commandText) {
         deps.shellRuns.startRun(
@@ -4724,7 +4749,16 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     const recentClients = deps.listRecentMcpClients?.() ?? [];
     for (const ext of recentClients) {
       const cleanClient = ext.client?.trim();
-      if (!cleanClient || cleanClient === BUILTIN_CLIENT_NAME) continue;
+      const lowClient = cleanClient?.toLowerCase();
+      if (
+        !cleanClient ||
+        cleanClient === BUILTIN_CLIENT_NAME ||
+        lowClient === 'admin' ||
+        lowClient === 'hi0-admin' ||
+        lowClient === 'hi0 admin'
+      ) {
+        continue;
+      }
       const activeEntry = deps.activityLog.find(
         (e) => e.status === 'running' && e.client === cleanClient,
       );
@@ -4783,22 +4817,34 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
 
   const buildCrossChannelPromptOverlay = async (
     sessionId: string,
+    promptText?: string,
   ): Promise<string | undefined> => {
     const sections: string[] = [];
     try {
-      const mainSession = backend.getOrCreateMainSession
-        ? backend.getOrCreateMainSession()
-        : (() => {
-            const existing = backend.listSessions(50).find((s) => s.sessionKind === 'main');
-            return existing ? backend.getSession(existing.id) : null;
-          })();
-      const targetSession = backend.getSession(sessionId);
-      const isMainTarget = !targetSession || targetSession.id === mainSession?.id;
+      const existingMain = backend.listSessions(50).find((s) => s.sessionKind === 'main');
+      const mainSessionId = existingMain?.id ?? null;
+      const targetSummary = backend.getSessionSummary
+        ? backend.getSessionSummary(sessionId)
+        : backend.getSession(sessionId);
+      const isMainTarget = !targetSummary || targetSummary.id === mainSessionId;
 
-      if (mainSession && Array.isArray(mainSession.messages) && mainSession.messages.length > 0) {
+      const mainRecentMessages =
+        mainSessionId && backend.listRecentMessages
+          ? backend.listRecentMessages(mainSessionId, 10)
+          : mainSessionId
+            ? (backend.getSession(mainSessionId)?.messages?.slice(-10) ?? [])
+            : [];
+
+      const targetMessageCount = isMainTarget
+        ? mainRecentMessages.length
+        : backend.listRecentMessages
+          ? backend.listRecentMessages(sessionId, 3).length
+          : (backend.getSession(sessionId)?.messages?.length ?? 0);
+
+      if (mainRecentMessages.length > 0) {
         const recentWindowMs = 2 * 60 * 60 * 1_000;
         const cutoff = Date.now() - recentWindowMs;
-        const recentMsgs = mainSession.messages
+        const recentMsgs = mainRecentMessages
           .filter(
             (m) =>
               (m.role === 'user' || m.role === 'assistant') &&
@@ -4812,7 +4858,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
           recentMsgs.length > 0 &&
           (isMainTarget
             ? recentMsgs.some((m) => m.channel === 'voice' || m.id.startsWith('mmsg_live_'))
-            : (targetSession?.messages?.length ?? 0) <= 2);
+            : targetMessageCount <= 2);
 
         if (shouldIncludeContinuity) {
           const lines = recentMsgs.slice(-8).map((m) => {
@@ -4840,24 +4886,39 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
         }
       }
 
-      // On fresh Task Desktop turns (or mainSession turns when Host Browser already has a live
-      // page open), pre-attach a fast (<200ms) privacy-safe snapshot of the active browser tab so
-      // automation workers can launch on Turn 1 without wasting 5-7 exploratory probe turns.
+      // On fresh Task Desktop turns (or mainSession turns when Host Browser ALREADY has a live
+      // non-blank tab open), pre-attach a fast (<300ms) privacy-safe snapshot of the active
+      // browser tab so automation workers can launch on Turn 1 without probe turns.
+      // Gate strictly on an open non-blank Host Browser tab (when wired) + skip pure
+      // non-browser shell/code prompts so text Q&A / coding turns never stall on CDP inspect.
+      const hasLiveBrowserTab = deps.hasLiveHostBrowserTab ? deps.hasLiveHostBrowserTab() : true;
+      const cleanPrompt = (promptText ?? '').trim();
+      const looksPureLocalCodeOrChat =
+        cleanPrompt.length > 0 &&
+        !/https?:\/\/|browser|tab|page|site|website|web|screen|click|scroll|play|game|2048|score|button|dom|url|浏览器|网页|页面|标签|屏幕|画面|点击|滚动|游戏|高分|刷爆|打开|搜索/i.test(
+          cleanPrompt,
+        ) &&
+        /^(?:hi|hello|hey|thanks|thank you|ok|okay|你好|谢谢|好的|git\b|npm\b|pnpm\b|python\b|node\b|ls\b|cat\b|grep\b|rg\b|explain\b|summarize\b|write a script|refactor\b|fix\b|写个|解释|总结)/i.test(
+          cleanPrompt,
+        );
+
       if (
+        hasLiveBrowserTab &&
+        !looksPureLocalCodeOrChat &&
         !isExplicitPrivacyTakeoverActive(deps.arbiter) &&
         sharedRegistry.has('browser_script') &&
-        (isMainTarget || (targetSession?.messages?.length ?? 0) <= 2)
+        (isMainTarget || targetMessageCount <= 2)
       ) {
         let timer: ReturnType<typeof setTimeout> | null = null;
         try {
           const snap = (await Promise.race([
             sharedRegistry.execute(
               'browser_script',
-              { inspect: true, timeoutMs: 500 },
+              { inspect: true, timeoutMs: 280 },
               { surface: 'text_worker', sessionId },
             ),
             new Promise<null>((resolveTimeout) => {
-              timer = setTimeout(() => resolveTimeout(null), 550);
+              timer = setTimeout(() => resolveTimeout(null), 320);
               timer.unref?.();
             }),
           ])) as Record<string, unknown> | null;
@@ -4916,7 +4977,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       ? {
           ...(backend as ManagedTaskSchedulerBackend),
           startQueuedTaskTurn: async (sid, prompt, taskId) => {
-            const overlay = await buildCrossChannelPromptOverlay(sid);
+            const overlay = await buildCrossChannelPromptOverlay(sid, prompt);
             return await runWithManagedPromptOverlay(overlay, () =>
               (backend as ManagedTaskSchedulerBackend).startQueuedTaskTurn(sid, prompt, taskId),
             );
@@ -5266,6 +5327,19 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
     getSession(sessionId) {
       return backend.getSession(sessionId);
     },
+    getSessionSummary(sessionId) {
+      return backend.getSessionSummary
+        ? backend.getSessionSummary(sessionId)
+        : backend.getSession(sessionId);
+    },
+    listRecentMessages(sessionId, limit) {
+      if (backend.listRecentMessages) {
+        return backend.listRecentMessages(sessionId, limit);
+      }
+      const sess = backend.getSession(sessionId);
+      const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+      return sess?.messages?.slice(-safeLimit) ?? [];
+    },
     renameSession(sessionId, title) {
       return backend.renameSession(sessionId, title);
     },
@@ -5282,7 +5356,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return await backend.askSession(sessionId, question, options);
     },
     async submitInput(sessionId, text, options) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId);
+      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
       const res = await runWithManagedPromptOverlay(overlay, () =>
         backend.submitInput(sessionId, text, options),
       );
@@ -5292,7 +5366,7 @@ export function createManagedAgentHost(deps: ManagedAgentHostDeps): ManagedAgent
       return res;
     },
     async steerSession(sessionId, text) {
-      const overlay = await buildCrossChannelPromptOverlay(sessionId);
+      const overlay = await buildCrossChannelPromptOverlay(sessionId, text);
       return await runWithManagedPromptOverlay(overlay, () =>
         backend.steerSession(sessionId, text),
       );

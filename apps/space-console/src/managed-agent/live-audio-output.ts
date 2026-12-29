@@ -1269,10 +1269,15 @@ export class LoopbackWebRtcPcmSink {
 
   private postPcmToWorklet(samples: Float32Array, sampleRateHz: number): void {
     if (!this.workletNode) return;
-    const copy = samples.slice(0);
+    // Transfer backing ArrayBuffer directly with zero copy when `samples` owns the entire buffer
+    // (every decoded chunk from `decodePcm16ToFloat32`), cloning only for shared sub-views.
+    const payload =
+      samples.byteOffset === 0 && samples.byteLength === samples.buffer.byteLength
+        ? samples
+        : samples.slice(0);
     this.workletNode.port.postMessage(
-      { type: 'pcm', samples: copy, sampleRateHz },
-      [copy.buffer],
+      { type: 'pcm', samples: payload, sampleRateHz },
+      [payload.buffer],
     );
   }
 
