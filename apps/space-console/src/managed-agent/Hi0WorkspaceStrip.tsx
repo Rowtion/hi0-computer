@@ -27,6 +27,7 @@ import type { ManagedDesktopDigestItem, ManagedSessionSummary } from '@hi0/proto
 import { OverlayDragStrip } from '../components/OverlayDragStrip';
 import { useI18n } from '../i18n';
 import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '../lib/escape-stack';
+import { shouldYieldGlobalShortcut } from '../lib/keyboard-shortcut-guard';
 import { Button, ChromeButton, InertLayer } from '../ui';
 import { ManagedQuestionCard } from './ManagedQuestionCard';
 import {
@@ -279,6 +280,7 @@ export const Hi0WorkspaceStrip = memo(function Hi0WorkspaceStrip({
     if (!visible || receded || !hasDynamicDesktops) return;
     const onKeyDown = (ev: globalThis.KeyboardEvent) => {
       if (ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === 'ArrowUp') {
+        if (shouldYieldGlobalShortcut(ev)) return;
         ev.preventDefault();
         setFlowPopoverOpen(false);
         setExternalOverflowOpen(false);

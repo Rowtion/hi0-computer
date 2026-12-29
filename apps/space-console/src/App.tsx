@@ -46,6 +46,7 @@ import { ShellWindowChrome } from './components/ShellWindowChrome';
 import { SurfaceErrorBoundary } from './components/SurfaceErrorBoundary';
 import { extractLiveTailLines, StageLiveStreamStrip } from './components/StageLiveStreamStrip';
 import { syncHostBrowserViewerFocus } from './components/host-browser-helpers';
+import { shouldYieldGlobalShortcut } from './lib/keyboard-shortcut-guard';
 import type { Hi0ImLinkedArtifactInfo } from './managed-agent/Hi0ImPanel';
 import {
   IntelligentUiActionProvider,
@@ -4224,6 +4225,13 @@ export function App() {
     if (embedMode || setupModalOpen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (!(ev.metaKey || ev.ctrlKey) || ev.altKey) return;
+      if (
+        shouldYieldGlobalShortcut(ev, {
+          modalActive: settingsOpen || launcherOpen || artifactsLibraryOpen || setupModalOpen,
+        })
+      ) {
+        return;
+      }
       const key = ev.key.toLowerCase();
       if (key === 'l' && !ev.shiftKey) {
         ev.preventDefault();
@@ -4256,7 +4264,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedMode, handleSelectDesktop, openTaskDesktops, setupModalOpen]);
+  }, [
+    artifactsLibraryOpen,
+    embedMode,
+    handleSelectDesktop,
+    launcherOpen,
+    openTaskDesktops,
+    settingsOpen,
+    setupModalOpen,
+  ]);
 
   const { announce } = useLiveAnnouncer();
   const fallbackActivityPillVisible =

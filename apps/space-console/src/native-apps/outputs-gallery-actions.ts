@@ -60,6 +60,27 @@ export function resolveBulkRemoveDialogCopy(
   };
 }
 
+const BULK_REMOVAL_CONCURRENCY = 6;
+
+async function runWithBoundedConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        await worker(items[idx]!);
+      }
+    }),
+  );
+}
+
 export interface BulkRemovalResult {
   succeeded: Set<string>;
   archivedArtifactIds: string[];
@@ -80,11 +101,11 @@ export async function executeBulkOutputsRemoval(params: {
   let firstError: string | null = null;
   let artifactsMutated = false;
 
-  for (const rel of rels) {
+  await runWithBoundedConcurrency(rels, BULK_REMOVAL_CONCURRENCY, async (rel) => {
     try {
       if (rel.startsWith('artifact:')) {
         const artId = rel.slice('artifact:'.length).trim();
-        if (!artId) continue;
+        if (!artId) return;
 
         if (mode === 'gallery') {
           const result = await patchArtifactMeta(artId, { archived: true });
@@ -96,7 +117,7 @@ export async function executeBulkOutputsRemoval(params: {
           } else if (!firstError) {
             firstError = result.error || fallbackError;
           }
-          continue;
+          return;
         }
 
         const res = await hubFetch(`/api/artifacts/${encodeURIComponent(artId)}`, {
@@ -114,7 +135,7 @@ export async function executeBulkOutputsRemoval(params: {
         } else if (!firstError) {
           firstError = body?.error || fallbackError;
         }
-        continue;
+        return;
       }
 
       const res = await hubFetch(`${endpoint}?path=${encodeURIComponent(rel)}`, {
@@ -132,7 +153,7 @@ export async function executeBulkOutputsRemoval(params: {
     } catch {
       if (!firstError) firstError = fallbackError;
     }
-  }
+  });
 
   if (artifactsMutated) {
     notifyArtifactsChanged();
@@ -156,7 +177,7 @@ export async function restoreArchivedOutputsArtifacts(params: {
   const failedIds: string[] = [];
   let firstError: string | null = null;
 
-  for (const artId of artifactIds) {
+  await runWithBoundedConcurrency(artifactIds, BULK_REMOVAL_CONCURRENCY, async (artId) => {
     try {
       const result = await patchArtifactMeta(artId, { archived: false });
       if (result.ok) {
@@ -174,7 +195,7 @@ export async function restoreArchivedOutputsArtifacts(params: {
         firstError = fallbackError;
       }
     }
-  }
+  });
 
   if (restoredIds.length > 0) {
     notifyArtifactsChanged();
