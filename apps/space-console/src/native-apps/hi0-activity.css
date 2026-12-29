@@ -44,85 +44,6 @@
   height: 78px;
 }
 
-.hi0-act-fullscreen__switcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--hi0-card);
-  border: 1px solid var(--hi0-border);
-  box-shadow:
-    0 4px 16px rgba(17, 19, 24, 0.07),
-    0 1px 2px rgba(17, 19, 24, 0.04);
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__switcher {
-  background: var(--hi0-card);
-  border-color: var(--hi0-border);
-  box-shadow:
-    inset 0 1px 0 rgba(196, 226, 248, 0.12),
-    0 8px 24px rgba(0, 0, 0, 0.42);
-}
-
-.hi0-act-fullscreen__tab {
-  height: 28px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--hi0-ink-secondary);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 520;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.hi0-act-fullscreen__tab[data-active='true'] {
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-strong);
-  font-weight: 560;
-  cursor: default;
-}
-
-.hi0-act-fullscreen__tab[data-active='false']:hover {
-  color: var(--hi0-ink-strong);
-  background: rgba(17, 19, 24, 0.045);
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__tab[data-active='true'] {
-  background: var(--hi0-control);
-  color: #ffffff;
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__tab[data-active='false']:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.06);
-}
-
-.hi0-act-fullscreen__badge {
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  padding: 0 5px;
-  height: 17px;
-  min-width: 17px;
-  border-radius: var(--radius-pill);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--hi0-sunken);
-  color: var(--hi0-ink-secondary);
-}
-
-:root[data-theme='dark'] .hi0-act-fullscreen__badge {
-  background: rgba(255, 255, 255, 0.09);
-  color: var(--hi0-ink-secondary);
-}
-
 .hi0-act-fullscreen__actions {
   position: absolute;
   right: 20px;
@@ -172,8 +93,7 @@
   background: var(--hi0-control);
 }
 
-.hi0-act-fullscreen__close:focus-visible,
-.hi0-act-fullscreen__tab:focus-visible {
+.hi0-act-fullscreen__close:focus-visible {
   outline: 2px solid var(--hi0-accent);
   outline-offset: 2px;
 }
@@ -238,38 +158,11 @@
   display: none;
 }
 
-.hi0-act-rail__footer {
-  margin-top: auto;
-  padding-top: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
 .hi0-act-rail__divider {
   height: 1px;
   margin: 8px 8px 6px;
   background: var(--hi0-border);
   flex-shrink: 0;
-}
-
-.hi0-act-rail__section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 2px 6px 2px 10px;
-  min-height: 28px;
-}
-
-.hi0-act-rail__section-title {
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--hi0-ink-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .hi0-act-rail__item {
@@ -381,15 +274,6 @@
   white-space: nowrap;
 }
 
-.hi0-act-rail__meta {
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
-  font-size: 11px;
-  font-weight: 480;
-  font-variant-numeric: tabular-nums;
-  color: var(--hi0-ink-tertiary);
-  flex-shrink: 0;
-}
-
 .hi0-act-rail__pip {
   width: 6.5px;
   height: 6.5px;
@@ -484,10 +368,6 @@
   margin: 0 auto;
   padding: 26px var(--hi0-sheet-pad, 34px) 34px;
   box-sizing: border-box;
-}
-
-.hi0-act-flow--settings {
-  max-width: 660px;
 }
 
 /* ── 3. Focused Run Header & Segmented Circular Progress Ring ────────────── */
@@ -946,15 +826,6 @@
 .hi0-act-phase__kind[data-status='blocked'] {
   color: var(--hi0-warning);
   opacity: 0.95;
-}
-
-/* Pixel matrix status slot */
-.hi0-act-check-slot {
-  width: 18px;
-  height: 18px;
-  display: inline-grid;
-  place-items: center;
-  flex-shrink: 0;
 }
 
 .hi0-act-phase__title {
@@ -1493,47 +1364,6 @@
 }
 
 /* ── 8. Embedded MCP & Compute Resources Token Bridge (No Nested Shadow Cards) */
-
-.hi0-act-panel {
-  min-height: 100%;
-  color: var(--hi0-ink);
-  font-family: var(--font-ui);
-  --ob-surface: var(--hi0-sunken);
-  --ob-card-bg: var(--hi0-card);
-  --ob-btn-bg: var(--hi0-control);
-  --ob-btn-hover: var(--hi0-control-hover);
-  --ob-btn-border: var(--hi0-border);
-  --ob-text: var(--hi0-ink);
-  --ob-text-strong: var(--hi0-ink-strong);
-  --ob-text-dim: var(--hi0-ink-secondary);
-  --ob-text-muted: var(--hi0-ink-tertiary);
-  --ob-blue: var(--hi0-accent);
-  --ob-blue-hover: var(--hi0-accent-hover);
-  --ob-blue-soft: var(--hi0-accent-soft);
-  --ob-green: var(--hi0-success);
-  --ob-danger: var(--hi0-danger);
-  --ob-iridescent: var(
-    --hi0-iridescent,
-    linear-gradient(120deg, #42b9ff 0%, #7f9cff 28%, #d78bf9 56%, #f89ec4 80%, #66d2ff 100%)
-  );
-  --ob-ease: var(--ease-standard, cubic-bezier(0.22, 1, 0.36, 1));
-}
-
-.hi0-act-panel .hi0-macset__stack {
-  max-width: none;
-}
-
-.hi0-act-sheet .hi0-act-panel .hi0-pref-card {
-  background: #f6f7f9;
-  border-color: rgba(17, 19, 24, 0.05);
-  box-shadow: none;
-}
-
-:root[data-theme='dark'] .hi0-act-sheet .hi0-act-panel .hi0-pref-card {
-  background: rgba(255, 255, 255, 0.035);
-  border-color: rgba(196, 226, 248, 0.065);
-  box-shadow: none;
-}
 
 /* ── 9. Calm Standby Empty State ─────────────────────────────────────────── */
 
@@ -2146,12 +1976,6 @@
 
 .hi0-qs-field--wide {
   grid-column: 1 / -1;
-}
-
-.hi0-qs-field__label {
-  font-size: 11.5px;
-  font-weight: 540;
-  color: var(--hi0-ink-secondary);
 }
 
 .hi0-qs-select {
