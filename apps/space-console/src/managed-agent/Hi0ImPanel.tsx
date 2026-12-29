@@ -143,10 +143,15 @@ interface Hi0ImComposerProps {
 const Hi0ImRunningStatus = memo(function Hi0ImRunningStatus({
   startedAt,
   phaseLabel,
+  stepCount = 0,
+  followup = false,
 }: {
   startedAt?: number;
   phaseLabel: string;
+  stepCount?: number;
+  followup?: boolean;
 }) {
+  const { t } = useI18n();
   const [elapsedSec, setElapsedSec] = useState(() =>
     startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0,
   );
@@ -164,11 +169,20 @@ const Hi0ImRunningStatus = memo(function Hi0ImRunningStatus({
   const clock = `${mins}:${secs.toString().padStart(2, '0')}`;
 
   return (
-    <div className="hi0-im__typing" role="status" aria-label={phaseLabel}>
-      <span className="hi0-im__typing-dot" />
-      <span className="hi0-im__typing-dot" />
-      <span className="hi0-im__typing-dot" />
+    <div
+      className={followup ? 'hi0-im__typing hi0-im__typing--followup' : 'hi0-im__typing'}
+      role="status"
+      aria-live="polite"
+      aria-label={phaseLabel}
+      data-im-running-status="true"
+    >
+      <span className="hi0-im__typing-pulse" aria-hidden="true" />
       <span className="hi0-im__typing-phase">{phaseLabel}</span>
+      {stepCount > 0 ? (
+        <span className="hi0-im__typing-steps tabular-nums">
+          {t('imRunning.stepsCount' as never, { count: stepCount })}
+        </span>
+      ) : null}
       {elapsedSec >= 1 ? (
         <span className="hi0-im__typing-clock tabular-nums">{clock}</span>
       ) : null}
@@ -279,7 +293,7 @@ const Hi0ImComposer = memo(function Hi0ImComposer({
       if (ev.key !== 'Enter' || ev.shiftKey) return;
       if (ev.nativeEvent.isComposing || ev.nativeEvent.keyCode === 229) return;
       const lastEnd = lastCompositionEndAtRef.current;
-      if (lastEnd !== null && Math.abs(ev.nativeEvent.timeStamp - lastEnd) < 50) return;
+      if (lastEnd !== null && Math.abs(ev.nativeEvent.timeStamp - lastEnd) < 120) return;
       ev.preventDefault();
       void handleSend();
     },
@@ -534,25 +548,33 @@ export const Hi0ImPanel = memo(function Hi0ImPanel({
               );
             })}
 
-            {isMainRunning ? (
-              <div className="hi0-im__row hi0-im__row--assistant">
-                {streamingText ? (
-                  <div className="hi0-im__prose">
-                    <ManagedMarkdown text={streamingText} />
-                  </div>
-                ) : (
-                  <Hi0ImRunningStatus
-                    startedAt={streaming?.startedAt}
-                    phaseLabel={
-                      streaming?.latestThoughtHeading?.trim() ||
-                      (streaming
-                        ? resolveLiveTaskPhaseLabel(streaming, null, translate)
-                        : t('managed.stage.thinking'))
-                    }
-                  />
-                )}
-              </div>
-            ) : null}
+            {isMainRunning ? (() => {
+              const tools = streaming?.tools ?? [];
+              const hasActiveTool = tools.some((tr) => tr.status === 'running');
+              const localizedPhase = hasActiveTool
+                ? resolveLiveTaskPhaseLabel(streaming, null, translate)
+                : streaming?.latestThoughtHeading?.trim() ||
+                  (streaming?.thought?.trim()
+                    ? t('managed.stage.thinking')
+                    : resolveLiveTaskPhaseLabel(streaming, null, translate));
+              return (
+                <div className="hi0-im__row hi0-im__row--assistant">
+                  {streamingText ? (
+                    <div className="hi0-im__prose">
+                      <ManagedMarkdown text={streamingText} />
+                    </div>
+                  ) : null}
+                  {!streamingText || hasActiveTool ? (
+                    <Hi0ImRunningStatus
+                      startedAt={streaming?.startedAt}
+                      phaseLabel={localizedPhase}
+                      stepCount={tools.length}
+                      followup={Boolean(streamingText)}
+                    />
+                  ) : null}
+                </div>
+              );
+            })() : null}
 
             {pendingQuestion ? (
               <div className="hi0-im__question">

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   createFxAgent,
   memory,
@@ -39,6 +39,8 @@ import {
   getManagedProviderPreset,
   isNativeGoogleGeminiUrl,
 } from './providers.js';
+import { redactSecretText } from './secret-redaction.js';
+import type { SqliteDurableWorld } from './sqlite-world.js';
 import type {
   ManagedDriverEvent,
   ManagedInputImage,
@@ -201,6 +203,8 @@ interface PendingQuestionState {
 export interface ManagedFxDriverOptions {
   /** Durable backend (`createSqliteDurability(...)` in production; defaults to in-memory `memory()`). */
   durability?: Durability;
+  /** Optional SQLite world backing two-phase `CallerIntent` + `Unknown` crash-recovery anti-replay ledger. */
+  sqliteWorld?: SqliteDurableWorld;
   /** Stable durable `libfx` agent name (defaults to `'hi0-managed'`). */
   agentName?: string;
   /** Dynamically resolves the active provider, model, base URL, effort policy, and credentials. */
@@ -540,8 +544,53 @@ function normalizeFxUsageToManagedUsage(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function buildSideEffectArgsFingerprint(input: unknown): {
+  argsHash: string;
+  argsSummary: string;
+} {
+  let serialized = '';
+  try {
+    serialized = typeof input === 'string' ? input : JSON.stringify(input ?? {});
+  } catch {
+    serialized = String(input ?? '');
+  }
+  const argsHash = createHash('sha256').update(serialized, 'utf8').digest('hex').slice(0, 32);
+  const redacted = redactSecretText(serialized).replace(/\s+/g, ' ').trim();
+  const argsSummary = redacted.length > 160 ? `${redacted.slice(0, 159)}…` : redacted;
+  return { argsHash, argsSummary };
+}
+
+function classifyToolResultSideEffectOutcome(res: unknown): 'not_executed' | 'returned' {
+  if (res && typeof res === 'object') {
+    const rec = res as Record<string, unknown>;
+    if (rec.cancelled === true || rec.replayBlocked === true) {
+      return 'not_executed';
+    }
+    if (
+      rec.type === 'libfx.tool-result' &&
+      rec.isError === true &&
+      typeof rec.text === 'string' &&
+      rec.text.startsWith('[HUMAN_IN_CONTROL]')
+    ) {
+      return 'not_executed';
+    }
+  }
+  return 'returned';
+}
+
+function classifyToolErrorSideEffectOutcome(err: unknown): 'not_executed' | 'unknown' {
+  if (err && typeof err === 'object') {
+    const rec = err as { statusCode?: unknown; code?: unknown };
+    if (rec.statusCode === 400 || rec.code === 'INVALID_ARGUMENT') {
+      return 'not_executed';
+    }
+  }
+  return 'unknown';
+}
+
 export class ManagedFxDriver {
   private readonly durability: Durability;
+  private readonly sqliteWorld: SqliteDurableWorld | null;
   private readonly baseAgentName: string;
   private readonly options: ManagedFxDriverOptions;
   private readonly effortPolicy: AdaptiveEffortPolicy;
@@ -581,6 +630,7 @@ export class ManagedFxDriver {
   constructor(options: ManagedFxDriverOptions) {
     this.options = options;
     this.durability = options.durability ?? memory();
+    this.sqliteWorld = options.sqliteWorld ?? null;
     this.baseAgentName = options.agentName?.trim() || 'hi0-managed';
     this.effortPolicy = options.effortPolicy ?? new AdaptiveEffortPolicy();
     this.decisionRouter =
@@ -1356,7 +1406,82 @@ export class ManagedFxDriver {
             }
           }
         }
-        const res = await tool.execute(input, ctx);
+        const hi0SessionIdForLedger =
+          ctx?.context &&
+          typeof ctx.context === 'object' &&
+          !Array.isArray(ctx.context) &&
+          typeof (ctx.context as Record<string, unknown>).hi0SessionId === 'string'
+            ? ((ctx.context as Record<string, unknown>).hi0SessionId as string)
+            : (ctx?.sessionId ?? 'unknown');
+        const trackSideEffect =
+          this.sqliteWorld !== null &&
+          tool.idempotent !== true &&
+          tool.name !== ASK_USER_QUESTIONS_TOOL_NAME &&
+          typeof ctx?.executionId === 'string' &&
+          ctx.executionId.trim().length > 0;
+        const intentId = trackSideEffect ? ctx.executionId.trim() : '';
+
+        if (trackSideEffect && this.sqliteWorld) {
+          const { argsHash, argsSummary } = buildSideEffectArgsFingerprint(input);
+          const begin = this.sqliteWorld.beginSideEffectIntent({
+            intentId,
+            sessionId: hi0SessionIdForLedger,
+            toolName: tool.name,
+            argsHash,
+            argsSummary,
+          });
+          if (begin.decision === 'blocked_unknown') {
+            return {
+              ok: false,
+              replayBlocked: true,
+              sideEffectOutcome: 'unknown',
+              intentId,
+              toolName: tool.name,
+              error: `Crash-recovery replay guard blocked "${tool.name}" (intent ${intentId}): the previous attempt ended before a receipt was recorded (outcome=unknown). Verify external state before retrying to avoid duplicate side effects.`,
+            };
+          }
+          if (begin.decision === 'already_returned') {
+            return {
+              ok: false,
+              replayBlocked: true,
+              sideEffectOutcome: 'returned',
+              intentId,
+              toolName: tool.name,
+              error: `Replay guard skipped duplicate "${tool.name}" (intent ${intentId}): a receipt was already recorded for this execution.`,
+            };
+          }
+          if (begin.decision === 'blocked_in_flight') {
+            return {
+              ok: false,
+              replayBlocked: true,
+              sideEffectOutcome: 'in_flight',
+              intentId,
+              toolName: tool.name,
+              error: `Replay guard blocked concurrent "${tool.name}" (intent ${intentId}): this side-effecting call is already in flight.`,
+            };
+          }
+        }
+
+        let res: unknown;
+        try {
+          res = await tool.execute(input, ctx);
+        } catch (err) {
+          if (trackSideEffect && this.sqliteWorld) {
+            const errOutcome = classifyToolErrorSideEffectOutcome(err);
+            const rawErrMsg = err instanceof Error ? err.message : String(err);
+            this.sqliteWorld.recordSideEffectOutcome(intentId, errOutcome, {
+              errorMessage: redactSecretText(rawErrMsg).slice(0, 240),
+            });
+          }
+          throw err;
+        }
+        if (trackSideEffect && this.sqliteWorld) {
+          const outcome = classifyToolResultSideEffectOutcome(res);
+          const preview = truncatePreview(res);
+          this.sqliteWorld.recordSideEffectOutcome(intentId, outcome, {
+            resultSummary: preview ? redactSecretText(preview).slice(0, 240) : null,
+          });
+        }
         if (
           ctx?.executionId &&
           res &&
