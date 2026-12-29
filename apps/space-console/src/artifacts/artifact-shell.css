@@ -320,7 +320,16 @@
 }
 
 .hi0-art-comment-card[data-resolved="true"] {
-  opacity: 0.65;
+  background: var(--hi0-canvas);
+  border-style: dashed;
+}
+
+.hi0-art-comment-card[data-resolved="true"] .hi0-art-comment-body {
+  color: var(--hi0-ink-secondary);
+}
+
+.hi0-art-comment-card[data-resolved="true"] .hi0-art-comment-meta {
+  color: var(--hi0-ink-tertiary);
 }
 
 .hi0-art-comment-meta {
