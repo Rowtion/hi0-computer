@@ -253,3 +253,131 @@ test('LiveControlStateReconciler syncs server-initiated voice changes without cl
     { type: 'voice.switch', voice: 'Aoede', announce: true },
   ]);
 });
+
+test('LiveControlStateReconciler flushes pending bootstrap.complete with userTranscript before session.switch on mid-connect exit', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+    bootstrapActive: true,
+  });
+
+  // Socket opens with ?bootstrap=1 (sessionId: null) and is still CONNECTING
+  assert.deepEqual(reconciler.beginConnection({ bootstrapActive: true }), {
+    sessionId: null,
+    voice: 'Zephyr',
+  });
+  assert.equal(reconciler.getSnapshot().connectBootstrapActive, true);
+  assert.equal(reconciler.getSnapshot().desiredBootstrapActive, true);
+
+  // User exits onboarding while socket is CONNECTING
+  assert.equal(
+    reconciler.setDesiredBootstrapActive(false, { userTranscript: '  dismiss missions  ' }),
+    true,
+  );
+  assert.deepEqual(reconciler.reconcile({ socketOpen: false, bootstrapActive: false }), []);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'dismiss missions');
+
+  // Socket opens -> reconciler emits bootstrap.complete with trimmed userTranscript BEFORE session.switch
+  const sent: LiveControlCommand[] = [];
+  const dispatched = reconciler.reconcile({ socketOpen: true, bootstrapActive: false }, (cmd) => {
+    sent.push(cmd);
+    return true;
+  });
+  assert.deepEqual(dispatched, [
+    { type: 'bootstrap.complete', userTranscript: 'dismiss missions' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+  assert.deepEqual(sent, dispatched);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, true);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+
+  // Subsequent live.ready reconcile must NOT resend bootstrap.complete or session.switch
+  reconciler.confirmLiveReady({ sessionId: 'bootstrap_ephemeral', voice: 'Zephyr' });
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true, bootstrapActive: false }), []);
+});
+
+test('LiveControlStateReconciler retries bootstrap.complete before session.switch when send fails transiently', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+    bootstrapActive: true,
+  });
+
+  reconciler.beginConnection({ bootstrapActive: true });
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: 'take me to desktop' });
+
+  // First reconcile fails to send -> must preserve pending bootstrap.complete and hold back session.switch
+  const failed = reconciler.reconcile({ socketOpen: true, bootstrapActive: false }, () => false);
+  assert.deepEqual(failed, []);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'take me to desktop');
+  assert.equal(reconciler.getSnapshot().lastSentSessionId, null);
+
+  // Next reconcile (e.g. on live.ready) retries bootstrap.complete first, then emits session.switch
+  reconciler.confirmLiveReady({ sessionId: 'bootstrap_1', voice: 'Zephyr' });
+  const retried = reconciler.reconcile({ socketOpen: true, bootstrapActive: false }, () => true);
+  assert.deepEqual(retried, [
+    { type: 'bootstrap.complete', userTranscript: 'take me to desktop' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+  assert.equal(reconciler.getSnapshot().bootstrapCompleteSent, true);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+});
+
+test('LiveControlStateReconciler clears pending bootstrap exit when reconnecting without ?bootstrap=1 after backoff', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+    bootstrapActive: true,
+  });
+
+  // Initial bootstrap connection drops into reconnect backoff
+  reconciler.beginConnection({ bootstrapActive: true });
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: 'exit during backoff' });
+  assert.deepEqual(reconciler.reconcile({ socketOpen: false, bootstrapActive: false }), []);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'exit during backoff');
+
+  // Reconnect opens WITHOUT ?bootstrap=1 -> binds desiredSessionId directly and clears pending bootstrap exit
+  assert.deepEqual(reconciler.beginConnection({ bootstrapActive: false }), {
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+  });
+  const snap = reconciler.getSnapshot();
+  assert.equal(snap.connectBootstrapActive, false);
+  assert.equal(snap.desiredBootstrapActive, false);
+  assert.equal(snap.bootstrapCompleteSent, false);
+  assert.equal(snap.pendingBootstrapUserTranscript, null);
+
+  // Opening the non-bootstrap socket must NOT emit a redundant bootstrap.complete
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true, bootstrapActive: false }), []);
+});
+
+test('LiveControlStateReconciler keeps duplicate completeBootstrap calls idempotent and preserves the first non-empty userTranscript', () => {
+  const reconciler = new LiveControlStateReconciler({
+    sessionId: 'sess-desktop',
+    voice: 'Zephyr',
+    bootstrapActive: true,
+  });
+
+  reconciler.beginConnection({ bootstrapActive: true });
+
+  // Repeated calls before socket opens: blank -> first non-empty -> second -> omitted
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: '   ' });
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: '  first spoken command  ' });
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: 'second command' });
+  reconciler.setDesiredBootstrapActive(false);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, 'first spoken command');
+
+  // Socket opens -> emits exactly one bootstrap.complete with the first non-empty transcript
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true, bootstrapActive: false }), [
+    { type: 'bootstrap.complete', userTranscript: 'first spoken command' },
+    { type: 'session.switch', sessionId: 'sess-desktop' },
+  ]);
+
+  // Additional duplicate completeBootstrap calls after open must NOT emit another bootstrap.complete
+  reconciler.setDesiredBootstrapActive(false, { userTranscript: 'late duplicate' });
+  reconciler.setDesiredBootstrapActive(false);
+  assert.deepEqual(reconciler.reconcile({ socketOpen: true, bootstrapActive: false }), []);
+  assert.equal(reconciler.getSnapshot().pendingBootstrapUserTranscript, null);
+});

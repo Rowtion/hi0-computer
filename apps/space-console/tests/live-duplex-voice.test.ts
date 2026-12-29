@@ -9121,6 +9121,106 @@ test('useLiveDuplexVoice reconciles live.output attribution, reconnect voice/ses
       );
       hook.stop();
     }
+
+    // 3. Mid-connect completeBootstrap flushes bootstrap.complete (with first non-empty userTranscript)
+    //    BEFORE session.switch when the ?bootstrap=1 socket opens, and duplicate calls stay idempotent
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function MidConnectBootstrapHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_desktop_main', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(MidConnectBootstrapHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      const bootUrl = new URL(sockets[0]!.url);
+      assert.equal(bootUrl.searchParams.get('bootstrap'), '1');
+      assert.equal(bootUrl.searchParams.get('sessionId'), null);
+
+      // Exit onboarding while socket is still CONNECTING (including duplicate calls from SpiritOrbDock / App)
+      hook.completeBootstrap({ userTranscript: '  open my workspace  ' });
+      hook.completeBootstrap({ userTranscript: 'ignored second transcript' });
+      hook.completeBootstrap();
+      assert.equal(sockets[0]!.sent.length, 0, 'Must not send while socket is CONNECTING');
+
+      // Socket opens -> must flush bootstrap.complete with first non-empty transcript BEFORE session.switch
+      sockets[0]!.simulateOpen();
+      const parsedFrames = sockets[0]!.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const completeIdx = parsedFrames.findIndex((f) => f.type === 'bootstrap.complete');
+      const switchIdx = parsedFrames.findIndex((f) => f.type === 'session.switch');
+      assert.ok(completeIdx >= 0, 'Must emit bootstrap.complete on open');
+      assert.ok(switchIdx > completeIdx, 'bootstrap.complete must be emitted before session.switch');
+      assert.equal(parsedFrames[completeIdx]!.userTranscript, 'open my workspace');
+      assert.equal(parsedFrames[switchIdx]!.sessionId, 'msess_desktop_main');
+
+      // Additional duplicate completeBootstrap calls after open must NOT emit a second bootstrap.complete
+      hook.completeBootstrap({ userTranscript: 'late duplicate' });
+      hook.completeBootstrap();
+      const completeCount = sockets[0]!.sent
+        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+        .filter((f) => f.type === 'bootstrap.complete').length;
+      assert.equal(completeCount, 1, 'Must emit at most one bootstrap.complete per connection');
+      hook.stop();
+    }
+
+    // 4. Already-open completeBootstrap sends immediately and reconnect after backoff exit omits ?bootstrap=1
+    {
+      sockets = [];
+      let capturedHook: ReturnType<typeof useLiveDuplexVoice> | null = null;
+      function ReconnectExitHarness() {
+        capturedHook = useLiveDuplexVoice({ sessionId: 'msess_after_backoff', configured: true });
+        return null;
+      }
+      renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(ReconnectExitHarness)),
+      );
+      assert.ok(capturedHook);
+      const hook = capturedHook as ReturnType<typeof useLiveDuplexVoice>;
+      activeHooks.push(hook);
+
+      // First: already-open exit sends bootstrap.complete immediately
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      sockets[0]!.simulateOpen();
+      hook.completeBootstrap({ userTranscript: 'already open exit' });
+      hook.completeBootstrap();
+      const openFrames = sockets[0]!.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      const openCompletes = openFrames.filter((f) => f.type === 'bootstrap.complete');
+      assert.equal(openCompletes.length, 1);
+      assert.equal(openCompletes[0]!.userTranscript, 'already open exit');
+      hook.stop();
+
+      // Second: drop during bootstrap -> exit during reconnect backoff -> reconnect opens without ?bootstrap=1
+      sockets = [];
+      void hook.start(undefined, { bootstrap: true, silent: true });
+      assert.equal(sockets.length, 1);
+      assert.equal(new URL(sockets[0]!.url).searchParams.get('bootstrap'), '1');
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateClose(1011, 'Transient drop during bootstrap');
+
+      // Exit onboarding while waiting for reconnect backoff
+      hook.completeBootstrap({ userTranscript: 'dismissed during backoff' });
+      await waitFor(() => sockets.length === 2, 2_500);
+      const retryUrl = new URL(sockets[1]!.url);
+      assert.equal(retryUrl.searchParams.get('bootstrap'), null);
+      assert.equal(retryUrl.searchParams.get('sessionId'), 'msess_after_backoff');
+
+      sockets[1]!.simulateOpen();
+      const retryFrames = sockets[1]!.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+      assert.equal(
+        retryFrames.some((f) => f.type === 'bootstrap.complete'),
+        false,
+        'Non-bootstrap reconnect must not emit a redundant bootstrap.complete frame',
+      );
+      hook.stop();
+    }
   } finally {
     for (const h of activeHooks) {
       try {

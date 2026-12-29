@@ -1244,6 +1244,7 @@ export function useLiveDuplexVoice(
       const myEpoch = startEpochRef.current;
       upstreamReadyRef.current = false;
       bootstrapActiveRef.current = isBootstrapStart;
+      controlReconcilerRef.current?.setDesiredBootstrapActive(isBootstrapStart);
       silentModeRef.current = isSilentStart;
       setSilentMode(isSilentStart);
       if (isBootstrapStart) {
@@ -3112,20 +3113,9 @@ export function useLiveDuplexVoice(
   const completeBootstrap = useCallback(
     (opts?: { userTranscript?: string }) => {
       bootstrapActiveRef.current = false;
-      const sock = wsRef.current;
-      if (sock && sock.readyState === WebSocket.OPEN) {
-        const cleanTranscript = opts?.userTranscript?.trim();
-        try {
-          sock.send(
-            JSON.stringify({
-              type: 'bootstrap.complete',
-              ...(cleanTranscript ? { userTranscript: cleanTranscript } : {}),
-            }),
-          );
-        } catch {
-          // Ignore send race
-        }
-      }
+      controlReconcilerRef.current?.setDesiredBootstrapActive(false, {
+        userTranscript: opts?.userTranscript,
+      });
       reconcileControlState();
     },
     [reconcileControlState],

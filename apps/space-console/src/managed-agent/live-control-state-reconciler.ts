@@ -2,16 +2,18 @@
  * Pure TypeScript control-state reconciler for Live Duplex Voice.
  *
  * Separates:
- * - Client-desired state (`desiredSessionId`, `desiredVoice`)
- * - Per-connection URL-requested state (`connectSessionId`, `connectVoice`)
+ * - Client-desired state (`desiredSessionId`, `desiredVoice`, `desiredBootstrapActive`)
+ * - Per-connection URL-requested state (`connectSessionId`, `connectVoice`, `connectBootstrapActive`)
  * - Server-confirmed state (`confirmedSessionId`, `confirmedVoice`)
- * - Per-connection last-sent switch targets (`lastSentSessionId`, `lastSentVoice`)
+ * - Per-connection last-sent switch targets (`lastSentSessionId`, `lastSentVoice`, `bootstrapCompleteSent`)
  *
  * Free of React imports so unit tests can exercise reconnect, backoff coalescing,
- * mid-connect replay, deliverable attribution, and delegated-task anchoring directly.
+ * mid-connect replay, bootstrap exit reconciliation, deliverable attribution,
+ * and delegated-task anchoring directly.
  */
 
 export type LiveControlCommand<TVoice extends string = string> =
+  | { type: 'bootstrap.complete'; userTranscript?: string }
   | { type: 'session.switch'; sessionId: string }
   | { type: 'voice.switch'; voice: TVoice; announce: true };
 
@@ -30,12 +32,16 @@ export interface LiveControlReconcileOptions {
 export interface LiveControlStateSnapshot<TVoice extends string = string> {
   desiredSessionId: string | null;
   desiredVoice: TVoice | null;
+  desiredBootstrapActive: boolean;
   connectSessionId: string | null;
   connectVoice: TVoice | null;
+  connectBootstrapActive: boolean;
   confirmedSessionId: string | null;
   confirmedVoice: TVoice | null;
   lastSentSessionId: string | null;
   lastSentVoice: TVoice | null;
+  bootstrapCompleteSent: boolean;
+  pendingBootstrapUserTranscript: string | null;
 }
 
 function normalizeId(raw: unknown): string | null {
@@ -47,16 +53,25 @@ function normalizeId(raw: unknown): string | null {
 export class LiveControlStateReconciler<TVoice extends string = string> {
   private desiredSessionId: string | null;
   private desiredVoice: TVoice | null;
+  private desiredBootstrapActive: boolean;
   private connectSessionId: string | null = null;
   private connectVoice: TVoice | null = null;
+  private connectBootstrapActive = false;
   private confirmedSessionId: string | null = null;
   private confirmedVoice: TVoice | null = null;
   private lastSentSessionId: string | null = null;
   private lastSentVoice: TVoice | null = null;
+  private bootstrapCompleteSent = false;
+  private pendingBootstrapUserTranscript: string | null = null;
 
-  constructor(initial?: { sessionId?: string | null; voice?: NoInfer<TVoice> | null }) {
+  constructor(initial?: {
+    sessionId?: string | null;
+    voice?: NoInfer<TVoice> | null;
+    bootstrapActive?: boolean;
+  }) {
     this.desiredSessionId = normalizeId(initial?.sessionId);
     this.desiredVoice = normalizeId(initial?.voice) as TVoice | null;
+    this.desiredBootstrapActive = Boolean(initial?.bootstrapActive);
   }
 
   /** Updates the client's desired session ID (typically from the active workspace session). */
@@ -88,6 +103,41 @@ export class LiveControlStateReconciler<TVoice extends string = string> {
   }
 
   /**
+   * Updates whether the client desires bootstrap mode to remain active.
+   * When transitioning to inactive (`active === false`), captures the first non-empty
+   * trimmed `userTranscript` until `bootstrap.complete` is sent on the bootstrap connection.
+   */
+  setDesiredBootstrapActive(
+    active: boolean,
+    opts?: { userTranscript?: string | null },
+  ): boolean {
+    const next = Boolean(active);
+    const prevActive = this.desiredBootstrapActive;
+    const prevTranscript = this.pendingBootstrapUserTranscript;
+
+    if (next) {
+      this.desiredBootstrapActive = true;
+      this.pendingBootstrapUserTranscript = null;
+    } else {
+      this.desiredBootstrapActive = false;
+      const cleanTranscript = normalizeId(opts?.userTranscript);
+      if (
+        (prevActive || this.connectBootstrapActive) &&
+        !this.bootstrapCompleteSent &&
+        this.pendingBootstrapUserTranscript === null &&
+        cleanTranscript !== null
+      ) {
+        this.pendingBootstrapUserTranscript = cleanTranscript;
+      }
+    }
+
+    return (
+      prevActive !== this.desiredBootstrapActive ||
+      prevTranscript !== this.pendingBootstrapUserTranscript
+    );
+  }
+
+  /**
    * Starts a new WebSocket connection attempt (initial connect, retry after backoff, or
    * WebRTC -> WebSocket fallback). Resets per-connection confirmation and last-sent tracking,
    * and returns the latest desired URL parameters (preserving `sessionId: null` during bootstrap).
@@ -97,8 +147,14 @@ export class LiveControlStateReconciler<TVoice extends string = string> {
     this.confirmedVoice = null;
     this.lastSentSessionId = null;
     this.lastSentVoice = null;
+    this.bootstrapCompleteSent = false;
+    this.pendingBootstrapUserTranscript = null;
 
-    const sessionId = opts?.bootstrapActive ? null : this.desiredSessionId;
+    const bootstrapActive = opts?.bootstrapActive ?? this.desiredBootstrapActive;
+    this.connectBootstrapActive = bootstrapActive;
+    this.desiredBootstrapActive = bootstrapActive;
+
+    const sessionId = bootstrapActive ? null : this.desiredSessionId;
     const voice = this.desiredVoice;
     this.connectSessionId = sessionId;
     this.connectVoice = voice;
@@ -109,10 +165,13 @@ export class LiveControlStateReconciler<TVoice extends string = string> {
   resetConnection(): void {
     this.connectSessionId = null;
     this.connectVoice = null;
+    this.connectBootstrapActive = false;
     this.confirmedSessionId = null;
     this.confirmedVoice = null;
     this.lastSentSessionId = null;
     this.lastSentVoice = null;
+    this.bootstrapCompleteSent = false;
+    this.pendingBootstrapUserTranscript = null;
   }
 
   /**
@@ -204,8 +263,28 @@ export class LiveControlStateReconciler<TVoice extends string = string> {
     }
 
     const dispatched: LiveControlCommand<TVoice>[] = [];
+    const bootstrapActive = opts.bootstrapActive ?? this.desiredBootstrapActive;
 
-    if (!opts.bootstrapActive && this.desiredSessionId !== null) {
+    if (this.connectBootstrapActive && !bootstrapActive && !this.bootstrapCompleteSent) {
+      const cmd: LiveControlCommand<TVoice> =
+        this.pendingBootstrapUserTranscript !== null
+          ? {
+              type: 'bootstrap.complete',
+              userTranscript: this.pendingBootstrapUserTranscript,
+            }
+          : { type: 'bootstrap.complete' };
+      if (!send || send(cmd)) {
+        this.bootstrapCompleteSent = true;
+        this.pendingBootstrapUserTranscript = null;
+        dispatched.push(cmd);
+      }
+    }
+
+    if (
+      !bootstrapActive &&
+      (!this.connectBootstrapActive || this.bootstrapCompleteSent) &&
+      this.desiredSessionId !== null
+    ) {
       const effectiveSessionId = this.confirmedSessionId ?? this.connectSessionId;
       if (
         this.desiredSessionId !== effectiveSessionId &&
@@ -258,12 +337,16 @@ export class LiveControlStateReconciler<TVoice extends string = string> {
     return {
       desiredSessionId: this.desiredSessionId,
       desiredVoice: this.desiredVoice,
+      desiredBootstrapActive: this.desiredBootstrapActive,
       connectSessionId: this.connectSessionId,
       connectVoice: this.connectVoice,
+      connectBootstrapActive: this.connectBootstrapActive,
       confirmedSessionId: this.confirmedSessionId,
       confirmedVoice: this.confirmedVoice,
       lastSentSessionId: this.lastSentSessionId,
       lastSentVoice: this.lastSentVoice,
+      bootstrapCompleteSent: this.bootstrapCompleteSent,
+      pendingBootstrapUserTranscript: this.pendingBootstrapUserTranscript,
     };
   }
 }
