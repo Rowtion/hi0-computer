@@ -785,6 +785,7 @@
   "workspaceStrip.aria": "Agent 任务空间栏",
   "workspaceStrip.homeLabel": "主空间",
   "workspaceStrip.closeSpaceAria": "关闭「{{title}}」空间",
+  "workspaceStrip.closableTabHint": "按 Delete 或 Backspace 键关闭此空间",
   "workspaceStrip.executionFlowAria": "查看当前任务执行进度",
   "workspaceStrip.overviewAria": "空间总览 (Ctrl+↑)",
   "workspaceStrip.confirmCloseRunningTitle": "停止并关闭任务空间",

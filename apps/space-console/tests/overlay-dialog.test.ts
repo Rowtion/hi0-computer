@@ -108,24 +108,33 @@ class SimpleCdpClient {
     return res.result?.value as T;
   }
 
-  async pressKey(key: 'Tab' | 'Escape', shiftKey = false): Promise<void> {
-    const code = key === 'Tab' ? 'Tab' : 'Escape';
-    const keyCode = key === 'Tab' ? 9 : 27;
-    const modifiers = shiftKey ? 8 : 0;
+  async pressKey(
+    key: 'Tab' | 'Escape' | 'ArrowUp' | 'Delete',
+    shiftKey = false,
+    ctrlKey = false,
+  ): Promise<void> {
+    const keyMap: Record<string, { code: string; keyCode: number }> = {
+      Tab: { code: 'Tab', keyCode: 9 },
+      Escape: { code: 'Escape', keyCode: 27 },
+      ArrowUp: { code: 'ArrowUp', keyCode: 38 },
+      Delete: { code: 'Delete', keyCode: 46 },
+    };
+    const info = keyMap[key];
+    const modifiers = (shiftKey ? 8 : 0) | (ctrlKey ? 2 : 0);
     await this.send('Input.dispatchKeyEvent', {
       type: 'rawKeyDown',
       key,
-      code,
-      windowsVirtualKeyCode: keyCode,
-      nativeVirtualKeyCode: keyCode,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
       modifiers,
     });
     await this.send('Input.dispatchKeyEvent', {
       type: 'keyUp',
       key,
-      code,
-      windowsVirtualKeyCode: keyCode,
-      nativeVirtualKeyCode: keyCode,
+      code: info.code,
+      windowsVirtualKeyCode: info.keyCode,
+      nativeVirtualKeyCode: info.keyCode,
       modifiers,
     });
   }
@@ -170,6 +179,7 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
     'src/components/SpaceQuickLookOverlay.tsx',
     'src/settings/SettingsModal.tsx',
     'src/settings/UninstallSection.tsx',
+    'src/managed-agent/Hi0WorkspaceStrip.tsx',
   ];
   for (const rel of migratedFiles) {
     const src = readFileSync(resolve(consoleRoot, rel), 'utf8');
@@ -202,6 +212,20 @@ test('OverlayDialog primitive is exported from src/ui and adopted by all Space C
   assert.doesNotMatch(qlSrc, /querySelectorAll<HTMLElement>/, 'Manual Tab focus trap must be removed');
   assert.match(qlSrc, /ev\.key === 'ArrowLeft'/);
   assert.match(qlSrc, /ev\.key === 'ArrowRight'/);
+
+  // Hi0WorkspaceStrip migrates Mission Control and running-task close confirmation onto OverlayDialog
+  const stripSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/Hi0WorkspaceStrip.tsx'),
+    'utf8',
+  );
+  assert.match(stripSrc, /<OverlayDialog[\s\S]*?open=\{overviewOpen\}/);
+  assert.match(stripSrc, /<OverlayDialog[\s\S]*?role="alertdialog"/);
+  assert.match(stripSrc, /aria-labelledby=\{confirmTitleId\}/);
+  assert.match(stripSrc, /aria-describedby=\{confirmDescId\}/);
+  assert.match(stripSrc, /returnFocusRef=\{missionControlTriggerRef\}/);
+  assert.match(stripSrc, /returnFocusRef=\{confirmReturnFocusRef\}/);
+  assert.match(stripSrc, /hasHigherEscapeLayer\(ESCAPE_LAYER_PRIORITY\.LAUNCHER\)/);
+  assert.doesNotMatch(stripSrc, /hi0-mission-band[\s\S]{0,120}role="region"/);
 });
 
 test('OverlayDialog enforces initial focus, Tab wrap (with iframe/select/textarea), nested modal stacking, aria-hidden isolation, and focus restoration in Chromium', async (t) => {
@@ -728,6 +752,350 @@ createRoot(document.getElementById('root')).render(<TestHarness />);
       rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
       // Ignore best-effort temp dir cleanup race
+    }
+  }
+});
+
+test('Hi0WorkspaceStrip Mission Control and running-task close alertdialog enforce modal focus trapping, Escape stacking, and focus restoration in Chromium', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary available on this host');
+    return;
+  }
+
+  const harnessCode = `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { ESCAPE_LAYER_PRIORITY, useEscapeLayer } from '/src/lib/escape-stack.ts';
+import { Hi0WorkspaceStrip } from '/src/managed-agent/Hi0WorkspaceStrip.tsx';
+
+function StripDialogHarness() {
+  const [activeDesktopId, setActiveDesktopId] = useState('task_run');
+  const [highEscapeOpen, setHighEscapeOpen] = useState(false);
+  const [tasks, setTasks] = useState([
+    { id: 'task_run', title: 'Build Report', status: 'running', desktopSlot: 1, createdAt: 1, updatedAt: 2, messageCount: 1 },
+    { id: 'task_done', title: 'Draft Notes', status: 'idle', desktopSlot: 2, createdAt: 1, updatedAt: 2, messageCount: 1 },
+  ]);
+
+  useEscapeLayer(highEscapeOpen, ESCAPE_LAYER_PRIORITY.SYSTEM_CONTEXT_MENU, () => {
+    setHighEscapeOpen(false);
+    return true;
+  });
+
+  return (
+    <div id="strip-dialog-harness">
+      <div id="hi0-main-content" role="main" tabIndex={-1}>Main workspace: {activeDesktopId}</div>
+      <button id="toggle-high-escape" type="button" onClick={() => setHighEscapeOpen(true)}>
+        Open High Escape Layer
+      </button>
+      <div id="high-escape-state">{highEscapeOpen ? 'open' : 'closed'}</div>
+      <Hi0WorkspaceStrip
+        visible={true}
+        activeDesktopId={activeDesktopId}
+        taskDesktops={tasks}
+        externalDesktops={[]}
+        artifactSessionIds={new Set(['task_done'])}
+        onSelectDesktop={setActiveDesktopId}
+        onCloseTaskDesktop={(id) => {
+          setTasks((prev) => prev.filter((item) => item.id !== id));
+          setActiveDesktopId((cur) => (cur === id ? 'home' : cur));
+        }}
+        onCancelTask={() => undefined}
+      />
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<StripDialogHarness />);
+`;
+
+  const userDataDir = mkdtempSync(join(tmpdir(), 'hi0-strip-dialog-test-'));
+  const vite = await createViteServer({
+    root: consoleRoot,
+    cacheDir: resolve(consoleRoot, 'node_modules/.vite-test-strip-dialog'),
+    logLevel: 'silent',
+    optimizeDeps: {
+      entries: ['index.html', 'src/managed-agent/Hi0WorkspaceStrip.tsx'],
+    },
+    server: {
+      port: 41000 + Math.floor(Math.random() * 5000),
+      strictPort: false,
+      host: '127.0.0.1',
+    },
+    plugins: [
+      {
+        name: 'strip-dialog-test-harness',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (req.url === '/__strip_dialog_test__.html') {
+              const rawHtml =
+                '<!doctype html><html><body><div id="root"></div><script type="module" src="/__strip_dialog_test__.tsx"></script></body></html>';
+              const html = await server.transformIndexHtml(req.url, rawHtml);
+              res.setHeader('Content-Type', 'text/html; charset=utf-8');
+              res.end(html);
+              return;
+            }
+            next();
+          });
+        },
+        resolveId(id) {
+          if (id === '/__strip_dialog_test__.tsx') return '/__strip_dialog_test__.tsx';
+          return null;
+        },
+        load(id) {
+          if (id === '/__strip_dialog_test__.tsx') return harnessCode;
+          return null;
+        },
+      },
+    ],
+  });
+
+  let chrome: ChildProcess | null = null;
+  let cdp: SimpleCdpClient | null = null;
+
+  try {
+    await vite.listen();
+    const addr = vite.httpServer?.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const cdpPort = 39800 + Math.floor(Math.random() * 1000);
+    chrome = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        `--remote-debugging-port=${cdpPort}`,
+        `--user-data-dir=${userDataDir}`,
+        `${baseUrl}/__strip_dialog_test__.html`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const targets = await waitFor(
+      async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${cdpPort}/json`);
+          if (!r.ok) return [];
+          return (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+        } catch {
+          return [];
+        }
+      },
+      (list) => list.some((item) => item.type === 'page' && Boolean(item.webSocketDebuggerUrl)),
+      10_000,
+    );
+    const pageTarget = targets.find((item) => item.type === 'page' && item.webSocketDebuggerUrl);
+    assert.ok(pageTarget?.webSocketDebuggerUrl);
+
+    cdp = await SimpleCdpClient.connect(pageTarget.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Page.enable');
+
+    const mounted = await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-mission-control-trigger="true"]'))`),
+      Boolean,
+      25_000,
+    );
+    assert.equal(mounted, true);
+
+    // 1. Open Mission Control via trigger click: role="dialog", aria-modal="true", focus on active card, Tab/Shift+Tab trap, Escape restores trigger focus
+    await cdp.eval(`(() => { const b = document.querySelector('[data-mission-control-trigger="true"]'); b.focus(); b.click(); })()`);
+    const missionOpen = await waitFor(
+      () =>
+        cdp!.eval<{
+          role: string | null;
+          ariaModal: string | null;
+          rootHidden: string | null;
+          activeCardFocused: boolean;
+          activeCardLabel: string | null;
+        }>(`(() => {
+          const dlg = document.querySelector('[data-mission-control="true"]');
+          const activeEl = document.activeElement;
+          return {
+            role: dlg?.getAttribute('role') ?? null,
+            ariaModal: dlg?.getAttribute('aria-modal') ?? null,
+            rootHidden: document.getElementById('root')?.getAttribute('aria-hidden') ?? null,
+            activeCardFocused: Boolean(activeEl?.classList.contains('hi0-mission-card') && activeEl.getAttribute('data-active') === 'true'),
+            activeCardLabel: activeEl?.getAttribute('aria-label') ?? null,
+          };
+        })()`),
+      (s) => s.role === 'dialog' && s.activeCardFocused,
+    );
+    assert.equal(missionOpen.role, 'dialog');
+    assert.equal(missionOpen.ariaModal, 'true');
+    assert.equal(missionOpen.rootHidden, 'true', 'Mission Control modal must set aria-hidden on #root');
+    assert.equal(missionOpen.activeCardFocused, true, 'Mission Control must focus active space card on open');
+    assert.equal(missionOpen.activeCardLabel, 'Build Report');
+
+    // Tab and Shift+Tab remain trapped inside Mission Control
+    for (let i = 0; i < 8; i++) {
+      await cdp.pressKey('Tab');
+      await new Promise((r) => setTimeout(r, 20));
+      const inside: boolean = await cdp.eval<boolean>(
+        `Boolean(document.querySelector('[data-mission-control="true"]')?.contains(document.activeElement))`,
+      );
+      assert.equal(inside, true, 'Tab must stay trapped inside Mission Control dialog');
+    }
+    await cdp.pressKey('Tab', true);
+    await new Promise((r) => setTimeout(r, 20));
+    const insideShift = await cdp.eval<boolean>(
+      `Boolean(document.querySelector('[data-mission-control="true"]')?.contains(document.activeElement))`,
+    );
+    assert.equal(insideShift, true, 'Shift+Tab must stay trapped inside Mission Control dialog');
+
+    // Escape stacking: higher escape layer consumes first Escape; second Escape closes Mission Control
+    await cdp.eval(`document.getElementById('toggle-high-escape').click()`);
+    await waitFor(
+      () => cdp!.eval<string | null>(`document.getElementById('high-escape-state')?.textContent ?? null`),
+      (v) => v === 'open',
+    );
+    await cdp.pressKey('Escape');
+    const afterFirstEsc = await waitFor(
+      () =>
+        cdp!.eval<{ highState: string | null; missionOpen: boolean }>(`({
+          highState: document.getElementById('high-escape-state')?.textContent ?? null,
+          missionOpen: Boolean(document.querySelector('[data-mission-control="true"]')),
+        })`),
+      (s) => s.highState === 'closed',
+    );
+    assert.equal(afterFirstEsc.highState, 'closed');
+    assert.equal(afterFirstEsc.missionOpen, true, 'Mission Control must yield Escape to higher-priority escape-stack layer');
+
+    await cdp.pressKey('Escape');
+    const afterMissionEsc = await waitFor(
+      () =>
+        cdp!.eval<{ missionOpen: boolean; restoredToTrigger: boolean; rootHidden: string | null }>(`({
+          missionOpen: Boolean(document.querySelector('[data-mission-control="true"]')),
+          restoredToTrigger: document.activeElement?.getAttribute('data-mission-control-trigger') === 'true',
+          rootHidden: document.getElementById('root')?.getAttribute('aria-hidden') ?? null,
+        })`),
+      (s) => !s.missionOpen && s.restoredToTrigger,
+    );
+    assert.equal(afterMissionEsc.missionOpen, false);
+    assert.equal(afterMissionEsc.restoredToTrigger, true, 'Escape must restore focus to Mission Control trigger');
+    assert.equal(afterMissionEsc.rootHidden, null);
+
+    // 2. Open Mission Control via Ctrl+ArrowUp and close via backdrop click, restoring focus to trigger
+    await cdp.eval(`document.body.focus()`);
+    await cdp.pressKey('ArrowUp', false, true);
+    const ctrlOpen = await waitFor(
+      () =>
+        cdp!.eval<{ role: string | null; activeCardFocused: boolean }>(`({
+          role: document.querySelector('[data-mission-control="true"]')?.getAttribute('role') ?? null,
+          activeCardFocused: Boolean(document.activeElement?.classList.contains('hi0-mission-card') && document.activeElement.getAttribute('data-active') === 'true'),
+        })`),
+      (s) => s.role === 'dialog' && s.activeCardFocused,
+    );
+    assert.equal(ctrlOpen.role, 'dialog');
+    assert.equal(ctrlOpen.activeCardFocused, true);
+
+    await cdp.eval(`document.querySelector('[data-mission-control="true"]').click()`);
+    const afterBackdrop = await waitFor(
+      () =>
+        cdp!.eval<{ missionOpen: boolean; restoredToTrigger: boolean }>(`({
+          missionOpen: Boolean(document.querySelector('[data-mission-control="true"]')),
+          restoredToTrigger: document.activeElement?.getAttribute('data-mission-control-trigger') === 'true',
+        })`),
+      (s) => !s.missionOpen && s.restoredToTrigger,
+    );
+    assert.equal(afterBackdrop.missionOpen, false);
+    assert.equal(afterBackdrop.restoredToTrigger, true, 'Backdrop click must restore focus to Mission Control trigger');
+
+    // 3. Running-task close alertdialog: aria-labelledby + aria-describedby, Cancel focused, Tab trapped, focus restored on Cancel and Escape
+    await cdp.eval(`(() => { const b = document.querySelector('[data-close-active-space="true"]'); b.focus(); b.click(); })()`);
+    const confirmOpen = await waitFor(
+      () =>
+        cdp!.eval<{
+          role: string | null;
+          ariaModal: string | null;
+          titleText: string | null;
+          descText: string | null;
+          focusedText: string | null;
+          rootHidden: string | null;
+        }>(`(() => {
+          const dlg = document.querySelector('[data-workspace-confirm-dialog="true"]');
+          const titleId = dlg?.getAttribute('aria-labelledby');
+          const descId = dlg?.getAttribute('aria-describedby');
+          return {
+            role: dlg?.getAttribute('role') ?? null,
+            ariaModal: dlg?.getAttribute('aria-modal') ?? null,
+            titleText: titleId ? document.getElementById(titleId)?.textContent?.trim() ?? null : null,
+            descText: descId ? document.getElementById(descId)?.textContent?.trim() ?? null : null,
+            focusedText: document.activeElement?.textContent?.trim() ?? null,
+            rootHidden: document.getElementById('root')?.getAttribute('aria-hidden') ?? null,
+          };
+        })()`),
+      (s) => s.role === 'alertdialog' && Boolean(s.focusedText),
+    );
+    assert.equal(confirmOpen.role, 'alertdialog');
+    assert.equal(confirmOpen.ariaModal, 'true');
+    assert.ok(confirmOpen.titleText && confirmOpen.titleText.length > 0, 'alertdialog must link title via aria-labelledby');
+    assert.ok(confirmOpen.descText && confirmOpen.descText.includes('Build Report'), 'alertdialog must link warning text via aria-describedby');
+    assert.equal(confirmOpen.rootHidden, 'true');
+    assert.match(confirmOpen.focusedText ?? '', /Cancel|取消/, 'alertdialog must focus Cancel button on open');
+
+    // Tab wraps within alertdialog
+    await cdp.pressKey('Tab');
+    await new Promise((r) => setTimeout(r, 25));
+    const tab1Inside = await cdp.eval<boolean>(
+      `Boolean(document.querySelector('[data-workspace-confirm-dialog="true"]')?.contains(document.activeElement))`,
+    );
+    assert.equal(tab1Inside, true);
+    await cdp.pressKey('Tab');
+    await new Promise((r) => setTimeout(r, 25));
+    const tab2Text = await cdp.eval<string | null>(`document.activeElement?.textContent?.trim() ?? null`);
+    assert.match(tab2Text ?? '', /Cancel|取消/, 'Tab must wrap back to Cancel button inside alertdialog');
+
+    // Clicking Cancel closes alertdialog and restores focus to Close active space button
+    await cdp.eval(`document.activeElement.click()`);
+    const afterCancel = await waitFor(
+      () =>
+        cdp!.eval<{ open: boolean; restoredToCloseBtn: boolean }>(`({
+          open: Boolean(document.querySelector('[data-workspace-confirm-dialog="true"]')),
+          restoredToCloseBtn: document.activeElement?.getAttribute('data-close-active-space') === 'true',
+        })`),
+      (s) => !s.open && s.restoredToCloseBtn,
+    );
+    assert.equal(afterCancel.open, false);
+    assert.equal(afterCancel.restoredToCloseBtn, true, 'Cancel must restore focus to opener button');
+
+    // 4. Delete on focused running task tab opens alertdialog and Escape restores focus to that tab
+    await cdp.eval(`document.querySelector('[role="tab"][data-desktop-id="task_run"]').focus()`);
+    await cdp.pressKey('Delete');
+    await waitFor(
+      () => cdp!.eval<boolean>(`Boolean(document.querySelector('[data-workspace-confirm-dialog="true"]'))`),
+      Boolean,
+    );
+    await cdp.pressKey('Escape');
+    const afterTabConfirmEsc = await waitFor(
+      () =>
+        cdp!.eval<{ open: boolean; focusedDesktopId: string | null }>(`({
+          open: Boolean(document.querySelector('[data-workspace-confirm-dialog="true"]')),
+          focusedDesktopId: document.activeElement?.getAttribute('data-desktop-id') ?? null,
+        })`),
+      (s) => !s.open && s.focusedDesktopId === 'task_run',
+    );
+    assert.equal(afterTabConfirmEsc.open, false);
+    assert.equal(afterTabConfirmEsc.focusedDesktopId, 'task_run', 'Escape on alertdialog must restore focus to triggering tab');
+  } finally {
+    cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((res) => {
+        chrome!.once('exit', () => res());
+        setTimeout(res, 1500);
+      });
+      chrome.kill('SIGTERM');
+      await exited;
+      if (chrome.exitCode === null) chrome.kill('SIGKILL');
+    }
+    await vite.close();
+    try {
+      rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // Ignore cleanup race
     }
   }
 });

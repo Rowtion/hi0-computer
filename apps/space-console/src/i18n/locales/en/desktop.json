@@ -785,6 +785,7 @@
   "workspaceStrip.aria": "Agent task spaces bar",
   "workspaceStrip.homeLabel": "Home",
   "workspaceStrip.closeSpaceAria": "Close space {{title}}",
+  "workspaceStrip.closableTabHint": "Press Delete or Backspace to close this space",
   "workspaceStrip.executionFlowAria": "View active task execution flow",
   "workspaceStrip.overviewAria": "Spaces Overview (Ctrl+↑)",
   "workspaceStrip.confirmCloseRunningTitle": "Stop and close task space",

@@ -469,6 +469,64 @@ test('SpatialDeliverableCard, DesktopWidgetLayer, and Hi0BrowserWindow use Arc D
   assert.doesNotMatch(browserSrc, /<div[^>]*role="menu"/, 'Hi0BrowserWindow must not render hand-rolled role="menu"');
 });
 
+test('Hi0WorkspaceStrip separates Tabs from toolbar controls, exposes DisclosureButton ARIA, and shows close buttons under @media (hover: none)', async () => {
+  const stripSrc = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/Hi0WorkspaceStrip.tsx'),
+    'utf8',
+  );
+  assert.match(stripSrc, /role="toolbar"/);
+  assert.match(stripSrc, /<Tabs\.Root\b/);
+  assert.match(stripSrc, /<Tabs\.List\b/);
+  assert.match(stripSrc, /<Tabs\.Trigger\b/);
+  assert.match(stripSrc, /aria-controls="hi0-main-content"/);
+  assert.match(stripSrc, /<DisclosureButton\b/);
+
+  const stripCss = readFileSync(
+    resolve(consoleRoot, 'src/managed-agent/hi0-workspace-strip.css'),
+    'utf8',
+  );
+  assert.match(
+    stripCss,
+    /@media\s*\(hover:\s*none\)\s*\{[\s\S]*?\.hi0-workspace-strip__close\s*\{[\s\S]*?opacity:\s*1/,
+    'hi0-workspace-strip.css must keep .hi0-workspace-strip__close visible under @media (hover: none)',
+  );
+  assert.match(
+    stripCss,
+    /@media\s*\(hover:\s*none\)\s*\{[\s\S]*?\.hi0-mission-card__close\s*\{[\s\S]*?opacity:\s*1/,
+    'hi0-workspace-strip.css must keep .hi0-mission-card__close visible under @media (hover: none)',
+  );
+
+  const { Hi0WorkspaceStrip } = await import('../src/managed-agent/Hi0WorkspaceStrip');
+  const html = renderToStaticMarkup(
+    React.createElement(Hi0WorkspaceStrip, {
+      visible: true,
+      activeDesktopId: 'task_run',
+      taskDesktops: [
+        {
+          id: 'task_run',
+          title: 'Running Task',
+          status: 'running',
+          desktopSlot: 1,
+          createdAt: 1,
+          updatedAt: 2,
+          messageCount: 1,
+        } as never,
+      ],
+      externalDesktops: [],
+      artifactSessionIds: new Set<string>(),
+      onSelectDesktop: () => undefined,
+      onCloseTaskDesktop: () => undefined,
+    }),
+  );
+
+  assert.match(html, /role="toolbar"/);
+  assert.match(html, /role="tablist"/);
+  assert.match(html, /role="tab"[^>]*aria-controls="hi0-main-content"/);
+  assert.match(html, /data-close-active-space="true"/);
+  assert.match(html, /aria-expanded="false"[^>]*aria-controls="[^"]+"[^>]*data-execution-flow-trigger="true"/);
+  assert.match(html, /aria-expanded="false"[^>]*aria-haspopup="dialog"[^>]*data-mission-control-trigger="true"/);
+});
+
 function findChromeBinary(): string | null {
   const candidates = [
     process.env.CHROME_BIN,
@@ -565,7 +623,18 @@ class CompositeCdpClient {
   }
 
   async pressKey(
-    key: 'ArrowDown' | 'ArrowUp' | 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End' | 'Enter' | 'Escape' | ' ',
+    key:
+      | 'ArrowDown'
+      | 'ArrowUp'
+      | 'ArrowLeft'
+      | 'ArrowRight'
+      | 'Home'
+      | 'End'
+      | 'Enter'
+      | 'Escape'
+      | 'Delete'
+      | 'Backspace'
+      | ' ',
   ): Promise<void> {
     const keyMap: Record<string, { code: string; keyCode: number }> = {
       ArrowDown: { code: 'ArrowDown', keyCode: 40 },
@@ -576,6 +645,8 @@ class CompositeCdpClient {
       End: { code: 'End', keyCode: 35 },
       Enter: { code: 'Enter', keyCode: 13 },
       Escape: { code: 'Escape', keyCode: 27 },
+      Delete: { code: 'Delete', keyCode: 46 },
+      Backspace: { code: 'Backspace', keyCode: 8 },
       ' ': { code: 'Space', keyCode: 32 },
     };
     const info = keyMap[key];
@@ -631,11 +702,18 @@ import { OutputsGalleryView } from '/src/native-apps/OutputsGalleryView.tsx';
 import { OnboardingByokBrainForm } from '/src/onboarding/OnboardingByokBrainForm.tsx';
 import { ModelPickerCombobox } from '/src/settings/ModelPickerCombobox.tsx';
 import { StageModelPopover } from '/src/managed-agent/StageModelPopover.tsx';
+import { Hi0WorkspaceStrip } from '/src/managed-agent/Hi0WorkspaceStrip.tsx';
 
 function CompositeHarness() {
   const [pickerModel, setPickerModel] = useState('gpt-5');
   const [stageModel, setStageModel] = useState('gpt-5');
   const [slotMode, setSlotMode] = useState('files');
+  const [activeDesktopId, setActiveDesktopId] = useState('task_run');
+  const [stripTasks, setStripTasks] = useState([
+    { id: 'task_run', title: 'Build Report', status: 'running', desktopSlot: 1, createdAt: 1, updatedAt: 2, messageCount: 1 },
+    { id: 'task_done', title: 'Draft Notes', status: 'idle', desktopSlot: 2, createdAt: 1, updatedAt: 2, messageCount: 1 },
+  ]);
+  const [closedIds, setClosedIds] = useState([]);
 
   return (
     <div id="composite-harness">
@@ -690,6 +768,28 @@ function CompositeHarness() {
         </DropdownMenu.Root>
         <div id="slot-selected">{slotMode}</div>
       </section>
+
+      <section id="sec-workspace-strip">
+        <div id="hi0-main-content" role="main" tabIndex={-1}>Active workspace: {activeDesktopId}</div>
+        <Hi0WorkspaceStrip
+          visible={true}
+          activeDesktopId={activeDesktopId}
+          taskDesktops={stripTasks}
+          externalDesktops={[
+            { sessionId: 'ext:claude-code', client: 'claude-code', title: 'Claude Code', displayName: 'Claude Code', status: 'idle' },
+          ]}
+          artifactSessionIds={new Set(['task_done'])}
+          onSelectDesktop={setActiveDesktopId}
+          onCloseTaskDesktop={(id) => {
+            setClosedIds((prev) => [...prev, id]);
+            setStripTasks((prev) => prev.filter((item) => item.id !== id));
+            setActiveDesktopId((cur) => (cur === id ? 'home' : cur));
+          }}
+          onCancelTask={() => undefined}
+        />
+        <div id="strip-active">{activeDesktopId}</div>
+        <div id="strip-closed">{closedIds.join(',')}</div>
+      </section>
     </div>
   );
 }
@@ -709,6 +809,7 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
         'src/onboarding/OnboardingByokBrainForm.tsx',
         'src/settings/ModelPickerCombobox.tsx',
         'src/managed-agent/StageModelPopover.tsx',
+        'src/managed-agent/Hi0WorkspaceStrip.tsx',
       ],
     },
     server: {
@@ -990,6 +1091,133 @@ createRoot(document.getElementById('root')).render(<CompositeHarness />);
     );
     assert.equal(afterMenuEsc.open, false);
     assert.equal(afterMenuEsc.activeId, 'slot-trigger', 'Escape must close DropdownMenu and restore focus to trigger');
+
+    // 6. Hi0WorkspaceStrip: strict tablist ownership, aria-controls, DisclosureButton triggers, Arrow/Home/End/Delete navigation
+    const stripStructure = await cdp.eval<{
+      hasToolbar: boolean;
+      tablistCount: number;
+      nonTabChildrenInTablist: number;
+      nonTabButtonsInTablist: number;
+      tabCount: number;
+      allTabsControlMain: boolean;
+      closeActiveOutsideTablist: boolean;
+      flowTriggerOutsideTablist: boolean;
+      flowExpanded: string | null;
+      flowControls: string | null;
+      missionTriggerOutsideTablist: boolean;
+      missionExpanded: string | null;
+      missionHasPopup: string | null;
+    }>(`(() => {
+      const root = document.querySelector('#sec-workspace-strip');
+      const toolbar = root?.querySelector('[role="toolbar"]');
+      const tablists = root ? Array.from(root.querySelectorAll('[role="tablist"]')) : [];
+      const tablist = tablists[0] ?? null;
+      const directChildren = tablist ? Array.from(tablist.children) : [];
+      const tabs = tablist ? Array.from(tablist.querySelectorAll('[role="tab"]')) : [];
+      const nonTabButtons = tablist ? Array.from(tablist.querySelectorAll('button:not([role="tab"])')) : [];
+      const closeBtn = root?.querySelector('[data-close-active-space="true"]') ?? null;
+      const flowBtn = root?.querySelector('[data-execution-flow-trigger="true"]') ?? null;
+      const missionBtn = root?.querySelector('[data-mission-control-trigger="true"]') ?? null;
+      return {
+        hasToolbar: Boolean(toolbar),
+        tablistCount: tablists.length,
+        nonTabChildrenInTablist: directChildren.filter((el) => el.getAttribute('role') !== 'tab').length,
+        nonTabButtonsInTablist: nonTabButtons.length,
+        tabCount: tabs.length,
+        allTabsControlMain: tabs.length > 0 && tabs.every((t) => t.getAttribute('aria-controls') === 'hi0-main-content'),
+        closeActiveOutsideTablist: Boolean(closeBtn && tablist && !tablist.contains(closeBtn)),
+        flowTriggerOutsideTablist: Boolean(flowBtn && tablist && !tablist.contains(flowBtn)),
+        flowExpanded: flowBtn?.getAttribute('aria-expanded') ?? null,
+        flowControls: flowBtn?.getAttribute('aria-controls') ?? null,
+        missionTriggerOutsideTablist: Boolean(missionBtn && tablist && !tablist.contains(missionBtn)),
+        missionExpanded: missionBtn?.getAttribute('aria-expanded') ?? null,
+        missionHasPopup: missionBtn?.getAttribute('aria-haspopup') ?? null,
+      };
+    })()`);
+    assert.equal(stripStructure.hasToolbar, true, 'Hi0WorkspaceStrip must render role="toolbar"');
+    assert.equal(stripStructure.tablistCount, 1);
+    assert.equal(stripStructure.nonTabChildrenInTablist, 0, 'role="tablist" direct children must all be role="tab"');
+    assert.equal(stripStructure.nonTabButtonsInTablist, 0, 'role="tablist" must contain zero non-tab buttons');
+    assert.equal(stripStructure.tabCount, 4, 'Expected Home + 2 task tabs + 1 external tab');
+    assert.equal(stripStructure.allTabsControlMain, true, 'Every workspace tab must expose aria-controls="hi0-main-content"');
+    assert.equal(stripStructure.closeActiveOutsideTablist, true, 'Close active space button must sit outside role="tablist"');
+    assert.equal(stripStructure.flowTriggerOutsideTablist, true, 'Execution Flow trigger must sit outside role="tablist"');
+    assert.equal(stripStructure.flowExpanded, 'false');
+    assert.ok(stripStructure.flowControls, 'Execution Flow trigger must expose aria-controls');
+    assert.equal(stripStructure.missionTriggerOutsideTablist, true, 'Mission Control trigger must sit outside role="tablist"');
+    assert.equal(stripStructure.missionExpanded, 'false');
+    assert.equal(stripStructure.missionHasPopup, 'dialog');
+
+    // Clicking active running tab must NOT toggle Execution Flow popover
+    await cdp.eval(`document.querySelector('#sec-workspace-strip [role="tab"][data-desktop-id="task_run"]').click()`);
+    await new Promise((r) => setTimeout(r, 80));
+    const flowAfterActiveTabClick = await cdp.eval<boolean>(
+      `Boolean(document.querySelector('#sec-workspace-strip [data-execution-flow-popover="true"]'))`,
+    );
+    assert.equal(flowAfterActiveTabClick, false, 'Clicking active running tab must not toggle execution flow popover');
+
+    // Clicking Execution Flow DisclosureButton opens popover and wires aria-expanded + aria-controls
+    await cdp.eval(`document.querySelector('#sec-workspace-strip [data-execution-flow-trigger="true"]').click()`);
+    const flowOpened = await waitFor(
+      () =>
+        cdp!.eval<{ expanded: string | null; controlsMatchesId: boolean }>(`(() => {
+          const btn = document.querySelector('#sec-workspace-strip [data-execution-flow-trigger="true"]');
+          const pop = document.querySelector('#sec-workspace-strip [data-execution-flow-popover="true"]');
+          return {
+            expanded: btn?.getAttribute('aria-expanded') ?? null,
+            controlsMatchesId: Boolean(btn && pop && btn.getAttribute('aria-controls') === pop.id),
+          };
+        })()`),
+      (s) => s.expanded === 'true' && s.controlsMatchesId,
+    );
+    assert.equal(flowOpened.expanded, 'true');
+    assert.equal(flowOpened.controlsMatchesId, true);
+    await cdp.pressKey('Escape');
+    await waitFor(
+      () => cdp!.eval<boolean>(`!document.querySelector('#sec-workspace-strip [data-execution-flow-popover="true"]')`),
+      Boolean,
+    );
+
+    // ArrowRight/Home/End navigation inside Tabs.List + Delete closes focused non-running task tab
+    await cdp.eval(`document.querySelector('#sec-workspace-strip [role="tab"][data-desktop-id="task_run"]').focus()`);
+    await cdp.pressKey('ArrowRight');
+    const afterArrowRight = await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.getAttribute('data-desktop-id') ?? null`),
+      (id) => id === 'task_done',
+    );
+    assert.equal(afterArrowRight, 'task_done', 'ArrowRight must focus next tab (task_done)');
+
+    await cdp.pressKey('Home');
+    const afterHome = await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.getAttribute('data-desktop-id') ?? null`),
+      (id) => id === 'home',
+    );
+    assert.equal(afterHome, 'home', 'Home must focus first tab (home)');
+
+    await cdp.pressKey('End');
+    const afterEnd = await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.getAttribute('data-desktop-id') ?? null`),
+      (id) => id === 'ext:claude-code',
+    );
+    assert.equal(afterEnd, 'ext:claude-code', 'End must focus last tab (ext:claude-code)');
+
+    // Move back to task_done and press Delete to close it
+    await cdp.pressKey('ArrowLeft');
+    await waitFor(
+      () => cdp!.eval<string | null>(`document.activeElement?.getAttribute('data-desktop-id') ?? null`),
+      (id) => id === 'task_done',
+    );
+    await cdp.pressKey('Delete');
+    const afterDelete = await waitFor(
+      () =>
+        cdp!.eval<{ closed: string; focusedRole: string | null }>(`({
+          closed: document.getElementById('strip-closed')?.textContent ?? '',
+          focusedRole: document.activeElement?.getAttribute('role') ?? null,
+        })`),
+      (s) => s.closed.includes('task_done'),
+    );
+    assert.equal(afterDelete.closed, 'task_done', 'Delete on closable task tab must close that space');
+    assert.equal(afterDelete.focusedRole, 'tab', 'Closing focused tab via Delete must keep focus on an adjacent tab');
   } finally {
     cdp?.close();
     if (chrome && chrome.exitCode === null) {
